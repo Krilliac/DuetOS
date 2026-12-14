@@ -562,7 +562,19 @@ void Ps2MouseInit()
     arch::IdtSetGate(kMouseVector, reinterpret_cast<u64>(&isr_44));
     arch::IrqInstall(kMouseVector, &IrqHandler);
     const u32 gsi = acpi::IsaIrqToGsi(kMouseIsaIrq);
-    const u8 bsp_id = static_cast<u8>(arch::LapicRead(arch::kLapicRegId) >> 24);
+    u8 bsp_id = 0;
+    if (!arch::ApicIdToDestination8(arch::LapicCurrentId(), &bsp_id))
+    {
+        // Truncating would deliver IRQ 12 to another CPU (or none):
+        // leave the pin masked and the mouse unavailable.
+        if (irqs_were_on)
+        {
+            arch::Sti();
+        }
+        KLOG_WARN_V("drivers/ps2mouse", "BSP APIC ID does not fit an IOAPIC destination; IRQ 12 not routed",
+                    arch::LapicCurrentId());
+        return;
+    }
     arch::IoApicRoute(gsi, kMouseVector, bsp_id, kMouseIsaIrq);
 
     g_available = true;

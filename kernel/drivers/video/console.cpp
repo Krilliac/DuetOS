@@ -1,6 +1,7 @@
 #include "drivers/video/console.h"
 
 #include "arch/x86_64/serial.h"
+#include "drivers/video/console_capture.h"
 #include "drivers/video/font8x8.h"
 #include "drivers/video/framebuffer.h"
 
@@ -41,11 +42,8 @@ constinit ConsoleState g_consoles[kConsoleCount] = {};
 // painted on next recompose.
 constinit u32 g_render_target = kConsoleShellIdx;
 
-// Capture-mode state — when set, shell-console writes divert
-// into the buffer instead of the scrollback. Klog writes are
-// unaffected. Used by the shell's pipe dispatch to route
-// segment N's output to segment N+1's input.
-constinit char* g_capture_buf = nullptr;
+// Capture mode (shell-console writes diverted into a buffer) is
+// per task: see console_capture.h.
 
 // When non-zero, every shell-slot write is mirrored to COM1
 // byte-for-byte. Set by ConsoleEnableSerialMirror once the
@@ -54,8 +52,6 @@ constinit char* g_capture_buf = nullptr;
 // a memory target only under `-display none`). Reads/writes are
 // monotonic flag flips — no atomicity required.
 constinit u32 g_shell_serial_mirror = 0;
-constinit u32 g_capture_cap = 0;
-constinit u32* g_capture_len = nullptr;
 
 // Paint toggle. Default ON so the boot log is visible on the
 // framebuffer during early bring-up. A later boot phase
@@ -171,6 +167,17 @@ void WriteCharImpl(ConsoleState& cs, char c)
 {
     if (&cs == &g_consoles[kConsoleShellIdx])
     {
+        // Shell-slot writes under capture mode divert to the buffer
+        // and go NOWHERE else -- not the scrollback, the mux sinks,
+        // the COM1 mirror or the legacy mirror callback -- so a
+        // drsh-captured command never shows on local serial, and a
+        // pipe stage's output is not echoed. Only the writing task's
+        // own capture takes the byte. Klog-slot writes always take the
+        // normal path so kernel activity still lands in its console.
+        if (capture::CaptureChar(c))
+        {
+            return;
+        }
         const ConsoleSessionId sid = ConsoleMuxActiveSession();
         // Shell-slot writes on session 0 mirror to COM1 when the
         // serial-input pump is online (boot=tty + headless host),
@@ -180,24 +187,9 @@ void WriteCharImpl(ConsoleState& cs, char c)
         {
             arch::SerialWriteByte(static_cast<u8>(c));
         }
-        // Legacy session-0 mirror callback runs BEFORE capture
-        // diversion, preserving exact pre-Wave-19 behaviour for any
-        // external caller using ConsoleRegisterMirror.
         if (sid == kConsoleSessionDefault && g_mirror != nullptr)
         {
             g_mirror(c);
-        }
-        // Shell-slot writes under capture mode divert to the
-        // buffer instead of the scrollback or mux sinks. Klog-slot
-        // writes always take the normal path so kernel activity
-        // still lands in its dedicated console even during a pipe.
-        if (g_capture_buf != nullptr)
-        {
-            if (g_capture_len != nullptr && *g_capture_len + 1 < g_capture_cap)
-            {
-                g_capture_buf[(*g_capture_len)++] = c;
-            }
-            return;
         }
         // Route into the active ConsoleMux session ring + sink.
         ConsoleMuxWriteSessionChar(sid, c);
@@ -405,22 +397,14 @@ bool ConsoleIsKlogActive()
     return g_render_target == kConsoleKlogIdx;
 }
 
-void ConsoleBeginCapture(char* buf, u32 cap, u32* len_out)
+bool ConsoleBeginCapture(char* buf, u32 cap, u32* len_out)
 {
-    g_capture_buf = buf;
-    g_capture_cap = cap;
-    g_capture_len = len_out;
-    if (len_out != nullptr)
-    {
-        *len_out = 0;
-    }
+    return capture::Begin(buf, cap, len_out);
 }
 
 void ConsoleEndCapture()
 {
-    g_capture_buf = nullptr;
-    g_capture_cap = 0;
-    g_capture_len = nullptr;
+    capture::End();
 }
 
 void ConsoleEnableSerialMirror(bool on)
@@ -444,12 +428,10 @@ void ConsoleWriteSessionChar(ConsoleSessionId sid, char c)
     {
         return;
     }
-    if (g_capture_buf != nullptr && sid == ConsoleMuxActiveSession())
+    // Captured bytes go only to the capture (no COM1 / legacy mirror),
+    // matching WriteCharImpl.
+    if (sid == ConsoleMuxActiveSession() && capture::CaptureChar(c))
     {
-        if (g_capture_len != nullptr && *g_capture_len + 1 < g_capture_cap)
-        {
-            g_capture_buf[(*g_capture_len)++] = c;
-        }
         return;
     }
     if (sid == kConsoleSessionDefault)

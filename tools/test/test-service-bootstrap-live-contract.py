@@ -214,8 +214,34 @@ class ServiceBootstrapLiveContract(unittest.TestCase):
             "snapshot.activation_ready = 0",
             "snapshot.process_count = 0",
             "snapshot.published_endpoint_count = 0",
+            "snapshot.dormant_service_count = 0",
         ):
             self.assertIn(explicit_zero, SOURCE)
+
+    def test_dormant_dependency_satisfies_start_order_and_report_is_emitted(self) -> None:
+        wait = function_body(SOURCE, "WaitForDependencies")
+        self.assertIn("!ServiceReadinessSatisfiesStartOrder(dep_inspect.snapshot.readiness.readiness)", wait)
+        self.assertNotIn("DependencyDormant", SOURCE)
+        self.assertNotIn("ServiceReadinessAdmitsClients", wait)
+        self.assertIn("return ServiceBootBlockReason::DependencyBlocked;", wait)
+        self.assertNotIn("default:", wait)
+        self.assertNotIn(".ready", wait)
+        activate = function_body(SOURCE, "ServiceBootstrapLiveActivateAllV1")
+        self.assertIn("WaitForDependencies(", activate)
+        self.assertLess(activate.index("for (u32 topo_index"), activate.index("EmitBootReport(authority, blocked)"))
+        self.assertIn("all boot services activated", activate)
+        report = function_body(SOURCE, "EmitBootReport")
+        require = ("ServiceBootReportFormatLine", "KLOG_INFO(\"svcboot\"", "ServiceBootReportFormatSummary",
+                   "boot_report_published, 1u, __ATOMIC_RELEASE")
+        cursor = 0
+        for token in require:
+            found = report.find(token, cursor)
+            self.assertGreaterEqual(found, 0, token)
+            cursor = found + len(token)
+        # klog keeps the message pointer: lines live in static storage.
+        self.assertIn("constinit ServiceBootReportLinesV1 g_service_boot_report_lines", SOURCE)
+        self.assertIn("ServiceBootstrapLiveReportRowAtV1", HEADER)
+        self.assertIn("u8 dormant_service_count", HEADER)
 
     def test_every_qemu_runner_requires_the_live_anchor(self) -> None:
         marker = "package staged and runtime open; activation disabled, compatibility manager retained"

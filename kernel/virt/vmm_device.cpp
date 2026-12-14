@@ -65,6 +65,32 @@ inline void ZeroMemory(void* ptr, usize len)
     }
 }
 
+// Overlap-safe byte move (memmove semantics). A reconfigured built-in RAM
+// slot may be reallocated over a range that overlaps its old pages.
+inline void MoveMemory(void* dst, const void* src, usize len)
+{
+    auto* d = static_cast<u8*>(dst);
+    const auto* s = static_cast<const u8*>(src);
+    if (d == s || len == 0u)
+    {
+        return;
+    }
+    if (d < s)
+    {
+        for (usize i = 0u; i < len; ++i)
+        {
+            d[i] = s[i];
+        }
+    }
+    else
+    {
+        for (usize i = len; i > 0u; --i)
+        {
+            d[i - 1u] = s[i - 1u];
+        }
+    }
+}
+
 inline u32 MakePageBitRangeMask(u16 start_page, u16 page_count)
 {
     u32 mask = 0u;
@@ -1190,7 +1216,20 @@ VmmStatus VmmManager::SetUserMemoryRegion(u32 vm_handle, const VmmMemoryRegion& 
     if (uses_builtin)
     {
         vm.builtin_ram_bitmap |= MakePageBitRangeMask(alloc_start_page, alloc_page_count);
-        ZeroMemory(resolved_backing, static_cast<usize>(region.memory_size));
+        // Reconfiguring an active built-in RAM slot (new perms, GPA or size)
+        // keeps its guest RAM (DuetOS semantics; KVM itself does not allow
+        // resizing an existing memslot): the first min(old, new) bytes move to the new allocation (which may
+        // overlap the old pages, hence the overlap-safe move) and only the
+        // grown tail is zeroed. A fresh slot, or one that was caller-backed,
+        // starts zeroed; caller-backed bytes stay in the caller's buffer.
+        usize preserved = 0u;
+        if (saved_old.active && saved_old.uses_builtin_ram && saved_old.host_backing != nullptr)
+        {
+            const u64 keep = (saved_old.memory_size < region.memory_size) ? saved_old.memory_size : region.memory_size;
+            preserved = static_cast<usize>(keep);
+            MoveMemory(resolved_backing, saved_old.host_backing, preserved);
+        }
+        ZeroMemory(resolved_backing + preserved, static_cast<usize>(region.memory_size) - preserved);
     }
 
     target_slot = MemSlot{};
@@ -1798,6 +1837,15 @@ VmmManager::StepResult VmmManager::StepOneInstruction(VmState& vm, u32 vcpu_idx,
         if (b == 0x66u)
         {
             op_size_16 = true;
+            // Intel SDM Vol. 2A §2.2.1: a REX prefix only takes effect when it
+            // immediately precedes the opcode. A legacy prefix after it makes
+            // the CPU ignore it, so drop any REX already seen; otherwise
+            // `48 66 B8` would decode an 8-byte immediate the CPU never reads.
+            has_rex = false;
+            rex_w = false;
+            rex_r = false;
+            rex_x = false;
+            rex_b = false;
             continue;
         }
         if (b >= 0x40u && b <= 0x4Fu)
@@ -1992,7 +2040,10 @@ VmmManager::StepResult VmmManager::StepOneInstruction(VmState& vm, u32 vcpu_idx,
         const bool is_store = is_imm_mov || (opcode == 0x88u || opcode == 0x89u);
         const bool is_byte = (opcode == 0x88u || opcode == 0x8Au || opcode == 0xC6u);
         const u8 access_bytes = is_byte ? 1u : (rex_w ? 8u : (op_size_16 ? 2u : 4u));
-        const u8 imm_width = is_imm_mov ? (is_byte ? 1u : (op_size_16 ? 2u : 4u)) : 0u;
+        // C6/C7 immediates are imm8 / imm16 / imm32 only. REX.W widens the
+        // store to 8 bytes but the immediate stays imm32 (sign-extended below),
+        // and REX.W takes precedence over 0x66, so `66 48 C7` reads imm32 too.
+        const u8 imm_width = is_imm_mov ? (is_byte ? 1u : (rex_w ? 4u : (op_size_16 ? 2u : 4u))) : 0u;
 
         u8 modrm = 0u;
         if (!FetchGuestByte(vm, start_rip, &cursor_rip, &modrm, out_exit))

@@ -88,40 +88,53 @@ constexpr u64 kRipPageBytes = 4096;
 constexpr u64 kMaxModulesEmitted = 64;
 
 // ---------- Static dump buffer ----------
+// g_buf, the scratch buffers and g_module_snapshot are owned by whoever holds
+// the emit claim (MinidumpEmitClaim below). Ring-3 crash dumps run on the
+// faulting CPU with every other CPU still live, so the claim, not "peers are
+// NMI-halted", is what keeps two dumps out of each other's bytes; only a real
+// kernel panic (peers halted) takes the buffers over without it.
 constinit u8 g_buf[kMinidumpBufBytes] = {};
-constinit u64 g_used = 0;
 
 // Scratch buffers for the SafeReadInto stack + RIP-page captures.
 // Living in .bss avoids a 16 KiB+4 KiB allocation against the
 // kernel stack on the panic path (boot stack is finite, and a
 // post-panic stack-overflow in the dumper would lose the whole
-// artefact). Single-CPU access is fine — peer CPUs are NMI-halted
-// by the time we get here.
+// artefact).
 constinit u8 g_stack_scratch[16 * 1024] = {};
 constinit u8 g_rip_scratch[4096] = {};
 
+// Private copy of the faulting process's DLL ledger, taken through the
+// panic-safe try-lock snapshot so the module stream never reads
+// dll_images[] while a sibling thread's LoadLibrary is rewriting it.
+constinit ::duetos::core::DllImage g_module_snapshot[kMaxModulesEmitted] = {};
+
+// Serialises dump bytes into g_buf. The write position is private to each
+// Cursor (not a shared global), and every store is bounds-checked against
+// that private position, so even two builds that bypassed the emit claim
+// could only scramble each other's bytes - never write past g_buf.
 class Cursor
 {
   public:
-    void Reset() { g_used = 0; }
+    u32 Tell() const { return static_cast<u32>(m_used); }
 
-    u32 Tell() const { return static_cast<u32>(g_used); }
+    u64 Used() const { return m_used; }
 
-    bool Reserve(u64 bytes) { return g_used + bytes <= kMinidumpBufBytes; }
+    // m_used never exceeds kMinidumpBufBytes, so the subtraction cannot wrap.
+    bool Reserve(u64 bytes) const { return bytes <= kMinidumpBufBytes - m_used; }
 
     void Pad(u64 bytes)
     {
         if (!Reserve(bytes))
             return;
         for (u64 i = 0; i < bytes; ++i)
-            g_buf[g_used++] = 0;
+            g_buf[m_used++] = 0;
     }
 
     void WriteU8(u8 v)
     {
         if (!Reserve(1))
             return;
-        g_buf[g_used++] = v;
+        g_buf[m_used++] = v;
     }
 
     void WriteU16(u16 v)
@@ -150,13 +163,16 @@ class Cursor
 
     void Patch32(u32 at, u32 v)
     {
-        if (at + 4 > g_used)
+        if (static_cast<u64>(at) + 4 > m_used)
             return;
         g_buf[at + 0] = static_cast<u8>(v & 0xFF);
         g_buf[at + 1] = static_cast<u8>((v >> 8) & 0xFF);
         g_buf[at + 2] = static_cast<u8>((v >> 16) & 0xFF);
         g_buf[at + 3] = static_cast<u8>((v >> 24) & 0xFF);
     }
+
+  private:
+    u64 m_used = 0;
 };
 
 // ---------- Helpers ----------
@@ -580,7 +596,6 @@ u64 BuildMinidumpInto(const ContextRegs& regs, u32 exception_code)
     const u64 rip = regs.rip;
     const u64 rsp = regs.rsp;
     Cursor c;
-    c.Reset();
 
     // ---------- Phase 1: lay out the FILE HEADER + DIRECTORY ----------
     // We back-patch directory entries once each stream's size is known.
@@ -648,14 +663,22 @@ u64 BuildMinidumpInto(const ContextRegs& regs, u32 exception_code)
 
     // Module entries (collect into a stack array; emit names
     // first, then the ModuleListStream points at them).
+    // The ledger is copied under one try-acquire of dll_image_lock (never a
+    // spin: this may be a panic with the holder halted) and formatted from
+    // the private copy, so a racing LoadLibrary cannot tear a row.
     ModuleEntry mods[kMaxModulesEmitted];
     u32 mod_count = 0;
     if (auto* proc = duetos::core::CurrentProcess(); proc != nullptr)
     {
-        const u64 limit = (proc->dll_image_count < kMaxModulesEmitted) ? proc->dll_image_count : kMaxModulesEmitted;
+        u64 limit = 0;
+        if (!::duetos::core::ProcessTrySnapshotDllImagesForPanic(proc, g_module_snapshot, kMaxModulesEmitted, &limit))
+        {
+            arch::SerialWrite("[minidump] module list omitted: DLL ledger busy\n");
+            limit = 0;
+        }
         for (u64 i = 0; i < limit; ++i)
         {
-            const auto& dll = proc->dll_images[i];
+            const auto& dll = g_module_snapshot[i];
             const char* name = dll.has_exports ? duetos::core::PeExportsDllName(dll.exports) : nullptr;
             mods[mod_count].base = dll.base_va;
             mods[mod_count].size = static_cast<u32>(dll.size);
@@ -730,7 +753,7 @@ u64 BuildMinidumpInto(const ContextRegs& regs, u32 exception_code)
         put32(layout.memory_list_rva);
     }
 
-    return g_used;
+    return c.Used();
 }
 } // namespace
 
@@ -907,6 +930,13 @@ void MinidumpSelfTest()
     // debugcon file stays empty for clean boots. Synthetic
     // ContextRegs covers every CONTEXT field so the writer's
     // full GPR + segment plumbing is exercised at boot.
+    // g_buf is shared with a ring-3 crash dump on another CPU.
+    bool owner = false;
+    if (!MinidumpEmitClaim(&owner))
+    {
+        arch::SerialWrite("[minidump] self-test SKIP (crash dump in progress)\n");
+        return;
+    }
     ContextRegs synth{};
     synth.rip = 0xFFFFFFFF80100000ULL;
     synth.rsp = 0xFFFFFFFFE0001000ULL;
@@ -940,12 +970,7 @@ void MinidumpSelfTest()
     }
 
     arch::SerialWrite("[minidump] self-test OK (signature + version + stream count)\n");
-
-    // Reset so a subsequent real panic starts from an empty
-    // buffer. The buffer is global; only one CPU panics at a
-    // time so resetting here is safe.
-    Cursor c;
-    c.Reset();
+    MinidumpEmitRelease(owner);
 }
 
 void DiskPersistSelfTest()
@@ -1039,8 +1064,6 @@ void DiskPersistSelfTest()
     // shell doesn't claim a real panic landed when only the
     // self-test wrote.
     g_last_dump_bytes = 0;
-    Cursor c;
-    c.Reset();
     MinidumpEmitRelease(owner);
 }
 

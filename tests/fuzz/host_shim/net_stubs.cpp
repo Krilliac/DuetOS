@@ -55,6 +55,10 @@ u64 WaitQueueWakeAll(WaitQueue*)
 }
 } // namespace duetos::sched
 
+// A host test that models the loopback pipes itself (e.g. a competitor in the
+// readiness-probe window, test_net_loopback_pipe_try) defines
+// DUETOS_NET_STUBS_EXTERNAL_PIPES and supplies this whole ipc surface.
+#if !defined(DUETOS_NET_STUBS_EXTERNAL_PIPES)
 namespace duetos::ipc
 {
 i32 PipeAlloc()
@@ -80,6 +84,15 @@ i64 PipeWriteKernel(u32, const u8*, u64)
 {
     return -1;
 }
+// Non-blocking loopback stream send/recv: an idle mock ring would block.
+i64 PipeTryReadKernel(u32, u8*, u64)
+{
+    return kPipeErrWouldBlock;
+}
+i64 PipeTryWriteKernel(u32, const u8*, u64)
+{
+    return kPipeErrWouldBlock;
+}
 void PipeReleaseRead(u32) {}
 void PipeReleaseWrite(u32) {}
 bool PipeReadReady(u32)
@@ -91,6 +104,7 @@ bool PipeWriteReady(u32)
     return false;
 }
 } // namespace duetos::ipc
+#endif // !DUETOS_NET_STUBS_EXTERNAL_PIPES
 
 namespace duetos::debug
 {

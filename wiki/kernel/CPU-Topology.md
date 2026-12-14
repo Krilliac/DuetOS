@@ -156,6 +156,28 @@ pairs provide the per-CPU plumbing the scheduler and SMP paths build on:
   16-slot MPSC mailbox ring. The callee `fn` runs in IRQ context with
   IF=0 on the target CPU and must not sleep. Unblocks correct per-CPU
   TLB shootdown and future stop-machine / live-patch primitives.
+  `IpiCallEach` admits a peer only while `PerCpu::online` is set: a
+  failed S3 resume leaves the AP's PerCpu allocated but offline, and
+  such a CPU never drains its ring. A peer that goes offline *after*
+  admission (the S3 park race) gets its still-unclaimed call
+  cancelled once it has ignored a re-kick for a full soft-cap period:
+  each slot word carries the producer's ticket plus a
+  Free/Armed/Cancelled state, the consumer claims with an
+  Armed→Free CAS and the waiter cancels with an Armed→Cancelled CAS,
+  so exactly one wins and a cancelled call never runs nor writes its
+  (dead) stack completion word. The return value counts CPUs `fn`
+  actually ran on; `IpiCallStats::wait_cancelled_count` counts the
+  withdrawals. `IpiCallOne(wait=true)` is deliberately never
+  abandoned (TLB-shootdown callers must not proceed before the peer
+  flushed; they select targets by `tlb_ipi_ready`). Host test:
+  `tests/host/test_ipi_call_offline_w3u_a6.cpp`.
+- **Device IRQ destinations** — an IOAPIC redirection entry and an
+  xAPIC-format MSI address carry an 8-bit physical APIC ID. Callers
+  take `arch::LapicCurrentId()` (x2APIC-correct) and narrow it with
+  `arch::ApicIdToDestination8()` (`ioapic.h`), which refuses an
+  x2APIC ID above 0xFF instead of truncating it to another CPU. Never
+  open-code `LapicRead(kLapicRegId) >> 24`: under x2APIC that is 0 for
+  every CPU.
 
 ### Shootdown readiness: `tlb_ipi_ready`, not `online`
 

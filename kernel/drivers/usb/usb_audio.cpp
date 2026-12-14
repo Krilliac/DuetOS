@@ -1040,6 +1040,9 @@ u32 UsbAudioDeviceCount()
 bool UsbAudioHasActiveOutput()
 {
     UsbAudioRegistryLockGuard guard(g_usb_audio_lock);
+    // STUB: "active" means a UAC device is registered and its control
+    // plane works; the xHCI driver has no isochronous transfer path yet,
+    // so nothing drains the PCM ring and audio routed here is not heard.
     return FindPrimaryDeviceLocked() != nullptr;
 }
 

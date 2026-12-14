@@ -1,6 +1,7 @@
 #include "crypto/sha256.h"
 
 #include "core/panic.h"
+#include "crypto/block_loop.h"
 #include "crypto/wipe.h"
 #include "util/compiler.h"
 
@@ -116,7 +117,7 @@ void Sha256Update(Sha256Ctx& ctx, const u8* data, u32 length)
             ctx.buffered_bytes = 0;
         }
     }
-    while (i + kSha256BlockBytes <= length)
+    while (HasFullBlock(i, length, kSha256BlockBytes))
     {
         Sha256ProcessBlock(ctx, data + i);
         i += kSha256BlockBytes;

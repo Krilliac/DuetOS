@@ -96,6 +96,95 @@ else()
     add_compile_definitions(DUETOS_BUILD_FLAVOR=2)
 endif()
 
+# Signing roots + privileged-origin policy (DP-22). Both default to empty.
+#   DUETOS_FW_TRUST_ROOT_HEADER: header defining duetos::core::kFwProductionTrustRoot
+#     (public key only; contract in kernel/loader/firmware_package_trust.h). A
+#     release build signs privileged-origin policies ONLY with this root; empty
+#     => a release kernel has no privileged-origin root at all.
+#   DUETOS_PRIV_ORIGIN_POLICY: signed policy (tools/build/priv-origin-sign.py)
+#     embedded read-only in the kernel image; empty => no privileged origins.
+#   DUETOS_FW_REQUIRE_SIGNATURE: refuse unsigned firmware packages. Default ON
+#     unless Debug. Outside Debug the dev root is never a firmware root, so a
+#     release build without DUETOS_FW_TRUST_ROOT_HEADER refuses every package.
+set(DUETOS_FW_TRUST_ROOT_HEADER "" CACHE FILEPATH "Production firmware/policy trust-root header (empty: none)")
+set(DUETOS_PRIV_ORIGIN_POLICY "" CACHE FILEPATH "Signed privileged-origin policy to embed (empty: none)")
+# The default follows the flavour. A plain option() would stick in the cache,
+# so a Debug dir reconfigured as Release would silently keep OFF: track the
+# value we derived (_DUETOS_FW_SIG_AUTO) and re-derive on a flavour change
+# unless the user changed it (cache value != last derived value => explicit).
+if(_duetos_is_debug)
+    set(_duetos_fw_sig_default OFF)
+else()
+    set(_duetos_fw_sig_default ON)
+endif()
+if(NOT DEFINED DUETOS_FW_REQUIRE_SIGNATURE)
+    set(DUETOS_FW_REQUIRE_SIGNATURE ${_duetos_fw_sig_default} CACHE BOOL
+        "Refuse firmware packages without a trusted signature (default: ON unless Debug)")
+    set(_DUETOS_FW_SIG_AUTO ${_duetos_fw_sig_default} CACHE INTERNAL "last flavour-derived FW signature default")
+else()
+    if(DUETOS_FW_REQUIRE_SIGNATURE)
+        set(_duetos_fw_sig_current ON)
+    else()
+        set(_duetos_fw_sig_current OFF)
+    endif()
+    # No tracking yet. A fresh -D on the command line (cache TYPE still
+    # UNINITIALIZED) is explicit. A cache written by the old option() is
+    # adopted as derived when it matches this flavour's default.
+    get_property(_duetos_fw_sig_type CACHE DUETOS_FW_REQUIRE_SIGNATURE PROPERTY TYPE)
+    if(NOT DEFINED _DUETOS_FW_SIG_AUTO AND NOT _duetos_fw_sig_type STREQUAL "UNINITIALIZED"
+       AND _duetos_fw_sig_current STREQUAL _duetos_fw_sig_default)
+        set(_DUETOS_FW_SIG_AUTO ${_duetos_fw_sig_default} CACHE INTERNAL "last flavour-derived FW signature default")
+    endif()
+    if(DEFINED _DUETOS_FW_SIG_AUTO AND _duetos_fw_sig_current STREQUAL _DUETOS_FW_SIG_AUTO
+       AND NOT _duetos_fw_sig_default STREQUAL _DUETOS_FW_SIG_AUTO)
+        set(DUETOS_FW_REQUIRE_SIGNATURE ${_duetos_fw_sig_default} CACHE BOOL
+            "Refuse firmware packages without a trusted signature (default: ON unless Debug)" FORCE)
+        set(_DUETOS_FW_SIG_AUTO ${_duetos_fw_sig_default} CACHE INTERNAL "last flavour-derived FW signature default")
+    endif()
+endif()
+if(NOT _duetos_is_debug AND NOT DUETOS_FW_REQUIRE_SIGNATURE)
+    message(WARNING "DUETOS_FW_REQUIRE_SIGNATURE is OFF in a non-Debug build: this kernel accepts UNSIGNED "
+                    "firmware packages. Reconfigure with -DDUETOS_FW_REQUIRE_SIGNATURE=ON unless that is intended.")
+endif()
+if(DUETOS_FW_REQUIRE_SIGNATURE)
+    add_compile_definitions(DUETOS_FW_REQUIRE_SIGNATURE=1)
+else()
+    add_compile_definitions(DUETOS_FW_REQUIRE_SIGNATURE=0)
+endif()
+if(DUETOS_FW_TRUST_ROOT_HEADER)
+    # Forward slashes: the path lands in a string literal for `#include MACRO`,
+    # where a Windows backslash would be read as an escape.
+    file(TO_CMAKE_PATH "${DUETOS_FW_TRUST_ROOT_HEADER}" _duetos_fw_root_header)
+    if(NOT IS_ABSOLUTE "${_duetos_fw_root_header}" OR NOT EXISTS "${_duetos_fw_root_header}")
+        message(FATAL_ERROR "DUETOS_FW_TRUST_ROOT_HEADER must be an existing absolute path")
+    endif()
+    add_compile_definitions("DUETOS_FW_TRUST_ROOT_HEADER=\"${_duetos_fw_root_header}\"")
+endif()
+if(DUETOS_PRIV_ORIGIN_POLICY)
+    file(TO_CMAKE_PATH "${DUETOS_PRIV_ORIGIN_POLICY}" DUETOS_PRIV_ORIGIN_POLICY)
+    if(NOT IS_ABSOLUTE "${DUETOS_PRIV_ORIGIN_POLICY}" OR NOT EXISTS "${DUETOS_PRIV_ORIGIN_POLICY}")
+        message(FATAL_ERROR "DUETOS_PRIV_ORIGIN_POLICY must be an existing absolute path")
+    endif()
+    file(SIZE "${DUETOS_PRIV_ORIGIN_POLICY}" _duetos_pol_size)
+    if(_duetos_pol_size EQUAL 0 OR _duetos_pol_size GREATER 4096) # kPolicyFileMaxBytes
+        message(FATAL_ERROR "DUETOS_PRIV_ORIGIN_POLICY: ${_duetos_pol_size} bytes, must be 1..4096")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${DUETOS_PRIV_ORIGIN_POLICY}")
+    file(READ "${DUETOS_PRIV_ORIGIN_POLICY}" _duetos_pol_hex HEX)
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _duetos_pol_bytes "${_duetos_pol_hex}")
+    set(_duetos_pol_header "${CMAKE_BINARY_DIR}/generated/duetos_priv_origin_policy_blob.h")
+    file(CONFIGURE OUTPUT "${_duetos_pol_header}" CONTENT
+"// Generated from DUETOS_PRIV_ORIGIN_POLICY by the root CMakeLists.txt. Do not edit.
+#pragma once
+namespace duetos::web::priv::image
+{
+inline constexpr duetos::u32 kPolicyBlobBytes = ${_duetos_pol_size};
+inline constexpr duetos::u8 kPolicyBlob[] = {${_duetos_pol_bytes}};
+} // namespace duetos::web::priv::image
+" @ONLY)
+    add_compile_definitions("DUETOS_PRIV_ORIGIN_POLICY_BLOB_HEADER=\"${_duetos_pol_header}\"")
+endif()
+
 # Git short hash + dirty flag baked in at configure time. Surfaced in
 # the About / System Info window via DUETOS_GIT_HASH so a user can
 # match a running build against a commit without booting + checking
@@ -381,19 +470,22 @@ message(STATUS "  KASLR                : ${DUETOS_KASLR}")
 message(STATUS "  KASAN diagnostics    : ${DUETOS_KASAN}")
 message(STATUS "  LTO                  : ${DUETOS_LTO}")
 
-# Experimental direct UEFI loader (boot/uefi/) — Phase A toolchain proof
-# plus Phase B.1 ELF-header validation. Builds a PE32+ EFI Application
-# ("BOOTX64.EFI") that prints its markers and halts without loading kernel
-# segments or handing off. It is wired separately because UEFI requires a
-# different target triple (x86_64-unknown-windows) and a Windows-
-# flavor linker (lld-link); the directory's CMakeLists drives
-# clang/lld-link directly via add_custom_command rather than fight
-# the kernel's freestanding-ELF toolchain file. Phase B replaces
-# efi_main with a real ELF loader + multiboot2-shim handoff.
+# Experimental direct UEFI loader (boot/uefi/) — Phases A, B.1, B.2 and
+# B.3. Builds a PE32+ EFI Application ("BOOTX64.EFI") that loads the
+# kernel's PT_LOAD segments at a 2 MiB-aligned KASLR slide, builds a
+# versioned DuetosBootInfo + synthesized Multiboot2 snapshot, exits Boot
+# Services and jumps to entry_uefi (wiki/kernel/UEFI-Loader.md). It is wired
+# separately because UEFI requires a different target triple
+# (x86_64-unknown-windows) and a Windows-flavor linker (lld-link); the
+# directory's CMakeLists drives clang/lld-link directly via
+# add_custom_command rather than fight the kernel's freestanding-ELF
+# toolchain file.
 #
-# Added BEFORE kernel/ so the kernel's ramfs embed-blob step can
-# depend on ${DUETOS_UEFI_EFI} (cached after this subdirectory is
-# processed) without a forward-reference.
+# The disk installer does NOT embed this loader: it stages a GRUB
+# x86_64-efi image as the ESP's BOOTX64.EFI (kernel/CMakeLists.txt,
+# DUETOS_GRUB_EFI), because GRUB + Multiboot2 is the supported release
+# contract and this loader's smoke (duetos-uefi-smoke) is not yet a required
+# CI gate.
 #
 # aarch64 bring-up tier: everything above (flavor defines, git build
 # info, klog floors) is arch-neutral and shared; everything below is the
@@ -452,9 +544,9 @@ set_tests_properties(duetos-boot-smoke PROPERTIES
 )
 
 # Experimental direct-UEFI loader smoke — runs BOOTX64.EFI under
-# qemu+OVMF and verifies the Phase A banner reaches COM1. Sister
-# of duetos-boot-smoke (which exercises the GRUB+Multiboot2 path);
-# this one exercises only the bounded boot/uefi/ Phase A/B.1 path. The driver
+# qemu+OVMF and verifies the Phase A..B.3 markers and the kernel's
+# entry_uefi handoff marker reach COM1. Sister of duetos-boot-smoke (which
+# exercises the GRUB+Multiboot2 path). The driver
 # exits 2 if qemu / OVMF / BOOTX64.EFI is missing. This experimental test is
 # deliberately optional on developer hosts; it is not the required release
 # boot gate. CTEST's

@@ -44,6 +44,7 @@ atomically.
 /boot/duetos-kernel-b.elf       kernel image, slot B
 /boot/duetos-slot.cfg           slot-state file (≤ 256 bytes, UTF-8, LF)
 /boot/grub/grub.cfg             two menuentries, default per state file
+/boot/grub/grubenv              GRUB env block (1024 B): pending try counter
 ```
 
 The state file is plain text so any tool — including the firmware
@@ -64,7 +65,7 @@ last_healthy=a
 |-------------------|----------------------------------------------------------------------------------------------------------------------|
 | `active`          | Slot the next boot tries first.                                                                                      |
 | `pending`         | Slot just installed; if it boots healthy, becomes the new `active`. `invalid` when no install is in flight.          |
-| `tries_remaining` | Bootloader decrements on each attempt. At 0 without a healthy mark → rollback to `last_healthy`.                     |
+| `tries_remaining` | Attempts left for `pending`. The kernel charges one early in each boot; at 0 GRUB boots `active` and that boot rolls back to `last_healthy`. |
 | `last_healthy`    | Most recent slot that completed a boot and called `BootSlotMarkHealthy`.                                             |
 
 ## State Transitions
@@ -98,27 +99,188 @@ The transition helpers are pure functions over `State`:
 | `BeginInstall(state, target)`   | Set `pending=target`, refill `tries=3`; preserve `last_healthy`.        |
 | `MarkHealthy(state, running)`   | Promote `pending` if it matches `running`; refill `tries`.              |
 | `Rollback(state)`               | Reset `active` to `last_healthy`; clear `pending`.                      |
+| `BeginBootAttempt(state, running)` | Charge one boot attempt (see [Boot-Path Accounting](#boot-path-accounting)). |
 
 The caller is responsible for serialising the new state and
 writing it back to the ESP. The helpers don't touch I/O.
 
 ## In-RAM Current State
 
-`boot_slot` also maintains a single in-RAM `State` value that
-answers the question "which slot is this kernel running from?".
-The bootloader hand-off (cmdline param `slot=` or a multiboot2
-module carrying the on-disk state file) calls `SetCurrentState`
-before any consumer reads it.
+`boot_slot` also keeps an in-RAM `State`. It starts as `Default()`;
+`kernel/core/boot_bringup.cpp` overrides `active` from the `slot=`
+cmdline arg, and the heartbeat's boot-path accounting then replaces it
+with the persisted ESP record reconciled against the running slot. The
+ESP record is authoritative: the in-RAM copy is never persisted without
+loading the record first (the shell's `bootslot install / rollback /
+force-fail` transition the loaded record too).
+
+The same cmdline parse latches the **running slot**
+(`boot_slot::BootRunningSlot()`, one atomic byte), kept apart from the
+record's `active`: while an install is pending they differ. The
+heartbeat's accounting, `update commit` and `slotinfo` all read it, so
+the cmdline is parsed once.
 
 | Reader                                | Purpose                                                          |
 |---------------------------------------|------------------------------------------------------------------|
 | `slotinfo` shell command              | One-screen status read.                                          |
-| Watchdog hook (`MarkHealthyNow`)      | Promote `pending` once boot completes.                           |
+| `updater::ResolveCurrentStateForEsp`  | Fallback when the ESP has no state file (fresh / dev volume).    |
 | Installer "safe to flip?" check       | Refuses to start an install while a slot is still `pending`.     |
 
-`MarkHealthyNow` is the convenience that does
-`MarkHealthy(CurrentState(), CurrentState().active)` and writes
-the result back into the in-RAM state.
+## Boot-Path Accounting
+
+Two calls in `kernel/fs/updater.cpp` run every boot, both through
+`kernel/diag/heartbeat.cpp`:
+
+1. **`UpdaterBeginBootAttempt`** — as soon as storage is mounted:
+   `BootBringupDevices` calls `core::BootSlotChargeEarly()` right
+   after the FAT32 probe. That is before the security state, the
+   registry, the desktop and the heartbeat thread, so a pending kernel
+   that panics or hangs later in boot has already spent a try. The
+   heartbeat only finishes a charge the boot thread could not complete:
+   a busy volume, or a persist failure, which it retries by
+   re-persisting the charged record and never by charging again. Boot
+   before storage (PCI, GPU, USB, audio, the storage drivers themselves)
+   is counted by GRUB instead; see "GRUB-side try counter" below. The
+   step loads `/boot/duetos-slot.cfg`, resolves the running slot and
+   applies `BeginBootAttemptWithLoaderTries`, which is
+   `BeginBootAttempt`:
+   - booted `pending` with tries left: `tries_remaining - 1`;
+   - booted the other slot while an install is pending (GRUB fallback
+     after a load failure, a spent budget, or a manual pick):
+     `Rollback` when tries <= 1, else `tries_remaining - 1`;
+   - otherwise unchanged;
+
+   followed by a fold of GRUB's `duetos_tries` from
+   `/boot/grub/grubenv`: the tries become min(that result, GRUB's
+   count). A GRUB count of 0 seen by a kernel running the other known
+   slot rolls the install back.
+   The record is persisted when it changed, or when
+   `/boot/grub/grub.cfg` differs from what the record generates
+   (`installer::BootSlotGrubCfgCurrent`). The second case covers a crash
+   between the state-file commit and the grub.cfg regenerate. Once the
+   budget hits 0, GRUB stops selecting the pending slot.
+2. **`UpdaterConfirmBootHealthy`** — after the first heartbeat delay
+   (the boot path reached steady state). Re-loads the record and applies
+   `MarkHealthy(record, running)`: a healthy pending boot is promoted
+   with its `pending_epoch` and a full budget; a steady-state boot
+   refreshes `last_healthy`. Always persisted.
+
+**GRUB-side try counter.** The kernel can only charge once the ESP is
+mounted, so GRUB counts attempts too, in `/boot/grub/grubenv` (the
+1024-byte GRUB environment block, `duetos_tries=N`). While an install is
+pending with tries left, the generated `grub.cfg`:
+
+- sets the static `default` to the **active** slot, captures the device
+  grub.cfg was read from (`set duetos_env="(${root})/boot/grub/grubenv"`)
+  and runs `load_env -f "${duetos_env}" duetos_tries`; only a value of
+  1..budget (budget = `min(tries_remaining, kGrubEnvTriesMax)`, 3)
+  switches `default` to the pending slot. Anything else, including no or
+  an unreadable grubenv, boots the active slot (fail safe: that boot's
+  charge re-persists the counter, and the pending slot boots next);
+- sets the static `fallback` to the legacy entry only (`"2"`); the
+  counter branch that grants the pending slot a try sets it to the
+  active slot, then legacy. If the active entry fails inside GRUB (no
+  kernel file, bad ELF) with no try granted, GRUB therefore boots the
+  legacy entry, never the pending slot uncharged: the pending slot boots
+  at most budget times. With no install in flight the static fallback
+  is legacy too: the other slot then holds either the image a rollback
+  rejected or the one a promotion superseded (below `installed_epoch`),
+  the record cannot tell which, and the kernel would treat that boot as
+  an unknown running slot (nothing charged or confirmed);
+- in the pending entry only, before `multiboot2`, decrements the value
+  with one `if` per step (GRUB script has no arithmetic; ascending order
+  so exactly one fires) and `save_env -f "${duetos_env}"`s it. Both
+  commands name the same file: the entry's `set root` / `search` cannot
+  move the save onto another device.
+
+**One source of truth.** The record stays authoritative. grubenv is a
+mirror: `installer::PersistSlotStateWithRoot` rewrites it, after
+`grub.cfg` and under the same `SystemFileWriteScope`, on every
+slot-state persist: set to the budget on install, cleared on confirm or
+rollback, and re-synced after each charge. Every crash window of that
+record → grub.cfg → grubenv sequence boots safely: a pending grub.cfg
+with the old, counter-free grubenv boots the active slot (above), and
+after a confirm or rollback the boot reconcile
+(`BootSlotGrubCfgCurrent`) also rewrites a stale grubenv whenever the
+record has no live counter. The host test drives each window.
+
+That fallback costs a try the pending slot never used: the active boot
+in the window is charged against the install (the fold charges any
+reaching-storage boot while an install is pending). This is the safe
+direction (the install ends early, it never boots extra times). With a
+budget of 1 a boot in that window ends the install without the pending
+slot being tried; the update has to be staged again.
+
+**Design limit: an externally damaged grubenv.** If grubenv is deleted or
+corrupted by something other than the persist path while an install is
+pending, GRUB reads no counter and boots the active slot; that boot's
+charge rewrites grubenv from the record's `tries_remaining`, which never
+saw the pre-storage deaths GRUB had counted. The rebuilt counter can
+therefore grant up to budget−1 extra pending boots. grubenv carries no
+MAC (GRUB rewrites it), so this cannot be closed without a loader-side
+integrity check.
+
+GRUB may only lower it
+between persists, and the charge folds that lower count back in with
+min(), so a boot both counters saw is charged once and a pre-storage
+death GRUB counted shows up in the record at the next boot that reaches
+storage. grubenv is rewritten by GRUB, so it cannot carry the kernel MAC
+that `grub.cfg` is due to get: its only authority is the try budget. It
+only picks between the two slots the record names, and the fold only
+lowers, so a forged value can end an install early but never select a
+slot outside the record or extend its budget.
+
+GRUB's `save_env` works only on a plain disk (no LVM/RAID), a
+non-checksumming filesystem and firmware (BIOS/EFI) disk access, and
+rewrites the existing file in place without resizing it (GRUB manual,
+"Environment block"; `grub-core/commands/loadenv.c`). The DuetOS ESP is
+plain-GPT FAT; GRUB accepts several disjoint extents, so the file does
+not need to be contiguous. The installer stages GRUB as the ESP's
+`/EFI/BOOT/BOOTX64.EFI` (see "Installer Integration"), so this runs on
+every UEFI-installed disk. Runtime proof with the real GRUB:
+`tools/test/bootslot-grubenv-smoke.sh` (the counter) and
+`tools/test/installer-uefi-boot-smoke.sh` (install, reboot from the disk).
+
+**No ESP selected.** The kernel charges only the ESP the system-volume
+selection picked (`installer::FindBootSlotVolume` →
+`fat32::Fat32EspVolume`). With none picked, the heartbeat asks
+`installer::BootSlotLayoutPresent` whether any FAT32 volume still carries
+`/boot/duetos-slot.cfg`. No: a dev / ISO boot, state in RAM, done. Yes
+(selection ambiguous, no match, a legacy ESP without the record at
+migration, a late device not yet re-selected): one WARN plus the
+`fs.boot_slot_esp_unselected` probe, the record is left untouched and the
+attempt is neither charged nor confirmed; the heartbeat retries each beat
+and the next boot starts over.
+
+**Running slot.** The running slot is the cmdline `slot=`, accepted only
+when it names the record's `active` or `pending` slot. Otherwise it is
+unknown. A boot without `slot=` (the legacy entry, or a hand-edited
+one) or with an unexpected slot charges nothing and confirms or
+promotes nothing (`UpdateStatus::RunningSlotUnknown`, WARN when an
+install is pending). The kernel cannot measure which image it is: no
+multiboot2 tag names the loaded file, both slot kernels sit on the same
+ESP partition, and the image carries no per-build identity. A `slot=`
+edited at the GRUB prompt to name the pending slot is therefore still
+believed (a `// GAP:` in `ResolveRunningSlot`).
+
+Both steps take the FAT32 best-effort lock and retry on the next beat
+if it is contended, so the hung-task watchdog never blocks on the
+filesystem; the confirm step never runs before the attempt was charged.
+With no volume that has the ESP `/boot` layout (dev boots) or a
+read-only ESP, the transition is applied in RAM only; the no-layout
+case is logged once at INFO. A write failure is retried on up to three
+beats (WARN each), then given up. Host test: `tests/host/test_w2k_boot_slot_accounting.cpp`
+(epoch survives a healthy boot, pending promotion carries its epoch,
+three hung pending boots fall back and roll back).
+
+**Operator commit.** `update commit` (`UpdaterConfirmHealthy(vol,
+BootRunningSlot())`) promotes only the slot this kernel booted. With a
+pending install it succeeds only when running == pending; on the old
+slot it fails `PendingNotRunning` and writes nothing (it used to promote
+the never-booted pending image and advance the anti-rollback epoch to
+it). An unknown running slot fails `RunningSlotUnknown`. Host test:
+`TestCommitRefusesUnbootedPendingSlot` in
+`tests/host/test_updater_wave14.cpp`.
 
 ## Callback-Based Persistence
 
@@ -141,15 +303,23 @@ resolution. `boot_slot` only knows the byte-level format.
 The single FAT32 bridge every persist site shares is
 `installer::PersistSlotState(vol, state)`
 ([`kernel/fs/installer.cpp`](../../kernel/fs/installer.h)): it
-writes the state file through `SaveVia` (same-size in-place
-overwrite, else delete + create — the bounded-write tier), then
+writes the state file through `SaveVia` (staged at
+`duetos-slot.cfg.tmp`, verified, then replaced), then
 **regenerates `/boot/grub/grub.cfg` from the same state** when the
 volume carries a `/boot/grub` directory, and flushes the volume.
-Its callers: the installer at install time, the heartbeat after
-`MarkHealthyNow`, and the `bootslot` shell subcommands.
-`installer::FindBootSlotVolume()` picks the volume that already
-holds the state file (the ESP), falling back to volume 0 on dev
-boots.
+Its callers: the installer at install time, the updater (including
+the heartbeat's boot-path accounting), and the `bootslot` shell
+subcommands.
+`installer::FindBootSlotVolume()` returns the ESP the system-volume
+selection latched from the install record (`fat32::Fat32EspVolume()`,
+see [FAT32](FAT32.md) / `fs/system_volume.h`; a legacy install without
+records is adopted once), so the boot-slot writers and the
+system-reserved gate use the same ESP. The installer writes those
+records (`SystemVolumeRecordInstall`) right after staging the boot
+artifacts; a failed record write fails the install. With no selected,
+writable ESP it returns `nullptr` and slot state stays in RAM;
+`PersistSlotState` likewise skips a volume without `/boot` (INFO once,
+not a write-failure WARN).
 
 ## grub.cfg Generation
 
@@ -160,8 +330,9 @@ the cfg is regenerated on every persist:
 
 ```
 set timeout=3
-set default=1            # entry of pending (install in flight) else active
-set fallback="0 2"       # the other slot, then the legacy entry
+set default=0            # active slot (pending only via the grubenv counter)
+set fallback="2"         # legacy only; the counter branch puts a granted
+                         # pending slot first: default=<pending>, fallback="<active> 2"
 menuentry "DuetOS (slot a)" {        # entry 0
     ... multiboot2 /boot/duetos-kernel-a.elf slot=a
 }
@@ -173,12 +344,15 @@ menuentry "DuetOS (legacy single-kernel, system partition)" {  # entry 2
 }
 ```
 
-`set default` points at `pending` while an install with
-`tries_remaining > 0` is in flight, otherwise `active`. The
-`slot=a` / `slot=b` cmdline arg is parsed at boot
-(`kernel/core/boot_bringup.cpp`) into the in-RAM `CurrentState`,
-so `MarkHealthyNow` promotes the slot the kernel actually booted
-from.
+`set default` is the active slot; while an install with
+`tries_remaining > 0` is in flight, the counter script below switches it
+(and `fallback`) to the pending slot for each try GRUB has left. The
+`slot=a` / `slot=b` cmdline arg tells the boot-path accounting
+which slot the kernel actually booted from, so only that slot is
+charged an attempt or promoted. While an install is pending with tries
+left, the cfg also carries the grubenv try-counter script (top-level
+`load_env` + default override, and the decrement + `save_env` in the
+pending entry); see "GRUB-side try counter" above.
 
 ## Installer Integration
 
@@ -191,6 +365,41 @@ byte-for-byte read-back, then `BeginInstall` + `PersistSlotState`
 with the legacy system-partition kernel as the GRUB fallback
 chain's last resort. A failed stage/validate is non-fatal: the
 state stays `Default()` so GRUB never defaults to an empty slot.
+
+**The install grant.** The Production block write guard refuses writes to
+the protective MBR and GPT primary header of every whole disk, and the disk
+health checker reads any change there as a bootkit. `installer::Install` does
+not lower the policy: it holds a `BlockInstallGrant`
+(drivers/storage/install_grant.h) across `GptInitDisk` only, bound to the
+target block handle and the slot generation the install validated, after
+re-checking that the calling shell line is an admin session on the console
+that owns it (not Remote). While held, only that disk's LBA 0 / 1 writes pass
+the guard; every other disk, every non-boot-sector rule and discards stay
+refused. A write that succeeds under the grant records the hash of the exact
+sector; a health scan inside the grant scope re-baselines a sector only when
+the on-disk hash equals that record, and releasing the grant drops every
+record, so a later out-of-band change is reported. `Fat32Format` sizes each
+FAT per Microsoft fatgen103 for FAT32 (the `TmpVal2 / 2` step,
+`fat32::ComputeFat32SizeSectors`), so mtools accepts the ESP.
+
+**The ESP boot file is GRUB.** `/EFI/BOOT/BOOTX64.EFI` (the firmware's
+removable-media path) is a GRUB x86_64-efi image the kernel build makes
+with `grub-mkimage -O x86_64-efi -p /boot/grub` (`kernel/CMakeLists.txt`,
+`DUETOS_GRUB_EFI`) and embeds as `kBinBootX64EfiBytes`; the installer
+writes it next to the generated `/boot/grub/grub.cfg` and `grubenv`. The
+modules the generated cfg needs are built in (part_gpt, fat, normal,
+configfile, loadenv, test, echo, search*, multiboot2, boot, all_video,
+gfxterm), so GRUB needs no module directory on the ESP. Until 2026-12-12
+the build embedded `boot/uefi/BOOTX64.EFI`, the experimental direct
+loader. Before 2026-12-05 it validated the kernel ELF header and halted;
+from then on it loads `\boot\duetos-kernel.elf` straight from the ESP and
+hands off to the kernel without reading `grub.cfg` or `grubenv`. Either
+way a UEFI-installed disk never reached GRUB or honoured the slot
+selection. `tools/test/bootslot-grubenv-smoke.sh`
+boots that same image under OVMF from an NVMe ESP with the generated
+grub.cfg. `tools/test/installer-uefi-boot-smoke.sh` drives the whole flow
+(install from a GRUB ISO onto a blank NVMe disk, remove the ISO, boot the
+disk); see Known Limits for what still stops it.
 
 ## Boot Self-Test
 
@@ -206,26 +415,44 @@ state stays `Default()` so GRUB never defaults to an empty slot.
    pending-else-active (including the exhausted-tries shape), both
    slot entries carry their `slot=` cmdline, invalid states and
    undersized buffers are refused.
+8. `BeginBootAttempt`: three pending boots spend the budget and GRUB
+   defaults back to `active`; the next active boot rolls back; a
+   steady-state record is untouched.
 
 Any invariant violation panics. Adding a new transition? Add its
 case to the self-test.
 
 ## Known Limits / GAPs
 
-- **GRUB does not decrement `tries_remaining`.** The cfg is a
-  static artifact regenerated at persist time; rollback decisions
-  are made by the kernel (`Rollback`, `bootslot force-fail`) and
-  by GRUB's `set fallback` chain for missing/corrupt slot images.
-  A kernel that loads but hangs before the heartbeat's
-  mark-healthy needs a manual menu pick of the other slot.
-- **`(hd0,gptN)` disk assumption.** The generated cfg assumes the
-  install disk enumerates as GRUB's first disk; multi-disk
-  installs need a search-by-UUID line.
-- **State-file replace is non-atomic when the size changes.**
-  Same-size persists go through `Fat32WriteInPlace`; a size change
-  is delete + create, so a power cut in that window leaves the
-  path absent until the next persist (GRUB then falls back to the
-  generated defaults already in the cfg).
+- **UEFI only; GRUB tooling needed at build time.** The installer stages
+  a GRUB x86_64-efi image; no BIOS core image is installed, so an
+  installed disk boots only under UEFI. A build host without
+  `grub-mkimage` + `/usr/lib/grub/x86_64-efi` embeds no loader: the
+  install then WARNs that the disk will not boot under UEFI.
+- **A shell install does not complete yet (2026-12-12).** In
+  `installer-uefi-boot-smoke.sh` the installer stages the GRUB image
+  (byte-identical to the build's), but: the Production policy's block
+  write guard refuses the protective-MBR write (the operator must run
+  `policy set lab` first); the runtime checker then flags the installer's
+  own GPT write as a bootkit and re-escalates to Production / Deny
+  mid-install, so the system-partition kernel write fails; and
+  `Fat32Format` sizes the FAT without the FAT32 halving step of the
+  Microsoft derivation, so the FAT covers about half the clusters and
+  mtools rejects the volume.
+- **The ESP is 512 MiB.** Two debug-build slot kernels (~80 MiB each) plus
+  GRUB fit with room to grow; the installer refuses disks under
+  `kMinInstallSectors` (~550 MiB: ESP + 34 MiB system + 4 MiB crash dump).
+- **Root hints default to `(hd0,gpt1)` / `(hd0,gpt2)`.** `PersistSlotState`
+  emits them with a `search --no-floppy --file` sentinel fallback
+  (`GrubCfgGenerateWithRoot`); `--fs-uuid` search is used only when a
+  caller supplies the volume UUIDs.
+- **No production caller for signed bundle apply.**
+  `UpdaterApplyBundle` / `UpdaterApplyBundleWithKeyTable` are exercised
+  only by the boot self-test and host tests: the tree carries no release
+  signing key and no provisioning path for update trust anchors (build
+  embed, TPM, ESP file), so an `update apply <path>` command would either
+  always fail `UntrustedKey` or trust a test key. Revisit when release
+  signing keys exist.
 - **Single state file.** No redundancy. A corrupted state file
   forces a manual recovery boot. The bootloader could verify a
   checksum line, but that's a v1 detail.

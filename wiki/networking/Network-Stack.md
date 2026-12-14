@@ -115,7 +115,7 @@ translates Winsock onto the same op table. Defined in
 
 | Op | Name | Purpose |
 |----|------|---------|
-| 1 | `kSockOpCreate` | Create a socket (`AF_INET`) |
+| 1 | `kSockOpCreate` | Create a socket (`AF_INET`, or `AF_INET6` as Win32 23 / Linux 10) |
 | 2 | `kSockOpBind` | Bind to a `sockaddr_in` |
 | 3 | `kSockOpConnect` | Connect to a `sockaddr_in` |
 | 4 | `kSockOpListen` | Listen with a backlog |
@@ -129,6 +129,27 @@ translates Winsock onto the same op table. Defined in
 | 12 | `kSockOpResolveA` | Blocking A-record lookup |
 | 13 | `kSockOpGetLease` | Snapshot the active IPv4 configuration and source (legacy op name) |
 | 14 | `kSockOpPollEvents` | Non-blocking readiness probe (FD_READ / FD_WRITE / FD_ACCEPT / FD_CLOSE), backs the Winsock event surface (`net::SocketPollEvents`) |
+
+**Ownership and lifetime.** The op table hands userland a raw pool index,
+so the index is never trusted on its own. `kSockOpCreate` and
+`kSockOpAccept` stamp the new socket's creation reference as the calling
+process's *native handle* (`SocketSetOwner`). Every other op resolves the
+index through `SocketOwnedPin` (live, native handle owned by the caller's
+PID, operation pin taken in one pool-lock transaction) and returns
+`-EBADF` otherwise; `kSockOpClose` goes through `SocketReleaseOwned`, and
+`kSockOpPollEvents` reports 0 for a socket the caller does not own. A
+process therefore cannot read, inject into, accept on, or close another
+process's socket, a Linux-fd-held socket, or a kernel-owned one (DRSH).
+Linux sockets never get a native handle: their creation reference belongs
+to the `KFile`, `fork` inheritance retains it, and the last `close`
+releases it. Process teardown (`SocketReleaseByOwner`) drops only the
+exiting process's own native-handle reference, so a socket a forked child
+still holds survives its parent's exit. `kSockOpResolveA` starts its query
+with a `DnsQueryReceipt` owned by the caller's PID and reads only that
+receipt's answer; a superseded query is retried (bounded) instead of
+returning another caller's IP. Host tests:
+`tests/host/test_net_socket_ownership_deep.cpp`; source contract:
+`tools/test/test-socket-ownership-dns-receipt-contract.py`.
 
 ## HTTP Client
 
@@ -146,15 +167,26 @@ surfaced to the caller.
 `kernel/net/cookies.cpp` is the per-host cookie jar consumed by the HTTP
 client and browser. It parses `Set-Cookie`, honours expiry / `Max-Age` /
 `Path` / domain matching, and persists to a FAT32 volume when one is
-mounted (`cookies.cpp:730`).
+mounted.
 
-GAPs:
+Domain= scoping and the schemeful same-site test use the full Mozilla Public
+Suffix List (ICANN + PRIVATE sections, wildcard and exception rules, IDN
+labels as punycode), generated into `kernel/net/psl_data.inc` by
+`tools/build/gen-psl.py` (D-S6; MPL-2.0 data, header kept). A Domain=
+attribute must lie inside the request host's registrable domain (same
+eTLD+1, as Chrome and Firefox require), so `Domain=blogspot.com` from
+`x.blogspot.com` and `Domain=amazonaws.com` from `x.s3.amazonaws.com` are
+both refused. At send time a domain cookie only reaches hosts with its
+Domain's registrable domain, which also covers jar-file entries. Tenants of
+a shared suffix are cross-site. Under an exception rule such as
+`!city.kobe.jp`, the exception name is the registrable domain. `__Secure-` /
+`__Host-` prefixes and SameSite are enforced: a plain-HTTP response cannot
+create or overwrite a Secure cookie (D-S4), and the browser passes each
+request's initiator site and top-level-navigation flag (D-S8).
 
-- `cookies.cpp:26` + `cookies.h:14` — no public-suffix list, so eTLD+1
-  enforcement is absent (a site cannot be stopped from setting a cookie
-  for a too-broad domain like `.com` by the PSL, only by the basic
-  domain-match rule).
-- No `__Secure-` / `__Host-` cookie-prefix handling.
+GAP: the PSL is a build-time snapshot (version line in `psl_data.inc`).
+Regenerate with `tools/build/gen-psl.py <public_suffix_list.dat> -o
+kernel/net/psl_data.inc` when it ages.
 
 ## TLS Client
 
@@ -260,7 +292,12 @@ See [Shell Commands](../reference/Shell-Commands.md) for the full list.
   blind cache poisoning now requires guessing ~30 bits instead of zero.
   Concurrent/restartable callers use `DnsQueryReceipt` and the exact-result
   overload: the receipt carries both interface generation and monotonic query
-  transaction, so a later answer can never satisfy an older caller.
+  transaction, so a later answer can never satisfy an older caller. It also
+  carries the owner (a PID, or `kDnsOwnerKernel`), and a superseded receipt
+  reads back `superseded = true` so its caller stops waiting at once.
+  Every caller, including the browser's `ResolveHost` (which re-issues a
+  superseded query at most 3 times inside its 5 s budget), uses the receipt
+  API.
   (Security audit ML-03, CWE-290.)
 - **NTP** places a random cookie in the client transmit timestamp and
   accepts a response only when the server echoes it as the originate
@@ -328,10 +365,44 @@ throughput display.
   NS/NA Neighbor Cache wired into `Ipv6HandleIncoming`, wire IPv6 TCP/UDP
   pseudo-header demux, `[net-ipv6-wire-selftest] PASS`) and HTTP/1.1 chunked
   trailer + redirect/NUL hardening (`kernel/net/http.{h,cpp}`,
-  `shell_network.cpp`, `tests/host/test_net_ipv6_http_wave22.cpp`). SLAAC
-  (RS/RA/PIO), full IPv6 wire TCP TCB state, HTTP/1.1 persistent keep-alive
-  pooling / RFC 7234 response caching, MLD multicast, and IPv6 fragment
-  reassembly remain deferred.
+  `shell_network.cpp`, `tests/host/test_net_ipv6_http_wave22.cpp`). Wave 23 added
+  SLAAC (RS/RA/PIO), native IPv6 TCP TCBs and the HTTP/1.1 keep-alive pool /
+  RFC 7234 cache; the socket layer drives IPv6 wire TCP since w3u-d2 (next
+  bullet). MLD multicast and IPv6 fragment reassembly remain deferred.
+- **Socket addressing and TCB ownership rules (w3u-d2, triage D-BS13..BS20).**
+  UDP: `NetUdpDispatchTo` (stack.cpp) accepts a datagram only when it is
+  addressed to the interface's unicast address, limited broadcast, the
+  subnet's directed broadcast or multicast (anything while the interface has
+  no address, for DHCP). A socket bound to a specific address takes only
+  datagrams sent to that address, and a connected UDP socket takes only
+  datagrams from its peer, on every path (wire IPv4/IPv6, loopback,
+  IPv4-mapped). Local datagram sends (AF_UNIX, 127/8, ::1) larger than
+  `kSocketDgramPayloadCap` (1500) fail with -EMSGSIZE and queue nothing. Wire
+  sends larger than one frame (1472 bytes IPv4, 1452 IPv6) also get
+  -EMSGSIZE, since there is no fragmentation (GAP). IPv6 wire UDP uses an
+  RFC 6724 source address and the NDP neighbour's MAC, or the RA default
+  router's MAC for off-link destinations; with neither it returns
+  -EHOSTUNREACH (GAP: a cache miss sends no Neighbor Solicitation).
+  TCP: a port picked by bind() is the connection's source port. A pure IPv6
+  listener (IPV6_V6ONLY or a native address) holds a `tcp::ListenV6` TCB; a
+  dual-stack `[::]` listener holds an IPv4 TCB plus `Socket::tcb6`, both
+  released on close and closed by `shutdown(SHUT_WR)`. When either half of a
+  dual-stack listener retires with its interface, the whole listener stops
+  listening and the surviving half is released. With an interface up,
+  `listen()` fails (EINVAL) when either wire TCB is refused instead of
+  returning a loopback-only listener. A stream socket that listens, is
+  connected or holds a TCB refuses a further `connect()` / `listen()`, so no
+  TCB is ever overwritten and leaked; `listen()` reports EINVAL as POSIX
+  does, but the bool `SocketConnect{,V6}` result makes `connect()` report
+  ENETDOWN / ECONNREFUSED instead of EISCONN (GAP). `SocketConnectV6` runs
+  `tcp::ConnectV6` for non-loopback peers (GAP: the bound IPv6 address does
+  not pin the source; IPv6 uses the first bound NIC because there is no IPv6
+  route table). Blocking `accept()` on a dual-stack listener with both
+  halves live parks on the IPv4 queue, so an IPv6 child is picked up by the
+  5-tick poll (GAP). DRSH writes are non-blocking, so a zero-window peer is
+  cut off after `kWriteStallMaxTicks`. Tests:
+  `tests/host/test_net_socket_w3u_d2.cpp`,
+  `tests/host/test_security_pentest_hardening.cpp`.
 - **`WSAEventSelect` / `WSAEnumNetworkEvents` /
   `WSAWaitForMultipleEvents` shipped** with a real producer
   side — `kSockOpPollEvents` (op 14 on `SYS_SOCKET_OP = 153`)
@@ -395,6 +466,7 @@ throughput display.
   diagram, retransmit + reassembly + congestion-control internals.
 - [Networking Drivers](../drivers/Networking-Drivers.md)
 - [Live Internet Verification](Live-Internet.md)
+- [SMB2 Client](SMB2-Client.md) - SMB2/3 VFS client: signing, negotiate validation
 - [Win32 PE Subsystem](../subsystems/Win32-PE-Subsystem.md) — `ws2_32`
   end of the stack
 - [Linux Networking Port Opportunities](../advanced/Linux-Networking-Port-Opportunities.md)

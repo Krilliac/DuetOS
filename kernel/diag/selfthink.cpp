@@ -75,14 +75,15 @@ void CopyTag(char* dst, u64 cap, const char* src)
 
 void CausalRecord(CausalKind kind, u16 source_id, u64 value, u64 caller_rip, const char* tag)
 {
-    // Single-writer-per-CPU race is fine: the worst that happens
-    // under SMP contention is two CPUs claim the same slot and
-    // one overwrites the other. The total counter is the source
-    // of truth for "how many events"; the ring is a best-effort
-    // tail. Identical contract to the probe ring.
-    const u64 idx = g_causal_head;
-    ++g_causal_head;
-    ++g_causal_total;
+    // The header promises one fetch_add on the head: each record claims
+    // its own slot, so two CPUs recording at once never share one and
+    // the total never loses an increment (a plain ++ did both). A walker
+    // racing a writer can still read a half-written row — the ring is a
+    // best-effort tail; every tag keeps its NUL at tag[15] because
+    // CopyTag writes at most 15 characters. Same contract as the probe
+    // ring.
+    const u64 idx = __atomic_fetch_add(&g_causal_head, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_causal_total, 1u, __ATOMIC_RELAXED);
 
     CausalEntry& e = g_causal_ring[idx % kCausalRingCap];
     e.tick = ::duetos::time::TickCount();
@@ -99,7 +100,7 @@ u32 CausalRingWalk(bool (*cb)(const CausalEntry& e, void* ctx), void* ctx)
     if (cb == nullptr)
         return 0;
 
-    const u64 head = g_causal_head;
+    const u64 head = __atomic_load_n(&g_causal_head, __ATOMIC_RELAXED);
     const u64 entries = (head < kCausalRingCap) ? head : kCausalRingCap;
     u32 visited = 0;
 
@@ -118,7 +119,7 @@ u32 CausalRingWalk(bool (*cb)(const CausalEntry& e, void* ctx), void* ctx)
 
 u64 CausalRingTotal()
 {
-    return g_causal_total;
+    return __atomic_load_n(&g_causal_total, __ATOMIC_RELAXED);
 }
 
 const SelfPortrait& SelfthinkLatestPortrait()

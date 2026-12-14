@@ -772,46 +772,78 @@ __declspec(dllexport) NTSTATUS __stdcall ZwQueryInformationProcess(HANDLE hProce
     return NtQueryInformationProcess(hProcess, cls, info, len, ret_len);
 }
 
+/* The NT virtual-memory family routes through the same Win32 region
+ * tracker as kernel32_32!VirtualAlloc / VirtualFree / VirtualProtect
+ * (SYS_VIRTUAL_ALLOC 199 / SYS_VIRTUAL_FREE 200 / SYS_VIRTUAL_PROTECT 201),
+ * so reserve/commit, MEM_RELEASE with size 0, MEM_DECOMMIT and the real
+ * previous protection all behave as they do through kernel32_32. */
 __declspec(dllexport) NTSTATUS __stdcall NtAllocateVirtualMemory(HANDLE hProcess, void** BaseAddress, ULONG ZeroBits,
                                                                  SIZE_T* RegionSize, ULONG AllocType, ULONG Protect)
 {
+    /* GAP: PE32 has no foreign-process VM path; every handle acts on the
+     * calling process — revisit when a PE32 debugger workload needs it. */
     (void)hProcess;
     (void)ZeroBits;
-    (void)AllocType;
-    (void)Protect;
-    if (BaseAddress == (void**)0 || RegionSize == (SIZE_T*)0)
+    if (BaseAddress == (void**)0 || RegionSize == (SIZE_T*)0 || *RegionSize == 0)
         return STATUS_INVALID_PARAMETER;
-    SIZE_T sz = (*RegionSize + 4095u) & ~4095u;
-    if (sz == 0)
-        sz = 4096u;
-    int rv = duet_syscall2(28 /* SYS_VMAP */, (ULONG)*BaseAddress, sz);
-    if (rv == 0 || rv == -1)
+    /* NT rounds the range [*BaseAddress, *BaseAddress + *RegionSize) out to
+     * whole pages, so an unaligned hint's in-page offset adds to the size. */
+    const ULONG offset = (ULONG)*BaseAddress & 4095u;
+    if (*RegionSize > ~(SIZE_T)0 - offset - 4095u)
+        return STATUS_INVALID_PARAMETER; /* size rounded past 4 GiB */
+    const SIZE_T sz = (*RegionSize + offset + 4095u) & ~(SIZE_T)4095u;
+    int rv = duet_syscall4(199 /* SYS_VIRTUAL_ALLOC */, sz, AllocType, Protect, (ULONG)*BaseAddress - offset);
+    if (rv == 0)
         return STATUS_NO_MEMORY;
     *BaseAddress = (void*)(ULONG)rv;
     *RegionSize = sz;
     return STATUS_SUCCESS;
 }
 
+/* On success NT writes the page-rounded range back to the caller. A size
+ * of 0 stays 0: the tracker syscalls do not report a region's extent.
+ * Returns 0 when the rounded size would pass 4 GiB. */
+static int NtVmRoundRange(void** BaseAddress, SIZE_T* RegionSize)
+{
+    const ULONG offset = (ULONG)*BaseAddress & 4095u;
+    if (*RegionSize != 0)
+    {
+        if (*RegionSize > ~(SIZE_T)0 - offset - 4095u)
+            return 0;
+        *RegionSize = (*RegionSize + offset + 4095u) & ~(SIZE_T)4095u;
+    }
+    *BaseAddress = (void*)((ULONG)*BaseAddress - offset);
+    return 1;
+}
+
 __declspec(dllexport) NTSTATUS __stdcall NtFreeVirtualMemory(HANDLE hProcess, void** BaseAddress, SIZE_T* RegionSize,
                                                              ULONG FreeType)
 {
-    (void)hProcess;
-    (void)FreeType;
+    (void)hProcess; /* GAP: see NtAllocateVirtualMemory */
     if (BaseAddress == (void**)0 || RegionSize == (SIZE_T*)0)
         return STATUS_INVALID_PARAMETER;
-    duet_syscall2(29 /* SYS_VUNMAP */, (ULONG)*BaseAddress, *RegionSize);
+    int rv = duet_syscall3(200 /* SYS_VIRTUAL_FREE */, (ULONG)*BaseAddress, *RegionSize, FreeType);
+    if (rv == 0)
+        return STATUS_INVALID_PARAMETER;
+    /* GAP: MEM_RELEASE with size 0 leaves *RegionSize at 0 instead of the
+     * released region's size — revisit when SYS_VIRTUAL_FREE reports it. */
+    (void)NtVmRoundRange(BaseAddress, RegionSize);
     return STATUS_SUCCESS;
 }
 
 __declspec(dllexport) NTSTATUS __stdcall NtProtectVirtualMemory(HANDLE hProcess, void** BaseAddress, SIZE_T* RegionSize,
                                                                 ULONG NewProtect, ULONG* OldProtect)
 {
-    (void)hProcess;
-    (void)BaseAddress;
-    (void)RegionSize;
-    (void)NewProtect;
+    (void)hProcess; /* GAP: see NtAllocateVirtualMemory */
+    if (BaseAddress == (void**)0 || RegionSize == (SIZE_T*)0)
+        return STATUS_INVALID_PARAMETER;
+    ULONG old = 0;
+    int rv = duet_syscall4(201 /* SYS_VIRTUAL_PROTECT */, (ULONG)*BaseAddress, *RegionSize, NewProtect, (ULONG)&old);
+    if (rv == 0)
+        return STATUS_INVALID_PARAMETER;
     if (OldProtect != (ULONG*)0)
-        *OldProtect = 0x04u; /* PAGE_READWRITE */
+        *OldProtect = old;
+    (void)NtVmRoundRange(BaseAddress, RegionSize);
     return STATUS_SUCCESS;
 }
 

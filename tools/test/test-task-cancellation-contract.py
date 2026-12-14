@@ -258,13 +258,20 @@ class TaskCancellationContractTests(unittest.TestCase):
             with self.subTest(runtime=name):
                 reject_pattern(source, r"\bSchedExit\s*\(", f"{name} bypasses cooperative cancellation")
 
-        for symbol in ("NtDoTerminateThread", "NtDoTerminateProcess"):
-            translated_exit = function_body(self.translate_cpp, rf"i64\s+{symbol}")
-            require_pattern(
-                translated_exit,
-                r"return\s+::duetos::subsystems::linux::LinuxExit\s*\(",
-                f"{symbol} no longer returns through the cooperative runtime boundary",
-            )
+        thread_exit = function_body(self.translate_cpp, r"i64\s+NtDoTerminateThread")
+        require_pattern(
+            thread_exit,
+            r"return\s+::duetos::subsystems::linux::LinuxExit\s*\(",
+            "NtDoTerminateThread no longer returns through the cooperative runtime boundary",
+        )
+        # NtTerminateProcess(self) publishes cooperative exit requests for the
+        # whole process (own request, then SchedKillByProcess) and returns.
+        process_exit = function_body(self.translate_cpp, r"i64\s+NtDoTerminateProcess")
+        require_pattern(
+            process_exit,
+            r"\bsched::SchedRequestCurrentExit\s*\([^;]*;\s*\(void\)\s*sched::SchedKillByProcess\s*\([^;]*;\s*return\b",
+            "NtDoTerminateProcess no longer returns through the cooperative runtime boundary",
+        )
 
     def test_timed_sequence_cancellable_wait_is_one_scheduler_transaction(self) -> None:
         require_pattern(
@@ -354,7 +361,7 @@ class TaskCancellationContractTests(unittest.TestCase):
         flag = function_body(self.sched_cpp, r"void\s+FlagCurrentForKill")
         current = re.search(r"\bTask\s*\*\s*self\s*=\s*CurrentTask\s*\(\s*\)", flag)
         publish = re.search(r"\bPublishKillIntent\s*\(\s*self\s*,\s*reason\s*,\s*exit_code\s*\)", flag)
-        resched = re.search(r"\bNeedResched\s*\(\s*\)\s*=\s*true", flag)
+        resched = re.search(r"\bSetNeedResched\s*\(\s*\)", flag)
         self.assertIsNotNone(current, "kill publication does not use the boot-safe current-task accessor")
         self.assertIsNotNone(publish, "intent helper bypassed")
         self.assertIsNotNone(resched, "accepted current kill does not request reschedule")

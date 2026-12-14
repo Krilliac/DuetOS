@@ -312,8 +312,10 @@ McfgRecord McfgEntry(u32 idx);
 /// segment group 0. Returns 0 if no MCFG table or segment-0 entry was
 /// present — callers fall back to legacy port-IO config access in that case.
 ///
-/// The region runs from `McfgAddress()` to
-/// `McfgAddress() + (McfgEndBus() - McfgStartBus() + 1) * 0x100000`;
+/// The address is bus 0's config space even when `McfgStartBus()` is
+/// higher (PCI Firmware spec MCFG): the populated region runs from
+/// `McfgAddress() + McfgStartBus() * 0x100000` to
+/// `McfgAddress() + (McfgEndBus() + 1) * 0x100000`;
 /// each bus covers 1 MiB, each device 32 KiB, each function 4 KiB.
 u64 McfgAddress();
 

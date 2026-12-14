@@ -38,6 +38,7 @@
 
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
+#include "mm/user_pte_walk.h"
 
 #include "acpi/acpi.h"
 #include "arch/x86_64/cpu.h"
@@ -547,60 +548,49 @@ u64* ActivePml4()
     return static_cast<u64*>(PhysToVirt(cr3 & kAddrMask));
 }
 
-// Page-table walk helper: returns true iff the 4 KiB page containing
-// `virt` is present AND user-accessible in the ACTIVE address space.
-// If `need_writable` is true, the page must also carry the Writable
-// bit — used by CopyToUser so a read-only user page fails the pre-
-// walk cleanly instead of partially writing the first N bytes and
-// then faulting on byte N+1 (the fault-fixup would recover the
-// kernel, but any bytes already stored into user memory stay).
-// Missing intermediate tables (PDPT / PD / PT not allocated) are
-// treated as "not mapped" — identical result to a PTE with Present=0.
-bool PagePresentAndUser(u64* pml4, u64 virt, bool need_writable)
+// Kernel instance of the uwalk::UserRangeAccessible platform contract
+// (mm/user_pte_walk.h). The prewalk reads the ACTIVE tables, so a syscall
+// on behalf of process X validates against X's mappings, never another
+// process's. It takes no lock: each page is walked inside one IRQ-masked
+// window, which holds off the confirmed TLB shootdown that every
+// page-table-frame free in address_space.cpp waits on (see the header for
+// the full lifetime argument). Entries are read once each with a relaxed
+// atomic load so a concurrent prune cannot be observed half-way.
+struct ActiveUserTables
 {
-    u64* pte = WalkToPte(pml4, virt, /*create=*/false);
-    if (pte == nullptr)
+    static bool MaskIrqs()
     {
-        return false;
+        constexpr u64 kRflagsIf = 1ULL << 9;
+        const bool was_on = (arch::ReadRflags() & kRflagsIf) != 0;
+        arch::Cli();
+        return was_on;
     }
-    u64 need = kPagePresent | kPageUser;
-    if (need_writable)
-    {
-        need |= kPageWritable;
-    }
-    return (*pte & need) == need;
-}
 
-// Walks every 4 KiB page covered by [addr, addr+len) in the ACTIVE
-// PML4 and returns true only if all of them are present with the
-// user bit set (and, when `need_writable` is true, also writable).
-// The "active PML4" anchor is what makes per-process isolation
-// work: a syscall handler running on behalf of process X reads X's
-// tables, so it cannot accidentally validate a pointer against
-// process Y's mappings.
-//
-// Per-process tables now exist (Commit: per-process PML4) so an
-// unmap from another CPU's task COULD race a copy in-flight on
-// this CPU — but no AP runs user code today, so the window is
-// still empty in practice. Revisit when SMP scheduler join lands
-// alongside a __copy_user_fault_fixup table in the trap dispatcher.
-bool IsUserRangeAccessible(u64 addr, u64 len, bool need_writable)
-{
-    if (len == 0)
+    static void RestoreIrqs(bool was_on)
     {
-        return true;
-    }
-    u64* pml4 = ActivePml4();
-    const u64 start = addr & ~kPageMask;
-    const u64 end = (addr + len - 1) & ~kPageMask;
-    for (u64 p = start; p <= end; p += kPageSize)
-    {
-        if (!PagePresentAndUser(pml4, p, need_writable))
+        if (was_on)
         {
-            return false;
+            arch::Sti();
         }
     }
-    return true;
+
+    static const u64* ActiveRoot() { return ActivePml4(); }
+
+    static const u64* Table(u64 phys) { return static_cast<const u64*>(PhysToVirt(phys)); }
+
+    static u64 LoadEntry(const u64* slot) { return __atomic_load_n(slot, __ATOMIC_RELAXED); }
+};
+
+// True only if every 4 KiB page covered by [addr, addr+len) is present
+// with the user bit set (and, when `need_writable` is true, writable) in
+// the active tables. The writable check lets CopyToUser fail a read-only
+// destination cleanly instead of storing a prefix and faulting part-way;
+// the asm copy's fault-fixup remains the safety net for a page that
+// vanishes between this walk and the copy.
+bool IsUserRangeAccessible(u64 addr, u64 len, bool need_writable)
+{
+    ActiveUserTables tables;
+    return uwalk::UserRangeAccessible(tables, addr, len, need_writable);
 }
 
 } // namespace
@@ -982,6 +972,19 @@ void KernelTlbReclaimBarrier(uptr virt, u64 len)
         PanicPaging("KernelTlbReclaimBarrier: CPU limit exceeds target array", limit);
     }
 
+    // Invalidate the range on THIS CPU too, under the same pin as the peer
+    // snapshot. The caller's UnmapPage invalidated whichever CPU it happened
+    // to run on, and a preemptible caller (ReaperMain -> FreeKernelStack)
+    // can migrate between its unmap loop and this barrier. Skipping `self`
+    // on the assumption that the unmap already flushed it left the barrier
+    // CPU holding stale translations to frames about to be freed and
+    // 0xDE-poisoned: the reaper later read a reused slot's canary through
+    // one and panicked with 0xdededededededede. With the local flush here,
+    // every CPU (self + every ready peer) is flushed after the PTE clear,
+    // whatever CPU the unmap ran on.
+    KernelTlbRange range{.start = virt, .end = virt + len};
+    InvalidateKernelTlbRange(&range);
+
     u32 target_ids[acpi::kMaxCpus] = {};
     u32 target_count = 0;
     for (u32 id = 0; id < limit; ++id)
@@ -1010,7 +1013,6 @@ void KernelTlbReclaimBarrier(uptr virt, u64 len)
         PanicPaging("KernelTlbReclaimBarrier: ready peer with interrupts disabled", self_id);
     }
 
-    KernelTlbRange range{.start = virt, .end = virt + len};
     for (u32 target_index = 0; target_index < target_count; ++target_index)
     {
         const u32 id = target_ids[target_index];

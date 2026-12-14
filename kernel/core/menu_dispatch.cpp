@@ -507,10 +507,18 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
         duetos::core::LoginLock();
         break;
     case 43: // LOG OUT
+    {
         SerialWrite("[ui] menu fire logout\n");
         duetos::core::SessionRestoreSave();
-        duetos::core::LoginReopen();
+        // Desktop logout rule (LoginDesktopLogout): only a local-console
+        // session, only the one checked; a refusal is shown, nothing ends.
+        // GUI gate, never the stored (possibly stale Tty) mode.
+        const char* refusal =
+            duetos::core::DesktopLogoutRefusalText(duetos::core::LoginDesktopLogout(duetos::core::LoginMode::Gui));
+        if (refusal != nullptr)
+            duetos::drivers::video::NotifyShowKind(refusal, duetos::drivers::video::NotifyKind::Warning);
         break;
+    }
     // System shortcuts (50..59).
     case 50: // SCREENSHOT
         SerialWrite("[ui] menu fire screenshot\n");
@@ -555,7 +563,7 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
              // app's own-registered window via its handle accessor.
              // Admin-gated to prevent non-admin KASLR / kernel-memory leaks.
     {
-        if (!duetos::core::AuthIsAdmin())
+        if (!duetos::core::AuthLocalConsoleIsAdmin())
         {
             duetos::drivers::video::NotifyShowKind("debugger requires admin",
                                                    duetos::drivers::video::NotifyKind::Warning);

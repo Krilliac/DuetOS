@@ -259,9 +259,18 @@ class NetProtocolStateSyncContractTests(unittest.TestCase):
         for token in ("bool closing", "u64 generation", "u64 active_calls"):
             self.assertIn(token, binding.group("body"))
 
-        dispatch = function_body(self.stack, "NetUdpDispatch")
+        # NetUdpDispatch (the no-destination entry point) fills in the
+        # interface's own address and forwards; NetUdpDispatchTo owns the
+        # demux: the socket pool runs before the kernel binding callout, and
+        # neither entry point holds g_udp_lock across a handler.
+        wrapper = function_body(self.stack, "NetUdpDispatch")
+        self.assertIn("NetUdpDispatchTo(", wrapper)
+        self.assertNotIn("SpinLockAcquire(g_udp_lock)", wrapper)
+        self.assertNotIn("snapshot.handler", wrapper)
+        dispatch = function_body(self.stack, "NetUdpDispatchTo")
         ordered(dispatch, "SocketUdpDispatch", "UdpBindingAcquire", "snapshot.handler", "UdpBindingRelease")
         self.assertNotIn("SpinLockAcquire(g_udp_lock)", dispatch)
+        self.assertIn("NetUdpDispatchTo(", function_body(self.stack, "Ipv4HandleIncoming"))
 
         drain = function_body(self.stack, "UdpBindingUnbindExact")
         ordered(

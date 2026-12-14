@@ -1,4 +1,5 @@
 #include "syscall/service_control_ingress.h"
+#include "time/timekeeper.h"
 
 #if !defined(DUETOS_HOST_TEST)
 #include "arch/x86_64/traps.h"
@@ -24,6 +25,22 @@ static_assert(DUET_SERVICE_CONTROL_PHASE_FAILED == static_cast<u8>(ServiceTransi
 static_assert(DUET_SERVICE_CONTROL_PHASE_GENERATION_EXHAUSTED ==
               static_cast<u8>(ServiceTransitionPhase::GenerationExhausted));
 static_assert(DUET_SERVICE_CONTROL_PHASE_STOPPING == static_cast<u8>(ServiceTransitionPhase::Stopping));
+static_assert(DUET_SERVICE_CONTROL_READINESS_NOT_READY == static_cast<u8>(ServiceReadiness::NotReady));
+static_assert(DUET_SERVICE_CONTROL_READINESS_DORMANT == static_cast<u8>(ServiceReadiness::Dormant));
+static_assert(DUET_SERVICE_CONTROL_READINESS_READY == static_cast<u8>(ServiceReadiness::Ready));
+static_assert(DUET_SERVICE_READINESS_REASON_NONE == static_cast<u8>(ServiceReadinessReason::None));
+static_assert(DUET_SERVICE_READINESS_REASON_AWAITING_DECLARATION ==
+              static_cast<u8>(ServiceReadinessReason::AwaitingDeclaration));
+static_assert(DUET_SERVICE_READINESS_REASON_INSTANCE_ENDED == static_cast<u8>(ServiceReadinessReason::InstanceEnded));
+static_assert(DUET_SERVICE_READINESS_REASON_SERVING == static_cast<u8>(ServiceReadinessReason::Serving));
+static_assert(DUET_SERVICE_READINESS_REASON_DORMANT_INGRESS_UNAVAILABLE ==
+              static_cast<u8>(ServiceReadinessReason::IngressUnavailable));
+static_assert(DUET_SERVICE_READINESS_REASON_DORMANT_NO_DEVICE == static_cast<u8>(ServiceReadinessReason::NoDevice));
+static_assert(DUET_SERVICE_READINESS_REASON_DORMANT_ON_DEMAND == static_cast<u8>(ServiceReadinessReason::OnDemand));
+static_assert(DUET_SERVICE_READINESS_REASON_DORMANT_OPTIONAL_DEPENDENCY_UNMET ==
+              static_cast<u8>(ServiceReadinessReason::OptionalDependencyUnmet));
+static_assert(DUET_SERVICE_READINESS_REASON_DORMANT_OPTIONAL_DEPENDENCY_UNMET == kServiceReadinessReasonLast,
+              "public readiness-reason mirror must cover every kernel reason");
 
 #if defined(DUETOS_HOST_TEST)
 class StateGuard
@@ -173,6 +190,10 @@ AbiStatus MapLifecycleStatus(ServiceLifecycleStatus status)
         return DUET_SERVICE_CONTROL_STATUS_BUSY;
     case ServiceLifecycleStatus::CorruptState:
         return DUET_SERVICE_CONTROL_STATUS_CORRUPT_STATE;
+    case ServiceLifecycleStatus::ReadinessRejected:
+        // The declaration conflicts with the recorded readiness (Ready ->
+        // Dormant) or names a reason outside the declared class.
+        return DUET_SERVICE_CONTROL_STATUS_REPLAY_REJECTED;
     case ServiceLifecycleStatus::AlreadyInitialized:
     case ServiceLifecycleStatus::TransitionRejected:
         return DUET_SERVICE_CONTROL_STATUS_INTERNAL_ERROR;
@@ -249,17 +270,47 @@ AbiStatus MapPlatformStatus(ServiceControlPlatformStatusV1 status)
 
 bool RequestBaseIsCanonical(const duet_service_control_request_v1& request)
 {
-    return request.struct_size == sizeof(request) && request.flags == 0 && request.reserved[0] == 0;
+    return request.struct_size == sizeof(request) && request.flags == 0;
 }
 
 bool RequestOperationIsKnown(u16 operation)
 {
-    return operation >= DUET_SERVICE_CONTROL_OP_DESCRIBE_SELF && operation <= DUET_SERVICE_CONTROL_OP_EXIT_ACK;
+    return operation >= DUET_SERVICE_CONTROL_OP_DESCRIBE_SELF && operation <= DUET_SERVICE_CONTROL_OP_MARK_DORMANT;
+}
+
+// Self-service operations act only on the caller's own kernel-derived service
+// row; every other known operation needs kCapServiceControl. Exhaustive over
+// the public operation set so a new operation must be classified here.
+bool OperationRequiresServiceControlCap(u16 operation)
+{
+    switch (static_cast<duet_service_control_operation>(operation))
+    {
+    case DUET_SERVICE_CONTROL_OP_DESCRIBE_SELF:
+    case DUET_SERVICE_CONTROL_OP_MARK_READY:
+    case DUET_SERVICE_CONTROL_OP_MARK_DORMANT:
+        return false;
+    case DUET_SERVICE_CONTROL_OP_ENUMERATE:
+    case DUET_SERVICE_CONTROL_OP_ACTIVATE:
+    case DUET_SERVICE_CONTROL_OP_STOP:
+    case DUET_SERVICE_CONTROL_OP_RESTAGE:
+    case DUET_SERVICE_CONTROL_OP_EXIT_DEQUEUE:
+    case DUET_SERVICE_CONTROL_OP_EXIT_ACK:
+        return true;
+    }
+    return true;
+}
+
+bool DormantReasonIsDeclarable(u64 raw)
+{
+    return ServiceReadinessReasonIsKnown(raw) &&
+           ServiceReadinessReasonClass(static_cast<ServiceReadinessReason>(raw)) == ServiceReadiness::Dormant;
 }
 
 bool RequestShapeIsCanonical(const duet_service_control_request_v1& request)
 {
     const ProcessKey process = RequestProcess(request);
+    if (request.operation != DUET_SERVICE_CONTROL_OP_MARK_DORMANT && request.readiness_reason != 0)
+        return false;
     switch (request.operation)
     {
     case DUET_SERVICE_CONTROL_OP_DESCRIBE_SELF:
@@ -289,6 +340,10 @@ bool RequestShapeIsCanonical(const duet_service_control_request_v1& request)
         return request.service_index == 0 && request.broker_epoch != 0 && request.service_identity != 0 &&
                request.transition_generation != 0 && ProcessKeyIsValid(process) && request.operation_token != 0 &&
                request.event_sequence != 0;
+    case DUET_SERVICE_CONTROL_OP_MARK_DORMANT:
+        return request.service_index == 0 && request.broker_epoch != 0 && request.service_identity != 0 &&
+               request.transition_generation != 0 && ProcessKeyIsValid(process) && request.operation_token == 0 &&
+               request.event_sequence == 0 && DormantReasonIsDeclarable(request.readiness_reason);
     default:
         return false;
     }
@@ -387,12 +442,24 @@ void FillServiceResult(const RuntimeView& runtime, const ServiceRowView& service
                        duet_service_control_result_v1* result)
 {
     result->flags |= DUET_SERVICE_CONTROL_RESULT_HAS_SERVICE;
-    if (service.snapshot.ready)
+    const ServiceReadinessState readiness = service.snapshot.readiness;
+    switch (readiness.readiness)
+    {
+    case ServiceReadiness::NotReady:
+        break;
+    case ServiceReadiness::Dormant:
+        result->flags |= DUET_SERVICE_CONTROL_RESULT_SERVICE_DORMANT;
+        break;
+    case ServiceReadiness::Ready:
         result->flags |= DUET_SERVICE_CONTROL_RESULT_SERVICE_READY;
+        break;
+    }
     result->service_index = service.index;
     result->service_count = runtime.broker.service_count;
     result->phase = static_cast<u8>(service.snapshot.phase);
-    result->ready = service.snapshot.ready ? 1 : 0;
+    result->ready = ServiceReadinessAdmitsClients(readiness.readiness) ? 1 : 0;
+    result->readiness = static_cast<u8>(readiness.readiness);
+    result->readiness_reason = static_cast<u8>(readiness.reason);
     result->broker_epoch = runtime.broker.broker_epoch;
     result->service_identity = service.snapshot.service_identity;
     result->transition_generation = service.snapshot.transition_generation;
@@ -471,6 +538,22 @@ AbiStatus MarkCallerReady(const RuntimeView& runtime, const ServiceRowView& serv
 
     const AbiStatus refreshed = RefreshServiceResult(runtime, service.snapshot.service_identity, result);
     return refreshed == DUET_SERVICE_CONTROL_STATUS_OK ? DUET_SERVICE_CONTROL_STATUS_OK : refreshed;
+}
+
+AbiStatus MarkCallerDormant(const RuntimeView& runtime, const ServiceRowView& service, ServiceReadinessReason reason,
+                            duet_service_control_result_v1* result)
+{
+    const ServiceLifecycleInstanceToken instance{
+        ServiceLifecycleStartTicket{
+            runtime.broker.broker_epoch,
+            ServiceStartTicket{service.snapshot.service_identity, service.snapshot.transition_generation}},
+        service.snapshot.instance,
+    };
+    const ServiceLifecycleStatus marked =
+        ServiceLifecycleBrokerMarkDormant(runtime.authority.lifecycle, instance, reason, duetos::time::MonotonicNs());
+    if (marked != ServiceLifecycleStatus::Ok)
+        return MapLifecycleStatus(marked);
+    return RefreshServiceResult(runtime, service.snapshot.service_identity, result);
 }
 
 AbiStatus ValidateExitEvent(const RuntimeView& runtime, const ServiceControlPlatformExitEventV1& event)
@@ -562,7 +645,7 @@ ServiceControlIngressStatus ServiceControlIngressExecute(ServiceControlIngressSt
         return ServiceControlIngressStatus::Ok;
     }
 
-    const bool supervisor_operation = request_copy.operation >= DUET_SERVICE_CONTROL_OP_ENUMERATE;
+    const bool supervisor_operation = OperationRequiresServiceControlCap(request_copy.operation);
     if (supervisor_operation && !CapSetHas(caller->capabilities, kCapServiceControl))
     {
         SetStatus(result, DUET_SERVICE_CONTROL_STATUS_ACCESS_DENIED);
@@ -578,7 +661,8 @@ ServiceControlIngressStatus ServiceControlIngressExecute(ServiceControlIngressSt
     }
 
     if (request_copy.operation == DUET_SERVICE_CONTROL_OP_DESCRIBE_SELF ||
-        request_copy.operation == DUET_SERVICE_CONTROL_OP_MARK_READY)
+        request_copy.operation == DUET_SERVICE_CONTROL_OP_MARK_READY ||
+        request_copy.operation == DUET_SERVICE_CONTROL_OP_MARK_DORMANT)
     {
         ServiceRowView service{};
         const AbiStatus resolved = FindCallerService(runtime, caller->process, &service);
@@ -596,6 +680,14 @@ ServiceControlIngressStatus ServiceControlIngressExecute(ServiceControlIngressSt
         if (!RequestMatchesService(request_copy, runtime, service, true))
         {
             SetStatus(result, DUET_SERVICE_CONTROL_STATUS_STALE);
+            return ServiceControlIngressStatus::Ok;
+        }
+        if (request_copy.operation == DUET_SERVICE_CONTROL_OP_MARK_DORMANT)
+        {
+            // Shape validation already proved the raw value is a Dormant-class
+            // reason, so this cast cannot name an undefined enumerator.
+            const auto reason = static_cast<ServiceReadinessReason>(request_copy.readiness_reason);
+            SetStatus(result, MarkCallerDormant(runtime, service, reason, result));
             return ServiceControlIngressStatus::Ok;
         }
         SetStatus(result, MarkCallerReady(runtime, service, result));

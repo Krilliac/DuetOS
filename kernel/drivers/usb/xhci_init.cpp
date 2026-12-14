@@ -3,9 +3,8 @@
  *
  * Sibling TU. Houses everything that orchestrates the boot path:
  *
- *   internal::TryReadEvent      — non-blocking event-ring single-step
  *   internal::XhciBindMsix      — MSI-X probe + IMAN.IE arming
- *   internal::HidPollEntry      — per-controller event-ring drain task
+ *   internal::HidPollEntry      — per-controller event-ring consumer task
  *   internal::InitOne           — per-controller bring-up megafunction
  *   XhciInit                    — public, walks every PCI xHCI controller
  *   XhciShutdown                — public, halts every live controller
@@ -30,6 +29,9 @@
 #include "sched/sched.h"
 #include "drivers/input/hid_gamepad.h"
 #include "drivers/pci/pci.h"
+#include "drivers/usb/btusb.h"
+#include "drivers/usb/cdc_ecm.h"
+#include "drivers/usb/rndis.h"
 #include "drivers/usb/usb.h"
 #include "drivers/usb/xhci_internal.h"
 
@@ -48,25 +50,6 @@ namespace
 inline volatile u8* OpBase(const HostControllerInfo& h, u8 caplen)
 {
     return static_cast<volatile u8*>(h.mmio_virt) + caplen;
-}
-
-
-// Non-blocking single-step of the event ring. If a valid TRB is
-// present under the current consumer cycle, copy it out + advance.
-// Returns false if the ring is empty.
-bool TryReadEvent(Runtime& rt, Trb* out)
-{
-    XhciSpinLockGuard evt_guard(rt.evt_lock);
-    if (rt.evt_ring == nullptr || rt.evt_slots == 0 || rt.evt_idx >= rt.evt_slots)
-        return false;
-    const Trb& e = rt.evt_ring[rt.evt_idx];
-    const bool valid = (e.control & 1u) == (rt.evt_cycle & 1u);
-    if (!valid)
-        return false;
-    if (out != nullptr)
-        *out = e;
-    AdvanceEventRing(rt);
-    return true;
 }
 
 
@@ -105,7 +88,8 @@ bool XhciBindMsix(Runtime& rt, const HostControllerInfo& h, u32 ctrlr_idx, u8* o
 // must land in its own injector. `residual` is the untransferred
 // byte count from the Transfer Event; actual length is
 // `requested - residual` per xHCI completion-code semantics.
-void HidRouteCompletion(Runtime& rt, DeviceState& dev, HidEndpoint& ep, u32 completion_code, u32 residual)
+// Caller holds HidConsumerClaim(dev) (see HidRouteCompletion).
+void HidRouteCompletionClaimed(Runtime& rt, DeviceState& dev, HidEndpoint& ep, u32 completion_code, u32 residual)
 {
     // Only inject and re-arm on normal data transfer completions (Success or
     // Short Packet). Error completion codes (Stall, USB Transaction Error,
@@ -116,7 +100,7 @@ void HidRouteCompletion(Runtime& rt, DeviceState& dev, HidEndpoint& ep, u32 comp
         ep.outstanding_phys = 0;
         return;
     }
-    if (XhciIsDeviceGone(dev) || XhciIsControllerGone(rt))
+    if (XhciIsControllerGone(rt))
     {
         ep.outstanding_phys = 0;
         return;
@@ -184,6 +168,22 @@ void HidRouteCompletion(Runtime& rt, DeviceState& dev, HidEndpoint& ep, u32 comp
     }
 }
 
+// `device_gen` is the record's generation read when the completion was
+// claimed. The whole hand-off runs under HidConsumerClaim:
+// XhciPortDetach's TeardownDeviceState drains that claim before it frees
+// the HID ring and report-buffer pages, so the report read and the TRB
+// re-queue can never land in a recycled frame. A failed claim (the record
+// is being torn down, or now belongs to a newer incarnation) drops the
+// completion without touching the endpoint.
+void HidRouteCompletion(Runtime& rt, DeviceState& dev, HidEndpoint& ep, u32 device_gen, u32 completion_code,
+                        u32 residual)
+{
+    if (!HidConsumerClaim(dev, device_gen))
+        return;
+    HidRouteCompletionClaimed(rt, dev, ep, completion_code, residual);
+    HidConsumerRelease(dev);
+}
+
 void WakeHidPollTask(Runtime& rt)
 {
     if (&rt >= g_poll_rt && &rt < g_poll_rt + kMaxControllers)
@@ -191,6 +191,57 @@ void WakeHidPollTask(Runtime& rt)
         const u32 idx = u32(&rt - g_poll_rt);
         duetos::sched::WaitQueueWakeOne(&g_poll_args[idx].wait);
     }
+}
+
+// EventRingPopRouted claim for the poll task: a Transfer Event whose
+// TRB is the outstanding interrupt-IN TRB of a live HID endpoint on
+// this controller. A composite device has several live interrupt-IN
+// endpoints behind one slot, so the match is per-endpoint — matching
+// on the device alone would deliver a gamepad's report to the keyboard
+// injector. Runs under evt_lock. The endpoint state it reads
+// (ready / outstanding_phys) is written by the poll task and bring-up,
+// and also by XhciPortDetach on the hotplug thread with plain stores
+// that are not ordered against this loop. Detach publishes `gone`
+// (release) before clearing those fields and this loop checks `gone`
+// (acquire) first, so the only window is a claim that reads the
+// pre-detach values; HidRouteCompletion then fails HidConsumerClaim
+// (gone / generation re-checked under hid_busy) and drops the report.
+// The claim records the generation it matched so a record torn down and
+// re-allocated in between is not mistaken for the claimed one.
+struct HidClaim
+{
+    u32 ctrlr_idx;
+    DeviceState* dev;
+    HidEndpoint* ep;
+    u32 device_gen;
+};
+
+bool ClaimHidCompletion(const Trb& e, void* raw)
+{
+    if (((e.control >> 10) & 0x3F) != kTrbTypeTransferEvent)
+        return false;
+    auto* claim = static_cast<HidClaim*>(raw);
+    const u64 ptr = (u64(e.param_hi) << 32) | u64(e.param_lo);
+    for (u32 i = 0; i < kMaxDevicesTotal; ++i)
+    {
+        DeviceState& dev = g_devices[i];
+        // Generation first: a teardown advances it before it clears anything.
+        const u32 device_gen = __atomic_load_n(&dev.device_gen, __ATOMIC_ACQUIRE);
+        if (!__atomic_load_n(&dev.in_use, __ATOMIC_ACQUIRE) || XhciIsDeviceGone(dev) ||
+            dev.ctrlr_idx != claim->ctrlr_idx)
+            continue;
+        for (u32 ei = 0; ei < dev.hid_ep_count; ++ei)
+        {
+            HidEndpoint& ep = dev.hid_eps[ei];
+            if (!ep.ready || ep.outstanding_phys == 0 || ep.outstanding_phys != ptr)
+                continue;
+            claim->dev = &dev;
+            claim->ep = &ep;
+            claim->device_gen = device_gen;
+            return true;
+        }
+    }
+    return false;
 }
 
 void HidPollEntry(void* raw)
@@ -212,39 +263,22 @@ void HidPollEntry(void* raw)
     {
         if (XhciIsControllerGone(rt) || XhciCheckControllerGone(rt, "hid-poll"))
             break;
-        // Drain every event currently available, then sleep.
-        Trb e{};
-        while (TryReadEvent(rt, &e))
+        // Drain every event currently available, then sleep. HID
+        // interrupt-IN completions are claimed and routed here; every
+        // other Transfer Event and every Command Completion is parked
+        // in the side cache for its waiter (a runtime Configure
+        // Endpoint / Disable Slot spinning in WaitCmdCompletion, a bulk
+        // poller, a control transfer).
+        for (;;)
         {
-            const u32 type = (e.control >> 10) & 0x3F;
-            if (type != kTrbTypeTransferEvent)
-                continue;
-            const u64 ptr = (u64(e.param_hi) << 32) | u64(e.param_lo);
-            const u32 completion_code = (e.status >> 24) & 0xFF;
-            const u32 residual = e.status & 0x00FFFFFF;
-            // Find which HID ENDPOINT this TRB belongs to. A composite
-            // device has several live interrupt-IN endpoints behind
-            // one slot, so the match is per-endpoint — matching on the
-            // device alone would deliver a gamepad's report to the
-            // keyboard injector.
-            bool consumed_by_hid = false;
-            for (u32 i = 0; i < kMaxDevicesTotal && !consumed_by_hid; ++i)
-            {
-                DeviceState& dev = g_devices[i];
-                if (!__atomic_load_n(&dev.in_use, __ATOMIC_ACQUIRE) || XhciIsDeviceGone(dev))
-                    continue;
-                for (u32 ei = 0; ei < dev.hid_ep_count; ++ei)
-                {
-                    HidEndpoint& ep = dev.hid_eps[ei];
-                    if (!ep.ready || ep.outstanding_phys == 0 || ep.outstanding_phys != ptr)
-                        continue;
-                    consumed_by_hid = true;
-                    HidRouteCompletion(rt, dev, ep, completion_code, residual);
-                    break;
-                }
-            }
-            if (!consumed_by_hid)
-                TrbEventCacheStash(ptr, completion_code, residual, /*trb_len=*/0);
+            Trb e{};
+            HidClaim claim{ctrlr_idx, nullptr, nullptr, 0u};
+            const EventRouteResult r = EventRingPopRouted(rt, ClaimHidCompletion, &claim, &e);
+            if (r == EventRouteResult::Empty)
+                break;
+            if (r == EventRouteResult::Claimed)
+                HidRouteCompletion(rt, *claim.dev, *claim.ep, claim.device_gen, (e.status >> 24) & 0xFF,
+                                   e.status & 0x00FFFFFF);
         }
         // Recover any HID interrupt-IN Transfer Event (keyboard, mouse, or
         // gamepad) that a concurrent EP0 control transfer (e.g. HID SET_REPORT
@@ -256,6 +290,7 @@ void HidPollEntry(void* raw)
             if (XhciIsControllerGone(rt))
                 break;
             DeviceState& dev = g_devices[i];
+            const u32 device_gen = __atomic_load_n(&dev.device_gen, __ATOMIC_ACQUIRE);
             if (!__atomic_load_n(&dev.in_use, __ATOMIC_ACQUIRE) || XhciIsDeviceGone(dev) || dev.ctrlr_idx != ctrlr_idx)
                 continue;
             for (u32 ei = 0; ei < dev.hid_ep_count; ++ei)
@@ -268,7 +303,7 @@ void HidPollEntry(void* raw)
                 u32 len_unused = 0;
                 if (!TrbEventCacheTake(ep.outstanding_phys, &code, &residual, &len_unused))
                     continue;
-                HidRouteCompletion(rt, dev, ep, code, residual);
+                HidRouteCompletion(rt, dev, ep, device_gen, code, residual);
             }
         }
         if (have_msix)
@@ -279,8 +314,8 @@ void HidPollEntry(void* raw)
             // wakes are fine — the drain-loop above handles them.
             //
             // Re-check the event ring once under Cli: if an event
-            // arrived between the above `while (TryReadEvent)`
-            // returning false and our Cli, the handler's WakeOne
+            // arrived between the drain loop above finding the
+            // ring empty and our Cli, the handler's WakeOne
             // fired into an unparked task, and we skip the
             // deschedule entirely. If something's there we fall
             // through to the next iteration, Sti-free (the
@@ -927,15 +962,19 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
             g_poll_rt[idx_any] = rt;
     }
 
-    // Spawn the per-controller HID polling task if any device
-    // came up. The Runtime struct lives in our stack frame here;
-    // copy it into file-scope storage so the task's entry point
-    // has a stable pointer past this function's return. We also
-    // try to bind MSI-X interrupter 0 here so the task can block
-    // on a wait queue the IRQ handler signals instead of polling
-    // at tick cadence — order matters, the task has to see the
-    // final irq_vector when it first runs.
-    if (out.hid_keyboards_bound + out.hid_mice_bound + out.hid_gamepads_bound > 0)
+    // Spawn the per-controller event-ring consumer for EVERY
+    // initialised controller, not only those with a HID device at
+    // boot: bulk / interrupt waiters (USB Ethernet, Bluetooth) only
+    // read the side cache, so a controller without this task would
+    // see their completions only while some control transfer happened
+    // to drain the ring, and a HID device hot-plugged later would
+    // never be serviced. The Runtime struct lives in our stack frame
+    // here; it was copied into file-scope storage above so the task's
+    // entry point has a stable pointer past this function's return.
+    // We also try to bind MSI-X interrupter 0 here so the task can
+    // block on a wait queue the IRQ handler signals instead of
+    // polling at tick cadence — order matters, the task has to see
+    // the final irq_vector when it first runs.
     {
         const u32 idx = u32(&out - g_controllers);
         if (idx < kMaxControllers)
@@ -1068,13 +1107,18 @@ void XhciInit()
     using ::duetos::core::ErrorCode;
     // For each live controller: clear RUN/STOP, wait for HCH=1,
     // write CRCR / DCBAAP / ERSTBA to 0 so the hardware forgets
-    // our ring addresses. The kernel frames behind the rings stay
-    // leaked in v0 (intentional — AllocateFrame can't safely take
-    // back a frame the controller might still DMA to until we've
-    // proven HCH latched; freeing them conservatively is a
-    // follow-up). g_controller_count resets so the next Init
-    // starts with fresh slot indices.
+    // our ring addresses. Per-device pages (contexts, transfer rings,
+    // class buffers) are freed below for a controller that latched
+    // HCH and quarantined for one that did not. GAP: the
+    // controller-wide frames (DCBAA, command ring, event ring + ERST,
+    // scratchpad array) stay leaked across a restart — revisit by
+    // recording them on ControllerInfo at init. g_controller_count
+    // resets so the next Init starts with fresh slot indices.
     bool any_stuck = false;
+    // Controllers that latched HCH: they no longer touch their device
+    // contexts, rings or buffers, so those pages can go back to the
+    // allocator. Every other controller's pages are quarantined.
+    bool halted[kMaxControllers] = {};
     for (u32 i = 0; i < g_controller_count; ++i)
     {
         ControllerInfo& c = g_controllers[i];
@@ -1129,6 +1173,7 @@ void XhciInit()
             any_stuck = true;
             continue;
         }
+        halted[i] = true;
         // Zero out the ring-pointer registers. New init will
         // repopulate them with fresh frames.
         WriteMmio64(op, kOpDcbaap, 0);
@@ -1151,26 +1196,37 @@ void XhciInit()
     g_controller_count = 0;
     g_init_done = false;
     // Reset the device table so a subsequent XhciInit re-allocates
-    // slots cleanly. Frames behind the rings are leaked until we
-    // teach the allocator to take them back after a full HCH
-    // quiesce — intentional, matches the per-controller leak note above.
+    // slots cleanly. Each live device is retired the way XhciPortDetach
+    // retires one: the class drivers bound to that exact incarnation
+    // close their gates, unbind and release (or quarantine) their buffers,
+    // then TeardownDeviceState frees the record's DMA pages when its
+    // controller halted and quarantines them otherwise.
     // Gamepad devices also release their drivers/input slot here —
     // GamepadConnect at bring-up pairs with this disconnect, so a
     // Shutdown/Restart cycle never leaves the connected mask
     // advertising a pad whose endpoint is gone.
     for (u32 i = 0; i < kMaxDevicesTotal; ++i)
     {
-        if (g_devices[i].in_use)
+        DeviceState& dev = g_devices[i];
+        if (!__atomic_load_n(&dev.in_use, __ATOMIC_ACQUIRE))
         {
-            // Every gamepad endpoint on the device, not just the
-            // first — a composite can register more than one.
-            for (u32 e = 0; e < g_devices[i].hid_ep_count; ++e)
-            {
-                if (g_devices[i].hid_eps[e].is_gamepad)
-                    duetos::drivers::input::GamepadDisconnect(g_devices[i].hid_eps[e].gamepad_slot);
-            }
+            ResetDeviceState(dev, /*keep_gone=*/true);
+            continue;
         }
-        ResetDeviceState(g_devices[i], /*keep_gone=*/true);
+        // Every gamepad endpoint on the device, not just the
+        // first — a composite can register more than one.
+        for (u32 e = 0; e < dev.hid_ep_count && e < kMaxHidInterfacesPerPort; ++e)
+        {
+            if (dev.hid_eps[e].is_gamepad)
+                duetos::drivers::input::GamepadDisconnect(dev.hid_eps[e].gamepad_slot);
+        }
+        const u64 device_token = XhciMakeDeviceToken(i, __atomic_load_n(&dev.device_gen, __ATOMIC_ACQUIRE));
+        const bool dma_released = dev.ctrlr_idx < kMaxControllers && halted[dev.ctrlr_idx];
+        __atomic_store_n(&dev.gone, true, __ATOMIC_RELEASE);
+        (void)CdcEcmDetachDevice(device_token, dma_released);
+        (void)RndisDetachDevice(device_token, dma_released);
+        (void)BtusbDetachDevice(device_token, dma_released);
+        TeardownDeviceState(dev, dma_released, /*keep_gone=*/true);
     }
     g_device_count = 0;
     arch::SerialWrite(any_stuck ? "[xhci] shutdown partial (some controllers wouldn't halt)\n"

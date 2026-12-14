@@ -1517,9 +1517,11 @@ enum SyscallNumber : u64
     //                     success).
     //                     rax = NTSTATUS.
     //   SYS_VM_FREE     — rdi = ProcessHandle, rsi = base_addr,
-    //                     rdx = size, r10 = FreeType (MEM_RELEASE
-    //                     ignored; v0 always releases). rax =
-    //                     NTSTATUS.
+    //                     rdx = size, r10 = FreeType (exactly one
+    //                     of MEM_DECOMMIT / MEM_RELEASE; Win32
+    //                     VirtualAlloc regions follow the tracker's
+    //                     full contract, incl. size-0 release).
+    //                     rax = NTSTATUS.
     //   SYS_VM_PROTECT  — rdi = ProcessHandle, rsi = base_addr,
     //                     rdx = size, r10 = new protect flags,
     //                     r8  = user u32* old protect (out).
@@ -1897,15 +1899,20 @@ enum SyscallNumber : u64
     SYS_DRAIN_USER_APC = 188,
 
     // SYS_PRIORITY_CLASS — get/set the calling process's Win32
-    // priority class. Field stored on Process; the scheduler does
-    // not yet honour it (single-band runqueue), so the value is
-    // recorded for fidelity to GetPriorityClass + SetPriorityClass
-    // contracts. A future MLFQ rebuild reads it on enqueue.
-    //   rdi = u64 op                   // 0 = get, 1 = set
-    //   rsi = u32 new_class            // ignored when op == 0
-    // Returns the current (post-op) priority class on success,
-    // 0 on bad op. Always cap-allowed; affects only the caller's
-    // Process — no cross-process priority knob today.
+    // priority class. Stored on Process; the MLFQ scheduler derives
+    // each task's base band from it (SchedBandForProcess:
+    // REALTIME/HIGH -> High, ABOVE_NORMAL -> AboveNormal,
+    // BELOW_NORMAL/IDLE -> Low, else Normal) and re-bands on change.
+    // A Linux scheduling-policy band set on a task (sched_setscheduler)
+    // takes precedence over the class (SchedBandForTask).
+    //   rdi = u64 op                  // 1 = set, anything else = get
+    //   rsi = u32 new_class            // ignored unless op == 1
+    // Returns the current (post-op) priority class; 0 only when
+    // there is no current process. A set with an unknown class is
+    // ignored. Lowering and NORMAL are unprivileged; raising above
+    // Normal (ABOVE_NORMAL / HIGH / REALTIME) needs kCapSchedPriority,
+    // and a denied raise leaves the class unchanged. Affects only
+    // the caller's Process — no cross-process priority knob today.
     SYS_PRIORITY_CLASS = 189,
 
     // SYS_PROCESS_SPAWN_EX — extended subprocess spawn carrying

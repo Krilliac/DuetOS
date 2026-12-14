@@ -24,18 +24,31 @@
  *   object     FAT32: directory-slot position of the SFN record
  *              (fat32::DirEntry::slot_pos); NTFS: the full 64-bit MFT
  *              reference (record number | sequence number << 48); ext4:
- *              inode number; DuetFS: node id; 0 = none (path-addressed)
+ *              inode number; DuetFS: node id; RamVol: node id
+ *              (fs::RamVolNodeIdOf, as RamVolWrite / RamVolTruncate /
+ *              RamVolNodeAcquire report it); 0 = none (path-addressed; for
+ *              RamVol: unknown, so a note is dropped)
  *   generation FAT32: in-memory slot generation (DirEntry::slot_gen); NTFS:
  *              MFT sequence number; ext4: i_generation; DuetFS: in-memory
  *              node generation (fs/duetfs.h DuetFsNodeGeneration)
  *
  * Page-cache key: dev = backing << 48 | volume, ino = object, gen =
- * generation. Path-addressed backends (RamVol; exFAT, read-only in the Linux
- * ABI) and a FAT32 identity without a slot (synthesized root / legacy
- * payload) key by path. A cache object whose generation moved on is never
- * matched again (retired, never reused): a freed-and-reused FAT32 slot or
- * cluster chain, NTFS MFT record, ext4 inode or DuetFS node cannot see
- * another incarnation's cached bytes.
+ * generation. RamVol keys by its never-reused node id (ino = gen = id, no
+ * name): a rename keeps the cached object (same file), an unlink or a
+ * replacing rename retires it, and a file created later under the same name
+ * gets a new id, so it can never revive the old object or receive its
+ * writeback. Path-addressed backends (exFAT, read-only in the Linux ABI) and
+ * a FAT32 identity without a slot (synthesized root / legacy payload) key by
+ * path. A cache object whose generation moved on is never matched again
+ * (retired, never reused): a freed-and-reused FAT32 slot or cluster chain,
+ * NTFS MFT record, ext4 inode, DuetFS node or RamVol node cannot see another
+ * incarnation's cached bytes.
+ *
+ * RamVol notes must carry the node id the write / truncate itself reached
+ * (RamVolWrite / RamVolTruncate `node_out`, read under the RamVol lock):
+ * resolving the path again after the call could already name a different
+ * file (unlink + create in between) and would copy one file's bytes into
+ * another's cached pages. A RamVol note without a node id is dropped.
  *
  * Header-only, no state. Context: task context (the Note* calls take the
  * page-cache mutex).
@@ -186,18 +199,31 @@ inline mm::PageCacheFileIdentity PageCacheIdentityFor(const BackingFileIdentity&
         id.ino = file.object;
         id.gen = file.generation;
         break;
-    default: // RamVol, exFAT: path-addressed backends
+    case core::Process::kLinuxFdBackingRamVol:
+        // Node id only (never the path): a rename keeps the object. 0
+        // matches no cached object (every mapping holds a real id).
+        id.ino = file.object;
+        id.gen = file.object;
+        break;
+    default: // exFAT: path-addressed backend
         id.name = path;
         break;
     }
     return id;
 }
 
+/// RamVol identities need the node id the operation reached (see the
+/// header comment); without one there is nothing safe to note.
+inline bool PageCacheNoteHasIdentity(const BackingFileIdentity& file)
+{
+    return file.backing != core::Process::kLinuxFdBackingRamVol || file.object != 0;
+}
+
 /// A write(2)-style store of `len` bytes at `offset` reached the file.
 inline void PageCacheNoteBackingWrite(const BackingFileIdentity& file, const char* path, u64 offset, const void* buf,
                                       u64 len)
 {
-    if (buf == nullptr || len == 0 || !PageCacheBackingIsCached(file.backing))
+    if (buf == nullptr || len == 0 || !PageCacheBackingIsCached(file.backing) || !PageCacheNoteHasIdentity(file))
         return;
     mm::PageCacheNoteFileWrite(PageCacheIdentityFor(file, path), offset, buf, len);
 }
@@ -205,7 +231,7 @@ inline void PageCacheNoteBackingWrite(const BackingFileIdentity& file, const cha
 /// The file was truncated (or otherwise resized) to `new_size`.
 inline void PageCacheNoteBackingTruncate(const BackingFileIdentity& file, const char* path, u64 new_size)
 {
-    if (!PageCacheBackingIsCached(file.backing))
+    if (!PageCacheBackingIsCached(file.backing) || !PageCacheNoteHasIdentity(file))
         return;
     mm::PageCacheNoteFileTruncate(PageCacheIdentityFor(file, path), new_size);
 }

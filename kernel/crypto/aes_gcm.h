@@ -39,6 +39,13 @@ namespace duetos::crypto
 inline constexpr u32 kGcmIvBytes = 12;
 inline constexpr u32 kGcmTagBytes = 16;
 
+/// Per-call cap on both the AAD and the plaintext/ciphertext length.
+/// SP 800-38D allows 2^39 - 256 bits of data and 2^64 - 1 bits of AAD;
+/// we cap both at 2^31 bytes because a real TLS record never exceeds
+/// 16 KiB, and because the cap keeps every internal u32 offset far from
+/// the 2^32 wrap.
+inline constexpr u32 kGcmMaxDataBytes = 0x80000000u;
+
 /// Encrypt `pt[0..pt_len)` with `key[0..16)`, producing
 /// `ct[0..pt_len)` and writing the authentication tag to
 /// `tag[0..16)`. AAD is the additional-authenticated-data
@@ -46,9 +53,8 @@ inline constexpr u32 kGcmTagBytes = 16;
 /// for the record-header fields).
 ///
 /// Returns true on success. The only failure modes are
-/// invalid argument pointers and pt_len overflow past the
-/// internal counter (2^39 - 256 bytes per GCM spec; we cap at
-/// 2^31 since a real TLS record never exceeds 16 KiB).
+/// invalid argument pointers and a pt_len or aad_len above
+/// kGcmMaxDataBytes.
 bool AesGcm128Encrypt(const u8 key[kAes128KeyBytes], const u8 iv[kGcmIvBytes], const u8* aad, u32 aad_len, const u8* pt,
                       u32 pt_len, u8* ct, u8 tag[kGcmTagBytes]);
 

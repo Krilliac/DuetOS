@@ -33,6 +33,8 @@
  *   mount_setattr     — modern mount API; static topology
  */
 
+#include "subsystems/linux/io_uring_enter_args.h"
+#include "subsystems/linux/linux_exit_work.h"
 #include "subsystems/linux/signal_deliver.h"
 #include "subsystems/linux/syscall_async_io.h"
 #include "subsystems/linux/syscall_internal.h"
@@ -202,11 +204,14 @@ i32 MemfdAlloc(const char* name, u64 page_count)
         frames[p] = f;
     }
 
+    // The frames are backing capacity only: a fresh memfd is empty (Linux
+    // memfd_create gives st_size 0). Publishing page_count * kPage made
+    // fstat report 4096 and read() return a page of zeros nobody wrote.
     const sync::IrqFlags publish_flags = sync::SpinLockAcquire(g_memfd_lock);
     Memfd& m = g_memfd_pool[slot_idx];
     m.frames = frames;
     m.page_count = static_cast<u32>(page_count);
-    m.size_bytes = page_count * kPage;
+    m.size_bytes = 0;
     sync::SpinLockRelease(g_memfd_lock, publish_flags);
     return slot_idx;
 }
@@ -223,6 +228,61 @@ bool MemfdPagesForSize(u64 size, u32* out_pages)
     const u64 pages = (size == 0) ? 1ull : ((size + kPage - 1) / kPage);
     *out_pages = static_cast<u32>(pages);
     return true;
+}
+
+// memfd_create flag validation, mirroring Linux mm/memfd.c. The syscall
+// argument is an `unsigned int`, so the upper register half is ignored.
+// Unknown bits are -EINVAL (they used to be accepted and fed to the OFD as
+// O_* status flags, so MFD_CLOEXEC read back as O_WRONLY from F_GETFL).
+// The flags DuetOS cannot honour fail the way a kernel without them does,
+// which every caller already handles by retrying without the flag.
+i64 MemfdCreateFlagsError(u64 flags)
+{
+    constexpr u32 kMfdCloexec = 0x1u;
+    constexpr u32 kMfdAllowSealing = 0x2u;
+    constexpr u32 kMfdHugetlb = 0x4u;
+    constexpr u32 kMfdNoexecSeal = 0x8u;
+    constexpr u32 kMfdExec = 0x10u;
+    constexpr u32 kMfdAllFlags = kMfdCloexec | kMfdAllowSealing | kMfdHugetlb | kMfdNoexecSeal | kMfdExec;
+    const u32 f = static_cast<u32>(flags);
+    if ((f & ~kMfdAllFlags) != 0)
+        return kEINVAL;
+    if ((f & kMfdExec) != 0 && (f & kMfdNoexecSeal) != 0)
+        return kEINVAL;
+    // GAP: no hugetlbfs backing (MFD_HUGETLB) — revisit with huge-page memfds.
+    if ((f & kMfdHugetlb) != 0)
+        return kEINVAL;
+    // GAP: no F_SEAL_EXEC / exec-mode tracking (MFD_NOEXEC_SEAL, MFD_EXEC are
+    // Linux 6.3+); fail as a pre-6.3 kernel does — revisit with memfd seals.
+    if ((f & (kMfdNoexecSeal | kMfdExec)) != 0)
+        return kEINVAL;
+    return 0;
+}
+
+// Copy the memfd_create name into `out` (cap `out_cap`, always terminated).
+// Linux accepts up to MFD_NAME_MAX_LEN = NAME_MAX - strlen("memfd:") = 249
+// characters and fails a longer name with -EINVAL. The name is diagnostic
+// only, so a name longer than `out_cap - 1` is truncated, not refused (a
+// 32-byte copy used to fail any name of 32+ characters with -ENAMETOOLONG).
+i64 MemfdCopyUserName(u64 user_name, char* out, u64 out_cap)
+{
+    constexpr u64 kMfdNameMaxLen = 249;
+    if (out == nullptr || out_cap == 0)
+        return kEINVAL;
+    out[0] = '\0';
+    if (user_name == 0)
+        return 0;
+    char full[kMfdNameMaxLen + 1] = {};
+    const auto copy = mm::CopyUserCString(full, sizeof(full), reinterpret_cast<const void*>(user_name));
+    if (copy.status == mm::UserStringCopyStatus::Fault || copy.status == mm::UserStringCopyStatus::BadArgument)
+        return kEFAULT;
+    if (copy.status != mm::UserStringCopyStatus::Ok)
+        return kEINVAL;
+    u64 i = 0;
+    for (; i + 1 < out_cap && full[i] != '\0'; ++i)
+        out[i] = full[i];
+    out[i] = '\0';
+    return 0;
 }
 
 } // namespace
@@ -630,23 +690,19 @@ u64 MemfdUnmapRange(core::Process* p, u64 addr, u64 aligned_len)
 i64 DoMemfdCreate(u64 user_name, u64 flags)
 {
     constexpr u64 kMFD_CLOEXEC = 0x1;
+    // A memfd is always opened read-write; the MFD_* bits are not O_* bits.
+    constexpr u32 kMemfdStatusFlags = 0x2u; // O_RDWR
+    if (const i64 frc = MemfdCreateFlagsError(flags); frc != 0)
+        return frc;
     char name[32] = {};
-    if (user_name != 0)
-    {
-        const auto copy = mm::CopyUserCString(name, sizeof(name), reinterpret_cast<const void*>(user_name));
-        if (copy.status == mm::UserStringCopyStatus::Fault || copy.status == mm::UserStringCopyStatus::BadArgument)
-            return kEFAULT;
-        if (copy.status == mm::UserStringCopyStatus::NoTerminator)
-            return kENAMETOOLONG;
-    }
+    if (const i64 nrc = MemfdCopyUserName(user_name, name, sizeof(name)); nrc != 0)
+        return nrc;
 
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return kEPERM;
-    // Create a 0-byte memfd; ftruncate is what makes it usable.
-    // To keep v0 simple, we skip the 0-byte case and allocate one
-    // page up front. Callers can ftruncate to grow (bounded by
-    // kMemfdMaxPages).
+    // Create an empty (0-byte) memfd with one backing page up front;
+    // ftruncate / write grow it (bounded by kMemfdMaxPages).
     const i32 idx = MemfdAlloc(name, 1);
     if (idx < 0)
         return kENOMEM;
@@ -661,9 +717,9 @@ i64 DoMemfdCreate(u64 user_name, u64 flags)
     core::Process::LinuxFd payload{};
     payload.state = 14;
     payload.first_cluster = static_cast<u32>(idx);
-    payload.size = static_cast<u32>(kPage);
+    payload.size = 0; // the live size is MemfdSize(); a fresh memfd is empty
     core::LinuxFdPrepared prepared{};
-    if (!core::LinuxFdPrepare(&prepared, payload, &kfile_result.value()->base, static_cast<u32>(flags)))
+    if (!core::LinuxFdPrepare(&prepared, payload, &kfile_result.value()->base, kMemfdStatusFlags))
     {
         ipc::KObjectRelease(&kfile_result.value()->base);
         return kENFILE;
@@ -1684,9 +1740,35 @@ bool UringOpCopyTimespec(void*, u64 addr, fs::IoUringTimespec* out)
     return mm::CopyFromUser(out, reinterpret_cast<const void*>(addr), sizeof(*out));
 }
 
+bool UringCopyFromUser(void*, void* dst, u64 user_src, u64 len)
+{
+    return mm::CopyFromUser(dst, reinterpret_cast<const void*>(user_src), len);
+}
+
 u64 UringOpNowTicks(void*)
 {
     return sched::SchedNowTicks();
+}
+
+// Identity token of the descriptor currently at `fd` (0 = not open); fixed
+// files compare it with the token captured at IORING_REGISTER_FILES.
+u64 UringOpFdIdentity(void* ctx, i32 fd)
+{
+    auto* p = static_cast<core::Process*>(ctx);
+    if (p == nullptr || fd < 0 || fd >= 16)
+        return 0;
+    const u32 masked = static_cast<u32>(util::MaskedIndex(static_cast<u64>(fd), 16));
+    core::LinuxFdAcquired acquired{};
+    if (!core::LinuxFdAcquire(p, masked, 0, &acquired))
+        return 0;
+    const u64 token = fs::IoUringFdIdentityToken(acquired.snapshot.generation, acquired.snapshot.state);
+    core::LinuxFdAcquiredRelease(&acquired);
+    return token;
+}
+
+bool UringOpInterrupted(void* ctx)
+{
+    return LinuxWaitInterrupted(static_cast<core::Process*>(ctx));
 }
 
 } // namespace
@@ -1753,10 +1835,29 @@ i64 DoIoUringEnter(u64 fd, u64 to_submit, u64 min_complete, u64 flags, u64 user_
     if (to_submit > 0xFFFFFFFFULL || min_complete > 0xFFFFFFFFULL || flags > 0xFFFFFFFFULL)
         return kEINVAL;
 
+    // IORING_ENTER_EXT_ARG / sigset decoding (pure; tests/host covers it).
+    IoUringEnterArgs args{};
+    const i64 arg_rc = IoUringDecodeEnterArgs(flags, min_complete, user_sig, sigsz, &UringCopyFromUser, nullptr, &args);
+    if (arg_rc != 0)
+        return arg_rc;
+
     const u32 masked_fd = static_cast<u32>(util::MaskedIndex(fd, 16));
     core::LinuxFdAcquired acquired{};
     if (!core::LinuxFdAcquire(p, masked_fd, fs::kLinuxFdStateIoUring, &acquired))
         return kEBADF;
+
+    // The caller's sigmask applies for the duration of the call: a handler
+    // frame delivered meanwhile records the original mask (sigreturn restores
+    // it), otherwise the syscall-exit path puts it back.
+    // GAP: the process-wide mask has one saved-original slot, so a concurrent
+    // rt_sigsuspend / masked wait in a sibling thread makes this call report
+    // -EINTR before it submits anything (the libc retry loop runs again) —
+    // revisit when the Linux layer keeps a per-thread saved sigmask.
+    if (args.have_mask && !LinuxSigsuspendBegin(p, sched::CurrentTaskId(), args.wait_mask))
+    {
+        core::LinuxFdAcquiredRelease(&acquired);
+        return kEINTR;
+    }
 
     const u32 slot_idx = acquired.snapshot.first_cluster;
 
@@ -1773,9 +1874,11 @@ i64 DoIoUringEnter(u64 fd, u64 to_submit, u64 min_complete, u64 flags, u64 user_
     ops.poll_probe = &UringOpPollProbe;
     ops.copy_timespec = &UringOpCopyTimespec;
     ops.now_ticks = &UringOpNowTicks;
+    ops.fd_identity = &UringOpFdIdentity;
+    ops.interrupted = &UringOpInterrupted;
 
     const i64 rc = fs::IoUringEnterRing(p, slot_idx, static_cast<u32>(to_submit), static_cast<u32>(min_complete),
-                                        static_cast<u32>(flags), user_sig, sigsz, ops);
+                                        static_cast<u32>(flags), args.have_ts ? &args.wait_ts : nullptr, ops);
     core::LinuxFdAcquiredRelease(&acquired);
     return rc;
 }

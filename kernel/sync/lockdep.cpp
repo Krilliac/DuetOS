@@ -769,6 +769,9 @@ constexpr LockClass kStB = 0xFD;
 
 } // namespace
 
+// Reads CurrentLockdepSlot() between calls with IRQs on. Safe: the only
+// caller is the boot self-test, which runs before TimerInit / SchedInit,
+// so nothing can preempt or migrate it between those reads.
 void LockdepSelfTest()
 {
     arch::SerialWrite("[sync] lockdep self-test: register / acquire / inversion detection\n");

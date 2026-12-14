@@ -29,12 +29,15 @@
  *   AMD DCN, panel-power-pin) can register a richer hook that uses
  *   the `from` / `to` arguments to walk the spec ladder.
  *
- * The hook returns `true` (commit the recorded state) unconditionally
- * — a controller that's not present today is not a reason to leave
- * the bookkeeper out of sync with the operator's request. When NO
- * backend is wired, the function is a successful no-op and matches
- * the previous "always-commit" behaviour `dpms.cpp` had when the
- * hook was unregistered.
+ * Each backend reports Absent / Applied / Failed. An absent
+ * controller is not a reason to leave the bookkeeper out of sync with
+ * the operator's request, so with NO live backend the hook is a
+ * successful no-op (the "always-commit" behaviour `dpms.cpp` has with
+ * no hook registered). A live controller that refuses or times out the
+ * toggle VETOES the transition (hook returns false, `DpmsSetState`
+ * returns false, `DpmsGet()` keeps the state the screen is really in);
+ * any other backend that already switched is rolled back to the `from`
+ * state, best effort.
  *
  * Context: kernel. The hook itself runs in the calling task's
  * context (typically the shell's, when the operator types `dpms

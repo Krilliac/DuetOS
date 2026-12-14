@@ -27,6 +27,12 @@ namespace duetos::fs::fat32
 
 inline constexpr u32 kMinSectorBytes = 512u;
 inline constexpr u32 kDefaultScratchBytes = 4096u;
+// FAT32 cluster numbers are 28-bit; the top nibble of a FAT entry or a
+// dirent's first cluster is reserved and ignored (Microsoft FAT spec).
+inline constexpr u32 kClusterNumberMask = 0x0FFFFFFFu;
+// Most data clusters a FAT32 volume can have (cluster numbers 2..0x0FFFFFF6;
+// 0x0FFFFFF7 is the bad-cluster mark). Larger counts are not FAT32.
+inline constexpr u64 kMaxDataClusters = 0x0FFFFFF5u;
 
 enum class GeometryStatus : u8
 {
@@ -41,6 +47,7 @@ enum class GeometryStatus : u8
     DataStartOverflow,
     DataStartMismatch,
     TotalSectorsTooSmall,
+    TooManyClusters,
 };
 
 struct Geometry
@@ -54,6 +61,31 @@ struct Geometry
     u32 root_cluster;
     u32 data_start_sector;
 };
+
+/// FAT32 sectors-per-FAT for a volume formatted from scratch, straight from
+/// Microsoft fatgen103 ("FAT Volume Initialization"):
+///
+///   TmpVal1 = DskSize - (ReservedSectors + RootDirSectors)
+///   TmpVal2 = (256 * SecPerClus) + NumFATs
+///   TmpVal2 = TmpVal2 / 2                // FAT32 only: 4-byte FAT entries
+///   FATSz   = (TmpVal1 + (TmpVal2 - 1)) / TmpVal2
+///
+/// FAT32 has no fixed root region (RootDirSectors = 0). Without the halving
+/// step the FAT comes out half the size the cluster count needs and mtools /
+/// Windows reject the volume ("Too few sectors in FAT"). The FAT12/FAT16
+/// formatter formula (no halving) is not implemented in the kernel; this
+/// helper is FAT32-only. Returns 0 on invalid input (zero cluster size or
+/// FAT count, or a disk smaller than the reserved area).
+[[nodiscard]] constexpr u32 ComputeFat32SizeSectors(u64 disk_sectors, u32 reserved_sectors, u32 sectors_per_cluster,
+                                                    u32 num_fats)
+{
+    if (sectors_per_cluster == 0u || num_fats == 0u || disk_sectors <= reserved_sectors)
+        return 0u;
+    const u64 tmp_val_1 = disk_sectors - reserved_sectors; // RootDirSectors = 0
+    const u64 tmp_val_2 = ((256ull * sectors_per_cluster) + num_fats) / 2ull;
+    const u64 fat_size = (tmp_val_1 + (tmp_val_2 - 1ull)) / tmp_val_2;
+    return fat_size > 0xFFFFFFFFull ? 0u : static_cast<u32>(fat_size);
+}
 
 [[nodiscard]] constexpr bool IsPowerOfTwo(u32 v)
 {
@@ -103,6 +135,10 @@ struct Geometry
         return GeometryStatus::DataStartMismatch;
     if (g.total_sectors < g.data_start_sector)
         return GeometryStatus::TotalSectorsTooSmall;
+    // Every cluster number must fit in 28 bits; per-volume tables (e.g. the
+    // mount scan's windows) are sized from this bound.
+    if ((static_cast<u64>(g.total_sectors) - g.data_start_sector) / g.sectors_per_cluster > kMaxDataClusters)
+        return GeometryStatus::TooManyClusters;
 
     return GeometryStatus::Ok;
 }
@@ -174,6 +210,8 @@ template <typename Vol>
         return "DataStartMismatch";
     case GeometryStatus::TotalSectorsTooSmall:
         return "TotalSectorsTooSmall";
+    case GeometryStatus::TooManyClusters:
+        return "TooManyClusters";
     }
     return "Unknown";
 }

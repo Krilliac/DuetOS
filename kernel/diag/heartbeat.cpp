@@ -2,7 +2,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/smp.h"
-#include "drivers/iommu/vtd.h"
+#include "drivers/iommu/iommu.h"
 #include "drivers/storage/ahci.h"
 #include "drivers/storage/nvme.h"
 #include "drivers/usb/xhci.h"
@@ -13,15 +13,19 @@
 #include "fs/boot_slot.h"
 #include "fs/fat32.h" // Fat32BeginBestEffort — the heartbeat must not block on I/O
 #include "fs/installer.h"
+#include "fs/updater.h"
 #include "fs/ramfs.h"
 #include "security/fault_domain.h"
 #include "log/klog.h"
+#include "core/boot_cmdline.h"
 #include "core/panic.h"
+#include "debug/probes.h"
 #include "diag/fault_react.h"
 #include "diag/fma/diagnose.h"
 #include "diag/fma/ereport.h"
 #include "diag/hung_task.h"
 #include "diag/kstat.h"
+#include "diag/perf_profile.h"
 #include "diag/perf_report.h"
 #include "diag/runtime_checker.h"
 
@@ -38,25 +42,107 @@ namespace
 constexpr u64 kHeartbeatTicks = 500;
 constexpr u64 kTimerHz = 100;
 
-// FAT32-backed persistence shim for the boot-slot state file. Called
-// once per boot, right after MarkHealthyNow() flips us to healthy, so
-// the next boot sees `last_healthy` + a refilled `tries_remaining`
-// even after a clean shutdown. Routes through the shared
-// `installer::PersistSlotState` bridge, which replaces the existing
-// state file (the old local Fat32CreateAtPath writer failed whenever
-// the file already existed — i.e. on every installed disk) and
-// regenerates grub.cfg so `set default` follows the promotion.
-// Failures are logged + swallowed: a freshly-formatted disk without
-// an ESP shouldn't brick the heartbeat, and the next clean boot will
-// re-attempt persistence.
-bool PersistBootSlotState(const ::duetos::fs::boot_slot::State& st)
+// A/B boot-slot accounting step, run from the heartbeat thread. Phase 1
+// (`confirm_healthy == false`) charges this boot's attempt against an
+// in-flight install; phase 2 confirms the running slot healthy. Both
+// load the persisted /boot/duetos-slot.cfg first and reconcile it with
+// the slot the bootloader booted (`slot=` on the cmdline), so the
+// anti-rollback epoch and the pending record survive every boot (the
+// in-RAM state is only Default() plus the cmdline slot). Persistence
+// goes through `installer::PersistSlotState`, which also regenerates
+// grub.cfg so `set default` follows the record.
+//
+// Returns true when the step is done (persisted, nothing to persist, or
+// it cannot persist at all: no slot record anywhere, read-only ESP, unknown
+// running slot, or a write error that persisted across
+// kBootSlotPersistAttempts beats), false when it should be retried on the
+// next beat (volume lock contended, a write error with retries left, or a
+// slot record whose ESP the system-volume selection did not pick).
+constexpr u32 kBootSlotPersistAttempts = 3;
+
+// Set once this boot's attempt is charged (or cannot be charged at all);
+// written by BootSlotChargeEarly on the boot thread before the heartbeat
+// thread exists, then owned by the heartbeat thread.
+constinit bool g_boot_attempt_charged = false;
+
+// One boot-slot transition, or a re-persist of the one already computed.
+// PersistSlotState writes the slot record before grub.cfg and the flush, so
+// after a persist failure the ESP may already hold the charged record:
+// re-running UpdaterBeginBootAttempt would reload it and charge another try
+// (three failed beats would burn the whole budget). Instead the computed
+// record is kept in `*retry_state` and only re-persisted, never re-derived.
+// `*retry_pending` is owned by the caller (cleared when it gives up).
+::duetos::fs::updater::UpdateStatus BootSlotTransition(const ::duetos::fs::fat32::Volume* vol,
+                                                       ::duetos::fs::boot_slot::Slot cmdline_slot, bool confirm_healthy,
+                                                       bool* retry_pending, ::duetos::fs::boot_slot::State* retry_state,
+                                                       ::duetos::fs::boot_slot::State* st)
 {
-    const auto* vol = ::duetos::fs::installer::FindBootSlotVolume();
-    if (vol == nullptr)
+    namespace upd = ::duetos::fs::updater;
+    upd::UpdateStatus rc;
+    if (*retry_pending)
     {
-        LogWithValue(LogLevel::Warn, "kheartbeat", "boot-slot persist: no FAT32 vol", 0);
-        return false;
+        *st = *retry_state;
+        rc = upd::UpdaterPersistBootSlotState(vol, *retry_state);
     }
+    else
+    {
+        rc = confirm_healthy ? upd::UpdaterConfirmBootHealthy(vol, cmdline_slot, st)
+                             : upd::UpdaterBeginBootAttempt(vol, cmdline_slot, st);
+    }
+    *retry_pending = rc == upd::UpdateStatus::PersistStateFailed && vol != nullptr;
+    if (*retry_pending)
+        *retry_state = *st;
+    return rc;
+}
+
+// No writable ESP was selected for the boot-slot record. Returns true for a
+// read-only ESP (it cannot persist at all: one WARN, done) and for a dev / ISO
+// boot (no volume carries a slot record: the state lives in RAM, nothing to
+// charge). Returns false -- not charged, not confirmable, retried on the next
+// beat and on the next boot -- when a slot record exists but the system-volume
+// selection did not pick its ESP (ambiguous, no match, a legacy ESP without the
+// record at migration, or a late device not yet re-selected); the record is
+// left untouched. The scan does FAT32 I/O, so it takes the same bounded lock as
+// the persist path: the heartbeat must never block on storage.
+bool BootSlotNoVolumeHandled()
+{
+    const auto* esp = ::duetos::fs::fat32::Fat32EspVolume();
+    if (esp != nullptr && ::duetos::fs::fat32::Fat32VolumeIsReadOnly(esp))
+    {
+        static constinit bool s_read_only_logged = false;
+        if (!s_read_only_logged)
+        {
+            s_read_only_logged = true;
+            Log(LogLevel::Warn, "kheartbeat", "boot-slot: selected ESP is read-only; slot state kept in RAM only");
+        }
+        return true;
+    }
+    if (!::duetos::fs::fat32::Fat32BeginBestEffort(::duetos::fs::fat32::kFat32BestEffortTicks))
+        return false;
+    const bool layout_present = ::duetos::fs::installer::BootSlotLayoutPresent();
+    ::duetos::fs::fat32::Fat32EndBestEffort();
+    if (!layout_present)
+        return true;
+    static constinit bool s_unselected_logged = false;
+    if (!s_unselected_logged)
+    {
+        s_unselected_logged = true;
+        Log(LogLevel::Warn, "kheartbeat",
+            "boot-slot: slot record present but no ESP selected; attempt not charged, record untouched");
+        KBP_PROBE_V(::duetos::debug::ProbeId::kBootSlotEspUnselected, 1);
+    }
+    return false;
+}
+
+bool BootSlotStep(bool confirm_healthy)
+{
+    namespace bs = ::duetos::fs::boot_slot;
+    namespace upd = ::duetos::fs::updater;
+    // The cmdline `slot=` the boot path latched (one parser for the
+    // heartbeat, `update commit` and slotinfo).
+    const bs::Slot cmdline_slot = bs::BootRunningSlot();
+
+    const auto* vol = ::duetos::fs::installer::FindBootSlotVolume();
     // The heartbeat drives HungTaskTick(), so it must never block on the
     // filesystem: an I/O hang here silences the detector whose entire job
     // is to report I/O hangs. That is not hypothetical — on 2026-08-03 a
@@ -65,23 +151,87 @@ bool PersistBootSlotState(const ::duetos::fs::boot_slot::State& st)
     // so a task hung for 459 s produced zero warnings and CI saw only an
     // opaque qemu_timeout.
     //
-    // Take the volume lock with a bound and skip the write if it is
-    // contended. Losing a boot-slot state update is cheap and self-heals
-    // on the next beat; losing the watchdog is not.
-    if (!::duetos::fs::fat32::Fat32BeginBestEffort(::duetos::fs::fat32::kFat32BestEffortTicks))
+    // Take the volume lock with a bound and retry on the next beat if it
+    // is contended. Delaying a boot-slot update is cheap; losing the
+    // watchdog is not.
+    if (vol != nullptr && !::duetos::fs::fat32::Fat32BeginBestEffort(::duetos::fs::fat32::kFat32BestEffortTicks))
     {
-        LogWithValue(LogLevel::Warn, "kheartbeat", "boot-slot persist: volume busy, skipped", 0);
+        LogWithValue(LogLevel::Warn, "kheartbeat", "boot-slot step: volume busy, retry next beat", confirm_healthy);
         return false;
     }
-    const bool persisted = ::duetos::fs::installer::PersistSlotState(vol, st);
-    ::duetos::fs::fat32::Fat32EndBestEffort();
-    if (!persisted)
-    {
-        LogWithValue(LogLevel::Warn, "kheartbeat", "boot-slot persist: write failed", 1);
+    if (vol == nullptr && !BootSlotNoVolumeHandled())
         return false;
+    static constinit bool s_retry_pending = false;
+    static constinit bs::State s_retry_state = {};
+    static constinit u32 s_persist_failures = 0;
+    bs::State st{};
+    const upd::UpdateStatus rc =
+        BootSlotTransition(vol, cmdline_slot, confirm_healthy, &s_retry_pending, &s_retry_state, &st);
+    if (vol != nullptr)
+    {
+        ::duetos::fs::fat32::Fat32EndBestEffort();
     }
-    LogWithString(LogLevel::Info, "kheartbeat", "boot-slot persisted", "path",
-                  ::duetos::fs::boot_slot::kSlotStateFilePath);
+    if (vol == nullptr)
+    {
+        // Dev boot: no volume carries the ESP /boot layout, so the record
+        // lives in RAM only. Expected, so say it once at INFO. A selected
+        // read-only ESP also lands here; BootSlotNoVolumeHandled already
+        // WARNed for it, so stay quiet.
+        static constinit bool s_no_layout_logged = false;
+        const auto* selected_esp = ::duetos::fs::fat32::Fat32EspVolume();
+        const bool read_only_esp = selected_esp != nullptr && ::duetos::fs::fat32::Fat32VolumeIsReadOnly(selected_esp);
+        if (!s_no_layout_logged && !read_only_esp)
+        {
+            s_no_layout_logged = true;
+            Log(LogLevel::Info, "kheartbeat", "boot-slot: no ESP layout; slot state kept in RAM only");
+        }
+        return true;
+    }
+    if (rc == upd::UpdateStatus::PersistStateFailed)
+    {
+        // A real write failure. The next beat re-persists the same record
+        // (BootSlotTransition), a bounded number of times; after giving up,
+        // the next boot's attempt reconciles grub.cfg with the record.
+        ++s_persist_failures;
+        const bool retry = s_persist_failures < kBootSlotPersistAttempts;
+        LogWithValue(LogLevel::Warn, "kheartbeat",
+                     retry ? "boot-slot persist failed, retry next beat: attempt"
+                           : "boot-slot persist failed, giving up: attempts",
+                     s_persist_failures);
+        if (retry)
+            return false;
+        s_persist_failures = 0;
+        s_retry_pending = false;
+        return true;
+    }
+    s_persist_failures = 0;
+    if (rc == upd::UpdateStatus::RunningSlotUnknown)
+    {
+        // No trustworthy slot= (legacy entry, or a slot the record does not
+        // expect): nothing was charged, confirmed or promoted.
+        if (st.pending == bs::Slot::kA || st.pending == bs::Slot::kB)
+            LogWithString(LogLevel::Warn, "kheartbeat",
+                          "boot-slot: running slot unknown; pending slot left unconfirmed", "pending",
+                          bs::Name(st.pending));
+        return true;
+    }
+    if (confirm_healthy)
+    {
+        LogWithString(LogLevel::Info, "kheartbeat", "boot-slot healthy", "active", bs::Name(st.active));
+    }
+    else if (st.pending == bs::Slot::kA || st.pending == bs::Slot::kB)
+    {
+        LogWithValue(LogLevel::Info, "kheartbeat", "boot-slot attempt charged: tries_remaining", st.tries_remaining);
+    }
+    if (rc != upd::UpdateStatus::Ok)
+    {
+        LogWithString(LogLevel::Warn, "kheartbeat", "boot-slot step not persisted", "status",
+                      upd::UpdateStatusName(rc));
+    }
+    else if (confirm_healthy)
+    {
+        LogWithString(LogLevel::Info, "kheartbeat", "boot-slot persisted", "path", bs::kSlotStateFilePath);
+    }
     return true;
 }
 
@@ -216,6 +366,37 @@ u64 ReadFmaDiagnosesTotal(void*)
     return ::duetos::diag::fma::EreportStatsRead().diagnoses_total;
 }
 
+// PMU -> profiler bridge (U20). The callstack profiler's default
+// session (diag/profiler.h) is what the per-beat `[kheartbeat] perf`
+// summary reports, but nothing recorded into it: the only live
+// sampler, the NMI watchdog's PMU overflow, writes the separate
+// perf_profile ring (PerfRecord, NMI-safe, no lock), and the profiler
+// session takes a spinlock, so NMI context cannot feed it directly.
+// Each beat moves the samples taken since the last beat across. The
+// buffer and cursor are touched only by the heartbeat thread.
+constinit u64 g_pmu_bridge_cursor = 0;
+constinit ::duetos::diag::PerfSample g_pmu_bridge_buf[::duetos::diag::profiler::kProfilerMaxSamples] = {};
+
+u32 BridgePmuSamplesToProfiler()
+{
+    namespace prof = ::duetos::diag::profiler;
+    const u32 got =
+        ::duetos::diag::PerfSnapshotSince(&g_pmu_bridge_cursor, g_pmu_bridge_buf, prof::kProfilerMaxSamples);
+    u32 recorded = 0;
+    for (u32 i = 0; i < got; ++i)
+    {
+        // GAP: one frame (the interrupted RIP) and no cpu_id / pid — the
+        // PMU ring records neither a stack nor its CPU; revisit when the
+        // NMI sampler captures a bounded frame-pointer walk per CPU.
+        const u64 frames[1] = {g_pmu_bridge_buf[i].rip};
+        if (prof::ProfilerRecordSample(prof::ProfilerDefaultSession(), 0u, 0u, g_pmu_bridge_buf[i].tick, frames, 1u))
+        {
+            ++recorded;
+        }
+    }
+    return recorded;
+}
+
 // One-shot registration of every heartbeat-observed counter into
 // the kstat registry. Called from the first heartbeat beat — the
 // scheduler / heap / frame-allocator surfaces all exist by then
@@ -293,13 +474,16 @@ void RegisterHeartbeatKstats()
     // yielding, so a long stall just compresses subsequent
     // heartbeats rather than breaking the loop.
     u64 deadline = sched::SchedNowTicks() + kHeartbeatTicks;
-    // A/B-slot watchdog: once we've made it past the FIRST heartbeat
-    // delay, the boot path is provably reaching steady state. Mark
-    // the current slot healthy so the next boot has a fresh
-    // tries_remaining + last_healthy pin, and a botched kernel update
-    // can't run away with the active flag. Idempotent: subsequent
-    // beats are no-ops via the static guard.
+    // A/B-slot accounting. BootSlotChargeEarly normally charged the boot
+    // attempt already, right after storage mounted; this only finishes it
+    // (volume was busy, or a persist failure is being retried by
+    // re-persisting the charged record). Once we've made it past the FIRST
+    // heartbeat delay the boot path is provably reaching steady state, and
+    // the slot is confirmed healthy against the persisted record. The
+    // health confirmation never runs before the attempt was charged.
     static constinit bool s_marked_healthy = false;
+    if (!g_boot_attempt_charged)
+        g_boot_attempt_charged = BootSlotStep(/*confirm_healthy=*/false);
     // Register all heartbeat-observed counters into the kstat
     // registry on the very first beat. One-shot via a static guard;
     // subsequent beats just walk the registry via `/proc/kstat`.
@@ -316,19 +500,16 @@ void RegisterHeartbeatKstats()
             RegisterHeartbeatKstats();
             s_kstat_registered = true;
         }
-        if (!s_marked_healthy)
+        if (!g_boot_attempt_charged)
         {
-            const auto st = ::duetos::fs::boot_slot::MarkHealthyNow();
-            LogWithString(LogLevel::Info, "kheartbeat", "boot-slot healthy", "active",
-                          ::duetos::fs::boot_slot::Name(st.active));
-            // Persist the post-MarkHealthy state to /boot/duetos-slot.cfg
-            // so the next bootloader pass sees a refilled tries_remaining
-            // and the up-to-date last_healthy. Without this, a clean
-            // shutdown of an A/B-deployed kernel loses the healthy mark
-            // and the next boot decrements tries_remaining as if the
-            // previous attempt had failed.
-            PersistBootSlotState(st);
-            s_marked_healthy = true;
+            g_boot_attempt_charged = BootSlotStep(/*confirm_healthy=*/false);
+        }
+        else if (!s_marked_healthy)
+        {
+            // Persist the confirmed record to /boot/duetos-slot.cfg so the
+            // next bootloader pass sees a refilled tries_remaining, the
+            // promoted pending slot and the up-to-date last_healthy.
+            s_marked_healthy = BootSlotStep(/*confirm_healthy=*/true);
         }
 
         const auto sched_stats = sched::SchedStatsRead();
@@ -413,10 +594,11 @@ void RegisterHeartbeatKstats()
         FaultDomainTick();
         LogWithValue(LogLevel::Info, "kheartbeat", "fault_domains_count", FaultDomainCount());
 
-        // Poll the IOMMU for DMA faults a rogue/buggy device raised since
-        // the last beat. Silent when clean; no-op when VT-d isn't enabled.
-        // Bridges the gap until a fault MSI/IRQ handler lands.
-        ::duetos::drivers::iommu::VtdFaultPoll();
+        // Drain IOMMU DMA faults (VT-d fault records the IRQ left plus the
+        // AMD-Vi event log, which has no interrupt yet) into the fault ring
+        // and report them per device. Silent when clean; no-op without an
+        // IOMMU.
+        (void)::duetos::drivers::iommu::IommuFaultPoll();
 
         // Sweep the storage controllers for surprise-removal: a SATA
         // drive or NVMe controller unplugged while idle never raises an
@@ -466,6 +648,10 @@ void RegisterHeartbeatKstats()
         // Userland tooling reads /proc/kstat for typed metrics in
         // parallel with the human-readable klog emissions below.
         ::duetos::fs::RamfsKstatSnapshot();
+        // Feed the profiler session the PMU samples taken since the
+        // last beat; the summary below is silent while it stays empty
+        // (no perfmon, e.g. QEMU TCG).
+        (void)BridgePmuSamplesToProfiler();
         if (::duetos::diag::profiler::ProfilerTotalSamples(::duetos::diag::profiler::ProfilerDefaultSession()) > 0ULL)
         {
             ::duetos::diag::profiler::PerfEmitHeartbeatSummary(::duetos::diag::profiler::ProfilerDefaultSession());
@@ -478,6 +664,19 @@ void RegisterHeartbeatKstats()
 }
 
 } // namespace
+
+void BootSlotChargeEarly()
+{
+    g_boot_attempt_charged = BootSlotStep(/*confirm_healthy=*/false);
+    if (CmdlineMatches(FindBootCmdline(0), "bootslot_crash", "after_charge"))
+        Panic("kheartbeat", "bootslot_crash=after_charge: forced crash after the early boot-attempt charge");
+}
+
+void BootSlotCrashHookBeforeStorage()
+{
+    if (CmdlineMatches(FindBootCmdline(0), "bootslot_crash", "before_storage"))
+        Panic("kheartbeat", "bootslot_crash=before_storage: forced crash before storage mounts");
+}
 
 void StartHeartbeatThread()
 {

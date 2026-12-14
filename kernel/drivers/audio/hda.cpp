@@ -73,7 +73,15 @@ struct DmaBuffer
     PhysAddr phys;
     u64 size;
 };
-inline ::duetos::core::Result<DmaBuffer> AllocDmaCoherent(u64, Zone)
+// The real registry slot type stays incomplete here: the host attach always
+// refuses, so no DmaDevice is ever dereferenced.
+using DmaDevice = ::duetos::mm::DmaDevice;
+inline ::duetos::core::Result<DmaDevice*> DmaDeviceAttach(u16, u8, u8, u8, const char*)
+{
+    return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+}
+inline void DmaDeviceDetach(DmaDevice*) {}
+inline ::duetos::core::Result<DmaBuffer> AllocDmaCoherent(DmaDevice&, u64, Zone)
 {
     return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
 }
@@ -112,6 +120,20 @@ inline u64 MonotonicNs()
 {
     g_host_ns += 1000000ULL;
     return g_host_ns;
+}
+// Same one-read-per-arm / one-read-per-check shape as the kernel's
+// time::SpinDeadline, over the fake clock above.
+struct SpinDeadline
+{
+    u64 deadline_ns;
+};
+inline SpinDeadline SpinDeadlineAfterNs(u64 ns)
+{
+    return SpinDeadline{MonotonicNs() + ns};
+}
+inline bool SpinDeadlineExpired(const SpinDeadline& d)
+{
+    return MonotonicNs() >= d.deadline_ns;
 }
 } // namespace time
 
@@ -614,6 +636,9 @@ struct HdaState
 {
     AudioControllerInfo controller;
     mm::DmaBuffer dma;
+    // DMA identity of `controller` (DP-20). Attached in BringUp before bus
+    // mastering, detached by a complete Teardown. Non-owning registry slot.
+    mm::DmaDevice* dma_device;
     bool live;
     bool use_ici; // sticky: CORB/RIRB stalled, use Immediate Command IF
     u16 corb_wp;
@@ -656,6 +681,7 @@ struct HdaState
     // __atomic builtins and read from task context.
     u8 msi_cap;
     u8 msi_vector;
+    bool msi_intx_was_disabled; // PCI command bit 10 before SetupMsi set it
     u32 intctl_shadow;
     u64 irq_count;
     u64 sd_ioc_count[kHdaPosBufMaxStreams];
@@ -800,10 +826,12 @@ bool SameControllerBdf(const AudioControllerInfo& lhs, const AudioControllerInfo
 u32 IciDispatch(const AudioControllerInfo& a, u32 verb, bool* timed_out)
 {
     *timed_out = false;
-    const u64 idle_deadline = time::MonotonicNs() + kHdaVerbTimeoutNs;
+    // SpinDeadline, not a raw MonotonicNs() deadline: it stays bounded
+    // when no clocksource exists (MonotonicNs() frozen at 0).
+    const time::SpinDeadline idle_deadline = time::SpinDeadlineAfterNs(kHdaVerbTimeoutNs);
     while ((Mmio16(a, kHdaRegIcis) & kHdaIcisIcb) != 0)
     {
-        if (time::MonotonicNs() >= idle_deadline)
+        if (time::SpinDeadlineExpired(idle_deadline))
         {
             *timed_out = true;
             return 0;
@@ -816,7 +844,7 @@ u32 IciDispatch(const AudioControllerInfo& a, u32 verb, bool* timed_out)
     Mmio32Write(a, kHdaRegIcoi, verb);
     Mmio16Write(a, kHdaRegIcis, kHdaIcisIcb);
 
-    const u64 deadline = time::MonotonicNs() + kHdaVerbTimeoutNs;
+    const time::SpinDeadline deadline = time::SpinDeadlineAfterNs(kHdaVerbTimeoutNs);
     for (;;)
     {
         const u16 ics = Mmio16(a, kHdaRegIcis);
@@ -826,7 +854,7 @@ u32 IciDispatch(const AudioControllerInfo& a, u32 verb, bool* timed_out)
             Mmio16Write(a, kHdaRegIcis, kHdaIcisIrv); // ack IRV
             return resp;
         }
-        if (time::MonotonicNs() >= deadline)
+        if (time::SpinDeadlineExpired(deadline))
         {
             *timed_out = true;
             return 0;
@@ -887,7 +915,7 @@ u32 DispatchVerbLocked(const AudioControllerInfo& a, u32 verb, bool* timed_out)
     mm::DmaSyncForDevice(g.dma, kHdaCorbOffset, kHdaCorbBytes);
     Mmio16Write(ctrl, kHdaRegCorbwp, g.corb_wp);
 
-    const u64 deadline = time::MonotonicNs() + kHdaVerbTimeoutNs;
+    const time::SpinDeadline deadline = time::SpinDeadlineAfterNs(kHdaVerbTimeoutNs);
     for (;;)
     {
         const u16 rirb_wp_now = static_cast<u16>(Mmio16(ctrl, kHdaRegRirbwp) & 0xFFu);
@@ -927,7 +955,7 @@ u32 DispatchVerbLocked(const AudioControllerInfo& a, u32 verb, bool* timed_out)
                 return solicited;
             continue; // only unsolicited traffic so far; keep waiting
         }
-        if (time::MonotonicNs() >= deadline)
+        if (time::SpinDeadlineExpired(deadline))
         {
             // One-time, kept (gated) diagnostic — the CORB stall
             // fingerprint a future regression in this area needs.
@@ -1308,11 +1336,11 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
 }
 
 // Busy-wait for `ns` of monotonic time with I/O-port delays (lets an
-// emulator advance its clock).
+// emulator advance its clock). Bounded without a clocksource too.
 void SpinWaitNs(u64 ns)
 {
-    const u64 deadline = time::MonotonicNs() + ns;
-    while (time::MonotonicNs() < deadline)
+    const time::SpinDeadline deadline = time::SpinDeadlineAfterNs(ns);
+    while (!time::SpinDeadlineExpired(deadline))
     {
         arch::Inb(0x80);
         CpuPause();
@@ -1322,12 +1350,12 @@ void SpinWaitNs(u64 ns)
 // Poll `offset` until (value & mask) == want or `timeout_ns` passes.
 bool WaitReg32(const AudioControllerInfo& a, u64 offset, u32 mask, u32 want, u64 timeout_ns)
 {
-    const u64 deadline = time::MonotonicNs() + timeout_ns;
+    const time::SpinDeadline deadline = time::SpinDeadlineAfterNs(timeout_ns);
     for (;;)
     {
         if ((Mmio32(a, offset) & mask) == want)
             return true;
-        if (time::MonotonicNs() >= deadline)
+        if (time::SpinDeadlineExpired(deadline))
             return false;
         arch::Inb(0x80);
         CpuPause();
@@ -1431,6 +1459,7 @@ bool SetupMsi(const AudioControllerInfo& a)
 
     // INTx disable while MSI is active, then MSI enable with one message.
     const u32 cmd_status = pci::PciConfigRead32(addr, 0x04);
+    g.msi_intx_was_disabled = (cmd_status == 0xFFFFFFFFu) || (cmd_status & (1u << 10)) != 0u;
     if (cmd_status != 0xFFFFFFFFu)
         pci::PciConfigWrite32(addr, 0x04, cmd_status | (1u << 10));
     msg_ctrl = static_cast<u16>((msg_ctrl & ~(0x7u << 4)) | 0x1u);
@@ -1445,13 +1474,25 @@ void TeardownMsi(const AudioControllerInfo& a)
 {
     if (g.msi_vector == 0u)
         return;
+    // Silence the source before the vector goes back to the pool: controller
+    // interrupts off (INTCTL), then MSI Enable cleared so the function can no
+    // longer post this vector. Only then is the vector freed, so a later
+    // IrqAllocVector owner never receives a stale HDA message.
     Mmio32Write(a, kHdaRegIntctl, 0);
     const pci::DeviceAddress addr{a.bus, a.device, a.function, 0};
     const u32 hdr = pci::PciConfigRead32(addr, g.msi_cap);
     if (hdr != 0xFFFFFFFFu && (hdr & 0xFFu) == pci::kPciCapMsi)
         pci::PciConfigWrite32(addr, g.msi_cap, hdr & ~(1u << 16));
-    arch::IrqInstall(g.msi_vector, nullptr);
+    // IrqFreeVector clears the slot and waits until no CPU is still inside
+    // HdaIrqHandler (MSI targets the BSP; teardown may run elsewhere), so g.*
+    // may be torn down once it returns.
+    arch::IrqFreeVector(g.msi_vector);
     g.msi_vector = 0u;
+    // Hand INTx back as SetupMsi found it (Write32 at offset 0x04 writes 0 to
+    // the RW1C status half, which leaves it unchanged).
+    const u32 cmd_status = pci::PciConfigRead32(addr, 0x04);
+    if (cmd_status != 0xFFFFFFFFu && !g.msi_intx_was_disabled)
+        pci::PciConfigWrite32(addr, 0x04, (cmd_status & 0x0000FFFFu) & ~(1u << 10));
     g.msi_cap = 0u;
 }
 #endif
@@ -1505,6 +1546,18 @@ void TeardownMsi(const AudioControllerInfo& a)
     if (target.mmio_virt == nullptr)
         return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
 
+    // DP-20: claim the controller's DMA identity BEFORE bus mastering, so an
+    // isolated domain (Strict IOMMU) is in place before the controller can
+    // issue its first DMA. Idempotent per BDF (a re-BringUp after a Teardown
+    // that kept its buffers gets the same slot). A failed attach (domain pool
+    // exhausted, IOMMU flush failure) means the driver must not bind.
+    auto dma_dev = mm::DmaDeviceAttach(0, target.bus, target.device, target.function, "hda");
+    if (!dma_dev.has_value())
+    {
+        KLOG_WARN("drivers/audio/hda", "DMA domain attach failed; controller not brought up");
+        return ::duetos::core::Err{dma_dev.error()};
+    }
+
     // Ensure memory-space decode + PCI Bus Master Enable are set (Teardown clears BME).
     const pci::DeviceAddress pci_addr{target.bus, target.device, target.function, 0};
     const u16 pci_cmd = pci::PciConfigRead16(pci_addr, 0x04);
@@ -1529,8 +1582,8 @@ void TeardownMsi(const AudioControllerInfo& a)
     u16 statests = Mmio16(target, kHdaRegStatests);
     if (statests == 0u)
     {
-        const u64 wake_deadline = time::MonotonicNs() + kHdaStatestsWaitNs;
-        while (time::MonotonicNs() < wake_deadline)
+        const time::SpinDeadline wake_deadline = time::SpinDeadlineAfterNs(kHdaStatestsWaitNs);
+        while (!time::SpinDeadlineExpired(wake_deadline))
         {
             statests = Mmio16(target, kHdaRegStatests);
             if (statests != 0u)
@@ -1541,10 +1594,16 @@ void TeardownMsi(const AudioControllerInfo& a)
     }
     Mmio16Write(target, kHdaRegStatests, statests);
 
-    auto r = mm::AllocDmaCoherent(kHdaScratchBytes, mm::Zone::Dma32);
+    // CORB / RIRB / DMA position buffer: mapped in the controller's domain.
+    auto r = mm::AllocDmaCoherent(*dma_dev.value(), kHdaScratchBytes, mm::Zone::Dma32);
     if (!r.has_value())
+    {
+        // Nothing of ours is in the domain: tear it down (device blocked).
+        mm::DmaDeviceDetach(dma_dev.value());
         return ::duetos::core::Err{r.error()};
+    }
     g.dma = r.value();
+    g.dma_device = dma_dev.value();
     g.live = true;
     JackInvReset();
 
@@ -1862,7 +1921,12 @@ void Teardown()
         return;
     }
 
+    // Unmapped from the domain before the frames are released (leaked if the
+    // unmap fails). Then the domain itself goes: the controller is blocked,
+    // and any BDL / PCM ring a stream layer still holds is unmapped with it
+    // (its later FreeDmaCoherent finds no mapping and just frees).
     mm::FreeDmaCoherent(g.dma);
+    mm::DmaDeviceDetach(g.dma_device);
     g = {};
 }
 
@@ -1879,6 +1943,11 @@ bool IsPosBufEnabled()
 const AudioControllerInfo* ActiveController()
 {
     return g.brought_up ? &g.controller : nullptr;
+}
+
+::duetos::mm::DmaDevice* ControllerDmaDevice()
+{
+    return g.brought_up ? g.dma_device : nullptr;
 }
 
 u32 CodecVendorId(u8 slot)

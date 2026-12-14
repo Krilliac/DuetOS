@@ -72,9 +72,19 @@ using IpiCallFn = void (*)(void* arg);
 /// Returns false when `cpu_id` is out of range or that CPU's
 /// PerCpu has never been allocated (i.e. AP slot that never
 /// brought up).
+///
+/// A `wait == true` call to a peer is never abandoned once queued:
+/// the TLB-shootdown callers must not proceed until the peer has
+/// run `fn`, so they pick targets by `PerCpu::tlb_ipi_ready`. The
+/// call does NOT check `PerCpu::online` (the S3 park request is
+/// deliberately posted to an AP that was just marked offline).
 bool IpiCallOne(u32 cpu_id, IpiCallFn fn, void* arg, bool wait);
 
 /// Call `fn(arg)` on EVERY online CPU including the caller.
+///
+/// A peer is admitted only while `PerCpu::online` is set: a failed
+/// S3 resume (or a park in progress) leaves an AP's PerCpu
+/// allocated but offline, and such a CPU never drains its mailbox.
 ///
 /// The caller's `fn(arg)` runs synchronously on entry (before
 /// any peer IPI is sent), so a `wait == false` broadcast still
@@ -86,8 +96,15 @@ bool IpiCallOne(u32 cpu_id, IpiCallFn fn, void* arg, bool wait);
 /// either be stateless or use thread-local-equivalent state (e.g.
 /// per-CPU counters via `cpu::CurrentCpu()`).
 ///
-/// Returns the number of CPUs the call was dispatched to (so
-/// callers can sanity-check against `acpi::CpuCount()`).
+/// The wait is bounded for a peer that goes OFFLINE after
+/// admission: once it has ignored a re-kick for a full soft-cap
+/// period while not `online`, its still-unclaimed call is cancelled
+/// (it will never run there, and the stack completion word is never
+/// written). A call the peer already started is always waited out.
+///
+/// Returns the number of CPUs `fn` ran on (`wait == true`) or was
+/// queued to (`wait == false`), caller included — so callers can
+/// sanity-check against `acpi::CpuCount()`.
 u32 IpiCallEach(IpiCallFn fn, void* arg, bool wait);
 
 /// Diagnostic counters since boot. Read-mostly snapshot; non-
@@ -101,6 +118,7 @@ struct IpiCallStats
     u64 invocations_received; ///< fn() executions across all CPUs (local + remote)
     u64 wait_spin_max_loops;  ///< longest observed wait spin (saturating; pause iterations)
     u64 wait_timeout_count;   ///< times the spin exceeded the soft cap; logged WARN but not fatal
+    u64 wait_cancelled_count; ///< IpiCallEach calls withdrawn from a peer that went offline unserviced
 };
 IpiCallStats IpiCallStatsRead();
 

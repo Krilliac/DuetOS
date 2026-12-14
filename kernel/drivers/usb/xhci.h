@@ -351,6 +351,23 @@ u32 XhciEnumerateDevices(u8* out, u32 max);
 /// XhciFindDeviceByClass).
 u8 XhciSlotSpeed(u8 slot_id);
 
+/// Identity of one device incarnation: the g_devices entry it lives in
+/// (index + 1, so the token is never 0) and that entry's monotonic
+/// `device_gen`, which ResetDeviceState advances on every detach,
+/// shutdown and re-allocation. A token taken at bind time therefore
+/// never matches a later device that reuses the same slot id.
+constexpr u64 XhciMakeDeviceToken(u32 device_index, u32 device_gen)
+{
+    return (static_cast<u64>(device_index + 1u) << 32) | device_gen;
+}
+
+/// Token of the live (not gone) device in `slot_id`, or 0 when the slot
+/// has no live device. Class drivers record it at bring-up and compare
+/// it before each transfer so a stale binding fails closed instead of
+/// reaching whatever device the slot id names now. Task or IRQ context;
+/// lock-free snapshot of the device table.
+u64 XhciDeviceToken(u8 slot_id);
+
 /// Translate a raw USB endpoint bInterval into the xHCI endpoint-context
 /// Interval field for a device running at PORTSC `speed`. Low/full
 /// speed: bInterval is milliseconds, Interval = ceil(log2(bInterval *
@@ -365,9 +382,16 @@ u32 XhciIntervalFromBInterval(u8 speed, u8 bInterval);
 void XhciPauseEventConsumer(bool pause);
 
 /// Control-IN transfer on EP0. bmRequestType MUST have bit 7 set
-/// (device-to-host). On success the low `len` bytes of the device's
-/// scratch buffer are copied into `buf`. Returns false on timeout
-/// or non-Success completion code. `len` must be <= mm::kPageSize.
+/// (device-to-host). On success the bytes the device actually sent
+/// (`*out_actual`, <= `len`) are copied into `buf` and the rest of
+/// `buf[0..len)` is zero-filled, so a short reply never exposes stale
+/// bytes. `out_actual` may be null. Returns false on timeout or a
+/// non-Success completion code. `len` must be <= mm::kPageSize.
+bool XhciControlInActual(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, void* buf, u16 len,
+                         u16* out_actual);
+
+/// XhciControlInActual without the length report, for callers that
+/// validate the reply's own length fields.
 bool XhciControlIn(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, void* buf, u16 len);
 
 /// Control-OUT transfer on EP0 (host-to-device). bmRequestType MUST
@@ -377,6 +401,18 @@ bool XhciControlIn(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wI
 /// failure completion. `len` must be <= mm::kPageSize.
 bool XhciControlOut(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, const void* buf, u16 len);
 
+/// Teardown contract for the three XhciConfigure*Endpoint calls below:
+/// they write the device's input context and store a new ring into its
+/// record with no EP0 claim and no `gone` re-check after the initial
+/// slot lookup. XhciPortDetach frees those pages (TeardownDeviceState)
+/// right after the class-driver detach callbacks return, so a caller
+/// must be serialised against that point: CDC-ECM, RNDIS and btusb call
+/// these only under their lifecycle mutex, which their detach callbacks
+/// take before returning; the HID interrupt-OUT path runs on the
+/// enumeration / hotplug task that also runs XhciPortDetach. A new caller
+/// must hold such a lock (and a detach callback that takes it) or run
+/// on that task.
+///
 /// Allocate a transfer ring and submit Configure Endpoint so the
 /// given bulk endpoint becomes active. `ep_addr` is the USB
 /// endpoint address with bit 7 set for IN, clear for OUT.

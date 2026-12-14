@@ -30,7 +30,7 @@
 //!   byte  5      : reserved
 //!   bytes 6..7   : PCI segment number (LE16)
 //!   bytes 8..15  : register base address (LE64) — the IOMMU MMIO base
-//!   bytes 16..   : Device Scope structures (variable; we skip)
+//!   bytes 16..   : Device Scope structures (variable; decoded below)
 //!
 //! RMRR (Reserved Memory Region Reporting):
 //!   bytes 0..3   : common header (type=1)
@@ -39,7 +39,25 @@
 //!   bytes 8..15  : base address (LE64) — start of reserved region
 //!   bytes 16..23 : limit address (LE64) — end of reserved region
 //!                  (inclusive — VT-d spec §8.4 is explicit)
-//!   bytes 24..   : Device Scope structures (variable; we skip)
+//!   bytes 24..   : Device Scope structures (variable; decoded below)
+//!
+//! Device Scope (VT-d spec §8.3.1), packed back to back after the fixed part:
+//!   byte  0      : type — 1 PCI endpoint, 2 PCI sub-hierarchy, 3 IOAPIC,
+//!                  4 MSI-capable HPET, 5 ACPI namespace device.
+//!   byte  1      : length (6 + 2 * path entries).
+//!   bytes 2..3   : flags / reserved.
+//!   byte  4      : enumeration id (IOAPIC id, HPET number, ACPI device no).
+//!   byte  5      : start bus number.
+//!   bytes 6..    : path — (device, function) byte pairs, one per hop from
+//!                  the start bus down to the device.
+//!
+//! Up to DMAR_MAX_SCOPES scopes are kept per DRHD / RMRR, each with up to
+//! DMAR_MAX_SCOPE_PATH hops. Anything the fixed arrays cannot hold, and any
+//! malformed scope (length < 6, odd path bytes, running past the entry),
+//! stops scope decoding for that entry and sets `scope_incomplete`: the
+//! consumer must then not narrow the entry to the scopes it did get (an
+//! RMRR falls back to segment-wide). A malformed scope never stops the walk
+//! of the remapping structures themselves.
 //!
 //! Sentinels emitted on parse failure:
 //!   - `parse_dmar` returns `ok=false` (an out-of-band failure
@@ -76,12 +94,33 @@ pub const DMAR_HEADER_FLAG_DMA_CTRL_PLATFORM_OPT_IN: u8 = 1 << 2;
 
 pub const DMAR_MAX_DRHDS: usize = 16;
 pub const DMAR_MAX_RMRRS: usize = 16;
+pub const DMAR_MAX_SCOPES: usize = 8;
+pub const DMAR_MAX_SCOPE_PATH: usize = 4;
+
+pub const DMAR_SCOPE_PCI_ENDPOINT: u8 = 1;
+pub const DMAR_SCOPE_PCI_SUBHIERARCHY: u8 = 2;
+pub const DMAR_SCOPE_IOAPIC: u8 = 3;
+pub const DMAR_SCOPE_HPET: u8 = 4;
+pub const DMAR_SCOPE_ACPI_NAMESPACE: u8 = 5;
 
 const DMAR_SDT_HEADER_BYTES: usize = 36;
 const DMAR_HEADER_AFTER_SDT_BYTES: usize = 12; // HAW + flags + reserved
 const DMAR_REMAP_COMMON_HEADER_BYTES: usize = 4;
 const DMAR_DRHD_FIXED_BYTES: usize = 16;
 const DMAR_RMRR_FIXED_BYTES: usize = 24;
+const DMAR_SCOPE_FIXED_BYTES: usize = 6;
+
+/// One decoded device scope. `path` holds `path_len` (device, function)
+/// pairs as `path[2*i]`, `path[2*i + 1]`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DuetosDmarScope {
+    pub scope_type: u8,
+    pub enumeration_id: u8,
+    pub start_bus: u8,
+    pub path_len: u8,
+    pub path: [u8; 2 * DMAR_MAX_SCOPE_PATH],
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -91,6 +130,10 @@ pub struct DuetosDmarDrhd {
     pub segment: u16,
     pub _pad1: u32,
     pub register_base: u64,
+    pub n_scopes: u8,
+    pub scope_incomplete: u8,
+    pub _pad2: [u8; 6],
+    pub scopes: [DuetosDmarScope; DMAR_MAX_SCOPES],
 }
 
 #[repr(C)]
@@ -100,6 +143,10 @@ pub struct DuetosDmarRmrr {
     pub _pad: [u8; 6],
     pub base_address: u64,
     pub limit_address: u64,
+    pub n_scopes: u8,
+    pub scope_incomplete: u8,
+    pub _pad2: [u8; 6],
+    pub scopes: [DuetosDmarScope; DMAR_MAX_SCOPES],
 }
 
 #[repr(C)]
@@ -143,6 +190,39 @@ fn read_u64_le(buf: &[u8], off: usize) -> u64 {
         v |= (buf[off + i] as u64) << (i * 8);
     }
     v
+}
+
+/// Decode the device scopes in `buf[start..end)` into `scopes`. Returns
+/// (count, incomplete). Bounded by `end` and by the fixed arrays; every
+/// iteration consumes at least DMAR_SCOPE_FIXED_BYTES, so it terminates.
+fn parse_scopes(buf: &[u8], start: usize, end: usize, scopes: &mut [DuetosDmarScope; DMAR_MAX_SCOPES]) -> (u8, bool) {
+    let mut off = start;
+    let mut n = 0usize;
+    while off < end {
+        if off + DMAR_SCOPE_FIXED_BYTES > end {
+            return (n as u8, true);
+        }
+        let slen = buf[off + 1] as usize;
+        if slen < DMAR_SCOPE_FIXED_BYTES || off + slen > end || !(slen - DMAR_SCOPE_FIXED_BYTES).is_multiple_of(2) {
+            return (n as u8, true);
+        }
+        let hops = (slen - DMAR_SCOPE_FIXED_BYTES) / 2;
+        if n >= DMAR_MAX_SCOPES || hops == 0 || hops > DMAR_MAX_SCOPE_PATH {
+            return (n as u8, true);
+        }
+        let sc = &mut scopes[n];
+        sc.scope_type = buf[off];
+        sc.enumeration_id = buf[off + 4];
+        sc.start_bus = buf[off + 5];
+        sc.path_len = hops as u8;
+        for h in 0..hops {
+            sc.path[2 * h] = buf[off + DMAR_SCOPE_FIXED_BYTES + 2 * h];
+            sc.path[2 * h + 1] = buf[off + DMAR_SCOPE_FIXED_BYTES + 2 * h + 1];
+        }
+        n += 1;
+        off += slen;
+    }
+    (n as u8, false)
 }
 
 pub fn parse_dmar(buf: &[u8], out: &mut DuetosDmar) -> bool {
@@ -192,6 +272,10 @@ pub fn parse_dmar(buf: &[u8], out: &mut DuetosDmar) -> bool {
                     out.drhds[i].flags = buf[off + 4];
                     out.drhds[i].segment = read_u16_le(buf, off + 6);
                     out.drhds[i].register_base = read_u64_le(buf, off + 8);
+                    let (n, incomplete) =
+                        parse_scopes(buf, off + DMAR_DRHD_FIXED_BYTES, off + len, &mut out.drhds[i].scopes);
+                    out.drhds[i].n_scopes = n;
+                    out.drhds[i].scope_incomplete = incomplete as u8;
                     out.n_drhds += 1;
                 }
             }
@@ -201,6 +285,10 @@ pub fn parse_dmar(buf: &[u8], out: &mut DuetosDmar) -> bool {
                     out.rmrrs[i].segment = read_u16_le(buf, off + 6);
                     out.rmrrs[i].base_address = read_u64_le(buf, off + 8);
                     out.rmrrs[i].limit_address = read_u64_le(buf, off + 16);
+                    let (n, incomplete) =
+                        parse_scopes(buf, off + DMAR_RMRR_FIXED_BYTES, off + len, &mut out.rmrrs[i].scopes);
+                    out.rmrrs[i].n_scopes = n;
+                    out.rmrrs[i].scope_incomplete = incomplete as u8;
                     out.n_rmrrs += 1;
                 }
             }
@@ -405,5 +493,158 @@ mod tests {
             assert!(!duetos_dmar_parse(b"DMAR".as_ptr(), 0, &mut out));
             assert!(!duetos_dmar_parse(b"DMAR".as_ptr(), 64, core::ptr::null_mut()));
         }
+    }
+    fn scope_bytes(ty: u8, enum_id: u8, start_bus: u8, path: &[(u8, u8)]) -> Vec<u8> {
+        let mut v = vec![
+            ty,
+            (DMAR_SCOPE_FIXED_BYTES + 2 * path.len()) as u8,
+            0,
+            0,
+            enum_id,
+            start_bus,
+        ];
+        for &(d, f) in path {
+            v.push(d);
+            v.push(f);
+        }
+        v
+    }
+
+    fn push_entry_with_scopes(buf: &mut Vec<u8>, ty: u16, fixed: usize, scopes: &[u8], fill: impl Fn(&mut [u8])) {
+        let start = buf.len();
+        let len = fixed + scopes.len();
+        buf.resize(start + fixed, 0);
+        buf[start..start + 2].copy_from_slice(&ty.to_le_bytes());
+        buf[start + 2..start + 4].copy_from_slice(&(len as u16).to_le_bytes());
+        fill(&mut buf[start..start + fixed]);
+        buf.extend_from_slice(scopes);
+    }
+
+    fn finish(buf: &mut Vec<u8>) {
+        let total = buf.len() as u32;
+        buf[4..8].copy_from_slice(&total.to_le_bytes());
+    }
+
+    #[test]
+    fn drhd_scopes_ioapic_hpet_endpoint_multi_hop() {
+        let mut buf = make_header(0);
+        let mut sc = scope_bytes(DMAR_SCOPE_IOAPIC, 2, 0xF0, &[(0x1F, 0)]);
+        sc.extend(scope_bytes(DMAR_SCOPE_HPET, 0, 0x00, &[(0x1F, 7)]));
+        sc.extend(scope_bytes(
+            DMAR_SCOPE_PCI_ENDPOINT,
+            0,
+            0x00,
+            &[(0x1C, 0), (0x00, 0), (0x02, 3)],
+        ));
+        push_entry_with_scopes(&mut buf, DMAR_TYPE_DRHD, DMAR_DRHD_FIXED_BYTES, &sc, |e| {
+            e[4] = DMAR_DRHD_FLAG_INCLUDE_PCI_ALL;
+            e[8..16].copy_from_slice(&0xFED9_0000u64.to_le_bytes());
+        });
+        finish(&mut buf);
+        let mut out = DuetosDmar::default();
+        assert!(parse_dmar(&buf, &mut out));
+        let d = &out.drhds[0];
+        assert_eq!(d.flags, DMAR_DRHD_FLAG_INCLUDE_PCI_ALL);
+        assert_eq!(d.n_scopes, 3);
+        assert_eq!(d.scope_incomplete, 0);
+        assert_eq!(d.scopes[0].scope_type, DMAR_SCOPE_IOAPIC);
+        assert_eq!(d.scopes[0].enumeration_id, 2);
+        assert_eq!(d.scopes[0].start_bus, 0xF0);
+        assert_eq!(
+            (d.scopes[0].path_len, d.scopes[0].path[0], d.scopes[0].path[1]),
+            (1, 0x1F, 0)
+        );
+        assert_eq!(d.scopes[1].scope_type, DMAR_SCOPE_HPET);
+        assert_eq!(d.scopes[1].path[1], 7);
+        assert_eq!(d.scopes[2].path_len, 3);
+        assert_eq!(&d.scopes[2].path[0..6], &[0x1C, 0, 0, 0, 0x02, 3]);
+    }
+
+    #[test]
+    fn rmrr_scopes_captured() {
+        let mut buf = make_header(0);
+        let mut sc = scope_bytes(DMAR_SCOPE_PCI_ENDPOINT, 0, 0, &[(0x14, 0)]);
+        sc.extend(scope_bytes(DMAR_SCOPE_PCI_ENDPOINT, 0, 0, &[(0x02, 0)]));
+        push_entry_with_scopes(&mut buf, DMAR_TYPE_RMRR, DMAR_RMRR_FIXED_BYTES, &sc, |e| {
+            e[8..16].copy_from_slice(&0x7A00_0000u64.to_le_bytes());
+            e[16..24].copy_from_slice(&0x7A7F_FFFFu64.to_le_bytes());
+        });
+        finish(&mut buf);
+        let mut out = DuetosDmar::default();
+        assert!(parse_dmar(&buf, &mut out));
+        let r = &out.rmrrs[0];
+        assert_eq!(r.base_address, 0x7A00_0000);
+        assert_eq!(r.n_scopes, 2);
+        assert_eq!(r.scope_incomplete, 0);
+        assert_eq!((r.scopes[0].path[0], r.scopes[1].path[0]), (0x14, 0x02));
+    }
+
+    #[test]
+    fn zero_length_scope_stops_scopes_not_the_walk() {
+        let mut buf = make_header(0);
+        let mut sc = scope_bytes(DMAR_SCOPE_PCI_ENDPOINT, 0, 0, &[(0x14, 0)]);
+        sc.extend([DMAR_SCOPE_PCI_ENDPOINT, 0, 0, 0, 0, 0]); // length 0
+        push_entry_with_scopes(&mut buf, DMAR_TYPE_RMRR, DMAR_RMRR_FIXED_BYTES, &sc, |_| {});
+        push_drhd(&mut buf, 0, 0, 0xFED9_1000);
+        finish(&mut buf);
+        let mut out = DuetosDmar::default();
+        assert!(parse_dmar(&buf, &mut out));
+        assert_eq!(out.rmrrs[0].n_scopes, 1);
+        assert_eq!(out.rmrrs[0].scope_incomplete, 1);
+        assert_eq!(out.n_drhds, 1); // the next structure still decodes
+        assert_eq!(out.drhds[0].register_base, 0xFED9_1000);
+        assert_eq!(out.drhds[0].n_scopes, 0);
+        assert_eq!(out.drhds[0].scope_incomplete, 0);
+    }
+
+    #[test]
+    fn truncated_and_odd_scopes_marked_incomplete() {
+        // Scope claims 8 bytes but only 7 remain in the entry.
+        let mut buf = make_header(0);
+        let sc = [DMAR_SCOPE_PCI_ENDPOINT, 8, 0, 0, 0, 0, 0x14];
+        push_entry_with_scopes(&mut buf, DMAR_TYPE_DRHD, DMAR_DRHD_FIXED_BYTES, &sc, |_| {});
+        finish(&mut buf);
+        let mut out = DuetosDmar::default();
+        assert!(parse_dmar(&buf, &mut out));
+        assert_eq!(out.drhds[0].n_scopes, 0);
+        assert_eq!(out.drhds[0].scope_incomplete, 1);
+
+        // Odd path byte count (length 7) and a 3-byte tail shorter than a scope header.
+        let mut buf = make_header(0);
+        let sc = [DMAR_SCOPE_PCI_ENDPOINT, 7, 0, 0, 0, 0, 0x14];
+        push_entry_with_scopes(&mut buf, DMAR_TYPE_DRHD, DMAR_DRHD_FIXED_BYTES, &sc, |_| {});
+        let tail = [DMAR_SCOPE_IOAPIC, 8, 0];
+        push_entry_with_scopes(&mut buf, DMAR_TYPE_DRHD, DMAR_DRHD_FIXED_BYTES, &tail, |_| {});
+        finish(&mut buf);
+        let mut out = DuetosDmar::default();
+        assert!(parse_dmar(&buf, &mut out));
+        assert_eq!(out.n_drhds, 2);
+        assert_eq!((out.drhds[0].n_scopes, out.drhds[0].scope_incomplete), (0, 1));
+        assert_eq!((out.drhds[1].n_scopes, out.drhds[1].scope_incomplete), (0, 1));
+    }
+
+    #[test]
+    fn scope_overflow_and_long_path_marked_incomplete() {
+        let mut buf = make_header(0);
+        let mut sc = Vec::new();
+        for i in 0..(DMAR_MAX_SCOPES + 1) {
+            sc.extend(scope_bytes(DMAR_SCOPE_PCI_ENDPOINT, 0, 0, &[(i as u8, 0)]));
+        }
+        push_entry_with_scopes(&mut buf, DMAR_TYPE_RMRR, DMAR_RMRR_FIXED_BYTES, &sc, |_| {});
+        let long = scope_bytes(DMAR_SCOPE_PCI_ENDPOINT, 0, 0, &[(1, 0), (0, 0), (0, 0), (0, 0), (2, 0)]);
+        push_entry_with_scopes(&mut buf, DMAR_TYPE_RMRR, DMAR_RMRR_FIXED_BYTES, &long, |_| {});
+        finish(&mut buf);
+        let mut out = DuetosDmar::default();
+        assert!(parse_dmar(&buf, &mut out));
+        assert_eq!(out.rmrrs[0].n_scopes as usize, DMAR_MAX_SCOPES);
+        assert_eq!(out.rmrrs[0].scope_incomplete, 1);
+        assert_eq!((out.rmrrs[1].n_scopes, out.rmrrs[1].scope_incomplete), (0, 1));
+    }
+
+    #[test]
+    fn ffi_layout_sizes() {
+        assert_eq!(core::mem::size_of::<DuetosDmarScope>(), 12);
+        assert_eq!(core::mem::size_of::<DuetosDmarDrhd>(), 120);
+        assert_eq!(core::mem::size_of::<DuetosDmarRmrr>(), 128);
     }
 }

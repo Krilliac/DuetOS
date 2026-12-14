@@ -124,7 +124,19 @@ calls have backing.
 - `NtQueryPerformanceCounter`, `NtQuerySystemTime`
 - `NtTerminateProcess`, `NtTerminateThread`, `NtContinue`
 - `NtAllocateVirtualMemory`, `NtFreeVirtualMemory`,
-  `NtProtectVirtualMemory`
+  `NtProtectVirtualMemory` — on a `VirtualAlloc` region the free and
+  protect calls run the same region tracker as kernel32 (MEM_RELEASE
+  with size 0, MEM_DECOMMIT, and OldProtect = the protection last set on
+  the region); the PE32 `ntdll_32` family routes all three through it
+  and writes back the page-rounded range (checked by `pe32_rich`'s
+  `ntdll-vm` probe; x64 by `hello_winapi`'s `[nt-vm]` line in the
+  pe-winapi smoke). Outside tracked regions OldProtect is the first
+  page's live protection. GAPs: an x64 `NtAllocateVirtualMemory`
+  (`SYS_VM_ALLOCATE`) range has no recorded extent, so it cannot be
+  released with size 0; the tracker keeps one protection per region,
+  so after a sub-range protect OldProtect for another page is the last
+  one set anywhere in the region; on a tracked region, protect skips
+  reserved-only pages and succeeds, where Windows fails the call.
 - `NtCreateEvent` / `NtOpenEvent` / `NtSetEvent` /
   `NtResetEvent` / `NtWaitForSingleObject`
 - `NtCreateMutant` / `NtOpenMutant` / `NtReleaseMutant`
@@ -144,6 +156,22 @@ calls have backing.
   destination byte limit and optionally report the output byte count.
 - `__chkstk` (REAL — page-by-page probe in `userland/libs/ntdll/chkstk.S`; mirrors the kernel-side bytecode thunk `kOffChkStk`).
   The x64 ntdll build exports this spelling only.
+- `NtAccessCheck`, `NtCheckTokenMembership`, `NtPrivilegeCheck` evaluate
+  against the shared security engine (`userland/libs/common/duet_security_acl.h`),
+  the same token advapi32 `AccessCheck` / `CheckTokenMembership` use:
+  a non-elevated user in Everyone / Users / Authenticated Users /
+  Interactive holding SeChangeNotify, SeBackup and SeRestore. The DACL
+  walk is canonical (explicit deny wins, empty DACL denies, NULL DACL
+  grants); `AccessStatus` is an NTSTATUS (`STATUS_ACCESS_DENIED` on
+  denial); `NtPrivilegeCheck` honours `PRIVILEGE_SET_ALL_NECESSARY` and
+  marks held entries `SE_PRIVILEGE_USED_FOR_ACCESS`. They used to grant
+  everything (E-S17). GAP: that token is a fixed default, not the
+  process's live CapSet, because no side-effect-free kernel token query
+  exists; `ClientToken` is ignored (one token). The kernel CapSet still
+  gates every real object access. `NtSetInformationToken` and
+  `NtAdjustGroupsToken` fail with `STATUS_NOT_IMPLEMENTED` (STUB) instead
+  of reporting a token reduction they never made
+  (`tests/host/test_w3s_e1_ntdll_access_check.c`).
 
 **Export routing:** The build script still aliases some NT entry points to
 `NtReturnNotImpl`. For create, open, read, write, device control, query
@@ -1069,11 +1097,20 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
   null-terminated even when the stored bytes are not, and
   `*pcbData` reports the terminated length.  `RRF_ZEROONFAILURE`
   is honoured on a type mismatch.
-- `RegDeleteTreeW` — deletes a volatile key and the values it owns
-  inline. GAP: volatile descendants are stored as independent
-  full-path slots with no child index, so a grandchild survives
-  its parent's deletion; static (const-tree) keys are not
-  deletable at all and report the Win32-idempotent success.
+- `RegDeleteTreeW` — depth-first: enumerates and deletes every
+  subkey before its parent (the kernel refuses to delete a key that
+  still has subkeys), then the named key, whose values go with it;
+  with no subkey it empties `hKey` (subkeys and values) and keeps it.
+  A built-in (static) descendant cannot be deleted and stops the walk
+  with `ERROR_ACCESS_DENIED`. `RegDeleteKeyA/W` report every failure:
+  built-in key or key with subkeys → `ERROR_ACCESS_DENIED`, absent →
+  `ERROR_FILE_NOT_FOUND`; a handle whose key was deleted gets
+  `ERROR_KEY_DELETED`, and `RegFlushKey` (advapi32.dll and the WoW64
+  advapi32_32.dll; the old always-`ERROR_SUCCESS` x64 thunk row is
+  gone) / `NtFlushKey` return `ERROR_REGISTRY_IO_FAILED` /
+  `STATUS_REGISTRY_IO_FAILED` when the hive write fails and
+  `ERROR_ACCESS_DENIED` / `STATUS_ACCESS_DENIED` to a caller without
+  `kCapFsWrite`.
 - Token / SID basics: `OpenProcessToken`,
   `GetTokenInformation` (**TokenUser only** — returns a real
   `TOKEN_USER` whose `Sid` points at a well-formed
@@ -1136,15 +1173,46 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
   read against the in-kernel service registry; writes log but
   don't actually start services.
 - BCrypt-equivalents: `CryptAcquireContextA/W`,
-  `CryptGenRandom` — back into bcrypt's RNG.
+  `CryptGenRandom`, `SystemFunction036` (`RtlGenRandom`) — fill from
+  the kernel CSPRNG (`SYS_RANDOM_BYTES`, 212) in chunks of at most
+  1 MiB; a short fill fails (`NTE_FAIL`) instead of degrading to a
+  tick-seeded counter. ntdll `RtlGenRandom` uses the same path.
+- CryptoAPI hashes: `CryptCreateHash`, `CryptHashData`,
+  `CryptGetHashParam`, `CryptDuplicateHash`, `CryptDestroyHash` — REAL in
+  **both** the 64-bit `advapi32.dll` and the i386 `advapi32_32.dll` for
+  `CALG_MD5`, `CALG_SHA1`, `CALG_SHA_256`: one object core
+  (`userland/libs/common/duet_capi_hash.h`) over the MD5/SHA-1/SHA-256
+  cores shared with bcrypt (`duet_hash.h`; RFC 1321 / FIPS 180 vectors).
+  `HP_HASHVAL` (first read fixes the digest, then `CryptHashData` fails
+  `NTE_BAD_HASH_STATE`), `HP_HASHSIZE`, `HP_ALGID`; short buffers fail
+  `ERROR_MORE_DATA`. Any other ALG_ID (incl. keyed MAC/HMAC) fails
+  `NTE_BAD_ALGID`; a provider other than CryptAcquireContext's handle fails
+  `ERROR_INVALID_HANDLE`. Handles carry a slot generation and destroy is a
+  CAS on (generation, phase), so concurrent destroys free a slot once.
+  Every operation pins its slot; destroy makes the handle fail at once and
+  the last pin's release wipes and frees the slot, so a late
+  `CryptHashData` racing destroy + re-create never touches the new object.
+  `CryptAcquireContextA/W` return the one in-process CSP handle in both
+  bitnesses (the i386 DLL used to fail them). `CryptReleaseContext`
+  validates the handle (`ERROR_INVALID_HANDLE`) and flags
+  (`NTE_BAD_FLAGS`) but keeps no per-acquire count (GAP); no export issues
+  key objects, so `CryptDestroyKey` fails `NTE_BAD_KEY` in both bitnesses.
 
 **STUB / GAP:**
 - LSA: `LsaOpenPolicy`, `LsaQueryInformationPolicy`,
   `LsaLookupSids`, `LsaLookupNames` — all STUB
-- Security: `AccessCheck`, `PrivilegeCheck` always return
-  ALLOWED — STUB (kCap* gating in the kernel is the real check)
-- Crypto containers: `CryptCreateHash` (advapi-side,
-  legacy CAPI) — GAP for non-SHA2 algorithms
+- Security: the DLL's `AccessCheck` walks the DACL with the shared
+  engine (`duet_security_acl.h`) against a fixed non-elevated token
+  (GAP: not the live CapSet); the DLL exports no `PrivilegeCheck`. The
+  kernel thunk-table entries for `AccessCheck` and
+  `CheckTokenMembership` (`kOffPinReturn1`, table below) still return
+  TRUE without writing the out-parameters — STUB. kCap* gating in the
+  kernel stays the real check.
+- Crypto containers: CryptoAPI keys and signing (`CryptGetUserKey`,
+  `CryptSignHashW`, `CryptSetHashParam`; i386 also `CryptDecrypt`,
+  `CryptExportKey`, `CryptEnumProvidersW`, `CryptGetProvParam`) — STUB,
+  fail with `ERROR_NOT_SUPPORTED`; hashes beyond MD5/SHA-1/SHA-256 fail
+  `NTE_BAD_ALGID`
 - Eventing: `EvtOpenLog`, `EvtNext`, etc. — STUB
 - WMI client: every Wmi* call — STUB
 - `GetTokenInformation` for **every class except TokenUser** —
@@ -1178,7 +1246,7 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
 <!-- AUTO:thunks-by-dll DLL=advapi32.dll START -->
 <!-- generated by tools/build/gen-wiki-auto.py — do not edit by hand -->
 
-**`advapi32.dll`** — 51 imports thunked: 51 REAL.
+**`advapi32.dll`** — 50 imports thunked: 50 REAL.
 
 | Method | Status | Routed to |
 |--------|--------|-----------|
@@ -1217,7 +1285,6 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
 | `RegEnumKeyExW` | REAL | `kOffReturnTwo` |
 | `RegEnumKeyW` | REAL | `kOffReturnTwo` |
 | `RegEnumValueW` | REAL | `kOffReturnTwo` |
-| `RegFlushKey` | REAL | `kOffPinReturn0` |
 | `RegOpenKeyA` | REAL | `kOffReturnTwo` |
 | `RegOpenKeyExA` | REAL | `kOffReturnTwo` |
 | `RegOpenKeyExW` | REAL | `kOffReturnTwo` |
@@ -1493,13 +1560,93 @@ lands with the image-load-config slice.
 | `memset` | REAL | `kOffMemset` |
 <!-- AUTO:thunks-by-dll END -->
 
-### msvcp140.dll  (~93 LOC)
+### msvcp140.dll  (~3,400 LOC across `msvcp140.c` + `msvcp140_throw.c`)
 
-C++ stdlib stubs. `?uncaught_exception@std@@YA_NXZ`,
-`?_Xbad_alloc@std@@YAXXZ`, etc. **STUB**: every body returns
-the safest default (false / no-throw / null). Real STL
-containers do work because their methods are inline-templated
-in the PE and don't actually call back here.
+The C++ standard-library runtime. Template-heavy STL code (containers,
+algorithms, `std::string` members) runs inline in the PE; this DLL carries the
+out-of-line runtime those headers import.
+
+- **REAL: C++ exception throw path (`msvcp140_throw.c`).** `std::_Xbad_alloc`,
+  `_Xbad_function_call`, `_Xlength_error`, `_Xout_of_range`,
+  `_Xinvalid_argument`, `_Xoverflow_error`, `_Xruntime_error` and
+  `_Xregex_error` raise real C++ exceptions through
+  `vcruntime140!_CxxThrowException`. The MSVC EH metadata (ThrowInfo,
+  CatchableTypes, TypeDescriptors named `.?AVout_of_range@std@@` etc., RTTI
+  locators behind each vftable) is built in the DLL, so a PE's
+  `catch (const std::out_of_range&)` / `catch (const std::exception&)` /
+  `catch (std::exception e)` / `catch (...)` match and `what()` returns the
+  message. Pinned by `msvcp_pe` (spawned as `ring3-msvcp-pe` in the
+  `pe-winapi` smoke profile, which greps every `[msvcp] x-*: PASS` line and
+  `[msvcp] RESULT PASS`).
+- **REAL: `std::exception_ptr` (`__ExceptionPtr*`).** Create / Destroy / Copy /
+  Assign / Compare / Swap / ToBool / CurrentException / CopyException /
+  Rethrow over a reference-counted control block that owns a copy of the
+  in-flight record and thrown object; a pointer can be rethrown repeatedly.
+  GAP: a foreign (SEH) exception_ptr and an object over 1 KiB terminate on
+  rethrow; heap exhaustion while capturing yields a null exception_ptr.
+- **REAL: `std::_Lockit`.** One recursive mutex per lock kind (`_LOCK_LOCALE`
+  ... spare slots) over `_Mtx_*`; both constructors, the destructor and the
+  static `_Lockit_ctor/_dtor(int)` pair.
+- **REAL: C threads layer.** `_Mtx_*`, `_Cnd_*`, `_Thrd_*`, `xtime_get`,
+  `_Query_perf_*`, over `SYS_WAIT_ON_ADDRESS` / `SYS_WAKE_BY_ADDRESS` /
+  `SYS_THREAD_CREATE` / `SYS_SLEEP_MS`. Waits really block (the expected value
+  is passed by value; it was a pointer before, which made every wait return at
+  once). `_Mtx_*` is a three-state futex word; a `_Mtx_timedlock` waiter that
+  leaves on timeout re-marks it contended first, so a fast-path locker's unlock
+  still wakes the remaining sleepers. The kernel wakes every waiter on an
+  address, which hides that hand-off, so the proof is the host test
+  `test_b1m_msvcp140_mtx_timedlock` over a strict single-wake futex model;
+  `msvcp_pe` smokes the same path on DuetOS.
+  `_Thrd_hardware_concurrency` reports 1, matching `GetSystemInfo`.
+  STUB: `_Cnd_register_at_thread_exit` / `_Cnd_unregister_at_thread_exit` /
+  `_Cnd_do_broadcast_at_thread_exit` (`std::notify_all_at_thread_exit`) need a
+  per-thread exit hook user DLLs do not have.
+- **REAL: narrow iostreams.** `std::cout`, `std::cerr`, `std::clog` write fd 1
+  through `SYS_WRITE`; `std::cin` reads the kernel stdin ring through
+  `SYS_STDIN_READ`. Extraction follows MSVC `num_get`: no digit stores 0 and
+  sets failbit, integer overflow clamps to the type limit and sets failbit,
+  a null destination fails the stream. Inserters for `int` / `unsigned` / `long long` /
+  `unsigned long long` / `float` / `double`, extractors for the same, `put` /
+  `write` / `read` / `peek`, `setw` (`setprecision` is stored but has no
+  effect on output). The base `streambuf` virtuals the DLL calls answer as the
+  STL base class does (eof from `overflow` / `underflow` / `pbackfail`,
+  `pos_type(-1)` from `seekoff` / `seekpos`). GAP: decimal only (no
+  hex/octal basefield, no exponent form), no `wcin`, no `std::getline`
+  instantiation, `cerr` is not a separate stream (it shares stdout), `cout`
+  does not honour `std::hex` / `showbase` and the other format flags, and
+  `double` prints as fixed point with up to four decimals (not `%g`); NaN
+  prints `nan`, an infinity or any finite value of magnitude >= 2^64 prints
+  `inf` / `-inf`, and a negative value that rounds to zero (including `-0.0`)
+  prints `-0`.
+- **REAL: `std::random_device`** (`?_Random_device@std@@YAIXZ`): 4 bytes from
+  the kernel CSPRNG (`SYS_RANDOM_BYTES`); when the kernel cannot supply them it
+  throws `std::runtime_error` through `_Xruntime_error` instead of returning a
+  predictable value.
+- **STUB: locale.** `std::locale`, facet `_Getcat` / `_Incref` / `_Decref`,
+  `_Locinfo`, `ctype` / `codecvt` / `collate` / `numpunct` entry points are
+  classic-locale shims (identity conversions, no real facet objects); `_Strcoll`
+  / `_Strxfrm` compare bytes. `std::locale("")` and facet lookups beyond the
+  classic set do not work.
+- **GAP: `std::system_error`.** `_Throw_Cpp_error(code)` takes MSVC's own
+  codes (0 busy, 1 invalid argument, 2 no such process, 3 not enough memory,
+  4 operation not permitted, 5 deadlock, 6 try again) and throws a
+  `std::runtime_error` with the STL's `thread0.cpp` message for that code;
+  `_Throw_C_error(code)` remaps a `_Thrd_*` result onto those codes the way
+  `thread0.cpp` does (nomem/timedout to try-again, busy to busy, error to
+  invalid argument; success or unknown aborts). There are no `error_category`
+  objects and the DLL throws `runtime_error` where the STL throws
+  `system_error` (`what()` is the bare message, where the STL's
+  `_System_error::_Makestr` appends `": "` and the category message), so
+  `catch (std::system_error&)` does not match. GAP: `regex_error::what()`
+  returns the bare class name, not MSVC's per-error text. GAP: a by-value
+  catch of a heap-message exception leaks the message copy until
+  `vcruntime140`'s `__std_exception_destroy` frees it (it is a no-op today). `_Syserror_map` /
+  `_Winerror_map` / `_Winerror_message` / `uncaught_exception(s)` return 0.
+
+Importing `vcruntime140.dll` (`_CxxThrowException`, `__current_exception`) and
+`ntdll.dll` (`RtlLookupFunctionEntry`) makes `msvcp140.dll` load those two DLLs
+as dependencies; `tools/build/build-msvcp140-dll.sh` generates their import
+libraries itself.
 
 **Thunked imports (auto-generated from `kernel/subsystems/win32/thunks_table.inc`):**
 
@@ -2079,6 +2226,12 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
 - `SetDIBits` / `GetDIBits` transfer whole images only; a partial
   scanline band (`start != 0`, or `scans` short of the height) is
   refused — GAP.
+- `GetDIBits(hdc, hbm, 0, 0, NULL, &bmi, ...)` with only `biSize`
+  set (`biBitCount == 0`) fills the header from the size recorded
+  when gdi32 created the bitmap (bottom-up 32bpp `BI_RGB`,
+  `biSizeImage`). Bitmaps gdi32 did not create (or past 64 live
+  ones) are not described — GAP. Host test:
+  `test_w3eg4_gdi32_dibits`.
 - `CreateBitmap` with initial bits accepts 32bpp only; a 24bpp DDB's
   WORD-aligned rows do not match the DWORD DIB stride — GAP.
 - `CreateDIBSection` ignores `section` / `offset` (no file-mapping
@@ -2521,10 +2674,14 @@ exports per-process residency telemetry).
 
 ### wininet.dll  (~1700 LOC, ~50 exports)
 
-> **Status:** HTTP/1.1 GET works end-to-end (browser_pe + mini_browser
-> PEs use it via WinInet and raw WinSock respectively). Cookies REAL
-> via in-process LRU table. RFC 1123 time format / parse REAL. FTP /
-> cache / async — STUB.
+> **Status:** plaintext HTTP/1.1 GET works end-to-end (browser_pe +
+> mini_browser PEs use it via WinInet and raw WinSock respectively).
+> Cookies REAL via in-process LRU table. RFC 1123 time format / parse
+> REAL. FTP / cache / async — STUB. GAP: no userland TLS — an
+> `https://` URL or `INTERNET_FLAG_SECURE` (on `HttpOpenRequest` or
+> `InternetOpenUrl`) fails with `ERROR_INTERNET_SECURITY_CHANNEL_ERROR`
+> (12157) before any socket is opened; revisit when an SChannel/TLS
+> provider exists.
 
 `InternetOpenA/W`, `InternetConnectA/W`, `HttpOpenRequestA/W`,
 `HttpSendRequestA/W`, `HttpAddRequestHeadersA/W`,
@@ -2532,10 +2689,11 @@ exports per-process residency telemetry).
 `InternetCloseHandle`, `InternetQueryDataAvailable` — REAL: full HTTP/1.1
 GET via the kernel socket pool (SYS_SOCKET_OP, same path ws2_32 uses).
 Handle pool of 8 slots; encoding `0x4000 | (kind<<8) | slot` so handles
-never collide with NULL or INVALID_HANDLE_VALUE. On DNS / connect /
-send / first-recv failure the slot transparently falls back to a fixed
-"HTTP/1.1 200 OK" / "DuetOS hello" body so ABI-shape smokes pass on
-hosts with no live Internet. `InternetReadFile` transparently decodes
+never collide with NULL or INVALID_HANDLE_VALUE. DNS / connect / send
+failures and a reply without a valid `HTTP/` status line fail the call
+with the matching WinINet error (12007 / 12029 / 12030 / 12152); there
+is no synthesized response. Caller header lengths are honoured
+(`-1` = NUL-terminated). `InternetReadFile` transparently decodes
 `Transfer-Encoding: chunked` responses (hex size lines, chunk
 extensions, inter-chunk + terminal CRLFs stripped) so the caller
 only ever sees the entity body — matching the Win32 contract. This
@@ -2570,13 +2728,19 @@ persistence).
 ### winhttp.dll  (~690 LOC, ~35 exports)
 
 > **Status:** session / connect / open-request / send-request
-> / read-data REAL. WebSocket / async I/O STUB.
+> / read-data REAL over plaintext HTTP. WebSocket / async I/O STUB.
+> GAP: no userland TLS — a `WINHTTP_FLAG_SECURE` request fails with
+> `ERROR_WINHTTP_SECURE_FAILURE` (12175) before any socket is opened;
+> revisit when an SChannel/TLS provider exists.
 
 `WinHttpOpen`, `WinHttpConnect`, `WinHttpOpenRequest`,
 `WinHttpSendRequest`, `WinHttpReceiveResponse`,
 `WinHttpReadData`, `WinHttpQueryDataAvailable`,
 `WinHttpQueryHeaders`, `WinHttpAddRequestHeaders`,
-`WinHttpCloseHandle` — REAL.
+`WinHttpCloseHandle` — REAL. Network failures and malformed replies
+fail with the WinHTTP error (12007 / 12029 / 12030 / 12152); there is
+no synthesized response. Header lengths are honoured; a resend keeps
+`AddRequestHeaders` headers once and replaces the previous send's.
 
 `WinHttpWebSocket*`, `WinHttpSetStatusCallback`,
 `WinHttpQueryAuthSchemes`, `WinHttpSetCredentials` — STUB.
@@ -2584,7 +2748,9 @@ persistence).
 ### crypt32.dll  (~1 330 LOC, ~50 exports)
 
 > **Status:** thin certificate-store wrapper. PFX parsing is
-> partial. Certificate-chain validation is STUB.
+> partial. Certificate-chain validation is not implemented and fails
+> closed. `CryptGenRandom` draws from the kernel CSPRNG
+> (`SYS_RANDOM_BYTES`, chunked to 1 MiB; a short fill fails).
 
 `CertOpenStore`, `CertCloseStore`,
 `CertFindCertificateInStore`, `CertEnumCertificatesInStore`,
@@ -2594,8 +2760,13 @@ REAL (Base64 + hex encodings).
 `CryptDecodeObject{,Ex}`, `CryptEncodeObject{,Ex}` — REAL for
 a small ASN.1 subset (X.509 fields).
 
-`CertGetCertificateChain`, `CertVerifyCertificateChainPolicy`
-— STUB. PFX import / export — STUB.
+`CertGetCertificateChain` — STUB. `CertVerifyCertificateChainPolicy`
+— fails closed: reports `CERT_E_UNTRUSTEDROOT` in the policy status
+and returns FALSE with `NTE_NOT_SUPPORTED`; it never reports a chain
+as trusted. `CryptVerifyCertificateSignature{,Ex}` — fail closed
+(FALSE, `NTE_NOT_SUPPORTED`). GAP: real chain building and signature
+verification; revisit with an ASN.1/RSA/ECDSA verifier. PFX import /
+export — STUB.
 `CryptSignAndEncryptMessage`, `CryptDecryptAndVerifyMessageSignature`
 — STUB.
 
@@ -2636,7 +2807,18 @@ short syscall result fails the request.
 `BCryptOpenAlgorithmProvider`, `BCryptCloseAlgorithmProvider`,
 `BCryptCreateHash`, `BCryptHashData`, `BCryptFinishHash`,
 `BCryptDestroyHash`, `BCryptGetProperty`, `BCryptGenRandom`
-— REAL for SHA-256, SHA-384, SHA-512, SHA-1, MD5, RNG.
+— REAL for SHA-256, SHA-384, SHA-512, SHA-1, MD5, RNG, and for
+HMAC over each hash (`BCRYPT_ALG_HANDLE_HMAC_FLAG`, RFC 2104; the
+key is wiped on Destroy, and already on Finish unless the object is
+`BCRYPT_HASH_REUSABLE_FLAG`). Verified against RFC 4231 / RFC 2202
+vectors. Unknown algorithms fail (`OpenAlgorithmProvider` →
+`STATUS_NOT_FOUND`; `CreateHash` on a non-hash provider →
+`STATUS_NOT_SUPPORTED`) instead of yielding a placeholder digest.
+Hash handles carry a slot generation: after `FinishHash` the object
+refuses further use until `DestroyHash` frees it, so a stale handle
+cannot touch a reused slot. `BCRYPT_HASH_REUSABLE_FLAG` restarts the
+object after Finish. `FinishHash` requires `cbOutput` equal to the
+digest size (`STATUS_INVALID_PARAMETER` otherwise).
 SHA-384 and SHA-512 share one FIPS 180-4 §6.4 core; SHA-384
 differs only in the eight initial-hash values and the
 truncated 48-byte output.
@@ -2672,7 +2854,14 @@ service thread invokes the registered TIMECALLBACK when
 due_time arrives. `TIME_PERIODIC` re-arms; one-shot
 self-deactivates. The thread spawns through direct
 `SYS_THREAD_CREATE` / `SYS_SLEEP_MS` syscalls because
-winmm.dll's build pipeline doesn't link kernel32.dll.
+winmm.dll's build pipeline doesn't link kernel32.dll; a failed
+create fails `timeSetEvent` (returns 0) and the next call retries.
+Timer ids carry a per-slot generation, so a stale id is refused
+(`MMSYSERR_INVALPARAM`) instead of killing the timer that reused
+its slot; a spinlock guards the table and is never held across a
+callback. `TIME_KILL_SYNCHRONOUS` makes `timeKillEvent` wait for a
+callback already running, one-shot timers included (a callback
+killing its own timer does not wait). Host test: `test_w3eg4_winmm`.
 `PlaySoundW` — STUB silent. `mciSendStringW` — STUB.
 `waveOut*` — STUB (T12-03 — needs HDA backend wiring).
 
@@ -2694,8 +2883,11 @@ Covered under DirectX peripheral DLLs in §7.
                                   `DuetOS_D3D9_PeekBackBuffer`
 
 **IDirect3D9** vtable slots — REAL: 0..2 IUnknown, 4
-GetAdapterCount, 16 CreateDevice. STUB: 5 GetAdapterIdentifier,
-6..15 (everything else).
+GetAdapterCount, 14 GetDeviceCaps, 16 CreateDevice. STUB: 5
+GetAdapterIdentifier, 6..13, 15. `Direct3DCreate9Ex` returns
+`D3DERR_NOTAVAILABLE` and QueryInterface refuses `IDirect3D9Ex`
+(STUB: no Ex vtables) so titles take their `Direct3DCreate9` path
+instead of calling Ex slots past the 17-slot table.
 
 **IDirect3DDevice9** vtable slots (canonical d3d9.h order) —
 REAL: 0..2 IUnknown, 17 Present, 23 CreateTexture (BGRA8 backing
@@ -2704,7 +2896,12 @@ BeginScene, 42 EndScene, 43 Clear, 44 SetTransform, 45
 GetTransform, 47 SetViewport, 57 SetRenderState, 58
 GetRenderState, 65 SetTexture (no-op), 81 DrawPrimitive,
 82 DrawIndexedPrimitive, 83 DrawPrimitiveUP, 89 SetFVF, 90
-GetFVF, 100 SetStreamSource, 104 SetIndices.
+GetFVF, 100 SetStreamSource, 104 SetIndices. SetStreamSource /
+SetIndices hold a COM reference on the bound buffer; draws skip any
+primitive whose vertex or index lies past the bound buffer's end
+(a stream offset or start index past the end is
+`D3DERR_INVALIDCALL`). GAP: streams 1..15 are accepted and ignored.
+Host test: `test_w3eg4_d3d9`.
 
 STUB: every other slot (Reset, GetSwapChain, GetBackBuffer,
 SetMaterial, lighting, clip planes, vertex shaders 91..99,
@@ -2840,7 +3037,10 @@ GetGPUVirtualAddress. STUB: WriteToSubresource,
 ReadFromSubresource, GetHeapProperties.
 
 **ID3D12Fence** — REAL: GetCompletedValue, SetEventOnCompletion,
-Signal.
+Signal. SetEventOnCompletion signals the event at once when the
+value is already reached, otherwise from the CPU or queue Signal
+that reaches it (up to 16 armed events per fence — GAP); a NULL
+event blocks until then. Host test: `test_w3eg4_d3d12_fence`.
 
 **ID3D12RootSignature** / **ID3D12PipelineState** — opaque
 handles; QueryInterface + Release work; methods are STUB.
@@ -2880,7 +3080,15 @@ STUB: gamma controls, ownership, GetDisplaySurfaceData,
 GetFrameStatistics.
 
 **IDXGISwapChain / IDXGISwapChain1** — REAL: Present, GetBuffer,
-GetDesc, ResizeBuffers. STUB: SetFullscreenState,
+GetDesc, ResizeBuffers. GetBuffer hands out the cross-DLL
+`DxTex2DBridge` for `IID_ID3D11Texture2D` / `ID3D11Resource` /
+`IUnknown` only (any other IID is `E_NOINTERFACE`); each live bridge
+pins the chain, and ResizeBuffers returns `DXGI_ERROR_INVALID_CALL`
+while one is alive (the DXGI contract), so the back buffer is never
+freed under a bridge or a D3D11 view on it (views hold a reference
+on the bridge). The D3D11-created swap chain follows the same rule
+for its cached back-buffer texture. Host tests:
+`test_w3eg4_dxgi_lifetime`, `test_w3eg4_d3d11_lifetime`. STUB: SetFullscreenState,
 GetFullscreenState, ResizeTarget, GetContainingOutput,
 GetFrameStatistics, GetLastPresentCount.
 
@@ -2908,12 +3116,15 @@ ReloadSystemMetrics, GetDesktopDpi, the rectangle / rounded-
 rectangle / ellipse / geometry / stroke-style factory methods,
 CreateDxgiSurfaceRenderTarget, CreateDCRenderTarget.
 
-**ID2D1HwndRenderTarget** — REAL: BeginDraw, EndDraw, Clear,
-CreateSolidColorBrush, FillRectangle, DrawRectangle,
-FillEllipse, DrawEllipse, DrawLine, FillTriangles, GetSize,
-SetTransform, GetTransform, Resize. STUB: every text / glyph
-method (DrawText, DrawTextLayout, DrawGlyphRun), every gradient
-brush, every bitmap method, layers, clip rectangles.
+**ID2D1HwndRenderTarget** — REAL, at the SDK `d2d1.h` slots (8
+CreateSolidColorBrush, 15..23 Draw/Fill primitives and geometry,
+27 DrawText, 30/31 Set/GetTransform, 45/46 axis-aligned clip, 47
+Clear, 48 BeginDraw, 49 EndDraw, 53 GetSize, 58 Resize, 59
+GetHwnd). Every other slot is an inert stub; the old v0 aliases
+at 26/27/28/29/32/38/57 (which ran a different method with a
+different signature) are gone. STUB: DrawTextLayout,
+DrawGlyphRun, DrawBitmap, FillMesh, every gradient brush, every
+bitmap method, layers. Host test: `test_w3eg4_d2d1_slots`.
 
 **ID2D1SolidColorBrush** — REAL: AddRef / Release / vtable
 shape. Brush colour mutate / opacity / transform are STUB
@@ -2925,6 +3136,12 @@ shape. Brush colour mutate / opacity / transform are STUB
 (returns object; doesn't actually shape glyphs). STUB:
 CreateFontFileReference, CreateFontFace,
 CreateTextAnalyzer, the rendering-parameter family.
+
+**IDWriteTextFormat** — 28-slot vtable in SDK order: REAL 3
+SetTextAlignment, 11 GetTextAlignment, 18 GetLineSpacing (creation
+default: DEFAULT / 0 / 0), 20 GetFontFamilyNameLength, 21
+GetFontFamilyName, 25 GetFontSize. The layout inherits the same
+slots. Host test: `test_w3eg4_dwrite_slots`.
 
 **IDWriteTextLayout** — REAL: GetMaxWidth (slot 42),
 GetMaxHeight (slot 43), GetMetrics (slot 60 — monospace
@@ -3016,9 +3233,31 @@ it checks are the real connection state.
 ### xaudio2_8.dll  (~315 LOC) — `XAudio2Create`, `CreateAudioReverb`, `CreateAudioVolumeMeter`
 
 **IXAudio2** vtable — REAL: CreateMasteringVoice,
-CreateSourceVoice, StartEngine, StopEngine. **IXAudio2Voice**
-— REAL: SetVolume, GetVolume, Start, Stop, DestroyVoice. STUB:
-audio actually plays (HDA mixer not wired).
+CreateSourceVoice, StartEngine, StopEngine, RegisterForCallbacks /
+UnregisterForCallbacks (engine callbacks get OnProcessingPassStart
+/ End around each consumption pass). **IXAudio2SourceVoice** —
+REAL: SetVolume, GetVolume, Start, Stop, SubmitSourceBuffer
+(queues up to 64 buffers, PlayBegin/PlayLength honoured, a buffer
+shorter than one frame or a PlayBegin past its end is
+`XAUDIO2_E_INVALID_CALL`; a started
+voice consumes the queue in order through the duet_audio_mix graph
+into `SYS_AUDIO_WRITE`), FlushSourceBuffers, GetState (packed
+20-byte `XAUDIO2_VOICE_STATE`), DestroyVoice; the voice callback
+gets OnVoiceProcessingPassStart (BytesRequired 0) / End around each
+consumption pass and OnBufferStart / OnBufferEnd / OnStreamEnd per
+buffer. FlushSourceBuffers reports every dropped buffer through
+OnBufferEnd; called from a callback it keeps only a buffer still in
+its OnBufferStart (from OnBufferEnd / OnStreamEnd that buffer is
+already done, so the whole remaining queue is flushed). No engine
+thread: consumption runs synchronously in Start and Submit, so
+**every callback runs on the app thread that called Start or
+SubmitSourceBuffer**. An app that holds a lock across Submit and
+takes the same lock in its voice or engine callback deadlocks here
+(on Windows the callbacks come from the XAudio2 engine thread, so
+that pattern only blocks briefly). A Submit / Start / Stop from
+inside a callback is folded into the running pass, never re-entered.
+GAP: buffer loops (LoopCount) play once. Host test:
+`test_w3eg4_xaudio2`.
 
 ### dsound.dll  (~370 LOC) — `DirectSoundCreate{,8}`, `DirectSoundEnumerateA/W`, `GetDeviceID`
 
@@ -3089,7 +3328,13 @@ cleanly — many apps then fall back to D3D11.
 `CoTaskMemFree`, `CoTaskMemRealloc` — REAL (forward to
 HeapAlloc / HeapFree).
 `CLSIDFromString`, `IIDFromString`, `StringFromCLSID`,
-`StringFromGUID2` — REAL.
+`StringFromGUID2` — REAL. `CoCreateGuid` — REAL: RFC 4122 v4 GUID
+from the kernel CSPRNG (`SYS_RANDOM_BYTES`); fails with
+`HRESULT_FROM_WIN32(RPC_S_UUID_NO_ADDRESS)` if the kernel cannot
+supply 16 bytes (no fallback generator; same in `ole32_32`). rpcrt4
+`UuidCreate` (and `rpcrt4_32`) likewise: v4 UUID from
+`SYS_RANDOM_BYTES`, `RPC_S_UUID_NO_ADDRESS` on failure;
+`UuidCreateSequential` seeds its clock sequence/node the same way.
 `CoGetClassObject`, `CoCreateInstance{,Ex}` — REAL for
 registered in-process class factories plus built-in factory
 registrations for StdComponentCategoriesMgr / FileOpenDialog /
@@ -3263,10 +3508,13 @@ above and are deliberately absent from this list.
 - **wevtapi.dll** — Windows Event Log API.
 - **dxgidebug.dll** — DXGI debug runtime (we expose
   DXGIGetDebugInterface but the real debug DLL is separate).
-- **api-ms-win-crt-*-l1-1-0.dll** — UCRT API-Set DLLs. We
-  have a single ucrtbase.dll; real Windows ships ~30 API-set
-  shims that all forward into ucrtbase. Some PEs import
-  through the API-set names rather than ucrtbase directly.
+- **api-ms-win-crt-*-l1-1-0.dll** — UCRT API-Set DLLs: REAL as
+  forwarders. `kernel/loader/apiset_static.cpp` maps every
+  `api-ms-win-crt-*-l1` contract (conio, convert, environment,
+  filesystem, heap, locale, math, multibyte, private, process,
+  runtime, stdio, string, time, utility) to the single
+  `ucrtbase.dll`, so PEs importing through the API-set names
+  resolve. No separate shim DLLs exist on disk.
 
 ---
 
@@ -3328,8 +3576,10 @@ above and are deliberately absent from this list.
   configured limits, kill-on-close, nesting, and a verdict-bearing
   multi-process QEMU profile are still GAP.
 - **Token impersonation / RestrictedSids** — STUB.
-- **DACL / SACL enforcement** — `AccessCheck` always returns
-  ALLOWED; the kCap* kernel gate is the real ACL.
+- **DACL / SACL enforcement** — advapi32 `AccessCheck` and ntdll
+  `NtAccessCheck` evaluate a caller-supplied DACL against a fixed
+  userland token, but no kernel object carries a security descriptor:
+  the kCap* kernel gate is the real ACL.
 - **Async I/O** — `OVERLAPPED`, `IOCompletionPort`, the
   Wait-for-overlapped family — STUB.
 - **APC delivery** — `QueueUserAPC` / `WaitForSingleObjectEx`
@@ -3422,8 +3672,12 @@ above and are deliberately absent from this list.
 
 ### Tooling / instrumentation
 
-- **ETW (Event Tracing for Windows)** — `EventRegister`,
-  `EventWrite`, all of `tdh.h` — STUB.
+- **ETW (Event Tracing for Windows)** — `EventRegister` /
+  `EventWrite*` / `EventEnabled` / `EventSetInformation` run an
+  in-process provider/session registry with a bounded event ring
+  (`advapi32`, `advapi32_32`); the per-process `ignore_etw` app-compat
+  flag (`<exe>.duetcompat`, `SYS_COMPAT_QUERY` bit 1) turns them into
+  success no-ops. `tdh.h` decoding — MISSING (no `tdh.dll`).
 - **PerfMon** — STUB.
 - **WMI** — STUB.
 - **Windows Error Reporting** — STUB.
@@ -4025,10 +4279,10 @@ binaries (`vkcube.exe`, `7zFM.exe`, `WinRAR.exe`, `python.exe` 3.12,
 - **`opengl32.dll`** (`0x10400000`, 110 exports + `wglGetProcAddress` GL 1.2..3.3 / WGL ARB/EXT resolver) — **REAL** WGL context lifecycle + software RGBA backbuffer rasterizer presenting via `SYS_VK_CALL` (`VkOp_PresentClient`), wired to `gdi32.dll` (`ChoosePixelFormat`, `DescribePixelFormat`, `GetPixelFormat`, `SetPixelFormat`, `SwapBuffers`).
 - **`xinput1_3.dll`** (`0x103A0000`, 11 exports) — **REAL** shared XInput surface with canonical Windows ordinals `@2..@8, @100..@103` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`, `XInputEnable`, `XInputGetStateEx`, etc.).
 - **`hid.dll`** (`0x10360000`, 26 exports) — **STUB** HID device/preparsed-data/caps API (`HidD_GetHidGuid` returns canonical HID GUID; device queries fail closed).
-- **`imm32.dll`** (`0x10370000`, 31 exports) — **STUB** IME context/composition/candidate API (clean non-IME defaults).
+- **`imm32.dll`** (`0x10370000`, 31 exports) — no IME is installed; the one input context keeps the open status, conversion status, composition form and candidate forms an app sets (getters return them; the form getters fail until set), and `ImmSetCompositionString` fails (no IME to carry it out). Host test: `test_w3eg4_imm32`.
 - **`msimg32.dll`** (`0x10380000`, 5 exports) — **STUB** (`AlphaBlend`, `TransparentBlt`, `GradientFill`).
 - **`powrprof.dll`** (`0x10390000`, 13 exports) — **STUB** power scheme / suspend-resume notification / capabilities API.
-- **`gdiplus.dll`** (`0x103B0000`, 51 exports) — **STUB** GDI+ startup/shutdown, graphics, pen/brush/path, and bitmap lifecycle helpers.
+- **`gdiplus.dll`** (`0x103B0000`, 51 exports) — GDI+ startup/shutdown, graphics, pen/brush/path helpers; bitmaps own a straight-ARGB pixel store (`GdipCreateBitmapFromScan0` imports 24/32bpp scan0 data — copied, not aliased (GAP); `GdipBitmapGetPixel` / `SetPixel` bounds-checked; `GdipCloneImage` copies pixels). STUB: `GdipCreateBitmapFromHBITMAP` wraps the handle with fixed 16x16 dimensions and no readable pixels. Host test: `test_w3eg4_gdiplus`.
 - **`wldap32.dll`** (`0x103C0000`, 16 canonical ordinal exports `@22..@301`) — **STUB** LDAP client entry points.
 - **`faultrep.dll`** (`0x103D0000`, 3 exports) — **STUB** (`ReportFault`, `AddERExcludedApplicationA/W`).
 - **`mpr.dll`** (`0x10320000`, 17 exports) — **STUB** `WNet*` network resource enumeration / connection helpers.

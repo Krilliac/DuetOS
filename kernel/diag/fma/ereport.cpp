@@ -1,6 +1,7 @@
 #include "diag/fma/ereport.h"
 
 #include "cpu/percpu.h"
+#include "diag/trap_mailbox.h"
 #include "sched/sched.h"
 
 namespace duetos::diag::fma
@@ -9,21 +10,28 @@ namespace duetos::diag::fma
 namespace
 {
 
-// The ring itself. Fixed BSS. Slot indexed by `head % kEreportRingSize`.
-// Head bumps atomically on every `EreportPost`; once head exceeds the
-// ring size we are in steady-state wrap mode (oldest entry overwritten
-// silently — `events_dropped` ticks for the first overrun and every
-// subsequent overwrite).
-constinit Ereport g_ring[kEreportRingSize] = {};
+// The ring itself. Fixed BSS. Slot indexed by `(ticket - 1) % kEreportRingSize`
+// where `ticket` is the post's unique value of the head counter.
+//
+// Each slot is a TrapMailbox (diag/trap_mailbox.h): a poster claims the
+// slot's sequence word before writing and publishes it after, and the
+// walker copies a slot only when its sequence is stable across the copy.
+// The entry carries its ticket, so the walker also rejects a slot that
+// is still empty, being written, or already reused by a later lap. The
+// head bump alone (the old scheme) published the slot index before the
+// payload was written, so a concurrent walk read half-written events
+// (B44).
+struct RingEntry
+{
+    u64 ticket; // head value claimed by the post that wrote this entry
+    Ereport ev;
+};
+constinit diag::TrapMailbox<RingEntry> g_ring[kEreportRingSize] = {};
 
 // Monotonic head counter. Bumped via __atomic_add_fetch(..., ACQ_REL)
-// so that:
-//   - Posters race-free claim distinct slot indices.
-//   - The walker reads a stable snapshot of head, then walks slots
-//     [head-N .. head) under the program-order rule (the slot stores
-//     are sequenced after the head bump's prior value but BEFORE
-//     publication of the new head, so a reader that observes head=N
-//     can safely read slot (N-1)).
+// so posters race-free claim distinct tickets. The walker snapshots it
+// to know which tickets to look for; publication of each slot's payload
+// is the slot's own sequence word, not the head.
 constinit u64 g_head = 0;
 
 // Lifetime stats.
@@ -56,12 +64,10 @@ void CopyDetector(char* dst, u32 cap, const char* src)
 
 void EreportPost(EreportClass cls, EreportSeverity sev, u64 target_id, u64 aux0, u64 aux1, const char* detector)
 {
-    // Claim a unique slot. The atomic returns the NEW head — the
-    // slot WE wrote to is at (new_head - 1) % ring_size.
+    // Claim a unique ticket. The atomic returns the NEW head — the
+    // slot WE write to is at (new_head - 1) % ring_size.
     const u64 new_head = __atomic_add_fetch(&g_head, 1, __ATOMIC_ACQ_REL);
     const u64 slot_idx = (new_head - 1) % kEreportRingSize;
-
-    Ereport& slot = g_ring[slot_idx];
 
     // Once head exceeds the ring size, every post overwrites a slot
     // that was previously valid. Bump the drop count so consumers
@@ -71,15 +77,26 @@ void EreportPost(EreportClass cls, EreportSeverity sev, u64 target_id, u64 aux0,
         __atomic_add_fetch(&g_events_dropped, 1, __ATOMIC_RELAXED);
     }
 
-    slot.timestamp_ticks = sched::SchedNowTicks();
-    slot.cls = cls;
-    slot.severity = sev;
-    slot._pad0 = 0;
-    slot.source_cpu = cpu::CurrentCpuIdOrBsp();
-    slot.target_id = target_id;
-    slot.aux0 = aux0;
-    slot.aux1 = aux1;
-    CopyDetector(slot.detector, sizeof(slot.detector), detector);
+    // Build the event privately, then publish it in one mailbox post.
+    RingEntry entry = {};
+    entry.ticket = new_head;
+    entry.ev.timestamp_ticks = sched::SchedNowTicks();
+    entry.ev.cls = cls;
+    entry.ev.severity = sev;
+    entry.ev._pad0 = 0;
+    entry.ev.source_cpu = cpu::CurrentCpuIdOrBsp();
+    entry.ev.target_id = target_id;
+    entry.ev.aux0 = aux0;
+    entry.ev.aux1 = aux1;
+    CopyDetector(entry.ev.detector, sizeof(entry.ev.detector), detector);
+
+    // Collided: another poster is mid-write on this slot (the ring
+    // lapped while it ran, or an interrupt posted over it on this CPU).
+    // Never wait from here; this event is dropped and counted.
+    if (diag::TrapMailboxPost(g_ring[slot_idx], entry) == diag::TrapPostResult::Collided)
+    {
+        __atomic_add_fetch(&g_events_dropped, 1, __ATOMIC_RELAXED);
+    }
 
     __atomic_add_fetch(&g_events_total, 1, __ATOMIC_RELAXED);
 }
@@ -116,8 +133,17 @@ void EreportWalk(u32 max, EreportWalkCb cb, void* cookie)
 
     for (u64 i = 0; i < to_walk; ++i)
     {
-        const u64 slot_idx = (head - 1 - i) % kEreportRingSize;
-        cb(g_ring[slot_idx], cookie);
+        // Ticket `head - i` lives in slot (head - i - 1) % size. Skip a
+        // slot that is unwritten, mid-write, or reused by a later lap:
+        // the callback only ever sees a complete event.
+        const u64 ticket = head - i;
+        const u64 slot_idx = (ticket - 1) % kEreportRingSize;
+        RingEntry entry = {};
+        if (!diag::TrapMailboxPeek(g_ring[slot_idx], &entry) || entry.ticket != ticket)
+        {
+            continue;
+        }
+        cb(entry.ev, cookie);
     }
 }
 

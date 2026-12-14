@@ -62,7 +62,7 @@ const char* CompletionCodeName(u32)
 {
     return "stub";
 }
-bool DoControlIn(Runtime&, DeviceState*, u8, u8, u16, u16, u16, const char*)
+bool DoControlInActual(Runtime&, DeviceState*, u8, u8, u16, u16, u16, const char*, u16*)
 {
     return false;
 }
@@ -158,6 +158,11 @@ void GamepadDisconnect(u32) {}
 namespace duetos::sched
 {
 void SchedSleepTicks(u64) {}
+// block.cpp binds an install grant to the writing task; one fake task here.
+u64 CurrentTaskId()
+{
+    return 1;
+}
 } // namespace duetos::sched
 
 namespace duetos::sync

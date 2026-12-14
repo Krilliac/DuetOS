@@ -40,6 +40,18 @@ constinit u16 g_gpe1_base = 0;
 constinit u8 g_gpe1_half = 0;
 constinit u32 g_gpe0_armed_mask = 0;
 constinit u32 g_gpe1_armed_mask = 0;
+// Armed bits whose AML handler is `\_GPE._Lxx` (level-triggered). Every
+// other armed bit (an `_Exx` method or the EC GPE) is edge-triggered.
+// AcpiSciReenableGpes clears status only for these.
+constinit u32 g_gpe0_level_mask = 0;
+constinit u32 g_gpe1_level_mask = 0;
+
+// Port I/O adapter for AcpiSciGpeBlockReenable.
+struct ArchPortIo
+{
+    u8 Inb(u16 port) { return arch::Inb(port); }
+    void Outb(u16 port, u8 value) { arch::Outb(port, value); }
+};
 
 // IRQ context. No AML, no allocation, no blocking. Read + write-1-
 // clear PM1 / GPE status, latch what fired, wake the worker.
@@ -200,6 +212,7 @@ void AcpiSciInit(sched::WaitQueue* wake)
     // `\_GPE._Exx` AML methods and the EC `_GPE` index. Unknown GPEs stay
     // masked so an unhandled level-triggered source can never storm.
     GpeEnableMasks gpe_masks{};
+    GpeEnableMasks level_masks{};
     const u8 gpe1_base_idx = Gpe1Base();
     const u32 ns_count = AmlNamespaceCount();
     for (u32 i = 0; i < ns_count; ++i)
@@ -212,6 +225,10 @@ void AcpiSciInit(sched::WaitQueue* wake)
         if (AcpiSciParseGpeMethodPath(entry->path, &gpe_bit, &is_level))
         {
             (void)AcpiSciAddGpeBit(&gpe_masks, gpe_bit, g_gpe0_half, g_gpe1_half, gpe1_base_idx);
+            if (is_level)
+            {
+                (void)AcpiSciAddGpeBit(&level_masks, gpe_bit, g_gpe0_half, g_gpe1_half, gpe1_base_idx);
+            }
         }
     }
     u8 ec_gpe = 0;
@@ -221,6 +238,8 @@ void AcpiSciInit(sched::WaitQueue* wake)
     }
     g_gpe0_armed_mask = gpe_masks.gpe0_mask;
     g_gpe1_armed_mask = gpe_masks.gpe1_mask;
+    g_gpe0_level_mask = level_masks.gpe0_mask;
+    g_gpe1_level_mask = level_masks.gpe1_mask;
 
     // Clear stale GPE status and program exact selective enable masks.
     for (u8 i = 0; i < g_gpe0_half; ++i)
@@ -241,19 +260,38 @@ void AcpiSciInit(sched::WaitQueue* wake)
     }
 
     // Route the SCI line through the IOAPIC and install the handler.
-    // SCI_INT is reported as an ISA-style IRQ; the vector follows
-    // the same 0x20+irq convention as timer/keyboard, and
-    // IsaIrqToGsi applies any MADT override (the SCI is normally
-    // level/active-low and the firmware ships an override for it).
+    // SCI_INT is reported as an ISA-style IRQ, and IsaIrqToGsi applies
+    // any MADT override (the SCI is normally level/active-low and the
+    // firmware ships an override for it). A legacy IRQ 0..15 keeps the
+    // 0x20+irq convention of timer/keyboard: that band (32..47) sits
+    // below the dynamic vector pool. Any higher SCI_INT would land
+    // 0x20+irq inside the MSI/MSI-X pool (or the IPI band) and collide
+    // with a live owner, so it takes a vector from the pool instead.
     const u16 sci_irq = SciVector();
-    if (sci_irq > 222)
+    if (sci_irq > 0xFFu)
     {
-        KLOG_WARN("acpi/sci", "SCI_INT out of ISA range — SCI not serviced");
+        KLOG_WARN("acpi/sci", "SCI_INT out of range; SCI not serviced");
         return;
     }
-    const u8 vector = static_cast<u8>(0x20 + sci_irq);
+    // IOAPIC redirection entries carry an 8-bit physical destination;
+    // LapicCurrentId() is x2APIC-correct, and an ID that does not fit
+    // would silently route the SCI to APIC 0, so refuse it before
+    // taking a pool vector that would then leak.
+    const u32 bsp_apic_id = arch::LapicCurrentId();
+    if (bsp_apic_id > 0xFFu)
+    {
+        KLOG_WARN_V("acpi/sci", "BSP APIC ID does not fit an IOAPIC destination; SCI not serviced", bsp_apic_id);
+        return;
+    }
+    const u8 bsp_id = static_cast<u8>(bsp_apic_id);
+    constexpr u16 kIsaIrqCount = 16;
+    const u8 vector = (sci_irq < kIsaIrqCount) ? static_cast<u8>(0x20 + sci_irq) : arch::IrqAllocVector();
+    if (vector == 0)
+    {
+        KLOG_ERROR_V("acpi/sci", "no free IRQ vector for SCI_INT; SCI not serviced", sci_irq);
+        return;
+    }
     const u32 gsi = IsaIrqToGsi(static_cast<u8>(sci_irq));
-    const u8 bsp_id = static_cast<u8>(arch::LapicRead(arch::kLapicRegId) >> 24);
 
     g_active = true; // before routing — the line may already be asserted
     arch::IrqInstall(vector, &SciHandler);
@@ -289,27 +327,12 @@ void AcpiSciReenableGpes(u32 gpe0_bits, u32 gpe1_bits)
     const u32 re1 = gpe1_bits & g_gpe1_armed_mask;
     if (re0 == 0 && re1 == 0)
         return;
+    // Edge bits keep any status latched while they were masked (a new
+    // event); level bits are cleared now that their handler has run.
     sync::SpinLockGuard g(g_sci_lock);
-    for (u8 i = 0; i < g_gpe0_half && i < 4u; ++i)
-    {
-        const u8 mask = static_cast<u8>((re0 >> (8u * i)) & 0xFFu);
-        if (mask == 0)
-            continue;
-        const u16 sp = static_cast<u16>(g_gpe0_base + i);
-        const u16 ep = static_cast<u16>(g_gpe0_base + g_gpe0_half + i);
-        arch::Outb(sp, mask); // clear residual status before unmasking
-        arch::Outb(ep, static_cast<u8>(arch::Inb(ep) | mask));
-    }
-    for (u8 i = 0; i < g_gpe1_half && i < 4u; ++i)
-    {
-        const u8 mask = static_cast<u8>((re1 >> (8u * i)) & 0xFFu);
-        if (mask == 0)
-            continue;
-        const u16 sp = static_cast<u16>(g_gpe1_base + i);
-        const u16 ep = static_cast<u16>(g_gpe1_base + g_gpe1_half + i);
-        arch::Outb(sp, mask);
-        arch::Outb(ep, static_cast<u8>(arch::Inb(ep) | mask));
-    }
+    ArchPortIo io;
+    AcpiSciGpeBlockReenable(io, g_gpe0_base, g_gpe0_half, re0, g_gpe0_level_mask);
+    AcpiSciGpeBlockReenable(io, g_gpe1_base, g_gpe1_half, re1, g_gpe1_level_mask);
 }
 
 void AcpiSciSelfTest()
@@ -348,7 +371,29 @@ void AcpiSciSelfTest()
             "GPE1 selective mask wrong");
     KASSERT(!AcpiSciAddGpeBit(&m, 50u, 4u, 2u, 32u), "acpi/sci", "OOB GPE bit accepted");
 
-    arch::SerialWrite("[acpi/sci-selftest] PASS\n");
+    // GPE re-arm on a fake 1-byte block (status at 0x100, enable at
+    // 0x101). Bit 0 is edge, bit 1 is level; both latched status while
+    // masked. The edge status must survive (it is a new event), the
+    // level status must be cleared, and both enable bits must be set.
+    {
+        struct FakeGpeBlock
+        {
+            u8 status = 0x03u;
+            u8 enable = 0x00u;
+            u8 Inb(u16 port) { return (port == 0x100u) ? status : enable; }
+            void Outb(u16 port, u8 value)
+            {
+                if (port == 0x100u)
+                    status = static_cast<u8>(status & ~value); // write-1-clear
+                else
+                    enable = value;
+            }
+        } blk;
+        AcpiSciGpeBlockReenable(blk, 0x100u, 1u, /*reenable=*/0x03u, /*level=*/0x02u);
+        KASSERT(blk.status == 0x01u && blk.enable == 0x03u, "acpi/sci", "GPE re-arm dropped an edge or kept a level");
+    }
+
+    arch::SerialWrite("[acpi/sci-selftest] PASS (pm1 decode, latch, gpe parse, gpe re-arm)\n");
 }
 
 } // namespace duetos::acpi

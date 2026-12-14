@@ -101,12 +101,18 @@ struct DomCtx
 
     // Event-listener registry. A flat table is fine: dispatch walks the
     // ancestor chain and scans this list per node, and the cap bounds a
-    // hostile script that registers in a loop. Cap documented below;
-    // registrations past it are silently dropped (matching the parser's
+    // hostile script that registers in a loop. Removed and fired-`once`
+    // entries are tombstoned (live = false) and compacted away when the
+    // outermost dispatch starts and ends, or when a top-level registration
+    // finds the table full (CompactListeners); registrations past
+    // kMaxListeners LIVE entries are dropped (matching the parser's
     // arena-exhaustion "stop growing rather than fault" discipline).
     static constexpr u32 kMaxListeners = 128;
     Listener listeners[kMaxListeners] = {};
     u32 listenerCount = 0;
+    // FireNodePhase loops in progress (nested by re-entrant dispatch). Each
+    // loop walks listener slots by index, so compaction waits until it is 0.
+    u32 dispatchDepth = 0;
 
     // Timers (setTimeout / setInterval). Callbacks are JS closures living in
     // this context's JS arena, so they persist exactly like listeners. The
@@ -197,15 +203,6 @@ bool KeyIs(const char* key, u32 keyLen, const char* lit)
     return true;
 }
 
-// Coerce a JsValue to a NUL-terminated C-string in a caller buffer.
-u32 ValToCStr(const JsValue& v, char* out, u32 cap)
-{
-    u32 n = js::ValueToChars(v, out, cap > 0 ? cap - 1 : 0);
-    if (cap > 0)
-        out[n < cap ? n : cap - 1] = '\0';
-    return n;
-}
-
 // Copy `n` bytes of `s` into the JS scratch arena as a NUL-terminated
 // string and return the arena-owned pointer (or nullptr on exhaustion).
 // The JS arena has no raw CopyString; MakeString gives us the arena-owned
@@ -224,6 +221,27 @@ char* ScratchChars(DomCtx& ctx, char* stackBuf, u32 stackCap, u32 need)
     if (need <= stackCap)
         return stackBuf;
     return static_cast<char*>(ctx.js->Alloc(need, 1));
+}
+
+// ASCII case-folded copy of `s[0..n)`, NUL-terminated, in `stackBuf` when it
+// fits else in the JS arena (so a long tag name is folded at full length).
+// nullptr on JS-arena exhaustion.
+const char* CaseFoldCopy(DomCtx& ctx, char* stackBuf, u32 stackCap, const char* s, u32 n, bool upper)
+{
+    char* out = ScratchChars(ctx, stackBuf, stackCap, n + 1);
+    if (!out)
+        return nullptr;
+    for (u32 i = 0; i < n; ++i)
+    {
+        char ch = s[i];
+        if (upper && ch >= 'a' && ch <= 'z')
+            ch = char(ch - 32);
+        else if (!upper && ch >= 'A' && ch <= 'Z')
+            ch = char(ch + 32);
+        out[i] = ch;
+    }
+    out[n] = '\0';
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -557,14 +575,12 @@ Node* MakeElement(DomCtx& ctx, const char* tag, u32 len)
     if (!n)
         return nullptr;
     n->kind = NodeKind::Element;
-    char low[64];
-    u32 m = len < sizeof(low) ? len : u32(sizeof(low) - 1);
-    for (u32 i = 0; i < m; ++i)
-    {
-        char c = tag[i];
-        low[i] = (c >= 'A' && c <= 'Z') ? char(c + 32) : c;
-    }
-    n->tag = ctx.dom->CopyString(low, m);
+    // Lower-cased at full length (D-S20: no 64-byte cut of a long tag).
+    char lowBuf[64];
+    const char* low = CaseFoldCopy(ctx, lowBuf, sizeof(lowBuf), tag, len, false);
+    if (!low)
+        return nullptr;
+    n->tag = ctx.dom->CopyString(low, len);
     return n->tag ? n : nullptr;
 }
 
@@ -954,6 +970,17 @@ JsValue ArgOr(const JsValue* a, u32 c, u32 i)
     return i < c ? a[i] : JsValue::Undefined();
 }
 
+// A DOMString argument at full length (D-S20): JS ToString of args[i]
+// (undefined when absent), arena-owned and NUL-terminated. Every selector,
+// attribute name, id, tag, class name, classList token and event type comes
+// through here; none is cut to a stack buffer, since a cut selector or id
+// matches a different set and a cut attribute name, token or event type
+// aliases a different one.
+Result<js::JsString*> ArgStr(Interp& I, const JsValue* args, u32 argc, u32 i)
+{
+    return js::ToJsStringResult(I, ArgOr(args, argc, i));
+}
+
 // ---------------------------------------------------------------------------
 // Element methods (recv = the element host object).
 // ---------------------------------------------------------------------------
@@ -963,9 +990,8 @@ Result<JsValue> MGetAttribute(Interp& I, const JsValue& recv, const JsValue* arg
     NodeBind* nb = NodeOf(recv, nctx);
     if (!nb)
         return IllegalInvocation(I);
-    char name[128];
-    ValToCStr(ArgOr(args, argc, 0), name, sizeof(name));
-    const char* v = nb->node->GetAttr(name);
+    JS_TRY_ASSIGN(js::JsString * name, ArgStr(I, args, argc, 0));
+    const char* v = nb->node->GetAttr(name->data);
     if (!v)
         return JsValue::Null();
     return JsValue::Str(js::MakeString(I.arena, v, Slen(v)));
@@ -978,11 +1004,10 @@ Result<JsValue> MSetAttribute(Interp& I, const JsValue& recv, const JsValue* arg
         return IllegalInvocation(I);
     if (nb->node->kind != NodeKind::Element)
         return JsValue::Undefined();
-    char name[128];
-    u32 nl = ValToCStr(ArgOr(args, argc, 0), name, sizeof(name));
-    // The value is taken at full length (no fixed buffer, D-S20).
-    JS_TRY_ASSIGN(js::JsString * val, js::ToJsStringResult(I, ArgOr(args, argc, 1)));
-    if (!val || !SetAttribute(*nb->ctx, nb->node, name, nl, val->data, val->len))
+    // Name and value are taken at full length (no fixed buffer, D-S20).
+    JS_TRY_ASSIGN(js::JsString * name, ArgStr(I, args, argc, 0));
+    JS_TRY_ASSIGN(js::JsString * val, ArgStr(I, args, argc, 1));
+    if (!val || !SetAttribute(*nb->ctx, nb->node, name->data, name->len, val->data, val->len))
         return Err{ErrorCode::OutOfMemory};
     return JsValue::Undefined();
 }
@@ -992,9 +1017,8 @@ Result<JsValue> MHasAttribute(Interp& I, const JsValue& recv, const JsValue* arg
     NodeBind* nb = NodeOf(recv, nctx);
     if (!nb)
         return IllegalInvocation(I);
-    char name[128];
-    ValToCStr(ArgOr(args, argc, 0), name, sizeof(name));
-    return JsValue::Bool(nb->node->GetAttr(name) != nullptr);
+    JS_TRY_ASSIGN(js::JsString * name, ArgStr(I, args, argc, 0));
+    return JsValue::Bool(nb->node->GetAttr(name->data) != nullptr);
 }
 
 Result<JsValue> MRemoveAttribute(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
@@ -1002,9 +1026,8 @@ Result<JsValue> MRemoveAttribute(Interp& I, const JsValue& recv, const JsValue* 
     NodeBind* nb = NodeOf(recv, nctx);
     if (!nb)
         return IllegalInvocation(I);
-    char name[128];
-    ValToCStr(ArgOr(args, argc, 0), name, sizeof(name));
-    RemoveAttribute(nb->node, name);
+    JS_TRY_ASSIGN(js::JsString * name, ArgStr(I, args, argc, 0));
+    RemoveAttribute(nb->node, name->data);
     return JsValue::Undefined();
 }
 
@@ -1227,8 +1250,9 @@ Result<JsValue> MQuerySelector(Interp& I, const JsValue& recv, const JsValue* ar
     NodeBind* nb = NodeOf(recv, nctx);
     if (!nb)
         return IllegalInvocation(I);
-    char sel[256];
-    u32 sl = ValToCStr(ArgOr(args, argc, 0), sel, sizeof(sel));
+    JS_TRY_ASSIGN(js::JsString * selStr, ArgStr(I, args, argc, 0));
+    const char* sel = selStr->data;
+    const u32 sl = selStr->len;
     return WrapNode(*nb->ctx, QueryFindFirst(nb->node, sel, sl));
 }
 
@@ -1237,8 +1261,9 @@ Result<JsValue> MQuerySelectorAll(Interp& I, const JsValue& recv, const JsValue*
     NodeBind* nb = NodeOf(recv, nctx);
     if (!nb)
         return IllegalInvocation(I);
-    char sel[256];
-    u32 sl = ValToCStr(ArgOr(args, argc, 0), sel, sizeof(sel));
+    JS_TRY_ASSIGN(js::JsString * selStr, ArgStr(I, args, argc, 0));
+    const char* sel = selStr->data;
+    const u32 sl = selStr->len;
     NodeListBuilder list(*nb->ctx);
     ForEachQueryMatch(nb->node, sel, sl, [&](Node* n) { return list.Add(n); });
     return list.Finish();
@@ -1251,8 +1276,9 @@ Result<JsValue> MMatches(Interp& I, const JsValue& recv, const JsValue* args, u3
         return IllegalInvocation(I);
     if (nb->node->kind != NodeKind::Element)
         return JsValue::Bool(false);
-    char sel[256];
-    u32 sl = ValToCStr(ArgOr(args, argc, 0), sel, sizeof(sel));
+    JS_TRY_ASSIGN(js::JsString * selStr, ArgStr(I, args, argc, 0));
+    const char* sel = selStr->data;
+    const u32 sl = selStr->len;
     u8 selBuf[2048];
     Arena selArena(selBuf, sizeof(selBuf));
     return JsValue::Bool(MatchesSelectorList(sel, sl, nb->node, selArena));
@@ -1265,8 +1291,9 @@ Result<JsValue> MClosest(Interp& I, const JsValue& recv, const JsValue* args, u3
         return IllegalInvocation(I);
     if (nb->node->kind != NodeKind::Element)
         return JsValue::Null();
-    char sel[256];
-    u32 sl = ValToCStr(ArgOr(args, argc, 0), sel, sizeof(sel));
+    JS_TRY_ASSIGN(js::JsString * selStr, ArgStr(I, args, argc, 0));
+    const char* sel = selStr->data;
+    const u32 sl = selStr->len;
     if (sl == 0)
         return JsValue::Null();
     u8 selBuf[2048];
@@ -1289,11 +1316,11 @@ Result<JsValue> MGetElementsByTagName(Interp& I, const JsValue& recv, const JsVa
     NodeBind* nb = NodeOf(recv, nctx);
     if (!nb)
         return IllegalInvocation(I);
-    char tag[64];
-    u32 tl = ValToCStr(ArgOr(args, argc, 0), tag, sizeof(tag));
-    for (u32 i = 0; i < tl; ++i)
-        if (tag[i] >= 'A' && tag[i] <= 'Z')
-            tag[i] = char(tag[i] + 32);
+    JS_TRY_ASSIGN(js::JsString * tagStr, ArgStr(I, args, argc, 0));
+    char tagBuf[64];
+    const char* tag = CaseFoldCopy(*nb->ctx, tagBuf, sizeof(tagBuf), tagStr->data, tagStr->len, false);
+    if (!tag)
+        return Err{ErrorCode::OutOfMemory};
     NodeListBuilder list(*nb->ctx);
     ForEachByTag(nb->node, tag, [&](Node* n) { return list.Add(n); });
     return list.Finish();
@@ -1304,10 +1331,9 @@ Result<JsValue> MGetElementsByClassName(Interp& I, const JsValue& recv, const Js
     NodeBind* nb = NodeOf(recv, nctx);
     if (!nb)
         return IllegalInvocation(I);
-    char cls[128];
-    ValToCStr(ArgOr(args, argc, 0), cls, sizeof(cls));
+    JS_TRY_ASSIGN(js::JsString * cls, ArgStr(I, args, argc, 0));
     NodeListBuilder list(*nb->ctx);
-    ForEachByClass(nb->node, cls, [&](Node* n) { return list.Add(n); });
+    ForEachByClass(nb->node, cls->data, [&](Node* n) { return list.Add(n); });
     return list.Finish();
 }
 
@@ -1379,8 +1405,9 @@ Result<JsValue> MClassListAdd(Interp& I, const JsValue& recv, const JsValue* arg
         return IllegalInvocation(I);
     if (nb->node->kind != NodeKind::Element)
         return JsValue::Undefined();
-    char tok[128];
-    u32 tl = ValToCStr(ArgOr(args, argc, 0), tok, sizeof(tok));
+    JS_TRY_ASSIGN(js::JsString * tokStr, ArgStr(I, args, argc, 0));
+    const char* tok = tokStr->data;
+    const u32 tl = tokStr->len;
     if (tl > 0 && !ClassListWrite(*nb->ctx, nb->node, tok, tl, true))
         return Err{ErrorCode::OutOfMemory};
     return JsValue::Undefined();
@@ -1393,8 +1420,9 @@ Result<JsValue> MClassListRemove(Interp& I, const JsValue& recv, const JsValue* 
         return IllegalInvocation(I);
     if (nb->node->kind != NodeKind::Element)
         return JsValue::Undefined();
-    char tok[128];
-    u32 tl = ValToCStr(ArgOr(args, argc, 0), tok, sizeof(tok));
+    JS_TRY_ASSIGN(js::JsString * tokStr, ArgStr(I, args, argc, 0));
+    const char* tok = tokStr->data;
+    const u32 tl = tokStr->len;
     if (tl > 0 && !ClassListWrite(*nb->ctx, nb->node, tok, tl, false))
         return Err{ErrorCode::OutOfMemory};
     return JsValue::Undefined();
@@ -1405,8 +1433,9 @@ Result<JsValue> MClassListContains(Interp& I, const JsValue& recv, const JsValue
     NodeBind* nb = ClassListOf(recv, nctx);
     if (!nb)
         return IllegalInvocation(I);
-    char tok[128];
-    u32 tl = ValToCStr(ArgOr(args, argc, 0), tok, sizeof(tok));
+    JS_TRY_ASSIGN(js::JsString * tokStr, ArgStr(I, args, argc, 0));
+    const char* tok = tokStr->data;
+    const u32 tl = tokStr->len;
     return JsValue::Bool(TokenListHas(nb->node->GetAttr("class"), tok, tl));
 }
 
@@ -1419,8 +1448,9 @@ Result<JsValue> MClassListToggle(Interp& I, const JsValue& recv, const JsValue* 
         return IllegalInvocation(I);
     if (nb->node->kind != NodeKind::Element)
         return JsValue::Bool(false);
-    char tok[128];
-    u32 tl = ValToCStr(ArgOr(args, argc, 0), tok, sizeof(tok));
+    JS_TRY_ASSIGN(js::JsString * tokStr, ArgStr(I, args, argc, 0));
+    const char* tok = tokStr->data;
+    const u32 tl = tokStr->len;
     if (tl == 0)
         return JsValue::Bool(false);
     bool has = TokenListHas(nb->node->GetAttr("class"), tok, tl);
@@ -1437,10 +1467,12 @@ Result<JsValue> MClassListReplace(Interp& I, const JsValue& recv, const JsValue*
         return IllegalInvocation(I);
     if (nb->node->kind != NodeKind::Element)
         return JsValue::Bool(false);
-    char oldTok[128];
-    char newTok[128];
-    u32 oldLen = ValToCStr(ArgOr(args, argc, 0), oldTok, sizeof(oldTok));
-    u32 newLen = ValToCStr(ArgOr(args, argc, 1), newTok, sizeof(newTok));
+    JS_TRY_ASSIGN(js::JsString * oldStr, ArgStr(I, args, argc, 0));
+    JS_TRY_ASSIGN(js::JsString * newStr, ArgStr(I, args, argc, 1));
+    const char* oldTok = oldStr->data;
+    const char* newTok = newStr->data;
+    const u32 oldLen = oldStr->len;
+    const u32 newLen = newStr->len;
     if (oldLen == 0 || newLen == 0)
         return JsValue::Bool(false);
 
@@ -1730,6 +1762,33 @@ Result<void> InvokeListener(Interp& I, js::JsFunction* fn, const JsValue& eventV
     return {};
 }
 
+// Drop tombstoned (removed / fired-once) listener slots, keeping the live
+// ones in registration order (dispatch order). A no-op while any dispatch
+// loop is walking the table by index. Runs when the outermost dispatch loop
+// starts and ends (DispatchDepthGuard in FireNodePhase) and when a top-level
+// registration finds the table full, so tombstones never outlive the
+// dispatch that made them: a registration made from inside a listener only
+// sees dead slots created during that same dispatch.
+// Cost: one pass over at most kMaxListeners slots, no allocation; slots move
+// only after the first dead one.
+void CompactListeners(DomCtx& ctx)
+{
+    if (ctx.dispatchDepth != 0)
+        return;
+    u32 w = 0;
+    for (u32 r = 0; r < ctx.listenerCount; ++r)
+    {
+        if (!ctx.listeners[r].live)
+            continue;
+        if (w != r)
+            ctx.listeners[w] = ctx.listeners[r];
+        ++w;
+    }
+    for (u32 i = w; i < ctx.listenerCount; ++i)
+        ctx.listeners[i] = {};
+    ctx.listenerCount = w;
+}
+
 // Fire the matching listeners on a single node for one phase. `wantCapture`
 // selects capture-phase listeners (true) vs bubble/target-phase listeners
 // (false). Returns Ok unless an invoked listener errors; sets `*outStopped`
@@ -1747,6 +1806,27 @@ Result<void> FireNodePhase(Interp& I, DomCtx& ctx, Node* node, const char* type,
 {
     JsValue recv = WrapNode(ctx, node);
     ev->currentTarget = node;
+    // Pins the slot indices this loop walks (no compaction while it runs),
+    // released on every exit including a listener error. The outermost loop
+    // compacts before it takes its snapshot and again once it is done, so
+    // tombstones left by listeners are reclaimed without waiting for a
+    // top-level addEventListener.
+    struct DispatchDepthGuard
+    {
+        DomCtx& c;
+        explicit DispatchDepthGuard(DomCtx& x) : c(x)
+        {
+            CompactListeners(c); // no-op unless this is the outermost loop
+            ++c.dispatchDepth;
+        }
+        ~DispatchDepthGuard()
+        {
+            --c.dispatchDepth;
+            CompactListeners(c); // no-op unless the outermost loop just ended
+        }
+        DispatchDepthGuard(const DispatchDepthGuard&) = delete;
+        DispatchDepthGuard& operator=(const DispatchDepthGuard&) = delete;
+    } depthGuard(ctx);
     u32 snap = ctx.listenerCount;
     for (u32 i = 0; i < snap; ++i)
     {
@@ -1929,7 +2009,6 @@ Result<JsValue> MAddEventListener(Interp& I, const JsValue& recv, const JsValue*
     NodeBind* nb = NodeOf(recv, nctx);
     if (!nb)
         return IllegalInvocation(I);
-    JsValue typeArg = ArgOr(args, argc, 0);
     JsValue fnArg = ArgOr(args, argc, 1);
     if (!fnArg.IsCallable())
         return JsValue::Undefined(); // non-callable listener: no-op (DOM coerces; we drop)
@@ -1938,9 +2017,8 @@ Result<JsValue> MAddEventListener(Interp& I, const JsValue& recv, const JsValue*
     bool passive = false;
     ParseListenerOptions(ArgOr(args, argc, 2), capture, once, passive);
     DomCtx& ctx = *nb->ctx;
-    char tbuf[64];
-    u32 tl = ValToCStr(typeArg, tbuf, sizeof(tbuf));
-    const char* type = JsCopyStr(*ctx.js, tbuf, tl);
+    JS_TRY_ASSIGN(js::JsString * typeStr, ArgStr(I, args, argc, 0));
+    const char* type = JsCopyStr(*ctx.js, typeStr->data, typeStr->len);
     if (!type)
         return Err{ErrorCode::OutOfMemory};
     // De-dupe: the DOM ignores a repeat (type, listener, capture)
@@ -1949,7 +2027,14 @@ Result<JsValue> MAddEventListener(Interp& I, const JsValue& recv, const JsValue*
     if (FindListener(ctx, nb->node, type, fnArg.as.fn, capture) >= 0)
         return JsValue::Undefined();
     if (ctx.listenerCount >= DomCtx::kMaxListeners)
-        return JsValue::Undefined(); // cap reached — drop (documented bound)
+        CompactListeners(ctx);
+    // GAP: the registration is dropped when more than kMaxListeners live
+    // listeners exist, or when live listeners plus the tombstones made
+    // during the current dispatch fill the table (slots cannot move while a
+    // dispatch walks them; the dispatch reclaims them when it ends) —
+    // revisit with an arena-grown listener table if real pages hit it.
+    if (ctx.listenerCount >= DomCtx::kMaxListeners)
+        return JsValue::Undefined();
     Listener& l = ctx.listeners[ctx.listenerCount++];
     l.node = nb->node;
     l.type = type;
@@ -1976,14 +2061,13 @@ Result<JsValue> MRemoveEventListener(Interp& I, const JsValue& recv, const JsVal
     bool ignoredPassive = false;
     ParseListenerOptions(ArgOr(args, argc, 2), capture, ignoredOnce, ignoredPassive);
     DomCtx& ctx = *nb->ctx;
-    char tbuf[64];
-    u32 tl = ValToCStr(ArgOr(args, argc, 0), tbuf, sizeof(tbuf));
-    const char* type = JsCopyStr(*ctx.js, tbuf, tl);
+    JS_TRY_ASSIGN(js::JsString * typeStr, ArgStr(I, args, argc, 0));
+    const char* type = JsCopyStr(*ctx.js, typeStr->data, typeStr->len);
     if (!type)
-        return JsValue::Undefined();
+        return Err{ErrorCode::OutOfMemory};
     i32 idx = FindListener(ctx, nb->node, type, fnArg.as.fn, capture);
     if (idx >= 0)
-        ctx.listeners[idx].live = false; // tombstone; slot reuse not needed at this cap
+        ctx.listeners[idx].live = false; // tombstone; CompactListeners reclaims it
     return JsValue::Undefined();
 }
 
@@ -1996,31 +2080,31 @@ Result<JsValue> MDispatchEvent(Interp& I, const JsValue& recv, const JsValue* ar
     // The event argument may be a string ("click") or an event-like
     // object exposing a `type`. Pull the type out; default to the empty
     // string (no listener will match, returns true).
+    // The type is taken at full length (D-S20: no 64-byte buffer, so two
+    // long types sharing a prefix never alias).
     JsValue arg = ArgOr(args, argc, 0);
-    char tbuf[64];
-    u32 tl = 0;
+    const char* type = "";
     if (arg.type == JsType::Object && arg.as.obj)
     {
         JsValue t{};
         if (js::ObjGet(arg.as.obj, "type", 4, t))
-            tl = ValToCStr(t, tbuf, sizeof(tbuf));
+        {
+            JS_TRY_ASSIGN(js::JsString * typeStr, js::ToJsStringResult(I, t));
+            type = JsCopyStr(*ctx.js, typeStr->data, typeStr->len);
+        }
         else if (const EventState* src = EventOf(arg, nctx))
         {
             // A host event object (re-dispatch): read its type directly.
             // Only a tag-checked event is read; other host objects have no
             // `type` and dispatch the empty type.
-            const u32 n = Slen(src->type);
-            tl = n < sizeof(tbuf) - 1 ? n : u32(sizeof(tbuf) - 1);
-            for (u32 k = 0; k < tl; ++k)
-                tbuf[k] = src->type[k];
-            tbuf[tl] = '\0';
+            type = JsCopyStr(*ctx.js, src->type ? src->type : "", Slen(src->type));
         }
     }
     else
     {
-        tl = ValToCStr(arg, tbuf, sizeof(tbuf));
+        JS_TRY_ASSIGN(js::JsString * typeStr, js::ToJsStringResult(I, arg));
+        type = JsCopyStr(*ctx.js, typeStr->data, typeStr->len);
     }
-    const char* type = JsCopyStr(*ctx.js, tbuf, tl);
     if (!type)
         return Err{ErrorCode::OutOfMemory};
     bool prevented = false;
@@ -2062,9 +2146,8 @@ Result<JsValue> DGetElementById(Interp& I, const JsValue& recv, const JsValue* a
     DomCtx* ctx = DocCtxOf(recv, ctxp);
     if (!ctx)
         return IllegalInvocation(I);
-    char id[128];
-    ValToCStr(ArgOr(args, argc, 0), id, sizeof(id));
-    Node* hit = FindById(ctx->doc, id);
+    JS_TRY_ASSIGN(js::JsString * id, ArgStr(I, args, argc, 0));
+    Node* hit = FindById(ctx->doc, id->data);
     return WrapNode(*ctx, hit); // Null when not found
 }
 
@@ -2073,11 +2156,11 @@ Result<JsValue> DGetElementsByTagName(Interp& I, const JsValue& recv, const JsVa
     DomCtx* ctx = DocCtxOf(recv, ctxp);
     if (!ctx)
         return IllegalInvocation(I);
-    char tag[64];
-    u32 tl = ValToCStr(ArgOr(args, argc, 0), tag, sizeof(tag));
-    for (u32 i = 0; i < tl; ++i)
-        if (tag[i] >= 'A' && tag[i] <= 'Z')
-            tag[i] = char(tag[i] + 32);
+    JS_TRY_ASSIGN(js::JsString * tagStr, ArgStr(I, args, argc, 0));
+    char tagBuf[64];
+    const char* tag = CaseFoldCopy(*ctx, tagBuf, sizeof(tagBuf), tagStr->data, tagStr->len, false);
+    if (!tag)
+        return Err{ErrorCode::OutOfMemory};
     NodeListBuilder list(*ctx);
     ForEachByTag(ctx->doc, tag, [&](Node* n) { return list.Add(n); });
     return list.Finish();
@@ -2088,10 +2171,9 @@ Result<JsValue> DGetElementsByClassName(Interp& I, const JsValue& recv, const Js
     DomCtx* ctx = DocCtxOf(recv, ctxp);
     if (!ctx)
         return IllegalInvocation(I);
-    char cls[128];
-    ValToCStr(ArgOr(args, argc, 0), cls, sizeof(cls));
+    JS_TRY_ASSIGN(js::JsString * cls, ArgStr(I, args, argc, 0));
     NodeListBuilder list(*ctx);
-    ForEachByClass(ctx->doc, cls, [&](Node* n) { return list.Add(n); });
+    ForEachByClass(ctx->doc, cls->data, [&](Node* n) { return list.Add(n); });
     return list.Finish();
 }
 
@@ -2103,8 +2185,9 @@ Result<JsValue> DQuerySelector(Interp& I, const JsValue& recv, const JsValue* ar
     DomCtx* ctx = DocCtxOf(recv, ctxp);
     if (!ctx)
         return IllegalInvocation(I);
-    char sel[256];
-    u32 sl = ValToCStr(ArgOr(args, argc, 0), sel, sizeof(sel));
+    JS_TRY_ASSIGN(js::JsString * selStr, ArgStr(I, args, argc, 0));
+    const char* sel = selStr->data;
+    const u32 sl = selStr->len;
     return WrapNode(*ctx, QueryFindFirst(ctx->doc, sel, sl));
 }
 
@@ -2114,8 +2197,9 @@ Result<JsValue> DQuerySelectorAll(Interp& I, const JsValue& recv, const JsValue*
     DomCtx* ctx = DocCtxOf(recv, ctxp);
     if (!ctx)
         return IllegalInvocation(I);
-    char sel[256];
-    u32 sl = ValToCStr(ArgOr(args, argc, 0), sel, sizeof(sel));
+    JS_TRY_ASSIGN(js::JsString * selStr, ArgStr(I, args, argc, 0));
+    const char* sel = selStr->data;
+    const u32 sl = selStr->len;
     NodeListBuilder list(*ctx);
     ForEachQueryMatch(ctx->doc, sel, sl, [&](Node* n) { return list.Add(n); });
     return list.Finish();
@@ -2126,9 +2210,8 @@ Result<JsValue> DCreateElement(Interp& I, const JsValue& recv, const JsValue* ar
     DomCtx* ctx = DocCtxOf(recv, ctxp);
     if (!ctx)
         return IllegalInvocation(I);
-    char tag[64];
-    u32 tl = ValToCStr(ArgOr(args, argc, 0), tag, sizeof(tag));
-    Node* el = MakeElement(*ctx, tag, tl);
+    JS_TRY_ASSIGN(js::JsString * tag, ArgStr(I, args, argc, 0));
+    Node* el = MakeElement(*ctx, tag->data, tag->len);
     if (!el)
         return Err{ErrorCode::OutOfMemory};
     return WrapNode(*ctx, el);
@@ -2363,15 +2446,13 @@ Result<JsValue> ElemHostGet(Interp& I, JsObject* self, const char* key, u32 keyL
         if (KeyIs(key, keyLen, "tagName"))
         {
             // tagName is conventionally upper-case.
-            char up[64];
-            u32 tl = Slen(node->tag);
-            u32 m = tl < sizeof(up) ? tl : u32(sizeof(up) - 1);
-            for (u32 i = 0; i < m; ++i)
-            {
-                char ch = node->tag[i];
-                up[i] = (ch >= 'a' && ch <= 'z') ? char(ch - 32) : ch;
-            }
-            return JsValue::Str(js::MakeString(I.arena, up, m));
+            // Folded at full length (D-S20: no 64-byte cut).
+            char upBuf[64];
+            const u32 tl = Slen(node->tag);
+            const char* up = CaseFoldCopy(ctx, upBuf, sizeof(upBuf), node->tag, tl, true);
+            if (!up)
+                return Err{ErrorCode::OutOfMemory};
+            return JsValue::Str(js::MakeString(I.arena, up, tl));
         }
         if (KeyIs(key, keyLen, "id"))
         {
@@ -2463,21 +2544,14 @@ Result<bool> ElemHostSet(Interp& I, JsObject* self, const char* key, u32 keyLen,
     }
     if (KeyIs(key, keyLen, "innerHTML"))
     {
-        // Parse-and-replace. A string value is parsed straight from its own
-        // arena buffer at its full length (the parser copies everything it
-        // keeps into the DOM arena), so assigned markup is never truncated;
-        // the only bound is the DOM arena itself. Non-string values
-        // (numbers, booleans, null, ...) stringify to short text, staged
-        // in a small scratch buffer.
-        if (v.type == js::JsType::String && v.as.str)
-            return SetInnerHtml(ctx, node, v.as.str->data, v.as.str->len) ? Result<bool>{true}
-                                                                          : Err{ErrorCode::OutOfMemory};
-        char html[256];
-        u32 n = ValToCStr(v, html, sizeof(html));
-        const u32 htmlMax = static_cast<u32>(sizeof(html) - 1);
-        if (n > htmlMax)
-            n = htmlMax;
-        return SetInnerHtml(ctx, node, html, n) ? Result<bool>{true} : Err{ErrorCode::OutOfMemory};
+        // Parse-and-replace. The value goes through JS ToString (a string is
+        // returned as-is) and is parsed straight from its arena buffer at
+        // full length (the parser copies everything it keeps into the DOM
+        // arena), so assigned markup is never truncated, a non-string value
+        // (an array, an object with toString) included (D-S20); the only
+        // bound is the DOM arena itself.
+        JS_TRY_ASSIGN(js::JsString * html, js::ToJsStringResult(I, v));
+        return SetInnerHtml(ctx, node, html->data, html->len) ? Result<bool>{true} : Err{ErrorCode::OutOfMemory};
     }
     return false; // not handled → plain property map takes the write
 }

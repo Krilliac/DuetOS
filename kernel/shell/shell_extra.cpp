@@ -27,6 +27,7 @@
 
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/smp.h"
+#include "crypto/wipe.h"
 #include "drivers/storage/block.h"
 #include "drivers/video/console.h"
 #include "fs/tmpfs.h"
@@ -280,7 +281,9 @@ void CmdId()
     ConsoleWrite(name);
     ConsoleWrite("  role=");
     ConsoleWrite(RoleNameStr(role));
-    ConsoleWriteln(AuthIsAdmin() ? "  (admin)" : "");
+    // "(admin)" means admin on THIS line (ShellLineIsAdmin), the same rule
+    // the admin gates apply; role= above is the session's account role.
+    ConsoleWriteln(ShellLineIsAdmin() ? "  (admin)" : "");
 }
 
 void CmdGroups()
@@ -488,6 +491,9 @@ void CmdLoadavg()
 
 void CmdClearhist()
 {
+    // Zero the bytes, not just the counters: a cleared ring must not keep
+    // the old lines readable to a later recall or memory dump.
+    duetos::crypto::VolatileZero(g_history, sizeof(g_history));
     g_history_count = 0;
     g_history_head = 0;
     g_history_cursor = 0;
@@ -661,14 +667,24 @@ void CmdAssert(u32 argc, char** argv)
         ConsoleWriteln("ASSERT: USAGE: ASSERT CMD [ARGS...]");
         return;
     }
+    // Dispatch tokenises `buf` in place, so the verdict echoes a copy
+    // taken first. argv is already $VAR-expanded: the echo masks secret
+    // arguments, and both copies are wiped on the way out.
     char buf[kInputMax];
+    char shown[kInputMax];
+    duetos::crypto::ScopeWipe wipe_buf{buf, sizeof(buf)};
+    duetos::crypto::ScopeWipe wipe_shown{shown, sizeof(shown)};
     JoinArgsToBuf(argc, argv, 1, buf, sizeof(buf));
+    for (u32 i = 0; i < sizeof(buf); ++i)
+    {
+        shown[i] = buf[i];
+    }
     Dispatch(buf);
     const i32 inner = ShellLastExit();
     if (inner == 0)
     {
         ConsoleWrite("ASSERT PASS: ");
-        ConsoleWriteln(buf);
+        ShellWriteMaskedLine(shown);
         ShellSetExit(0);
     }
     else
@@ -676,7 +692,7 @@ void CmdAssert(u32 argc, char** argv)
         ConsoleWrite("ASSERT FAIL (exit=");
         WriteI64Dec(inner);
         ConsoleWrite("): ");
-        ConsoleWriteln(buf);
+        ShellWriteMaskedLine(shown);
         ShellSetExit(1);
     }
 }
@@ -702,7 +718,11 @@ void CmdWatch(u32 argc, char** argv)
     }
     if (secs == 0)
         secs = 1; // 0 would be a hot loop; bash watch defaults to 2
+    // `buf` / `run` may hold a secret verb's line: wiped on every exit.
     char buf[kInputMax];
+    char run[kInputMax];
+    duetos::crypto::ScopeWipe wipe_buf{buf, sizeof(buf)};
+    duetos::crypto::ScopeWipe wipe_run{run, sizeof(run)};
     JoinArgsToBuf(argc, argv, 2, buf, sizeof(buf));
     // Bound iterations so a wedged terminal doesn't loop forever.
     constexpr u32 kCap = 1000;
@@ -715,7 +735,6 @@ void CmdWatch(u32 argc, char** argv)
         }
         // Re-tokenise needs a writable copy each time; Dispatch
         // mutates its argument when it splits args.
-        char run[kInputMax];
         for (u32 k = 0; k < sizeof(run); ++k)
             run[k] = buf[k];
         Dispatch(run);
@@ -748,12 +767,14 @@ void CmdScript(u32 argc, char** argv)
         return;
     }
     char cmd[kInputMax];
+    duetos::crypto::ScopeWipe wipe_cmd{cmd, sizeof(cmd)};
     JoinArgsToBuf(argc, argv, 2, cmd, sizeof(cmd));
     // Capture into a stack buffer sized to the tmpfs slot cap, then
     // commit in one TmpFsWrite. ConsoleBeginCapture mirrors writes
     // into our buffer while still emitting them to the live console
     // — same pattern the pipe operator uses.
     char capbuf[duetos::fs::kTmpFsContentMax];
+    duetos::crypto::ScopeWipe wipe_capbuf{capbuf, sizeof(capbuf)};
     u32 cap_used = 0;
     duetos::drivers::video::ConsoleBeginCapture(capbuf, sizeof(capbuf), &cap_used);
     Dispatch(cmd);

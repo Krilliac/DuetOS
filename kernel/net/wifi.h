@@ -48,6 +48,16 @@ void WifiInit();
 
 bool WifiRegisterBackend(u32 iface_index, const WifiBackendOps& ops);
 
+/// As WifiRegisterBackend, but refuses (returns false, nothing changed, no
+/// trace) when the iface already has a backend. For probes that must never
+/// displace a real driver.
+bool WifiRegisterBackendIfFree(u32 iface_index, const WifiBackendOps& ops);
+
+/// Remove the backend on `iface_index` only if it is still exactly `ops`
+/// (all three fn pointers and ctx); the iface returns to its WifiInit
+/// state. Returns false and changes nothing if another backend owns it.
+bool WifiUnregisterBackend(u32 iface_index, const WifiBackendOps& ops);
+
 bool WifiScan(u32 iface_index, WifiScanResult* out, u32 max_results, u32* out_count);
 
 bool WifiConnect(u32 iface_index, const char* ssid, WifiSecurity security, const char* psk_or_null);

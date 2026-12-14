@@ -299,7 +299,7 @@ if grep -qiE 'spawn|pid|loaded' <(grep -E '^\[peexec\]|^\[pe-load\]' "${LOG}"); 
 fi
 if grep -qiE 'exit|exited|returned' "${LOG}"; then
     ran="likely"
-    exitcode="$(grep -niE 'exit|exited|returned' "${LOG}" | head -1)"
+    exitcode="$(grep -m1 -niE 'exit|exited|returned' "${LOG}" || true)"
 fi
 echo "  PE loaded?  ${loaded}"
 echo "  PE ran/exited?  ${ran}"

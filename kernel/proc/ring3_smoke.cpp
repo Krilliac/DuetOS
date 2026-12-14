@@ -137,6 +137,7 @@
 #include "generated_delayload_pe.h"
 #include "generated_seh_pe_pe.h"
 #include "generated_cxxeh_pe.h"
+#include "generated_msvcp_pe.h"
 #include "generated_seh_try_pe.h"
 #include "generated_sync_smoke_pe.h"
 #include "generated_pe32_smoke_pe.h"
@@ -3367,6 +3368,10 @@ void StartRing3SmokeTask()
             SpawnPeFile("ring3-iocp-overlapped-smoke", fs::generated::kBinIocpOverlappedSmokeBytes,
                         fs::generated::kBinIocpOverlappedSmokeBytes_len, CapSetTrusted(), fs::RamfsTrustedRoot(),
                         mm::kFrameBudgetTrusted, kTickBudgetTrusted);
+            // msvcp140.dll runtime: C threads layer, std::_X* throwers caught in
+            // the PE, exception_ptr, _Lockit, std::cout. Prints [msvcp] RESULT PASS.
+            SpawnPeFile("ring3-msvcp-pe", fs::generated::kBinMsvcpPeBytes, fs::generated::kBinMsvcpPeBytes_len,
+                        CapSetTrusted(), fs::RamfsTrustedRoot(), mm::kFrameBudgetTrusted, kTickBudgetTrusted);
         }
         // Mixed-provider retirement fixture: the Wave 2-6 APIs are
         // intentionally imported across kernel32, kernelbase, and five
@@ -3380,8 +3385,9 @@ void StartRing3SmokeTask()
     // browser PE. browser_pe.exe drives InternetOpenA /
     // InternetOpenUrlA / HttpQueryInfoA / InternetReadFile; the
     // kernel wininet thunks do a real HTTP/1.1 GET over the socket
-    // pool (qemu SLIRP has a DHCP lease by bringup), falling back
-    // to a fixed body when egress is blocked. mini_browser.exe
+    // pool (qemu SLIRP has a DHCP lease by bringup); with egress
+    // blocked the fetch fails with a WinInet error, since wininet
+    // no longer fabricates a fallback body. mini_browser.exe
     // drives the raw WSAStartup / gethostbyname / socket / connect
     // / send / recv path. Runs under emulator (unlike the legacy
     // !emulator zoo below) because it's the explicit `smoke=browser`

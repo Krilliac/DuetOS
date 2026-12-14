@@ -11,11 +11,24 @@
  * (ECAP.PT TT=0x2) with identity fallback, and per-BDF isolation domains.
  *
  * Domain layout:
- *   - Domain 1 (`kDefaultSharedDomainId`) : shared identity + RMRR/GOP unity
- *     domain used by all devices by default.
- *   - Domains 2..33 (`kFirstIsolatedDomainId`..): dedicated per-BDF isolated
+ *   - Domain 1 (`kDefaultSharedDomainId`) : the default domain every device
+ *     sits in until a driver claims it. In Strict with `strict_unity_only`
+ *     (the kernel's Strict boot) it maps ONLY the RMRR/GOP/critical unity
+ *     regions, so a driverless or hot-plugged device reaches nothing else.
+ *     Otherwise (Passthrough fallback, host tests that do not opt in) it is
+ *     the 512 GiB identity + unity table.
+ *   - Domain 2 (`kLegacyIdentityDomainId`) : Strict only. The 512 GiB identity
+ *     + unity table, assigned per device (VtdAssignLegacyIdentity) to drivers
+ *     not yet converted to per-device DMA domains (DP-20 transition).
+ *   - Domains 3.. (`kFirstIsolatedDomainId`..) : dedicated per-BDF isolated
  *     DMA domains allocated via `VtdAssignDeviceDomain`, each preserving every
- *     matching DMAR RMRR and registered critical unity region.
+ *     matching DMAR RMRR and registered critical unity region. Ids are
+ *     handed out round-robin below the CAP.ND limit and an id whose destroy
+ *     flush failed is quarantined (never reused).
+ *
+ * Locks: the kernel wrappers serialise every table mutation under
+ * g_vtd_paging_lock (vtd_paging.cpp); the *WithOps builders take no lock and
+ * the caller must serialise them.
  */
 
 namespace duetos::drivers::iommu::vtd_paging
@@ -52,9 +65,24 @@ inline constexpr u64 kGiB = 1ULL << 30;
 inline constexpr u64 kPhysAddrMask = 0x000FFFFFFFFFF000ULL;
 
 inline constexpr u16 kDefaultSharedDomainId = 1u;
-inline constexpr u16 kFirstIsolatedDomainId = 2u;
-inline constexpr u32 kMaxIsolatedDomains = 32u;
+inline constexpr u16 kLegacyIdentityDomainId = 2u;
+inline constexpr u16 kFirstIsolatedDomainId = 3u;
+inline constexpr u32 kMaxIsolatedDomains = 64u;
 inline constexpr u32 kMaxDeviceUnityRegions = 16u;
+inline constexpr u32 kMaxQuarantinedDomainIds = 16u;
+/// Exclusive domain-id bound when CAP.ND is unknown (16-bit DID space).
+inline constexpr u32 kDomainIdSpace = 0x10000u;
+
+/// Number of domains CAP.ND advertises: 2^(4 + 2*ND) (VT-d rev 4.1
+/// Sec. 11.4.2; ND = 7 is reserved and treated as the full 16-bit space).
+[[nodiscard]] inline constexpr u32 VtdDomainIdLimitFromCap(u64 cap_raw) noexcept
+{
+    const u32 nd = static_cast<u32>(cap_raw & 0x7ULL);
+    if (nd >= 7u)
+        return kDomainIdSpace;
+    const u32 shift = 4u + 2u * nd;
+    return (shift >= 16u) ? kDomainIdSpace : (1u << shift);
+}
 
 struct VtdPagingState
 {
@@ -68,6 +96,16 @@ struct VtdPagingState
     bool passthrough_fallback_identity;
     u32 unity_region_count;
     u32 high_unity_region_count;
+    // Strict unity-only default (DP-20): the default domain maps only unity
+    // regions and `legacy_slpt_root` holds the 512 GiB identity tree.
+    bool default_unity_only;
+    u64 legacy_slpt_root;
+    // Isolated domain-id allocator: ids in [kFirstIsolatedDomainId,
+    // did_limit) round-robin from next_did; quarantined ids are never reused.
+    u32 did_limit;
+    u16 next_did;
+    u32 quarantined_count;
+    u16 quarantined_dids[kMaxQuarantinedDomainIds];
 };
 
 struct VtdPagingBuildConfig
@@ -80,6 +118,12 @@ struct VtdPagingBuildConfig
     bool hw_supports_2m = true;
     const UnityRange* unity_regions = nullptr;
     u32 unity_region_count = 0;
+    /// Strict only: build a unity-only default domain plus the legacy
+    /// identity tree (see the domain layout above). Ignored otherwise.
+    bool strict_unity_only = false;
+    /// Exclusive isolated domain-id bound (VtdDomainIdLimitFromCap of the
+    /// most restrictive unit); 0 = full 16-bit space.
+    u32 domain_id_limit = 0;
 };
 
 struct VtdDeviceDomain
@@ -117,6 +161,11 @@ struct VtdDeviceDomain
 ::duetos::core::Result<u64> VtdWalkWithOps(const PageTableMemOps& ops, const VtdPagingState& state, u8 bus, u8 dev,
                                            u8 func, u64 iova, bool require_write = false);
 
+/// Walk one SLPT tree (3- or 4-level) directly from its root, without a
+/// root/context lookup. Used to inspect the legacy identity tree.
+::duetos::core::Result<u64> VtdWalkRootWithOps(const PageTableMemOps& ops, u64 slpt_root_phys, u32 levels, u64 iova,
+                                               bool require_write = false);
+
 /// Assign `(segment, bus:dev.func)` to a dedicated isolated VT-d domain,
 /// cloning its bus's context table if still shared and pre-mapping every
 /// matching RMRR/critical unity region before switching the CTE. The CTE is
@@ -130,6 +179,27 @@ struct VtdDeviceDomain
                                                          VtdDeviceDomain* domains, u32 max_domains, u16 segment, u8 bus,
                                                          u8 dev, u8 func, const UnityRange* all_unity,
                                                          u32 all_unity_count, VtdContextChange* change_out = nullptr);
+
+/// Point `(bus:dev.func)`'s context entry at the legacy identity tree with
+/// DID kLegacyIdentityDomainId (splitting the bus context table first), going
+/// through not-present like VtdAssignDeviceDomainWithOps. BadState when the
+/// state has no legacy tree (not a Strict unity-only build). `change_out`
+/// receives the transition to flush.
+::duetos::core::Result<void> VtdAssignLegacyIdentityWithOps(const PageTableMemOps& ops, VtdPagingState& state, u8 bus,
+                                                            u8 dev, u8 func, VtdContextChange* change_out);
+
+/// Set Fault Processing Disable on `(bus:dev.func)`'s present context entry
+/// (splitting the bus context table first so no other bus shares the
+/// change). The translation is unchanged: the device stays exactly as
+/// blocked as before, only its fault records stop. NotFound when the entry
+/// is not present. `change_out` receives the transition to flush.
+::duetos::core::Result<void> VtdSetContextFpdWithOps(const PageTableMemOps& ops, VtdPagingState& state, u8 bus, u8 dev,
+                                                     u8 func, VtdContextChange* change_out);
+
+/// Record that `domain_id`'s destroy flush failed: the id is never handed out
+/// again (hardware may still cache translations tagged with it). False when
+/// the quarantine list is full (the allocator then refuses new domains).
+bool VtdQuarantineDomainId(VtdPagingState& state, u16 domain_id);
 
 /// Map `page_count` contiguous 4 KiB pages `[iova -> phys]` inside an isolated
 /// VT-d device domain. Fails closed with `PermissionDenied` if `[iova, end)`
@@ -179,6 +249,10 @@ void VtdFreeSlptTreeWithOps(const PageTableMemOps& ops, u64 slpt_root_phys, u32 
 ::duetos::core::Result<void> VtdUnmapDeviceDomainPages(u16 domain_id, u64 iova, u32 page_count);
 ::duetos::core::Result<void> VtdDestroyDeviceDomain(u16 domain_id,
                                                     IommuDetachMode detach_mode = IommuDetachMode::FailClosed);
+/// Kernel wrappers (g_vtd_paging_lock + hardware flush) for the legacy
+/// identity assignment and the fault-storm FPD switch above.
+::duetos::core::Result<void> VtdAssignLegacyIdentity(u8 bus, u8 dev, u8 func);
+::duetos::core::Result<void> VtdSuppressDeviceFaults(u8 bus, u8 dev, u8 func);
 const VtdDeviceDomain* VtdLookupDeviceDomain(u8 bus, u8 dev, u8 func);
 const VtdDeviceDomain* VtdLookupDeviceDomainById(u16 domain_id);
 

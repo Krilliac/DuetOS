@@ -349,6 +349,10 @@ struct E1000Ctx
     bool s3_suspended;
     volatile u8* mmio; // BAR 0 kernel-virtual
     u64 mmio_bytes;
+    // DP-20 DMA identity, attached by E1000AllocDmaStorage while BME is off;
+    // all four buffers are mapped in its domain. Non-owning registry slot,
+    // released by E1000FreeDmaStorage after the buffers are unmapped.
+    mm::DmaDevice* dma_device;
     mm::DmaBuffer rx_ring_dma;
     E1000RxDesc* rx_ring;
     mm::DmaBuffer rx_buf_dma; // 256 x 2 KiB receive buffers
@@ -468,6 +472,7 @@ void E1000ClearRuntimeFields(E1000Ctx& ctx)
     __atomic_store_n(&ctx.gone, false, __ATOMIC_RELEASE);
     ctx.mmio = nullptr;
     ctx.mmio_bytes = 0;
+    KASSERT(ctx.dma_device == nullptr, "drivers/net/e1000", "clear with DMA identity attached");
     ctx.rx_ring_dma = {};
     ctx.rx_ring = nullptr;
     ctx.rx_buf_dma = {};
@@ -574,35 +579,62 @@ void E1000ClearMulticastTable(E1000Ctx& ctx)
         E1000Write(ctx, kE1000RegMta0 + u64(i) * 4, 0);
 }
 
-bool E1000SetupRxRing(E1000Ctx& ctx)
+// Claims the function's DMA identity and allocates the rings and packet
+// buffers mapped in it, then points every RX descriptor at its buffer. Runs
+// after E1000PreparePciCommand proved BME off; only E1000EnableDatapath sets
+// it. A failed attach refuses the bind. On any failure the caller's rollback
+// runs E1000FreeDmaStorage, which unmaps what was mapped and detaches.
+bool E1000AllocDmaStorage(E1000Ctx& ctx)
 {
-    // One 4 KiB frame for the RX descriptor ring (256 × 16 B).
-    auto ring_r = mm::AllocDmaCoherent(mm::kPageSize, mm::Zone::Dma32);
-    if (!ring_r)
-        return false;
-    ctx.rx_ring_dma = ring_r.value();
-    ctx.rx_ring = static_cast<E1000RxDesc*>(ctx.rx_ring_dma.virt);
-
-    // 256 × 2 KiB = 128 pages contiguous for RX buffers. Each
-    // descriptor points at buf_base + slot × 2048.
-    constexpr u64 kRxBufferBytes = u64(kE1000RxRingSlots) * kE1000RxBufBytes;
-    auto buffers_r = mm::AllocDmaCoherent(kRxBufferBytes, mm::Zone::Dma32);
-    if (!buffers_r)
+    auto dma_device =
+        mm::DmaDeviceAttach(0, ctx.pci_address.bus, ctx.pci_address.device, ctx.pci_address.function, "e1000");
+    if (!dma_device)
     {
-        mm::FreeDmaCoherent(ctx.rx_ring_dma);
-        ctx.rx_ring_dma = {};
-        ctx.rx_ring = nullptr;
+        KLOG_WARN_V("drivers/net/e1000", "DMA domain attach failed; controller not bound",
+                    static_cast<u64>(dma_device.error()));
         return false;
     }
-    ctx.rx_buf_dma = buffers_r.value();
+    ctx.dma_device = dma_device.value();
+
+    // One 4 KiB frame per descriptor ring (256 x 16 B), plus 256 x 2 KiB =
+    // 128 contiguous pages per direction for packet buffers.
+    constexpr u64 kRxBufferBytes = u64(kE1000RxRingSlots) * kE1000RxBufBytes;
+    constexpr u64 kTxBufferBytes = u64(kE1000TxRingSlots) * kE1000RxBufBytes;
+    auto rx_ring_r = mm::AllocDmaCoherent(*ctx.dma_device, mm::kPageSize, mm::Zone::Dma32);
+    if (!rx_ring_r)
+        return false;
+    ctx.rx_ring_dma = rx_ring_r.value();
+    ctx.rx_ring = static_cast<E1000RxDesc*>(ctx.rx_ring_dma.virt);
+    auto rx_buf_r = mm::AllocDmaCoherent(*ctx.dma_device, kRxBufferBytes, mm::Zone::Dma32);
+    if (!rx_buf_r)
+        return false;
+    ctx.rx_buf_dma = rx_buf_r.value();
     ctx.rx_buf_base_virt = static_cast<u8*>(ctx.rx_buf_dma.virt);
+    auto tx_ring_r = mm::AllocDmaCoherent(*ctx.dma_device, mm::kPageSize, mm::Zone::Dma32);
+    if (!tx_ring_r)
+        return false;
+    ctx.tx_ring_dma = tx_ring_r.value();
+    ctx.tx_ring = static_cast<E1000TxDesc*>(ctx.tx_ring_dma.virt);
+    auto tx_buf_r = mm::AllocDmaCoherent(*ctx.dma_device, kTxBufferBytes, mm::Zone::Dma32);
+    if (!tx_buf_r)
+        return false;
+    ctx.tx_buf_dma = tx_buf_r.value();
+    ctx.tx_buf_base_virt = static_cast<u8*>(ctx.tx_buf_dma.virt);
+
+    // Each RX descriptor points at buf_base + slot x 2048.
     for (u32 i = 0; i < kE1000RxRingSlots; ++i)
     {
         ctx.rx_ring[i].addr = ctx.rx_buf_dma.phys + u64(i) * kE1000RxBufBytes;
         ctx.rx_ring[i].status = 0;
     }
     mm::DmaSyncForDevice(ctx.rx_ring_dma, 0, kE1000RxRingSlots * sizeof(E1000RxDesc));
+    mm::DmaSyncForDevice(ctx.tx_ring_dma, 0, kE1000TxRingSlots * sizeof(E1000TxDesc));
+    return true;
+}
 
+// Program the RX ring registers (storage from E1000AllocDmaStorage).
+void E1000SetupRxRing(E1000Ctx& ctx)
+{
     E1000Write(ctx, kE1000RegRctl, 0);
     E1000Write(ctx, kE1000RegRdbal, u32(ctx.rx_ring_dma.phys));
     E1000Write(ctx, kE1000RegRdbah, u32(ctx.rx_ring_dma.phys >> 32));
@@ -610,31 +642,11 @@ bool E1000SetupRxRing(E1000Ctx& ctx)
     E1000Write(ctx, kE1000RegRdh, 0);
     E1000Write(ctx, kE1000RegRdt, kE1000RxRingSlots - 1);
     ctx.rx_tail = kE1000RxRingSlots - 1;
-
-    return true;
 }
 
-bool E1000SetupTxRing(E1000Ctx& ctx)
+// Program the TX ring registers (storage from E1000AllocDmaStorage).
+void E1000SetupTxRing(E1000Ctx& ctx)
 {
-    auto ring_r = mm::AllocDmaCoherent(mm::kPageSize, mm::Zone::Dma32);
-    if (!ring_r)
-        return false;
-    ctx.tx_ring_dma = ring_r.value();
-    ctx.tx_ring = static_cast<E1000TxDesc*>(ctx.tx_ring_dma.virt);
-
-    constexpr u64 kTxBufferBytes = u64(kE1000TxRingSlots) * kE1000RxBufBytes;
-    auto buffers_r = mm::AllocDmaCoherent(kTxBufferBytes, mm::Zone::Dma32);
-    if (!buffers_r)
-    {
-        mm::FreeDmaCoherent(ctx.tx_ring_dma);
-        ctx.tx_ring_dma = {};
-        ctx.tx_ring = nullptr;
-        return false;
-    }
-    ctx.tx_buf_dma = buffers_r.value();
-    ctx.tx_buf_base_virt = static_cast<u8*>(ctx.tx_buf_dma.virt);
-
-    mm::DmaSyncForDevice(ctx.tx_ring_dma, 0, kE1000TxRingSlots * sizeof(E1000TxDesc));
     E1000Write(ctx, kE1000RegTctl, 0);
     E1000Write(ctx, kE1000RegTdbal, u32(ctx.tx_ring_dma.phys));
     E1000Write(ctx, kE1000RegTdbah, u32(ctx.tx_ring_dma.phys >> 32));
@@ -648,8 +660,6 @@ bool E1000SetupTxRing(E1000Ctx& ctx)
     // TIPG: IPGT=10, IPGR1=8 (0xA << 10), IPGR2=6 (0x6 << 20).
     // Canonical 0x0060200A for 82540EM.
     E1000Write(ctx, kE1000RegTipg, 0x0060200AU);
-
-    return true;
 }
 
 bool E1000EnableDatapath(E1000Ctx& ctx)
@@ -881,6 +891,13 @@ void E1000FreeDmaStorage(E1000Ctx& ctx)
     mm::FreeDmaCoherent(ctx.rx_buf_dma);
     mm::FreeDmaCoherent(ctx.tx_ring_dma);
     mm::FreeDmaCoherent(ctx.tx_buf_dma);
+    // Destroy the domain only after every buffer was unmapped (or leaked on
+    // unmap failure); the device is blocked fail-closed afterwards.
+    if (ctx.dma_device != nullptr)
+    {
+        mm::DmaDeviceDetach(ctx.dma_device);
+        ctx.dma_device = nullptr;
+    }
 
     ctx.rx_ring_dma = {};
     ctx.rx_ring = nullptr;
@@ -1048,16 +1065,13 @@ bool E1000BringUp(NicInfo& n, u32 iface_index)
     E1000Write(*ctx, kE1000RegCtrl, ctrl);
     E1000ClearMulticastTable(*ctx);
 
-    if (!E1000SetupRxRing(*ctx))
+    if (!E1000AllocDmaStorage(*ctx))
     {
         E1000AbortUnstartedBringUp(*ctx, saved_count, 0);
         return false;
     }
-    if (!E1000SetupTxRing(*ctx))
-    {
-        E1000AbortUnstartedBringUp(*ctx, saved_count, 0);
-        return false;
-    }
+    E1000SetupRxRing(*ctx);
+    E1000SetupTxRing(*ctx);
 
     const u64 worker_generation = DriverWorkerLeasePrepare(&ctx->rx_worker);
     if (worker_generation == 0)

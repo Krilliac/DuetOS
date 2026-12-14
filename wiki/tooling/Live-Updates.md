@@ -98,7 +98,7 @@ live-update help                            usage
 live-update version                         hash / branch / commit subject / date of running kernel
 live-update status                          slot table + non-reloadable surfaces
 live-update reload <path>                   respawn one userland image, retiring prior pid
-live-update reload-all                      respawn every live slot from /tmp/<basename>
+live-update reload-all                      respawn every live slot from its recorded source
 live-update restart-required [reason]       emit canonical RESTART REQUIRED line
 live-update kernel-patch <target> <repl>    install one JMP-rel32 trampoline by symbol name
 live-update kernel-revert <handle>          revert one named patch
@@ -158,22 +158,48 @@ branch doesn't scroll past the verdict at the bottom.
 ### `live-update reload <path>`
 
 `<path>` is either a writable tmpfs slot (`/tmp/<leaf>`, capped at
-512 B per the v0 tmpfs ceiling) or a read-only ramfs path
-(any size; the embedded image's bytes feed the loader directly).
+512 B per the v0 tmpfs ceiling) or a ramfs path. An embedded `/bin`
+image (any size) feeds its bytes to the loader directly; any other
+ramfs file (`/scratch`, `/proc`, `/sys`, `/lib`, `/etc`) is copied
+out first, capped at 512 B like tmpfs; runtime-republished `/proc`
+and `/sys` snapshot nodes are copied under the snapshot lock.
 
 The implementation is a slim wrapper around the same `SpawnElfFile`
 / `SpawnPeFile` paths the existing `exec` command uses, plus an
-8-slot per-name registry that tracks the pid of the most recent
-spawn. When a `reload` lands a new pid for a name, the old pid is
-signalled for kill via `SchedKillByPid` first so two generations
-of the same image never run in parallel.
+8-slot per-name registry that tracks the process pid and the exact
+source path of the most recent spawn. When a `reload` lands a new
+pid for a name, every task of the old process is signalled for kill
+via `SchedKillProcessByPid` first, so two generations of the same
+image never run in parallel. (`SchedKillByPid` takes a task TID,
+which is a different number space from process PIDs, and must not be
+used here.)
 
 Image format is picked by header magic: `7F 45 4C 46 02` routes to
 ELF64, `4D 5A` routes to PE/COFF. Anything else is rejected.
 
-Caps and budgets are the kernel-trusted set
-(`CapSetTrusted` / `kFrameBudgetTrusted` / `kTickBudgetTrusted`):
-hot-reload is a developer primitive, not a sandbox.
+Caps follow the image's origin, not the operator:
+
+- An embedded `/bin` image (`RamfsIsEmbeddedBinFile`: bytes baked into
+  the kernel at build time) spawns with the kernel-trusted set
+  (`CapSetTrusted`, trusted ramfs root, `kFrameBudgetTrusted`,
+  `kTickBudgetTrusted`).
+- Anything from a writable or runtime-generated store (tmpfs `/tmp`,
+  every ramfs file outside the embedded `/bin` set) spawns with the
+  SEC-008 user-launch profile used by PEEXEC, Files and the Start menu:
+  `CapSetUserLaunch`, the sandbox ramfs root, 16384 frames. The shell
+  prints `[live-update] writable source, spawning untrusted` when this
+  happens. Any shell user can write `/tmp`, so trusting those bytes
+  would let a guest choose what an admin's reload runs as trusted.
+
+### `live-update reload-all`
+
+Re-runs `reload` for every bound slot from the exact path that slot
+was last spawned from, and re-derives trust from that origin each
+time. It never substitutes a different path (an earlier version
+rebuilt every slot as `/tmp/<basename>`). A slot with no recorded
+source, including one whose path was 128 characters or longer, is
+skipped with a message; reload it explicitly with
+`live-update reload <path>`.
 
 ### `live-update status`
 

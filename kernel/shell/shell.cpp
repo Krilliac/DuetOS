@@ -103,7 +103,11 @@
 #include "power/reboot.h"
 #include "diag/runtime_checker.h"
 #include "apps/terminal.h"
+#include "crypto/wipe.h"
+#include "shell/shell_depth.h"
 #include "shell/shell_internal.h"
+#include "shell/shell_pipe.h"
+#include "shell/shell_secret_line.h"
 
 namespace duetos::core
 {
@@ -142,6 +146,16 @@ using duetos::drivers::video::ConsoleWriteln;
 constinit bool g_redraw_suppressed = false;
 constinit duetos::drivers::video::ConsoleSessionId g_shell_session = duetos::drivers::video::kConsoleSessionDefault;
 constinit bool g_shell_self_test_passed = false;
+// Some COM1 byte edited the current line (ShellSerialEditScope); read and
+// cleared at submit / discard. `g_serial_edits` counts COM1 edits in
+// progress. Atomic (seq_cst): the pump and keyboard tasks differ.
+constinit bool g_line_from_serial = false;
+constinit u32 g_serial_edits = 0;
+// Per-session parking of the line mark and the history origin bits lives in
+// shell_state.cpp (HistoryOriginSwitch / HistoryOriginFallback).
+static_assert(duetos::drivers::video::kMaxMuxSessions == kOriginSessions,
+              "origin marks are parked per console mux session");
+static_assert(duetos::drivers::video::kConsoleSessionDefault == 0u, "HistoryOriginFallback loads session 0");
 
 static_assert(duetos::drivers::video::kMuxLineEditCap == kInputMax, "console_mux line cap must match shell kInputMax");
 static_assert(duetos::drivers::video::kMuxHistoryDepth == kHistoryCap,
@@ -150,6 +164,9 @@ static_assert(duetos::drivers::video::kMuxHistoryDepth == kHistoryCap,
 void ShellInit()
 {
     duetos::drivers::video::ConsoleMuxInit();
+    // Pipe stages publish private tmpfs files keyed by the calling task's
+    // chain (shell_pipe.h); without this, TmpFsWritePrivate refuses.
+    duetos::fs::TmpFsSetCallerKeyFn(&ShellChainKey);
     g_shell_session = duetos::drivers::video::kConsoleSessionDefault;
     (void)duetos::drivers::video::ConsoleSetActiveSession(g_shell_session);
 
@@ -243,7 +260,9 @@ void ShellFeedChar(char c)
         return; // buffer full — silently drop trailing input
     }
     g_input[g_len++] = c;
-    ConsoleWriteChar(c);
+    // Password / key arguments echo as `*`, so the plaintext never reaches
+    // the console grid, the mux session scrollback or the COM1 mirror.
+    ConsoleWriteChar(g_len - 1 >= ShellSecretArgsStart(g_input, g_len, &ShellSecretLookup) ? '*' : c);
     // Do NOT re-arm g_redraw_suppressed here — re-arming on every
     // keystroke caused a prompt-prefix to leak into echo whenever
     // a background klog line fires (which is continuous in DuetOS).
@@ -262,62 +281,95 @@ void ShellBackspace()
     // Same reasoning as ShellFeedChar — no re-arm here.
 }
 
-// Returns true if the typed line carries a plaintext password or
-// pre-shared key (`su`, `login`, `passwd`, `useradd`, `drshd passwd`)
-// so `history` / `!N` never recall credentials verbatim.
-static bool ShellLineHasSecret(const char* line)
+void ShellSerialEditBegin()
 {
-    if (line == nullptr)
-        return false;
-    u32 i = 0;
-    while (line[i] == ' ' || line[i] == '\t')
-        ++i;
-    auto match_tok = [&](u32 pos, const char* tok, u32* next_pos) -> bool
-    {
-        u32 j = 0;
-        while (tok[j] != '\0')
-        {
-            const char a = line[pos + j];
-            const char a_lo = (a >= 'A' && a <= 'Z') ? static_cast<char>(a - 'A' + 'a') : a;
-            if (a_lo != tok[j])
-                return false;
-            ++j;
-        }
-        const char after = line[pos + j];
-        if (after != '\0' && after != ' ' && after != '\t')
-            return false;
-        if (next_pos != nullptr)
-            *next_pos = pos + j;
-        return true;
-    };
-    u32 after_cmd = i;
-    if (match_tok(i, "su", nullptr) || match_tok(i, "login", nullptr) || match_tok(i, "passwd", nullptr) ||
-        match_tok(i, "useradd", nullptr))
-    {
-        return true;
-    }
-    if (match_tok(i, "drshd", &after_cmd))
-    {
-        while (line[after_cmd] == ' ' || line[after_cmd] == '\t')
-            ++after_cmd;
-        if (match_tok(after_cmd, "passwd", nullptr) || match_tok(after_cmd, "password", nullptr))
-            return true;
-    }
-    return false;
+    __atomic_fetch_add(&g_serial_edits, 1u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
+}
+
+void ShellSerialEditEnd()
+{
+    __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
+    __atomic_fetch_sub(&g_serial_edits, 1u, __ATOMIC_SEQ_CST);
 }
 
 void ShellSubmit()
 {
-    g_input[g_len] = '\0';
-    ConsoleWriteChar('\n');
-    if (!ShellLineHasSecret(g_input))
+    // Take the line out of the shared buffer first, then read its origin. A
+    // COM1 edit visible in the snapshot began (ShellSerialEditBegin) before
+    // it, so the reads below see either its open count or its mark; an edit
+    // that lands after the snapshot belongs to the next line (End marks it).
+    char line[kInputMax];
+    u32 len = (g_len < kInputMax) ? g_len : kInputMax - 1u;
+    for (u32 i = 0; i < len; ++i)
     {
-        HistoryPush(g_input);
+        line[i] = g_input[i];
+    }
+    line[len] = '\0';
+    g_len = 0;
+    duetos::crypto::VolatileZero(g_input, kInputMax);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    bool line_from_serial = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
+    line_from_serial = line_from_serial || __atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u;
+
+    ConsoleWriteChar('\n');
+    // Expand a `!!` / `!N` reference BEFORE recording, so history
+    // holds the command that actually ran. Recording the raw "!!"
+    // first made HistoryAt(1) the reference itself and Dispatch
+    // recursed until the kernel stack overflowed.
+    if (line[0] == '!')
+    {
+        char recalled[kInputMax];
+        bool recalled_serial = false;
+        const HistoryRecallResult rr = HistoryRecallInto(line, recalled, sizeof(recalled), &recalled_serial);
+        if (rr != HistoryRecallResult::Expanded)
+        {
+            ShellSetExit(1);
+            ConsoleWriteln(rr == HistoryRecallResult::TooLong ? "SHELL: HISTORY ENTRY TOO LONG"
+                                                              : "SHELL: NO SUCH HISTORY ENTRY");
+            g_history_cursor = 0;
+            duetos::crypto::VolatileZero(line, sizeof(line));
+            Prompt();
+            return;
+        }
+        ShellWriteMaskedLine(recalled);
+        u32 n = 0;
+        for (; recalled[n] != '\0'; ++n)
+        {
+            line[n] = recalled[n];
+        }
+        line[n] = '\0';
+        // An entry COM1 typed runs as Serial again, whoever recalls it.
+        line_from_serial = line_from_serial || recalled_serial;
+        duetos::crypto::VolatileZero(recalled, sizeof(recalled));
+    }
+    if (!ShellLineHasSecret(line, &ShellSecretLookup))
+    {
+        HistoryPush(line, line_from_serial);
     }
     g_history_cursor = 0;
-    Dispatch(g_input);
-    g_len = 0;
-    g_input[0] = '\0';
+    // A line COM1 touched runs as Serial input even when a local Enter (an
+    // unbound keyboard / terminal / OSK task) submits it. A task already
+    // bound (the serial pump itself) keeps its binding.
+    using duetos::core::AuthChannel;
+    const u64 task_id = duetos::sched::CurrentTaskId();
+    bool bound_here = false;
+    if (line_from_serial && duetos::core::AuthTaskChannelOr(task_id, AuthChannel::Local) == AuthChannel::Local)
+    {
+        bound_here = duetos::core::AuthTaskChannelBind(task_id, AuthChannel::Serial);
+        if (!bound_here)
+        {
+            ConsoleWriteln("SHELL: INPUT CHANNEL TABLE FULL; LINE NOT RUN");
+            duetos::crypto::VolatileZero(line, sizeof(line));
+            Prompt();
+            return;
+        }
+    }
+    Dispatch(line);
+    if (bound_here)
+        duetos::core::AuthTaskChannelUnbind(task_id);
+    // Every line, not only secret-carrying ones: 256 bytes, once per Enter.
+    duetos::crypto::VolatileZero(line, sizeof(line));
     Prompt();
 }
 
@@ -352,9 +404,15 @@ void ShellRedrawAfterLogLine()
         return;
     g_redraw_suppressed = true;
     Prompt();
+    ShellEchoInputMasked();
+}
+
+void shell::internal::ShellEchoInputMasked()
+{
+    const u32 secret_from = ShellSecretArgsStart(g_input, g_len, &ShellSecretLookup);
     for (u32 i = 0; i < g_len; ++i)
     {
-        ConsoleWriteChar(g_input[i]);
+        ConsoleWriteChar(i >= secret_from ? '*' : g_input[i]);
     }
 }
 
@@ -368,6 +426,11 @@ const char* ShellHistoryGet(u32 n)
     return HistoryAt(n);
 }
 
+void ShellHistorySecureWipe()
+{
+    ShellMuxWipeAllHistory(LiveSessionView());
+}
+
 void ShellHistoryPrev()
 {
     if (g_history_count == 0)
@@ -379,7 +442,10 @@ void ShellHistoryPrev()
         return; // already at the oldest entry
     }
     ++g_history_cursor;
-    ReplaceLine(HistoryAt(g_history_cursor));
+    const char* entry = HistoryAt(g_history_cursor);
+    if (HistoryEntryFromSerial(entry))
+        __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST); // recalled COM1 text
+    ReplaceLine(entry);
 }
 
 void ShellHistoryNext()
@@ -394,7 +460,10 @@ void ShellHistoryNext()
         ReplaceLine(nullptr); // back to empty live line
         return;
     }
-    ReplaceLine(HistoryAt(g_history_cursor));
+    const char* entry = HistoryAt(g_history_cursor);
+    if (HistoryEntryFromSerial(entry))
+        __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST); // recalled COM1 text
+    ReplaceLine(entry);
 }
 
 // ExtendLine / NamePrefixMatch / CompleteCommandName /
@@ -420,6 +489,7 @@ void ShellInterruptLine()
     ConsoleWriteln("^C");
     g_len = 0;
     g_input[0] = '\0';
+    __atomic_store_n(&g_line_from_serial, false, __ATOMIC_RELEASE); // the line is gone
     g_redraw_suppressed = false;
     Prompt();
 }
@@ -434,18 +504,59 @@ bool ShellInterruptRequested()
     return false;
 }
 
+// The active session was closed externally and the mux fell back to session
+// 0, reloading its line and history ring: reload session 0's origin marks
+// too (the closed session's history bits are dropped, never parked as session
+// 0's). The live line mark is only ever raised, never stored false: a COM1
+// edit marking it concurrently is kept, and a mark left by the closed session
+// only over-marks session 0's line (fails safe), as in ShellSwitchSession.
+namespace
+{
+void LoadFallbackOrigin()
+{
+    if (HistoryOriginFallback())
+        __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
+}
+} // namespace
+
 duetos::drivers::video::ConsoleSessionId ShellActiveSession()
 {
-    const auto sid = ShellMuxResolveActive(LiveSessionView());
+    // `fell_back` is the resolve's own open-check: a second check here
+    // could miss a close landing between the two (pty / devpts / terminal
+    // close from other tasks).
+    bool fell_back = false;
+    const auto sid = ShellMuxResolveActive(LiveSessionView(), &fell_back);
+    if (fell_back)
+        LoadFallbackOrigin();
     (void)duetos::drivers::video::ConsoleSetActiveSession(sid);
     return sid;
 }
 
 bool ShellSwitchSession(duetos::drivers::video::ConsoleSessionId sid)
 {
-    if (!ShellMuxSwitchLive(sid, LiveSessionView()))
+    duetos::drivers::video::ConsoleSessionId prev_sid = ShellActiveSession();
+    // A close between ShellActiveSession and the switch makes the switch
+    // fall back to session 0 first; then session 0 is the outgoing session.
+    bool fell_back = false;
+    const bool switched = ShellMuxSwitchLive(sid, LiveSessionView(), &fell_back);
+    if (fell_back)
+    {
+        LoadFallbackOrigin();
+        prev_sid = duetos::drivers::video::kConsoleSessionDefault;
+    }
+    if (!switched)
     {
         return false;
+    }
+    // Park the outgoing line's serial mark with its session, resume the
+    // incoming session's.
+    if (sid != prev_sid)
+    {
+        // History bits are slot-aligned with the ring the mux just swapped.
+        // A mark set concurrently is kept (over-marking fails safe).
+        const bool outgoing = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
+        if (HistoryOriginSwitch(prev_sid, sid, outgoing))
+            __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
     }
     return duetos::drivers::video::ConsoleSetActiveSession(sid);
 }
@@ -467,9 +578,11 @@ bool ShellExecuteInSession(duetos::drivers::video::ConsoleSessionId sid, const c
     const auto prev_sid = ShellActiveSession();
     if (!ShellSwitchSession(sid))
     {
+        duetos::crypto::VolatileZero(cmd_buf, kInputMax);
         return false;
     }
     Dispatch(cmd_buf);
+    duetos::crypto::VolatileZero(cmd_buf, kInputMax);
     (void)ShellSwitchSession(prev_sid);
     return true;
 }
@@ -523,14 +636,198 @@ void ShellSelfTest()
         {
             ok = false;
         }
+
+        // `!!` recalls the previous command, not itself (E-B5). The
+        // pre-fix ShellSubmit recorded "!!" before dispatching it,
+        // so the recall named itself and Dispatch recursed until the
+        // kernel stack overflowed. Runs in `sid` (own history ring).
+        ok &= ShellSwitchSession(sid);
+        ReplaceLine(nullptr);
+        const char* const bang_src = "echo bang-src";
+        for (u32 i = 0u; bang_src[i] != '\0'; ++i)
+        {
+            ShellFeedChar(bang_src[i]);
+        }
+        ShellSubmit();
+        ShellFeedChar('!');
+        ShellFeedChar('!');
+        ShellSubmit();
+        const char* const newest = HistoryAt(1);
+        const bool bang_ok = newest != nullptr && StrEq(newest, bang_src) && ShellLastExit() == 0;
+        if (!bang_ok)
+        {
+            arch::SerialWrite("[shell-selftest] FAIL (bang-recall)\n");
+            ok = false;
+        }
+
+        // Alias expansion never writes past the caller's buffer
+        // (E-B1). A script line reaches Dispatch in a kScriptLineMax
+        // (64-byte) buffer; the pre-fix in-place expansion wrote up
+        // to kInputMax bytes into it. The guard bytes directly after
+        // the 64-byte line must survive a ~100-byte expansion.
+        struct GuardedLine
+        {
+            char line[kScriptLineMax];
+            char guard[kInputMax];
+        };
+        GuardedLine probe{};
+        for (u32 i = 0u; i < kInputMax; ++i)
+        {
+            probe.guard[i] = static_cast<char>(0xA5);
+        }
+        const char* const alias_line = "w2malias tail-arg";
+        for (u32 i = 0u; alias_line[i] != '\0'; ++i)
+        {
+            probe.line[i] = alias_line[i];
+        }
+        char long_expansion[kAliasExpansionMax] = {};
+        const char* const head = "echo alias-bound-";
+        u32 le = 0u;
+        for (; head[le] != '\0'; ++le)
+        {
+            long_expansion[le] = head[le];
+        }
+        for (; le + 1u < kAliasExpansionMax; ++le)
+        {
+            long_expansion[le] = 'x';
+        }
+        long_expansion[le] = '\0';
+        bool alias_ok = AliasSet("w2malias", long_expansion);
+        Dispatch(probe.line);
+        (void)AliasUnset("w2malias");
+        for (u32 i = 0u; i < kInputMax; ++i)
+        {
+            if (probe.guard[i] != static_cast<char>(0xA5))
+            {
+                alias_ok = false;
+                break;
+            }
+        }
+        if (!alias_ok)
+        {
+            arch::SerialWrite("[shell-selftest] FAIL (alias-bound)\n");
+            ok = false;
+        }
+
+        // A builtin pipe runs end to end through this chain's private
+        // pipe file (shell_pipe.h) and leaves no pipe file behind.
+        char pipe_out[64] = {};
+        u32 pipe_len = 0u;
+        char pipe_line[] = "echo w2s-pipe-ok | cat";
+        const bool pipe_capturing =
+            duetos::drivers::video::ConsoleBeginCapture(pipe_out, static_cast<u32>(sizeof(pipe_out)), &pipe_len);
+        if (pipe_capturing)
+        {
+            Dispatch(pipe_line);
+        }
+        duetos::drivers::video::ConsoleEndCapture();
+        const char* const pipe_want = "w2s-pipe-ok";
+        bool pipe_ok = false;
+        for (u32 i = 0u; pipe_capturing && !pipe_ok && i + 11u <= pipe_len; ++i)
+        {
+            u32 k = 0u;
+            while (k < 11u && pipe_out[i + k] == pipe_want[k])
+            {
+                ++k;
+            }
+            pipe_ok = k == 11u;
+        }
+        pipe_ok = pipe_ok && ShellLastExit() == 0;
+        for (u32 c = 0u; pipe_ok && c < kDispatchChainSlots; ++c)
+        {
+            char pipe_name[kPipeFileNameMax];
+            PipeFileName(c, pipe_name);
+            pipe_ok = !duetos::fs::TmpFsRead(pipe_name, nullptr, nullptr);
+        }
+        if (!pipe_ok)
+        {
+            arch::SerialWrite("[shell-selftest] FAIL (builtin-pipe)\n");
+            ok = false;
+        }
+
+        // A wrapper loop (`alias t=time t`) stops at kMaxDispatchNesting
+        // with a refusal instead of overflowing the kernel stack. The
+        // innermost level prints the refusal first, so it leads the capture.
+        bool nest_ok = AliasSet("w2s_nest", "time w2s_nest");
+        char nest_out[128] = {};
+        u32 nest_len = 0u;
+        char nest_line[] = "w2s_nest";
+        const bool nest_capturing = nest_ok && duetos::drivers::video::ConsoleBeginCapture(
+                                                   nest_out, static_cast<u32>(sizeof(nest_out)), &nest_len);
+        if (nest_capturing)
+        {
+            Dispatch(nest_line);
+        }
+        duetos::drivers::video::ConsoleEndCapture();
+        (void)AliasUnset("w2s_nest");
+        const char nest_want[] = "SHELL: COMMAND NESTING TOO DEEP";
+        const u32 nest_want_len = static_cast<u32>(sizeof(nest_want) - 1u);
+        nest_ok = nest_capturing && nest_len >= nest_want_len;
+        for (u32 k = 0u; nest_ok && k < nest_want_len; ++k)
+        {
+            nest_ok = nest_out[k] == nest_want[k];
+        }
+        if (!nest_ok)
+        {
+            arch::SerialWrite("[shell-selftest] FAIL (dispatch-nesting)\n");
+            ok = false;
+        }
+
+        // A line with more than kMaxArgs tokens is refused, not run with
+        // the extra tokens dropped (`echo` would print only 7 of them).
+        char args_out[96] = {};
+        u32 args_len = 0u;
+        char args_line[] = "echo 1 2 3 4 5 6 7 8";
+        const bool args_capturing =
+            duetos::drivers::video::ConsoleBeginCapture(args_out, static_cast<u32>(sizeof(args_out)), &args_len);
+        if (args_capturing)
+        {
+            Dispatch(args_line);
+        }
+        duetos::drivers::video::ConsoleEndCapture();
+        const char args_want[] = "SHELL: TOO MANY ARGUMENTS";
+        const u32 args_want_len = static_cast<u32>(sizeof(args_want) - 1u);
+        bool args_ok = args_capturing && args_len >= args_want_len && ShellLastExit() == 2;
+        for (u32 k = 0u; args_ok && k < args_want_len; ++k)
+        {
+            args_ok = args_out[k] == args_want[k];
+        }
+        if (!args_ok)
+        {
+            arch::SerialWrite("[shell-selftest] FAIL (max-args)\n");
+            ok = false;
+        }
+        ok &= ShellSwitchSession(saved_sid);
+
         ok &= ConsoleMuxCloseSession(sid);
     }
 
     (void)ShellSwitchSession(saved_sid);
+
+    // Every verb in the secret-masking table (shell_secret_line.h) is a real
+    // dispatcher command, so a renamed or removed verb cannot silently leave
+    // its new spelling unmasked.
+    for (const ShellSecretVerb& v : kShellSecretVerbs)
+    {
+        bool known = false;
+        for (u32 i = 0; i < kCommandCount && !known; ++i)
+        {
+            known = StrEq(kCommandSet[i], v.verb);
+        }
+        if (!known)
+        {
+            arch::SerialWrite("[shell-selftest] FAIL (secret verb not a command: ");
+            arch::SerialWrite(v.verb);
+            arch::SerialWrite(")\n");
+            ok = false;
+        }
+    }
+
     g_shell_self_test_passed = ok;
     if (ok)
     {
-        arch::SerialWrite("[shell-selftest] PASS (session-mux-isolation)\n");
+        arch::SerialWrite("[shell-selftest] PASS (session-mux-isolation, bang-recall, alias-bound, builtin-pipe, "
+                          "dispatch-nesting, max-args, secret-verbs)\n");
     }
     else
     {

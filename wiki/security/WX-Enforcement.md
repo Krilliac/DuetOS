@@ -46,6 +46,50 @@ via `NtProtectVirtualMemory`. Both are now closed:
   (`subsystems/win32/section.cpp`) refuses an executable view of a
   section that has (or had) a writable view, and vice-versa. (SEC-004,
   CWE-693.)
+- **NT protect path** — `NtProtectVirtualMemory` (`SYS_VM_PROTECT`) on a
+  `VirtualAlloc` region runs the region tracker's protect core
+  (`Win32VmapProtectTracked`), the same one `VirtualProtect` uses, so it
+  inherits the tracker's exec/JIT policy instead of bypassing it. Outside
+  tracked regions it probes every page before changing any, refuses
+  `PAGE_GUARD`, ranges over 1 GiB and ranges that straddle a tracked
+  region, and reports the first page's real previous protection. An
+  untracked page (an `NtAllocateVirtualMemory` allocation) that is or ever
+  was writable cannot become executable, directly or through a read-only
+  hop: `AddressSpaceProtectUserPage` refuses it on the sticky
+  ever-writable PTE bit. Proven by `tests/host/test_fuvm_nt_vm_syscalls.cpp`
+  and at boot by the `[nt-vm]` invariant in `hello_winapi`. What remains
+  is a policy asymmetry, not a W^X hole: `SYS_VM_ALLOCATE` and the
+  untracked `SYS_VM_PROTECT` grant `PAGE_EXECUTE(_READ)` without
+  `kCapJitCode` on a page that was never writable (so it can only hold
+  zeros), while the tracker refuses every executable protection without it.
+  A zero length is `STATUS_INVALID_PARAMETER` on both paths (an unaligned
+  base with size 0 no longer re-protects the page holding it).
+- **Foreign JIT regions** — `SYS_VM_PROTECT` on another process (gated on
+  `kCapDebug`) reaches that process's JIT regions only if the *caller*
+  also holds `kCapJitCode`; the target's `jit=1` + `kCapJitCode` say what
+  the target may do to itself and never lend that authority to a
+  debugger. Without it the whole call is refused, in either direction
+  (RW to RX and RX to RW). `kCapDebug` alone still re-protects, decommits
+  and releases a target's non-JIT regions, as it already allowed foreign
+  unmap.
+- **Foreign writes** — `SYS_PROCESS_VM_WRITE` (`NtWriteVirtualMemory`,
+  `kCapDebug`) cannot fill an executable page of another process, so the
+  "never-writable RX page without `kCapJitCode`" asymmetry above does not
+  become "write code, then run it" for a debugger. `CrossAsTransfer`
+  writes through `AddressSpaceWriteUserMemory`, which refuses any PTE
+  without the hardware W bit unless it carries `kPageUserCow`, and the COW
+  state machine never puts `kPageUserCow` on an executable PTE (fork shares
+  never-writable pages read-only; a protection change to a non-writable
+  value clears it, and only a writable, hence NX, request sets it). A JIT page in its RX state is refused the same way. Proven by
+  `tests/host/test_clsec_vm_write_rx.cpp` (verbatim `CrossAsTransfer` and
+  user-copy transaction).
+- **Image code pages** — `VirtualProtect` outside a tracked region reports
+  an image code page's old protection as `PAGE_EXECUTE_READ`, and refuses
+  every executable new protection. A protect-patch-restore sequence on
+  `.text` therefore fails on the restore (it used to "succeed" by silently
+  dropping X); either way the page ends up non-executable. Re-arming X on
+  an image page would be a JIT-style W→X grant and is deliberately not
+  offered.
 - **mprotect transitions** — `AddressSpaceProtectUserPage`
   (`mm/address_space.cpp`) refuses to add EXECUTE to a currently-writable
   user page (the W→X transition), keeping the invariant at protect time
@@ -89,7 +133,7 @@ See [Attack Simulation](Attack-Simulation.md).
 | ASLR | On (per-process) | `AddressSpace` image-load offset |
 | Stack canary | On | Compiler-emitted; `__stack_chk_fail` panic |
 | CFI / retpoline | On | Compiler flags |
-| KPTI | Settled — not implemented | Every target CPU reports `RDCL_NO=1` in silicon; KPTI would be a 5–30% syscall cost mitigating an attack the hardware already prevents. Runtime probe (`arch::CpuMitigationsGet().needs_kpti`) is in tree; on a `RDCL_NO=0` boot the probe emits a loud serial WARN block. See [Roadmap](../reference/Roadmap.md#kpti-enable-settled--deferred). |
+| KPTI | On when Meltdown-affected | `kpti=auto` (default) enables it iff `arch::CpuMeltdownAffected` (AMD/Hygon never affected, other vendors unless `ARCH_CAPABILITIES.RDCL_NO`); `kpti=on` / `kpti=off` override. See [KPTI](KPTI.md). |
 
 ## Known Limits / GAPs
 
@@ -98,8 +142,9 @@ See [Attack Simulation](Attack-Simulation.md).
   scheduled to fix when kernel `.text` moves to managed 4 KiB
   mappings (the gate that enables splitting PS pages without
   hurting boot direct-map performance).
-- **KPTI** is settled-not-implemented (see table above). Not a W^X
-  issue per se but listed for the layered-defence picture.
+- **KPTI** maps `.entry.text` RO+X and `.kpti_entry_data` RW+NX into
+  every user root with 4 KiB PTEs, independent of the kernel image's
+  2 MiB RW+X boot pages above. See [KPTI](KPTI.md).
 
 ## Related Pages
 

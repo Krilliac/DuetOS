@@ -23,8 +23,14 @@
  * network mount) will plug into the VFS instead of the shell's
  * direct dispatch.
  *
- * Context: kernel. All operations are task-safe only — NOT
- * IRQ-safe; the name + content buffers have no synchronisation.
+ * Context: kernel, any task, any IRQ state. One irqsave leaf
+ * spinlock (tmpfs.cpp g_flat_lock) guards the slot table: shells on
+ * several tasks (console, drsh, scripts) and the klog boot.log sink
+ * use it concurrently. TmpFsRead's content pointer is NOT covered
+ * once the call returns (see there); TmpFsEnumerate calls back
+ * outside the lock with snapshot names. A re-entry on a CPU that
+ * already holds the lock (an NMI that logs) fails the operation
+ * instead of deadlocking.
  */
 
 namespace duetos::fs
@@ -33,6 +39,26 @@ namespace duetos::fs
 constexpr u32 kTmpFsNameMax = 32;
 constexpr u32 kTmpFsContentMax = 512;
 constexpr u32 kTmpFsSlotCount = 16;
+
+/// Private files: names starting with kTmpFsPrivatePrefix exist only as
+/// files private to the caller key that created them (TmpFsWritePrivate).
+/// Every other caller sees no such file: read, list, write, append,
+/// unlink and rename all miss it, and the public API refuses to create or
+/// rename anything into the prefix, so the name cannot be squatted. The
+/// kernel shell's pipe stage hands one stage's output to the next this
+/// way (kernel/shell/shell_pipe.h).
+inline constexpr char kTmpFsPrivatePrefix[] = "__pipe";
+
+/// Caller identity for private files: a non-zero key per caller (the
+/// shell registers its per-task chain key at init). Unset, every caller
+/// is key 0 and TmpFsWritePrivate refuses. Callable from any context.
+using TmpFsCallerKeyFn = u64 (*)();
+void TmpFsSetCallerKeyFn(TmpFsCallerKeyFn fn);
+
+/// Create or overwrite the private file `name` (must start with
+/// kTmpFsPrivatePrefix) of the calling key. Fails when there is no caller
+/// key, the name is another key's private file, or the table is full.
+bool TmpFsWritePrivate(const char* name, const char* bytes, u32 len);
 
 /// Create an empty file with `name` if no file of that name
 /// exists. If it already exists, does nothing. Returns true on
@@ -54,10 +80,21 @@ bool TmpFsAppend(const char* name, const char* bytes, u32 len);
 
 /// Look up a file by name. On success, writes a pointer to the
 /// content + its length to the out params and returns true.
-/// Returns false if the file doesn't exist.
+/// Returns false if the file doesn't exist. The flat API is locked
+/// (any task, any IRQ state), but the content pointer outlives the
+/// lock: another task can rewrite or unlink the file while the
+/// caller reads through it. Use it for existence / length only and
+/// TmpFsReadCopy for content.
 bool TmpFsRead(const char* name, const char** bytes_out, u32* len_out);
 
-/// Remove a file by name. Returns true if it was present.
+/// Copy up to `out_cap` bytes of the named file into `out` under the
+/// lock (a consistent snapshot) and store the count copied in
+/// `*len_out`. kTmpFsContentMax bytes always suffice. Returns false if
+/// the file doesn't exist.
+bool TmpFsReadCopy(const char* name, char* out, u32 out_cap, u32* len_out);
+
+/// Remove a file by name (zeroing its slot). Returns true if it was
+/// present.
 bool TmpFsUnlink(const char* name);
 
 /// Rename a file from `src` to `dst`. v0 semantics:
@@ -66,9 +103,8 @@ bool TmpFsUnlink(const char* name);
 ///     returns false.
 ///   - Both names must pass the same validation TmpFsTouch
 ///     uses (length, charset).
-/// Atomic with respect to other tmpfs callers because tmpfs
-/// has no concurrent IRQ-side mutators — the slot's name field
-/// flips in one store. Returns true on success.
+/// Atomic with respect to other tmpfs callers: the dst check and
+/// the name stamp are one critical section. Returns true on success.
 bool TmpFsRename(const char* src, const char* dst);
 
 /// Enumerate the live slots in allocation order. The callback
@@ -220,10 +256,50 @@ bool RamVolMkdir(const char* path);
 /// the file already exists and is not a directory.
 bool RamVolCreate(const char* path);
 
+enum class RamVolCreateStatus : u8
+{
+    Created,  ///< a new empty regular file now holds the name
+    Exists,   ///< the name was taken (file, directory, symlink or the root); nothing changed
+    NotFound, ///< bad path or name, or a parent is missing or not a directory
+    NoMemory, ///< node allocation failed; nothing changed
+};
+
+/// Exclusive create (Linux O_CREAT|O_EXCL, Win32 CREATE_NEW): the
+/// existence check and the create are one hold of the volume lock, so of
+/// two racing callers exactly one gets Created and the other Exists; a
+/// file this call did not create is never adopted. `node_out` (optional):
+/// the new file's node id (RamVolNodeIdOf) on Created, else 0 -- the
+/// identity a rollback must check before unlinking.
+RamVolCreateStatus RamVolCreateExclusive(const char* path, u64* node_out);
+
+/// Permission bits (st_mode & 07777) every RamVol node stores.
+constexpr u32 kRamVolModePermMask = 07777;
+
+/// Permission bits a new node starts with: 0644 regular file, 0755
+/// directory, 0777 symlink (the values Linux stat reports for RamVol).
+constexpr u16 RamVolDefaultMode(bool is_dir, bool is_symlink)
+{
+    return is_symlink ? u16{0777} : (is_dir ? u16{0755} : u16{0644});
+}
+
+/// chmod: store `mode & kRamVolModePermMask` on the file or directory at
+/// `path`. False if missing, a symlink (Linux: symlink modes are fixed) or
+/// sealed (immutable). RamVol stores the bits only; access is gated by
+/// capabilities, never by mode bits.
+bool RamVolChmod(const char* path, u32 mode);
+
+/// The stored permission bits of the node at `path` (any kind). False if
+/// missing. `mode_out` may be null (existence probe).
+bool RamVolMode(const char* path, u32* mode_out);
+
 /// Positioned write; grows the file (allocating frames against the
 /// quota) as needed. Creates the file if absent. Returns bytes
 /// written, or -1 on bad path / sealed file / quota exhaustion.
-i64 RamVolWrite(const char* path, u64 offset, const void* buf, u64 len);
+/// `node_out` (optional): on success, the node id (RamVolNodeIdOf) of the
+/// file the bytes reached, read under the same lock hold as the write --
+/// the identity a page-cache write note must carry (a lookup by path after
+/// the call could already name another file).
+i64 RamVolWrite(const char* path, u64 offset, const void* buf, u64 len, u64* node_out = nullptr);
 
 /// Append to end of file (creates if absent). Returns bytes
 /// written or -1 (sealed / quota / bad path).
@@ -233,9 +309,65 @@ i64 RamVolAppend(const char* path, const void* buf, u64 len);
 /// bad path / not-a-file.
 i64 RamVolRead(const char* path, u64 offset, void* buf, u64 len);
 
+// Feature-test macro: RamVol regular files carry a node id (below). Host
+// tests key on it to build against both this API and the earlier
+// path-only one.
+#define DUETOS_RAMVOL_NODE_IDS 1
+// ...and RamVolWrite / RamVolTruncate report the node id they reached;
+// mappings hold node references (RamVolNodeAcquire / RamVolNodeRelease).
+#define DUETOS_RAMVOL_NODE_REFS 1
+
+/// Node id of the regular file at `path`, 0 if there is none (missing,
+/// directory, symlink). Every RamVol node gets an id at creation, under
+/// the volume lock, from a 64-bit counter that never repeats: the id
+/// names one file incarnation. A rename or RENAME_EXCHANGE moves the node
+/// and keeps its id (it is still the same file). An unlink, or a rename
+/// that replaces the node, removes the name; the id is retired when the
+/// node is freed -- at once, or at the last RamVolNodeRelease of a mapped
+/// file -- and never handed out again, so a file created later under the
+/// same name never matches it. The page cache keys RamVol files by this id
+/// (fs/page_cache_identity.h).
+u64 RamVolNodeIdOf(const char* path);
+
+/// Mapping reference on the regular file at `path`: returns its node id
+/// (0 if there is none) with a reference taken under the same lock hold.
+/// While referenced, an unlinked (or replaced) node stays alive as an
+/// orphan -- out of the namespace, frames still charged to the quota -- so
+/// the mapping's unfaulted or evicted pages still read the file's data
+/// (POSIX). Each successful acquire needs exactly one RamVolNodeRelease.
+/// Linux mmap (subsystems/linux/linux_file_mmap.cpp) takes one per
+/// page-cache context and drops it in the context's destroy callback.
+u64 RamVolNodeAcquire(const char* path);
+
+/// Drop a RamVolNodeAcquire reference; the last one frees an orphan.
+void RamVolNodeRelease(u64 node_id);
+
+/// errno-style results of the node-addressed I/O below.
+inline constexpr i64 kRamVolNodeGone = -2;    // ENOENT: the node id names no live regular file
+inline constexpr i64 kRamVolNodeSealed = -30; // EROFS: the file is sealed (write only)
+
+/// Write `len` bytes at `offset` into the regular file whose node id is
+/// `node_id`, in place: never creates the file and never extends it past
+/// its live size (the tail beyond it is a short write). The node is found
+/// by id (an id -> node index), wherever it is now: renamed, or unlinked
+/// but still mapped. `path_hint` is diagnostic context only. The id check
+/// and the write happen under the volume lock, so a file whose id was
+/// retired -- even one whose name was reused a moment ago -- never
+/// receives these bytes, and neither does the file holding its old name.
+/// Returns bytes written, kRamVolNodeGone, kRamVolNodeSealed or -1 (bad
+/// arguments). Page-cache writeback entry (subsystems/linux/
+/// linux_file_mmap.cpp).
+i64 RamVolWriteNode(const char* path_hint, u64 node_id, u64 offset, const void* buf, u64 len);
+
+/// Read counterpart of RamVolWriteNode: bytes read (0 at/after EOF),
+/// kRamVolNodeGone or -1.
+i64 RamVolReadNode(const char* path_hint, u64 node_id, u64 offset, void* buf, u64 len);
+
 /// Shrink/grow a file to `new_size` (frees frames on shrink, zero-
 /// fills on grow). Returns false if sealed / missing / a dir.
-bool RamVolTruncate(const char* path, u64 new_size);
+/// `node_out` (optional): on success, the node id of the file truncated
+/// (see RamVolWrite).
+bool RamVolTruncate(const char* path, u64 new_size, u64* node_out = nullptr);
 
 /// Remove a regular file (frees its frames). False if sealed,
 /// missing, or a directory.
@@ -253,6 +385,33 @@ bool RamVolRmdir(const char* path);
 ///     overwrite semantics).
 /// Returns true on success.
 bool RamVolRename(const char* src_path, const char* dst_path);
+
+/// How RamVolRenameEx treats an existing destination (Linux renameat2).
+enum class RamVolRenameMode : u8
+{
+    Replace,   ///< rename(2): replace it (RamVolRename semantics)
+    NoReplace, ///< RENAME_NOREPLACE: fail with Exists if it exists at all
+    Exchange,  ///< RENAME_EXCHANGE: atomically swap the two names
+};
+
+enum class RamVolRenameStatus : u8
+{
+    Ok,
+    NotFound, ///< source missing; destination parent missing; Exchange: destination missing
+    Exists,   ///< NoReplace and the destination exists
+    Invalid,  ///< directory into its own subtree; Exchange of a directory with its own descendant
+    NotEmpty, ///< directory over a non-empty directory
+    IsDir,    ///< non-directory over a directory
+    NotDir,   ///< directory over a non-directory
+    Busy,     ///< the RamVol root (its mount point) as source or destination
+    Sealed,   ///< a sealed (immutable) node as source or destination
+};
+
+/// RamVolRename with an explicit mode. The existence check and the
+/// relink are one hold of g_ram_lock, so NoReplace never overwrites a
+/// destination created concurrently and Exchange never exposes a state
+/// where either name is missing.
+RamVolRenameStatus RamVolRenameEx(const char* src_path, const char* dst_path, RamVolRenameMode mode);
 
 /// Create a symbolic link at `path` pointing at `target` (stored verbatim).
 /// Fails if `path` already exists, parent is missing/not a directory, or

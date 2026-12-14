@@ -2,10 +2,11 @@
  * DuetOS — Linux ABI: CWD / path handlers.
  *
  * Sibling TU of syscall.cpp. Houses chdir / fchdir / getcwd.
- * v0 records the per-process CWD through core's coherent Process
- * snapshot/replacement API; the string is volume-relative, since
- * every FAT32 / ramfs lookup site strips the mount prefix at its
- * own use point.
+ * The per-process CWD is recorded through core's coherent Process
+ * snapshot/replacement API as a canonical absolute path in the
+ * process's namespace (chdir resolves and checks it is a directory;
+ * fchdir takes the directory fd's recorded canonical path), so every
+ * *at / relative-path resolver can anchor on it directly.
  *
  * utimensat and other path-rewriting handlers stay in syscall.cpp
  * for now — they share the StripFatPrefix / CopyAndStripFatPath
@@ -26,12 +27,14 @@
 namespace duetos::subsystems::linux::internal
 {
 
-// Linux: chdir(path). Copies the user path into the process's CWD,
-// byte-for-byte (no canonicalisation — every
-// FAT32 / ramfs lookup already strips the prefix at use site).
-// -ENAMETOOLONG if the path doesn't fit; -ENOENT if the target
-// directory doesn't actually exist on the FAT32 volume (when the
-// path looks like a FAT32 path); otherwise success.
+// Linux: chdir(path). Resolves the path like open() does (relative to the
+// current CWD, symlinks followed, clamped at the process root), requires the
+// result to be an existing directory, and stores the canonical absolute path.
+//   -EFAULT / -ENAMETOOLONG / -ENOENT (empty) from the copy + canonicalize;
+//   -ENOENT when nothing is there, -EACCES when the caller lacks kCapFsRead
+//   for a real filesystem path (the LinuxStatCanonicalPath gate, so chdir is
+//   not an existence oracle stat would refuse), -ENOTDIR for a non-directory.
+// "/" always exists and is always a directory, so it needs no cap.
 i64 DoChdir(u64 user_path)
 {
     KLOG_TRACE_V("linux/path", "DoChdir: user_path", user_path);
@@ -41,30 +44,44 @@ i64 DoChdir(u64 user_path)
         KLOG_WARN("linux/path", "DoChdir: no current Process");
         return kEINVAL;
     }
-    char kbuf[core::Process::kLinuxCwdCap];
-    const auto copy = mm::CopyUserCString(kbuf, sizeof(kbuf), reinterpret_cast<const void*>(user_path));
-    if (copy.status == mm::UserStringCopyStatus::Fault || copy.status == mm::UserStringCopyStatus::BadArgument)
+    char canon[256];
+    const i64 path_rc = CopyAndCanonicalizeLinuxPath(p, user_path, canon, true);
+    if (path_rc < 0)
     {
-        KLOG_WARN_V("linux/path", "DoChdir: user string copy failed", user_path);
-        return kEFAULT;
+        KLOG_DEBUG_V("linux/path", "DoChdir: path copy/canonicalize failed", static_cast<u64>(path_rc));
+        return path_rc;
     }
-    if (copy.status == mm::UserStringCopyStatus::NoTerminator)
+    if (!(canon[0] == '/' && canon[1] == '\0'))
     {
-        KLOG_WARN("linux/path", "DoChdir: ENAMETOOLONG (no NUL within cwd buffer)");
+        u8 stat_buf[144];
+        const i64 stat_rc = LinuxStatCanonicalPath(p, canon, true, stat_buf);
+        if (stat_rc < 0)
+        {
+            KLOG_DEBUG_S("linux/path", "DoChdir: target stat failed", "path", canon);
+            return stat_rc;
+        }
+        // struct stat (x86_64): st_mode is the u32 at byte offset 24.
+        const u32 st_mode = static_cast<u32>(stat_buf[24]) | (static_cast<u32>(stat_buf[25]) << 8) |
+                            (static_cast<u32>(stat_buf[26]) << 16) | (static_cast<u32>(stat_buf[27]) << 24);
+        constexpr u32 kSIfmt = 0xF000;
+        constexpr u32 kSIfdir = 0x4000;
+        if ((st_mode & kSIfmt) != kSIfdir)
+        {
+            KLOG_DEBUG_S("linux/path", "DoChdir: ENOTDIR", "path", canon);
+            return kENOTDIR;
+        }
+    }
+    u64 len = 0;
+    while (len < sizeof(canon) && canon[len] != '\0')
+        ++len;
+    if (len >= core::Process::kLinuxCwdCap)
         return kENAMETOOLONG;
-    }
-    const u64 len = copy.length;
-    if (len == 0)
-    {
-        KLOG_WARN("linux/path", "DoChdir: ENOENT (empty path)");
-        return kENOENT;
-    }
-    if (!core::ProcessReplaceLinuxCwd(p, kbuf, len))
+    if (!core::ProcessReplaceLinuxCwd(p, canon, len))
     {
         KLOG_WARN("linux/path", "DoChdir: Process CWD replacement rejected validated path");
         return kEINVAL;
     }
-    KLOG_INFO_S("linux/path", "DoChdir: cwd set", "cwd", kbuf);
+    KLOG_INFO_S("linux/path", "DoChdir: cwd set", "cwd", canon);
     return 0;
 }
 

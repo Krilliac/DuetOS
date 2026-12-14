@@ -3,10 +3,11 @@
  *
  * Sibling TU of syscall.cpp. Houses the get/set uid/gid/euid/egid
  * /resuid/resgid/fsuid/fsgid + groups + POSIX capabilities entry
- * points. v0 has no Linux-style user account model; every handler
- * either returns 0 (the uid/gid we model is 0 across the board)
- * or accepts the call as a no-op so setuid-style daemons and
- * libcap-using programs initialise without bailing.
+ * points. v0 has no Linux-style user account model: every uid/gid
+ * is 0, the group list and the Linux capability sets are empty.
+ * Getters report that state. Setters succeed only for requests
+ * that leave it unchanged and return -EPERM for anything else, so
+ * no caller is told a privilege drop happened when it did not.
  *
  * The dispatcher in syscall.cpp calls these via the
  * `internal::Do*` declarations in syscall_internal.h.
@@ -43,43 +44,62 @@ i64 DoGetEgid()
 }
 
 // setuid / setgid / setreuid / setregid / setresuid / setresgid:
-// v0 is uid 0 / gid 0 across the board. Accept the call as a
-// no-op so setuid-root daemons started under us don't fail.
+// v0 has no per-task Linux credentials: every id is 0 and nothing
+// can store another value. A request that keeps every id at 0 is a
+// real no-op and succeeds. Any other request is refused with -EPERM
+// instead of reporting a drop that never happened: a privsep daemon
+// that calls setuid(65534) and gets 0 believes it shed privilege
+// while it still runs with its full DuetOS cap set. -EPERM makes it
+// fail closed (the documented setuid failure every caller checks).
+namespace
+{
+
+// uid_t / gid_t are 32 bits; the kernel ABI passes them in 64-bit
+// registers, so only the low half is meaningful.
+constexpr u32 kModelledId = 0;
+// (uid_t)-1 / (gid_t)-1: "leave this id unchanged" for the
+// setre*id / setres*id family.
+constexpr u32 kIdUnchanged = 0xFFFFFFFFu;
+
+bool IdRequestIsNoChange(u64 id)
+{
+    const u32 v = static_cast<u32>(id);
+    return v == kModelledId || v == kIdUnchanged;
+}
+
+i64 SetSingleId(u64 id)
+{
+    // Linux setuid(-1) / setgid(-1) is -EINVAL (not a valid id).
+    if (static_cast<u32>(id) == kIdUnchanged)
+        return kEINVAL;
+    return (static_cast<u32>(id) == kModelledId) ? 0 : kEPERM;
+}
+
+} // namespace
+
 i64 DoSetuid(u64 uid)
 {
-    (void)uid;
-    return 0;
+    return SetSingleId(uid);
 }
 i64 DoSetgid(u64 gid)
 {
-    (void)gid;
-    return 0;
+    return SetSingleId(gid);
 }
 i64 DoSetreuid(u64 ruid, u64 euid)
 {
-    (void)ruid;
-    (void)euid;
-    return 0;
+    return (IdRequestIsNoChange(ruid) && IdRequestIsNoChange(euid)) ? 0 : kEPERM;
 }
 i64 DoSetregid(u64 rgid, u64 egid)
 {
-    (void)rgid;
-    (void)egid;
-    return 0;
+    return (IdRequestIsNoChange(rgid) && IdRequestIsNoChange(egid)) ? 0 : kEPERM;
 }
 i64 DoSetresuid(u64 ruid, u64 euid, u64 suid)
 {
-    (void)ruid;
-    (void)euid;
-    (void)suid;
-    return 0;
+    return (IdRequestIsNoChange(ruid) && IdRequestIsNoChange(euid) && IdRequestIsNoChange(suid)) ? 0 : kEPERM;
 }
 i64 DoSetresgid(u64 rgid, u64 egid, u64 sgid)
 {
-    (void)rgid;
-    (void)egid;
-    (void)sgid;
-    return 0;
+    return (IdRequestIsNoChange(rgid) && IdRequestIsNoChange(egid) && IdRequestIsNoChange(sgid)) ? 0 : kEPERM;
 }
 
 // getresuid / getresgid (id_t* ruid, id_t* euid, id_t* suid):
@@ -124,19 +144,28 @@ i64 DoGetgroups(u64 size, u64 user_list)
     (void)user_list;
     return 0;
 }
-// setgroups(size, list): accept as no-op. Refusing would break
-// setuid-style binaries that drop their groups before privsep.
+// setgroups(size, list): the supplementary list is always empty and
+// cannot hold anything else. setgroups(0, ...) asks for the empty list,
+// which is what the caller already has, so it succeeds (the common
+// privsep "drop all groups" step). A non-empty list would be a change
+// v0 cannot store: -EPERM rather than a silent success. Sizes past
+// Linux NGROUPS_MAX (65536) are -EINVAL, as on Linux.
 i64 DoSetgroups(u64 size, u64 user_list)
 {
-    (void)size;
     (void)user_list;
-    return 0;
+    constexpr u32 kNgroupsMax = 65536;
+    const u32 count = static_cast<u32>(size); // the ABI argument is an int
+    if (count == 0)
+        return 0;
+    if (count > kNgroupsMax)
+        return kEINVAL;
+    return kEPERM;
 }
 
 // capget / capset: POSIX capabilities. v0 has no Linux-style
 // capability model (we have our own CapSet, but it's not the
-// same shape). Accept the call as a no-op so libcap-using
-// programs initialise without complaining.
+// same shape). capget reports empty sets; capset accepts only
+// the matching all-zero request (see DoCapset).
 i64 DoCapget(u64 user_hdr, u64 user_data)
 {
     // capget needs at least the header (8 bytes: u32 version +
@@ -169,12 +198,15 @@ i64 DoCapget(u64 user_hdr, u64 user_data)
     }
     if (user_data != 0)
     {
-        // Three u32 cap masks (effective / permitted /
-        // inheritable) per "set" — 24 bytes for v3 (two 32-bit
-        // halves), 12 bytes for v1/v2. Report the empty cap
-        // set; v0 doesn't model the Linux ABI capability mask.
+        // struct __user_cap_data_struct is three u32 masks
+        // (effective / permitted / inheritable). uapi
+        // linux/capability.h: _LINUX_CAPABILITY_U32S_1 = 1 for
+        // v1, _LINUX_CAPABILITY_U32S_2 = _U32S_3 = 2 for v2 and
+        // v3, so v2/v3 callers pass an array of two structs (24
+        // bytes) and v1 one (12). Report the empty cap set; v0
+        // doesn't model the Linux ABI capability mask.
         u32 zeros[6] = {0, 0, 0, 0, 0, 0};
-        const u32 sz = (hdr.version == kCapV3) ? 24 : 12;
+        const u32 sz = (hdr.version == kCapV1) ? 12 : 24;
         if (!mm::CopyToUser(reinterpret_cast<void*>(user_data), zeros, sz))
             return kEFAULT;
     }
@@ -200,10 +232,26 @@ i64 DoCapset(u64 user_hdr, u64 user_data)
         (void)mm::CopyToUser(reinterpret_cast<void*>(user_hdr), &fixed, sizeof(fixed));
         return kEINVAL;
     }
-    // v0 doesn't actually mutate the Linux-ABI capability mask
-    // (we have our own locked effective kCap* model). Accept
-    // silently — libcap-using daemons proceed, even if their
-    // capability writes are no-ops.
+    // v0 has no mutable Linux-ABI capability mask (DuetOS authority is
+    // the locked kCap* set) and capget reports every set as empty. A
+    // capset whose effective / permitted / inheritable masks are all
+    // zero asks for exactly that state, so it is a real no-op and
+    // succeeds. Any set bit is a change v0 cannot apply: -EPERM (the
+    // Linux answer for a capset beyond what the task holds) instead of
+    // a silent success that leaves the caller believing it is
+    // confined. v2 and v3 carry two 32-bit halves per mask (two
+    // structs, 24 bytes: _LINUX_CAPABILITY_U32S_2/_3 = 2), v1 one
+    // (12 bytes), so bits 32+ are seen for v2 as well as v3.
+    u32 sets[6] = {0, 0, 0, 0, 0, 0};
+    const u32 sz = (hdr.version == kCapV1) ? 12 : 24;
+    if (!mm::CopyFromUser(sets, reinterpret_cast<const void*>(user_data), sz))
+        return kEFAULT;
+    const u32 words = sz / static_cast<u32>(sizeof(u32));
+    for (u32 i = 0; i < words; ++i)
+    {
+        if (sets[i] != 0)
+            return kEPERM;
+    }
     return 0;
 }
 

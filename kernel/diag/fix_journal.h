@@ -184,7 +184,8 @@ struct FixJournalStats
     u64 records_unique;   // distinct (detector, source_pin) pairs interned
     u64 records_dropped;  // ring overflow drops since boot (>=1 means wrap)
     u64 dedup_hits;       // intern calls that bumped repeat_count instead of allocating
-    u64 trap_deferred;    // FixJournalRecordFromTrap calls awaiting drain
+    u64 trap_deferred;    // trap-context records posted (FixJournalRecordFromTrap*)
+    u64 trap_dropped;     // trap records lost: replaced before a drain, or a nested post on one CPU
 };
 
 /// One-time init. Zeroes the ring, resets stats, sets the boot
@@ -231,10 +232,11 @@ void FixJournalInit();
 ::duetos::core::Result<void> FixJournalRecordAtCaller(FixDetector detector, const char* source_pin, const char* hint,
                                                       u64 ctx_a, u64 ctx_b, u16 severity, u64 upstream_caller_rip);
 
-/// Trap-handler-safe deferred record. Stores the (detector, ctx_a,
-/// rip) triple into a small per-CPU pending slot. Drained on the
-/// next `FixJournalDrainTrapPending()` call from the heartbeat
-/// thread. Safe from any context that can do plain stores.
+/// Trap-handler-safe deferred record. Posts the (detector, ctx_a,
+/// rip) triple into this CPU's lock-free mailbox (diag/trap_mailbox.h).
+/// Promoted to a full record by `FixJournalDrainTrapPending()`, which
+/// the 1 Hz housekeeping tick and every `FixJournalSnapshot` call run.
+/// Safe from any context, NMI included: no lock, no log, no allocation.
 void FixJournalRecordFromTrap(FixDetector detector, u64 ctx_a, u64 caller_rip);
 
 /// Two-ctx variant of `FixJournalRecordFromTrap`. Same trap-safety
@@ -245,9 +247,12 @@ void FixJournalRecordFromTrap(FixDetector detector, u64 ctx_a, u64 caller_rip);
 /// full `FixRecord` with an auto-derived `func+0xOFF` source pin.
 void FixJournalRecordFromTrap2(FixDetector detector, u64 ctx_a, u64 ctx_b, u64 caller_rip);
 
-/// Heartbeat-side drain. Walks the deferred slot(s) and converts
-/// them to full records via the normal `FixJournalRecord` path.
-/// Cheap when no slots are valid.
+/// Task-context drain. Takes every pending per-CPU trap mailbox and
+/// converts it to a full record via the normal recorder path. Cheap
+/// when nothing is pending. Called from `FixJournalPersistPeriodicTick`
+/// (1 Hz, regardless of whether the KERNEL.FIX sink is online) and at
+/// the top of `FixJournalSnapshot`. Never call it from trap context or
+/// with the journal lock held.
 void FixJournalDrainTrapPending();
 
 /// Snapshot up to `cap` records starting at the most recent and

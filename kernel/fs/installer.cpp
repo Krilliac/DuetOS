@@ -26,10 +26,16 @@
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
 #include "fs/fat32.h"
+#include "fs/fat32_internal.h"
 #include "fs/gpt.h"
 #include "fs/mount.h"
 #include "fs/ramfs.h"
+#include "fs/system_reserved.h"
+#include "fs/system_volume.h"
+#include "diag/runtime_checker.h"
 #include "log/klog.h"
+#include "sched/sched.h"
+#include "security/auth.h"
 #include "util/random.h"
 
 namespace duetos::fs::installer
@@ -131,7 +137,7 @@ bool WriteFileReplacing(const fat32::Volume* vol, const char* path, const void* 
     fat32::DirEntry live_target{};
     if (fat32::Fat32LookupPath(vol, staging, &stale_tmp) && fat32::Fat32LookupPath(vol, path, &live_target))
     {
-        if ((stale_tmp.attributes & 0x10) == 0)
+        if ((stale_tmp.attributes & fat32::internal::kAttrDirectory) == 0)
             (void)fat32::Fat32DeleteAtPath(vol, staging);
     }
 
@@ -139,9 +145,15 @@ bool WriteFileReplacing(const fat32::Volume* vol, const char* path, const void* 
     if (st == fat32::Fat32ReplaceStatus::Committed || st == fat32::Fat32ReplaceStatus::CommittedStagingRetained)
         return true;
 
+    // Keep the failing status: a large kernel image fails here for reasons
+    // (no free clusters, readback mismatch) the callers only report as "false".
+    core::LogWithValue(core::LogLevel::Warn, "fs/installer", "WriteFileReplacing failed, Fat32ReplaceStatus",
+                       static_cast<u64>(st));
+
     if (st == fat32::Fat32ReplaceStatus::OldPreserved)
     {
-        if (fat32::Fat32LookupPath(vol, staging, &stale_tmp) && (stale_tmp.attributes & 0x10) == 0)
+        if (fat32::Fat32LookupPath(vol, staging, &stale_tmp) &&
+            (stale_tmp.attributes & fat32::internal::kAttrDirectory) == 0)
             (void)fat32::Fat32DeleteAtPath(vol, staging);
     }
     return false;
@@ -154,7 +166,7 @@ bool EnsureEspDir(const fat32::Volume* vol, const char* dir_path)
         return false;
     fat32::DirEntry existing{};
     if (fat32::Fat32LookupPath(vol, dir_path, &existing))
-        return (existing.attributes & 0x10) != 0;
+        return (existing.attributes & fat32::internal::kAttrDirectory) != 0;
     return fat32::Fat32MkdirAtPath(vol, dir_path);
 }
 
@@ -175,7 +187,11 @@ bool WriteEspBootSkeleton(const fat32::Volume* vol, const u8* explicit_efi_bytes
         return false;
     // Drop BOOTX64.EFI bytes at the canonical UEFI removable-media path.
     // Explicit payload (e.g. from signed updater or InstallWithArtifacts)
-    // takes precedence; otherwise fall back to the build-embedded RAMFS blob.
+    // takes precedence; otherwise fall back to the build-embedded blob, a
+    // GRUB x86_64-efi image (kernel/CMakeLists.txt DUETOS_GRUB_EFI) that
+    // reads this ESP's /boot/grub/grub.cfg. Never the experimental
+    // boot/uefi loader: it loads the kernel ELF straight from the ESP and
+    // never reads grub.cfg or grubenv, so it would bypass slot selection.
     const u8* efi_bytes = explicit_efi_bytes;
     u64 efi_len = explicit_efi_len;
     if ((efi_bytes == nullptr || efi_len == 0) && allow_ramfs_fallback)
@@ -231,6 +247,9 @@ bool WriteSystemSentinel(const fat32::Volume* vol, const u8* explicit_kern_bytes
 {
     if (vol == nullptr)
         return false;
+    // /boot is system-reserved (fs/system_reserved.h): the installer is one
+    // of the kernel writers allowed through the FAT32 gate.
+    SystemFileWriteScope system_scope(vol);
     if (!EnsureEspDir(vol, "/boot"))
         return false;
     const u64 sentinel_len = sizeof(kSystemSentinelPayload) - 1;
@@ -260,22 +279,42 @@ bool StageFileVerified(const fat32::Volume* vol, const char* path, const u8* byt
 {
     if (vol == nullptr || path == nullptr || bytes == nullptr || len == 0)
         return false;
+    // Slot kernels live under the system-reserved /boot (also the updater's
+    // entry point, which holds no scope of its own here).
+    SystemFileWriteScope system_scope(vol);
     if (!WriteFileReplacing(vol, path, bytes, len))
         return false;
     fat32::DirEntry entry{};
     if (!fat32::Fat32LookupPath(vol, path, &entry) || static_cast<u64>(entry.size_bytes) != len)
+    {
+        core::LogWithValue(core::LogLevel::Warn, "fs/installer", "StageFileVerified: size/lookup mismatch, len", len);
         return false;
+    }
     u8 chunk[4096];
     u64 off = 0;
     while (off < len)
     {
         const u64 want = (len - off < sizeof(chunk)) ? (len - off) : sizeof(chunk);
         if (fat32::Fat32ReadAt(vol, &entry, off, chunk, want) != static_cast<i64>(want))
+        {
+            core::LogWithValue(core::LogLevel::Warn, "fs/installer", "StageFileVerified: read-back short at offset",
+                               off);
             return false;
+        }
         for (u64 i = 0; i < want; ++i)
         {
             if (chunk[i] != bytes[off + i])
+            {
+                // Re-read the same byte with a short read: separates a source
+                // buffer that changed in RAM from a bad large-chunk read.
+                u8 again[8] = {};
+                const bool reread_ok = fat32::Fat32ReadAt(vol, &entry, off + i, again, 1) == 1;
+                core::LogWith2Values(core::LogLevel::Warn, "fs/installer", "StageFileVerified: read-back differs",
+                                     "offset", off + i, "expected", bytes[off + i]);
+                core::LogWith2Values(core::LogLevel::Warn, "fs/installer", "StageFileVerified: observed", "chunk_byte",
+                                     chunk[i], "reread_byte", reread_ok ? again[0] : 0x1FFull);
                 return false;
+            }
         }
         off += want;
     }
@@ -287,6 +326,10 @@ bool StageBootArtifacts(const fat32::Volume* esp_vol, const BootArtifacts* artif
     namespace bs = fs::boot_slot;
     if (esp_vol == nullptr)
         return false;
+    // The ESP is DuetOS-formatted, so it can be the system volume whose
+    // /boot the FAT32 gate reserves: the whole skeleton + slot staging runs
+    // as a kernel system-file writer.
+    SystemFileWriteScope system_scope(esp_vol);
 
     const bool allow_fallback = (artifacts == nullptr) ? true : artifacts->allow_ramfs_fallback;
     const u8* efi_bytes = (artifacts != nullptr) ? artifacts->efi_bytes : nullptr;
@@ -303,6 +346,13 @@ bool StageBootArtifacts(const fat32::Volume* esp_vol, const BootArtifacts* artif
     {
         core::Log(core::LogLevel::Error, "fs/installer", "StageBootArtifacts: ESP boot-skeleton write failed");
         return false;
+    }
+    if (!rep.efi_staged)
+    {
+        // Built without GRUB x86_64-efi tooling (empty blob): the layout is
+        // written but UEFI firmware has nothing to boot on this disk.
+        core::Log(core::LogLevel::Warn, "fs/installer",
+                  "StageBootArtifacts: no UEFI boot loader staged; the disk will not boot under UEFI");
     }
 
     bs::State slot_state = bs::Default();
@@ -373,18 +423,125 @@ bool StageBootArtifacts(const fat32::Volume* esp_vol, const BootArtifacts* artif
     return true;
 }
 
-const fat32::Volume* FindBootSlotVolume()
+namespace
+{
+
+// True when `vol` has the ESP boot layout the slot record lives in (a
+// /boot directory). The dev / QEMU scratch volume has none.
+bool HasBootLayout(const fat32::Volume* vol)
+{
+    fat32::DirEntry boot_dir;
+    return vol != nullptr && fat32::Fat32LookupPath(vol, "/boot", &boot_dir) &&
+           (boot_dir.attributes & fat32::internal::kAttrDirectory) != 0;
+}
+
+// The grub.cfg PersistSlotState writes for `state` when the caller passes
+// no GrubRootConfig. Returns its length (0 on overflow).
+u64 GenerateGrubCfg(const boot_slot::State& state, const boot_slot::GrubRootConfig* root_cfg, u8* out, u64 cap)
 {
     namespace bs = fs::boot_slot;
+    bs::GrubRootConfig default_root{};
+    default_root.esp_root_hint = "(hd0,gpt1)";
+    default_root.system_root_hint = "(hd0,gpt2)";
+    default_root.esp_fs_uuid = nullptr;
+    default_root.system_fs_uuid = nullptr;
+    default_root.use_search_fallback = true;
+    return bs::GrubCfgGenerateWithRoot(state, (root_cfg != nullptr) ? root_cfg : &default_root, out, cap);
+}
+
+// Post-mkfs check that `dev` now holds DuetFS. duetfs_probe returns 1 for
+// DuetFS, 0 for not DuetFS and kProbeRefused when it could not look (the
+// metadata lock was refused inside a critical section). A refusal is not a
+// verdict: retry once, and if it is refused again report failure so the
+// install stops instead of trusting an unverified volume.
+bool DuetFsProbeConfirms(const duetfs::Device* dev)
+{
+    u32 probe = duetfs::duetfs_probe(dev);
+    if (probe == duetfs::kProbeRefused)
+        probe = duetfs::duetfs_probe(dev);
+    if (probe == 1)
+        return true;
+    core::Log(core::LogLevel::Warn, "fs/installer",
+              probe == duetfs::kProbeRefused ? "DuetFS probe refused twice; volume unverified"
+                                             : "DuetFS probe: volume is not DuetFS");
+    return false;
+}
+
+} // namespace
+
+const fat32::Volume* FindBootSlotVolume()
+{
+    // The ESP the system-volume selection latched from the install record
+    // (fs/system_volume.h), so the boot-slot writers and the reserved-path
+    // gate agree on one ESP. nullptr when none was selected: slot state then
+    // stays in RAM.
+    const fat32::Volume* esp = fat32::Fat32EspVolume();
+    return (esp != nullptr && !esp->read_only) ? esp : nullptr;
+}
+
+bool BootSlotLayoutPresent()
+{
     for (u32 i = 0; i < fat32::Fat32VolumeCount(); ++i)
     {
         const fat32::Volume* v = fat32::Fat32Volume(i);
         fat32::DirEntry entry;
-        if (v != nullptr && !v->read_only && fat32::Fat32LookupPath(v, bs::kSlotStateFilePath, &entry))
-            return v;
+        if (v != nullptr && fat32::Fat32LookupPath(v, boot_slot::kSlotStateFilePath, &entry) &&
+            (entry.attributes & fat32::internal::kAttrDirectory) == 0)
+            return true;
     }
-    const fat32::Volume* v0 = fat32::Fat32Volume(0);
-    return (v0 != nullptr && !v0->read_only) ? v0 : nullptr;
+    return false;
+}
+
+namespace
+{
+
+// True when the file at `path` on `vol` holds exactly `want[0..want_len)`.
+bool FileEquals(const fat32::Volume* vol, const char* path, const u8* want, u64 want_len)
+{
+    fat32::DirEntry file;
+    if (!fat32::Fat32LookupPath(vol, path, &file) || file.size_bytes != want_len)
+        return false;
+    u8 chunk[256];
+    for (u64 off = 0; off < want_len; off += sizeof(chunk))
+    {
+        const u64 take = (want_len - off < sizeof(chunk)) ? (want_len - off) : sizeof(chunk);
+        if (fat32::Fat32ReadAt(vol, &file, off, chunk, take) != static_cast<i64>(take))
+            return false;
+        for (u64 i = 0; i < take; ++i)
+        {
+            if (chunk[i] != want[off + i])
+                return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool BootSlotGrubCfgCurrent(const fat32::Volume* vol, const boot_slot::State& state)
+{
+    namespace bs = fs::boot_slot;
+    fat32::DirEntry grub_dir;
+    if (vol == nullptr || !fat32::Fat32LookupPath(vol, "/boot/grub", &grub_dir))
+        return true; // no grub.cfg is managed on this volume
+    u8 want[bs::kGrubCfgWithRootCapacity];
+    const u64 want_len = GenerateGrubCfg(state, nullptr, want, sizeof(want));
+    if (want_len == 0)
+        return true; // cannot generate one; rewriting would fail the same way
+    if (!FileEquals(vol, bs::kGrubCfgPath, want, want_len))
+        return false;
+    // With a live loader counter GRUB owns grubenv between persists (it
+    // decrements it), so only grub.cfg is compared. Without one, grubenv must
+    // be the counter-free block: a persist that died after grub.cfg would
+    // otherwise leave a stale counter for the next install to inherit.
+    const bool counter_live =
+        (state.pending == bs::Slot::kA || state.pending == bs::Slot::kB) && state.tries_remaining > 0;
+    if (counter_live)
+        return true;
+    u8 env[bs::kGrubEnvBytes];
+    if (bs::GrubEnvGenerate(state, env, sizeof(env)) != bs::kGrubEnvBytes)
+        return true;
+    return FileEquals(vol, bs::kGrubEnvPath, env, sizeof(env));
 }
 
 bool PersistSlotStateWithRoot(const fat32::Volume* vol, const boot_slot::State& state,
@@ -393,6 +550,21 @@ bool PersistSlotStateWithRoot(const fat32::Volume* vol, const boot_slot::State& 
     namespace bs = fs::boot_slot;
     if (vol == nullptr)
         return false;
+    if (!HasBootLayout(vol))
+    {
+        // Expected on dev boots (the scratch volume has no ESP layout), so
+        // it is not a write failure: say so once, not on every persist.
+        static constinit bool s_no_layout_logged = false;
+        if (!s_no_layout_logged)
+        {
+            s_no_layout_logged = true;
+            core::Log(core::LogLevel::Info, "fs/installer", "boot-slot persist: volume has no /boot layout; skipped");
+        }
+        return false;
+    }
+    // duetos-slot.cfg and grub.cfg are system-reserved: the slot persist
+    // (heartbeat, updater, shell bootslot) is a kernel system-file writer.
+    SystemFileWriteScope system_scope(vol);
     struct Ctx
     {
         const fat32::Volume* vol;
@@ -414,19 +586,26 @@ bool PersistSlotStateWithRoot(const fat32::Volume* vol, const boot_slot::State& 
     fat32::DirEntry grub_dir;
     if (fat32::Fat32LookupPath(vol, "/boot/grub", &grub_dir))
     {
-        bs::GrubRootConfig default_root{};
-        default_root.esp_root_hint = "(hd0,gpt1)";
-        default_root.system_root_hint = "(hd0,gpt2)";
-        default_root.esp_fs_uuid = nullptr;
-        default_root.system_fs_uuid = nullptr;
-        default_root.use_search_fallback = true;
-        const bs::GrubRootConfig* effective_root = (root_cfg != nullptr) ? root_cfg : &default_root;
-
         u8 cfg[bs::kGrubCfgWithRootCapacity];
-        const u64 cfg_len = bs::GrubCfgGenerateWithRoot(state, effective_root, cfg, sizeof(cfg));
+        const u64 cfg_len = GenerateGrubCfg(state, root_cfg, cfg, sizeof(cfg));
         if (cfg_len == 0 || !WriteFileReplacing(vol, bs::kGrubCfgPath, cfg, cfg_len))
         {
             core::Log(core::LogLevel::Warn, "fs/installer", "boot-slot persist: grub.cfg regenerate failed");
+            return false;
+        }
+        // GRUB's try counter mirrors the record on every persist: set to the
+        // budget on install, cleared on confirm / rollback, and re-synced to
+        // the record after each charge (which already folded GRUB's lower
+        // count in, so this never raises what GRUB left). Written after
+        // grub.cfg. A crash (or a failed write) in between leaves the old
+        // block; the generated script boots the pending slot only for a
+        // counter of 1..budget, so an old block without one (or with 0)
+        // boots the active slot, and that boot's charge persists again.
+        u8 env[bs::kGrubEnvBytes];
+        if (bs::GrubEnvGenerate(state, env, sizeof(env)) != bs::kGrubEnvBytes ||
+            !WriteFileReplacing(vol, bs::kGrubEnvPath, env, sizeof(env)))
+        {
+            core::Log(core::LogLevel::Warn, "fs/installer", "boot-slot persist: grubenv write failed");
             return false;
         }
     }
@@ -464,6 +643,8 @@ const char* StatusName(Status s)
         return "SystemMountFailed";
     case Status::EspGrubCfgWriteFailed:
         return "EspGrubCfgWriteFailed";
+    case Status::SystemVolumeRecordFailed:
+        return "SystemVolumeRecordFailed";
     }
     return "?";
 }
@@ -472,6 +653,28 @@ Status Install(u32 block_handle, bool use_duetfs_system, Report* out_report)
 {
     return InstallWithArtifacts(block_handle, use_duetfs_system, nullptr, out_report);
 }
+
+namespace
+{
+
+// The install authority is the CALLING shell line's session, not "somebody
+// is logged in at some console": an admin session must be active, it must not
+// be a Remote (drsh) session, and the line must have arrived on the console
+// that owns the session (a serial line cannot act for a local admin, nor the
+// reverse; the same rule as the guard prompt, security/auth.h AuthChannel).
+// The grant this check guards is itself bound to the calling task (block.cpp),
+// so only this line's own writes can spend it. Role and console both
+// come from ONE auth snapshot (one g_auth_lock hold), so the decision names a
+// single session: a logout/login racing the check cannot pair one session's
+// admin role with another session's console.
+bool CallerMaySpendInstallGrant()
+{
+    const core::AuthSessionSnapshot session = core::AuthCurrentSession();
+    const core::AuthChannel line = core::AuthTaskChannelOr(sched::CurrentTaskId(), core::AuthChannel::Local);
+    return core::AuthSnapshotAdminOnLine(session, line) && session.channel != core::AuthChannel::Remote;
+}
+
+} // namespace
 
 Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const BootArtifacts* artifacts,
                             Report* out_report)
@@ -484,6 +687,9 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
         core::Log(core::LogLevel::Warn, "fs/installer", "Install: block handle out of range");
         return Status::InvalidHandle;
     }
+    // The generation the device is validated at; the install grant refuses a
+    // slot that was detached and reused between here and its acquisition.
+    const u32 validated_generation = storage::BlockDeviceGeneration(block_handle);
     if (!storage::BlockDeviceIsWritable(block_handle))
     {
         core::Log(core::LogLevel::Warn, "fs/installer", "Install: block handle not writable");
@@ -563,7 +769,32 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
 
     storage::BlockOwnedRegionAdd(block_handle, 0, disk_sectors, "installer-target");
 
-    if (!gpt::GptInitDisk(block_handle, disk_sectors, disk_guid, specs, 3))
+    // Scoped, kernel-owned install grant, held across the GPT write ONLY (the
+    // PMBR + GPT header are the writes the Production guard refuses). It is
+    // bound to this disk, the generation validated above and THIS task (a
+    // write to the disk from any other task stays refused); the admin
+    // authority is re-checked right before it is taken. The boot-sector
+    // window (declared after the grant, so destroyed first) keeps the health
+    // checker off LBA 0/1 during the write and then re-baselines exactly the
+    // sectors the grant wrote, on success, partial write and failure alike,
+    // before the grant ends and drops every mark.
+    bool gpt_written = false;
+    {
+        if (!CallerMaySpendInstallGrant())
+        {
+            core::Log(core::LogLevel::Warn, "fs/installer", "Install: refused, the calling session is not an admin");
+            return Status::NotWritable;
+        }
+        storage::BlockInstallGrant install_grant(block_handle, validated_generation);
+        if (!install_grant.Held())
+        {
+            core::Log(core::LogLevel::Error, "fs/installer", "Install: install grant refused for this device");
+            return Status::NotWritable;
+        }
+        core::BootSectorInstallWindow boot_sector_window(block_handle);
+        gpt_written = gpt::GptInitDisk(block_handle, disk_sectors, disk_guid, specs, 3);
+    }
+    if (!gpt_written)
     {
         core::Log(core::LogLevel::Error, "fs/installer", "Install: GptInitDisk failed");
         return Status::GptInitFailed;
@@ -573,8 +804,18 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
     // partitions in the block layer for FAT32 to format. Without
     // this, the next Fat32Format call would touch raw whole-disk
     // LBAs instead of partition-relative LBAs.
+    // GptProbe uses static scratch: hold the storage-pass mutex so it cannot
+    // race the boot-time "sysvol-settle" task. The mutex is a sleeping lock
+    // held only across this probe; the install grant and the block layer's
+    // spinlock are never taken while it is waited on, so the order is
+    // mutex -> (block spinlock, briefly) with the grant only a flag in it.
     u32 gpt_idx = 0;
-    if (!gpt::GptProbe(block_handle, &gpt_idx))
+    bool probed = false;
+    {
+        SystemVolumeStoragePassScope storage_pass;
+        probed = gpt::GptProbe(block_handle, &gpt_idx);
+    }
+    if (!probed)
     {
         core::Log(core::LogLevel::Error, "fs/installer", "Install: re-probe of fresh GPT failed");
         return Status::GptInitFailed;
@@ -620,7 +861,7 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
             core::Log(core::LogLevel::Error, "fs/installer", "Install: duetfs_mkfs(system) failed");
             return Status::SystemFormatFailed;
         }
-        if (duetfs::duetfs_probe(&sys_dev) == 0)
+        if (!DuetFsProbeConfirms(&sys_dev))
         {
             core::Log(core::LogLevel::Error, "fs/installer", "Install: DuetFS post-format probe rejected");
             return Status::SystemFormatFailed;
@@ -693,6 +934,14 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
         core::Log(core::LogLevel::Error, "fs/installer", "Install: ESP boot-artifact staging failed");
         return Status::EspGrubCfgWriteFailed;
     }
+    // Install records (SYSVOL.DAT) that let the next boot pick this install's
+    // system volume and ESP; without them every boot takes the legacy
+    // adoption path, so a failed write fails the install like the staging.
+    if (!fs::SystemVolumeRecordInstall(esp_vol, use_duetfs_system ? nullptr : fat32::Fat32Volume(sys_vol_idx)))
+    {
+        core::Log(core::LogLevel::Error, "fs/installer", "Install: system-volume install record write failed");
+        return Status::SystemVolumeRecordFailed;
+    }
 
     const MountId esp_mount =
         VfsMount("/esp", FsType::Fat32, InstallerMountKey(FsType::Fat32, esp_handle, esp_vol_idx));
@@ -746,7 +995,7 @@ Status PlanLayout(u64 disk_sectors, Report* out_report)
     //   Backup entries + header       : (disk_end - 33)..(disk_end - 1)
     //
     // System partition takes "everything else" so the user gets
-    // every spare sector. On a 100 MiB disk the system gets ~32
+    // every spare sector. On a minimum-size disk the system gets ~34
     // MiB; on a 1 TB disk the system gets ~999.9 GB.
     const u64 first_usable = 34;
     const u64 last_usable = disk_sectors - 34; // inclusive — UEFI 5.3.2
@@ -812,7 +1061,7 @@ void InstallerSelfTest()
         Report r{};
         const Status s = PlanLayout(kMinInstallSectors, &r);
         AssertOrPanic(s == Status::Ok, "selftest: kMinInstallSectors should succeed");
-        AssertOrPanic(LayoutOk(r), "selftest: 100 MiB layout malformed");
+        AssertOrPanic(LayoutOk(r), "selftest: minimum-size layout malformed");
         AssertOrPanic(r.esp_last_lba - r.esp_first_lba + 1 == kEspSectors, "selftest: ESP did not match kEspSectors");
         AssertOrPanic(r.crashdump_last_lba - r.crashdump_first_lba + 1 == kCrashDumpSectors,
                       "selftest: crash-dump did not match kCrashDumpSectors");
@@ -855,7 +1104,7 @@ void InstallerSelfTest()
         AssertOrPanic(!MakeStagingPath("/boot/", stg, sizeof(stg)), "selftest: trailing slash must refuse");
         AssertOrPanic(!MakeStagingPath("/boot/grub/grub.cfg", stg, 10), "selftest: tiny buffer must refuse");
     }
-    arch::SerialWrite("[fs/installer] self-test OK (PlanLayout: 100 MiB / 1 GiB / 1 TiB / undersized refused + "
+    arch::SerialWrite("[fs/installer] self-test OK (PlanLayout: minimum / 1 GiB / 1 TiB / undersized refused + "
                       "stage-first path verified)\n");
 }
 

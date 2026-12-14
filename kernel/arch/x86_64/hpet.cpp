@@ -4,6 +4,7 @@
 #include "log/klog.h"
 #include "core/panic.h"
 #include "mm/paging.h"
+#include "time/timekeeper.h"
 
 namespace duetos::arch
 {
@@ -26,6 +27,10 @@ constexpr u64 kCapPeriodShift = 32;
 // 1 KiB MMIO window — the HPET spec reserves this amount per block.
 constexpr u64 kHpetWindowBytes = 0x400;
 
+// IA-PC HPET spec 1.0a, General Capabilities COUNTER_CLK_PERIOD: nonzero and
+// at most 0x05F5E100 fs (100 ns, i.e. a counter of at least 10 MHz).
+constexpr u32 kMaxPeriodFs = 0x05F5E100u;
+
 constinit volatile u8* g_mmio = nullptr;
 constinit u32 g_period_fs = 0;
 
@@ -33,6 +38,16 @@ inline volatile u64& Reg(u64 offset)
 {
     return *reinterpret_cast<volatile u64*>(g_mmio + offset);
 }
+
+inline volatile u32& Reg32(u64 offset)
+{
+    return *reinterpret_cast<volatile u32*>(g_mmio + offset);
+}
+
+// Rounds of the hi-lo-hi read before giving up on a consistent pair. The
+// high half moves once per 2^32 counts (~300 s at 14.318 MHz), so a second
+// round is already rare; four only fail on a broken counter.
+constexpr u32 kCounterReadRounds = 4;
 
 void HpetResetAndEnableCounter()
 {
@@ -42,6 +57,18 @@ void HpetResetAndEnableCounter()
 }
 
 } // namespace
+
+// The single "no usable HPET" transition. Every consumer gates on
+// HpetPeriodFemtoseconds() != 0 (timekeeper, LAPIC calibration, AHCI/NVMe
+// deadlines, pcspk), and HpetReadCounter() returns 0 once g_mmio is null, so
+// the two must drop TOGETHER: a period left set over a null window reads as
+// a counter frozen at 0, and every "wait N ticks" loop above spins forever
+// (deep-pass U7).
+void HpetDisable()
+{
+    g_mmio = nullptr;
+    g_period_fs = 0;
+}
 
 void HpetInit()
 {
@@ -63,26 +90,36 @@ void HpetInit()
         // null g_mmio before bailing — without this, a previous
         // (re-)init attempt could leave a stale pointer the
         // fallback layer would then poke.
-        g_mmio = nullptr;
+        HpetDisable();
         core::DebugPanicOrWarn("arch/hpet", "MapMmio failed for HPET block");
         return;
     }
     g_mmio = static_cast<volatile u8*>(mmio);
 
     const u64 cap = Reg(kRegCap);
-    g_period_fs = static_cast<u32>(cap >> kCapPeriodShift);
+    const u32 period_fs = static_cast<u32>(cap >> kCapPeriodShift);
 
     if ((cap & kCapCounterSize64) == 0)
     {
         // 32-bit HPETs are vanishingly rare on x86_64 but the spec
         // allows them. Debug: panic loudly so the unsupported-hw
-        // bug report writes itself. Release: drop g_mmio and skip
+        // bug report writes itself. Release: disable HPET and skip
         // — same fallback story as the MapMmio-failure case
         // above.
+        HpetDisable();
         core::DebugPanicOrWarn("arch/hpet", "32-bit HPET counter unsupported — file a bug");
-        g_mmio = nullptr;
         return;
     }
+    if (period_fs == 0 || period_fs > kMaxPeriodFs)
+    {
+        // Out-of-spec period (often all-ones from a decoded-but-absent
+        // block): every tick-to-time conversion would be garbage.
+        HpetDisable();
+        KLOG_WARN("arch/hpet", "capabilities report an out-of-spec counter period; HPET disabled");
+        KLOG_DEBUG_V("arch/hpet", "  rejected period fs", static_cast<u64>(period_fs));
+        return;
+    }
+    g_period_fs = period_fs;
 
     // Halt the counter before writing configuration or the counter
     // itself. Reset it to 0 so all deltas are relative to init.
@@ -96,23 +133,27 @@ void HpetInit()
 
 void HpetResume()
 {
-    // No HPET on this platform — nothing to resume.
-    if (g_mmio == nullptr)
+    if (g_mmio != nullptr)
     {
-        return;
+        // The counter register was reset by the S3 power transition.
+        // Re-do the halt-zero-enable sequence without touching the MMIO
+        // mapping: g_mmio and g_period_fs survive in RAM.
+        HpetResetAndEnableCounter();
     }
 
-    // The counter register was reset by the S3 power transition.
-    // Re-do the halt-zero-enable sequence without touching the MMIO
-    // mapping: g_mmio and g_period_fs survive in RAM.
-    HpetResetAndEnableCounter();
+    // The counter (and the TSC) now restart near zero under every
+    // clocksource built on them; the timekeeper rebases them so
+    // MonotonicNs() continues above every value it handed out before the
+    // sleep instead of stepping back by the whole uptime (deep-pass U15).
+    // Runs with or without an HPET: the TSC restarted too. This is the
+    // time-source step of ResumePlatform, before anything reads the clock.
+    time::TimekeeperResume();
 }
 
 #if defined(DUETOS_HOST_TEST)
 void HpetResetForHostTest()
 {
-    g_mmio = nullptr;
-    g_period_fs = 0;
+    HpetDisable();
 }
 #endif
 
@@ -153,7 +194,7 @@ void HpetSelfTest()
         // instead so the timekeeper layer transparently degrades.
         core::Log(core::LogLevel::Warn, "arch/hpet",
                   "self-test: counter did not advance — disabling HPET, falling back to LAPIC/TSC timing");
-        g_mmio = nullptr;
+        HpetDisable();
         return;
     }
     if (after < before)
@@ -164,7 +205,7 @@ void HpetSelfTest()
         // panicking here would refuse to boot on a buggy laptop.
         core::LogWithValue(core::LogLevel::Warn, "arch/hpet", "self-test: counter went backwards — disabling HPET",
                            after);
-        g_mmio = nullptr;
+        HpetDisable();
         return;
     }
 
@@ -177,7 +218,24 @@ u64 HpetReadCounter()
     {
         return 0;
     }
-    return Reg(kRegMainCounter);
+    // Tear-safe 64-bit read: the spec does not promise a 64-bit MMIO load
+    // is atomic, and a torn read (low half wrapped between the halves) is
+    // off by 2^32 counts -- minutes of time in one read. Read hi, lo, hi
+    // and accept the pair only if the high half did not move.
+    u32 hi = Reg32(kRegMainCounter + 4);
+    for (u32 round = 0; round < kCounterReadRounds; ++round)
+    {
+        const u32 lo = Reg32(kRegMainCounter);
+        const u32 hi_again = Reg32(kRegMainCounter + 4);
+        if (hi_again == hi)
+        {
+            return (static_cast<u64>(hi) << 32) | lo;
+        }
+        hi = hi_again;
+    }
+    // The high half kept moving: the start of its latest epoch is a value
+    // the counter has certainly passed, and never ahead of it.
+    return static_cast<u64>(hi) << 32;
 }
 
 u32 HpetPeriodFemtoseconds()

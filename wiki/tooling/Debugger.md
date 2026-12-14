@@ -166,6 +166,8 @@ A breakpoint set inside a kernel path that the BP handler itself reaches will re
 
 At `BpInit`, the kernel walks the embedded `.symtab` and caches `[addr, addr+size)` ranges for every function whose demangled name contains any of the curated unsafe-substrings (the BP handlers themselves, the symbol resolver, `SerialWrite`, klog emitters, panic / trap dispatchers, scheduler core, spinlock primitives, `KMalloc` / `KFree`, frame allocator). `BpInstallSoftware` and `BpInstallHardware` reject installs that target one of those ranges with `BpError::UnsafeZone` — the unsafe-zone gate now covers **all** hardware kinds (HW-write / read-write as well as HW-execute), not just execute. In addition, a ring-3 caller's `SYS_BP_INSTALL` is restricted to its own user address space: a kernel-half watchpoint VA is refused, so a `kCapDebug`-holding PE/ELF cannot arm a data watchpoint on a kernel address (KASLR info-leak / kernel-context fault). (Security audit ML-05, CWE-284, 2026-06-07.)
 
+Each ring-3 watch is tagged with the installing pid. Process runtime teardown calls `BpRemoveAllForOwner(pid)`, which disarms and frees every slot that pid still holds, so a debug-capable process that exits with watches installed does not strand the four DR slots for the rest of the boot, and a later process reusing the pid cannot remove or inherit them. Kernel-owned breakpoints (owner pid 0: shell, self-test, GDB stub) are never released this way.
+
 To override — for research, deep kernel debugging, or paths the curated list misses — pass `BpInstallFlags::AllowUnsafe` to the C++ API, or append the literal `unsafe` to the shell command:
 
 ```
@@ -178,11 +180,14 @@ The list is conservative — substrings are picked to match unique tokens (e.g. 
 
 ### Trap-handler re-entrancy guard
 
-A single `g_handler_depth` counter (per-CPU on SMP, when SMP-mode lands) wraps the synchronous portion of `BpHandleBreakpoint` and `BpHandleDebug`. If the counter is > 0 on entry, the handler:
+A per-CPU `g_handler_depth[cpu]` counter wraps the synchronous portion of `BpHandleBreakpoint` and `BpHandleDebug` (both enter through interrupt gates, so the CPU id is stable for the handler's lifetime). If this CPU's counter is > 0 on entry, the handler:
 
-- emits one `RECURSION: nested handler entry at addr=…` warning;
+- for a software breakpoint of ours, takes it out of service under `g_lock` (re-using the outer handler's hold when this CPU already owns the lock, otherwise waiting for the peer CPU that holds it, never patching unlocked) and resumes on the original instruction;
+- emits one `RECURSION: …` warning;
 - claims the trap and returns;
 - does NOT log a normal hit, run the on-hit callback, or attempt suspend.
+
+The `bp step` session (`g_stepping`) is armed by `BpStep` and matched / consumed by the next single-step #DB, both under `g_lock`.
 
 The counter is decremented before `MaybeSuspend` runs — once the synchronous danger window (klog + `PokeByte` under `g_lock`) has closed, peer tasks firing BPs while the parked task is on its wait queue are handled normally. The guard's job is exclusively to break the same-CPU synchronous recursion that would otherwise stack-overflow into a triple-fault.
 

@@ -32,7 +32,13 @@
 .set PERCPU_KERNEL_RSP,       32
 .set PERCPU_USER_RSP_SCRATCH, 40
 
-.section .text
+/* KPTI (kpti.h): entry-area slots below the kernel GS base. */
+.set KPTI_GS_SCRATCH,     -48
+.set KPTI_GS_CNT_SYSCALL, -24
+.set CR3_ROOT_PCID_CLEAR, -6145     /* ~(1 << 12 | 1 << 11), keeps bit 63 */
+
+/* .entry.text: mapped in the KPTI user root. */
+.section .entry.text, "ax", @progbits
 .align 16
 .global native_syscall_entry
 native_syscall_entry:
@@ -41,7 +47,13 @@ native_syscall_entry:
      * KERNEL_GS_BASE held. */
     swapgs
 
-    /* Stash user RSP, switch to this CPU's kernel RSP. */
+    /* KPTI: still on the user root. Park the user RSP in the entry-area
+     * scratch slot (mapped in both roots), use RSP as the scratch for the
+     * CR3 switch, then rejoin the KPTI-off path on the kernel root. Flags
+     * are free here (user RFLAGS is in r11). */
+    cmp     byte ptr [rip + g_kpti_active], 0
+    jne     .Lnative_kpti_enter
+.Lnative_kernel_cr3:
     mov gs:[PERCPU_USER_RSP_SCRATCH], rsp
     mov rsp, gs:[PERCPU_KERNEL_RSP]
 
@@ -118,8 +130,23 @@ native_syscall_entry:
     add     rsp, 16                     /* discard vector + error_code */
 
     /* Restore user GS right before iretq. */
+    cmp     byte ptr [rip + g_kpti_active], 0
+    jne     kpti_return_to_user         /* swaps the user root + GS, iretq */
     swapgs
     iretq
+
+.Lnative_kpti_enter:
+    mov     gs:[KPTI_GS_SCRATCH], rsp
+    mov     rsp, cr3
+    bt      rsp, 11                     /* user PCID => PCID mode */
+    jnc     1f
+    bts     rsp, 63                     /* keep the kernel PCID's TLB */
+1:
+    and     rsp, CR3_ROOT_PCID_CLEAR
+    mov     cr3, rsp
+    mov     rsp, gs:[KPTI_GS_SCRATCH]
+    inc     qword ptr gs:[KPTI_GS_CNT_SYSCALL]
+    jmp     .Lnative_kernel_cr3
 
 .Lnative_return_bad_rip:
     mov     rdi, rsp

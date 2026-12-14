@@ -289,12 +289,12 @@ i64 DoPipe2(u64 user_fds, u64 flags)
 {
     // Linux open-flag bits we honour: O_CLOEXEC (0x80000) — stamps
     // the cloexec bit on both ends; O_NONBLOCK (0x800) — stored in
-    // both ends' status flags; read/write (syscall_io.cpp) return
-    // -EAGAIN instead of blocking on an empty/full ring. Sub-GAP: the
-    // readiness probe and the transfer are two pipe-pool calls, so a
-    // concurrent reader/writer on the same pipe can still make one
-    // nonblocking call wait; closing that window needs a nonblocking
-    // mode inside ipc::PipeRead/PipeWrite (kernel/ipc/pipe_pool.cpp).
+    // both ends' status flags; read/write (syscall_io.cpp), vmsplice,
+    // splice/tee and sendfile route an O_NONBLOCK end through the
+    // ipc::PipeTry* calls, which decide would-block under the pipe-pool
+    // lock at the exact point the blocking call would park and return
+    // -EAGAIN there — a concurrent reader/writer on the same pipe cannot
+    // make a nonblocking call wait (triage B26).
     constexpr u64 kO_CLOEXEC = 0x80000;
     constexpr u64 kO_NONBLOCK = 0x800;
     if ((flags & ~(kO_CLOEXEC | kO_NONBLOCK)) != 0)

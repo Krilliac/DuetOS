@@ -21,6 +21,17 @@
  *     invoking any sink callback, so subsystem locks never nest under
  *     the watch-registry lock and re-entrant registration/publishing is
  *     deadlock-free.
+ *
+ * Volume identity:
+ *   - Event paths are backend paths (`VfsBackendTarget::backend_path`):
+ *     the full RamVol path, or a path relative to its volume for FAT32,
+ *     DuetFS, NTFS, ... So "/x" alone does not say which volume changed.
+ *     `FsWatchPublishOnVolume()` carries the volume (`FsWatchVolume`) with
+ *     the path, and volume-aware sinks (`FsWatchRegisterVolumeSink()`) use
+ *     it to keep a watch on one volume from seeing another volume's
+ *     events. Path-only sinks keep receiving every event unchanged.
+ *   - `FsWatchPublish()` is the legacy path-only entry point; its events
+ *     carry `kFsWatchBackendUnknown`.
  */
 
 #include "util/types.h"
@@ -45,22 +56,50 @@ constexpr u32 kAttrib = 1u << 5;
 constexpr u32 kIsDir = 1u << 6;
 } // namespace FsWatchMask
 
+// Volume an event happened on. `backend` is the numeric value of the
+// event's `fs::VfsBackend` (u32 here so this header stays free of vfs.h);
+// `handle` follows `VfsBackendTarget::handle` (FAT32 volume index,
+// DuetFS / ext4 / NTFS block handle, 0 for RamVol).
+struct FsWatchVolume
+{
+    u32 backend;
+    u32 handle;
+};
+
+// `FsWatchVolume::backend` of events published without a volume
+// (`FsWatchPublish`). Equals `VfsBackend::Invalid`.
+constexpr u32 kFsWatchBackendUnknown = 0;
+
 // Sink callback invoked (with no fs_watch locks held) for every
 // published filesystem mutation event.
 using FsWatchSinkFn = void (*)(const char* path, u32 mask);
+
+// Volume-aware sink callback: same contract as `FsWatchSinkFn`, plus
+// the event's volume (`kFsWatchBackendUnknown` for legacy publishers).
+using FsWatchVolumeSinkFn = void (*)(FsWatchVolume volume, const char* path, u32 mask);
 
 // Register a sink callback. Idempotent: registering an already-present
 // pointer succeeds without consuming another slot. Returns false if
 // `fn` is null or the fixed-capacity sink table is full.
 bool FsWatchRegisterSink(FsWatchSinkFn fn);
 
-// Return the number of currently registered sinks.
+// Register a volume-aware sink. Same idempotence and capacity rules as
+// `FsWatchRegisterSink` (its own table of `kFsWatchMaxSinks` slots).
+bool FsWatchRegisterVolumeSink(FsWatchVolumeSinkFn fn);
+
+// Return the number of currently registered sinks (path-only plus
+// volume-aware).
 u32 FsWatchSinkCount();
 
 // Publish a filesystem event to every registered sink. Ignores null
 // or empty paths and zero masks. Drops the registry spinlock before
 // invoking sinks.
 void FsWatchPublish(const char* path, u32 mask);
+
+// Publish an event that happened on `volume`. Path-only sinks get
+// `(path, mask)`; volume-aware sinks also get `volume`. Same null /
+// empty / zero-mask filtering and lock discipline as `FsWatchPublish`.
+void FsWatchPublishOnVolume(FsWatchVolume volume, const char* path, u32 mask);
 
 // Clear all registered sinks. Intended solely for hosted unit tests.
 void FsWatchResetForTest();

@@ -24,6 +24,7 @@
  */
 
 #include "core/service_manifest.h"
+#include "core/service_readiness.h"
 #include "core/service_transition.h"
 #include "sync/spinlock.h"
 #include "util/types.h"
@@ -154,6 +155,7 @@ enum class ServiceLifecycleStatus : u8
     StartRetirementPending,
     DependencyNotReady,
     Busy,
+    ReadinessRejected,
 };
 
 enum class ServiceLifecycleBuilderState : u8
@@ -173,8 +175,10 @@ struct ServiceLifecycleRow
     u32 observed_exits;
     u32 failed_exits;
     ServiceLifecycleBuilderState builder_state;
-    bool ready;
-    u8 reserved8;
+    // NotReady / Dormant / Ready plus the reason for the last readiness
+    // transition. Dormant or Ready satisfies a dependent's start order; only
+    // Ready admits directory Connect.
+    ServiceReadinessState readiness;
     u16 reserved16;
     u32 reserved32;
 };
@@ -214,7 +218,7 @@ struct ServiceLifecycleSnapshot
     u32 observed_exits;
     u32 failed_exits;
     ServiceLifecycleBuilderState builder_state;
-    bool ready;
+    ServiceReadinessState readiness;
 };
 
 struct ServiceLifecycleBrokerSnapshot
@@ -315,8 +319,8 @@ ServiceLifecycleStartResult ServiceLifecycleBrokerReserveStart(ServiceLifecycleB
 /// Dependency-aware reserve for the authenticated bootstrap builder. Under one
 /// broker-lock critical section, validate the exact selected row and require
 /// every identity in its manifest-derived dependency mask to be Running with a
-/// valid published instance whose joint ready transaction committed, then
-/// reserve the start. DependencyNotReady makes
+/// valid published instance that has satisfied start order (declared Dormant
+/// or Ready; NotReady does not), then reserve the start. DependencyNotReady makes
 /// no mutation. This is the only supported bootstrap dependency-admission
 /// primitive; callers must not synthesize it from unlocked Inspect snapshots.
 /// [any task/CPU, thread-safe]
@@ -372,13 +376,28 @@ ServiceLifecycleDirectoryPublicationResult ServiceLifecycleBrokerCommitDirectory
 /// directory Connect calls. This operation holds the lifecycle lock, validates
 /// the exact current Running instance, then takes the lower-ranked directory
 /// lock to validate the exact Active ServiceKey/owner. Only after all fallible
-/// checks pass does it write directory.ready followed by lifecycle.ready; no
-/// fallible operation remains after the first write. Exact replay is
-/// idempotent. Owner Lookup and Accept do not depend on this admission bit.
+/// checks pass does it write directory.ready followed by lifecycle readiness
+/// {Ready, Serving}; no fallible operation remains after the first write.
+/// Allowed from NotReady or Dormant. Exact replay is idempotent. Owner Lookup
+/// and Accept do not depend on this admission bit.
 /// [any task/CPU, thread-safe; nonblocking]
 ServiceLifecycleDirectoryReadyResult ServiceLifecycleBrokerMarkReady(ServiceLifecycleBroker* broker,
                                                                      ServiceLifecycleInstanceToken instance,
                                                                      ServiceDirectory* directory, ServiceKey service);
+
+/// Record that the exact current Running instance is registered and healthy
+/// but intentionally not serving (DP-23). `reason` must be a Dormant-class
+/// ServiceReadinessReason. Directory readiness is untouched, so Connect stays
+/// refused; Dormant does satisfy dependents' start order. Allowed from NotReady or Dormant (a new
+/// reason replaces the old one; the same reason is an idempotent replay).
+/// Ready -> Dormant and non-Dormant reasons return ReadinessRejected without
+/// mutation. An applied declaration stamps last_transition_ns with `now_ns`;
+/// a timestamp older than the row's returns InvalidTimestamp without mutation.
+/// Lifecycle lock only; no directory, scheduler, or allocation.
+/// [any task/CPU, thread-safe; nonblocking]
+ServiceLifecycleStatus ServiceLifecycleBrokerMarkDormant(ServiceLifecycleBroker* broker,
+                                                         ServiceLifecycleInstanceToken instance,
+                                                         ServiceReadinessReason reason, u64 now_ns);
 
 /// Request stop for an exact observed generation.  KillRequired returns the
 /// sole scheduler-kill token; StartCancelled returns the exact builder ticket

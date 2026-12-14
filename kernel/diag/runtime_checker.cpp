@@ -40,6 +40,7 @@
 #include "time/tick.h"
 #include "arch/x86_64/traps.h"
 #include "drivers/storage/block.h"
+#include "drivers/storage/install_grant.h"
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
 #include "mm/paging.h"
@@ -47,6 +48,7 @@
 #include "security/guard.h"
 #include "diag/fault_react.h"
 #include "diag/fma/ereport.h"
+#include "diag/selfthink.h"
 #include "log/klog.h"
 #include "core/panic.h"
 #include "security/fault_domain.h"
@@ -171,6 +173,93 @@ constinit bool g_baseline_disk_attempted[kMaxBlockDevicesForHealth][2] = {};
 // so BlockDeviceRead requires a direct-mapped destination. 4 KiB
 // covers 8 × 512-byte sectors; we only ever read 1 at a time.
 alignas(16) constinit u8 g_health_scratch[4096] = {};
+
+// Boot-sector lock: serialises everything that reads LBA 0/1 into
+// g_health_scratch or touches g_baseline_disk_* (CaptureMissingDiskBaselines,
+// CheckBootSectors) with the disk installer's install-grant write window
+// (BootSectorInstallWindow). Scans take it inside g_scan_lock (order:
+// g_scan_lock -> g_boot_sector_lock; nothing takes them the other way).
+// Sleeping mutex: the holder does block I/O. Task context only.
+constinit sched::Mutex g_boot_sector_lock{};
+
+// Scan lock: serialises whole RuntimeCheckerScan passes (B47). The
+// heartbeat tick, the `health` shell command, attack-sim and the autonomic
+// loop all scan; unserialised, they raced on g_report's counters, on the
+// per-check baselines and on g_scan_from_heartbeat (a forced scan running
+// under a heartbeat bracket inherited the emulator disk throttle).
+// Sleeping mutex: a scan does block I/O. Task context only.
+constinit sched::Mutex g_scan_lock{};
+
+// Holds g_scan_lock for one scan. `wait` false = try once: the heartbeat
+// skips one beat while a forced scan runs (that scan covers the beat)
+// instead of stalling behind it. Before the scheduler has a current task
+// nothing can race, so the caller proceeds unlocked.
+struct ScanLockScope
+{
+    bool held = false;
+    bool ok = false;
+    explicit ScanLockScope(bool wait)
+    {
+        if (sched::CurrentTask() == nullptr)
+        {
+            ok = true;
+            return;
+        }
+        if (wait)
+        {
+            sched::MutexLock(&g_scan_lock);
+            held = true;
+        }
+        else
+        {
+            held = sched::MutexTryLock(&g_scan_lock);
+        }
+        ok = held;
+    }
+    ~ScanLockScope()
+    {
+        if (held)
+            sched::MutexUnlock(&g_scan_lock);
+    }
+    ScanLockScope(const ScanLockScope&) = delete;
+    ScanLockScope& operator=(const ScanLockScope&) = delete;
+};
+
+// Holds g_boot_sector_lock for one scope. `wait` false = try once (the
+// heartbeat skips the disk pass for one beat while an install window is
+// open rather than stall the heartbeat behind block I/O). Before the
+// scheduler has a current task nothing can race, so the caller proceeds
+// unlocked. `ok` says whether the caller may touch the disk baselines.
+struct BootSectorLockScope
+{
+    bool held = false;
+    bool ok = false;
+    explicit BootSectorLockScope(bool wait)
+    {
+        if (sched::CurrentTask() == nullptr)
+        {
+            ok = true;
+            return;
+        }
+        if (wait)
+        {
+            sched::MutexLock(&g_boot_sector_lock);
+            held = true;
+        }
+        else
+        {
+            held = sched::MutexTryLock(&g_boot_sector_lock);
+        }
+        ok = held;
+    }
+    ~BootSectorLockScope()
+    {
+        if (held)
+            sched::MutexUnlock(&g_boot_sector_lock);
+    }
+    BootSectorLockScope(const BootSectorLockScope&) = delete;
+    BootSectorLockScope& operator=(const BootSectorLockScope&) = delete;
+};
 
 // Previous-scan values for monotonic counters. Each entry
 // should only ever grow; a scan that sees a smaller value
@@ -431,9 +520,17 @@ bool AttemptHeal(HealthIssue issue)
         return false;
     }
     if (ok)
+    {
         ++g_heal_success_count;
+        // Selfthink's Heal channel ("Heal-class issue resolved") had no
+        // producer, so the narrative always reported heals=0 (B67).
+        ::duetos::diag::selfthink::CausalRecord(::duetos::diag::selfthink::CausalKind::Heal, static_cast<u16>(issue), 1,
+                                                0, "heal");
+    }
     else
+    {
         ++g_heal_failure_count;
+    }
     return ok;
 }
 
@@ -745,15 +842,9 @@ bool CheckSyscallMsrs()
 // the IDT/GDT/.text checkers so operators can cross-reference.
 u64 HashSector(const u8* p)
 {
-    constexpr u64 kFnvOffset = 0xcbf29ce484222325ULL;
-    constexpr u64 kFnvPrime = 0x100000001b3ULL;
-    u64 h = kFnvOffset;
-    for (u64 i = 0; i < 512; ++i)
-    {
-        h ^= p[i];
-        h *= kFnvPrime;
-    }
-    return h;
+    // One definition shared with the install grant, which records the hash of
+    // the sector it authorized with the same function.
+    return drivers::storage::InstallGrantHashSector(p);
 }
 
 // Populate missing per-device boot-sector hashes AND arm the
@@ -810,7 +901,51 @@ void CaptureMissingDiskBaselines(bool ensure_advisory_mode)
 
 void CaptureDiskBaselines()
 {
+    BootSectorLockScope lock(/*wait=*/true);
     CaptureMissingDiskBaselines(/*ensure_advisory_mode=*/true);
+}
+
+// The install window's narrow re-baseline (BootSectorInstallWindow). Caller
+// holds g_boot_sector_lock. Touches only `handle`'s LBA 0/1.
+void RebaselineInstallGrantSectorsLocked(u32 handle)
+{
+    for (u32 lba = 0; lba < 2; ++lba)
+    {
+        u64 written = 0;
+        if (!drivers::storage::BlockInstallAuthorizedHashTake(handle, lba, &written))
+            continue; // no authorized write landed at this LBA
+        // Rules (hence grant-waived writes) exist only for baselined handles,
+        // which are all below the table cap; a mark beyond it has no slot.
+        if (handle >= kMaxBlockDevicesForHealth)
+            continue;
+        const i32 rc = drivers::storage::BlockDeviceRead(handle, lba, 1, g_health_scratch);
+        if (rc == 0)
+        {
+            const u64 now = HashSector(g_health_scratch);
+            if (now != written)
+            {
+                arch::SerialWrite("[health] boot sector differs from the install-grant write: dev=");
+                arch::SerialWriteHex(handle);
+                arch::SerialWrite(" lba=");
+                arch::SerialWriteHex(lba);
+                arch::SerialWrite(" authorized=");
+                arch::SerialWriteHex(written);
+                arch::SerialWrite(" now=");
+                arch::SerialWriteHex(now);
+                arch::SerialWrite("\n");
+                Report(HealthIssue::BootSectorModified);
+                continue;
+            }
+        }
+        g_baseline_disk_hash[handle][lba] = written;
+        g_baseline_disk_valid[handle][lba] = true;
+        g_baseline_disk_attempted[handle][lba] = true;
+        arch::SerialWrite("[health] boot sector rewritten by the install grant: dev=");
+        arch::SerialWriteHex(handle);
+        arch::SerialWrite(" lba=");
+        arch::SerialWriteHex(lba);
+        arch::SerialWrite(rc == 0 ? " (baseline refreshed)\n" : " (read-back failed; baseline = authorized write)\n");
+    }
 }
 
 bool CheckBootSectors()
@@ -854,6 +989,10 @@ bool CheckBootSectors()
             const u64 now = HashSector(g_health_scratch);
             if (now != g_baseline_disk_hash[i][lba])
             {
+                // The disk installer's own PMBR / GPT header write is
+                // re-baselined inside its BootSectorInstallWindow, which holds
+                // g_boot_sector_lock, so this check never observes it
+                // half-done. Any change seen here reports and escalates.
                 arch::SerialWrite("[health] boot sector modified: dev=");
                 arch::SerialWriteHex(i);
                 arch::SerialWrite(" lba=");
@@ -1786,7 +1925,25 @@ void RuntimeCheckerTeardown()
 
 void RuntimeCheckerCaptureMissingDiskBaselines()
 {
+    BootSectorLockScope lock(/*wait=*/true);
     CaptureMissingDiskBaselines(/*ensure_advisory_mode=*/false);
+}
+
+BootSectorInstallWindow::BootSectorInstallWindow(u32 handle) : m_handle(handle), m_locked(false)
+{
+    // Before the scheduler has a current task nothing can race the window, so
+    // it runs unlocked (the installer itself always runs on a task).
+    if (sched::CurrentTask() == nullptr)
+        return;
+    sched::MutexLock(&g_boot_sector_lock);
+    m_locked = true;
+}
+
+BootSectorInstallWindow::~BootSectorInstallWindow()
+{
+    RebaselineInstallGrantSectorsLocked(m_handle);
+    if (m_locked)
+        sched::MutexUnlock(&g_boot_sector_lock);
 }
 
 // LAPIC Error Status Register sits at MMIO offset 0x280. The ESR
@@ -1853,7 +2010,11 @@ bool CheckPanicInProgress()
     return true;
 }
 
-u64 RuntimeCheckerScan()
+namespace
+{
+
+// One full scan pass. Caller holds g_scan_lock (ScanLockScope).
+u64 RuntimeCheckerScanLocked()
 {
     const u64 before = g_report.issues_found_total;
     ++g_report.scans_run;
@@ -1885,22 +2046,42 @@ u64 RuntimeCheckerScan()
     {
         (void)CheckSyscallMsrs();
         (void)CheckFeatureControlLock();
-        CaptureMissingDiskBaselines(/*ensure_advisory_mode=*/false);
-        (void)CheckBootSectors();
+        // The heartbeat skips the disk pass for one beat while an install
+        // window holds the lock; a forced scan waits for it to close.
+        BootSectorLockScope lock(/*wait=*/!g_scan_from_heartbeat);
+        if (lock.ok)
+        {
+            CaptureMissingDiskBaselines(/*ensure_advisory_mode=*/false);
+            (void)CheckBootSectors();
+        }
     }
     const u64 delta = g_report.issues_found_total - before;
     g_report.last_scan_issues = delta;
     return delta;
 }
 
+} // namespace
+
+u64 RuntimeCheckerScan()
+{
+    // Forced scans (attack-sim, `health`, autonomic) wait their turn.
+    ScanLockScope lock(/*wait=*/true);
+    return RuntimeCheckerScanLocked();
+}
+
 void RuntimeCheckerTick()
 {
+    // A forced scan in progress covers this beat; never stall the heartbeat.
+    ScanLockScope lock(/*wait=*/false);
+    if (!lock.ok)
+        return;
     // Bracket the heartbeat-driven scan so `CheckBootSectors` knows
     // to honour its emulator throttle. Direct callers
     // (`RuntimeCheckerScan` from attack-sim / shell) bypass the
-    // bracket and always do a full read.
+    // bracket and always do a full read. Set under g_scan_lock, so no
+    // forced scan can observe it.
     g_scan_from_heartbeat = true;
-    (void)RuntimeCheckerScan();
+    (void)RuntimeCheckerScanLocked();
     g_scan_from_heartbeat = false;
 }
 

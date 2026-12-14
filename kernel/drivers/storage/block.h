@@ -3,6 +3,11 @@
 #include "util/result.h"
 #include "util/types.h"
 
+namespace duetos::mm
+{
+struct DmaDevice;
+} // namespace duetos::mm
+
 /*
  * DuetOS block device layer — v0.
  *
@@ -31,10 +36,32 @@
  *   - `buffer` is kernel-virtual and large enough to hold
  *     `count * sector_size` bytes. No driver checks this; a
  *     short buffer will corrupt kernel memory.
- *   - DMA backends assume `buffer` is a direct-map pointer
- *     (PhysToVirt return-value shape). Stack buffers work on
- *     the RAM backend but not on hardware backends — document
- *     per-driver.
+ *   - Callers may pass ANY kernel-virtual buffer (stack, .bss,
+ *     heap). A backend that DMAs straight from the caller's
+ *     buffer sets `BlockDesc::requires_direct_map_buffer`; the
+ *     layer then guarantees its read/write op only ever sees a
+ *     buffer for which `BlockBufferIsDmaDirect` holds (inside
+ *     the kernel direct map and physically contiguous): any
+ *     other buffer (kernel stacks live at 0xFFFFFFFFE0000000,
+ *     outside the 1 GiB window) is bounced through KMalloc
+ *     chunks. Backends that stage or bounce internally (NVMe,
+ *     SDHCI), RAM devices, partition views and composite
+ *     arrays (which re-enter the layer per member) leave the
+ *     flag clear and take any kernel VA. Flagged backends still
+ *     refuse, never panic on, a non-direct-map buffer.
+ *   - Per-device DMA domains (DP-20): a flagged backend that also sets
+ *     `BlockDesc::dma_device` to an IOMMU-isolated mm::DmaDevice can only
+ *     reach buffers registered in its domain. The layer then also bounces
+ *     every direct-map buffer that `mm::DmaRangeIsMapped` does not cover,
+ *     through one 64 KiB per-device bounce buffer allocated with
+ *     `mm::AllocDmaCoherent(dev, ...)` (so it is in the domain). Cost: in
+ *     Strict mode AHCI and virtio-blk copy every transfer, because callers
+ *     pass arbitrary direct-map buffers; nothing is mapped per I/O. The
+ *     bounce buffer is taken with a try-lock; a second concurrent I/O on the
+ *     same device falls back to a per-call domain buffer (map + unmap).
+ *   - Kernel buffers only: no syscall hands a user pointer to
+ *     BlockDeviceRead/Write; the bounce copy is a plain kernel
+ *     memcpy, not a user-copy.
  *
  * Sector size: each device reports its native size. Most SSDs
  * are 512-byte-emulated; NVMe may report 4096. Callers use the
@@ -69,6 +96,15 @@ struct BlockDesc
     /// or composite array whose members are all RAM-backed). Checked by
     /// `BootNoDiskWrite()` alongside `ops == &kRamBlockOps`.
     bool is_ram_backed = false;
+    /// True iff the backend hands `mm::VirtToPhys(buf)` straight to the
+    /// device (AHCI, virtio-blk). The layer then bounces every buffer that
+    /// fails `BlockBufferIsDmaDirect`. See the header comment.
+    bool requires_direct_map_buffer = false;
+    /// DMA identity of the backend's PCI function (non-owning; outlives the
+    /// registration). Consulted only with `requires_direct_map_buffer`: when
+    /// the device is IOMMU-isolated, unregistered buffers are bounced through
+    /// its per-device bounce buffer. nullptr keeps the KMalloc bounce path.
+    mm::DmaDevice* dma_device = nullptr;
 };
 
 /// Back-end implementation vtable. Each driver provides one
@@ -86,10 +122,13 @@ struct BlockOps
     /// read-only devices — the layer returns -1 without
     /// calling through.
     i32 (*write)(void* cookie, u64 lba, u32 count, const void* buf);
-    /// Optional flush hook. Returns 0 on success, -1 on any
-    /// failure. May be nullptr — the layer treats absent flush
-    /// as "nothing to flush" and returns 0 without calling
-    /// through. Filesystem drivers call this at commit points
+    /// Optional flush hook. Returns 0 once every completed write
+    /// is durable, -1 on any failure, or `kBlockFlushUnsupported`
+    /// when the device has no flush command (completed writes may
+    /// still sit in a volatile cache). May be nullptr: the layer
+    /// treats absent flush as "nothing to flush" and returns 0
+    /// without calling through, so only RAM / read-only backends
+    /// may omit it. Filesystem drivers call this at commit points
     /// (fsync, journal close) so the device persists any
     /// in-flight writes before the call returns.
     i32 (*flush)(void* cookie);
@@ -296,6 +335,14 @@ bool BlockDeviceIsRamBacked(u32 handle);
 /// partition-relative LBA 0/1.
 bool BlockDeviceIsPartition(u32 handle);
 
+/// When `handle` is a partition view, writes its parent handle and its first
+/// LBA on that parent (one level; a view over a view reports the inner view)
+/// and returns true. False for a whole disk, a RAM device or a dead handle;
+/// the outputs are then untouched. Used to tie a FAT32 volume to its GPT
+/// partition entry (fs/system_volume.cpp). Task or IRQ context (snapshot
+/// under the registry spinlock, no allocation).
+bool BlockDevicePartitionOf(u32 handle, u32* parent_out, u64* first_lba_out);
+
 /// Read `count` sectors starting at `lba` into `buf`. Returns
 /// 0 on success, -1 on failure. The layer bounds-checks lba +
 /// count against sector_count before dispatch.
@@ -328,11 +375,23 @@ inline ::duetos::core::Result<void> TryBlockDeviceWrite(u32 handle, u64 lba, u32
     return {};
 }
 
-/// Flush any in-flight writes on `handle`. Returns 0 on success
-/// (including when the backend has no flush op — the layer
-/// treats absent as a no-op success), -1 on failure. Filesystem
-/// drivers call this at commit points so the device persists
-/// before the call returns.
+/// `BlockDeviceFlush` status: the device offers no flush / cache barrier
+/// (e.g. virtio-blk without VIRTIO_BLK_F_FLUSH, which may report a write
+/// complete before committing it). Completed writes are NOT known durable
+/// and crash ordering is not guaranteed, but nothing failed: callers treat it
+/// as "no barrier available" and carry on, never as an I/O error. The layer
+/// logs one WARN per device the first time it is returned.
+inline constexpr i32 kBlockFlushUnsupported = 1;
+
+/// Flush any in-flight writes on `handle`. Returns:
+///   0                       every completed write is durable (also when the
+///                           backend has no flush op: RAM / read-only), and
+///                           under `no-disk-write` (writes are suppressed, so
+///                           there is nothing to make durable);
+///   kBlockFlushUnsupported  the device has no flush command (see above);
+///   negative                I/O error.
+/// Partition views and arrays pass the status through. Filesystem drivers
+/// call this at commit points and test `< 0` for failure.
 i32 BlockDeviceFlush(u32 handle);
 
 /// Hint to the device that sectors [lba, lba+count) no longer
@@ -405,6 +464,46 @@ void BlockWriteGuardAddRule(u32 handle, u64 first_lba, u32 count, const char* ta
 /// How many writes have been refused since boot.
 u64 BlockWriteGuardDenyCount();
 
+/// Scoped, kernel-owned install grant (see install_grant.h). While one is
+/// held, writes BY THE TASK THAT CONSTRUCTED IT to the boot-sector / GPT
+/// guard rules of its ONE bound whole 512-byte-sector disk pass the guard
+/// even under Deny; writes from any other task, every other device,
+/// discards, and all writes outside the grant's lifetime stay governed by
+/// the policy. At most one grant exists system-wide; acquisition fails
+/// (`Held()` false) when another is active, the handle is dead, it is a
+/// partition view, or there is no current task. The grant ends in the
+/// destructor (RAII, also on every error return) or when the device is
+/// detached. Only the admin-gated disk installer constructs one
+/// (fs/installer.cpp). Not copyable or movable. Task context; construct and
+/// destroy on the same task.
+class BlockInstallGrant
+{
+  public:
+    /// `expected_generation` is `BlockDeviceGeneration(handle)` sampled when the
+    /// caller validated the device; a slot reused since then is refused.
+    BlockInstallGrant(u32 handle, u32 expected_generation);
+    ~BlockInstallGrant();
+    BlockInstallGrant(const BlockInstallGrant&) = delete;
+    BlockInstallGrant& operator=(const BlockInstallGrant&) = delete;
+    [[nodiscard]] bool Held() const { return m_held; }
+
+  private:
+    u32 m_handle = kBlockHandleInvalid;
+    u32 m_generation = 0;
+    u64 m_owner_task = 0;
+    bool m_held = false;
+};
+
+/// Consume the install-grant mark for guarded LBA `lba` (0 or 1) of
+/// whole-disk `handle`: true and `*out_hash` = the FNV-1a hash of the sector
+/// a SUCCESSFUL grant write by the grant's owner task put there. False when
+/// no such write landed at that LBA during the live grant (a failed write, a
+/// write by another task, or a grant that has since ended leave no mark).
+/// The disk-health checker's install window (diag/runtime_checker.h
+/// BootSectorInstallWindow) is the one consumer; it re-baselines only to
+/// this hash. Any context; takes the block slot lock.
+bool BlockInstallAuthorizedHashTake(u32 handle, u32 lba, u64* out_hash);
+
 /// Overflow-safe interval overlap check for [a_start, a_start + a_len) and
 /// [b_start, b_start + b_len). Returns false if either range is empty; clamps
 /// half-open ends at UINT64_MAX instead of wrapping around 64 bits.
@@ -420,6 +519,21 @@ constexpr bool BlockRangesOverlap(u64 a_start, u64 a_len, u64 b_start, u64 b_len
     const u64 b_last = (b_span > ~0ULL - b_start) ? ~0ULL : (b_start + b_span);
     return a_start <= b_last && b_start <= a_last;
 }
+
+/// True iff `[buf, buf + bytes)` lies wholly inside the kernel direct map
+/// `[kKernelVirtualBase, kKernelVirtualBase + kDirectMapBytes)` AND is
+/// physically contiguous, i.e. a DMA backend may hand it to the device as one
+/// range starting at `mm::VirtToPhys(buf)`. The direct map is linear except
+/// over the KASLR-slid kernel image window, so a buffer straddling that
+/// window's edge is rejected. Rejects null, empty and wrapping ranges. Pure
+/// arithmetic (one translation per page); safe from any context.
+bool BlockBufferIsDmaDirect(const void* buf, u64 bytes);
+
+/// The bounce decision BlockDeviceRead/Write make for `count` sectors of
+/// device `d` at `buf`: true iff `d.requires_direct_map_buffer` and either the
+/// buffer fails `BlockBufferIsDmaDirect`, or `d.dma_device` is IOMMU-isolated
+/// and `mm::DmaRangeIsMapped` does not cover the buffer's physical range.
+bool BlockDescNeedsDmaBounce(const BlockDesc& d, const void* buf, u32 count);
 
 /// Overflow-safe total byte-count calculation for `sector_count` sectors of
 /// `sector_size` bytes. Rejects zero counts/sizes and 64-bit multiplication

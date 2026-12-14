@@ -32,7 +32,15 @@ typedef unsigned short wchar_t16;
 #define GP_GENERIC_ERROR 1
 #define GP_INVALID_PARAMETER 2
 #define GP_OUT_OF_MEMORY 3
+#define GP_NOT_IMPLEMENTED 6
 #define GP_FILE_NOT_FOUND 10
+
+/* PixelFormat values (gdipluspixelformats.h) that Scan0 import accepts. */
+#define GP_PIXFMT_24BPP_RGB 0x00021808
+#define GP_PIXFMT_32BPP_RGB 0x00022009
+#define GP_PIXFMT_32BPP_ARGB 0x0026200A
+#define GP_PIXFMT_32BPP_PARGB 0x000E200B
+#define GP_BITMAP_MAX_PIXELS (16u * 1024u * 1024u)
 
 #define SYS_HEAP_ALLOC 11
 #define SYS_HEAP_FREE 12
@@ -42,6 +50,8 @@ typedef unsigned short wchar_t16;
 #define SYS_GDI_ELLIPSE 75
 #define GP_GDI_TAG 0xDC00000000ULL
 
+/* Host tests (tests/host/test_w3eg4_gdiplus.c) supply the allocator. */
+#ifndef DUETOS_GDIPLUS_HOST_TEST
 static void* gp_heap_alloc(SIZE_T n)
 {
     if (n == 0)
@@ -62,6 +72,7 @@ static void gp_heap_free(void* p)
                      : "memory");
     (void)discard;
 }
+#endif
 
 static void gp_draw_rect(unsigned sys, HANDLE hwnd, INT x, INT y, INT w, INT h, DWORD col)
 {
@@ -130,11 +141,16 @@ typedef struct
     INT fill_mode;
 } GpPathObj;
 
+/* A GDI+ bitmap. `pixels` is the owned width*height ARGB backing store
+ * (row-major, non-premultiplied) every pixel accessor reads and writes;
+ * NULL only for a bitmap wrapping an HBITMAP (`hbm`), whose pixels this
+ * DLL cannot read. Single-threaded like GDI+'s own image objects. */
 typedef struct
 {
     INT width;
     INT height;
     HBITMAP hbm;
+    ARGB* pixels;
 } GpBitmapObj;
 
 __declspec(dllexport) GpStatus GdiplusStartup(ULONG_PTR* token, const void* input, void* output)
@@ -472,29 +488,100 @@ __declspec(dllexport) GpStatus GdipCreateBitmapFromHBITMAP(HBITMAP hbm, HANDLE h
         *bitmap = NULL;
         return GP_OUT_OF_MEMORY;
     }
+    // STUB: dimensions are a fixed 16x16 and the HBITMAP's pixels are not read (no gdi32 import here).
     bm->width = 16;
     bm->height = 16;
     bm->hbm = hbm;
+    bm->pixels = NULL;
     *bitmap = bm;
     return GP_OK;
 }
 
-__declspec(dllexport) GpStatus GdipCreateBitmapFromScan0(INT w, INT h, INT stride, INT fmt, BYTE* scan0, void** bitmap)
+/* Allocate a w x h bitmap with a zeroed (transparent black) ARGB store. */
+static GpStatus gp_bitmap_alloc(INT w, INT h, GpBitmapObj** out)
 {
-    (void)stride;
-    (void)fmt;
-    (void)scan0;
-    if (!bitmap)
+    *out = NULL;
+    if (w <= 0 || h <= 0)
         return GP_INVALID_PARAMETER;
+    if ((unsigned long long)w * (unsigned long long)h > GP_BITMAP_MAX_PIXELS)
+        return GP_OUT_OF_MEMORY;
+    const SIZE_T count = (SIZE_T)w * (SIZE_T)h;
     GpBitmapObj* bm = (GpBitmapObj*)gp_heap_alloc(sizeof(GpBitmapObj));
     if (!bm)
+        return GP_OUT_OF_MEMORY;
+    bm->pixels = (ARGB*)gp_heap_alloc(count * sizeof(ARGB));
+    if (!bm->pixels)
     {
-        *bitmap = NULL;
+        gp_heap_free(bm);
         return GP_OUT_OF_MEMORY;
     }
-    bm->width = w > 0 ? w : 1;
-    bm->height = h > 0 ? h : 1;
+    for (SIZE_T i = 0; i < count; ++i)
+        bm->pixels[i] = 0u;
+    bm->width = w;
+    bm->height = h;
     bm->hbm = NULL;
+    *out = bm;
+    return GP_OK;
+}
+
+/* Convert one source pixel of a supported Scan0 format to straight ARGB. */
+static ARGB gp_scan0_pixel(const BYTE* row, INT x, INT fmt)
+{
+    if (fmt == GP_PIXFMT_24BPP_RGB)
+    {
+        const BYTE* p = row + x * 3;
+        return 0xFF000000u | ((ARGB)p[2] << 16) | ((ARGB)p[1] << 8) | (ARGB)p[0];
+    }
+    const BYTE* p = row + x * 4;
+    ARGB c = (ARGB)p[0] | ((ARGB)p[1] << 8) | ((ARGB)p[2] << 16) | ((ARGB)p[3] << 24);
+    if (fmt == GP_PIXFMT_32BPP_RGB)
+        return c | 0xFF000000u;
+    if (fmt == GP_PIXFMT_32BPP_PARGB)
+    {
+        const ARGB a = c >> 24;
+        if (a == 0u)
+            return 0u;
+        const ARGB r = (((c >> 16) & 0xFFu) * 255u + a / 2u) / a;
+        const ARGB g = (((c >> 8) & 0xFFu) * 255u + a / 2u) / a;
+        const ARGB b = ((c & 0xFFu) * 255u + a / 2u) / a;
+        return (a << 24) | ((r > 255u ? 255u : r) << 16) | ((g > 255u ? 255u : g) << 8) | (b > 255u ? 255u : b);
+    }
+    return c; /* 32bppARGB */
+}
+
+/* GdipCreateBitmapFromScan0(width, height, stride, format, scan0, out).
+ * Every format gets an internal straight-ARGB store; with scan0 NULL it
+ * starts transparent black. A caller scan0 in 24bppRGB / 32bppRGB /
+ * 32bppARGB / 32bppPARGB is imported row by row (stride may be negative
+ * for bottom-up data); other formats with a scan0 are refused. */
+__declspec(dllexport) GpStatus GdipCreateBitmapFromScan0(INT w, INT h, INT stride, INT fmt, BYTE* scan0, void** bitmap)
+{
+    if (!bitmap)
+        return GP_INVALID_PARAMETER;
+    *bitmap = NULL;
+    if (scan0)
+    {
+        const INT min_stride = (fmt == GP_PIXFMT_24BPP_RGB) ? w * 3 : w * 4;
+        if (fmt != GP_PIXFMT_24BPP_RGB && fmt != GP_PIXFMT_32BPP_RGB && fmt != GP_PIXFMT_32BPP_ARGB &&
+            fmt != GP_PIXFMT_32BPP_PARGB)
+            return GP_NOT_IMPLEMENTED;
+        if (w <= 0 || h <= 0 || stride == 0 || (stride > 0 ? stride : -stride) < min_stride)
+            return GP_INVALID_PARAMETER;
+    }
+    GpBitmapObj* bm = NULL;
+    GpStatus st = gp_bitmap_alloc(w, h, &bm);
+    if (st != GP_OK)
+        return st;
+    if (scan0)
+    {
+        // GAP: scan0 is copied, not aliased, so later writes to the caller's buffer are not seen — revisit with LockBits.
+        for (INT y = 0; y < h; ++y)
+        {
+            const BYTE* row = scan0 + (long long)y * stride;
+            for (INT x = 0; x < w; ++x)
+                bm->pixels[(SIZE_T)y * (SIZE_T)w + (SIZE_T)x] = gp_scan0_pixel(row, x, fmt);
+        }
+    }
     *bitmap = bm;
     return GP_OK;
 }
@@ -513,32 +600,62 @@ __declspec(dllexport) GpStatus GdipCloneImage(void* image, void** clone)
 {
     if (!image || !clone)
         return GP_INVALID_PARAMETER;
+    *clone = NULL;
     GpBitmapObj* src = (GpBitmapObj*)image;
-    return GdipCreateBitmapFromScan0(src->width, src->height, 0, 0, NULL, clone);
+    if (!src->pixels)
+    {
+        /* HBITMAP wrapper: the clone wraps the same handle. */
+        GpBitmapObj* bm = (GpBitmapObj*)gp_heap_alloc(sizeof(GpBitmapObj));
+        if (!bm)
+            return GP_OUT_OF_MEMORY;
+        *bm = *src;
+        *clone = bm;
+        return GP_OK;
+    }
+    GpBitmapObj* bm = NULL;
+    GpStatus st = gp_bitmap_alloc(src->width, src->height, &bm);
+    if (st != GP_OK)
+        return st;
+    const SIZE_T count = (SIZE_T)src->width * (SIZE_T)src->height;
+    for (SIZE_T i = 0; i < count; ++i)
+        bm->pixels[i] = src->pixels[i];
+    *clone = bm;
+    return GP_OK;
 }
 
 __declspec(dllexport) GpStatus GdipDisposeImage(void* image)
 {
-    gp_heap_free(image);
+    if (!image)
+        return GP_INVALID_PARAMETER;
+    GpBitmapObj* bm = (GpBitmapObj*)image;
+    gp_heap_free(bm->pixels);
+    gp_heap_free(bm);
     return GP_OK;
 }
 
 __declspec(dllexport) GpStatus GdipBitmapGetPixel(void* bitmap, INT x, INT y, ARGB* color)
 {
-    (void)bitmap;
-    (void)x;
-    (void)y;
-    if (color)
-        *color = 0;
+    GpBitmapObj* bm = (GpBitmapObj*)bitmap;
+    if (!bm || !color)
+        return GP_INVALID_PARAMETER;
+    if (!bm->pixels)
+        return GP_NOT_IMPLEMENTED; /* HBITMAP wrapper: see GdipCreateBitmapFromHBITMAP */
+    if (x < 0 || y < 0 || x >= bm->width || y >= bm->height)
+        return GP_INVALID_PARAMETER;
+    *color = bm->pixels[(SIZE_T)y * (SIZE_T)bm->width + (SIZE_T)x];
     return GP_OK;
 }
 
 __declspec(dllexport) GpStatus GdipBitmapSetPixel(void* bitmap, INT x, INT y, ARGB color)
 {
-    (void)bitmap;
-    (void)x;
-    (void)y;
-    (void)color;
+    GpBitmapObj* bm = (GpBitmapObj*)bitmap;
+    if (!bm)
+        return GP_INVALID_PARAMETER;
+    if (!bm->pixels)
+        return GP_NOT_IMPLEMENTED;
+    if (x < 0 || y < 0 || x >= bm->width || y >= bm->height)
+        return GP_INVALID_PARAMETER;
+    bm->pixels[(SIZE_T)y * (SIZE_T)bm->width + (SIZE_T)x] = color;
     return GP_OK;
 }
 

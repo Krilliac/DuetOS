@@ -36,7 +36,7 @@ struct ClipBox
     bool Empty() const { return x0 >= x1 || y0 >= y1; }
 };
 
-ClipBox ComputeItemClip(const DisplayItem& it, u32 cw, u32 ch, i32 scrollY)
+ClipBox ComputeItemClip(const DisplayItem& it, u32 cw, u32 ch, i64 scrollY)
 {
     const i64 maxW = (cw > 0x7FFFFFFFu) ? 0x7FFFFFFFll : static_cast<i64>(cw);
     const i64 maxH = (ch > 0x7FFFFFFFu) ? 0x7FFFFFFFll : static_cast<i64>(ch);
@@ -47,7 +47,7 @@ ClipBox ComputeItemClip(const DisplayItem& it, u32 cw, u32 ch, i32 scrollY)
     if (it.hasClip)
     {
         const i64 cx0 = static_cast<i64>(it.clipRect.x);
-        const i64 cy0 = static_cast<i64>(it.clipRect.y) - static_cast<i64>(scrollY);
+        const i64 cy0 = static_cast<i64>(it.clipRect.y) - scrollY;
         const i64 cw64 = (it.clipRect.w > 0) ? static_cast<i64>(it.clipRect.w) : 0;
         const i64 ch64 = (it.clipRect.h > 0) ? static_cast<i64>(it.clipRect.h) : 0;
         const i64 cx1 = cx0 + cw64;
@@ -390,13 +390,17 @@ void PaintToCanvas(const DisplayList& dl, u8* canvas, u32 cw, u32 ch, i32 scroll
     for (u32 i = 0; i < dl.count; ++i)
     {
         const DisplayItem& it = dl.items[i];
-        const ClipBox clip = ComputeItemClip(it, cw, ch, scrollY);
+        // Fixed / sticky subtrees move against the page scroll: the item's
+        // own scroll is the page's less its anchor offset (0 for fixed).
+        // Its clip, stamped inside the same pinned subtree, moves with it.
+        const i64 itemScroll = static_cast<i64>(scrollY) - static_cast<i64>(ScrollAnchorDy(it.scroll, scrollY));
+        const ClipBox clip = ComputeItemClip(it, cw, ch, itemScroll);
         if (clip.Empty())
         {
             continue;
         }
         const i64 x = static_cast<i64>(it.rect.x);
-        const i64 y = static_cast<i64>(it.rect.y) - static_cast<i64>(scrollY);
+        const i64 y = static_cast<i64>(it.rect.y) - itemScroll;
         switch (it.cmd)
         {
         case DisplayCmd::FillRect:

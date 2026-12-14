@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PROCESS_H = ROOT / "kernel" / "proc" / "process.h"
 PROCESS_CPP = ROOT / "kernel" / "proc" / "process.cpp"
 SYSCALL_PATH_CPP = ROOT / "kernel" / "subsystems" / "linux" / "syscall_path.cpp"
+SYSCALL_PATHUTIL_CPP = ROOT / "kernel" / "subsystems" / "linux" / "syscall_pathutil.cpp"
 
 
 def code_only(source: str) -> str:
@@ -101,6 +102,7 @@ class LinuxCwdSyncContractTests(unittest.TestCase):
         cls.process_h = PROCESS_H.read_text(encoding="utf-8")
         cls.process_cpp = PROCESS_CPP.read_text(encoding="utf-8")
         cls.syscall_path_cpp = SYSCALL_PATH_CPP.read_text(encoding="utf-8")
+        cls.syscall_pathutil_cpp = SYSCALL_PATHUTIL_CPP.read_text(encoding="utf-8")
 
     def test_process_owns_leaf_lock_and_fixed_snapshot(self) -> None:
         self.assertRegex(
@@ -175,18 +177,59 @@ class LinuxCwdSyncContractTests(unittest.TestCase):
             self.assertNotIn(forbidden, body)
 
     def test_chdir_replaces_from_validated_kernel_copy(self) -> None:
+        """chdir reads the user path once, through the shared canonicalizer,
+        into a kernel buffer, proves the target is a directory, and replaces
+        the CWD only from that buffer with a length bounded by the CWD cap."""
         body = function_body(self.syscall_path_cpp, r"i64\s+DoChdir")
         ordered(
             self,
             body,
-            "mm::CopyUserCString(kbuf",
-            "copy.status == mm::UserStringCopyStatus::NoTerminator",
-            "const u64 len = copy.length",
-            "len == 0",
-            "ProcessReplaceLinuxCwd(p, kbuf, len)",
+            "char canon[256]",
+            "CopyAndCanonicalizeLinuxPath(p, user_path, canon,",
+            "path_rc < 0",
+            "return path_rc",
+            "LinuxStatCanonicalPath(p, canon,",
+            "stat_rc < 0",
+            "return stat_rc",
+            "return kENOTDIR",
+            "canon[len]",
+            "len >= core::Process::kLinuxCwdCap",
+            "return kENAMETOOLONG",
+            "ProcessReplaceLinuxCwd(p, canon, len)",
             "KLOG_INFO_S",
         )
-        self.assertIn("kbuf", body[body.rfind("KLOG_INFO_S") :])
+        self.assertIn("canon", body[body.rfind("KLOG_INFO_S") :])
+        self.assertEqual(body.count("ProcessReplaceLinuxCwd("), 1)
+        for forbidden in ("CopyUserCString", "CopyFromUser", "UserStringCopyStatus"):
+            self.assertNotIn(forbidden, body)
+        self.assertNotIn("user_path", body[body.find("path_rc < 0") :])
+
+    def test_chdir_path_helper_copies_user_string_once_and_validates(self) -> None:
+        """The canonicalizer DoChdir uses makes the single bounded user copy and
+        rejects a fault, a missing terminator and an empty path before resolving
+        the kernel copy; the user pointer is never read again."""
+        wrapper = function_body(self.syscall_pathutil_cpp, r"i64\s+CopyAndCanonicalizeLinuxPath")
+        self.assertIn(
+            "return CopyAndCanonicalizeLinuxPathAt(p, kAtFdCwd, user_path, out, follow_final_symlink)", wrapper
+        )
+        body = function_body(self.syscall_pathutil_cpp, r"i64\s+CopyAndCanonicalizeLinuxPathAt")
+        ordered(
+            self,
+            body,
+            "char raw[256]",
+            "mm::CopyUserCString(raw, sizeof(raw)",
+            "UserStringCopyStatus::Fault",
+            "return kEFAULT",
+            "UserStringCopyStatus::NoTerminator",
+            "return kENAMETOOLONG",
+            "raw[0] ==",
+            "return kENOENT",
+            "VfsResolvePathFollowingSymlinksForProcess(p, base_dir, raw, out, sizeof(out)",
+            "return 0",
+        )
+        self.assertEqual(body.count("CopyUserCString"), 1)
+        self.assertNotIn("CopyFromUser", body)
+        self.assertNotIn("user_path", body[body.find("return kEFAULT") :])
 
     def test_fchdir_releases_fd_receipt_before_cwd_replacement(self) -> None:
         body = function_body(self.syscall_path_cpp, r"i64\s+DoFchdir")

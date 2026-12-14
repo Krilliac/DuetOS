@@ -13,7 +13,7 @@
  *       `cet_ss`, `cet_ibt`, `strict_wx`, `block_unsigned`).
  *   2. Bounds-safe PE32/PE32+ `DllCharacteristics` + Extended DLL
  *      Characteristics (`IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS`) + section
- *      W+X + Authenticode directory extractor (`ExtractPeMitigationInfo`),
+ *      W+X + certificate-table presence extractor (`ExtractPeMitigationInfo`),
  *      guaranteed zero OOB reads on truncated, overlapping, or hostile buffers.
  *   3. Bounds-safe ELF64 mitigation extractor (`ExtractElfMitigationInfo`).
  *   4. Fixed-capacity per-image policy table (`ImageMitigationTable`) with
@@ -179,8 +179,21 @@ struct PeMitigationInfo
     bool has_cet_compat = false;
     bool has_forward_cfi = false;
     bool has_wx_section = false;
-    bool has_authenticode_dir = false;
-    u32 section_count = 0u;
+    // A Security data directory (index 4) points at an in-bounds
+    // certificate table of at least one WIN_CERTIFICATE header. Presence
+    // only: nothing here parses the PKCS#7 blob or checks a digest, so
+    // this must never be read as "signed".
+    bool has_cert_table = false;
+    // Set only by a real Authenticode verifier (PKCS#7 SignedData whose
+    // image digest matches and whose chain ends in a DuetOS trust root).
+    // No such verifier exists yet, so the extractor never sets it and
+    // `block_unsigned` fails closed for every image.
+    bool authenticode_verified = false;
+    u32 section_count = 0u; // section headers actually walked (bounded)
+    // IMAGE_FILE_HEADER.NumberOfSections. Greater than `section_count` when
+    // the walk stopped early (header past the buffer, or the
+    // kPeMaxSectionsWalked cap): the unwalked headers were never inspected.
+    u32 declared_section_count = 0u;
 };
 
 struct ElfMitigationInfo
@@ -440,6 +453,7 @@ struct PeSectionSpan
             info.has_wx_section = true;
     }
     info.section_count = walked_sections;
+    info.declared_section_count = num_sections;
 
     // Inspect Data Directories if the optional header contains NumberOfRvaAndSizes.
     const u32 num_dirs_off = is_pe32_plus ? 108u : 92u;
@@ -465,7 +479,7 @@ struct PeSectionSpan
                 {
                     if (cert_file_off != 0u && cert_size >= 8u && detail::RangeInBounds(cert_file_off, cert_size, size))
                     {
-                        info.has_authenticode_dir = true;
+                        info.has_cert_table = true;
                     }
                 }
             }
@@ -633,7 +647,10 @@ struct PeSectionSpan
         mask |= kViolationCetIbt;
     if (policy.strict_wx && info.has_wx_section)
         mask |= kViolationStrictWx;
-    if (policy.block_unsigned && !info.has_authenticode_dir)
+    // Fail closed: a certificate table that merely exists proves nothing
+    // (any 8 bytes satisfy it). Only a verified Authenticode signature
+    // counts, and until a verifier exists no image is signed.
+    if (policy.block_unsigned && !info.authenticode_verified)
         mask |= kViolationUnsigned;
 
     res.violation_mask = mask;
@@ -706,6 +723,9 @@ struct ImageMitigationTable
             entries[i].policy = ImageMitigationPolicy{};
         }
         count = 0u;
+        // GAP: default policy is Permissive (no block_unsigned), so unsigned images load under Enforce
+        // unless a per-image rule sets block_unsigned. With no Authenticode verifier every PE counts as
+        // unsigned and a blocking default would refuse them all - revisit when a verifier lands.
         default_policy = ImageMitigationPolicy::Permissive();
     }
 

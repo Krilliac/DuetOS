@@ -141,8 +141,15 @@ void DoLogOut()
     // Persist theme + window positions before the gate goes up
     // so the next login lands in the same layout the user left.
     duetos::core::SessionRestoreSave();
-    duetos::core::AuthLogout();
-    duetos::core::LoginStart(duetos::core::LoginMode::Gui);
+    // A desktop logout ends only a session opened at the local console, and
+    // only the one it checked (LoginDesktopLogout); a COM1 / drsh session
+    // stays and the refusal is shown. The gate goes up in GUI mode: the
+    // stored mode can be a stale Tty, and only the GUI gate holds back
+    // desktop mouse input.
+    const char* refusal =
+        duetos::core::DesktopLogoutRefusalText(duetos::core::LoginDesktopLogout(duetos::core::LoginMode::Gui));
+    if (refusal != nullptr)
+        duetos::drivers::video::NotifyShowKind(refusal, duetos::drivers::video::NotifyKind::Warning);
 }
 
 void DoTzDown()
@@ -189,18 +196,41 @@ void DoTzUp()
     duetos::core::KernelReboot();
 }
 
+// Power actions follow the shell's rule for `reboot` / `shutdown`
+// (RequireAdmin): only an administrator session may end the machine.
+// Desktop input is a Local line, so the gate is AuthLocalConsoleIsAdmin:
+// a COM1 / drsh admin session does not give the person at the desktop
+// power rights. The refusal is an expected outcome, shown to the user.
+bool PowerActionAllowed()
+{
+    if (duetos::core::AuthLocalConsoleIsAdmin())
+    {
+        return true;
+    }
+    duetos::drivers::video::NotifyShowKind("settings: reboot / shut down requires admin",
+                                           duetos::drivers::video::NotifyKind::Warning);
+    return false;
+}
+
 // Settings actions are nullary; the [[noreturn]] shutdown / reboot
 // helpers don't fit that signature. Wrap them in tiny shims so the
-// dispatch table can hold a uniform `void()` pointer. The shim is
-// itself [[noreturn]] but the table entry doesn't need to advertise
-// that — callers just invoke and never come back.
+// dispatch table can hold a uniform `void()` pointer. A refused shim
+// returns; an allowed one never comes back.
 void DoShutdownShim()
 {
+    if (!PowerActionAllowed())
+    {
+        return;
+    }
     DoShutdown();
 }
 
 void DoRebootShim()
 {
+    if (!PowerActionAllowed())
+    {
+        return;
+    }
     DoReboot();
 }
 

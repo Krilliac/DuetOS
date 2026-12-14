@@ -27,10 +27,36 @@ namespace duetos::drivers::tpm
 namespace
 {
 
-constinit BootIntegrity g_state = BootIntegrity::NoTpm;
+// Boot-integrity state and sealed-baseline outcome. Written by the measure
+// initcall, the sealed-baseline initcall and the system-volume revoke hook
+// (another task: the settle task or a probing one), read by the shell: one
+// byte each, accessed atomically.
+constinit u8 g_state = static_cast<u8>(BootIntegrity::NoTpm);
 constinit u8 g_digest[wire::kSha256DigestSize] = {};
 constinit bool g_have_digest = false;
-constinit TpmSealedBaselineOutcome g_sealed_outcome = TpmSealedBaselineOutcome::NotChecked;
+constinit u8 g_sealed_outcome = static_cast<u8>(TpmSealedBaselineOutcome::NotChecked);
+
+BootIntegrity LoadState()
+{
+    return static_cast<BootIntegrity>(__atomic_load_n(&g_state, __ATOMIC_ACQUIRE));
+}
+
+void StoreState(BootIntegrity state)
+{
+    __atomic_store_n(&g_state, static_cast<u8>(state), __ATOMIC_RELEASE);
+}
+
+// Match unless something already set Changed (a concurrent fail-closed
+// verdict must win, so this is a compare-exchange, not check-then-store).
+void StoreMatchUnlessChanged()
+{
+    u8 seen = __atomic_load_n(&g_state, __ATOMIC_ACQUIRE);
+    while (seen != static_cast<u8>(BootIntegrity::Changed) &&
+           !__atomic_compare_exchange_n(&g_state, &seen, static_cast<u8>(BootIntegrity::Match), /*weak=*/false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    {
+    }
+}
 
 /// PCR 10 carries the kernel's identity, PCR 11 its configuration. The
 /// split matters: it lets an operator see WHICH of the two changed by
@@ -471,7 +497,7 @@ const char* BootIntegrityName(BootIntegrity state)
 
 BootIntegrity TpmBootIntegrity()
 {
-    return g_state;
+    return LoadState();
 }
 
 bool TpmBootDigest(u8 out[32])
@@ -487,7 +513,7 @@ void TpmMeasureBoot(const char* cmdline)
 {
     if (!TpmPresent())
     {
-        g_state = BootIntegrity::NoTpm;
+        StoreState(BootIntegrity::NoTpm);
         arch::SerialWrite("[tpm-measure] boot-integrity=no-tpm\n");
         return;
     }
@@ -500,7 +526,7 @@ void TpmMeasureBoot(const char* cmdline)
     const char* identity = DUETOS_GIT_HASH " " DUETOS_GIT_BRANCH;
     if (!MeasureInto(kPcrKernelIdentity, reinterpret_cast<const u8*>(identity), StringLength(identity, 256)))
     {
-        g_state = BootIntegrity::NotMeasured;
+        StoreState(BootIntegrity::NotMeasured);
         arch::SerialWrite("[tpm-measure] boot-integrity=not-measured (kernel identity extend failed)\n");
         return;
     }
@@ -510,14 +536,14 @@ void TpmMeasureBoot(const char* cmdline)
     u8 cmdline_digest[wire::kSha256DigestSize];
     if (!HashCmdlineForMeasurement(cmdline, cmdline_digest))
     {
-        g_state = BootIntegrity::NotMeasured;
+        StoreState(BootIntegrity::NotMeasured);
         KLOG_WARN_V("drivers/tpm", "command line longer than the measurement scan bound", kMaxCmdlineScanBytes);
         arch::SerialWrite("[tpm-measure] boot-integrity=not-measured (cmdline too long)\n");
         return;
     }
     if (!MeasureDigestInto(kPcrKernelCmdline, cmdline_digest))
     {
-        g_state = BootIntegrity::NotMeasured;
+        StoreState(BootIntegrity::NotMeasured);
         arch::SerialWrite("[tpm-measure] boot-integrity=not-measured (cmdline extend failed)\n");
         return;
     }
@@ -527,7 +553,7 @@ void TpmMeasureBoot(const char* cmdline)
     //    else that touched a PCR shows up.
     if (!ComputeCompositeDigest(g_digest))
     {
-        g_state = BootIntegrity::NotMeasured;
+        StoreState(BootIntegrity::NotMeasured);
         arch::SerialWrite("[tpm-measure] boot-integrity=not-measured (composite read failed)\n");
         return;
     }
@@ -547,7 +573,7 @@ void TpmMeasureBoot(const char* cmdline)
 
     if (!have_baseline)
     {
-        g_state = BootIntegrity::Unpinned;
+        StoreState(BootIntegrity::Unpinned);
         arch::SerialWrite("[tpm-measure] boot-integrity=unpinned digest=");
         SerialWriteDigest(g_digest);
         arch::SerialWrite("\n[tpm-measure] pin it with tpm.baseline=<that digest> to arm the tripwire\n");
@@ -558,7 +584,7 @@ void TpmMeasureBoot(const char* cmdline)
 
     if (DigestsEqual(g_digest, baseline))
     {
-        g_state = BootIntegrity::Match;
+        StoreState(BootIntegrity::Match);
         arch::SerialWrite("[tpm-measure] boot-integrity=match\n");
         return;
     }
@@ -568,7 +594,7 @@ void TpmMeasureBoot(const char* cmdline)
     // tell the machine's owner, not to decide for them whether the
     // change was legitimate. Refusing to boot on a PCR mismatch is
     // precisely the lock-out behaviour this design set out to avoid.
-    g_state = BootIntegrity::Changed;
+    StoreState(BootIntegrity::Changed);
     KLOG_WARN("drivers/tpm", "measured boot: the boot chain has CHANGED since the pinned baseline");
     arch::SerialWrite("[tpm-measure] boot-integrity=CHANGED digest=");
     SerialWriteDigest(g_digest);
@@ -601,38 +627,39 @@ const char* TpmSealedBaselineOutcomeName(TpmSealedBaselineOutcome outcome)
 
 void TpmApplySealedBaselineOutcome(TpmSealedBaselineOutcome outcome)
 {
-    g_sealed_outcome = outcome;
-    if (g_state == BootIntegrity::NoTpm)
+    __atomic_store_n(&g_sealed_outcome, static_cast<u8>(outcome), __ATOMIC_RELEASE);
+    if (LoadState() == BootIntegrity::NoTpm)
     {
         return;
     }
     switch (outcome)
     {
     case TpmSealedBaselineOutcome::Verified:
-        if (g_state != BootIntegrity::Changed)
-        {
-            g_state = BootIntegrity::Match;
-        }
+        StoreMatchUnlessChanged();
         arch::SerialWrite("[tpm-measure] sealed-baseline=verified\n");
         return;
     case TpmSealedBaselineOutcome::Mismatch:
     case TpmSealedBaselineOutcome::StoreCorrupt:
     case TpmSealedBaselineOutcome::StoreMissing:
     case TpmSealedBaselineOutcome::Error:
-        g_state = BootIntegrity::Changed;
+        StoreState(BootIntegrity::Changed);
         KLOG_WARN("drivers/tpm", "measured boot: sealed baseline check FAILED");
         arch::SerialWrite("[tpm-measure] boot-integrity=CHANGED sealed-baseline=");
         arch::SerialWrite(TpmSealedBaselineOutcomeName(outcome));
         arch::SerialWrite("\n");
         return;
     case TpmSealedBaselineOutcome::NoStore:
-        // Cannot tell "never provisioned" from "TPMBASE.DAT deleted" without a
-        // TPM NV anchor (GAP, tpm_measure.h): say so instead of staying quiet.
-        KLOG_WARN("drivers/tpm", "measured boot: NO sealed baseline; verdict stays UNPINNED (deletion of "
-                                 "TPMBASE.DAT is undetectable unless booted with tpm.baseline=require)");
-        arch::SerialWrite("[tpm-measure] sealed-baseline=no-store boot-integrity stays UNPINNED: a deleted\n");
-        arch::SerialWrite("[tpm-measure]   TPMBASE.DAT is undetectable here; provisioned machines must boot\n");
-        arch::SerialWrite("[tpm-measure]   with tpm.baseline=require\n");
+        // No TPMBASE.DAT AND no proven baseline NV epoch counter (undefined,
+        // foreign, never incremented, or its NV_ReadPublic failed): nothing
+        // proves this TPM was ever provisioned (a deleted store next to a
+        // counter proven to exist is StoreMissing). Still loud: an owner who
+        // undefined the counter as well, or a ReadPublic that fails, looks
+        // the same, which `tpm.baseline=require` catches.
+        KLOG_WARN("drivers/tpm", "measured boot: NO sealed baseline (no TPMBASE.DAT, no proven NV epoch counter); "
+                                 "verdict stays UNPINNED");
+        arch::SerialWrite("[tpm-measure] sealed-baseline=no-store boot-integrity stays UNPINNED: never\n");
+        arch::SerialWrite("[tpm-measure]   provisioned (no TPMBASE.DAT, no proven NV epoch counter); provisioned\n");
+        arch::SerialWrite("[tpm-measure]   machines should boot with tpm.baseline=require\n");
         return;
     case TpmSealedBaselineOutcome::NotChecked:
     case TpmSealedBaselineOutcome::Provisioned:
@@ -645,7 +672,7 @@ void TpmApplySealedBaselineOutcome(TpmSealedBaselineOutcome outcome)
 
 TpmSealedBaselineOutcome TpmSealedBaselineLastOutcome()
 {
-    return g_sealed_outcome;
+    return static_cast<TpmSealedBaselineOutcome>(__atomic_load_n(&g_sealed_outcome, __ATOMIC_ACQUIRE));
 }
 
 const char* TpmReplayStatusName(TpmReplayStatus status)

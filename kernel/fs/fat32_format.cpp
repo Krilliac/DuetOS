@@ -1,6 +1,7 @@
 #include "fs/fat32.h"
 
 #include "drivers/storage/block.h"
+#include "fs/fat32_geometry.h"
 #include "fs/fat32_internal.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
@@ -36,15 +37,11 @@ u8 PickSectorsPerCluster(u64 partition_sector_count)
     return 64;
 }
 
-// Compute fat_size in sectors per the standard derivation
-// (Microsoft FAT spec §3.5): treat each FAT entry as 4 bytes,
-// subtract reserved + 32 sectors of slack, divide.
+// FAT size in sectors: Microsoft fatgen103's FAT32 derivation, including the
+// "TmpVal2 / 2" step (fat32_geometry.h). Returns 0 on invalid input.
 u32 ComputeFatSizeSectors(u64 partition_sector_count, u8 sectors_per_cluster)
 {
-    const u64 root_dir_sectors = 0; // FAT32 uses a clustered root, not a fixed region
-    const u64 tmp_val_1 = partition_sector_count - kReservedSectors - root_dir_sectors;
-    const u64 tmp_val_2 = (256ull * sectors_per_cluster) + kNumFats;
-    return u32((tmp_val_1 + tmp_val_2 - 1) / tmp_val_2);
+    return ComputeFat32SizeSectors(partition_sector_count, kReservedSectors, sectors_per_cluster, kNumFats);
 }
 
 inline void StoreU16(u8* p, u16 v)

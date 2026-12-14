@@ -62,10 +62,13 @@ struct FwBlob
 {
     const u8* data;
     u32 size;
-    // True iff the loader verified integrity before returning the
-    // bytes. v0 verification means a DuetOS package envelope with a
-    // matching SHA-256 payload digest; vendor cryptographic signature
-    // checks remain per-family follow-up work.
+    // True iff the loader verified PROVENANCE before returning the
+    // bytes: a DuetOS package envelope whose SHA-256 payload digest
+    // matched AND whose FWSG trailer verified against a built-in trust
+    // root (firmware_package_trust.h). False for an unsigned package
+    // (only loadable when DUETOS_FW_REQUIRE_SIGNATURE=0, the Debug
+    // default) and for a raw blob, whose authenticity is the kernel
+    // image's (wiki/kernel/Loader.md "Trust basis").
     bool verified;
     // Stable handle the caller passes back to `FwRelease`. v0: VFS node pointer.
     u64 handle;

@@ -187,7 +187,7 @@ static const DxGuid kIID_IDWriteTextLayout = {
  *   0..2  IUnknown                                                 *
  *   3     SetTextAlignment                                         *
  *   11    GetTextAlignment                                         *
- *   18    GetFontSize                                              *
+ *   18    GetLineSpacing, 25 GetFontSize                           *
  *   28    SetMaxWidth, 29 SetMaxHeight                             *
  *   42    GetMaxWidth, 43 GetMaxHeight                             *
  *   59    GetLineMetrics, 60 GetMetrics, 61 GetOverhangMetrics,    *
@@ -250,6 +250,19 @@ static HRESULT layout_SetTextAlignment(DwLayoutImpl* self, UINT align)
 static UINT layout_GetTextAlignment(DwLayoutImpl* self)
 {
     return self ? self->win_text_align : 0u;
+}
+/* IDWriteTextFormat::GetLineSpacing (slot 18), shared by the format and the
+ * layout (which derives from it). Neither object supports SetLineSpacing,
+ * so this reports the creation default every DirectWrite object starts
+ * with: DWRITE_LINE_SPACING_METHOD_DEFAULT (0), lineSpacing 0, baseline 0. */
+static HRESULT dw_GetLineSpacing(void* self, UINT* method, float* spacing, float* baseline)
+{
+    if (!self || !method || !spacing || !baseline)
+        return DX_E_POINTER;
+    *method = 0u;
+    *spacing = 0.0f;
+    *baseline = 0.0f;
+    return DX_S_OK;
 }
 static float layout_GetFontSize(DwLayoutImpl* self)
 {
@@ -602,7 +615,8 @@ static void layout_init_vtbl_once(void)
     g_layout_vtbl[2] = (void*)layout_Release;
     g_layout_vtbl[3] = (void*)layout_SetTextAlignment;
     g_layout_vtbl[11] = (void*)layout_GetTextAlignment;
-    g_layout_vtbl[18] = (void*)layout_GetFontSize;
+    g_layout_vtbl[18] = (void*)dw_GetLineSpacing;
+    g_layout_vtbl[25] = (void*)layout_GetFontSize;
     g_layout_vtbl[20] = (void*)layout_GetFontFamilyNameLength;
     g_layout_vtbl[21] = (void*)layout_GetFontFamilyName;
     g_layout_vtbl[28] = (void*)layout_SetMaxWidth;
@@ -659,12 +673,16 @@ static DwLayoutImpl* layout_alloc(const WORD* str, UINT text_len, float w, float
  * IDWriteTextFormat — IUnknown(0..2) + 21 methods                  *
  *   slot 3  SetTextAlignment                                       *
  *   slot 11 GetTextAlignment                                       *
- *   slot 18 GetFontSize                                            *
+ *   slot 18 GetLineSpacing                                         *
  *   slot 20 GetFontFamilyNameLength                                *
  *   slot 21 GetFontFamilyName                                      *
+ *   slot 25 GetFontSize                                            *
+ * IDWriteTextFormat has 28 methods (0..27, last GetLocaleName); the *
+ * slot numbers match the SDK dwrite.h order (checked against the    *
+ * mingw-w64 dwrite.h vtable offsets).                               *
  * ---------------------------------------------------------------- */
 
-#define DWFMT_VTBL_SLOTS 24
+#define DWFMT_VTBL_SLOTS 28
 
 typedef struct DwFormatImpl
 {
@@ -748,9 +766,10 @@ static void fmt_init_vtbl_once(void)
     g_fmt_vtbl[2] = (void*)fmt_Release;
     g_fmt_vtbl[3] = (void*)fmt_SetTextAlignment;
     g_fmt_vtbl[11] = (void*)fmt_GetTextAlignment;
-    g_fmt_vtbl[18] = (void*)fmt_GetFontSize;
+    g_fmt_vtbl[18] = (void*)dw_GetLineSpacing;
     g_fmt_vtbl[20] = (void*)fmt_GetFontFamilyNameLength;
     g_fmt_vtbl[21] = (void*)fmt_GetFontFamilyName;
+    g_fmt_vtbl[25] = (void*)fmt_GetFontSize;
 }
 
 static DwFormatImpl* fmt_alloc(float size, int monospace, const WORD* family)

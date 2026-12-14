@@ -38,12 +38,10 @@
 #include "subsystems/linux/syscall_pipe.h"
 #include "subsystems/linux/syscall_socket.h"
 
-#include "arch/x86_64/gdt.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/traps.h"
 #include "arch/x86_64/usermode.h"
 #include "core/panic.h"
-#include "cpu/percpu.h"
 #include "mm/address_space.h"
 #include "mm/kheap.h"
 #include "mm/paging.h"
@@ -143,28 +141,36 @@ struct LinuxCloneDesc
     u64 child_settid_va;    // non-zero iff CLONE_CHILD_SETTID (thread clone)
 };
 
+// SchedCreateUserPrepared initializer for CLONE_THREAD: runs while the new
+// Task is still private (before it can run or exit), so the cgroup ledger row
+// always carries the tid the exit hook will look up. `context` is the
+// caller's `u32` ledger slot.
+void BindCloneThreadCgroupCharge(sched::Task* task, void* context)
+{
+    LinuxCgroupBindThreadCharge(*static_cast<const u32*>(context), sched::TaskId(task));
+}
+
 [[noreturn]] void LinuxCloneEntry(void* arg)
 {
     // Mirror Ring3ThreadEntry's preamble: pin the new task's
     // kernel stack into the TSS (so subsequent syscalls from
     // this ring-3 thread land on the right kernel stack)
-    // before iretq.
-    const u64 kstack_top = sched::SchedCurrentKernelStackTop();
+    // before iretq. IRQs are masked across the read and both stores
+    // inside the helper (this runs with IF=1).
+    const u64 kstack_top = sched::SchedPublishCurrentKernelStackTop();
     if (kstack_top == 0)
     {
         // See win32 Ring3ThreadEntry for the rationale: debug
         // hard-panics; release frees the descriptor and routes
         // this single task to SchedExit, leaving the rest of the
         // kernel running.
-        ::duetos::core::DebugPanicOrWarn("linux/clone", "SchedCurrentKernelStackTop returned 0");
+        ::duetos::core::DebugPanicOrWarn("linux/clone", "SchedPublishCurrentKernelStackTop returned 0");
         if (arg != nullptr)
         {
             mm::KFree(arg);
         }
         sched::SchedExit();
     }
-    arch::TssSetRsp0(kstack_top);
-    cpu::CurrentCpu()->kernel_rsp = kstack_top;
 
     if (arg == nullptr)
     {
@@ -520,7 +526,7 @@ i64 DoClone(u64 flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 tls)
         return DoFork(flags, child_stack, ptid_user, ctid_user, tls);
     }
     if (!LinuxValidateCloneStack(child_stack))
-        return kEINVAL; // must be non-zero, 16-byte aligned, and canonical user VA
+        return kEINVAL; // must be non-zero and a canonical user VA (no alignment demand: musl passes 8 mod 16)
     // Honour zero RLIMIT_NPROC upfront; CreateUserTask also enforces the hard
     // per-process live-task ceiling atomically under g_sched_lock.
     if (__atomic_load_n(&proc->linux_rlimit_nproc_cur, __ATOMIC_ACQUIRE) == 0)
@@ -560,15 +566,28 @@ i64 DoClone(u64 flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 tls)
         desc->child_settid_va = ctid_user;
     }
 
+    // cgroup v2 pids.max counts tasks, not processes: a thread is admitted
+    // exactly like a fork child. Reserve before the Task exists, bind the tid
+    // while it is still private (so its exit always releases the charge), and
+    // roll back if creation fails.
+    u32 cgroup_thread_slot = kLinuxCgroupNoThreadCharge;
+    if (LinuxCgroupReserveThreadCharge(static_cast<u32>(proc->pid), &cgroup_thread_slot) != 0)
+    {
+        mm::KFree(desc);
+        return kEAGAIN;
+    }
+
     // Retain the process — the new Task shares the AS + caps +
     // handles. The scheduler's reaper drops the refcount when
     // the task hits Dead.
     core::ProcessRetain(proc);
 
     static char s_name[16] = {'l', 'x', '-', 'c', 'l', 'o', 'n', 'e', 0, 0, 0, 0, 0, 0, 0, 0};
-    const sched::TaskCreateResult result = sched::SchedCreateUser(&LinuxCloneEntry, desc, s_name, proc);
+    const sched::TaskCreateResult result = sched::SchedCreateUserPrepared(
+        &LinuxCloneEntry, desc, s_name, proc, &BindCloneThreadCgroupCharge, &cgroup_thread_slot);
     if (!result.created)
     {
+        LinuxCgroupCancelThreadCharge(cgroup_thread_slot);
         mm::KFree(desc);
         // ProcessRetain consumed by SchedCreateUser's denial
         // branch (ProcessRelease there) on failure. Return -EAGAIN

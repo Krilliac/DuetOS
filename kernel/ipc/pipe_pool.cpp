@@ -49,6 +49,9 @@ struct WaitQueue
 {
     std::mutex mu;
     std::condition_variable cv;
+    // Parked-task count, bumped under `mu` before the cv wait so a host test
+    // that observes N waiters knows a later notify reaches all N of them.
+    std::atomic<u32> waiters{0};
 };
 
 struct PipeLock
@@ -104,6 +107,7 @@ WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedCancellable(WaitQueue* wq,
                                                                   u64 observed_sequence)
 {
     std::unique_lock<std::mutex> guard(wq->mu);
+    wq->waiters.fetch_add(1, std::memory_order_acq_rel);
     wq->cv.wait(guard,
                 [&]()
                 {
@@ -116,6 +120,7 @@ WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedCancellable(WaitQueue* wq,
                            __atomic_load_n(sequence, __ATOMIC_ACQUIRE) != observed_sequence;
 #endif
                 });
+    wq->waiters.fetch_sub(1, std::memory_order_acq_rel);
     return g_host_cancel.load(std::memory_order_acquire) ? WaitQueueBlockResult::Cancelled
                                                          : WaitQueueBlockResult::Woken;
 }
@@ -124,8 +129,10 @@ WaitQueueBlockResult WaitQueueBlockTimeoutCancellable(WaitQueue* wq, u64 ticks)
 {
     std::unique_lock<std::mutex> guard(wq->mu);
     const u64 ms = (ticks == 0) ? 1 : ticks;
+    wq->waiters.fetch_add(1, std::memory_order_acq_rel);
     const bool cancelled = wq->cv.wait_for(guard, std::chrono::milliseconds(ms),
                                            []() { return g_host_cancel.load(std::memory_order_acquire); });
+    wq->waiters.fetch_sub(1, std::memory_order_acq_rel);
     return cancelled ? WaitQueueBlockResult::Cancelled : WaitQueueBlockResult::TimedOut;
 }
 
@@ -504,100 +511,41 @@ void PipeReleaseWrite(u32 idx)
     FinishPipeFree(buf);
 }
 
-i64 PipeRead(u32 idx, u64 user_dst, u64 len)
+namespace
 {
-    if (idx >= kPipePoolCap || len == 0)
-        return 0;
-    PipePin pin(idx);
-    if (!pin)
-        return 0;
-    u8 stage[256];
-    while (true)
-    {
-        auto flags = LockAcquire(g_pipe_lock);
-        Pipe& p = *pin.pipe;
-        if (!p.in_use)
-        {
-            LockRelease(g_pipe_lock, flags);
-            return 0;
-        }
-        if (p.count == 0)
-        {
-            if (p.write_refs == 0)
-            {
-                LockRelease(g_pipe_lock, flags);
-                return 0;
-            }
-            WaitQueue* wq = &p.read_wq;
-            const u64 observed_sequence = WaitSequenceSnapshotLocked(&p.read_sequence);
-            LockRelease(g_pipe_lock, flags);
-            if (!PipeWaitCancellable(wq, &p.read_sequence, observed_sequence))
-                return kEINTR;
-            continue;
-        }
-        u64 to_read = (len < p.count) ? len : p.count;
-        if (to_read > sizeof(stage))
-            to_read = sizeof(stage);
-        for (u64 i = 0; i < to_read; ++i)
-        {
-            stage[i] = p.buf[p.tail];
-            p.tail = (p.tail + 1) % kPipeBufBytes;
-            --p.count;
-        }
-        WaitSequencePublishLocked(&p.write_sequence);
-        WaitQueueWakeOne(&p.write_wq);
-        LockRelease(g_pipe_lock, flags);
-        if (!CopyPipeToUser(user_dst, stage, to_read))
-            return kEFAULT;
-        return static_cast<i64>(to_read);
-    }
-}
 
-i64 PipeWrite(u32 idx, u64 user_src, u64 len)
+constexpr i64 kEAGAIN = kPipeErrWouldBlock;
+
+// Pass the wake baton on after every ring transfer. Caller holds g_pipe_lock.
+//
+// Producers and consumers wake ONE waiter per transfer, and a woken task moves
+// only its own request. Without this cascade, a 2-byte write that woke one of
+// two parked 1-byte readers left the second parked while a byte sat in the
+// ring, and the same for writers and free space (triage B6). So whoever leaves
+// bytes behind wakes the next reader, and whoever leaves space behind wakes the
+// next writer. A woken task that loses the race finds the predicate false and
+// re-parks with no further wake, so the cascade cannot livelock. Each sequence
+// is published before its wake, the same contract the transfer paths use.
+void PipeSignalLocked(Pipe& p)
 {
-    if (idx >= kPipePoolCap || len == 0)
-        return 0;
-    u8 stage[256];
-    const u64 to_stage = (len < sizeof(stage)) ? len : sizeof(stage);
-    if (!CopyPipeFromUser(stage, user_src, to_stage))
-        return kEFAULT;
-    PipePin pin(idx);
-    if (!pin)
-        return kEpipe;
-    while (true)
+    if (p.count > 0)
     {
-        auto flags = LockAcquire(g_pipe_lock);
-        Pipe& p = *pin.pipe;
-        if (!p.in_use || p.read_refs == 0)
-        {
-            LockRelease(g_pipe_lock, flags);
-            return kEpipe;
-        }
-        if (p.count == kPipeBufBytes)
-        {
-            WaitQueue* wq = &p.write_wq;
-            const u64 observed_sequence = WaitSequenceSnapshotLocked(&p.write_sequence);
-            LockRelease(g_pipe_lock, flags);
-            if (!PipeWaitCancellable(wq, &p.write_sequence, observed_sequence))
-                return kEINTR;
-            continue;
-        }
-        const u64 free_slots = kPipeBufBytes - p.count;
-        const u64 to_write = (to_stage < free_slots) ? to_stage : free_slots;
-        for (u64 i = 0; i < to_write; ++i)
-        {
-            p.buf[p.head] = stage[i];
-            p.head = (p.head + 1) % kPipeBufBytes;
-            ++p.count;
-        }
         WaitSequencePublishLocked(&p.read_sequence);
         WaitQueueWakeOne(&p.read_wq);
-        LockRelease(g_pipe_lock, flags);
-        return static_cast<i64>(to_write);
+    }
+    if (p.count < kPipeBufBytes)
+    {
+        WaitSequencePublishLocked(&p.write_sequence);
+        WaitQueueWakeOne(&p.write_wq);
     }
 }
 
-i64 PipeReadKernel(u32 idx, u8* dst, u64 len)
+// Shared bodies for the blocking and PipeTry* entry points. `nonblocking` is
+// decided under g_pipe_lock at the exact point the blocking variant would
+// park, so an O_NONBLOCK caller can never be parked by a competitor that
+// drained or filled the ring between a readiness probe and the transfer
+// (triage B26).
+i64 PipeReadKernelImpl(u32 idx, u8* dst, u64 len, bool nonblocking)
 {
     if (idx >= kPipePoolCap || len == 0 || dst == nullptr)
         return 0;
@@ -620,6 +568,11 @@ i64 PipeReadKernel(u32 idx, u8* dst, u64 len)
                 LockRelease(g_pipe_lock, flags);
                 return 0;
             }
+            if (nonblocking)
+            {
+                LockRelease(g_pipe_lock, flags);
+                return kEAGAIN;
+            }
             WaitQueue* wq = &p.read_wq;
             const u64 observed_sequence = WaitSequenceSnapshotLocked(&p.read_sequence);
             LockRelease(g_pipe_lock, flags);
@@ -634,14 +587,13 @@ i64 PipeReadKernel(u32 idx, u8* dst, u64 len)
             p.tail = (p.tail + 1) % kPipeBufBytes;
             --p.count;
         }
-        WaitSequencePublishLocked(&p.write_sequence);
-        WaitQueueWakeOne(&p.write_wq);
+        PipeSignalLocked(p);
         LockRelease(g_pipe_lock, flags);
         return static_cast<i64>(to_read);
     }
 }
 
-i64 PipeWriteKernel(u32 idx, const u8* src, u64 len)
+i64 PipeWriteKernelImpl(u32 idx, const u8* src, u64 len, bool nonblocking)
 {
     if (idx >= kPipePoolCap || len == 0 || src == nullptr)
         return 0;
@@ -659,6 +611,11 @@ i64 PipeWriteKernel(u32 idx, const u8* src, u64 len)
         }
         if (p.count == kPipeBufBytes)
         {
+            if (nonblocking)
+            {
+                LockRelease(g_pipe_lock, flags);
+                return kEAGAIN;
+            }
             WaitQueue* wq = &p.write_wq;
             const u64 observed_sequence = WaitSequenceSnapshotLocked(&p.write_sequence);
             LockRelease(g_pipe_lock, flags);
@@ -674,11 +631,79 @@ i64 PipeWriteKernel(u32 idx, const u8* src, u64 len)
             p.head = (p.head + 1) % kPipeBufBytes;
             ++p.count;
         }
-        WaitSequencePublishLocked(&p.read_sequence);
-        WaitQueueWakeOne(&p.read_wq);
+        PipeSignalLocked(p);
         LockRelease(g_pipe_lock, flags);
         return static_cast<i64>(to_write);
     }
+}
+
+// User-pointer variants stage at most 256 bytes on the kernel stack so the
+// user copy happens with g_pipe_lock dropped (a fault may sleep).
+i64 PipeReadUserImpl(u32 idx, u64 user_dst, u64 len, bool nonblocking)
+{
+    if (idx >= kPipePoolCap || len == 0)
+        return 0;
+    u8 stage[256];
+    const u64 to_read = (len < sizeof(stage)) ? len : sizeof(stage);
+    const i64 got = PipeReadKernelImpl(idx, stage, to_read, nonblocking);
+    if (got <= 0)
+        return got;
+    if (!CopyPipeToUser(user_dst, stage, static_cast<u64>(got)))
+        return kEFAULT;
+    return got;
+}
+
+i64 PipeWriteUserImpl(u32 idx, u64 user_src, u64 len, bool nonblocking)
+{
+    if (idx >= kPipePoolCap || len == 0)
+        return 0;
+    u8 stage[256];
+    const u64 to_stage = (len < sizeof(stage)) ? len : sizeof(stage);
+    if (!CopyPipeFromUser(stage, user_src, to_stage))
+        return kEFAULT;
+    return PipeWriteKernelImpl(idx, stage, to_stage, nonblocking);
+}
+
+} // namespace
+
+i64 PipeRead(u32 idx, u64 user_dst, u64 len)
+{
+    return PipeReadUserImpl(idx, user_dst, len, false);
+}
+
+i64 PipeTryRead(u32 idx, u64 user_dst, u64 len)
+{
+    return PipeReadUserImpl(idx, user_dst, len, true);
+}
+
+i64 PipeWrite(u32 idx, u64 user_src, u64 len)
+{
+    return PipeWriteUserImpl(idx, user_src, len, false);
+}
+
+i64 PipeTryWrite(u32 idx, u64 user_src, u64 len)
+{
+    return PipeWriteUserImpl(idx, user_src, len, true);
+}
+
+i64 PipeReadKernel(u32 idx, u8* dst, u64 len)
+{
+    return PipeReadKernelImpl(idx, dst, len, false);
+}
+
+i64 PipeTryReadKernel(u32 idx, u8* dst, u64 len)
+{
+    return PipeReadKernelImpl(idx, dst, len, true);
+}
+
+i64 PipeWriteKernel(u32 idx, const u8* src, u64 len)
+{
+    return PipeWriteKernelImpl(idx, src, len, false);
+}
+
+i64 PipeTryWriteKernel(u32 idx, const u8* src, u64 len)
+{
+    return PipeWriteKernelImpl(idx, src, len, true);
 }
 
 bool PipeReadReady(u32 idx)
@@ -699,67 +724,33 @@ bool PipeWriteReady(u32 idx)
     return p.in_use && !p.closing && (p.count < kPipeBufBytes || p.read_refs == 0);
 }
 
-i64 PipeSpliceFromPipe(u32 dst_idx, u32 src_idx, u64 len)
+namespace
 {
-    if (dst_idx >= kPipePoolCap || src_idx >= kPipePoolCap || len == 0)
-        return 0;
-    if (dst_idx == src_idx)
-        return kEINVAL;
-    PipePin dst_pin(dst_idx);
-    PipePin src_pin(src_idx);
-    if (!dst_pin || !src_pin)
-        return 0;
-    while (true)
-    {
-        auto flags = LockAcquire(g_pipe_lock);
-        Pipe& dst = *dst_pin.pipe;
-        Pipe& src = *src_pin.pipe;
-        if (!src.in_use || !dst.in_use || dst.read_refs == 0)
-        {
-            const bool src_live = src.in_use;
-            LockRelease(g_pipe_lock, flags);
-            return src_live ? kEpipe : 0;
-        }
-        if (src.count == 0)
-        {
-            if (src.write_refs == 0)
-            {
-                LockRelease(g_pipe_lock, flags);
-                return 0;
-            }
-            WaitQueue* wq = &src.read_wq;
-            const u64 observed_sequence = WaitSequenceSnapshotLocked(&src.read_sequence);
-            LockRelease(g_pipe_lock, flags);
-            if (!PipeWaitCancellable(wq, &src.read_sequence, observed_sequence))
-                return kEINTR;
-            continue;
-        }
-        const u64 src_avail = src.count;
-        const u64 dst_free = kPipeBufBytes - dst.count;
-        u64 to_move = (len < src_avail) ? len : src_avail;
-        if (to_move > dst_free)
-            to_move = dst_free;
-        for (u64 i = 0; i < to_move; ++i)
-        {
-            dst.buf[dst.head] = src.buf[src.tail];
-            dst.head = (dst.head + 1) % kPipeBufBytes;
-            ++dst.count;
-            src.tail = (src.tail + 1) % kPipeBufBytes;
-            --src.count;
-        }
-        if (to_move > 0)
-        {
-            WaitSequencePublishLocked(&dst.read_sequence);
-            WaitSequencePublishLocked(&src.write_sequence);
-            WaitQueueWakeOne(&dst.read_wq);
-            WaitQueueWakeOne(&src.write_wq);
-        }
-        LockRelease(g_pipe_lock, flags);
-        return static_cast<i64>(to_move);
-    }
+
+// Pass on a wake this splice/tee consumed but cannot use (B6 baton for the
+// two-pipe case). Caller holds g_pipe_lock. `baton` is the pipe whose queue
+// last woke this call (nullptr if it has not parked yet); `next` is the pipe it
+// is about to park on, or nullptr when it is about to return without a
+// transfer. A splicer popped off src.read_wq that then parks on dst.write_wq
+// (or returns -EPIPE) would otherwise swallow the wake a plain src reader
+// queued behind it needed, stranding that reader with bytes in the ring; the
+// same holds for dst.write_wq and free space. Re-parking on the queue that
+// woke us passes nothing on (the predicate is false there, as in
+// PipeSignalLocked), so the hand-off cannot ping-pong: each pass moves the
+// splicer to a different queue or out of the call.
+void PipePassBatonLocked(Pipe*& baton, const Pipe* next)
+{
+    if (baton != nullptr && baton != next && baton->in_use)
+        PipeSignalLocked(*baton);
+    baton = nullptr;
 }
 
-i64 PipeTeeFromPipe(u32 dst_idx, u32 src_idx, u64 len)
+// Shared body of splice (consume == true) and tee (consume == false).
+// Parks on `src` while it is empty and writers remain, and on `dst` while it
+// is full and readers remain; the PipeTry* entry points return
+// kPipeErrWouldBlock at either of those points instead. Before 2026-12-13 a
+// full `dst` returned 0, which a splice(2)/tee(2) caller reads as EOF.
+i64 PipeMoveImpl(u32 dst_idx, u32 src_idx, u64 len, bool consume, bool nonblocking)
 {
     if (dst_idx >= kPipePoolCap || src_idx >= kPipePoolCap || len == 0)
         return 0;
@@ -769,6 +760,7 @@ i64 PipeTeeFromPipe(u32 dst_idx, u32 src_idx, u64 len)
     PipePin src_pin(src_idx);
     if (!dst_pin || !src_pin)
         return 0;
+    Pipe* baton = nullptr; // queue owner whose wake this call last consumed
     while (true)
     {
         auto flags = LockAcquire(g_pipe_lock);
@@ -777,6 +769,7 @@ i64 PipeTeeFromPipe(u32 dst_idx, u32 src_idx, u64 len)
         if (!src.in_use || !dst.in_use || dst.read_refs == 0)
         {
             const bool src_live = src.in_use;
+            PipePassBatonLocked(baton, nullptr);
             LockRelease(g_pipe_lock, flags);
             return src_live ? kEpipe : 0;
         }
@@ -784,36 +777,87 @@ i64 PipeTeeFromPipe(u32 dst_idx, u32 src_idx, u64 len)
         {
             if (src.write_refs == 0)
             {
+                PipePassBatonLocked(baton, nullptr);
                 LockRelease(g_pipe_lock, flags);
                 return 0;
             }
+            if (nonblocking)
+            {
+                LockRelease(g_pipe_lock, flags);
+                return kEAGAIN;
+            }
+            PipePassBatonLocked(baton, &src);
             WaitQueue* wq = &src.read_wq;
             const u64 observed_sequence = WaitSequenceSnapshotLocked(&src.read_sequence);
             LockRelease(g_pipe_lock, flags);
             if (!PipeWaitCancellable(wq, &src.read_sequence, observed_sequence))
                 return kEINTR;
+            baton = src_pin.pipe;
+            continue;
+        }
+        if (dst.count == kPipeBufBytes)
+        {
+            if (nonblocking)
+            {
+                LockRelease(g_pipe_lock, flags);
+                return kEAGAIN;
+            }
+            PipePassBatonLocked(baton, &dst);
+            WaitQueue* wq = &dst.write_wq;
+            const u64 observed_sequence = WaitSequenceSnapshotLocked(&dst.write_sequence);
+            LockRelease(g_pipe_lock, flags);
+            if (!PipeWaitCancellable(wq, &dst.write_sequence, observed_sequence))
+                return kEINTR;
+            baton = dst_pin.pipe;
             continue;
         }
         const u64 dst_free = kPipeBufBytes - dst.count;
-        u64 to_copy = (len < src.count) ? len : src.count;
-        if (to_copy > dst_free)
-            to_copy = dst_free;
+        u64 to_move = (len < src.count) ? len : src.count;
+        if (to_move > dst_free)
+            to_move = dst_free;
         u32 src_cursor = src.tail;
-        for (u64 i = 0; i < to_copy; ++i)
+        for (u64 i = 0; i < to_move; ++i)
         {
             dst.buf[dst.head] = src.buf[src_cursor];
             dst.head = (dst.head + 1) % kPipeBufBytes;
             ++dst.count;
             src_cursor = (src_cursor + 1) % kPipeBufBytes;
         }
-        if (to_copy > 0)
+        if (consume)
         {
-            WaitSequencePublishLocked(&dst.read_sequence);
-            WaitQueueWakeOne(&dst.read_wq);
+            src.tail = src_cursor;
+            src.count -= static_cast<u32>(to_move);
         }
+        // to_move > 0 here: src is non-empty and dst has space. Tee leaves src
+        // unchanged, so the src cascade hands its bytes to the next src reader.
+        // These two signals also discharge any baton this call was holding.
+        PipeSignalLocked(dst);
+        PipeSignalLocked(src);
         LockRelease(g_pipe_lock, flags);
-        return static_cast<i64>(to_copy);
+        return static_cast<i64>(to_move);
     }
+}
+
+} // namespace
+
+i64 PipeSpliceFromPipe(u32 dst_idx, u32 src_idx, u64 len)
+{
+    return PipeMoveImpl(dst_idx, src_idx, len, true, false);
+}
+
+i64 PipeTrySpliceFromPipe(u32 dst_idx, u32 src_idx, u64 len)
+{
+    return PipeMoveImpl(dst_idx, src_idx, len, true, true);
+}
+
+i64 PipeTeeFromPipe(u32 dst_idx, u32 src_idx, u64 len)
+{
+    return PipeMoveImpl(dst_idx, src_idx, len, false, false);
+}
+
+i64 PipeTryTeeFromPipe(u32 dst_idx, u32 src_idx, u64 len)
+{
+    return PipeMoveImpl(dst_idx, src_idx, len, false, true);
 }
 
 #if defined(DUETOS_HOST_TEST)
@@ -874,6 +918,14 @@ void PipePoolHostSetUserCopyFault(bool fail_from_user, bool fail_to_user)
 void PipePoolHostSetAllocFail(bool fail_alloc)
 {
     g_host_fail_alloc.store(fail_alloc, std::memory_order_release);
+}
+
+u32 PipePoolHostWaiterCount(u32 idx, bool readers)
+{
+    if (idx >= kPipePoolCap)
+        return 0;
+    const Pipe& p = g_pipe_pool[idx];
+    return (readers ? p.read_wq : p.write_wq).waiters.load(std::memory_order_acquire);
 }
 
 u32 PipePoolHostLiveCount()

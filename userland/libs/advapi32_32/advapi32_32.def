@@ -57,6 +57,7 @@ EXPORTS
     CryptDecrypt
     CryptDestroyHash
     CryptDestroyKey
+    CryptDuplicateHash
     CryptEnumProvidersW
     CryptExportKey
     CryptGenRandom

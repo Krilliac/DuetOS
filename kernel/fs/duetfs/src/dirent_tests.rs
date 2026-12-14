@@ -110,6 +110,9 @@ struct CrashDev {
     after_commit: bool,
     armed: bool,
     saw_commit: bool,
+    /// COMMITTED descriptor writes let through untouched before the crash
+    /// logic engages (skips an operation's earlier transactions).
+    commits_to_pass: u32,
 }
 
 impl CrashDev {
@@ -120,6 +123,7 @@ impl CrashDev {
             after_commit,
             armed: false,
             saw_commit: false,
+            commits_to_pass: 0,
         }
     }
 }
@@ -142,6 +146,10 @@ impl BlockDevice for CrashDev {
             let is_commit = lba == self.journal_lba
                 && src.len() >= 8
                 && u32::from_le_bytes([src[4], src[5], src[6], src[7]]) == JOURNAL_STATE_COMMITTED;
+            if is_commit && !self.saw_commit && self.commits_to_pass > 0 {
+                self.commits_to_pass -= 1;
+                return self.inner.write_block(lba, src);
+            }
             if !self.after_commit && is_commit {
                 self.saw_commit = true;
                 return Err(BlockError::Io);
@@ -747,6 +755,9 @@ fn crash_recovery_on_dir_cow_growth_leaves_fs_consistent() {
 
         let mut crash = CrashDev::new(inner, jlba, after_commit);
         crash.armed = true;
+        // `link` commits the link_count bump first (crash ordering, see
+        // Fs::link); the crash targets the second txn, the dir CoW grow.
+        crash.commits_to_pass = 1;
         {
             let mut fs = Fs::open(&mut crash).expect("open crash dev");
             // `dir_add_child` inside `link` must fail with Io during commit.
@@ -755,16 +766,22 @@ fn crash_recovery_on_dir_cow_growth_leaves_fs_consistent() {
         crash.armed = false;
 
         // Re-open replays any committed txn. Either pre-grow (56 entries) or
-        // post-grow (57 entries, note link_count bump happened after dir_add_child
-        // only when dir_add_child succeeded; if crash was after dir commit, dir
-        // rolled forward cleanly). Verify structural integrity of the directory!
+        // post-grow (57 entries; the dir commit rolled forward cleanly).
+        // Verify structural integrity of the directory!
         let mut fs = Fs::open(&mut crash.inner).expect("reopen after crash");
         let dir = fs.read_node(dir_id).expect("read dir after crash");
         if !after_commit {
-            // Crash before commit: pre-grow state intact (56 entries, 1 block, clean fsck).
+            // Crash before the dir commit: pre-grow state intact (56
+            // entries, 1 block). The bump committed and its rollback hit the
+            // same failing device, so f is one count high (a leak, never a
+            // dangling name): fsck flags exactly that and repair clears it.
             assert_eq!(dir.child_count, DIRENT_SLOTS_PER_BLOCK as u32);
             assert_eq!(fs.node_total_blocks(&dir).expect("blocks"), 1);
-            assert_clean(&fs.fsck(false).expect("fsck pre-commit crash"));
+            let f = fs.read_node(f_id).expect("read f");
+            assert_eq!(f.link_count, DIRENT_SLOTS_PER_BLOCK as u32 + 2);
+            assert_eq!(fs.fsck(false).expect("fsck pre-commit crash").link_count_mismatch, 1);
+            fs.fsck(true).expect("fsck repair");
+            assert_clean(&fs.fsck(false).expect("fsck after repair"));
         } else {
             // Crash after commit before apply: journal rolled forward dir grow (57 entries, 2 blocks).
             assert_eq!(dir.child_count, (DIRENT_SLOTS_PER_BLOCK + 1) as u32);

@@ -4,6 +4,7 @@
 #include "net/stack.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <thread>
 
@@ -239,7 +240,11 @@ void TestTimeoutRetryRebindAndStaleTraffic()
     EXPECT_TRUE(stack.Bind(driver.iface_index, &FakeDriver::Transmit, &driver, &first));
     driver.block.store(true, std::memory_order_release);
     std::thread pinned([&] { EXPECT_TRUE(stack.Transmit(first)); });
-    for (u32 tries = 0; tries < 100000 && driver.entered.load(std::memory_order_acquire) == 0; ++tries)
+    // Wait for the pinned thread to be inside Transmit. A yield-count bound
+    // (100000) ran out under ctest -j8 before the thread was even scheduled;
+    // the deadline only exists so a real hang fails instead of spinning.
+    const auto entered_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (driver.entered.load(std::memory_order_acquire) == 0 && std::chrono::steady_clock::now() < entered_deadline)
         std::this_thread::yield();
     EXPECT_EQ(driver.entered.load(std::memory_order_acquire), 1u);
     EXPECT_EQ(DriverOperationGatePinCount(&driver.operations), 1u);

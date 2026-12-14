@@ -7,6 +7,7 @@
 #include "syscall/syscall.h"
 #include "time/tick.h"
 #include "time/timekeeper.h"
+#include "util/datetime.h"
 
 namespace duetos::core
 {
@@ -15,36 +16,24 @@ namespace duetos::core
 // Windows FILETIME — 100-nanosecond ticks since 1601-01-01
 // 00:00:00 UTC. Pure arithmetic; no MSR / HPET reads.
 //
-// Algorithm: day-of-Gregorian computation by the classic "civil
-// from days" family. We compute days since 1970-01-01 (Unix
-// epoch), then add the fixed 1970→1601 offset (134 774 days =
-// 369 years × 365 + 89 leap days between 1601..1969) to land
-// at the Windows epoch.
+// Days since the FILETIME epoch come from the Julian day number
+// (util::JulianDayFromYmd, Fliegel & Van Flandern), which also
+// rejects a day past its month's length. Any date in SYSTEMTIME's
+// accepted 1601-9999 range converts exactly; anything else is
+// kFileTimeInvalid, never a clamped "nearest" date (deep-pass B29:
+// 1601-1969 used to map to 1970; B35: Feb 31 used to be Mar 3).
 u64 RtcToFileTime(const arch::RtcTime& t)
 {
-    auto is_leap = [](u32 y) { return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0); };
-    constexpr u32 kDaysBeforeMonth[12] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
-
-    // Defensive: a year before 1970 would underflow the day accumulator
-    // (since the loop runs zero times) and then the 1970→1601 add at
-    // the end would yield a wall-clock from before the Windows epoch,
-    // which the FILETIME format can't represent. Cap to the epoch so
-    // the result is a valid (if implausible) timestamp.
-    const u32 year = (t.year >= 1970) ? t.year : 1970;
-    const u32 year_capped = (year <= 9999) ? year : 9999;
-    u64 days = 0;
-    for (u32 y = 1970; y < year_capped; ++y)
-        days += is_leap(y) ? 366 : 365;
-    const u32 m = (t.month >= 1 && t.month <= 12) ? (t.month - 1) : 0;
-    days += kDaysBeforeMonth[m];
-    if (m >= 2 && is_leap(year_capped))
-        days += 1;
-    days += (t.day >= 1) ? (t.day - 1) : 0;
-
-    constexpr u64 k1970To1601Days = 134774;
-    const u64 total_days = days + k1970To1601Days;
-
-    const u64 seconds = total_days * 86400ULL + u64(t.hour) * 3600 + u64(t.minute) * 60 + u64(t.second);
+    constexpr u64 kJulianDay1601 = 2305814; // JDN of 1601-01-01, the FILETIME epoch
+    // GAP: years 10000-30827 (SYSTEMTIME's documented maximum) are
+    // rejected here and by DoFtToSt — revisit if a caller needs them.
+    if (t.year < 1601 || t.year > 9999 || t.hour > 23 || t.minute > 59 || t.second > 59)
+        return kFileTimeInvalid;
+    const u64 jdn = util::JulianDayFromYmd(static_cast<i32>(t.year), t.month, t.day);
+    if (jdn == util::kJulianDayInvalid || jdn < kJulianDay1601)
+        return kFileTimeInvalid;
+    const u64 days = jdn - kJulianDay1601;
+    const u64 seconds = days * 86400ULL + u64(t.hour) * 3600 + u64(t.minute) * 60 + u64(t.second);
     return seconds * 10'000'000ULL;
 }
 
@@ -166,14 +155,15 @@ void DoStToFt(arch::TrapFrame* frame)
         return;
     }
     // Per MSDN SYSTEMTIME: year [1601, 30827], month [1,12], day [1,31],
-    // hour [0,23], minute/second [0,59], milliseconds [0,999]. RtcToFileTime
-    // caps year at 9999 internally; reject anything outside the documented
-    // input range so a malformed st survives only the validation path,
-    // never the FILETIME-arithmetic path.
+    // hour [0,23], minute/second [0,59], milliseconds [0,999]. These u16
+    // range checks guard the u8 narrowing below; RtcToFileTime then
+    // rejects a day past its month's length (and years past 9999).
     if (st.year < 1601 || st.year > 9999 || st.month == 0 || st.month > 12 || st.day == 0 || st.day > 31 ||
         st.hour > 23 || st.minute > 59 || st.second > 59 || st.milliseconds > 999)
     {
-        KLOG_WARN_V("syscall/time", "DoStToFt: SYSTEMTIME out of range, year", st.year);
+        // A malformed SYSTEMTIME is a normal API failure (FALSE to the caller),
+        // not a kernel fault: DEBUG, so a probing app cannot flood the log.
+        KLOG_DEBUG_V("syscall/time", "DoStToFt: SYSTEMTIME out of range, year", st.year);
         frame->rax = static_cast<u64>(-1);
         return;
     }
@@ -184,7 +174,14 @@ void DoStToFt(arch::TrapFrame* frame)
     t.hour = u8(st.hour);
     t.minute = u8(st.minute);
     t.second = u8(st.second);
-    const u64 ft = RtcToFileTime(t) + u64(st.milliseconds) * 10'000ULL;
+    const u64 date_ft = RtcToFileTime(t);
+    if (date_ft == kFileTimeInvalid)
+    {
+        KLOG_DEBUG_V("syscall/time", "DoStToFt: SYSTEMTIME day past its month's length, day", st.day);
+        frame->rax = static_cast<u64>(-1);
+        return;
+    }
+    const u64 ft = date_ft + u64(st.milliseconds) * 10'000ULL;
     if (!mm::CopyToUser(reinterpret_cast<void*>(frame->rsi), &ft, sizeof(ft)))
     {
         KLOG_WARN_V("syscall/time", "DoStToFt: CopyToUser failed for FILETIME out", frame->rsi);
@@ -232,6 +229,14 @@ void DoFtToSt(arch::TrapFrame* frame)
         ++year;
         if (year > 9999)
             break;
+    }
+    if (year > 9999)
+    {
+        // Past the 1601-9999 range DoStToFt accepts: fail instead of handing
+        // back a SYSTEMTIME whose day field is the unconsumed day count.
+        KLOG_DEBUG_V("syscall/time", "DoFtToSt: FILETIME past year 9999, ticks", ft);
+        frame->rax = static_cast<u64>(-1);
+        return;
     }
     static const u32 kDaysInMonthCommon[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
     u32 month = 1;

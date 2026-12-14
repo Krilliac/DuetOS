@@ -687,8 +687,12 @@ PowerSuspendDispatchResult PowerSuspendSystem(u32 s0ix_idle_budget_ms, u32 s0ix_
         res.succeeded = (res.s0ix_outcome == S0ixOutcome::Resumed);
         return res;
     }
+    // Neither mode is available. Run the S3 path anyway: its gate is the
+    // one source of the precise refusal (a veto, no \_S3 package, or no
+    // FACS waking vector), logs it, and prints the veto report. It cannot
+    // proceed past the gate, because mode S3 is exactly "\_S3 and FACS".
     res.used_s0ix = false;
-    res.s3_outcome = SuspendOutcome::NoAcpiSleepState;
+    res.s3_outcome = PowerSuspendToRam();
     res.s0ix_outcome = S0ixOutcome::Unsupported;
     res.succeeded = false;
     return res;
@@ -811,6 +815,14 @@ void PowerSuspendSelfTest(bool run_live_cycle)
     }
 
     arch::SerialWrite("[suspend-selftest] PASS (outcome names distinct, veto binding)\n");
+
+#if !defined(DUETOS_HOST_TEST)
+    // The S0ix state machine, LPS0 codecs and deep-idle wake attribution
+    // are pure (no MWAIT, no AML), so they run here on every boot. Host
+    // tests call S0ixSelfTest directly; not every host target links
+    // s0ix_state.cpp.
+    S0ixSelfTest();
+#endif
 
     if (!run_live_cycle)
         return;

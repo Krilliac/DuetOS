@@ -16,27 +16,36 @@ to this repository can sign packages the in-tree kernel will
 accept. **This is intentional for dev builds; it is fatal for
 production.**
 
-A production deployment MUST replace this key with one whose
-private half is held offline (HSM, signing CI, etc.). The
-mechanism is:
+A production deployment MUST supply its own key whose private half
+is held offline (HSM, signing CI, etc.). The mechanism is:
 
 1. Generate a fresh RSA-2048 keypair offline.
-2. Export the public-key modulus / exponent as big-endian byte
-   arrays.
-3. Either (a) replace `kFwTrustRootModulusBE` + `kFwTrustRootExponentBE`
-   directly in `kernel/loader/firmware_package_trust.h`, or
-   (b) point CMake at an alternate trust-root header via
-   `-DDUETOS_FW_TRUST_ROOT_HEADER=path/to/alt-trust.h` (planned —
-   not yet wired).
-4. Re-bake the test fixture with `python3 tools/build/fw-sign.py
-   --emit-test-fixture --key /path/to/prod-key > \
-   kernel/loader/firmware_package_test_vectors.h` so the in-tree
-   self-test still verifies against the new key.
+2. Write a header with the PUBLIC key only, defining
+   `duetos::core::kFwProductionTrustRoot` (pubkey id != 1; contract
+   in `kernel/loader/firmware_package_trust.h`).
+3. Configure with `-DDUETOS_FW_TRUST_ROOT_HEADER=/abs/path/prod_root.h`
+   (root `CMakeLists.txt`). The header is included into every TU that
+   includes `firmware_package_trust.h`.
+4. Sign with `--key <prod private key> --pubkey-id <its id>`
+   (`fw-sign.py` for firmware, `priv-origin-sign.py` for the
+   privileged-origin policy).
 
-The dev key in this directory is the *only* trust root recognized
-by the upstream kernel today. Production builds should set
-`DUETOS_FW_REQUIRE_SIGNATURE=1` so unsigned packages are refused
-at parse time.
+What trusts what:
+
+- **Firmware packages:** the dev root in Debug builds only, plus the
+  production root when one is supplied. Outside Debug the dev root is
+  never trusted, and `DUETOS_FW_REQUIRE_SIGNATURE` (root CMake option,
+  default ON unless Debug) refuses unsigned packages, so a release build
+  without a production root refuses every firmware package.
+- **Privileged-origin policies (DP-22):** exactly one root per build.
+  Debug kernels: the dev key. Release kernels: the production root, or
+  none at all without `DUETOS_FW_TRUST_ROOT_HEADER`, so a release
+  kernel never accepts a dev-signed policy
+  (`kernel/web/priv_origin_policy_trust.h`).
+
+Production roots must have a modulus of exactly 2048, 3072 or 4096 bits
+(top bit set, odd) and an odd exponent >= 65537 (the build refuses
+anything else).
 
 ## Regenerating the dev keypair
 

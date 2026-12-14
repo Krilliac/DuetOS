@@ -141,6 +141,17 @@ void ReleaseFailedRing(mm::PhysAddr ring_phys)
 #endif
 }
 
+// A Configure Endpoint whose completion never arrived may still have
+// been accepted: the controller can then own an endpoint context that
+// points at `ring_phys` and fetch TRBs from it at any time. Freeing the
+// page would hand the controller a recycled frame, so it is leaked on
+// purpose (one page per timed-out configure).
+void KeepRingAfterTimedOutConfigure(mm::PhysAddr ring_phys)
+{
+    KLOG_WARN_V("drivers/usb/xhci", "Configure Endpoint timed out — transfer ring kept (controller may own it)",
+                static_cast<u64>(ring_phys));
+}
+
 } // namespace
 
 namespace internal
@@ -233,19 +244,28 @@ HidRecoverFn g_hid_recover_fn = nullptr;
 // Enqueue one Normal TRB on ONE HID endpoint's transfer ring. The
 // controller reads `len` bytes into the buffer at `buf_phys`; we set
 // IOC so the completion lands as a Transfer Event the poll task can
-// match against that endpoint's outstanding TRB.
+// match against that endpoint's outstanding TRB. Callers ring the
+// doorbell after this returns.
 u64 HidEnqueueNormalTrb(HidEndpoint* ep, u64 buf_phys, u32 len)
 {
     if (ep == nullptr || ep->ring == nullptr)
         return 0;
-    return EnqueueRingTrb(ep->ring, ep->ring_phys, ep->ring_slots, ep->ring_idx, ep->ring_cycle, kTrbTypeNormal,
-                          u32(buf_phys), u32(buf_phys >> 32), len, kTrbCtlIoc);
+    const u64 trb_phys = EnqueueRingTrb(ep->ring, ep->ring_phys, ep->ring_slots, ep->ring_idx, ep->ring_cycle,
+                                        kTrbTypeNormal, u32(buf_phys), u32(buf_phys >> 32), len, kTrbCtlIoc);
+    // Reused ring slot: drop an orphan completion parked at this address
+    // so the poll task's side-cache recovery can't take it for this TRB.
+    if (trb_phys != 0)
+        (void)TrbEventCacheTake(trb_phys, nullptr, nullptr, nullptr);
+    return trb_phys;
 }
 
 } // namespace internal
 
-bool XhciControlIn(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, void* buf, u16 len)
+bool XhciControlInActual(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, void* buf, u16 len,
+                         u16* out_actual)
 {
+    if (out_actual != nullptr)
+        *out_actual = 0;
     if ((bmRequestType & 0x80) == 0 || len > mm::kPageSize)
     {
         KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ControlIn: bad direction or oversize, len",
@@ -276,7 +296,8 @@ bool XhciControlIn(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wI
     {
         return false;
     }
-    if (!DoControlIn(rt, dev, bmRequestType, bRequest, wValue, wIndex, len, "user-control-IN"))
+    u16 actual = 0;
+    if (!DoControlInActual(rt, dev, bmRequestType, bRequest, wValue, wIndex, len, "user-control-IN", &actual))
     {
         KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ControlIn: DoControlIn failed; slot",
                      static_cast<u64>(slot_id));
@@ -284,11 +305,22 @@ bool XhciControlIn(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wI
     }
     if (buf != nullptr && len > 0)
     {
+        // Only the bytes the device sent are valid; the rest of the
+        // scratch page still holds the previous transfer's data.
         auto* dst = static_cast<u8*>(buf);
-        for (u16 i = 0; i < len; ++i)
+        for (u16 i = 0; i < actual; ++i)
             dst[i] = dev->scratch_virt[i];
+        for (u16 i = actual; i < len; ++i)
+            dst[i] = 0;
     }
+    if (out_actual != nullptr)
+        *out_actual = actual;
     return true;
+}
+
+bool XhciControlIn(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, void* buf, u16 len)
+{
+    return XhciControlInActual(slot_id, bmRequestType, bRequest, wValue, wIndex, buf, len, nullptr);
 }
 
 bool XhciControlOut(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, const void* buf, u16 len)
@@ -388,7 +420,7 @@ bool XhciConfigureBulkEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet)
     u8 sl = 0;
     if (!WaitCmdCompletion(rt, cmd_phys, &cc, &sl))
     {
-        ReleaseFailedRing(ring_phys);
+        KeepRingAfterTimedOutConfigure(ring_phys);
         KLOG_ERROR_A(::duetos::core::LogArea::USB, "drivers/usb/xhci",
                      "ConfigureBulkEndpoint: WaitCmdCompletion timed out");
         return false;
@@ -440,6 +472,20 @@ bool XhciConfigureBulkEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet)
     return true;
 }
 
+u64 XhciDeviceToken(u8 slot_id)
+{
+    if (slot_id == 0)
+        return 0;
+    for (u32 i = 0; i < kMaxDevicesTotal; ++i)
+    {
+        const DeviceState& d = g_devices[i];
+        if (!d.in_use || XhciIsDeviceGone(d) || d.slot_id != slot_id)
+            continue;
+        return XhciMakeDeviceToken(i, AtomicLoadAcquireU32(&d.device_gen));
+    }
+    return 0;
+}
+
 u64 XhciBulkSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
 {
     if (len == 0 || len > kMaxNormalTrbLen || buf_phys == 0)
@@ -471,6 +517,9 @@ u64 XhciBulkSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
                                   u32(buf_phys >> 32), len & kMaxNormalTrbLen, kTrbCtlIoc);
         if (trb_phys != 0)
         {
+            // Reused ring slot: drop an orphan completion a timed-out
+            // earlier transfer left at this address in the side cache.
+            (void)TrbEventCacheTake(trb_phys, nullptr, nullptr, nullptr);
             StoreFence();
             RingDoorbell(rt, slot_id, dev->bulk_in_dci);
         }
@@ -485,6 +534,9 @@ u64 XhciBulkSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
                                   u32(buf_phys >> 32), len & kMaxNormalTrbLen, kTrbCtlIoc);
         if (trb_phys != 0)
         {
+            // Reused ring slot: drop an orphan completion a timed-out
+            // earlier transfer left at this address in the side cache.
+            (void)TrbEventCacheTake(trb_phys, nullptr, nullptr, nullptr);
             StoreFence();
             RingDoorbell(rt, slot_id, dev->bulk_out_dci);
         }
@@ -539,7 +591,10 @@ bool XhciBulkPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 time
         if (timeout_ticks != 0)
             duetos::sched::SchedSleepTicks(1);
     }
-    KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "BulkPoll: timeout, timeout_us", timeout_us);
+    // A timeout is a normal outcome (USB-net RX polls an idle bulk-IN
+    // endpoint every few ms); the caller's return-value handling is the
+    // notification channel, so this stays at DEBUG.
+    KLOG_DEBUG_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "BulkPoll: timeout, timeout_us", timeout_us);
     core::CleanroomTraceRecord("xhci", "bulk-timeout", trb_phys, timeout_us, 0);
     return false;
 }
@@ -608,7 +663,7 @@ bool XhciConfigureInterruptInEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet, u8
     u8 sl = 0;
     if (!WaitCmdCompletion(rt, cmd_phys, &cc, &sl))
     {
-        ReleaseFailedRing(ring_phys);
+        KeepRingAfterTimedOutConfigure(ring_phys);
         KLOG_ERROR_A(::duetos::core::LogArea::USB, "drivers/usb/xhci",
                      "ConfigureInterruptIn: WaitCmdCompletion timeout");
         return false;
@@ -664,6 +719,9 @@ u64 XhciInterruptInSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
                                         u32(buf_phys >> 32), len & kMaxNormalTrbLen, kTrbCtlIoc);
     if (trb_phys != 0)
     {
+        // Reused ring slot: drop an orphan completion a timed-out
+        // earlier transfer left at this address in the side cache.
+        (void)TrbEventCacheTake(trb_phys, nullptr, nullptr, nullptr);
         StoreFence();
         RingDoorbell(rt, slot_id, dev->evt_in_dci);
     }
@@ -803,7 +861,8 @@ bool XhciConfigureInterruptOutEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet, u
     u8 sl = 0;
     if (!WaitCmdCompletion(rt, cmd_phys, &cc, &sl))
     {
-        ReleaseFailedRing(ring_phys);
+        // No TRB references buf_phys yet, so only the ring must stay.
+        KeepRingAfterTimedOutConfigure(ring_phys);
         ReleaseFailedRing(buf_phys);
         KLOG_ERROR_A(::duetos::core::LogArea::USB, "drivers/usb/xhci",
                      "ConfigureInterruptOut: WaitCmdCompletion timeout");
@@ -864,6 +923,9 @@ u64 XhciInterruptOutSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
                                         u32(buf_phys >> 32), len & kMaxNormalTrbLen, kTrbCtlIoc);
     if (trb_phys != 0)
     {
+        // Reused ring slot: drop an orphan completion a timed-out
+        // earlier transfer left at this address in the side cache.
+        (void)TrbEventCacheTake(trb_phys, nullptr, nullptr, nullptr);
         StoreFence();
         RingDoorbell(rt, slot_id, dev->int_out_dci);
     }

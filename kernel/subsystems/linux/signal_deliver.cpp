@@ -18,6 +18,7 @@
 
 #include "arch/x86_64/fpu.h"
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/user_rflags.h"
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "sched/sched.h"
@@ -34,50 +35,12 @@ i64 LinuxSignalDeliverInfo(core::Process* target, const core::LinuxSigInfo& info
 // Defined in syscall_timer.cpp (declared in syscall_internal.h): raise every
 // due interval / POSIX timer of `p` (exit-to-user and interruptible waits).
 void LinuxAlarmCheckAndRaise(core::Process* p);
+// Defined in syscall_sig.cpp (declared in syscall_internal.h): the signal's
+// default action terminates the process.
+bool LinuxSignalIsFatalDefault(u32 signum);
 
 namespace
 {
-
-// One claimed signal instance: where it came from (thread set or process
-// bitmap) and the queued siginfo, if any. Rollback must put back exactly
-// what was claimed.
-struct ClaimedSignal
-{
-    u32 sig = 0;
-    u64 thread_tid = 0; // != 0: claimed from that thread's private set
-    bool has_info = false;
-    bool rearm = false; // process-wide: another queued instance remains
-    ::duetos::core::LinuxSigInfo info{};
-};
-
-// Re-publish a claimed instance after a failed delivery. Called with no
-// spinlock held (wakes signalfd readers).
-void UnclaimSignal(::duetos::core::Process* p, const ClaimedSignal& claimed)
-{
-    ::duetos::core::ProcessLinuxSignalUnclaim(p, claimed.thread_tid, claimed.sig,
-                                              claimed.has_info ? &claimed.info : nullptr);
-}
-
-// Build the user-visible siginfo for a claimed instance. Queued info
-// carries the sender (SI_USER/SI_QUEUE/SI_TKILL/SI_TIMER/CLD_*); a bare
-// bitmap publication (kernel-internal raise, or a queue-full NoInfo send)
-// reports SI_KERNEL with no sender rather than inventing one.
-void FillClaimedSiginfo(::duetos::core::Process* p, ClaimedSignal& claimed, LinuxSiginfoT* out)
-{
-    if (!claimed.has_info)
-    {
-        LinuxFillSiginfo(out, claimed.sig, 0, kLinuxSiKernel, 0, 0u, 0ULL);
-        return;
-    }
-    ::duetos::core::LinuxSigInfo& info = claimed.info;
-    if (info.code == ::duetos::core::kLinuxSiTimerCode && info.status != kLinuxTimerOverrunResolved)
-    {
-        info.uid = LinuxTimerSignalDequeued(p, info.pid);
-        info.status = kLinuxTimerOverrunResolved;
-    }
-    LinuxFillQueuedSiginfo(out, claimed.sig, info.errno_value, info.code, info.pid, info.uid, info.status, info.value,
-                           info.uid);
-}
 
 // Magic sentinel — 'DUETOSSF' as a u64 (little-endian: F S S O T E U D)
 constexpr u64 kSignalFrameMagic = 0x4653534F54455544ULL;
@@ -229,18 +192,26 @@ void FpuLoadInitState(bool xsave, u64 mask)
     ::FpuRestoreXState(init_image, xsave ? mask : 0);
 }
 
-// Pick the lowest-numbered pending signal that's caught + unmasked.
-// Returns 0 if none. Skips SIGKILL / SIGSTOP (the kernel handles
-// those via LinuxSignalDeliver's default-action path; they never
-// reach a user handler). Caller holds g_signal_deliver_lock; any
+// Pick the lowest-numbered pending, unmasked signal the return path acts on:
+// one with a user handler, or one left at SIG_DFL whose default action is
+// fatal (`fatal_out` = true). The send path applies a fatal default at once
+// unless the signal is blocked, so a fatal one found here was blocked when it
+// was sent and has since been unblocked (sigprocmask, sigreturn, the end of
+// sigsuspend), or was raised straight into the pending set (an interval
+// timer's SIGALRM / SIGVTALRM / SIGPROF); its default action applies now, as
+// Linux does when the signal is dequeued. Returns 0 if none. SIGKILL / SIGSTOP are skipped (the kernel
+// handles those via LinuxSignalDeliver's default-action path; they never
+// reach a user handler): LinuxClassifyUnblockedSignal, the same rule
+// LinuxWaitInterrupted applies. Caller holds g_signal_deliver_lock; any
 // signal dropped for lacking both SA_RESTORER and vDSO is recorded in
 // `dropped_no_restorer_mask` so serial logging runs after unlock.
 // The candidate set is the process bitmap plus the calling thread's private
 // set (thread-directed signals); `tid` names that thread.
 // `rearm_mask` collects process-wide signals whose dropped instance left
 // another queued instance behind; the caller re-publishes them after unlock.
-u32 PickEligible(::duetos::core::Process* p, u64 tid, u64& dropped_no_restorer_mask, u64& rearm_mask)
+u32 PickEligible(::duetos::core::Process* p, u64 tid, u64& dropped_no_restorer_mask, u64& rearm_mask, bool& fatal_out)
 {
+    fatal_out = false;
     const u64 thread_pending = ::duetos::core::ProcessLinuxThreadSignalPendingSnapshot(p, tid);
     const u64 pending = ::duetos::core::ProcessLinuxSignalPendingSnapshot(p) | thread_pending;
     const u64 deliverable = pending & ~p->linux_signal_mask;
@@ -251,11 +222,16 @@ u32 PickEligible(::duetos::core::Process* p, u64 tid, u64& dropped_no_restorer_m
         const u64 bit = ::duetos::core::ProcessLinuxSignalBit(sig);
         if ((deliverable & bit) == 0)
             continue;
-        if (sig == kSIGKILL || sig == kSIGSTOP)
-            continue;
         const auto& slot = p->linux_sigactions[sig];
-        if (slot.handler_va == kSigDfl || slot.handler_va == kSigIgn)
+        const LinuxUnblockedSignalAction action =
+            LinuxClassifyUnblockedSignal(sig, slot.handler_va, LinuxSignalIsFatalDefault(sig));
+        if (action == LinuxUnblockedSignalAction::Keep)
             continue;
+        if (action == LinuxUnblockedSignalAction::Terminate)
+        {
+            fatal_out = true;
+            return sig;
+        }
         if ((slot.flags & kSaRestorer) == 0 || slot.restorer_va == 0)
         {
             // No SA_RESTORER from the sigaction call. Fall back
@@ -271,16 +247,10 @@ u32 PickEligible(::duetos::core::Process* p, u64 tid, u64& dropped_no_restorer_m
                 // may re-publish the same coalesced signal after this claim;
                 // no read/modify/write store is allowed to erase it. The
                 // dropped instance's queued info goes with it.
-                if ((thread_pending & bit) != 0)
+                LinuxClaimedSignal dropped{};
+                if (LinuxClaimSignal(p, tid, bit, &dropped))
                 {
-                    if (::duetos::core::ProcessLinuxThreadSignalClaim(p, tid, sig, nullptr, nullptr))
-                        dropped_no_restorer_mask |= bit;
-                }
-                else if (::duetos::core::ProcessLinuxSignalClaimPending(p, sig))
-                {
-                    bool rearm = false;
-                    (void)::duetos::core::ProcessLinuxSignalTakeInfo(p, sig, nullptr, &rearm);
-                    if (rearm)
+                    if (dropped.rearm)
                         rearm_mask |= bit;
                     dropped_no_restorer_mask |= bit;
                 }
@@ -295,6 +265,69 @@ u32 PickEligible(::duetos::core::Process* p, u64 tid, u64& dropped_no_restorer_m
 }
 
 } // namespace
+
+bool LinuxClaimSignal(::duetos::core::Process* p, u64 tid, u64 set, LinuxClaimedSignal* out)
+{
+    const u64 thread_pending = ::duetos::core::ProcessLinuxThreadSignalPendingSnapshot(p, tid) & set;
+    for (u32 sig = 1; thread_pending != 0 && sig < ::duetos::core::Process::kLinuxSignalCount; ++sig)
+    {
+        if ((thread_pending & ::duetos::core::ProcessLinuxSignalBit(sig)) == 0)
+            continue;
+        LinuxClaimedSignal c{};
+        if (::duetos::core::ProcessLinuxThreadSignalClaim(p, tid, sig, &c.info, &c.has_info))
+        {
+            c.sig = sig;
+            c.thread_tid = tid;
+            *out = c;
+            return true;
+        }
+    }
+    const u64 shared_pending = ::duetos::core::ProcessLinuxSignalPendingSnapshot(p) & set;
+    for (u32 sig = 1; shared_pending != 0 && sig < ::duetos::core::Process::kLinuxSignalCount; ++sig)
+    {
+        // Claim the exact coalesced bit: a producer on another CPU may
+        // re-publish it concurrently, and compare/exchange never erases that
+        // publication through a stale load/store pair.
+        if ((shared_pending & ::duetos::core::ProcessLinuxSignalBit(sig)) == 0 ||
+            !::duetos::core::ProcessLinuxSignalClaimPending(p, sig))
+            continue;
+        LinuxClaimedSignal c{};
+        c.sig = sig;
+        c.has_info = ::duetos::core::ProcessLinuxSignalTakeInfo(p, sig, &c.info, &c.rearm);
+        *out = c;
+        return true;
+    }
+    return false;
+}
+
+void LinuxUnclaimSignal(::duetos::core::Process* p, const LinuxClaimedSignal& claimed)
+{
+    ::duetos::core::ProcessLinuxSignalUnclaim(p, claimed.thread_tid, claimed.sig,
+                                              claimed.has_info ? &claimed.info : nullptr);
+}
+
+void LinuxResolveClaimedTimer(::duetos::core::Process* p, LinuxClaimedSignal& claimed)
+{
+    ::duetos::core::LinuxSigInfo& info = claimed.info;
+    if (!claimed.has_info || info.code != ::duetos::core::kLinuxSiTimerCode ||
+        info.status == kLinuxTimerOverrunResolved)
+        return;
+    info.uid = LinuxTimerSignalDequeued(p, info.pid);
+    info.status = kLinuxTimerOverrunResolved;
+}
+
+void LinuxFillClaimedSiginfo(::duetos::core::Process* p, LinuxClaimedSignal& claimed, LinuxSiginfoT* out)
+{
+    if (!claimed.has_info)
+    {
+        LinuxFillSiginfo(out, claimed.sig, 0, kLinuxSiKernel, 0, 0u, 0ULL);
+        return;
+    }
+    LinuxResolveClaimedTimer(p, claimed);
+    const ::duetos::core::LinuxSigInfo& info = claimed.info;
+    LinuxFillQueuedSiginfo(out, claimed.sig, info.errno_value, info.code, info.pid, info.uid, info.status, info.value,
+                           info.uid);
+}
 
 bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
 {
@@ -317,7 +350,8 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
     u64 prev_mask = 0;
     u64 dropped_no_restorer_mask = 0;
     u64 rearm_mask = 0;
-    ClaimedSignal claimed{};
+    bool fatal = false;
+    LinuxClaimedSignal claimed{};
     LinuxStackT alt_stack = LinuxAltStackDisabled();
     const u64 tid = ::duetos::sched::CurrentTaskId();
     constexpr u64 kUnblockable =
@@ -325,26 +359,19 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
     const ::duetos::sync::IrqFlags select_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
     for (;;)
     {
-        sig = PickEligible(p, tid, dropped_no_restorer_mask, rearm_mask);
+        sig = PickEligible(p, tid, dropped_no_restorer_mask, rearm_mask, fatal);
         if (sig == 0)
             break;
         // Selection and consumption are separate because signalfd can claim
         // the same coalesced bit on another CPU. Only the successful atomic
-        // claimant may construct a handler frame. The calling thread's
-        // private set is taken first (Linux dequeue_signal order).
-        if (::duetos::core::ProcessLinuxThreadSignalClaim(p, tid, sig, &claimed.info, &claimed.has_info))
-        {
-            claimed.thread_tid = tid;
+        // claimant may construct a handler frame (or apply the default
+        // action). The calling thread's private set is taken first (Linux
+        // dequeue_signal order).
+        if (LinuxClaimSignal(p, tid, ::duetos::core::ProcessLinuxSignalBit(sig), &claimed))
             break;
-        }
-        if (::duetos::core::ProcessLinuxSignalClaimPending(p, sig))
-        {
-            claimed.has_info = ::duetos::core::ProcessLinuxSignalTakeInfo(p, sig, &claimed.info, &claimed.rearm);
-            break;
-        }
     }
     claimed.sig = sig;
-    if (sig != 0)
+    if (sig != 0 && !fatal)
     {
         const auto& sa = p->linux_sigactions[sig];
         handler_va = sa.handler_va;
@@ -398,6 +425,16 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
     }
     if (sig == 0)
         return false;
+    if (fatal)
+    {
+        // Default action of a signal that was blocked when it was sent:
+        // terminate the whole thread group. The status is published before
+        // the kill so the final reap reports was_signaled / exit_signal;
+        // write-once, so a racing exit_group or fatal signal keeps its own.
+        (void)::duetos::core::ProcessLinuxPublishGroupExit(p, true, static_cast<u8>(sig & 0x7F), 0);
+        (void)::duetos::sched::SchedKillByProcess(p);
+        return false;
+    }
 
     // Defense in depth: refuse non-canonical or kernel-half handler/restorer
     // addresses even if a sigaction slot was somehow populated without going
@@ -408,7 +445,7 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
         const ::duetos::sync::IrqFlags rollback_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
         p->linux_signal_mask = prev_mask;
         ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, rollback_flags);
-        UnclaimSignal(p, claimed);
+        LinuxUnclaimSignal(p, claimed);
         ::duetos::arch::SerialWrite("[linux/signal] non-canonical handler/restorer VA; deferring\n");
         return false;
     }
@@ -436,7 +473,7 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
         const ::duetos::sync::IrqFlags rollback_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
         p->linux_signal_mask = prev_mask;
         ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, rollback_flags);
-        UnclaimSignal(p, claimed);
+        LinuxUnclaimSignal(p, claimed);
         ::duetos::arch::SerialWrite("[linux/signal] xstate area exceeds signal staging buffer; deferring\n");
         return false;
     }
@@ -465,7 +502,7 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
         const ::duetos::sync::IrqFlags rollback_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
         p->linux_signal_mask = prev_mask;
         ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, rollback_flags);
-        UnclaimSignal(p, claimed);
+        LinuxUnclaimSignal(p, claimed);
         ::duetos::arch::SerialWrite("[linux/signal] invalid caller_rsp for signal frame; deferring\n");
         return false;
     }
@@ -522,7 +559,7 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
     };
     // Sender identity comes from the claimed instance's queued siginfo
     // (ProcessLinuxSignalSend); bare bitmap raises report SI_KERNEL.
-    FillClaimedSiginfo(p, claimed, &stage.siginfo);
+    LinuxFillClaimedSiginfo(p, claimed, &stage.siginfo);
     LinuxFillUcontext(&stage.ucontext, regs, layout.uc_stack, prev_mask, 0ULL);
     stage.ucontext.uc_mcontext.fpstate = layout.fpstate_va;
     stage.ucontext.uc_flags = kLinuxUcSigcontextSs | (fpu_xsave ? kLinuxUcFpXstate : 0ULL);
@@ -537,7 +574,7 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
         const ::duetos::sync::IrqFlags rollback_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
         p->linux_signal_mask = prev_mask;
         ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, rollback_flags);
-        UnclaimSignal(p, claimed);
+        LinuxUnclaimSignal(p, claimed);
         ::duetos::arch::SerialWrite("[linux/signal] CopyToUser frame failed; deferring\n");
         return false;
     }
@@ -547,7 +584,7 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
         const ::duetos::sync::IrqFlags rollback_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
         p->linux_signal_mask = prev_mask;
         ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, rollback_flags);
-        UnclaimSignal(p, claimed);
+        LinuxUnclaimSignal(p, claimed);
         ::duetos::arch::SerialWrite("[linux/signal] CopyToUser retaddr failed; deferring\n");
         return false;
     }
@@ -579,7 +616,7 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
     ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, push_flags);
     if (!pushed)
     {
-        UnclaimSignal(p, claimed);
+        LinuxUnclaimSignal(p, claimed);
         ::duetos::arch::SerialWrite("[linux/signal] nesting depth exhausted; deferring sig\n");
         return false;
     }
@@ -651,14 +688,10 @@ bool LinuxSignalForceFault(::duetos::arch::TrapFrame* frame, u32 signum, i32 si_
         }
     }
     // Default action (terminate + core) or no handler frame could be built.
-    // Keep a fatal signal already stamped by the delivery attempt (forced
-    // SIGSEGV on a bad signal stack).
-    if (!p->linux_was_signaled)
-    {
-        p->linux_was_signaled = true;
-        p->linux_exit_signal = static_cast<u8>(signum & 0x7F);
-        p->linux_exit_code = 0;
-    }
+    // The group status is write-once: a fatal signal already stamped by the
+    // delivery attempt (forced SIGSEGV on a bad signal stack) or a racing
+    // exit_group keeps its value.
+    (void)::duetos::core::ProcessLinuxPublishGroupExit(p, true, static_cast<u8>(signum & 0x7F), 0);
     return false;
 }
 
@@ -830,13 +863,14 @@ bool LinuxSignalRestoreFrame(::duetos::arch::TrapFrame* frame)
     // weaker version of this same concern.
     //
     // Keep only the flags a handler may legitimately have altered on behalf
-    // of the interrupted code — the arithmetic flags and DF — then force
-    // reserved bit 1 and IF on. Everything else is cleared, so IOPL, NT, AC,
-    // RF, VM and TF cannot be set from ring 3. execve sanitises the same
+    // of the interrupted code — the arithmetic flags, DF and (as Linux's
+    // FIX_EFLAGS does) RF — then force reserved bit 1 and IF on. Everything
+    // else is cleared, so IOPL, NT, AC, VM and TF cannot be set from ring 3.
+    // RF only skips an instruction breakpoint once. execve sanitises the same
     // register one directory over with a flat frame->rflags = 0x202.
-    constexpr u64 kUserFlagsMask = 0x0CD5u; // CF PF AF ZF SF DF OF
-    constexpr u64 kForcedFlags = 0x0202u;   // reserved bit 1 + IF
-    frame->rflags = (stage.saved_rflags & kUserFlagsMask) | kForcedFlags;
+    // The allow-list is shared with SYS_THREAD_SET_CONTEXT and the debugger
+    // register write (arch/x86_64/user_rflags.h).
+    frame->rflags = arch::SanitizeUserRflags(stage.saved_rflags);
     frame->rsp = stage.saved_rsp;
     // cs / ss intentionally not restored — they should already be
     // user selectors and re-loading user-controlled values into
@@ -1056,13 +1090,15 @@ bool LinuxWaitInterrupted(::duetos::core::Process* p)
     {
         if ((live & ::duetos::core::ProcessLinuxSignalBit(sig)) == 0)
             continue;
-        // Only a signal the return path will actually act on (a user handler)
-        // ends the wait. SIG_IGN is dropped, and a SIG_DFL bit that is still
-        // pending has no action here (fatal defaults are applied at send time
-        // by LinuxSignalDeliver), so counting it would turn every later wait
-        // into an -EINTR busy loop.
-        const u64 handler = p->linux_sigactions[sig].handler_va;
-        if (handler == kSigIgn || handler == kSigDfl)
+        // Only a signal the return path will actually act on ends the wait
+        // (the rule PickEligible applies): a user handler, or a fatal default
+        // whose signal was blocked when sent and is now unblocked
+        // (LinuxSignalCheckAndDeliver terminates). A SIG_IGN or non-fatal
+        // SIG_DFL bit that stays pending has no action, so counting it would
+        // turn every later wait into an -EINTR busy loop; a pending SIGKILL
+        // cancels the wait through SchedKillByProcess instead.
+        if (LinuxClassifyUnblockedSignal(sig, p->linux_sigactions[sig].handler_va, LinuxSignalIsFatalDefault(sig)) ==
+            LinuxUnblockedSignalAction::Keep)
             continue;
         interrupt = true;
         break;
@@ -1073,6 +1109,12 @@ bool LinuxWaitInterrupted(::duetos::core::Process* p)
 
 LinuxWaitResult LinuxInterruptibleWait(::duetos::core::Process* p, u64 deadline_tick)
 {
+    return LinuxInterruptibleWaitUntil(p, deadline_tick, nullptr, nullptr);
+}
+
+LinuxWaitResult LinuxInterruptibleWaitUntil(::duetos::core::Process* p, u64 deadline_tick, bool (*ready)(void*),
+                                            void* ctx)
+{
     // Fallback re-check period when nothing else bounds a step (a CPU timer
     // of a sibling thread is raised by that thread, which wakes this queue).
     constexpr u64 kMaxStepTicks = 100;
@@ -1081,6 +1123,8 @@ LinuxWaitResult LinuxInterruptibleWait(::duetos::core::Process* p, u64 deadline_
         // Snapshot BEFORE the predicate: a publication after the check moves
         // the sequence and the block below returns at once.
         const u64 observed = ::duetos::core::ProcessLinuxSignalEventSequenceSnapshot(p);
+        if (ready != nullptr && ready(ctx))
+            return LinuxWaitResult::Ready;
         if (LinuxWaitInterrupted(p))
             return LinuxWaitResult::Interrupted;
         const u64 step = LinuxWaitClampTicks(p, deadline_tick, kMaxStepTicks);

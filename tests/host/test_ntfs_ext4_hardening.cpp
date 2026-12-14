@@ -985,11 +985,13 @@ void TestExt4ClassicIndirectUnwrittenCyclicHtreeAndSymlinks()
             unwr_zero = false;
     EXPECT(unwr_zero, "unwritten extent must zero-fill instead of leaking stale disk bytes");
 
-    // Cyclic extent tree MUST terminate safely (treated as unmapped/zeroes, no spin!)
+    // Cyclic extent tree MUST terminate safely (no spin!) and surface the
+    // corruption as a read error - a corrupt map is not a hole to zero-fill.
     InodeInfo ino5{};
     EXPECT(Ext4ReadInode(*v, 5, &ino5), "read cyclic-extent inode 5");
     std::memset(rbuf, 0xEE, 64);
-    EXPECT(Ext4ReadFile(*v, ino5, 0, rbuf, 64, &got) && got == 64, "cyclic extent tree terminates cleanly");
+    got = 77;
+    EXPECT(!Ext4ReadFile(*v, ino5, 0, rbuf, 64, &got) && got == 0, "cyclic extent tree terminates with an error");
 
     // Fast + slow symlinks
     InodeInfo ino6{};

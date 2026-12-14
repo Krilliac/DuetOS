@@ -118,7 +118,7 @@ def emit_file(lines: list[str], staging: Path, rel: Path) -> tuple[str, str]:
     lines.append("};")
     lines.append("")
     node_sym = f"{sym}_node"
-    lines.append(f"inline constinit RamfsNode {node_sym} = {{")
+    lines.append(f"inline constexpr RamfsNode {node_sym} = {{")
     lines.append(f"    .name = {cxx_string(rel.name)},")
     lines.append("    .type = RamfsNodeType::kFile,")
     lines.append("    .children = nullptr,")
@@ -152,7 +152,7 @@ def emit_dir(lines: list[str], staging: Path, node: DirNode, rel_prefix: str) ->
     lines.append("    nullptr,")
     lines.append("};")
     lines.append("")
-    lines.append(f"inline constinit RamfsNode {node_sym} = {{")
+    lines.append(f"inline constexpr RamfsNode {node_sym} = {{")
     lines.append(f"    .name = {cxx_string(node.name)},")
     lines.append("    .type = RamfsNodeType::kDir,")
     lines.append(f"    .children = {child_sym},")

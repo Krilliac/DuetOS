@@ -295,6 +295,30 @@ D2dTargetSlot* LookupOwnedSlotLocked(u64 handle, u64 owner_pid) noexcept
     return &slot;
 }
 
+// Would one more target of `pixel_count` pixels keep `owner_pid` within its
+// share of the pool (kMaxD2dTargetsPerOwner slots, kMaxD2dPixelsPerOwner
+// pixels)? Caller holds g_d2d_target_mutex; O(kMaxD2dSyscallTargets) scan.
+// GAP: the pool is still global, so several cooperating processes can fill it
+// together; per-owner halves only stop one process starving the rest --
+// revisit if D2D targets move to per-process charged memory.
+bool OwnerQuotaFitsLocked(u64 owner_pid, u32 pixel_count) noexcept
+{
+    u32 owner_targets = 0u;
+    u32 owner_pixels = 0u;
+    for (u32 i = 0u; i < kMaxD2dSyscallTargets; ++i)
+    {
+        if (g_target_slots[i].active && g_target_slots[i].owner_pid == owner_pid)
+        {
+            ++owner_targets;
+            owner_pixels += g_target_slots[i].slab_count;
+        }
+    }
+    // The `pixel_count <= kMaxD2dPixelsPerOwner` term short-circuits first,
+    // so the subtraction cannot wrap.
+    return owner_targets < kMaxD2dTargetsPerOwner && pixel_count <= kMaxD2dPixelsPerOwner &&
+           owner_pixels <= kMaxD2dPixelsPerOwner - pixel_count;
+}
+
 bool FindSlabOffsetLocked(u32 pixel_count, u32* out_offset) noexcept
 {
     if (pixel_count == 0u || pixel_count > kD2dSyscallPixelSlabPixels || out_offset == nullptr)
@@ -471,6 +495,12 @@ D2D_SYSCALL_NOINLINE i64 HandleCreateTarget(u64 owner_pid, u64 req_ptr, u64 req_
     {
         D2dLockGuard target_guard(g_d2d_target_mutex);
 
+        const u32 pixel_count = req.width * req.height;
+        if (!OwnerQuotaFitsLocked(owner_pid, pixel_count))
+        {
+            return kD2dSyscallErrNoSpace;
+        }
+
         u32 free_idx = kMaxD2dSyscallTargets;
         for (u32 i = 0u; i < kMaxD2dSyscallTargets; ++i)
         {
@@ -485,7 +515,6 @@ D2D_SYSCALL_NOINLINE i64 HandleCreateTarget(u64 owner_pid, u64 req_ptr, u64 req_
             return kD2dSyscallErrNoSpace;
         }
 
-        const u32 pixel_count = req.width * req.height;
         u32 slab_offset = 0u;
         if (!FindSlabOffsetLocked(pixel_count, &slab_offset))
         {

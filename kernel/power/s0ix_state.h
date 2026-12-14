@@ -736,6 +736,16 @@ class S0ixStateMachine
 /// Probe CPUID leaf 0x05 for x86_64 MONITOR/MWAIT sub-C-state capabilities.
 bool S0ixProbeCpuMwait(MwaitPlan* out_plan, bool prefer_pc10 = true);
 
+/// Build the deep-idle result the kernel hook reports once MWAIT/HLT has
+/// returned. `ec_wake_sources` is the wake mask decoded from EC `_Qxx`
+/// events drained after the wake. Only observed causes that were armed
+/// are reported: any interrupt ends MWAIT/HLT (the scheduler tick, an
+/// unrelated device IRQ), and one with no decoded cause yields
+/// `kS0ixWakeNone`, which `RunCycle` counts as a spurious wake and
+/// re-enters idle. The armed mask is never reported in place of a cause.
+S0ixIdleWakeResult S0ixCompleteIdleWake(const MwaitPlan& plan, u32 armed_wake_mask, u64 elapsed_ns, u32 ec_wake_sources,
+                                        u8 ec_query_code);
+
 /// Default kernel platform hooks wiring ACPI LPS0 `_DSM` AML evaluation and
 /// bounded MWAIT/HLT idle residency measurement.
 const S0ixPlatformHooks& S0ixDefaultKernelHooks();

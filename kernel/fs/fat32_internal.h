@@ -62,6 +62,15 @@ template <typename T> inline T AtomicLoadAcquire(const T* p)
 #endif
 }
 
+template <typename T> inline T AtomicExchangeAcqRel(T* p, T val)
+{
+#ifdef DUETOS_HOST_TEST
+    return std::atomic_ref<T>(*p).exchange(val, std::memory_order_acq_rel);
+#else
+    return __atomic_exchange_n(p, val, __ATOMIC_ACQ_REL);
+#endif
+}
+
 template <typename T> inline void AtomicStoreRelaxed(T* p, T val)
 {
 #ifdef DUETOS_HOST_TEST
@@ -310,12 +319,32 @@ void FormatShortName(const u8* name, char* out);
 bool ReadSectorInto(u32 handle, u64 lba, u8* dst);
 bool ReadCluster(const Volume& v, u32 cluster);
 
-// Read the FAT entry for `cluster`. Returns 0x0FFFFFFF on I/O
-// error so the walker terminates cleanly instead of looping.
+// Read the raw FAT entry for `cluster` (low 28 bits). Returns 0x0FFFFFFF on
+// an I/O error or an entry outside the first FAT copy, i.e. an error reads
+// as end-of-chain. ONLY for scans that treat "not free" as the safe answer
+// (Fat32Trim, which discards free clusters only). Never follow a chain with
+// it: use ReadFatLink, which tells an error from the end of the chain.
 //
 // Backed by a per-volume single-entry FAT sector cache guarded by
 // `v`'s volume mutex.
 u32 ReadFatEntry(const Volume& v, u32 cluster);
+
+// Outcome of reading one chain link (ReadFatLink).
+enum class FatLink : u8
+{
+    Next,  // *out_next = the next data cluster, in [2, data clusters + 2)
+    End,   // end-of-chain mark (0x0FFFFFF8..0x0FFFFFFF); *out_next untouched
+    Error, // read failed, `cluster` is not a data cluster, or the link is
+           // free (0), reserved (1, 0x0FFFFFF0..6), bad (0x0FFFFFF7) or past
+           // the volume. *out_next untouched.
+};
+
+// Read the FAT link that follows data cluster `cluster` (same cache as
+// ReadFatEntry, caller holds `v`'s volume guard). A chain walker that may
+// write anything derived from the walk (a link, data, a record, a freed
+// entry, a "name absent" or "directory empty" verdict) MUST stop with an
+// I/O error on Error: it is never the tail of the chain.
+FatLink ReadFatLink(const Volume& v, u32 cluster, u32* out_next);
 
 // Invalidate the Fat32ReadAt sequential cluster-cursor cache. O(1)
 // atomic generation bump per volume — safe even from paths that don't
@@ -328,6 +357,80 @@ void Fat32InvalidateClusterCursorCache(const Volume* v = nullptr);
 // `Fat32InvalidatePathCache(v)` before returning. When `v == nullptr`,
 // invalidates every volume slot.
 void Fat32InvalidatePathCache(const Volume* v = nullptr);
+
+// System-volume selection (fs/system_volume.cpp decides; fat32.cpp holds
+// the state). States, per registry generation (Fat32Shutdown resets):
+//   Unresolved  nothing selected yet (no owned volume, ambiguous, no match,
+//               legacy adoption deferred); any later adoption re-decides;
+//   Selected    chosen from install records;
+//   Provisional chosen by legacy adoption (trust on first use);
+//   Revoked     a selection was contradicted or its volume vanished:
+//               nothing is selected for the rest of the generation.
+// A selected volume is never re-pointed to another one.
+// Fat32SetSelectedVolumes: publish the system volume / ESP (registry
+// pointers or nullptr) and the state; the block device generation is
+// recorded with each, so a device that is unplugged and replaced behind the
+// same handle no longer resolves. Fat32IsSelectedHandle: `block_handle`
+// backs the selected system volume or ESP (the gate keys on the handle, so
+// a Volume copy with altered marker fields is still gated).
+// Fat32SetSelectionHook: `fn(full_pass)` runs after Fat32ProbeAllBlockDevices
+// (full_pass = true) and after a single Fat32Probe adopts a new owned volume
+// (false), whenever the registry changed since the last run and the state is
+// not Revoked. Fat32SelectionRequestPass: the next full pass must run `fn`
+// even with no registry change (a deferred legacy adoption).
+enum class Fat32SelectionState : u8
+{
+    Unresolved = 0,
+    Selected = 1,
+    Provisional = 2,
+    Revoked = 3,
+};
+using Fat32SelectionHook = void (*)(bool full_pass);
+void Fat32SetSelectedVolumes(const Volume* system, const Volume* esp, Fat32SelectionState state);
+Fat32SelectionState Fat32SelectionStateNow();
+// An ESP was published with the current selection (it may no longer resolve).
+bool Fat32SelectionHasEsp();
+// Verdict of the latest selection run (a SystemVolumeSelectResult value,
+// opaque here), kept with the selection state so it is forgotten when the
+// registry empties (Fat32Shutdown, or the last volume forgotten): then it
+// reads kFat32NoSelectionVerdict.
+inline constexpr u8 kFat32NoSelectionVerdict = 0xFFu;
+void Fat32SelectionSetVerdict(u8 verdict);
+u8 Fat32SelectionVerdict();
+void Fat32SelectionRequestPass();
+// A probe-all pass (Fat32ProbeAllBlockDevices / Fat32ProbeNewBlockDevices)
+// already visited `block_handle` at its current device generation.
+bool Fat32ProbeAllSaw(u32 block_handle);
+bool Fat32IsSelectedHandle(u32 block_handle);
+void Fat32SetSelectionHook(Fat32SelectionHook fn);
+// Fat32ReservedSetSelectedHandles: fat32.cpp publishes the selected volumes'
+// block handles to the gate (fat32_reserved.cpp, which also defines
+// Fat32IsSelectedHandle and Fat32VolumeIsDuetOsOwned so the mutator TU set
+// needs nothing from fat32.cpp).
+inline constexpr u32 kNoSelectedHandle = 0xFFFFFFFFu;
+void Fat32ReservedSetSelectedHandles(u32 system_handle, u32 esp_handle);
+
+// System-reserved write protection (fs/system_reserved.h).
+//
+// The gate applies to every volume that carries the DuetOS ownership marker
+// plus the selected system volume and ESP (by block handle); a foreign
+// writable volume (a user's boot stick) is not gated.
+// Fat32ReservedRegistryChanged: fat32.cpp calls it on every registry change
+// (probe, foreign mount, forget, shutdown) so a reused slot never answers
+// from another volume's cached identity verdicts. Defined in
+// fat32_reserved.cpp so every TU set that links the mutators links the state.
+// Fat32SystemWriteEnter / Leave: SystemFileWriteScope marks / unmarks volume
+// slot `slot` (caller holds that slot's volume lock). Fat32SystemWriteActive:
+// true iff a scope is open on `v`'s slot (caller holds `v`'s volume lock).
+// Fat32ScopeLockVolume / Fat32ScopeUnlockVolume (fat32.cpp): take / drop
+// `v`'s volume lock for a scope; the lock is recursive, `*owns_out` is false
+// when the caller already held it. Returns the slot index.
+void Fat32ReservedRegistryChanged();
+void Fat32SystemWriteEnter(u32 slot);
+void Fat32SystemWriteLeave(u32 slot);
+bool Fat32SystemWriteActive(const Volume& v);
+u32 Fat32ScopeLockVolume(const Volume* v, bool* owns_out);
+void Fat32ScopeUnlockVolume(u32 slot);
 
 // Name predicates used by every walker.
 bool IsDotEntry(const char* n);
@@ -350,7 +453,12 @@ using DirVisitor = bool (*)(const DirEntry& e, void* ctx);
 // Walk a directory's cluster chain, decode each in-use entry
 // (stitching LFN fragments into DirEntry.name when present), and
 // feed it to `visit`. Returns true on clean completion (end-of-dir,
-// EOC, or visitor stop) and false on I/O error.
+// EOC, or visitor stop) and false on I/O error, including a failed or
+// invalid FAT link (ReadFatLink Error).
+// GAP: a chain longer than 64 clusters is reported as complete after the
+// 64th cluster - revisit with a 2 MiB bound like WalkDirOnDisk. Write paths
+// that decide from a walk (name absent, directory empty, the system-reserved
+// gate's tree walk in fat32_reserved.cpp) use WalkDirOnDisk.
 bool WalkDirChain(const Volume& v, u32 first_cluster, DirVisitor visit, void* ctx);
 
 // Directory-slot generations (DirEntry::slot_pos / slot_gen).

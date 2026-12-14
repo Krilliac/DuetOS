@@ -57,9 +57,16 @@ qemu -kernel … -append "smoke=bringup"           # boots to desktop, runs noth
 `smoke=browser` is the emulator-friendly path for the two browser PEs (they
 otherwise only run on bare metal via the `!emulator` zoo). The focused CI gate
 requires both PE launches and both completion markers, proving the WinInet and
-raw-WinSock API/ABI path. Those applications deliberately treat DNS or egress
-failure as environmental, so this profile does not prove Internet reachability
-or a particular public site's status code. Invoke it locally with
+raw-WinSock API/ABI path. Each completion marker carries its outcome:
+`[ring3-browser-pe] PASS outcome=data|neterr|mixed data=N neterr=M` and
+`[ring3-mini-browser] PASS outcome=data|neterr ...`. `data` means the fetch
+returned an HTTP response (status line, text body, no fabricated placeholder);
+`neterr` means it failed with a network error code (WinInet 12002/12007/12029/
+12030/12031/12152, Winsock DNS 11001-11004 or connect/transfer codes such as
+WSAENETDOWN, WSAETIMEDOUT, WSAECONNREFUSED, WSAECONNRESET). Any other result
+prints `FAIL` and the gate (which requires the `PASS outcome=` form) fails.
+The profile stays green without egress, so it
+does not prove Internet reachability or a particular public site's status code. Invoke it locally with
 `DUETOS_SMOKE_PROFILE=browser tools/qemu/run.sh`.
 
 The CI greps the boot log for `[smoke] profile=… complete` (success)
@@ -172,13 +179,14 @@ the closest existing smoke before adding a new one.
 
 | Smoke | What it checks |
 |-------|----------------|
-| `net_loopback_smoke`, `network2_smoke` | local TCP loopback round-trip |
-| `dns_smoke` | `getaddrinfo`, hostname resolution |
-| `iphlpapi_smoke` | `GetAdaptersAddresses`, interface enum |
-| `sock_opt_smoke` | `setsockopt`, `getsockopt` |
-| `select_smoke` | `select` multiplexing |
-| `asyn_smoke` | async/overlapped sockets |
-| `winsock_ext_smoke` | Winsock extensions (`AcceptEx`, `ConnectEx`) |
+| `net_loopback_smoke` | local TCP loopback round-trip (16 KiB, per-byte checksum) |
+| `network2_smoke` | socket options (`SO_REUSEADDR` set/get), byte-order helpers, `inet_addr` / `inet_ntoa`, `ioctlsocket` |
+| `dns_smoke` | `gethostname`, `getaddrinfo` / `freeaddrinfo` |
+| `iphlpapi_smoke` | `GetAdaptersInfo`, `GetIpAddrTable`, `GetTcpTable`, `GetNetworkParams` |
+| `sock_opt_smoke` | `setsockopt` (`SO_KEEPALIVE`, `SO_RCVBUF`, `SO_SNDBUF`) reported `ACCEPTED-IGNORED`: ws2_32 accepts and ignores options (GAP: no socket-option op in `SYS_SOCKET_OP`) |
+| `select_smoke` | `select` on a fresh socket, `WSACreateEvent` / `WSACloseEvent` |
+| `asyn_smoke` | waitable timers (`CreateWaitableTimer`, `SetWaitableTimer`, `CancelWaitableTimer`) |
+| `winsock_ext_smoke` | `WSA*Event`, `WSAGetLastError`, `WSAAsyncSelect` over loopback, `WSAAddressToStringA` |
 | `winhttp_smoke` | `WinHttpOpen`, `WinHttpConnect`, `WinHttpSendRequest` |
 | `wininet_smoke` | `InternetOpen`, `InternetReadFile` |
 

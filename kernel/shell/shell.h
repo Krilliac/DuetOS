@@ -1,5 +1,6 @@
 #pragma once
 
+#include "crypto/wipe.h"
 #include "drivers/video/console_mux.h"
 #include "util/types.h"
 
@@ -54,8 +55,31 @@ void ShellBackspace();
 
 /// Handle the Enter key — terminate the buffer, dispatch to the
 /// command table, print output, reset the buffer, show a fresh
-/// prompt.
+/// prompt. A line that COM1 edited (ShellSerialEditScope), or that recalls
+/// a history entry COM1 typed, runs bound as Serial input whoever presses
+/// Enter (security/auth.h AuthChannel). The line is snapshotted and the
+/// shared buffer reset before its origin is read.
 void ShellSubmit();
+
+/// Brackets every edit the serial-input pump makes to the shared line
+/// buffer (character, backspace, tab, history recall). The keyboard and COM1
+/// share one buffer, so a line any COM1 byte touched is treated as Serial
+/// (the lower trust) even when a local Enter submits it. Begin counts an
+/// open edit and marks the line before the edit; End marks it again after
+/// (the edit may have landed in the next line) and closes the count. A
+/// submit that snapshots the buffer while an edit is open, or after it,
+/// therefore always sees the mark: there is no window between mark and
+/// edit. The mark is cleared when a line is submitted or discarded. Any
+/// task context; lock-free (seq_cst atomics).
+void ShellSerialEditBegin();
+void ShellSerialEditEnd();
+struct ShellSerialEditScope
+{
+    ShellSerialEditScope() { ShellSerialEditBegin(); }
+    ~ShellSerialEditScope() { ShellSerialEditEnd(); }
+    ShellSerialEditScope(const ShellSerialEditScope&) = delete;
+    ShellSerialEditScope& operator=(const ShellSerialEditScope&) = delete;
+};
 
 /// Recall the previous history entry into the edit buffer,
 /// rewriting the visible line to match. No-op at the oldest
@@ -103,6 +127,14 @@ bool ShellInterruptRequested();
 /// cap matches the internal ring capacity.
 u32 ShellHistoryCount();
 const char* ShellHistoryGet(u32 n);
+
+/// Zero every byte of the shell command history, the live ring and the
+/// saved ring of every open console session, and reset their counters.
+/// Called when a session ends (shell `logout`) so the next user's
+/// `history` / `!N` / arrow-up recall cannot read the previous user's
+/// command lines. Shell-task context: the rings are owned by the task
+/// that runs Dispatch and take no lock.
+void ShellHistorySecureWipe();
 
 /// klog post-emit hook — register at boot via
 /// `core::SetPostEmitHook(&ShellRedrawAfterLogLine)` so that a log
@@ -227,10 +259,19 @@ inline void ShellMuxLoadLive(duetos::drivers::video::ConsoleSessionId sid, const
 /// Resolve the active session id; if `*view.active_session` was closed externally,
 /// fall back to `kConsoleSessionDefault` AND restore session 0's saved edit buffer
 /// and history ring into `view` so live buffers never carry stale closed-session state.
-inline duetos::drivers::video::ConsoleSessionId ShellMuxResolveActive(const ShellSessionLiveView& view) noexcept
+/// `*fell_back` (optional) reports whether this call took that fallback: the
+/// one open-check that decided it, so callers keyed to the ring swap (the
+/// shell's origin marks) never re-check and race a concurrent close.
+inline duetos::drivers::video::ConsoleSessionId ShellMuxResolveActive(const ShellSessionLiveView& view,
+                                                                      bool* fell_back = nullptr) noexcept
 {
     using namespace duetos::drivers::video;
-    if (!ConsoleMuxIsSessionOpen(*view.active_session))
+    const bool closed = !ConsoleMuxIsSessionOpen(*view.active_session);
+    if (fell_back != nullptr)
+    {
+        *fell_back = closed;
+    }
+    if (closed)
     {
         *view.active_session = kConsoleSessionDefault;
         (void)ConsoleMuxSetActiveSession(kConsoleSessionDefault);
@@ -244,15 +285,22 @@ inline duetos::drivers::video::ConsoleSessionId ShellMuxResolveActive(const Shel
 }
 
 /// Switch `*view.active_session` to `sid`, saving the outgoing session if still open
-/// and loading `sid`'s saved edit buffer + history ring.
-inline bool ShellMuxSwitchLive(duetos::drivers::video::ConsoleSessionId sid, const ShellSessionLiveView& view) noexcept
+/// and loading `sid`'s saved edit buffer + history ring. `*fell_back` (optional)
+/// as for ShellMuxResolveActive: set when the outgoing session had been closed
+/// and session 0 was restored first (false if `sid` itself is not open).
+inline bool ShellMuxSwitchLive(duetos::drivers::video::ConsoleSessionId sid, const ShellSessionLiveView& view,
+                               bool* fell_back = nullptr) noexcept
 {
     using namespace duetos::drivers::video;
+    if (fell_back != nullptr)
+    {
+        *fell_back = false;
+    }
     if (!ConsoleMuxIsSessionOpen(sid))
     {
         return false;
     }
-    const ConsoleSessionId cur = ShellMuxResolveActive(view);
+    const ConsoleSessionId cur = ShellMuxResolveActive(view, fell_back);
     if (sid == cur)
     {
         (void)ConsoleMuxSetActiveSession(sid);
@@ -270,6 +318,33 @@ inline bool ShellMuxSwitchLive(duetos::drivers::video::ConsoleSessionId sid, con
         *view.redraw_suppressed = false;
     }
     return true;
+}
+
+/// The body of ShellHistorySecureWipe over an explicit live view (host
+/// tests drive it against the real console_mux). Wipes through a
+/// volatile store so the zeroing is never dead-store eliminated, then
+/// resets head / count / cursor; the live edit buffer is left alone.
+/// Closed mux slots are unreachable (ConsoleMuxGetSession returns null)
+/// and ConsoleMuxCreateSession resets a slot before reuse.
+inline void ShellMuxWipeAllHistory(const ShellSessionLiveView& view) noexcept
+{
+    using namespace duetos::drivers::video;
+    duetos::crypto::VolatileZero(view.history, u64{kMuxHistoryDepth} * kMuxLineEditCap);
+    *view.history_head = 0u;
+    *view.history_count = 0u;
+    *view.history_cursor = 0u;
+    for (ConsoleSessionId sid = 0u; sid < kMaxMuxSessions; ++sid)
+    {
+        ConsoleMuxSession* sess = ConsoleMuxGetSession(sid);
+        if (sess == nullptr)
+        {
+            continue;
+        }
+        duetos::crypto::VolatileZero(sess->history, sizeof(sess->history));
+        sess->history_head = 0u;
+        sess->history_count = 0u;
+        sess->history_cursor = 0u;
+    }
 }
 
 } // namespace duetos::core

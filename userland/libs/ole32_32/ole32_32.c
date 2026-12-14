@@ -233,25 +233,32 @@ __declspec(dllexport) HRESULT __stdcall StringFromCLSID(const GUID32* rclsid, WC
     return StringFromIID(rclsid, lplpsz);
 }
 
-static DWORD g_guid_seq = 0x13572468u;
+/* HRESULT_FROM_WIN32(RPC_S_UUID_NO_ADDRESS): what CoCreateGuid reports
+ * when UuidCreate cannot produce a UUID. */
+#define OLE32_E_UUID_NO_ADDRESS ((HRESULT)0x800706CBu)
+
+#ifndef DUETOS_OLE32_32_HOST_TEST
+/* 16 bytes from the kernel CSPRNG (SYS_RANDOM_BYTES returns the count
+ * written). Returns 1 only on a full fill. Host tests
+ * (DUETOS_OLE32_32_HOST_TEST) supply their own definition. */
+static int ole32_32_random16(BYTE buf[16])
+{
+    return duet_syscall2(212 /* SYS_RANDOM_BYTES */, (ULONG)buf, 16u) == 16;
+}
+#endif
 
 __declspec(dllexport) HRESULT __stdcall CoCreateGuid(GUID32* pguid)
 {
     if (pguid == (GUID32*)0)
         return E_INVALIDARG;
     BYTE buf[16];
-    int got = duet_syscall2(212 /* SYS_RANDOM_BYTES */, (ULONG)buf, 16u);
-    if (got != 16)
-    {
-        DWORD s = ++g_guid_seq ^ (DWORD)duet_syscall0(13 /* SYS_PERF_COUNTER */);
-        for (int i = 0; i < 16; ++i)
-        {
-            s = s * 1664525u + 1013904223u;
-            buf[i] = (BYTE)(s >> 24);
-        }
-    }
-    buf[6] = (BYTE)((buf[6] & 0x0Fu) | 0x40u); /* RFC 4122 v4 */
-    buf[8] = (BYTE)((buf[8] & 0x3Fu) | 0x80u);
+    /* No fallback generator: a GUID must never be predictable. */
+    if (!ole32_32_random16(buf))
+        return OLE32_E_UUID_NO_ADDRESS;
+    /* Data3 is built little-endian from buf[6..7], so the version nibble
+     * lives in the high nibble of buf[7]. */
+    buf[7] = (BYTE)((buf[7] & 0x0Fu) | 0x40u); /* RFC 4122 v4 */
+    buf[8] = (BYTE)((buf[8] & 0x3Fu) | 0x80u); /* RFC 4122 variant */
     pguid->Data1 = (DWORD)buf[0] | ((DWORD)buf[1] << 8) | ((DWORD)buf[2] << 16) | ((DWORD)buf[3] << 24);
     pguid->Data2 = (WORD)((WORD)buf[4] | ((WORD)buf[5] << 8));
     pguid->Data3 = (WORD)((WORD)buf[6] | ((WORD)buf[7] << 8));

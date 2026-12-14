@@ -22,7 +22,7 @@
  *       `NvmeCompletionCheckAfterDeadline` before declaring timeout.
  *     - Emulator-aware timeout scaling via `NvmeEvaluateTimeoutBudget`
  *       (bare metal honors `CAP.TO * 500 + 500 ms`; emulator raises floor
- *       to 15000 ms).
+ *       to 30000 ms).
  *     - `cq_irq_lock` + `cq_irq_seq` + `WaitQueueWakeAll` ordering so no
  *       MSI-X completion wakeup is lost across SMP or TCG preemption.
  */
@@ -45,6 +45,7 @@
 #include "drivers/storage/block.h"
 #include "fs/gpt.h"
 #include "log/klog.h"
+#include "mm/dma.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 #include "mm/paging.h"
@@ -212,6 +213,12 @@ struct Controller
     u8* io_buf_virt;
     mm::PhysAddr prp_list_phys;
     u64* prp_list_virt;
+    // DP-20: the function's DMA identity (mm::DmaDeviceAttach before bus
+    // mastering). Every page above (queues, staging, PRP list) and every
+    // per-command scratch page is registered in it through NvmeDmaAlloc and
+    // unregistered through NvmeDmaFree. Non-owning; detached at teardown and
+    // on a failed bring-up. Never null while the controller is bound.
+    mm::DmaDevice* dma;
     u32 block_handle = kBlockHandleInvalid;
     bool online;
     bool has_pci_addr;
@@ -455,24 +462,107 @@ mm::PhysAddr AllocZeroedPage()
     return p;
 }
 
-bool QueueInit(Queue& q, u32 entries, u32 id)
+// DP-20: allocate `pages` zeroed, physically contiguous frames and register
+// them read/write in the controller's DMA domain before the address can reach
+// a register, a queue entry or a PRP. Returns 0 on OOM or a refused map. A
+// refused map may still have written PTEs (the flush failed): the frames go
+// back only when the registry says nothing of the range is left (NotFound
+// after DmaMapRange's rollback); otherwise they are leaked. Process context.
+mm::PhysAddr NvmeDmaAlloc(Controller& ctrl, u64 pages)
+{
+    mm::PhysAddr phys = 0;
+    if (pages == 1u)
+    {
+        phys = AllocZeroedPage();
+    }
+    else if (pages > 1u)
+    {
+        auto run_r = mm::AllocateContiguousFrames(pages);
+        if (run_r)
+        {
+            phys = run_r.value();
+            for (u64 i = 0; i < pages; ++i)
+                ZeroFrame(phys + i * mm::kPageSize);
+        }
+    }
+    if (phys == 0)
+    {
+        return 0;
+    }
+    if (ctrl.dma != nullptr && !mm::DmaMapRange(*ctrl.dma, phys, pages * mm::kPageSize, /*write=*/true).has_value())
+    {
+        KLOG_WARN_V("drivers/nvme", "DMA domain map refused; buffer not handed to the controller, phys", phys);
+        auto u = mm::DmaUnmapRange(*ctrl.dma, phys, pages * mm::kPageSize);
+        if (!u.has_value() && u.error() != core::ErrorCode::NotFound)
+        {
+            KLOG_WARN_V("drivers/nvme", "DMA map rollback unproven; frames leaked, phys", phys);
+            return 0;
+        }
+        if (pages == 1u)
+            mm::FreeFrame(phys);
+        else
+            mm::FreeContiguousFrames(phys, pages);
+        return 0;
+    }
+    return phys;
+}
+
+// Unregister a run from NvmeDmaAlloc (waiting for the IOTLB flush), then free
+// it. A failed unmap leaks the frames: the controller may still reach them, so
+// they must never be recycled. NotFound (the domain was already torn down by
+// mm::DmaDeviceDetach) is safe to free. `phys == 0` is a no-op.
+void NvmeDmaFree(Controller& ctrl, mm::PhysAddr phys, u64 pages)
+{
+    if (phys == 0 || pages == 0u)
+    {
+        return;
+    }
+    if (ctrl.dma != nullptr)
+    {
+        auto r = mm::DmaUnmapRange(*ctrl.dma, phys, pages * mm::kPageSize);
+        if (!r.has_value() && r.error() != core::ErrorCode::NotFound)
+        {
+            KLOG_WARN_V("drivers/nvme", "DMA unmap failed; frames leaked so the controller cannot reach reused memory",
+                        phys);
+            return;
+        }
+    }
+    if (pages == 1u)
+        mm::FreeFrame(phys);
+    else
+        mm::FreeContiguousFrames(phys, pages);
+}
+
+// Release a one-page admin-command buffer. A failed command whose quiesce
+// could not be confirmed may still be writing the page: leak it instead.
+void NvmeDmaReleaseCmdPage(Controller& ctrl, mm::PhysAddr phys, bool cmd_ok)
+{
+    if (!cmd_ok && __atomic_load_n(&ctrl.dma_quiesce_failed, __ATOMIC_ACQUIRE))
+    {
+        KLOG_ERROR("drivers/nvme", "admin command page leaked: controller DMA not quiesced");
+        return;
+    }
+    NvmeDmaFree(ctrl, phys, 1u);
+}
+
+bool QueueInit(Controller& ctrl, Queue& q, u32 entries, u32 id)
 {
     if (entries * kSqEntryBytes > mm::kPageSize || entries * kCqEntryBytes > mm::kPageSize)
     {
         core::Log(core::LogLevel::Error, "drivers/nvme", "queue entries exceed one page");
         return false;
     }
-    const mm::PhysAddr sq_phys = AllocZeroedPage();
+    const mm::PhysAddr sq_phys = NvmeDmaAlloc(ctrl, 1u);
     if (sq_phys == 0)
     {
         KLOG_ERROR("drivers/nvme", "submission queue page allocation failed");
         return false;
     }
-    const mm::PhysAddr cq_phys = AllocZeroedPage();
+    const mm::PhysAddr cq_phys = NvmeDmaAlloc(ctrl, 1u);
     if (cq_phys == 0)
     {
         KLOG_ERROR("drivers/nvme", "completion queue page allocation failed");
-        mm::FreeFrame(sq_phys);
+        NvmeDmaFree(ctrl, sq_phys, 1u);
         return false;
     }
     q.sq = static_cast<volatile SqEntry*>(mm::PhysToVirt(sq_phys));
@@ -490,11 +580,34 @@ bool QueueInit(Queue& q, u32 entries, u32 id)
 constinit bool g_panic_write_active = false;
 
 // Set by ResumeController while it re-creates the I/O queues on S3 resume.
-// That runs with IF=0 and every other task frozen (one may be frozen holding a
-// queue lock), so its admin commands are polled and take no queue mutex. Kept
+// On a real S3 resume that runs with IF=0 and every other task frozen (one may
+// be frozen holding a queue lock); on a suspend rollback IRQs are on and the
+// caller is only pinned to the BSP. Either way its admin commands are polled
+// and take no queue mutex. Kept
 // apart from g_panic_write_active: the resume bypass must not depend on
 // arch::PanicInProgress().
-constinit bool g_resume_polled_active = false;
+//
+// The bypass belongs to the resuming CPU only (DP-10): a suspend rolled back
+// with the APs live (a later participant refused, or the APs would not park)
+// runs the same resume while other CPUs keep working, and a global bypass
+// would let their lock takers race the queue re-creation. The owner is the
+// resuming CPU's LAPIC id; kNoResumeCpu means no resume is running.
+// GAP: the owner is a CPU, not a task. During a rollback the resuming CPU
+// bypasses locks another CPU may hold, and a task preempted onto the same CPU
+// (the resumer may be preempted there) bypasses them too, so such takers are
+// not serialised with the resumer. It is safe only because `online` stays
+// false until the bypass has ended (ResumeController publishes it after
+// ResumePolledScope is gone), so no new I/O is admitted, and because every
+// entry point (NvmeReadSmartLog included) enters NvmeIoFlightScope before it
+// checks `online`, so g_nvme_in_flight was 0 when suspend prepared; revisit if
+// a suspend participant can keep NVMe I/O running after prepare.
+constexpr u32 kNoResumeCpu = 0xFFFFFFFFu;
+constinit u32 g_resume_polled_apic = kNoResumeCpu;
+
+u32 NvmeCurrentApicId()
+{
+    return arch::LapicCurrentId();
+}
 
 // Set when a NvmeLockWait::TryOnly acquire in the panic writer's I/O path
 // found its staging or queue lock held. Written only by the panic writers,
@@ -509,8 +622,8 @@ struct PanicWriteScope
 
 struct ResumePolledScope
 {
-    ResumePolledScope() { __atomic_store_n(&g_resume_polled_active, true, __ATOMIC_RELEASE); }
-    ~ResumePolledScope() { __atomic_store_n(&g_resume_polled_active, false, __ATOMIC_RELEASE); }
+    ResumePolledScope() { __atomic_store_n(&g_resume_polled_apic, NvmeCurrentApicId(), __ATOMIC_RELEASE); }
+    ~ResumePolledScope() { __atomic_store_n(&g_resume_polled_apic, kNoResumeCpu, __ATOMIC_RELEASE); }
     ResumePolledScope(const ResumePolledScope&) = delete;
     ResumePolledScope& operator=(const ResumePolledScope&) = delete;
 };
@@ -519,16 +632,31 @@ struct ResumePolledScope
 //   * the panic writers (g_panic_write_active) inside a real kernel panic
 //     (arch::PanicInProgress(): the panic CPU NMI-halts the others, which may
 //     have died holding a lock);
-//   * S3 resume re-creating the queues (g_resume_polled_active).
+//   * S3 resume re-creating the queues, on the resuming CPU only
+//     (g_resume_polled_apic).
 // A ring-3 crash minidump runs the panic writers on a live system: every
 // other CPU keeps taking the locks like normal I/O, and the writer itself
 // only try-locks them (NvmeLockWait::TryOnly) because it runs in trap context
 // with IF=0 and must never sleep.
 bool NvmePanicBypassLocks()
 {
-    return (__atomic_load_n(&g_panic_write_active, __ATOMIC_ACQUIRE) && arch::PanicInProgress()) ||
-           __atomic_load_n(&g_resume_polled_active, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&g_panic_write_active, __ATOMIC_ACQUIRE) && arch::PanicInProgress())
+        return true;
+    const u32 resume_owner = __atomic_load_n(&g_resume_polled_apic, __ATOMIC_ACQUIRE);
+    return resume_owner != kNoResumeCpu && resume_owner == NvmeCurrentApicId();
 }
+
+// Keeps Controller::suspended set until ResumeController has finished on
+// every exit path (DP-10). Clearing it first let NvmeHotplugPoll see an
+// offline controller with registered block handles mid-resume and detach it.
+struct ResumeSuspendedScope
+{
+    Controller& ctrl;
+    explicit ResumeSuspendedScope(Controller& c) : ctrl(c) {}
+    ~ResumeSuspendedScope() { __atomic_store_n(&ctrl.suspended, false, __ATOMIC_RELEASE); }
+    ResumeSuspendedScope(const ResumeSuspendedScope&) = delete;
+    ResumeSuspendedScope& operator=(const ResumeSuspendedScope&) = delete;
+};
 
 // How a command path waits for a contended queue/staging lock.
 enum class NvmeLockWait : u8
@@ -981,6 +1109,37 @@ void EnablePciBusMaster(pci::DeviceAddress addr)
     pci::PciConfigWrite32(addr, 0x04, updated);
 }
 
+// DP-20: claim the controller's DMA identity. Must run before bus mastering is
+// enabled: with a Strict IOMMU it creates the isolated domain the controller's
+// buffers are mapped into. A failure (domain pool exhausted, IOMMU flush
+// failure, quarantined BDF) means the driver must not bind. Process context.
+bool NvmeDmaAttach(Controller& ctrl, pci::DeviceAddress addr)
+{
+    auto r = mm::DmaDeviceAttach(0, addr.bus, addr.device, addr.function, "nvme");
+    if (!r.has_value())
+    {
+        KLOG_WARN_V("drivers/nvme", "DMA domain attach failed; controller not bound, error",
+                    static_cast<u64>(r.error()));
+        ctrl.dma = nullptr;
+        return false;
+    }
+    ctrl.dma = r.value();
+    return true;
+}
+
+// Release the DMA identity once every buffer was freed (or deliberately
+// leaked). mm::DmaDeviceDetach unmaps whatever is still registered and
+// destroys the domain fail-closed, so the function can reach nothing after.
+void NvmeDmaDetach(Controller& ctrl)
+{
+    if (ctrl.dma == nullptr)
+    {
+        return;
+    }
+    mm::DmaDeviceDetach(ctrl.dma);
+    ctrl.dma = nullptr;
+}
+
 void RestoreCachedBar0(Controller& ctrl, const CachedNvmeCtrl& cached)
 {
     if (cached.bar0_phys == 0u)
@@ -1022,7 +1181,7 @@ bool ResetAndEnable(Controller& ctrl)
                            ctrl.admin_queue_entries);
         return false;
     }
-    if (!QueueInit(ctrl.admin, ctrl.admin_queue_entries, 0u))
+    if (!QueueInit(ctrl, ctrl.admin, ctrl.admin_queue_entries, 0u))
     {
         core::Log(core::LogLevel::Error, "drivers/nvme", "admin queue allocation failed");
         return false;
@@ -1054,7 +1213,7 @@ bool ResetAndEnable(Controller& ctrl)
 
 bool IdentifyController(Controller& ctrl)
 {
-    const mm::PhysAddr buf = AllocZeroedPage();
+    const mm::PhysAddr buf = NvmeDmaAlloc(ctrl, 1u);
     if (buf == 0)
     {
         KLOG_ERROR("drivers/nvme", "IDENTIFY buffer page allocation failed");
@@ -1110,7 +1269,7 @@ bool IdentifyController(Controller& ctrl)
             }
         }
     }
-    mm::FreeFrame(buf);
+    NvmeDmaReleaseCmdPage(ctrl, buf, ok);
     return ok;
 }
 
@@ -1181,7 +1340,7 @@ bool ReadSmartLogInternal(Controller& ctrl, NvmeSmartLog* out)
         return false;
     }
 
-    const mm::PhysAddr buf = AllocZeroedPage();
+    const mm::PhysAddr buf = NvmeDmaAlloc(ctrl, 1u);
     if (buf == 0)
     {
         return false;
@@ -1205,13 +1364,13 @@ bool ReadSmartLogInternal(Controller& ctrl, NvmeSmartLog* out)
             ctrl.last_smart = *out;
         }
     }
-    mm::FreeFrame(buf);
+    NvmeDmaReleaseCmdPage(ctrl, buf, cmd_ok);
     return parsed;
 }
 
 u32 IdentifyActiveNamespaceList(Controller& ctrl, u32* out_nsids, u32 cap)
 {
-    const mm::PhysAddr buf = AllocZeroedPage();
+    const mm::PhysAddr buf = NvmeDmaAlloc(ctrl, 1u);
     if (buf == 0)
     {
         return 0u;
@@ -1222,12 +1381,13 @@ u32 IdentifyActiveNamespaceList(Controller& ctrl, u32* out_nsids, u32 cap)
     e.prp1 = buf;
     e.cdw10 = kNvmeCnsActiveNsList;
     u32 found = 0u;
-    if (SubmitAndWait(ctrl, ctrl.admin, e))
+    const bool cmd_ok = SubmitAndWait(ctrl, ctrl.admin, e);
+    if (cmd_ok)
     {
         const u8* bytes = static_cast<const u8*>(mm::PhysToVirt(buf));
         found = NvmeParseActiveNsList(bytes, static_cast<usize>(mm::kPageSize), out_nsids, cap);
     }
-    mm::FreeFrame(buf);
+    NvmeDmaReleaseCmdPage(ctrl, buf, cmd_ok);
     return found;
 }
 
@@ -1237,7 +1397,7 @@ bool IdentifyNamespace(Controller& ctrl, u32 nsid, NvmeNamespaceDesc* out)
     {
         return false;
     }
-    const mm::PhysAddr buf = AllocZeroedPage();
+    const mm::PhysAddr buf = NvmeDmaAlloc(ctrl, 1u);
     if (buf == 0)
     {
         return false;
@@ -1254,7 +1414,7 @@ bool IdentifyNamespace(Controller& ctrl, u32 nsid, NvmeNamespaceDesc* out)
         const u8* bytes = static_cast<const u8*>(mm::PhysToVirt(buf));
         parsed = NvmeParseIdentifyNamespace(nsid, bytes, out);
     }
-    mm::FreeFrame(buf);
+    NvmeDmaReleaseCmdPage(ctrl, buf, cmd_ok);
     return parsed;
 }
 
@@ -1391,7 +1551,7 @@ bool CreateIoQueues(Controller& ctrl)
                            ctrl.io_queue_entries);
         return false;
     }
-    if (!QueueInit(ctrl.io, ctrl.io_queue_entries, 1u))
+    if (!QueueInit(ctrl, ctrl.io, ctrl.io_queue_entries, 1u))
     {
         return false;
     }
@@ -1658,7 +1818,7 @@ bool SubmitDsmTrimInternal(Controller& ctrl, const NvmeNamespaceDesc& ns, const 
         return false;
     }
 
-    const mm::PhysAddr range_phys = AllocZeroedPage();
+    const mm::PhysAddr range_phys = NvmeDmaAlloc(ctrl, 1u);
     if (range_phys == 0)
     {
         KLOG_ERROR("drivers/nvme", "DSM range page allocation failed");
@@ -1674,7 +1834,7 @@ bool SubmitDsmTrimInternal(Controller& ctrl, const NvmeNamespaceDesc& ns, const 
         !NvmeBuildDsmTrimCommand(ns.nsid, ns.sector_count, ranges, range_count, range_phys, no_disk_write,
                                  /*read_only=*/false, &dsm_cmd))
     {
-        mm::FreeFrame(range_phys);
+        NvmeDmaFree(ctrl, range_phys, 1u);
         return false;
     }
 
@@ -1695,7 +1855,7 @@ bool SubmitDsmTrimInternal(Controller& ctrl, const NvmeNamespaceDesc& ns, const 
         KLOG_ERROR("drivers/nvme", "DSM range page leaked: controller DMA not quiesced");
         return false;
     }
-    mm::FreeFrame(range_phys);
+    NvmeDmaFree(ctrl, range_phys, 1u);
     return ok;
 }
 
@@ -1733,22 +1893,19 @@ constinit const BlockOps kNvmeBlockOps = {
 
 bool RegisterAsBlockDevice(Controller& ctrl)
 {
-    auto stage_phys_r = mm::AllocateContiguousFrames(kIoBufPages);
-    if (!stage_phys_r)
+    const mm::PhysAddr stage_phys = NvmeDmaAlloc(ctrl, kIoBufPages); // zeroed
+    if (stage_phys == 0)
     {
         core::Log(core::LogLevel::Error, "drivers/nvme", "contiguous staging buffer allocation failed");
         return false;
     }
-    const mm::PhysAddr stage_phys = stage_phys_r.value();
     ctrl.io_buf_phys = stage_phys;
     ctrl.io_buf_virt = static_cast<u8*>(mm::PhysToVirt(stage_phys));
-    for (u64 i = 0; i < kIoBufBytes; ++i)
-        ctrl.io_buf_virt[i] = 0;
 
-    const mm::PhysAddr list_phys = AllocZeroedPage();
+    const mm::PhysAddr list_phys = NvmeDmaAlloc(ctrl, 1u);
     if (list_phys == 0)
     {
-        mm::FreeContiguousFrames(stage_phys, kIoBufPages);
+        NvmeDmaFree(ctrl, stage_phys, kIoBufPages);
         ctrl.io_buf_phys = 0;
         ctrl.io_buf_virt = nullptr;
         core::Log(core::LogLevel::Error, "drivers/nvme", "PRP list page allocation failed");
@@ -1771,8 +1928,8 @@ bool RegisterAsBlockDevice(Controller& ctrl)
         {
             if (slot == 0u)
             {
-                mm::FreeContiguousFrames(stage_phys, kIoBufPages);
-                mm::FreeFrame(list_phys);
+                NvmeDmaFree(ctrl, stage_phys, kIoBufPages);
+                NvmeDmaFree(ctrl, list_phys, 1u);
                 ctrl.io_buf_phys = 0;
                 ctrl.io_buf_virt = nullptr;
                 ctrl.prp_list_phys = 0;
@@ -1806,34 +1963,16 @@ void FreeControllerDmaResources(Controller& ctrl)
     }
     else
     {
-        if (ctrl.admin.sq_phys != 0)
-        {
-            mm::FreeFrame(ctrl.admin.sq_phys);
-        }
-        if (ctrl.admin.cq_phys != 0)
-        {
-            mm::FreeFrame(ctrl.admin.cq_phys);
-        }
-        if (ctrl.io.sq_phys != 0)
-        {
-            mm::FreeFrame(ctrl.io.sq_phys);
-        }
-        if (ctrl.io.cq_phys != 0)
-        {
-            mm::FreeFrame(ctrl.io.cq_phys);
-        }
+        // Each free unregisters the run from the DMA domain first.
+        NvmeDmaFree(ctrl, ctrl.admin.sq_phys, 1u);
+        NvmeDmaFree(ctrl, ctrl.admin.cq_phys, 1u);
+        NvmeDmaFree(ctrl, ctrl.io.sq_phys, 1u);
+        NvmeDmaFree(ctrl, ctrl.io.cq_phys, 1u);
         if (ctrl.io_buf_virt != nullptr)
         {
-            const mm::PhysAddr stage_phys = mm::VirtToPhys(ctrl.io_buf_virt);
-            if (stage_phys != 0)
-            {
-                mm::FreeContiguousFrames(stage_phys, kIoBufPages);
-            }
+            NvmeDmaFree(ctrl, mm::VirtToPhys(ctrl.io_buf_virt), kIoBufPages);
         }
-        if (ctrl.prp_list_phys != 0)
-        {
-            mm::FreeFrame(ctrl.prp_list_phys);
-        }
+        NvmeDmaFree(ctrl, ctrl.prp_list_phys, 1u);
     }
 
     auto reset_queue_fields = [](Queue& q)
@@ -1856,7 +1995,90 @@ void FreeControllerDmaResources(Controller& ctrl)
     ctrl.prp_list_virt = nullptr;
 }
 
-bool BringUpController(const pci::Device& dev, u32 ctrl_idx)
+// Stop the controller mastering host memory so FreeControllerDmaResources may
+// return its pages: CC.EN 1->0 and wait for CSTS.RDY=0 (NVMe base spec 2.0
+// sec 3.7.2: the reset aborts every outstanding command and deletes the I/O
+// queues), mask MSI-X, return the pool vector (IrqFreeVector clears the
+// handler and drains a CPU still inside it, so no handler reads io.cq after
+// it is freed), then clear PCI Command.BME. If neither RDY=0 nor the BME
+// write is confirmed, dma_quiesce_failed is set and the pages are leaked
+// instead of freed. Used by TeardownController and AbortBringUp; the caller
+// owns the controller exclusively (lifecycle lock held, or `online` never
+// published) and holds no lock the IRQ handler takes (cq_irq_lock).
+void StopControllerDma(Controller& ctrl)
+{
+    bool disabled = false;
+    if (ctrl.mmio == nullptr)
+    {
+        disabled = true; // BAR0 never mapped: no queue was ever handed to it
+    }
+    else if (Reg32(ctrl, kRegCsts) == kMmioGone)
+    {
+        disabled = true; // the function no longer decodes MMIO
+    }
+    else
+    {
+        const u32 cc = Reg32(ctrl, kRegCc);
+        if ((cc & kCcEnable) != 0u)
+        {
+            Reg32(ctrl, kRegCc) = cc & ~kCcEnable;
+        }
+        disabled = WaitControllerNotReady(ctrl);
+    }
+
+    bool bus_master_off = false;
+    if (ctrl.has_pci_addr)
+    {
+        if (ctrl.irq_vector != 0u)
+        {
+            pci::PciMsixFunctionMask(ctrl.pci_addr);
+        }
+        const u32 cmd_status = pci::PciConfigRead32(ctrl.pci_addr, 0x04);
+        if (cmd_status != 0xFFFFFFFFu)
+        {
+            const u16 cmd = static_cast<u16>(cmd_status & 0xFFFFu);
+            if ((cmd & kPciCmdBusMaster) != 0u)
+            {
+                pci::PciConfigWrite32(ctrl.pci_addr, 0x04, static_cast<u32>(static_cast<u16>(cmd & ~kPciCmdBusMaster)));
+            }
+            bus_master_off = true;
+        }
+    }
+    if (ctrl.irq_vector != 0u)
+    {
+        arch::IrqFreeVector(ctrl.irq_vector);
+        ctrl.irq_vector = 0u;
+        ctrl.msix_route = {};
+    }
+    if (!disabled && !bus_master_off)
+    {
+        __atomic_store_n(&ctrl.dma_quiesce_failed, true, __ATOMIC_RELEASE);
+        KLOG_ERROR("drivers/nvme", "controller did not stop DMA (RDY stuck, BME unwritable); its pages are leaked");
+    }
+}
+
+// Undo a bring-up that failed after BringUpControllerBound enabled bus
+// mastering. The controller may be enabled (CC.EN=1) with the admin / I/O
+// queues and the IDENTIFY / staging pages programmed into it, so it is
+// stopped before any page goes back to the allocator (C-U2): freeing first
+// let a still-enabled controller DMA completions into recycled frames.
+void AbortBringUp(Controller& ctrl)
+{
+    for (u32 i = 0u; i < kNvmeMaxNamespaces; ++i)
+    {
+        if (ctrl.ns_block_handles[i] != kBlockHandleInvalid)
+        {
+            (void)BlockDeviceUnregister(ctrl.ns_block_handles[i]);
+            ctrl.ns_block_handles[i] = kBlockHandleInvalid;
+        }
+    }
+    ctrl.block_handle = kBlockHandleInvalid;
+    StopControllerDma(ctrl);
+    FreeControllerDmaResources(ctrl);
+}
+
+// Bring-up body; runs with ctrl.dma attached (BringUpController below).
+bool BringUpControllerBound(const pci::Device& dev, u32 ctrl_idx)
 {
     if (ctrl_idx >= kMaxNvmeControllers)
     {
@@ -1919,6 +2141,7 @@ bool BringUpController(const pci::Device& dev, u32 ctrl_idx)
     if (bar0.size == 0 || bar0.is_io)
     {
         core::Log(core::LogLevel::Error, "drivers/nvme", "BAR0 missing or I/O — not a valid NVMe controller");
+        AbortBringUp(ctrl);
         return false;
     }
     ctrl.bar0_is_64bit = bar0.is_64bit;
@@ -1938,6 +2161,7 @@ bool BringUpController(const pci::Device& dev, u32 ctrl_idx)
         if (mapped == nullptr)
         {
             core::DebugPanicOrWarn("drivers/nvme", "MapMmio failed for BAR0");
+            AbortBringUp(ctrl);
             return false;
         }
         mmio = static_cast<volatile u8*>(mapped);
@@ -1982,6 +2206,7 @@ bool BringUpController(const pci::Device& dev, u32 ctrl_idx)
     if (ctrl.mps_min > kHostMpsEncoding || ctrl.mps_max < kHostMpsEncoding)
     {
         core::Log(core::LogLevel::Error, "drivers/nvme", "controller cannot operate at 4 KiB host page size");
+        AbortBringUp(ctrl);
         return false;
     }
 
@@ -1999,13 +2224,13 @@ bool BringUpController(const pci::Device& dev, u32 ctrl_idx)
     if (!ResetAndEnable(ctrl))
     {
         core::Log(core::LogLevel::Error, "drivers/nvme", "reset / enable sequence failed");
-        FreeControllerDmaResources(ctrl);
+        AbortBringUp(ctrl);
         return false;
     }
 
     if (!IdentifyController(ctrl))
     {
-        FreeControllerDmaResources(ctrl);
+        AbortBringUp(ctrl);
         return false;
     }
 
@@ -2027,13 +2252,13 @@ bool BringUpController(const pci::Device& dev, u32 ctrl_idx)
 
     if (!EnumerateNamespaces(ctrl))
     {
-        FreeControllerDmaResources(ctrl);
+        AbortBringUp(ctrl);
         return false;
     }
     if (ctrl.ns_sector_count == 0u || ctrl.ns_sector_size == 0u)
     {
         core::Log(core::LogLevel::Error, "drivers/nvme", "namespace reports zero geometry");
-        FreeControllerDmaResources(ctrl);
+        AbortBringUp(ctrl);
         return false;
     }
 
@@ -2054,14 +2279,14 @@ bool BringUpController(const pci::Device& dev, u32 ctrl_idx)
 
     if (!CreateIoQueues(ctrl))
     {
-        FreeControllerDmaResources(ctrl);
+        AbortBringUp(ctrl);
         return false;
     }
 
     if (!RegisterAsBlockDevice(ctrl))
     {
         core::Log(core::LogLevel::Error, "drivers/nvme", "block-layer registration failed");
-        FreeControllerDmaResources(ctrl);
+        AbortBringUp(ctrl);
         return false;
     }
 
@@ -2072,6 +2297,29 @@ bool BringUpController(const pci::Device& dev, u32 ctrl_idx)
     __atomic_store_n(&ctrl.online, true, __ATOMIC_RELEASE);
     core::LogWith2Values(core::LogLevel::Info, "drivers/nvme", "online", "ctrl", ctrl_idx, "namespaces", ctrl.ns_count);
     return true;
+}
+
+// DP-20 bind: attach the DMA identity before BringUpControllerBound enables bus
+// mastering, refuse to bind when the attach fails, and detach on every failed
+// bring-up (whatever buffers are still registered are unmapped and the domain
+// is destroyed fail-closed, so a half-initialised controller reaches nothing).
+bool BringUpController(const pci::Device& dev, u32 ctrl_idx)
+{
+    if (ctrl_idx >= kMaxNvmeControllers)
+    {
+        return false;
+    }
+    Controller& ctrl = g_ctrls[ctrl_idx];
+    if (!NvmeDmaAttach(ctrl, dev.addr))
+    {
+        return false;
+    }
+    if (BringUpControllerBound(dev, ctrl_idx))
+    {
+        return true;
+    }
+    NvmeDmaDetach(ctrl);
+    return false;
 }
 
 u64 PanicWriteChunked(u64 base_lba, const u8* bytes, u64 len)
@@ -2174,6 +2422,16 @@ bool HandleDetachController(Controller& ctrl)
 {
     QueueSubmitScope lifecycle_guard(ctrl.lifecycle_lock);
     NvmeLifecycleBusyScope busy_scope;
+    // A suspended controller is offline by design and ResumeController is (or
+    // is about to be) re-creating its queues; detaching it now would unregister
+    // handles the resume then brings back (DP-10). Nothing is consumed here:
+    // pending_detach is left as it was (the NvmeHotplugPoll trigger is a local
+    // and sets none), and the first poll after the resume recomputes the real
+    // state.
+    if (__atomic_load_n(&ctrl.suspended, __ATOMIC_SEQ_CST))
+    {
+        return false;
+    }
 
     const bool was_online = __atomic_exchange_n(&ctrl.online, false, __ATOMIC_SEQ_CST);
     const bool was_pending = __atomic_exchange_n(&ctrl.pending_detach, false, __ATOMIC_SEQ_CST);
@@ -2310,7 +2568,7 @@ bool ReattachController(Controller& ctrl)
 
         if (ctrl.admin.sq_phys == 0 || ctrl.admin.cq_phys == 0)
         {
-            if (!QueueInit(ctrl.admin, ctrl.admin_queue_entries, 0u))
+            if (!QueueInit(ctrl, ctrl.admin, ctrl.admin_queue_entries, 0u))
                 return false;
         }
         else
@@ -2326,7 +2584,7 @@ bool ReattachController(Controller& ctrl)
 
         if (ctrl.io.sq_phys == 0 || ctrl.io.cq_phys == 0)
         {
-            if (!QueueInit(ctrl.io, ctrl.io_queue_entries, 1u))
+            if (!QueueInit(ctrl, ctrl.io, ctrl.io_queue_entries, 1u))
                 return false;
         }
         else
@@ -2403,17 +2661,15 @@ bool ReattachController(Controller& ctrl)
 
     if (ctrl.io_buf_virt == nullptr || ctrl.io_buf_phys == 0)
     {
-        auto stage_phys_r = mm::AllocateContiguousFrames(kIoBufPages);
-        if (!stage_phys_r)
+        const mm::PhysAddr stage_phys = NvmeDmaAlloc(ctrl, kIoBufPages); // zeroed
+        if (stage_phys == 0)
             return false;
-        ctrl.io_buf_phys = stage_phys_r.value();
+        ctrl.io_buf_phys = stage_phys;
         ctrl.io_buf_virt = static_cast<u8*>(mm::PhysToVirt(ctrl.io_buf_phys));
-        for (u64 i = 0; i < kIoBufBytes; ++i)
-            ctrl.io_buf_virt[i] = 0;
     }
     if (ctrl.prp_list_virt == nullptr || ctrl.prp_list_phys == 0)
     {
-        const mm::PhysAddr list_phys = AllocZeroedPage();
+        const mm::PhysAddr list_phys = NvmeDmaAlloc(ctrl, 1u);
         if (list_phys == 0)
             return false;
         ctrl.prp_list_phys = list_phys;
@@ -2482,34 +2738,9 @@ void TeardownController(Controller& ctrl)
         ctrl.prev_ns_block_handles[i] = kBlockHandleInvalid;
     }
 
-    if (ctrl.mmio != nullptr && Reg32(ctrl, kRegCsts) != kMmioGone)
-    {
-        const u32 cc = Reg32(ctrl, kRegCc);
-        if ((cc & kCcEnable) != 0u)
-        {
-            Reg32(ctrl, kRegCc) = cc & ~kCcEnable;
-            (void)WaitReady(ctrl, 0u);
-        }
-    }
-    if (ctrl.has_pci_addr)
-    {
-        if (ctrl.irq_vector != 0u)
-        {
-            pci::PciMsixFunctionMask(ctrl.pci_addr);
-        }
-        const u32 cmd_status = pci::PciConfigRead32(ctrl.pci_addr, 0x04);
-        if (cmd_status != 0xFFFFFFFFu)
-        {
-            const u16 cmd = static_cast<u16>(cmd_status & 0xFFFFu);
-            if ((cmd & kPciCmdBusMaster) != 0u)
-            {
-                const u16 new_cmd = static_cast<u16>(cmd & ~kPciCmdBusMaster);
-                pci::PciConfigWrite32(ctrl.pci_addr, 0x04, static_cast<u32>(new_cmd));
-            }
-        }
-    }
-
+    StopControllerDma(ctrl);
     FreeControllerDmaResources(ctrl);
+    NvmeDmaDetach(ctrl);
 
     ctrl.mmio = nullptr;
     ctrl.cap = 0;
@@ -2557,10 +2788,17 @@ void TeardownController(Controller& ctrl)
 
 void ResumeController(Controller& ctrl)
 {
-    if (!__atomic_exchange_n(&ctrl.suspended, false, __ATOMIC_ACQ_REL))
+    // Suspend and resume are one serial flow (BSP-pinned PowerSuspendToRam),
+    // so a plain load is the claim; `suspended` stays set until the scope
+    // below clears it, so health/hotplug polls and detach skip this
+    // controller for the whole resume.
+    // GAP: nothing enforces a single caller. NvmeSuspendResume is the only one
+    // today; a second caller needs the atomic exchange claim back.
+    if (!__atomic_load_n(&ctrl.suspended, __ATOMIC_ACQUIRE))
     {
         return;
     }
+    ResumeSuspendedScope suspended_scope(ctrl);
     if (!ctrl.suspended_online)
     {
         return;
@@ -2625,36 +2863,41 @@ void ResumeController(Controller& ctrl)
         pci::PciMsixFunctionUnmask(ctrl.pci_addr);
     }
 
-    // S3 resume runs with interrupts disabled and every other task frozen:
-    // ResumePolledScope makes the admin commands below bypass the queue
-    // mutexes (NvmePanicBypassLocks) instead of sleeping on one a frozen task
-    // may hold. Admin completions are always polled (WaitForCqe).
-    ResumePolledScope polled_scope;
-    ConfigurePowerAndQueues(ctrl);
-
-    const u32 qs0 = (ctrl.io_queue_entries - 1u) & 0xFFFFu;
-
-    SqEntry cq_cmd{};
-    cq_cmd.cdw0 = kAdminOpCreateCq;
-    cq_cmd.prp1 = ctrl.io.cq_phys;
-    cq_cmd.cdw10 = (1u & 0xFFFFu) | (qs0 << 16u);
-    cq_cmd.cdw11 = 0x1u | ((ctrl.irq_vector != 0u) ? (1u << 1u) : 0u);
-    if (!SubmitAndWait(ctrl, ctrl.admin, cq_cmd))
+    bool io_queues_created = false;
     {
-        return;
+        // On S3 resume interrupts are off and every other task is frozen; on a
+        // suspend rollback neither holds (see g_resume_polled_apic GAP).
+        // ResumePolledScope makes the admin commands below bypass the queue
+        // mutexes (NvmePanicBypassLocks) instead of sleeping on one a frozen
+        // task may hold. Admin completions are always polled (WaitForCqe).
+        ResumePolledScope polled_scope;
+        ConfigurePowerAndQueues(ctrl);
+
+        const u32 qs0 = (ctrl.io_queue_entries - 1u) & 0xFFFFu;
+
+        SqEntry cq_cmd{};
+        cq_cmd.cdw0 = kAdminOpCreateCq;
+        cq_cmd.prp1 = ctrl.io.cq_phys;
+        cq_cmd.cdw10 = (1u & 0xFFFFu) | (qs0 << 16u);
+        cq_cmd.cdw11 = 0x1u | ((ctrl.irq_vector != 0u) ? (1u << 1u) : 0u);
+
+        SqEntry sq_cmd{};
+        sq_cmd.cdw0 = kAdminOpCreateSq;
+        sq_cmd.prp1 = ctrl.io.sq_phys;
+        sq_cmd.cdw10 = (1u & 0xFFFFu) | (qs0 << 16u);
+        sq_cmd.cdw11 = 0x1u | (1u << 16u);
+
+        io_queues_created = SubmitAndWait(ctrl, ctrl.admin, cq_cmd) && SubmitAndWait(ctrl, ctrl.admin, sq_cmd);
     }
 
-    SqEntry sq_cmd{};
-    sq_cmd.cdw0 = kAdminOpCreateSq;
-    sq_cmd.prp1 = ctrl.io.sq_phys;
-    sq_cmd.cdw10 = (1u & 0xFFFFu) | (qs0 << 16u);
-    sq_cmd.cdw11 = 0x1u | (1u << 16u);
-    if (!SubmitAndWait(ctrl, ctrl.admin, sq_cmd))
+    // The bypass must be over before `online` is published (DP-10): once it
+    // is true, SubmitAndWait admits I/O, and a task preempted onto this CPU
+    // during a rollback would otherwise post to the I/O queue without q.lock
+    // while another CPU holds it.
+    if (io_queues_created)
     {
-        return;
+        __atomic_store_n(&ctrl.online, true, __ATOMIC_RELEASE);
     }
-
-    __atomic_store_n(&ctrl.online, true, __ATOMIC_RELEASE);
 }
 
 } // namespace
@@ -2776,11 +3019,20 @@ bool NvmeReadSmartLog(u32 ctrl_idx, NvmeSmartLog* out)
     {
         *out = NvmeSmartLog{};
     }
-    if (!NvmeControllerOnline(ctrl_idx) || out == nullptr)
+    if (out == nullptr)
     {
         return false;
     }
+    // In-flight scope first, then the `online` check (the order the I/O
+    // entry points use): SubmitAndWait gates only I/O queues on `online`, so
+    // a check made outside the scope could let this admin command run after
+    // NvmeSuspendPrepare saw g_nvme_in_flight == 0, while ResumeController
+    // bypasses the admin queue lock.
     NvmeIoFlightScope flight;
+    if (!NvmeControllerOnline(ctrl_idx))
+    {
+        return false;
+    }
     return ReadSmartLogInternal(g_ctrls[ctrl_idx], out);
 }
 

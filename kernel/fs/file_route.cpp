@@ -259,6 +259,14 @@ bool ParseRamVolPath(const ::duetos::core::Process* proc, const char* path, char
 }
 
 // Build a duetfs::Device descriptor from a mount block-handle.
+// Volume identity for fs_watch events: the same (backend, handle) pair
+// VfsMapPathForProcess reports, so a watch keyed on a backend path only
+// sees events from its own volume.
+::duetos::fs::FsWatchVolume WatchVolume(VfsBackend backend, u32 handle)
+{
+    return ::duetos::fs::FsWatchVolume{static_cast<u32>(backend), handle};
+}
+
 duetos::fs::duetfs::Device DuetFsDeviceFor(u32 block_handle)
 {
     return duetos::fs::duetfs::DeviceForMountHandle(block_handle);
@@ -981,6 +989,8 @@ static u64 ReadForProcessImpl(::duetos::core::Process* proc, u64 handle, void* d
         usize got = 0;
         if (!DuetFsHandleNodeIsLive(h))
             return u64(-1); // node id reused by another file
+        if (h.cursor > 0xFFFFFFFFull)
+            return 0; // past any DuetFS EOF (u32 sizes); never narrow the cursor
         const u32 st = duetfs_read_file(&dev, h.duetfs_node_id, static_cast<u32>(h.cursor), dst, take, &got);
         if (st != duetos::fs::duetfs::kStatusOk)
             return u64(-1);
@@ -1115,12 +1125,14 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         // file + charges the quota and rejects a sealed file
         // (-1 == EROFS/ENOSPC-equivalent, same shape as the other
         // backends' failure return).
-        const duetos::i64 wrote = duetos::fs::RamVolWrite(h.ramvol_path, h.cursor, src, len);
+        duetos::u64 ram_node = 0;
+        const duetos::i64 wrote = duetos::fs::RamVolWrite(h.ramvol_path, h.cursor, src, len, &ram_node);
         if (wrote < 0)
             return u64(-1);
-        // Keep Linux file mmaps of the same file coherent (page cache).
-        PageCacheNoteBackingWrite(BackingIdentityOf(Process::kLinuxFdBackingRamVol, 0, 0, 0), h.ramvol_path, h.cursor,
-                                  src, static_cast<u64>(wrote));
+        // Keep Linux file mmaps of the same file coherent (page cache): by
+        // the node the write reached, never by re-resolving the path.
+        PageCacheNoteBackingWrite(BackingIdentityOf(Process::kLinuxFdBackingRamVol, 0, ram_node, 0), h.ramvol_path,
+                                  h.cursor, src, static_cast<u64>(wrote));
         h.cursor += static_cast<u64>(wrote);
         if (!operation.CommitMutable(h))
             return u64(-1);
@@ -1132,6 +1144,10 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         const auto dev = DuetFsDeviceFor(h.duetfs_block_handle);
         if (!DuetFsHandleNodeIsLive(h))
             return u64(-1); // node id reused by another file: never write it
+        // DuetFS files end at kMaxFileBytes (u32 on-disk size): a cursor at
+        // or past 4 GiB narrowed to u32 would write at cursor - 4 GiB.
+        if (h.cursor > duetos::fs::duetfs::kMaxFileBytes || len > duetos::fs::duetfs::kMaxFileBytes - h.cursor)
+            return u64(-1);
         usize wrote = 0;
         const u32 st = duetfs_write_at(&dev, h.duetfs_node_id, static_cast<u32>(h.cursor), src, len, &wrote);
         if (st != duetos::fs::duetfs::kStatusOk)
@@ -1500,7 +1516,8 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
         }
         if (init_len > 0)
             ::duetos::core::RecordFsWrite(proc, init_len);
-        ::duetos::fs::FsWatchPublish(ntfs_sub, ::duetos::fs::FsWatchMask::kCreate);
+        ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::Ntfs, ntfs_handle), ntfs_sub,
+                                             ::duetos::fs::FsWatchMask::kCreate);
         return handle;
     }
     char rv_abs[kPathMax];
@@ -1522,12 +1539,17 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
             return u64(-1);
         if (init_len > 0 && init_bytes != nullptr)
         {
-            const i64 wrote = duetos::fs::RamVolWrite(rv_abs, 0, init_bytes, init_len);
+            // RamVolCreate keeps an existing file, which may be mmapped:
+            // note the write by the node it reached.
+            duetos::u64 ram_node = 0;
+            const i64 wrote = duetos::fs::RamVolWrite(rv_abs, 0, init_bytes, init_len, &ram_node);
             if (wrote < 0 || static_cast<u64>(wrote) != init_len)
             {
                 (void)duetos::fs::RamVolUnlink(rv_abs);
                 return u64(-1);
             }
+            PageCacheNoteBackingWrite(BackingIdentityOf(Process::kLinuxFdBackingRamVol, 0, ram_node, 0), rv_abs, 0,
+                                      init_bytes, init_len);
         }
         Process::Win32FileHandle rh{};
         rh.named_pipe_registry_slot = -1;
@@ -1547,7 +1569,8 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
         }
         if (init_len > 0)
             ::duetos::core::RecordFsWrite(proc, init_len);
-        ::duetos::fs::FsWatchPublish(rv_abs, ::duetos::fs::FsWatchMask::kCreate);
+        ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::RamVol, 0), rv_abs,
+                                             ::duetos::fs::FsWatchMask::kCreate);
         return handle;
     }
     if (!ParseDiskPath(proc, path, &disk_idx, disk_rest))
@@ -1648,7 +1671,8 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
     // matters as much as the in-place write surface.
     if (init_len > 0)
         ::duetos::core::RecordFsWrite(proc, init_len);
-    ::duetos::fs::FsWatchPublish(disk_rest, ::duetos::fs::FsWatchMask::kCreate);
+    ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::Fat32, disk_idx), disk_rest,
+                                         ::duetos::fs::FsWatchMask::kCreate);
     const u64 handle = reservation.Publish(h);
     if (handle == u64(-1))
     {
@@ -1917,7 +1941,8 @@ bool UnlinkForProcess(::duetos::core::Process* proc, const char* path, bool* out
         {
             return false;
         }
-        ::duetos::fs::FsWatchPublish(duet_sub, ::duetos::fs::FsWatchMask::kDelete);
+        ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::DuetFs, duet_handle), duet_sub,
+                                             ::duetos::fs::FsWatchMask::kDelete);
         return true;
     }
     u32 ntfs_handle = 0;
@@ -1936,7 +1961,8 @@ bool UnlinkForProcess(::duetos::core::Process* proc, const char* path, bool* out
             return false;
         if (!ntfs::NtfsDeleteFile(*vol, ntfs_sub))
             return false;
-        ::duetos::fs::FsWatchPublish(ntfs_sub, ::duetos::fs::FsWatchMask::kDelete);
+        ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::Ntfs, ntfs_handle), ntfs_sub,
+                                             ::duetos::fs::FsWatchMask::kDelete);
         return true;
     }
     char rv_abs[kPathMax];
@@ -1948,7 +1974,8 @@ bool UnlinkForProcess(::duetos::core::Process* proc, const char* path, bool* out
             return false;
         if (!duetos::fs::RamVolUnlink(rv_abs))
             return false;
-        ::duetos::fs::FsWatchPublish(rv_abs, ::duetos::fs::FsWatchMask::kDelete);
+        ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::RamVol, 0), rv_abs,
+                                             ::duetos::fs::FsWatchMask::kDelete);
         return true;
     }
     u32 idx = 0;
@@ -1977,7 +2004,7 @@ bool UnlinkForProcess(::duetos::core::Process* proc, const char* path, bool* out
             *out_sharing_violation = deleted == Win32Fat32MutateResult::SharingViolation;
         return false;
     }
-    ::duetos::fs::FsWatchPublish(rest, ::duetos::fs::FsWatchMask::kDelete);
+    ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::Fat32, idx), rest, ::duetos::fs::FsWatchMask::kDelete);
     return true;
 }
 
@@ -2035,10 +2062,10 @@ bool AllowRenameEndpoints(const char* src, const char* dst)
            !::duetos::security::PersistenceCheck(dst, "rename-dst");
 }
 
-void PublishRenameWatch(const char* src, const char* dst)
+void PublishRenameWatch(::duetos::fs::FsWatchVolume volume, const char* src, const char* dst)
 {
-    ::duetos::fs::FsWatchPublish(src, ::duetos::fs::FsWatchMask::kMovedFrom);
-    ::duetos::fs::FsWatchPublish(dst, ::duetos::fs::FsWatchMask::kMovedTo);
+    ::duetos::fs::FsWatchPublishOnVolume(volume, src, ::duetos::fs::FsWatchMask::kMovedFrom);
+    ::duetos::fs::FsWatchPublishOnVolume(volume, dst, ::duetos::fs::FsWatchMask::kMovedTo);
 }
 } // namespace
 
@@ -2064,7 +2091,7 @@ bool RenameForProcess(::duetos::core::Process* proc, const char* src, const char
                                            reinterpret_cast<const u8*>(duet_dst_sub), d_len + 1);
         if (st != duetos::fs::duetfs::kStatusOk)
             return false;
-        PublishRenameWatch(duet_src_sub, duet_dst_sub);
+        PublishRenameWatch(WatchVolume(VfsBackend::DuetFs, duet_src_h), duet_src_sub, duet_dst_sub);
         return true;
     }
     char rv_src[kPathMax];
@@ -2073,7 +2100,7 @@ bool RenameForProcess(::duetos::core::Process* proc, const char* src, const char
     {
         if (!AllowRenameEndpoints(rv_src, rv_dst) || !duetos::fs::RamVolRename(rv_src, rv_dst))
             return false;
-        PublishRenameWatch(rv_src, rv_dst);
+        PublishRenameWatch(WatchVolume(VfsBackend::RamVol, 0), rv_src, rv_dst);
         return true;
     }
     u32 ntfs_src_h = 0;
@@ -2089,7 +2116,7 @@ bool RenameForProcess(::duetos::core::Process* proc, const char* src, const char
             return false;
         if (!ntfs::NtfsRename(*vol, ntfs_src_sub, ntfs_dst_sub))
             return false;
-        PublishRenameWatch(ntfs_src_sub, ntfs_dst_sub);
+        PublishRenameWatch(WatchVolume(VfsBackend::Ntfs, ntfs_src_h), ntfs_src_sub, ntfs_dst_sub);
         return true;
     }
     u32 src_idx = 0;
@@ -2114,7 +2141,7 @@ bool RenameForProcess(::duetos::core::Process* proc, const char* src, const char
             *out_sharing_violation = moved == Win32Fat32MutateResult::SharingViolation;
         return false;
     }
-    PublishRenameWatch(src_rest, dst_rest);
+    PublishRenameWatch(WatchVolume(VfsBackend::Fat32, src_idx), src_rest, dst_rest);
     return true;
 }
 
@@ -2139,7 +2166,8 @@ bool MkdirForProcess(::duetos::core::Process* proc, const char* path)
                                           duetos::fs::duetfs::kKindDir, &new_id);
         if (st != duetos::fs::duetfs::kStatusOk)
             return false;
-        ::duetos::fs::FsWatchPublish(duet_sub, ::duetos::fs::FsWatchMask::kCreate | ::duetos::fs::FsWatchMask::kIsDir);
+        ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::DuetFs, duet_handle), duet_sub,
+                                             ::duetos::fs::FsWatchMask::kCreate | ::duetos::fs::FsWatchMask::kIsDir);
         return true;
     }
     u32 ntfs_handle = 0;
@@ -2153,7 +2181,8 @@ bool MkdirForProcess(::duetos::core::Process* proc, const char* path)
             return false;
         if (!ntfs::NtfsCreateFile(*vol, ntfs_sub, true, nullptr))
             return false;
-        ::duetos::fs::FsWatchPublish(ntfs_sub, ::duetos::fs::FsWatchMask::kCreate | ::duetos::fs::FsWatchMask::kIsDir);
+        ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::Ntfs, ntfs_handle), ntfs_sub,
+                                             ::duetos::fs::FsWatchMask::kCreate | ::duetos::fs::FsWatchMask::kIsDir);
         return true;
     }
     char rv_abs[kPathMax];
@@ -2163,7 +2192,8 @@ bool MkdirForProcess(::duetos::core::Process* proc, const char* path)
             return false;
         if (!duetos::fs::RamVolMkdir(rv_abs))
             return false;
-        ::duetos::fs::FsWatchPublish(rv_abs, ::duetos::fs::FsWatchMask::kCreate | ::duetos::fs::FsWatchMask::kIsDir);
+        ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::RamVol, 0), rv_abs,
+                                             ::duetos::fs::FsWatchMask::kCreate | ::duetos::fs::FsWatchMask::kIsDir);
         return true;
     }
     u32 disk_idx = 0;
@@ -2180,7 +2210,8 @@ bool MkdirForProcess(::duetos::core::Process* proc, const char* path)
         arch::SerialWrite("\"\n");
         return false;
     }
-    ::duetos::fs::FsWatchPublish(disk_rest, ::duetos::fs::FsWatchMask::kCreate | ::duetos::fs::FsWatchMask::kIsDir);
+    ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::Fat32, disk_idx), disk_rest,
+                                         ::duetos::fs::FsWatchMask::kCreate | ::duetos::fs::FsWatchMask::kIsDir);
     return true;
 }
 
@@ -2201,7 +2232,8 @@ bool RmdirForProcess(::duetos::core::Process* proc, const char* path)
         {
             return false;
         }
-        ::duetos::fs::FsWatchPublish(duet_sub, ::duetos::fs::FsWatchMask::kDelete | ::duetos::fs::FsWatchMask::kIsDir);
+        ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::DuetFs, duet_handle), duet_sub,
+                                             ::duetos::fs::FsWatchMask::kDelete | ::duetos::fs::FsWatchMask::kIsDir);
         return true;
     }
     u32 ntfs_handle = 0;
@@ -2218,7 +2250,8 @@ bool RmdirForProcess(::duetos::core::Process* proc, const char* path)
             return false;
         if (!ntfs::NtfsDeleteFile(*vol, ntfs_sub))
             return false;
-        ::duetos::fs::FsWatchPublish(ntfs_sub, ::duetos::fs::FsWatchMask::kDelete | ::duetos::fs::FsWatchMask::kIsDir);
+        ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::Ntfs, ntfs_handle), ntfs_sub,
+                                             ::duetos::fs::FsWatchMask::kDelete | ::duetos::fs::FsWatchMask::kIsDir);
         return true;
     }
     char rv_abs[kPathMax];
@@ -2228,7 +2261,8 @@ bool RmdirForProcess(::duetos::core::Process* proc, const char* path)
             return false;
         if (!duetos::fs::RamVolRmdir(rv_abs))
             return false;
-        ::duetos::fs::FsWatchPublish(rv_abs, ::duetos::fs::FsWatchMask::kDelete | ::duetos::fs::FsWatchMask::kIsDir);
+        ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::RamVol, 0), rv_abs,
+                                             ::duetos::fs::FsWatchMask::kDelete | ::duetos::fs::FsWatchMask::kIsDir);
         return true;
     }
     u32 disk_idx = 0;
@@ -2242,7 +2276,8 @@ bool RmdirForProcess(::duetos::core::Process* proc, const char* path)
         return false;
     if (!fat32::Fat32RmdirAtPath(vol, disk_rest))
         return false;
-    ::duetos::fs::FsWatchPublish(disk_rest, ::duetos::fs::FsWatchMask::kDelete | ::duetos::fs::FsWatchMask::kIsDir);
+    ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::Fat32, disk_idx), disk_rest,
+                                         ::duetos::fs::FsWatchMask::kDelete | ::duetos::fs::FsWatchMask::kIsDir);
     return true;
 }
 
@@ -2264,6 +2299,10 @@ bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new
         {
             return false;
         }
+        // DuetFS sizes end at kMaxFileBytes (u32): narrowing 4 GiB would
+        // truncate to 0.
+        if (new_size > duetos::fs::duetfs::kMaxFileBytes)
+            return false;
         const auto dev = DuetFsDeviceFor(resolved.duetfs_block_handle);
         if (duetfs_truncate(&dev, resolved.duetfs_node_id, static_cast<u32>(new_size)) != duetos::fs::duetfs::kStatusOk)
             return false;
@@ -2302,10 +2341,11 @@ bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new
             return false;
         if (::duetos::security::PersistenceCheck(rv_abs, "truncate"))
             return false;
-        if (!duetos::fs::RamVolTruncate(rv_abs, new_size))
+        duetos::u64 ram_node = 0;
+        if (!duetos::fs::RamVolTruncate(rv_abs, new_size, &ram_node))
             return false;
-        PageCacheNoteBackingTruncate(BackingIdentityOf(::duetos::core::Process::kLinuxFdBackingRamVol, 0, 0, 0), rv_abs,
-                                     new_size);
+        PageCacheNoteBackingTruncate(BackingIdentityOf(::duetos::core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0),
+                                     rv_abs, new_size);
         return true;
     }
     u32 disk_idx = 0;
@@ -2338,7 +2378,8 @@ bool SymlinkForProcess(::duetos::core::Process* proc, const char* path, const ch
             return false;
         if (!duetos::fs::RamVolSymlink(rv_abs, target))
             return false;
-        ::duetos::fs::FsWatchPublish(rv_abs, ::duetos::fs::FsWatchMask::kCreate);
+        ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::RamVol, 0), rv_abs,
+                                             ::duetos::fs::FsWatchMask::kCreate);
         return true;
     }
     u32 duet_handle = 0;
@@ -2353,7 +2394,8 @@ bool SymlinkForProcess(::duetos::core::Process* proc, const char* path, const ch
                                          reinterpret_cast<const u8*>(target), tgt_len + 1, &new_id);
     if (st != duetos::fs::duetfs::kStatusOk)
         return false;
-    ::duetos::fs::FsWatchPublish(duet_sub, ::duetos::fs::FsWatchMask::kCreate);
+    ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::DuetFs, duet_handle), duet_sub,
+                                         ::duetos::fs::FsWatchMask::kCreate);
     return true;
 }
 

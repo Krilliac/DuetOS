@@ -4952,7 +4952,11 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tpm/tpm_nv.cpp"
 )
+# The kernel's epoch-counter read path compiled verbatim (TestEpochRealReadPath).
+host_kernel_function(tpm_sealed_baseline_wave26 drivers/tpm/tpm_baseline_boot.cpp "template <typename Fn> auto RetryNvBusy" tsb_retry_nv_busy)
+host_kernel_function(tpm_sealed_baseline_wave26 drivers/tpm/tpm_baseline_boot.cpp "TpmNvError ReadEpoch" tsb_read_epoch)
 
 # Wave 26: 802.11w SA Query + SAE retransmit timers (same TU set as wpa3_sae_mlme_live_wave25).
 add_host_test(wifi_saquery_sae_retrans_wave26)
@@ -5227,6 +5231,13 @@ host_kernel_function_optional(storage_nvme_cid_timeout_deep drivers/storage/nvme
 host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "i32 NvmeDoIo" nvc_do_io)
 host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "u64 PanicWriteChunked" nvc_panic_write_chunked)
 host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "void ResumeController" nvc_resume_controller)
+# b1s (deep-pass DP-10): the NVMe suspend-rollback detach race. The resume keeps
+# `suspended` set to the end, detach refuses a suspended controller, and the
+# resume lock bypass is per CPU and ends before `online` is published;
+# test_storage_nvme_cid_timeout_deep compiles the production
+# HandleDetachController and NvmeReadSmartLog verbatim.
+host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "bool HandleDetachController" nvc_handle_detach)
+host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "bool NvmeReadSmartLog" nvc_read_smart_log)
 
 # Deep pass C-S3/C-S8 (AHCI): IssueSlot0 runs AHCI 1.3.1 sec 6.2.2.1 recovery
 # (ST=0, CR=0, clear errors, COMRESET when needed) before failing, and the
@@ -5263,6 +5274,9 @@ host_kernel_function(diag_minidump_emit_serialise diag/minidump.cpp "void EmitMi
 # exiting process's own reference, socket refs are generation-tagged, and DNS
 # answers are readable only through their query receipt (transaction + owner).
 # Real kernel/net/{socket,stack}.cpp under the hosted net shim.
+# Links the hosted Rust parser staticlib and compiles the production net TUs
+# (GNU builtins / inline asm), so like net_stack_restart it is Unix/Clang only.
+if(NOT MSVC)
 add_host_test(net_socket_ownership_deep)
 target_compile_definitions(test_net_socket_ownership_deep PRIVATE DUETOS_HOST_TEST=1)
 target_compile_options(
@@ -5309,6 +5323,7 @@ set_property(
     TARGET test_net_socket_ownership_deep
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
 )
+endif()
 
 # Deep-pass L3 (B-S5): SCM_RIGHTS in-flight descriptors are keyed by target
 # socket incarnation; enqueue after the target's close, or onto a recycled
@@ -5322,3 +5337,1920 @@ add_host_test(linux_memfd_lifetime_deep)
 target_compile_definitions(test_linux_memfd_lifetime_deep PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(linux_memfd_lifetime_deep subsystems/linux/syscall_fs_mut.cpp "i64 TryFtruncateMemfd" lmd_try_ftruncate_memfd)
 host_kernel_function(linux_memfd_lifetime_deep subsystems/linux/extra_syscalls.cpp "bool MemfdPagesForSize" lmd_memfd_pages_for_size)
+
+# Deep-pass wave 2, lane w2b (E-S5, E-S5b, E-S3): Task Manager and
+# live-update kill by process PID (not task TID); live-update reload-all
+# respawns the recorded source and writable-store images never spawn with
+# trusted caps. Production functions compiled verbatim against fakes.
+add_host_test(w2b_kill_and_live_update)
+host_kernel_function(w2b_kill_and_live_update apps/taskman.cpp "void OnKillConfirm" w2b_taskman_on_kill_confirm)
+host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "void CopyName" w2b_lu_copy_name)
+host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "bool NamesEqual" w2b_lu_names_equal)
+host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "const char* Basename" w2b_lu_basename)
+host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "LiveSlot* FindSlot" w2b_lu_find_slot)
+host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "LiveSlot* GetOrAllocSlot" w2b_lu_get_or_alloc_slot)
+host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "void RetirePriorPid" w2b_lu_retire_prior_pid)
+host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "bool ResolveImage" w2b_lu_resolve_image)
+host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "bool LooksLikeElf64" w2b_lu_looks_like_elf64)
+host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "bool LooksLikePe" w2b_lu_looks_like_pe)
+host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "void SubcmdReload" w2b_lu_subcmd_reload)
+host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "void SubcmdReloadAll" w2b_lu_subcmd_reload_all)
+
+# w2d (C-S7): HID Report Count cap in the gamepad layout walk. Links the
+# real hid_gamepad.cpp; a 0xFFFFFFFF count must stay bounded and a layout
+# whose Input bits wrap u32 or exceed any deliverable report is rejected.
+add_host_test(hid_report_count_cap)
+target_compile_definitions(test_hid_report_count_cap PRIVATE DUETOS_HOSTED_TEST=1)
+target_sources(test_hid_report_count_cap PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_gamepad.cpp")
+
+# w2d (C-S1): Intel RCS ring consumers must not retain the caller-owned
+# GpuInfo Bringup ran against (GpuInit's stack record). Links the real
+# intel_gpu.cpp; the probe's record is freed before a ring submission.
+add_host_test(intel_info_lifetime)
+target_compile_definitions(test_intel_info_lifetime PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_intel_info_lifetime
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/intel_gpu.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/intel_guc.cpp"
+)
+
+# w2d (C-S5): virtio-gpu mode reset must not free the scanout backing the CPU
+# framebuffer still maps. Links the real virtio_gpu.cpp against a fake
+# controlq (VirtioGpuInstallTestControlq seam) and a never-reusing fake frame
+# allocator that frees host memory on release.
+add_host_test(virtio_gpu_scanout_lifetime)
+target_compile_definitions(test_virtio_gpu_scanout_lifetime PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_virtio_gpu_scanout_lifetime
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/virtio_gpu.cpp"
+)
+
+# w2d (C-S4): virtio-balloon PFN batches the device never acknowledged keep
+# their frames held (no FreeFrame, no reuse of desc 0 / the PFN page) until a
+# device reset. Links the real virtio_balloon.cpp against fake transport.
+add_host_test(virtio_balloon_inflight)
+target_compile_definitions(test_virtio_balloon_inflight PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_virtio_balloon_inflight
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/virtio/virtio_balloon.cpp"
+)
+
+# w2a (E-S10, E-S11, E-S12, E-S9/S15/S16): freestanding Win32 DLL sources
+# (advapi32/ntdll RNG, crypt32, bcrypt, winhttp, wininet, and the
+# rpcrt4/rpcrt4_32/ole32/ole32_32 UUID/GUID generators) compiled verbatim
+# into C host tests with their int-0x80 syscall wrappers swapped for
+# recording mocks (DUETOS_<LIB>_HOST_TEST). GNU inline asm elsewhere in those
+# TUs keeps them off MSVC; the production code is LLP64 Win32 C, so the
+# strict host conversion/pedantic warnings are relaxed for these targets.
+if(NOT MSVC)
+    foreach(
+        _w2a
+        advapi32_rng
+        ntdll_rng
+        crypt32
+        bcrypt
+        winhttp
+        wininet
+        uuid_rpcrt4
+        uuid_rpcrt4_32
+        uuid_ole32
+        uuid_ole32_32
+        advapi32_crypthash
+        msvcp140_random_device
+        ole32_32_dcom_cid
+        ws2_32_errno
+        advapi32_32_crypthash
+    )
+        add_executable(test_w2a_${_w2a} test_w2a_${_w2a}.c)
+        target_compile_options(
+            test_w2a_${_w2a}
+            PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
+                    -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+                    -Wno-cast-function-type
+        )
+        target_link_libraries(test_w2a_${_w2a} PRIVATE Threads::Threads)
+        add_test(NAME w2a_${_w2a} COMMAND test_w2a_${_w2a})
+    endforeach()
+endif()
+
+# Deep-pass wave 2 lane w2c: capability / credential / namespace gates.
+# A-S7/B-S4: SYS_AUDIO_READ requires kCapInput before CaptureStart.
+add_host_test(audio_capture_cap_deep)
+target_compile_definitions(test_audio_capture_cap_deep PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_audio_capture_cap_deep PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/syscall/audio_syscall.cpp")
+# B-S9: Linux credential setters refuse changes they cannot apply.
+add_host_test(linux_cred_setters_deep)
+target_compile_definitions(test_linux_cred_setters_deep PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_linux_cred_setters_deep PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/syscall_cred.cpp")
+# B-S19: Linux tty fd 1/2, sendfile and /dev/tty writes to COM1 require kCapSerialConsole.
+add_host_test(linux_tty_serial_cap_deep)
+target_compile_definitions(test_linux_tty_serial_cap_deep PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(linux_tty_serial_cap_deep subsystems/linux/syscall_io.cpp "bool LinuxTtySerialWriteAllowed" lts_tty_gate)
+host_kernel_function(linux_tty_serial_cap_deep subsystems/linux/syscall_io.cpp "i64 LinuxTtyWriteToSerial" lts_tty_write)
+host_kernel_function(linux_tty_serial_cap_deep subsystems/linux/syscall_io.cpp "bool SendfileOutIsReservedTty" lts_sendfile_is_tty)
+host_kernel_function(linux_tty_serial_cap_deep subsystems/linux/syscall_io.cpp "i64 SendfileWriteChunk" lts_sendfile_chunk)
+host_kernel_function(linux_tty_serial_cap_deep subsystems/linux/syscall_io.cpp "i64 DoWrite" lts_do_write)
+host_kernel_function(linux_tty_serial_cap_deep subsystems/linux/syscall_io.cpp "i64 DoSendfile" lts_do_sendfile)
+host_kernel_function(linux_tty_serial_cap_deep subsystems/linux/syscall_file.cpp "i64 LinuxWriteVirtualFile" lts_write_virtual_file)
+# B-S15: inotify watches resolve through the caller's namespace and stay on their volume.
+add_host_test(linux_inotify_namespace_deep)
+target_compile_definitions(test_linux_inotify_namespace_deep PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_linux_inotify_namespace_deep PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/inotify.cpp"
+                                                         "${CMAKE_SOURCE_DIR}/../../kernel/fs/fs_watch.cpp")
+
+# w2e (D-S2): SMB2/SMB3 message signing. smb2.cpp now signs/verifies through
+# smb2_sign.cpp (HMAC-SHA256, AES-128-CMAC, SP800-108 KDF), so the existing
+# wave-19 SMB2 target needs those TUs too.
+set(_w2e_smb2_sign_srcs
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/smb2_sign.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_cmac.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+target_sources(test_smb2_client_wave19 PRIVATE ${_w2e_smb2_sign_srcs})
+add_host_test(smb2_signing)
+target_compile_definitions(test_smb2_signing PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_smb2_signing
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/smb2_auth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/smb2.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+        ${_w2e_smb2_sign_srcs}
+)
+
+# w2f (D-S11): web JPEG decoder signed-overflow hardening (saturated DC
+# predictor + dequantisation, i64 IDCT). halt_on_error makes any leftover UB
+# fail the test in the sanitizer lane instead of only printing a report.
+add_host_test(web_jpeg_overflow_w2f)
+target_sources(
+    test_web_jpeg_overflow_w2f
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/jpeg.cpp"
+)
+set_tests_properties(
+    web_jpeg_overflow_w2f
+    PROPERTIES ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1"
+)
+
+# Deep-pass wave 2, lane w2g (A-S8, A-S9): image guard boot mode resolution,
+# gate decision table and block_unsigned fail-closed. Header-only
+# (security/guard_boot_policy.h, security/guard_mitigations.h).
+add_host_test(w2g_guard_policy)
+target_compile_definitions(test_w2g_guard_policy PRIVATE DUETOS_HOST_TEST=1)
+
+# w2f (D-S14): privileged fs.write executor replaces via a verified staging
+# copy under the volume lock instead of delete-then-create.
+add_host_test(web_priv_fs_write_w2f)
+target_compile_definitions(test_web_priv_fs_write_w2f PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_web_priv_fs_write_w2f
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/priv_fs_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/privilege/scope.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+)
+target_link_libraries(test_web_priv_fs_write_w2f PRIVATE Threads::Threads)
+
+# w2i (BS1-BS4): loopback-bound TCP listeners never reachable from the wire,
+# close() queues the FIN behind unsent data, full-MSS segments with
+# timestamps/SACK fit one Ethernet frame, and a peer-half-closed child stays
+# accept()able (real stack + TCP TUs, frames injected via NetStackInjectRx).
+# Needs the hosted Rust parser staticlib (defined only off MSVC): Unix/Clang only.
+if(NOT MSVC)
+add_host_test(tcp_w2i_close_mss_accept)
+target_compile_definitions(test_tcp_w2i_close_mss_accept PRIVATE DUETOS_HOST_TEST=1)
+target_compile_options(
+    test_tcp_w2i_close_mss_accept
+    PRIVATE
+        -Wno-conversion
+        -Wno-sign-conversion
+        -Wno-unused-variable
+        -Wno-unused-parameter
+)
+target_include_directories(
+    test_tcp_w2i_close_mss_accept
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+)
+# Controllable TickCount() so TCP timer deadlines can expire; prepended after
+# host_shim so it shadows host_shim/time/tick.h for this target only.
+target_include_directories(
+    test_tcp_w2i_close_mss_accept
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/w2i_tick_shim"
+)
+target_include_directories(
+    test_tcp_w2i_close_mss_accept
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include"
+)
+target_sources(
+    test_tcp_w2i_close_mss_accept
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
+        "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp"
+        "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp"
+)
+add_dependencies(test_tcp_w2i_close_mss_accept duetos_net_parsers_host_rust)
+target_link_libraries(
+    test_tcp_w2i_close_mss_accept
+    PRIVATE
+        Threads::Threads
+        "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+)
+set_property(
+    TARGET test_tcp_w2i_close_mss_accept
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+)
+endif()
+
+# w2h (U7): HPET disable paths zero the period with the MMIO window, and the
+# bounded TSC calibration loop (time/tsc_calibrate.h) ends on a dead, frozen,
+# backwards or jumping reference instead of hanging boot.
+add_host_test(hpet_tsc_calibrate_w2h)
+target_compile_definitions(test_hpet_tsc_calibrate_w2h PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_hpet_tsc_calibrate_w2h PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/arch/x86_64/hpet.cpp")
+
+# w2h (B9): a failed final page-cache writeback retains the dirty data
+# (reopen / later-release retry, bounded loud drop) instead of destroying it.
+add_host_test(mm_page_cache_retain_w2h)
+target_compile_definitions(test_mm_page_cache_retain_w2h PRIVATE DUETOS_HOST_TEST=1)
+
+# w2h (B21): MADV_WIPEONFORK of a COW page gives the child a writable private
+# zero page (mm/cow.h CowChildFlagsForFork).
+add_host_test(mm_cow_wipeonfork_w2h)
+target_compile_definitions(test_mm_cow_wipeonfork_w2h PRIVATE DUETOS_HOST_TEST=1)
+
+# Wave-2 lane w2j: renameat2 flags (EXCHANGE / NOREPLACE never degrade to an
+# overwriting rename), truncate / write lengths never narrowed to u32, and
+# Linux FS-mutation fs_watch events scoped to their volume. Real RamVol
+# (tmpfs.cpp, included by the test) + syscall_fs_mut.cpp functions verbatim.
+add_host_test(w2j_rename_fswatch)
+target_compile_definitions(test_w2j_rename_fswatch PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "static inline bool RequireFsWrite" w2j_require_fs_write)
+host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "u64 MutPathLen" w2j_mut_path_len)
+host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "u32 Fat32VolumeIndexOf" w2j_fat32_volume_index_of)
+host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "void PublishRamVolEvent" w2j_publish_ramvol)
+host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "void PublishDuetFsEvent" w2j_publish_duetfs)
+host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "void PublishFat32Event" w2j_publish_fat32)
+host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 LinuxTruncateLengthError" w2j_truncate_length_error)
+host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 UnlinkCanonical" w2j_unlink_canonical)
+host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 MkdirCanonical" w2j_mkdir_canonical)
+host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 RmdirCanonical" w2j_rmdir_canonical)
+host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "bool Fat32NoReplaceAllow" w2j_fat32_noreplace_allow)
+host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 RenameFlagsError" w2j_rename_flags_error)
+host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 RenameCanonical" w2j_rename_canonical)
+host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 DoTruncate" w2j_do_truncate)
+host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_io.cpp "bool LinuxRegularWriteClamp" w2j_regular_write_clamp)
+
+# w2n (E-B14/B15/B26/B27/B28): the DX/DirectSound userland DLLs compiled
+# verbatim into C host tests that check caller-struct sizes and offsets
+# (guard bytes + exact-size heap buffers under ASan). GNU inline asm in the
+# DLL TUs keeps them off MSVC; production code is LLP64 Win32 C, so the strict
+# host conversion/pedantic warnings are relaxed as for the w2a targets.
+if(NOT MSVC)
+    foreach(_w2n dxgi d3d11 d3d9 d3d12 dsound)
+        add_executable(test_w2n_${_w2n} test_w2n_${_w2n}.c)
+        target_compile_options(
+            test_w2n_${_w2n}
+            PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
+                    -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+                    -Wno-unused-parameter
+        )
+        add_test(NAME w2n_${_w2n} COMMAND test_w2n_${_w2n})
+    endforeach()
+else()
+    message(STATUS "w2n DX/DirectSound host tests skipped: MSVC builds cannot compile the GNU inline asm in the DLL TUs")
+endif()
+
+# --- wave-2 lane w2m (append-only block) ---------------------------------
+# Kernel shell: alias expansion honours the caller's buffer capacity (E-B1),
+# `!!` / `!N` never recall a history reference (E-B5).
+add_host_test(shell_expand_w2m)
+target_sources(test_shell_expand_w2m PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_pathutil.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_state.cpp"
+)
+target_compile_definitions(test_shell_expand_w2m PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_shell_expand_w2m PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# Files trash over the real FAT32 driver: streamed copy keeps the bytes and
+# the source until verified (E-B6), cleanup never deletes a file it did not
+# create (E-B7), full-path moves act on the subdirectory file (E-B9).
+add_host_test(trash_w2m)
+target_compile_definitions(test_trash_w2m PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_trash_w2m
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/trash.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+)
+target_link_libraries(test_trash_w2m PRIVATE Threads::Threads)
+
+# w2l (C-B7, C-U5): block-layer DMA bounce for non-direct-map buffers (GPT
+# install stack sectors), gpt.cpp 512-byte-sector guard, and the IRQ vector
+# pool (reserved fixed vectors excluded, freed vectors reusable).
+add_host_test(block_dma_bounce_irq_pool)
+target_compile_definitions(test_block_dma_bounce_irq_pool PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1)
+target_sources(
+    test_block_dma_bounce_irq_pool
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/block.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/gpt.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+)
+host_kernel_function(block_dma_bounce_irq_pool arch/x86_64/traps.cpp "void IrqInstall" w2l_irq_install)
+host_kernel_function(block_dma_bounce_irq_pool arch/x86_64/traps.cpp "u8 IrqAllocVector" w2l_irq_alloc_vector)
+host_kernel_function(block_dma_bounce_irq_pool arch/x86_64/traps.cpp "bool IrqDrainVector" w2l_irq_drain_vector)
+host_kernel_function(block_dma_bounce_irq_pool arch/x86_64/traps.cpp "void IrqFreeVector" w2l_irq_free_vector)
+target_link_libraries(test_block_dma_bounce_irq_pool PRIVATE Threads::Threads)
+# block.cpp now translates through mm::TryVirtToPhys; this older target links
+# block.cpp without kernel/mm/page.cpp, so give it the always-fail stub.
+target_sources(test_storage_acpi_usb_hardening PRIVATE host_stub_try_virt_to_phys.cpp)
+if(NOT MSVC)
+# w2l (cycle 3): RAID flush status aggregation (0 / kBlockFlushUnsupported /
+# error) against a scripted per-member BlockDeviceFlush shim.
+add_host_test(storage_raid_flush_status)
+target_compile_definitions(test_storage_raid_flush_status PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_storage_raid_flush_status
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/raid.cpp"
+)
+endif()
+
+# Lane w2g (deep-pass review of A-S3): boot self-test credential window
+# lifecycle. Same sources as auth_persist_wave22, built with boot self-tests
+# on so AuthInit opens the window like a debug kernel.
+add_host_test(w2g_auth_window)
+target_compile_definitions(
+    test_w2g_auth_window
+    PRIVATE
+        DUETOS_HOST_TEST=1
+        DUETOS_FIX_JOURNAL_OFF=1
+        DUETOS_BOOT_SELFTESTS=1
+        DUETOS_W2G_AUTH_WINDOW_TEST=1
+)
+target_sources(
+    test_w2g_auth_window
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/auth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/password_hash.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_w2g_auth_window PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+target_link_libraries(test_w2g_auth_window PRIVATE Threads::Threads)
+# w2k (B-B15): REGISTRY.HIV is staged at REGISTRY.TMP and verified before the
+# live hive is replaced; load recovers from the staging copy. Real
+# registry_hive.cpp against an in-memory FAT32 root with create faults.
+add_host_test(w2k_registry_hive_atomic)
+target_compile_definitions(test_w2k_registry_hive_atomic PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_w2k_registry_hive_atomic
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/registry_hive.cpp"
+)
+# w2k (B-B13, B-B14): boot-path A/B accounting loads the persisted ESP record
+# before confirming health (epoch / pending survive) and charges a boot
+# attempt per pending-slot boot (tries reach 0, GRUB falls back, rollback).
+add_host_test(w2k_boot_slot_accounting)
+target_sources(
+    test_w2k_boot_slot_accounting
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/updater.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/boot_slot.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp"
+)
+# dp21 (DP-21 KPTI groundwork): Meltdown verdict (AMD/Hygon never affected,
+# others unless ARCH_CAPABILITIES.RDCL_NO) that gates the KPTI decision.
+add_host_test(dp21_meltdown_detect)
+# dp23 (DP-23 dormant services): readiness state machine, boot-report line
+# format, the real lifecycle broker parking serviced/execd Dormant (start order
+# satisfied, Connect refused), and the compat-launch clamp to the manifest row.
+add_host_test(dp23_service_readiness)
+target_compile_definitions(test_dp23_service_readiness PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_dp23_service_readiness
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/core/service_lifecycle_broker.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/core/service_manifest.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/core/service_transition.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+target_link_libraries(test_dp23_service_readiness PRIVATE Threads::Threads)
+# w2h (review B1 of 3c8c4006): a deleted / renamed-over RamVol file's
+# path-keyed page-cache object is never revived for, or written back into,
+# a new file under the same name. Real tmpfs.cpp + page_cache.cpp verbatim.
+add_host_test(ramvol_page_cache_gone_w2h)
+target_compile_definitions(test_ramvol_page_cache_gone_w2h PRIVATE DUETOS_HOST_TEST=1)
+# w2j: the kernel half of the DuetFS metadata lock refuses (fail closed)
+# inside a critical section instead of letting the FFI call run unlocked.
+add_host_test(w2j_duetfs_meta_lock)
+target_compile_definitions(test_w2j_duetfs_meta_lock PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(w2j_duetfs_meta_lock fs/duetfs_block_dev.cpp "extern \"C\" u32 duetos_duetfs_meta_lock" w2j_meta_lock)
+host_kernel_function(w2j_duetfs_meta_lock fs/duetfs_block_dev.cpp "extern \"C\" void duetos_duetfs_meta_unlock" w2j_meta_unlock)
+# w2j review follow-up: DuetFS truncate errnos and ftruncate in w2j_rename_fswatch.
+host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 DuetFsTruncateErrno" w2j_duetfs_truncate_errno)
+host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 DoFtruncate" w2j_do_ftruncate)
+# w2m: Dispatch recursion caps are per invocation chain, not shared statics
+# (Dispatch runs on several tasks: ShellSubmit input paths and drsh).
+add_host_test(shell_depth_w2m)
+target_sources(test_shell_depth_w2m PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_depth.cpp")
+target_compile_definitions(test_shell_depth_w2m PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_shell_depth_w2m PRIVATE Threads::Threads)
+# w2m: Files builds volume paths only from exactly-known names (a 127-byte
+# decoded LFN may be cut) and refuses overflow instead of cutting.
+add_host_test(files_path_w2m)
+
+# w2m: session restore accepts the saved volume path of a subdirectory image.
+add_host_test(session_image_path_w2m)
+# dp22 (DP-22): signed privileged-origin policy. Real policy parser + the real
+# firmware-package envelope / FWSG RSA verifier and trust root + crypto, fed
+# the dev-signed fixtures from tools/build/priv-origin-sign.py.
+add_host_test(priv_origin_policy_dp22)
+target_include_directories(test_priv_origin_policy_dp22 BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+target_sources(
+    test_priv_origin_policy_dp22
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/priv_origin_policy.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/privileged/origin_predicate.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/loader/firmware_package.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/privilege/scope.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+)
+
+# w2m: console capture is per task (a drsh capture never takes another
+# task's output) and nests per task.
+add_host_test(console_capture_w2m)
+target_sources(test_console_capture_w2m PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_capture.cpp")
+target_compile_definitions(test_console_capture_w2m PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_console_capture_w2m PRIVATE Threads::Threads)
+
+# w2m: the Files trash worker slot runs one job at a time and refuses the rest.
+add_host_test(files_job_w2m)
+target_link_libraries(test_files_job_w2m PRIVATE Threads::Threads)
+
+# w2h2: RamVol page-cache identity is a never-reused node id; the race
+# windows of the old deferred "gone" note are driven deterministically and a
+# two-thread unlink/recreate/mmap stress runs on real locks (TSan).
+target_link_libraries(test_ramvol_page_cache_gone_w2h PRIVATE Threads::Threads)
+# w2h2: runtime HPET watchdog demotes a stalled HPET clocksource (real
+# timekeeper.cpp + clocksource.cpp, fake HPET / tick / cyclic).
+add_host_test(timekeeper_hpet_watchdog_w2h2)
+target_compile_definitions(test_timekeeper_hpet_watchdog_w2h2 PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_timekeeper_hpet_watchdog_w2h2 PRIVATE Threads::Threads)
+
+# dp22b (DP-22 review fix): one privileged-origin signing root per build.
+# The dp22 test is the Debug flavour (dev root); the release test is built
+# twice, without and with a stand-in production DUETOS_FW_TRUST_ROOT_HEADER,
+# and proves the committed dev key never authorises a release policy.
+target_compile_definitions(test_priv_origin_policy_dp22 PRIVATE DUETOS_BUILD_FLAVOR=1 DUETOS_FW_REQUIRE_SIGNATURE=0)
+set(_dp22b_policy_sources
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/priv_origin_policy.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/privileged/origin_predicate.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/loader/firmware_package.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp")
+foreach(_dp22b_variant priv_origin_policy_release_dp22b priv_origin_policy_release_prodroot_dp22b)
+    add_executable(test_${_dp22b_variant} test_priv_origin_policy_release_dp22b.cpp ${_dp22b_policy_sources})
+    target_link_libraries(test_${_dp22b_variant} PRIVATE host_test_helper)
+    target_include_directories(test_${_dp22b_variant} BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+    target_compile_definitions(test_${_dp22b_variant} PRIVATE DUETOS_BUILD_FLAVOR=2 DUETOS_FW_REQUIRE_SIGNATURE=1)
+    add_test(NAME ${_dp22b_variant} COMMAND test_${_dp22b_variant})
+endforeach()
+target_compile_definitions(
+    test_priv_origin_policy_release_prodroot_dp22b
+    PRIVATE "DUETOS_FW_TRUST_ROOT_HEADER=\"${CMAKE_CURRENT_SOURCE_DIR}/priv_origin_prod_root_dp22b.h\"")
+# dp22b: browser ParseUrl rejects ports > 65535 without u32 wrap-around.
+add_host_test(browser_parse_url_dp22b)
+host_kernel_function(browser_parse_url_dp22b apps/browser.cpp "ParsedUrl ParseUrl" dp22b_parse_url)
+# dp21 (DP-21 KPTI): user/kernel root pair construction + invariants
+# (user root maps no kernel page outside the entry set; both roots agree on
+# the user half), CR3 encoding, kpti= decision table.
+add_host_test(dp21_kpti_roots)
+
+# w2f2: the FAT32 mount-time shared-chain scan is exact past 1 Mi clusters
+# (windowed bitmap + batched candidates): aliased first clusters are not
+# shared, >64 torn-rename twins are all retired, and an incomplete scan
+# inhibits frees for that mount only. 5 GiB sparse RAM-disk volume.
+add_host_test(fat32_mount_scan_w2f2)
+target_compile_definitions(test_fat32_mount_scan_w2f2 PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_fat32_mount_scan_w2f2
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+)
+target_link_libraries(test_fat32_mount_scan_w2f2 PRIVATE Threads::Threads)
+# w2h2: ...and on the Backwards path the replacement starts above every value
+# MonotonicNs() returned (same fixture, one demotion per process).
+add_host_test(timekeeper_hpet_backwards_w2h2)
+target_compile_definitions(test_timekeeper_hpet_backwards_w2h2 PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_timekeeper_hpet_backwards_w2h2 PRIVATE Threads::Threads)
+# w2h2: the gone test runs the real FileCtxDestroy from linux_file_mmap.cpp.
+host_kernel_function(ramvol_page_cache_gone_w2h subsystems/linux/linux_file_mmap.cpp "void FileCtxDestroy" w2h_file_ctx_destroy)
+# w2h2: ...and one forward glitch of the counter never freezes MonotonicNs().
+add_host_test(timekeeper_hpet_glitch_w2h2)
+target_compile_definitions(test_timekeeper_hpet_glitch_w2h2 PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_timekeeper_hpet_glitch_w2h2 PRIVATE Threads::Threads)
+# dp22b: RSA-4096 (the widest legal trust root) verifies through the real
+# 128-limb BigInt; flipped signature / message / modulus bits do not.
+add_host_test(rsa4096_bigint_dp22b)
+target_include_directories(test_rsa4096_bigint_dp22b BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+target_sources(
+    test_rsa4096_bigint_dp22b
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp")
+# w2o: sched::CurrentTask() migration safety (preempt + steal between the
+# GSBASE read and the current_task load) and AdaptiveMutex publication
+# coherence at every interrupt window of a Lock/Unlock pair.
+add_host_test(sched_current_task_migration_w2o)
+host_kernel_function(sched_current_task_migration_w2o sched/sched.cpp "Task* CurrentTask" w2o_current_task)
+host_kernel_function(sched_current_task_migration_w2o sched/sched.cpp "u64 CurrentTaskId" w2o_current_task_id)
+host_kernel_function(sched_current_task_migration_w2o sync/adaptive_mutex.cpp "void PublishOwner" w2o_publish_owner)
+host_kernel_function(sched_current_task_migration_w2o sync/adaptive_mutex.cpp "void AdaptiveMutexLock" w2o_adaptive_lock)
+host_kernel_function(sched_current_task_migration_w2o sync/adaptive_mutex.cpp "void AdaptiveMutexUnlock" w2o_adaptive_unlock)
+
+# dp21 (DP-21 KPTI review fix): user-PCID flush marking at the CR3-reload
+# flush sites, compiled from the kernel sources; models a PCID-tagged TLB so
+# a fork COW write-protect followed by a NOFLUSH return must see the flush.
+add_host_test(dp21_kpti_tlb)
+host_kernel_function(dp21_kpti_tlb mm/address_space.cpp "void ReloadCr3" dp21_reload_cr3)
+host_kernel_function(dp21_kpti_tlb arch/x86_64/smp.cpp "void FlushLocalCr3Callback" dp21_flush_local_cr3_callback)
+
+# w2k: NT translator NtTerminateProcess(self) ends the whole process via
+# SchedKillByProcess; NtTerminateThread still ends only the caller.
+add_host_test(w2k_nt_terminate_process)
+target_compile_definitions(test_w2k_nt_terminate_process PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(w2k_nt_terminate_process subsystems/translation/translate.cpp "i64 NtDoTerminateThread" w2k_nt_terminate_thread)
+host_kernel_function(w2k_nt_terminate_process subsystems/translation/translate.cpp "i64 NtDoTerminateProcess" w2k_nt_terminate_process)
+# w2k: the Linux group exit status is write-once (exit_group / fatal signal /
+# final-reap fallback); a thread-only exit(2) never overwrites it.
+add_host_test(w2k_linux_group_exit_status)
+target_compile_definitions(test_w2k_linux_group_exit_status PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(w2k_linux_group_exit_status proc/process.cpp "bool ProcessLinuxPublishGroupExit" w2k_publish_group_exit)
+host_kernel_function(w2k_linux_group_exit_status proc/process.cpp "void ProcessLinuxRecordThreadExit" w2k_record_thread_exit)
+host_kernel_function(w2k_linux_group_exit_status proc/process.cpp "void LinuxFinalizeGroupExit" w2k_finalize_group_exit)
+host_kernel_function(w2k_linux_group_exit_status subsystems/linux/syscall_proc.cpp "i64 DoExitGroup" w2k_do_exit_group)
+host_kernel_function(w2k_linux_group_exit_status subsystems/linux/syscall_proc.cpp "i64 DoExit" w2k_do_exit)
+# w2k (review): the hive frame carries a CRC-32 (kernel/util/crc32.cpp).
+target_sources(test_w2k_registry_hive_atomic PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp")
+# w2k: installer post-mkfs DuetFS check: only probe == 1 is DuetFS;
+# kProbeRefused is retried once and never read as a verdict.
+add_host_test(w2k_installer_duetfs_probe)
+target_compile_definitions(test_w2k_installer_duetfs_probe PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(w2k_installer_duetfs_probe fs/installer.cpp "bool DuetFsProbeConfirms" w2k_duetfs_probe_confirms)
+# w2k: FindBootSlotVolume follows fat32::Fat32EspVolume (w2r slice 2).
+host_kernel_function(w2k_installer_duetfs_probe fs/installer.cpp "const fat32::Volume* FindBootSlotVolume" w2k_find_boot_slot_volume)
+# w2k (review): heartbeat persist retries re-persist the charged record.
+host_kernel_function(w2k_boot_slot_accounting diag/heartbeat.cpp "::duetos::fs::updater::UpdateStatus BootSlotTransition" w2k_boot_slot_transition)
+host_kernel_function(w2k_boot_slot_accounting diag/heartbeat.cpp "bool BootSlotNoVolumeHandled" w2k_boot_slot_no_volume)
+host_kernel_function(w2k_boot_slot_accounting fs/installer.cpp "bool BootSlotLayoutPresent" w2k_boot_slot_layout_present)
+
+# w2r: sealing lane slice 1 - the system-reserved path gate inside the FAT32
+# mutators (fs/system_reserved.{h,cpp}, fs/fat32_reserved.cpp). Real FAT32 on
+# two RAM disks; guard.cpp SaveDiskExceptions and tpm_baseline_boot.cpp
+# SaveStore compiled verbatim; a source scan proves no syscall / subsystem /
+# file_route TU takes SystemFileWriteScope.
+add_host_test(system_reserved_w2r)
+target_compile_definitions(
+    test_system_reserved_w2r
+    PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1 W2R_KERNEL_DIR="${CMAKE_SOURCE_DIR}/../../kernel"
+)
+target_sources(
+    test_system_reserved_w2r
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_reserved.cpp"
+)
+target_link_libraries(test_system_reserved_w2r PRIVATE Threads::Threads)
+host_kernel_function(system_reserved_w2r security/guard.cpp "const fs::fat32::Volume* FindDuetOsVolume" w2r_guard_find_volume)
+host_kernel_function(system_reserved_w2r security/guard.cpp "void SaveDiskExceptions" w2r_guard_save_disk_exceptions)
+host_kernel_function(system_reserved_w2r drivers/tpm/tpm_baseline_boot.cpp "const fs::fat32::Volume* FindDuetOsVolume" w2r_tpm_find_volume)
+host_kernel_function(system_reserved_w2r drivers/tpm/tpm_baseline_boot.cpp "bool SaveStore" w2r_tpm_save_store)
+target_sources(test_system_reserved_w2r PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/boot_slot.cpp")
+host_kernel_function(system_reserved_w2r fs/installer.cpp "bool WriteFileReplacing" w2r_inst_write_file_replacing)
+host_kernel_function(system_reserved_w2r fs/installer.cpp "bool EnsureEspDir" w2r_inst_ensure_esp_dir)
+host_kernel_function(system_reserved_w2r fs/installer.cpp "bool WriteEspBootSkeleton" w2r_inst_write_esp_boot_skeleton)
+host_kernel_function(system_reserved_w2r fs/installer.cpp "bool StageFileVerified" w2r_inst_stage_file_verified)
+host_kernel_function(system_reserved_w2r fs/installer.cpp "bool HasBootLayout" w2r_inst_has_boot_layout)
+host_kernel_function(system_reserved_w2r fs/installer.cpp "u64 GenerateGrubCfg" w2r_inst_generate_grub_cfg)
+host_kernel_function(system_reserved_w2r fs/installer.cpp "bool PersistSlotStateWithRoot" w2r_inst_persist_slot_state_with_root)
+host_kernel_function(system_reserved_w2r fs/installer.cpp "bool StageBootArtifacts" w2r_inst_stage_boot_artifacts)
+# w2r slice 2: system-volume selection from the install record (SYSVOL.DAT,
+# fs/system_volume.cpp) on five RAM disks (three GPT partitions, two
+# whole-device), GPT registry and partition mapping stubbed; and the gate
+# narrowed to marker volumes plus the selected system volume / ESP.
+add_host_test(system_volume_w2r)
+target_compile_definitions(test_system_volume_w2r PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_system_volume_w2r
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_reserved.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_volume.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+)
+target_link_libraries(test_system_volume_w2r PRIVATE Threads::Threads)
+# The gate's state and checks live in kernel/fs/fat32_reserved.cpp, which
+# every target compiling the FAT32 mutators must link. Deferred to the end of
+# this directory so targets other lanes append after this block are covered.
+function(w2r_link_fat32_reserved)
+    get_property(_w2r_targets DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(_w2r_t IN LISTS _w2r_targets)
+        get_target_property(_w2r_srcs ${_w2r_t} SOURCES)
+        if(NOT _w2r_srcs)
+            continue()
+        endif()
+        string(FIND "${_w2r_srcs}" "kernel/fs/fat32_write.cpp" _w2r_write)
+        string(FIND "${_w2r_srcs}" "kernel/fs/fat32_reserved.cpp" _w2r_have)
+        if(_w2r_write GREATER -1 AND _w2r_have EQUAL -1)
+            target_sources(${_w2r_t} PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_reserved.cpp")
+        endif()
+        # installer.cpp / updater.cpp take fs::SystemFileWriteScope; targets
+        # that compile them over a stubbed FAT32 (no fat32.cpp) get a no-op.
+        string(FIND "${_w2r_srcs}" "kernel/fs/updater.cpp" _w2r_upd)
+        string(FIND "${_w2r_srcs}" "kernel/fs/installer.cpp" _w2r_ins)
+        string(FIND "${_w2r_srcs}" "kernel/fs/system_reserved.cpp" _w2r_real)
+        if((_w2r_upd GREATER -1 OR _w2r_ins GREATER -1) AND _w2r_real EQUAL -1)
+            target_sources(${_w2r_t} PRIVATE "${CMAKE_SOURCE_DIR}/test_system_reserved_scope_stub_w2r.cpp")
+        endif()
+    endforeach()
+endfunction()
+cmake_language(DEFER CALL w2r_link_fat32_reserved)
+# w2k (review): group exit status is one atomic word; decoder for the test.
+host_kernel_function(w2k_linux_group_exit_status proc/process.cpp "LinuxGroupExitStatus ProcessLinuxGroupExitStatus" w2k_group_exit_status)
+
+# w2s: kernel shell secrets and shared Dispatch state (deep-pass wave 2).
+# The crash-trace record of a command holds the hash of a known command name
+# and argc only, never an argument (TraceShellCommand compiled verbatim).
+add_host_test(shell_trace_w2s)
+host_kernel_function(shell_trace_w2s shell/shell_dispatch.cpp "void TraceShellCommand" w2s_trace_shell_command)
+# Secret arguments stay masked (echo) and out of history after alias and
+# $VAR expansion: real shell_state.cpp + shell_secret_line.h.
+add_host_test(shell_secret_w2s)
+target_sources(test_shell_secret_w2s PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_pathutil.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_state.cpp"
+)
+target_compile_definitions(test_shell_secret_w2s PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_shell_secret_w2s PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+# Concurrent builtin pipes on different Dispatch chains never share a
+# capture buffer or a pipe file. Run under TSan as well as ASan.
+add_host_test(shell_pipe_w2s)
+target_sources(
+    test_shell_pipe_w2s
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_pipe.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_depth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_capture.cpp"
+)
+target_compile_definitions(test_shell_pipe_w2s PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_shell_pipe_w2s PRIVATE Threads::Threads)
+# The flat tmpfs API (per-chain pipe files, console + drsh + boot.log sink)
+# is locked: concurrent create / write / read / unlink never cross files.
+# Real tmpfs.cpp included by the test. Run under TSan as well as ASan.
+add_host_test(shell_tmpfs_w2s)
+target_compile_definitions(test_shell_tmpfs_w2s PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_shell_tmpfs_w2s PRIVATE Threads::Threads)
+# dp21 cycle 3: the TLB test also scans smp.cpp / address_space.cpp so every
+# CR3 reload and invlpg site carries its user-PCID flush mark.
+target_compile_definitions(test_dp21_kpti_tlb PRIVATE DP21_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../kernel")
+
+# dp21 cycle 3: user GS-base ceiling (sched override setter, context restore
+# of IA32_KERNEL_GS_BASE, EnterUserMode* stubs).
+add_host_test(dp21_user_gs_base)
+
+# w2t: TPM 2.0 NV monotonic counters (kernel/drivers/tpm/tpm_nv.{h,cpp} +
+# the NV half of tpm_wire.h's allow-list and Owner-range submission gate):
+# golden command bytes, counter Name, hostile/truncated/oversized replies,
+# response-code classification, and Ensure/Read/Increment against a fake TPM.
+add_host_test(tpm_nv_w2t)
+target_sources(
+    test_tpm_nv_w2t
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tpm/tpm_nv.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+# w2s: Dispatch's Tokenize (reports a token past kMaxArgs) for the trace test.
+host_kernel_function(shell_trace_w2s shell/shell_dispatch.cpp "u32 Tokenize" w2s_tokenize)
+# w2p: per-CPU "resolve, then access" sequences pinned with
+# cpu::CurrentCpuPinned (IRQs masked across resolve + access). The real
+# sched.cpp / address_space.cpp functions run against a two-CPU model that
+# preempts and migrates the task at every interrupt window they expose.
+add_host_test(sched_percpu_pinned_w2p)
+host_kernel_function(sched_percpu_pinned_w2p sched/sched.cpp "inline Task* Current" w2p_current)
+host_kernel_function(sched_percpu_pinned_w2p sched/sched.cpp "void MaybeFinalizeCurrentCancellation" w2p_maybe_finalize)
+host_kernel_function(sched_percpu_pinned_w2p sched/sched.cpp "bool CancellationDeferEnterCurrent" w2p_defer_enter)
+host_kernel_function(sched_percpu_pinned_w2p sched/sched.cpp "void CancellationDeferLeaveCurrent" w2p_defer_leave)
+host_kernel_function(sched_percpu_pinned_w2p sched/sched.cpp "u32 SchedCurrentTaskTakeUserWork" w2p_take_user_work)
+host_kernel_function(sched_percpu_pinned_w2p sched/sched.cpp "u64 SchedCurrentKernelStackTop" w2p_kstack_top)
+host_kernel_function(sched_percpu_pinned_w2p sched/sched.cpp "u64 SchedPublishCurrentKernelStackTop" w2p_publish_kstack)
+host_kernel_function(sched_percpu_pinned_w2p sched/sched.cpp "ScopedSyscallServiceAccounting::ScopedSyscallServiceAccounting" w2p_syscall_acct_ctor)
+host_kernel_function(sched_percpu_pinned_w2p sched/sched.cpp "ScopedSyscallServiceAccounting::~ScopedSyscallServiceAccounting" w2p_syscall_acct_dtor)
+host_kernel_function(sched_percpu_pinned_w2p sched/sched.cpp "void SetNeedResched" w2p_set_need_resched)
+host_kernel_function(sched_percpu_pinned_w2p sched/sched.cpp "bool TakeNeedResched" w2p_take_need_resched)
+host_kernel_function(sched_percpu_pinned_w2p sched/sched.cpp "DUETOS_NO_SANITIZE_WRAP inline void SchedCpuIncLive" w2p_inc_live)
+host_kernel_function(sched_percpu_pinned_w2p mm/address_space.cpp "AddressSpace* AddressSpaceCurrent" w2p_as_current)
+# w2p (dp21 follow-up): the real sched.cpp user GS-base setter, entry clamp
+# and resume-side MSR restore (pinned; refusal reported after the pin).
+add_host_test(user_gs_base_sched_w2p)
+host_kernel_function(user_gs_base_sched_w2p sched/sched.cpp "void ReportRefusedUserGsBase" w2p_gs_report)
+host_kernel_function(user_gs_base_sched_w2p sched/sched.cpp "bool SchedSetUserGsOverride" w2p_gs_set_override)
+host_kernel_function(user_gs_base_sched_w2p sched/sched.cpp "u64 SchedSanitizeEntryGsBase" w2p_gs_sanitize_entry)
+host_kernel_function(user_gs_base_sched_w2p sched/sched.cpp "void RestoreResumedUserSegmentBases" w2p_gs_restore)
+# w2p: one ring-3 RFLAGS allow-list (arch/x86_64/user_rflags.h) for
+# rt_sigreturn, SYS_THREAD_SET_CONTEXT and the debugger register write.
+add_host_test(user_rflags_w2p)
+target_compile_definitions(test_user_rflags_w2p PRIVATE W2P_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../kernel")
+# w2p (review fix): AddressSpaceActivate keeps CR3, current_as and the
+# active_cpu_mask bit on one CPU under a preempt + migrate at each window
+# it opens (only the pin's closing sti once fixed).
+add_host_test(as_activate_pinned_w2p)
+host_kernel_function(as_activate_pinned_w2p mm/address_space.cpp "void AddressSpaceActivate" w2p_as_activate)
+
+# w2u: install grant on the block write guard (real block.cpp through
+# BlockDeviceWrite) and the FAT32 FAT-size formula (fatgen103 halving step).
+add_host_test(install_grant_w2u)
+target_compile_definitions(test_install_grant_w2u PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1)
+target_sources(test_install_grant_w2u PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/block.cpp")
+# w2u (review of a053f0d1): the production FindBitmapHome keeps the frame
+# bitmap off the slid blob range FrameAllocatorInit derives (linked blob +
+# kaslr_slide) when the UEFI loader leaves kernel_blob_phys_* empty.
+add_host_test(frame_bitmap_home_w2u)
+target_compile_definitions(test_frame_bitmap_home_w2u PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function_optional(frame_bitmap_home_w2u mm/frame_allocator.cpp "bool SlidBlobRange" w2u_slid_blob_range)
+host_kernel_function(frame_bitmap_home_w2u mm/frame_allocator.cpp "u64 FindBitmapHome" w2u_find_bitmap_home)
+add_host_test(fat32_fat_size_w2u)
+target_compile_definitions(test_fat32_fat_size_w2u PRIVATE DUETOS_HOST_TEST=1 DUETOS_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../kernel")
+
+# s4 (sealing slice 4): sealed install root key (SEALKEY.DAT: TPM PolicyPCR or
+# Argon2id boot passphrase, HKDF subkeys, authenticated metadata + binding) and
+# the durable auth store (AUTH.DUE: AEAD under K_auth, epoch == TPM NV counter,
+# stage -> increment -> rename crash windows), over a fake volume + TPM; then
+# auth.cpp's sealed-store bridge (migration, restore, replay block, locked
+# store) driven through the real seal core.
+add_host_test(seal_key_s4)
+target_compile_definitions(test_seal_key_s4 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_seal_key_s4
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_key.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_store.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+add_host_test(auth_sealed_s4)
+target_compile_definitions(test_auth_sealed_s4 PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1)
+target_sources(
+    test_auth_sealed_s4
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/auth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/password_hash.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_key.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_store.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_auth_sealed_s4 PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+target_link_libraries(test_auth_sealed_s4 PRIVATE Threads::Threads)
+# Tri-state root-file lookup the seal glue reads its files through (Mythos fix 1):
+# a failed directory read is Error, never Absent.
+add_host_test(seal_lookup_s4)
+target_compile_definitions(test_seal_lookup_s4 PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_seal_lookup_s4
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_reserved.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_volume.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+)
+target_link_libraries(test_seal_lookup_s4 PRIVATE Threads::Threads)
+# The boot-time sealing glue executed end to end (Mythos fix B): confirmed
+# operator re-provision, the Local-keyboard-only gate, failures midway ending
+# RAM-only, the Downgraded discard; fake TPM + fake system volume.
+add_host_test(seal_boot_s4)
+target_compile_definitions(test_seal_boot_s4 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_seal_boot_s4
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_boot.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_key.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_store.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+
+# b2f: a FAT32 chain link that cannot be read (or is free / reserved / bad /
+# out of range) is an I/O error, never the end of the chain. A fault device
+# fails chosen FAT-sector reads (incl. fail-then-succeed); create, append,
+# rmdir, truncate, write and read must abort without rewriting a link.
+add_host_test(fat32_link_error_b2f)
+target_compile_definitions(test_fat32_link_error_b2f PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_fat32_link_error_b2f
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+)
+target_link_libraries(test_fat32_link_error_b2f PRIVATE Threads::Threads)
+
+# b1s (deep-pass DP-19b/DP-19c): virtio-blk re-initialises after a quiesce and
+# its polling mode yields then sleeps instead of spinning.
+add_host_test(virtio_blk_dp19)
+target_compile_definitions(test_virtio_blk_dp19 PRIVATE DUETOS_HOST_TEST=1 DUETOS_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../kernel")
+host_kernel_function(virtio_blk_dp19 drivers/virtio/virtio_blk.cpp "i32 ClaimSlot" vbd_claim_slot)
+host_kernel_function(virtio_blk_dp19 drivers/virtio/virtio_blk.cpp "void QuiesceDevice" vbd_quiesce_device)
+host_kernel_function(virtio_blk_dp19 drivers/virtio/virtio_blk.cpp "bool VirtioBlkTryReinit" vbd_try_reinit)
+
+# b1j / DP-13: per-call arena scopes in the JS engine (bounded arena usage over N
+# calls, and escaping values stay valid). Compiled with DUETOS_JS_ARENA_POISON_RELEASE
+# so released bytes are 0xDD and a dangling read fails loudly.
+add_host_test(web_js_scoped_arena)
+target_sources(test_web_js_scoped_arena PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/lexer.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/engine.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/selftest.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
+)
+target_compile_definitions(test_web_js_scoped_arena PRIVATE DUETOS_JS_ARENA_POISON_RELEASE=1)
+if(NOT MSVC)
+    target_compile_options(test_web_js_scoped_arena PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# b1m: msvcp140 narrow-istream numeric extractors and the skipws gate. Compiles the
+# shipping userland/libs/msvcp140/msvcp140.c verbatim (GNU inline asm keeps it off
+# MSVC); the preloaded streambuf get area means no syscall is reached.
+if(NOT MSVC)
+    # The DLL's own -Wall -Wextra build stays the authority on its warnings; these
+    # cover only the host-strict extras (conversion / shadow / pedantic) and the
+    # helpers a single test does not call.
+    set(_b1m_msvcp140_host_flags
+        -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic
+        -Wno-unused-function -Wno-unused-variable -Wno-cast-function-type
+    )
+    add_executable(test_b1m_msvcp140_istream test_b1m_msvcp140_istream.c)
+    target_compile_options(test_b1m_msvcp140_istream PRIVATE ${_b1m_msvcp140_host_flags})
+    target_link_libraries(test_b1m_msvcp140_istream PRIVATE Threads::Threads)
+    add_test(NAME b1m_msvcp140_istream COMMAND test_b1m_msvcp140_istream)
+
+    # _Mtx_timedlock lost-wakeup regression: the same TU over a scripted strict
+    # single-wake futex (DUETOS_MSVCP140_HOST_FUTEX), since the kernel's
+    # SYS_WAKE_BY_ADDRESS wakes every waiter and so cannot expose the bug.
+    add_executable(test_b1m_msvcp140_mtx_timedlock test_b1m_msvcp140_mtx_timedlock.c)
+    target_compile_options(test_b1m_msvcp140_mtx_timedlock PRIVATE ${_b1m_msvcp140_host_flags})
+    target_link_libraries(test_b1m_msvcp140_mtx_timedlock PRIVATE Threads::Threads)
+    add_test(NAME b1m_msvcp140_mtx_timedlock COMMAND test_b1m_msvcp140_mtx_timedlock)
+endif()
+
+# sc: sealing console follow-up. kernel/security/seal_console.cpp compiled
+# verbatim over faked port I/O (a generated arch/x86_64/cpu.h declares Inb out
+# of line; the test defines it) and a faked PS/2 ring: an all-PS/2 line is
+# Local, any COM1 byte makes it Serial, no UART (LSR reads 0xFF) still reads
+# PS/2, a timeout wipes, over-long input stays in bounds. GNU inline asm
+# (`pause`) keeps it off MSVC.
+if(NOT MSVC)
+    set(_sc_shim "${CMAKE_CURRENT_BINARY_DIR}/seal_console_sc_shim")
+    file(
+        CONFIGURE
+        OUTPUT "${_sc_shim}/arch/x86_64/cpu.h"
+        CONTENT "#pragma once\n#include \"util/types.h\"\nnamespace duetos::arch\n{\nu8 Inb(u16 port);\n}\n"
+        @ONLY
+    )
+    add_host_test(seal_console_sc)
+    target_compile_definitions(test_seal_console_sc PRIVATE DUETOS_HOST_TEST=1)
+    target_include_directories(test_seal_console_sc BEFORE PRIVATE "${_sc_shim}")
+    target_sources(test_seal_console_sc PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_console.cpp")
+endif()
+# as (auth snapshot): AuthCurrentSession + the session generation driven through the real auth.cpp, and the
+# line-bound admin gates (shell_security.cpp RequireAdmin / ShellLineIsAdmin, installer.cpp
+# CallerMaySpendInstallGrant) extracted from their TUs: a Local admin never makes a Serial / drsh line admin.
+# Also the shell elevation lease owner stamp: a lease counts only on the line and session generation that took it,
+# and `elevate` itself serves only the line that owns the session.
+add_host_test(auth_snapshot_as)
+target_compile_definitions(test_auth_snapshot_as PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1 DUETOS_W2G_AUTH_WINDOW_TEST=1)
+host_kernel_function(auth_snapshot_as shell/shell_security.cpp "duetos::core::AuthChannel ShellLineChannel" as_shell_line_channel)
+host_kernel_function(auth_snapshot_as shell/shell_security.cpp "bool ShellLineIsAdmin" as_shell_line_is_admin)
+host_kernel_function(auth_snapshot_as shell/shell_security.cpp "bool RequireAdmin" as_require_admin)
+host_kernel_function(auth_snapshot_as shell/shell_security.cpp "constexpr u64 PackShellElevationOwner" as_pack_elevation_owner)
+host_kernel_function(auth_snapshot_as shell/shell_security.cpp "bool ShellElevationOwnedByLine" as_elevation_owned_by_line)
+host_kernel_function(auth_snapshot_as shell/shell_security.cpp "void ClaimShellElevationForLine" as_claim_elevation)
+host_kernel_function(auth_snapshot_as fs/installer.cpp "bool CallerMaySpendInstallGrant" as_caller_may_spend)
+# The full `elevate` / RequireCap gate: the real CmdElevate and RequireCap bodies against a recording broker stub.
+host_kernel_function(auth_snapshot_as proc/process.cpp "const char* CapName" as_cap_name)
+host_kernel_function(auth_snapshot_as security/broker.cpp "const char* BrokerOutcomeName" as_broker_outcome_name)
+host_kernel_function(auth_snapshot_as shell/shell_security.cpp "duetos::core::Cap ParseCapArg" as_parse_cap_arg)
+host_kernel_function(auth_snapshot_as shell/shell_security.cpp "bool RequireCap" as_require_cap)
+host_kernel_function(auth_snapshot_as shell/shell_security.cpp "void CmdElevate" as_cmd_elevate)
+# `logout` follows `elevate`'s owner rule: the real CmdLogout, a non-owning line must not end the session.
+host_kernel_function(auth_snapshot_as shell/shell_security.cpp "void CmdLogout" as_cmd_logout)
+# CmdElevate's helpers are optional so a RED build against the pre-fix TU (which has none) still configures; the
+# fixed CmdElevate does not compile without them, so a missing helper still fails the build.
+host_kernel_function_optional(auth_snapshot_as shell/shell_security.cpp "bool ParseElevateTarget" as_parse_elevate_target)
+host_kernel_function_optional(auth_snapshot_as shell/shell_security.cpp "duetos::security::BrokerOutcome RequestShellLease" as_request_shell_lease)
+host_kernel_function_optional(auth_snapshot_as shell/shell_security.cpp "bool ElevationSessionUnchanged" as_elevation_session_unchanged)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/shell/shell_security.cpp" _as_shell_security)
+string(FIND "${_as_shell_security}" "\nstruct ElevateTarget\n{" _as_target_at)
+set(_as_target_body "")
+if(NOT _as_target_at LESS 0)
+    string(SUBSTRING "${_as_shell_security}" ${_as_target_at} -1 _as_target_tail)
+    string(FIND "${_as_target_tail}" "\n};" _as_target_end)
+    math(EXPR _as_target_end "${_as_target_end} + 3")
+    string(SUBSTRING "${_as_target_tail}" 0 ${_as_target_end} _as_target_body)
+endif()
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/as_elevate_target.inc" CONTENT "${_as_target_body}\n")
+target_sources(
+    test_auth_snapshot_as
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/auth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/password_hash.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_auth_snapshot_as PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+target_link_libraries(test_auth_snapshot_as PRIVATE Threads::Threads)
+
+# gp (guard prompt): kernel/security/guard.cpp FlushPromptInput + PromptUser and
+# kernel/arch/x86_64/serial.cpp SerialReadByteNonblocking extracted from their TUs and
+# compiled over faked port I/O (a generated arch/x86_64/cpu.h declares Inb out of line)
+# and a faked PS/2 scan-code ring: with no UART (LSR reads 0xFF) a local admin answers
+# from the keyboard and COM1's data register is never read; channel attribution, the
+# flush (also past a release byte), quiet period and admin-session rules hold. The
+# sealing console test (sc) gets the same extracted COM1 read. Configure fails if the
+# test's copies of guard.cpp's prompt constants go stale. GNU inline asm (`pause`)
+# keeps both off MSVC.
+if(NOT MSVC)
+    set(_gp_shim "${CMAKE_CURRENT_BINARY_DIR}/guard_prompt_gp_shim")
+    file(
+        CONFIGURE
+        OUTPUT "${_gp_shim}/arch/x86_64/cpu.h"
+        CONTENT "#pragma once\n#include \"util/types.h\"\nnamespace duetos::arch\n{\nu8 Inb(u16 port);\n}\n"
+        @ONLY
+    )
+    add_host_test(guard_prompt_gp)
+    target_compile_definitions(test_guard_prompt_gp PRIVATE DUETOS_HOST_TEST=1)
+    target_include_directories(test_guard_prompt_gp BEFORE PRIVATE "${_gp_shim}")
+    host_kernel_function(guard_prompt_gp security/guard.cpp "void FlushPromptInput" gp_flush_prompt_input)
+    host_kernel_function(guard_prompt_gp security/guard.cpp "PromptChoice PromptUser" gp_prompt_user)
+    host_kernel_function(guard_prompt_gp arch/x86_64/serial.cpp "i32 SerialReadByteNonblocking" gp_serial_read_byte)
+    host_kernel_function(seal_console_sc arch/x86_64/serial.cpp "i32 SerialReadByteNonblocking" sc_serial_read_byte)
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/security/guard.cpp" _gp_guard_src)
+    foreach(_gp_mirror
+            "constexpr u64 kPromptTimeoutSecs = 10;"
+            "constexpr u64 kPromptIdleTicks = 100;"
+            "enum class PromptChoice : u8\n{\n    Deny,\n    AllowOnce,\n    AllowAlways,\n};")
+        string(FIND "${_gp_guard_src}" "${_gp_mirror}" _gp_at)
+        if(_gp_at LESS 0)
+            message(FATAL_ERROR "guard.cpp no longer has `${_gp_mirror}`: update test_guard_prompt_gp.cpp")
+        endif()
+    endforeach()
+endif()
+# w3b-j: NT translator — NtTerminateThread honours its handle (B47), NtQuerySystemTime / absolute NtDelayExecution use the wall clock (B48), lock-free telemetry counters are atomic (B58). Verbatim translate.cpp bodies against fakes.
+if(NOT MSVC)
+    add_host_test(w3b_nt_translator)
+    target_compile_definitions(test_w3b_nt_translator PRIVATE DUETOS_HOST_TEST=1)
+    target_link_libraries(test_w3b_nt_translator PRIVATE Threads::Threads)
+    host_kernel_function_optional(w3b_nt_translator subsystems/translation/translate.cpp "void SaturatingBump" w3b_nt_saturating_bump)
+    host_kernel_function(w3b_nt_translator subsystems/translation/translate.cpp "void BumpOverhead" w3b_nt_bump_overhead)
+    host_kernel_function(w3b_nt_translator subsystems/translation/translate.cpp "void BumpHits" w3b_nt_bump_hits)
+    host_kernel_function(w3b_nt_translator subsystems/translation/translate.cpp "bool ShouldLogMiss" w3b_nt_should_log_miss)
+    host_kernel_function(w3b_nt_translator subsystems/translation/translate.cpp "i64 NtDoDelayExecution" w3b_nt_delay_execution)
+    host_kernel_function(w3b_nt_translator subsystems/translation/translate.cpp "i64 NtDoQuerySystemTime" w3b_nt_query_system_time)
+    host_kernel_function(w3b_nt_translator subsystems/translation/translate.cpp "i64 NtDoTerminateThread" w3b_nt_terminate_thread)
+endif()
+# w3a-h3: pipe wake cascade (triage B6) and lock-held O_NONBLOCK decisions (B26).
+add_host_test(pipe_wake_nonblock)
+target_compile_definitions(test_pipe_wake_nonblock PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_pipe_wake_nonblock PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/ipc/pipe_pool.cpp")
+target_link_libraries(test_pipe_wake_nonblock PRIVATE Threads::Threads)
+# w3b-g: Win32 registry key lifecycle (B16 key records survive reload, B17 stale handle after delete, B42 delete refuses a key with subkeys, B51 override enumerated once, B52 FlushKey status). Real registry.cpp + registry_hive.cpp over an in-memory FAT32 root.
+add_host_test(w3b_registry_key_lifecycle)
+target_compile_definitions(test_w3b_registry_key_lifecycle PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_w3b_registry_key_lifecycle
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/registry.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/registry_hive.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+)
+# w3b-e: io_uring NODROP admission + deferred-CQE backlog, deferred IO_LINK/IO_DRAIN ordering, fixed-file identity, NO_MMAP publication order, GETEVENTS wait plan, io_uring_enter arg decoding.
+add_host_test(iouring_nodrop_link_w3be)
+# w3c-6: U30 DPMS backend hook vetoes a transition a live display backend refused (and rolls back the others). Real display_power.cpp + dpms.cpp against fake Bochs VBE / virtio-gpu.
+add_host_test(display_power_veto)
+target_compile_definitions(test_display_power_veto PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_display_power_veto
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/display_power.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/dpms.cpp"
+)
+# w3d-h8: web rendering/parsing - cascade keeps every matching rule + wide order key (BS40), raw-text close needs a delimiter (BS52), PNG 16-bit tRNS (BS54), APNG ancillary chunk after fcTL (BS55), fixed/sticky scroll anchors (US7), viewport height into layout (US8), iterative browser DOM walks (BS39 source contract).
+add_host_test(web_render_h8)
+target_compile_definitions(test_web_render_h8 PRIVATE DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+target_sources(test_web_render_h8 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/web/png.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/util/deflate.cpp")
+if(NOT MSVC)
+    target_compile_options(test_web_render_h8 PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+# w3a-h7: MADT short entries + DSDT gate (B17/B18) and SCI GPE edge-preserving re-arm (B15) on extracted acpi.cpp bodies; EC lock (B16) and S0ix wake attribution (U19) run in power_s0ix_uefi_s3_wave24; wiring contract (U18/U20/U22/U6).
+if(NOT MSVC)
+    add_host_test(acpi_power_h7)
+    target_compile_definitions(test_acpi_power_h7 PRIVATE DUETOS_HOST_TEST=1)
+    host_kernel_function(acpi_power_h7 acpi/acpi.cpp "constexpr u8 MadtEntryMinLength" h7_madt_min_length)
+    host_kernel_function(acpi_power_h7 acpi/acpi.cpp "void ParseMadt" h7_parse_madt)
+    host_kernel_function(acpi_power_h7 acpi/acpi.cpp "bool BytesEqual" h7_bytes_equal)
+    host_kernel_function(acpi_power_h7 acpi/acpi.cpp "bool ChecksumOk" h7_checksum_ok)
+    host_kernel_function(acpi_power_h7 acpi/acpi.cpp "bool DsdtTableValid" h7_dsdt_table_valid)
+    target_compile_options(test_acpi_power_h7 PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+target_link_libraries(test_power_s0ix_uefi_s3_wave24 PRIVATE Threads::Threads)
+add_test(
+    NAME acpi_power_wiring_contract
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-acpi-power-wiring-contract.py"
+)
+# w3a-h10: KEvent auto-reset ResetEvent (B28) against the shipping kevent.cpp; advapi32 + advapi32_32 ignore_etw (U26).
+add_host_test(kevent_reset_auto)
+target_compile_definitions(test_kevent_reset_auto PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_kevent_reset_auto PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kevent.cpp")
+if(NOT MSVC)
+    add_executable(test_w2a_advapi32_ignore_etw test_w2a_advapi32_ignore_etw.c)
+    target_compile_options(
+        test_w2a_advapi32_ignore_etw
+        PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
+                -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+                -Wno-cast-function-type
+    )
+    add_test(NAME w2a_advapi32_ignore_etw COMMAND test_w2a_advapi32_ignore_etw)
+    add_executable(test_w3a_advapi32_32_ignore_etw test_w3a_advapi32_32_ignore_etw.c)
+    target_compile_options(
+        test_w3a_advapi32_32_ignore_etw
+        PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
+                -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+                -Wno-cast-function-type
+    )
+    add_test(NAME w3a_advapi32_32_ignore_etw COMMAND test_w3a_advapi32_32_ignore_etw)
+endif()
+host_kernel_function(runtime_dll_lifecycle loader/pe_loader.cpp "bool PeSetupRuntimeDllTls" dlc_pe_setup_runtime_dll_tls)
+host_kernel_function(
+    runtime_dll_lifecycle
+    loader/pe_loader.cpp
+    "bool ReserveAndPopulateTlsBlock"
+    dlc_reserve_and_populate_tls_block
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    loader/pe_loader.cpp
+    "bool EnsureTlsArraySlotMapped"
+    dlc_ensure_tls_array_slot_mapped
+)
+# w3c-4: xHCI event router (B12 Command Completions reach WaitCmdCompletion from any consumer), side cache evicts oldest (B33), short control-IN copies only received bytes (B32), Disable Slot checks its completion (U24), RNDIS RX walker rejects wrapping msg_len (B17), reused command/transfer TRB slots ignore stale cached completions. Real xhci_{ring,event,xfer,control}.cpp + rndis_rx.h.
+add_host_test(xhci_event_router_w3c4)
+target_compile_definitions(test_xhci_event_router_w3c4 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_xhci_event_router_w3c4 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ring.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_event.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_xfer.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_control.cpp")
+# w3c-4 (cont.): USB-net drivers - free net-stack slot + bind back-out (B29), timed-out TX keeps its buffer (B30), RNDIS MaxTransferSize advertise/cap (B31), CDC Union comm iface (B47), half-allocated DMA pair freed (B48). Real cdc_ecm.cpp + rndis.cpp.
+add_host_test(usbnet_w3c4)
+target_compile_definitions(test_usbnet_w3c4 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_usbnet_w3c4 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/cdc_ecm.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/rndis.cpp")
+add_test(NAME usbnet_w3c4_rndis_small_max COMMAND test_usbnet_w3c4 rndis-small-max)
+# w3a-h14: VMM C7 imm width under REX.W + REX-before-0x66 (B36), built-in slot reconfigure keeps RAM (B37), persistence mode atomics (B39, race proof under TSan), probe ArmedSuspend refused (U29).
+add_host_test(vmm_h14_decode_reslot)
+target_compile_definitions(test_vmm_h14_decode_reslot PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_vmm_h14_decode_reslot
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/virt/vmm_device.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/virt/vmx_svm.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/virt/ept_npt.cpp"
+)
+add_host_test(canary_persistence_mode_h14)
+target_compile_definitions(test_canary_persistence_mode_h14 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_canary_persistence_mode_h14 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/security/canary.cpp")
+target_link_libraries(test_canary_persistence_mode_h14 PRIVATE Threads::Threads)
+# probes.cpp uses the GCC/Clang __atomic builtins unguarded, so its test is not built under MSVC.
+if(NOT MSVC)
+    add_host_test(probes_arm_h14)
+    target_compile_definitions(test_probes_arm_h14 PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(test_probes_arm_h14 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/debug/probes.cpp")
+endif()
+# gl: desktop (GUI) logouts end only a session opened at the local console, only the one they checked, and raise the
+# GUI gate. Real auth.cpp + the real login.cpp gate bodies (LoginDesktopLogout, ReopenGateIn, LoginReopenGate,
+# GateModeForDisplay, LoginLock, LoginSwitchUser) and Settings DoLogOut (settings.cpp): a COM1 / drsh session survives
+# a desktop logout; a login landing after the check survives; a desktop logout raises the GUI gate even when the stored
+# mode is Tty; the lock follows the display. GL_HAVE_DESKTOP_LOGOUT / GL_DESKTOP_LOGOUT_TAKES_MODE follow login.cpp,
+# so an earlier tree still builds and fails (RED) instead of failing to configure.
+add_host_test(auth_gui_logout_gl)
+target_compile_definitions(test_auth_gui_logout_gl PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1 DUETOS_W2G_AUTH_WINDOW_TEST=1)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/security/login.cpp" _gl_login_src)
+string(FIND "${_gl_login_src}" "\nDesktopLogoutResult LoginDesktopLogout(" _gl_login_pos)
+if(NOT _gl_login_pos EQUAL -1)
+    target_compile_definitions(test_auth_gui_logout_gl PRIVATE GL_HAVE_DESKTOP_LOGOUT=1)
+    host_kernel_function(auth_gui_logout_gl security/login.cpp "void ClearField" gl_login_clear_field)
+    host_kernel_function(auth_gui_logout_gl security/login.cpp "void CopyName" gl_login_copy_name)
+    host_kernel_function(auth_gui_logout_gl security/login.cpp "void LoginReopenGate" gl_login_reopen_gate)
+    host_kernel_function(auth_gui_logout_gl security/login.cpp "void LoginSwitchUser" gl_login_switch_user)
+    host_kernel_function(auth_gui_logout_gl security/login.cpp "void LoginLock" gl_login_lock)
+else()
+    foreach(_gl_inc gl_login_clear_field gl_login_copy_name gl_login_reopen_gate gl_login_switch_user gl_login_lock)
+        file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${_gl_inc}.inc" CONTENT "\n")
+    endforeach()
+endif()
+string(FIND "${_gl_login_src}" "\nDesktopLogoutResult LoginDesktopLogout(LoginMode " _gl_login_mode_pos)
+if(NOT _gl_login_mode_pos EQUAL -1)
+    target_compile_definitions(test_auth_gui_logout_gl PRIVATE GL_DESKTOP_LOGOUT_TAKES_MODE=1)
+endif()
+host_kernel_function_optional(auth_gui_logout_gl security/login.cpp "DesktopLogoutResult LoginDesktopLogout" gl_login_desktop_logout)
+host_kernel_function_optional(auth_gui_logout_gl security/login.cpp "void ReopenGateIn" gl_login_reopen_gate_in)
+host_kernel_function_optional(auth_gui_logout_gl security/login.cpp "LoginMode GateModeForDisplay" gl_login_gate_mode_for_display)
+host_kernel_function(auth_gui_logout_gl apps/settings.cpp "void DoLogOut" gl_settings_do_log_out)
+target_sources(
+    test_auth_gui_logout_gl
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/auth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/password_hash.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_auth_gui_logout_gl PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+target_link_libraries(test_auth_gui_logout_gl PRIVATE Threads::Threads)
+
+# dp20-core: DP-20 per-device IOMMU DMA domains. kernel/mm/dma.cpp per-device
+# registry (attach/map/unmap/detach, unmap-before-free, quarantine, fault
+# attribution, lock-free DmaRangeIsMapped under a concurrent writer) against a
+# recording fake IOMMU; the block-layer per-device bounce lives in
+# test_block_dma_bounce_irq_pool. block.cpp now calls the mm per-device DMA
+# API, so the two older block.cpp targets get the never-isolated link stub.
+if(NOT MSVC)
+    add_host_test(dma_device_domains)
+    target_compile_definitions(test_dma_device_domains PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(test_dma_device_domains PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/mm/dma.cpp")
+    target_link_libraries(test_dma_device_domains PRIVATE Threads::Threads)
+endif()
+add_host_test(amdvi_dte_atomic)
+target_compile_definitions(test_amdvi_dte_atomic PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_amdvi_dte_atomic PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/amdvi.cpp")
+foreach(_dp20_iommu_test dmar_device_scope vtd_ioapic_remap iommu_domain_id_wrap)
+    add_host_test(${_dp20_iommu_test})
+    target_compile_definitions(test_${_dp20_iommu_test} PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(
+        test_${_dp20_iommu_test}
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/iommu.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd_paging.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/amdvi.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/dmar.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/ivrs.cpp"
+    )
+endforeach()
+foreach(_dp20_block_target test_storage_acpi_usb_hardening test_install_grant_w2u)
+    if(TARGET ${_dp20_block_target})
+        target_sources(${_dp20_block_target} PRIVATE host_stub_dma_device.cpp)
+    endif()
+endforeach()
+# dp20-audio-other: DP-20 per-device DMA domains for HDA, audio_backend and the virtio rng/balloon/console/input drivers (test_dma_strict_audio_other).
+include("${CMAKE_CURRENT_SOURCE_DIR}/dma_strict_audio_other.cmake")
+# dp20-network: DP-20 per-device DMA domains for e1000, Intel wired, RTL8125, PCnet and virtio-net/vsock (test_dma_strict_network).
+include("${CMAKE_CURRENT_SOURCE_DIR}/dma_strict_network.cmake")
+# dp20-storage: DP-20 per-device DMA domains for NVMe, AHCI, virtio-blk and virtio-scsi (test_dma_strict_storage).
+include("${CMAKE_CURRENT_SOURCE_DIR}/dma_strict_storage.cmake")
+# dp20-fix: DP-20 review fixes. test_iommu_hw_wave23 now runs a threaded IrEnableGuard contention test (acceptance A8).
+target_link_libraries(test_iommu_hw_wave23 PRIVATE Threads::Threads)
+# w3e-g4: Win32 graphics/audio/media DLL fixes (E-B16/B17/B29/B30/B31/B33/B52/B53/B54/B62/B63/B64/B65/B32, U26/U27/U29/U31).
+# Each test compiles the shipping DLL source verbatim with its int-0x80 helpers replaced by host mocks; GNU inline asm keeps them off MSVC.
+if(NOT MSVC)
+    foreach(_w3eg4 d3d12_fence dxgi_lifetime d3d11_lifetime d3d9 dwrite_slots d2d1_slots xaudio2 winmm gdiplus imm32 gdi32_dibits)
+        add_executable(test_w3eg4_${_w3eg4} test_w3eg4_${_w3eg4}.c)
+        target_compile_options(
+            test_w3eg4_${_w3eg4}
+            PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
+                    -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+                    -Wno-unused-parameter -Wno-missing-field-initializers
+        )
+        add_test(NAME w3eg4_${_w3eg4} COMMAND test_w3eg4_${_w3eg4})
+    endforeach()
+    target_link_libraries(test_w3eg4_winmm PRIVATE Threads::Threads)
+else()
+    message(STATUS "w3e-g4 Win32 DLL host tests skipped: MSVC builds cannot compile the GNU inline asm in the DLL TUs")
+endif()
+# fu-reg: Win32 registry security follow-up ([w3b-g]): FlushKey kCapFsWrite gate, CreateKey rollback when the handle cannot be handed out, DeleteKey parent-generation re-check, canonical key paths (create, open and hive load), per-process dynamic key quota, and a threaded create/delete/set stress over the real registry locks.
+add_host_test(fureg_registry_security)
+target_compile_definitions(test_fureg_registry_security PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_fureg_registry_security
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/registry.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/registry_hive.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+)
+target_link_libraries(test_fureg_registry_security PRIVATE Threads::Threads)
+# fu-net: B26 follow-up, the Linux O_NONBLOCK pipe arms (DoRead state 3, DoSplice, DoTee, DoVmsplice) and the loopback socket arms (SocketSend/RecvStreamNonblocking) use the PipeTry* calls and never park when a competitor drains or fills the ring after a readiness probe; compiled verbatim against a fake pipe pool.
+add_host_test(linux_pipe_try_callsites)
+target_compile_definitions(test_linux_pipe_try_callsites PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(linux_pipe_try_callsites subsystems/linux/syscall_io.cpp "i64 DoRead" lptc_do_read)
+host_kernel_function(linux_pipe_try_callsites subsystems/linux/pidfd_splice.cpp "i64 DoSplice" lptc_do_splice)
+host_kernel_function(linux_pipe_try_callsites subsystems/linux/pidfd_splice.cpp "i64 DoTee" lptc_do_tee)
+host_kernel_function(linux_pipe_try_callsites subsystems/linux/pidfd_splice.cpp "i64 DoVmsplice" lptc_do_vmsplice)
+# net_loopback_pipe_try links the hosted Rust parser staticlib (defined only off MSVC): Unix/Clang only.
+if(NOT MSVC)
+add_host_test(net_loopback_pipe_try)
+target_compile_definitions(test_net_loopback_pipe_try PRIVATE DUETOS_HOST_TEST=1 DUETOS_NET_STUBS_EXTERNAL_PIPES=1)
+target_compile_options(test_net_loopback_pipe_try PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-variable -Wno-unused-parameter)
+target_include_directories(test_net_loopback_pipe_try BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+target_include_directories(test_net_loopback_pipe_try PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include")
+target_sources(test_net_loopback_pipe_try PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp" "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp" "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp")
+add_dependencies(test_net_loopback_pipe_try duetos_net_parsers_host_rust)
+target_link_libraries(test_net_loopback_pipe_try PRIVATE Threads::Threads "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
+set_property(TARGET test_net_loopback_pipe_try APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
+endif()
+# fu-vm: SYS_VM_ALLOCATE/FREE/PROTECT case bodies + kNtVmMaxRangeBytes extracted verbatim from syscall.cpp (page-loop cap, refusals, foreign caller); Win32VmapProtectTracked foreign-JIT caller authority (vmap_syscall.cpp); runtime-DLL TLS never published before a failable step (pe_loader.cpp UnwindRuntimeTlsSlotBlocks).
+function(fuvm_extract_span target source begin_marker end_marker output)
+    set(path "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/${source}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+    file(READ "${path}" contents)
+    string(FIND "${contents}" "${begin_marker}" start)
+    if(start LESS 0)
+        message(FATAL_ERROR "Cannot find '${begin_marker}' in ${path}")
+    endif()
+    string(SUBSTRING "${contents}" ${start} -1 tail)
+    string(FIND "${tail}" "${end_marker}" end)
+    if(end LESS 0)
+        message(FATAL_ERROR "Cannot find '${end_marker}' after '${begin_marker}' in ${path}")
+    endif()
+    string(LENGTH "${end_marker}" end_len)
+    math(EXPR length "${end} + ${end_len}")
+    string(SUBSTRING "${tail}" 0 ${length} body)
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${output}.inc" CONTENT "${body}\n")
+    target_include_directories(test_${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+endfunction()
+function(fuvm_extract_case target case_label output)
+    set(path "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/syscall/syscall.cpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+    file(READ "${path}" contents)
+    set(open_marker "\n    case ${case_label}:\n    {\n")
+    string(FIND "${contents}" "${open_marker}" start)
+    if(start LESS 0)
+        message(FATAL_ERROR "Cannot find braced case ${case_label} in ${path}")
+    endif()
+    string(LENGTH "${open_marker}" open_len)
+    math(EXPR body_start "${start} + ${open_len}")
+    string(SUBSTRING "${contents}" ${body_start} -1 tail)
+    string(FIND "${tail}" "\n    }\n" end)
+    if(end LESS 0)
+        message(FATAL_ERROR "Missing closing brace for case ${case_label} in ${path}")
+    endif()
+    string(SUBSTRING "${tail}" 0 ${end} body)
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${output}.inc" CONTENT "${body}\n")
+    target_include_directories(test_${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+endfunction()
+add_host_test(fuvm_nt_vm_syscalls)
+target_compile_definitions(test_fuvm_nt_vm_syscalls PRIVATE DUETOS_HOST_TEST=1)
+fuvm_extract_span(fuvm_nt_vm_syscalls syscall/syscall.cpp "constexpr u64 kStatusSuccess = 0;" "constexpr u64 kNtVmMaxRangeBytes = 0x40000000ULL; // 1 GiB" fuvm_nt_vm_constants)
+fuvm_extract_case(fuvm_nt_vm_syscalls SYS_VM_ALLOCATE fuvm_case_sys_vm_allocate)
+fuvm_extract_case(fuvm_nt_vm_syscalls SYS_VM_FREE fuvm_case_sys_vm_free)
+fuvm_extract_case(fuvm_nt_vm_syscalls SYS_VM_PROTECT fuvm_case_sys_vm_protect)
+add_host_test(fuvm_vmap_foreign_jit)
+target_compile_definitions(test_fuvm_vmap_foreign_jit PRIVATE DUETOS_HOST_TEST=1)
+fuvm_extract_span(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "constexpr u64 kMemCommit = " "constexpr u64 kPageGuard = 0x100;" fuvm_vmap_constants)
+host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool TryCeilPagesForVmap" fuvm_try_ceil_pages_for_vmap)
+host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool Win32ProtToPageFlags" fuvm_win32_prot_to_page_flags)
+host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool ProcessAllowsJitWx" fuvm_process_allows_jit_wx)
+host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool IsWin32ExecProt" fuvm_is_win32_exec_prot)
+host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool Win32JitProtToInitialState" fuvm_win32_jit_prot_to_initial_state)
+host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool TryReserveJitPages" fuvm_try_reserve_jit_pages)
+host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "void ReleaseJitPages" fuvm_release_jit_pages)
+host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "u64 FindRegionContaining" fuvm_find_region_containing)
+host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "Win32VmapTrackedResult Win32VmapProtectTracked" fuvm_win32_vmap_protect_tracked)
+host_kernel_function(runtime_dll_lifecycle loader/pe_loader.cpp "void UnwindRuntimeTlsSlotBlocks" dlc_unwind_runtime_tls_slot_blocks)
+# w3e-g3: kernel diagnostics - trap mailbox protocol (diag/trap_mailbox.h), fix-journal trap records drained every tick + per-CPU (U19), ereport ring per-slot sequence (B44), GDB stop snapshot published only after the claim (B22), software-breakpoint reinsert slots owned by the stepping context, with GDB step-over delivered after the re-patch and no stray int3 after z0 (B55), selfthink prior-boot tag NUL-terminated on load (B58), PMU samples bridged into the profiler default session (U20), crprobe borrows a free Wi-Fi iface (U21), FaultReact/Heal causal producers (B67), BSOD backtrace slot bound (B57), non-blocking heap stats (B56), and the stop-safe / lock fixes for `monitor duet reg` (B23), the sysmon tick (B42), runtime-checker scans (B47) and the fix-journal periodic flush (B48). Verbatim kernel bodies against fakes. Skipped under cl.exe (GCC/Clang __atomic builtins); clang-cl builds them.
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    add_host_test(diag_trap_mailbox_g3)
+    add_host_test(diag_fix_journal_trap_g3)
+    target_compile_definitions(test_diag_fix_journal_trap_g3 PRIVATE DUETOS_HOST_TEST=1)
+    host_kernel_function(diag_fix_journal_trap_g3 diag/fix_journal_persist.cpp "void FixJournalPersistPeriodicTick" w3eg3_fj_periodic_tick)
+    host_kernel_function(diag_fix_journal_trap_g3 diag/fix_journal.cpp "void PostTrapPending" w3eg3_fj_post_trap_pending)
+    host_kernel_function(diag_fix_journal_trap_g3 diag/fix_journal.cpp "void FixJournalRecordFromTrap2" w3eg3_fj_record_from_trap2)
+    host_kernel_function(diag_fix_journal_trap_g3 diag/fix_journal.cpp "void PromoteTrapPending" w3eg3_fj_promote_trap_pending)
+    host_kernel_function(diag_fix_journal_trap_g3 diag/fix_journal.cpp "void FixJournalDrainTrapPending" w3eg3_fj_drain_trap_pending)
+    add_host_test(diag_ereport_seq_g3)
+    target_compile_definitions(test_diag_ereport_seq_g3 PRIVATE DUETOS_HOST_TEST=1)
+    host_kernel_function(diag_ereport_seq_g3 diag/fma/ereport.cpp "void EreportPost" w3eg3_ereport_post)
+    host_kernel_function(diag_ereport_seq_g3 diag/fma/ereport.cpp "void EreportWalk" w3eg3_ereport_walk)
+    add_host_test(diag_gdb_stop_owner_g3)
+    target_compile_definitions(test_diag_gdb_stop_owner_g3 PRIVATE DUETOS_HOST_TEST=1)
+    host_kernel_function(diag_gdb_stop_owner_g3 diag/gdb_server.cpp "void TrapFrameToSnapshot" w3eg3_gdb_trap_to_snapshot)
+    host_kernel_function(diag_gdb_stop_owner_g3 diag/gdb_server.cpp "void SnapshotToTrapFrame" w3eg3_gdb_snapshot_to_trap)
+    host_kernel_function(diag_gdb_stop_owner_g3 diag/gdb_server.cpp "bool RouteToStopLoop" w3eg3_gdb_route_to_stop_loop)
+    add_host_test(diag_selfthink_tag_load_g3)
+    target_compile_definitions(test_diag_selfthink_tag_load_g3 PRIVATE DUETOS_HOST_TEST=1)
+    host_kernel_function(diag_selfthink_tag_load_g3 diag/selfthink_persist.cpp "void LoadPriorFromDisk" w3eg3_selfthink_load_prior)
+    add_host_test(diag_pmu_bridge_g3)
+    target_compile_definitions(test_diag_pmu_bridge_g3 PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(
+        test_diag_pmu_bridge_g3
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/proc/checkpoint.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/diag/profiler.cpp"
+    )
+    host_kernel_function(diag_pmu_bridge_g3 diag/perf_profile.cpp "void PerfRecord" w3eg3_perf_record)
+    host_kernel_function(diag_pmu_bridge_g3 diag/perf_profile.cpp "u64 PerfTotalSamples" w3eg3_perf_total)
+    host_kernel_function(diag_pmu_bridge_g3 diag/perf_profile.cpp "u32 PerfSnapshotSince" w3eg3_perf_since)
+    host_kernel_function(diag_pmu_bridge_g3 diag/heartbeat.cpp "u32 BridgePmuSamplesToProfiler" w3eg3_pmu_bridge)
+    add_host_test(diag_bp_reinsert_g3)
+    target_compile_definitions(test_diag_bp_reinsert_g3 PRIVATE DUETOS_HOST_TEST=1 W3EG3_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../kernel")
+    host_kernel_function(diag_bp_reinsert_g3 debug/breakpoints.cpp "BpEntry* FindSwByAddr" w3eg3_bp_find_sw_by_addr)
+    host_kernel_function(diag_bp_reinsert_g3 debug/breakpoints.cpp "BpEntry* FindSwById" w3eg3_bp_find_sw_by_id)
+    host_kernel_function(diag_bp_reinsert_g3 debug/breakpoints.cpp "BpEntry* FindHwBySlot" w3eg3_bp_find_hw_by_slot)
+    host_kernel_function(diag_bp_reinsert_g3 debug/breakpoints.cpp "BpEntry* FindHwById" w3eg3_bp_find_hw_by_id)
+    host_kernel_function(diag_bp_reinsert_g3 debug/breakpoints.cpp "BpEntry* AllocSwSlot" w3eg3_bp_alloc_sw_slot)
+    host_kernel_function(diag_bp_reinsert_g3 debug/breakpoints.cpp "bool ReinsertOwnedBy" w3eg3_bp_reinsert_owned_by)
+    host_kernel_function(diag_bp_reinsert_g3 debug/breakpoints.cpp "ReinsertSlot* FindReinsertForCurrent" w3eg3_bp_find_reinsert_for_current)
+    host_kernel_function(diag_bp_reinsert_g3 debug/breakpoints.cpp "ReinsertSlot* ClaimReinsertSlot" w3eg3_bp_claim_reinsert_slot)
+    host_kernel_function(diag_bp_reinsert_g3 debug/breakpoints.cpp "void DropSwEntry" w3eg3_bp_drop_sw_entry)
+    host_kernel_function(diag_bp_reinsert_g3 debug/breakpoints.cpp "bool BpHandleBreakpoint" w3eg3_bp_handle_breakpoint)
+    host_kernel_function(diag_bp_reinsert_g3 debug/breakpoints.cpp "bool BpHandleDebug" w3eg3_bp_handle_debug)
+    host_kernel_function(diag_bp_reinsert_g3 debug/breakpoints.cpp "BpError BpRemove" w3eg3_bp_remove)
+    host_kernel_function(diag_bp_reinsert_g3 debug/breakpoints.cpp "BreakpointId BpInstallSoftware" w3eg3_bp_install_software)
+    host_kernel_function(diag_bp_reinsert_g3 debug/breakpoints.cpp "void BpNoteDebuggerResume" w3eg3_bp_note_debugger_resume)
+    host_kernel_function(diag_bp_reinsert_g3 diag/gdb_server.cpp "u64 ContinueRflags" w3eg3_gdb_continue_rflags)
+    host_kernel_function(diag_bp_reinsert_g3 diag/gdb_server.cpp "bool HandleDebugException" w3eg3_gdb_handle_debug_exception)
+    # OnGdbBpHit has a forward declaration, so match the definition line by hand.
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/diag/gdb_server.cpp" _w3eg3_gdb_src)
+    string(FIND "${_w3eg3_gdb_src}" "\nstatic void OnGdbBpHit(debug::BreakpointId id, arch::TrapFrame* frame)\n{" _w3eg3_hit_pos)
+    if(_w3eg3_hit_pos LESS 0)
+        message(FATAL_ERROR "Cannot find the OnGdbBpHit definition in kernel/diag/gdb_server.cpp")
+    endif()
+    string(SUBSTRING "${_w3eg3_gdb_src}" ${_w3eg3_hit_pos} -1 _w3eg3_hit_tail)
+    string(FIND "${_w3eg3_hit_tail}" "\n}" _w3eg3_hit_end)
+    math(EXPR _w3eg3_hit_len "${_w3eg3_hit_end} + 2")
+    string(SUBSTRING "${_w3eg3_hit_tail}" 0 ${_w3eg3_hit_len} _w3eg3_hit_body)
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/w3eg3_gdb_on_bp_hit.inc" CONTENT "${_w3eg3_hit_body}\n")
+    add_host_test(diag_wifi_probe_backend_g3)
+    host_kernel_function(diag_wifi_probe_backend_g3 net/wifi.cpp "bool RegisterBackendImpl" w3eg3_wifi_register_impl)
+    host_kernel_function(diag_wifi_probe_backend_g3 net/wifi.cpp "void WifiInit" w3eg3_wifi_init)
+    host_kernel_function(diag_wifi_probe_backend_g3 net/wifi.cpp "bool WifiRegisterBackend" w3eg3_wifi_register)
+    host_kernel_function(diag_wifi_probe_backend_g3 net/wifi.cpp "bool WifiRegisterBackendIfFree" w3eg3_wifi_register_if_free)
+    host_kernel_function(diag_wifi_probe_backend_g3 net/wifi.cpp "bool WifiUnregisterBackend" w3eg3_wifi_unregister)
+    add_host_test(diag_causal_producers_g3)
+    target_compile_definitions(test_diag_causal_producers_g3 PRIVATE DUETOS_HOST_TEST=1)
+    target_link_libraries(test_diag_causal_producers_g3 PRIVATE Threads::Threads)
+    host_kernel_function(diag_causal_producers_g3 diag/selfthink.cpp "void CopyTag" w3eg3_st_copy_tag)
+    host_kernel_function(diag_causal_producers_g3 diag/selfthink.cpp "void CausalRecord" w3eg3_st_causal_record)
+    host_kernel_function(diag_causal_producers_g3 diag/selfthink.cpp "u32 CausalRingWalk" w3eg3_st_causal_walk)
+    host_kernel_function(diag_causal_producers_g3 diag/selfthink.cpp "u64 CausalRingTotal" w3eg3_st_causal_total)
+    host_kernel_function(diag_causal_producers_g3 diag/fault_react.cpp "FaultReaction Stricter" w3eg3_fr_stricter)
+    host_kernel_function(diag_causal_producers_g3 diag/fault_react.cpp "FaultReaction FaultReactDispatch" w3eg3_fr_dispatch)
+    host_kernel_function(diag_causal_producers_g3 diag/runtime_checker.cpp "bool AttemptHeal" w3eg3_rc_attempt_heal)
+    add_host_test(diag_bsod_backtrace_g3)
+    target_compile_definitions(test_diag_bsod_backtrace_g3 PRIVATE DUETOS_HOST_TEST=1)
+    host_kernel_function(diag_bsod_backtrace_g3 diag/bsod.cpp "u32 DrawBacktrace" w3eg3_bsod_draw_backtrace)
+    host_kernel_function(diag_bsod_backtrace_g3 mm/kheap.cpp "bool KernelHeapStatsTryRead" w3eg3_kheap_try_read)
+    add_host_test(diag_stop_safe_locks_g3)
+    target_compile_definitions(test_diag_stop_safe_locks_g3 PRIVATE DUETOS_HOST_TEST=1)
+    host_kernel_function(diag_stop_safe_locks_g3 diag/gdb_monitor.cpp "u32 Tokenize" w3eg3_mon_tokenize)
+    host_kernel_function(diag_stop_safe_locks_g3 diag/gdb_monitor.cpp "const char* RestAfter" w3eg3_mon_rest_after)
+    host_kernel_function(diag_stop_safe_locks_g3 diag/gdb_monitor.cpp "bool Eq" w3eg3_mon_eq)
+    host_kernel_function(diag_stop_safe_locks_g3 diag/gdb_monitor.cpp "bool ParseU64" w3eg3_mon_parse_u64)
+    host_kernel_function(diag_stop_safe_locks_g3 diag/gdb_monitor.cpp "void StopUnavailable" w3eg3_mon_stop_unavailable)
+    host_kernel_function(diag_stop_safe_locks_g3 diag/gdb_monitor.cpp "bool GdbMonitorDispatch" w3eg3_mon_dispatch)
+    host_kernel_function(diag_stop_safe_locks_g3 apps/sysmon.cpp "void SysmonTick" w3eg3_sysmon_tick)
+    host_kernel_function(diag_stop_safe_locks_g3 diag/runtime_checker.cpp "u64 RuntimeCheckerScan" w3eg3_rc_scan)
+    host_kernel_function(diag_stop_safe_locks_g3 diag/runtime_checker.cpp "void RuntimeCheckerTick" w3eg3_rc_tick)
+    # ScanLockScope is a struct: take it from its opening line to the first flush-left "};".
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/diag/runtime_checker.cpp" _w3eg3_rc_src)
+    string(FIND "${_w3eg3_rc_src}" "\nstruct ScanLockScope\n{" _w3eg3_scope_pos)
+    if(_w3eg3_scope_pos LESS 0)
+        message(FATAL_ERROR "Cannot find struct ScanLockScope in kernel/diag/runtime_checker.cpp")
+    endif()
+    string(SUBSTRING "${_w3eg3_rc_src}" ${_w3eg3_scope_pos} -1 _w3eg3_scope_tail)
+    string(FIND "${_w3eg3_scope_tail}" "\n};" _w3eg3_scope_end)
+    math(EXPR _w3eg3_scope_len "${_w3eg3_scope_end} + 3")
+    string(SUBSTRING "${_w3eg3_scope_tail}" 0 ${_w3eg3_scope_len} _w3eg3_scope_body)
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/w3eg3_rc_scan_lock_scope.inc" CONTENT "${_w3eg3_scope_body}\n")
+endif()
+# cl-sec: security leftovers. SYS_PROCESS_VM_WRITE cannot fill a never-writable foreign RX page (CrossAsTransfer + the AddressSpace user-copy transaction verbatim against a fake page walk, real COW state machine); a Strict boot whose default domain is not unity-only fails closed under DUETOS_IOMMU_REQUIRE (real iommu.cpp). The SYS_VM_PROTECT size-0, DMA backend-NotFound unmap and registry rollback re-save / spawn-tree quota cases extend fuvm_nt_vm_syscalls, dma_device_domains and fureg_registry_security. clsec_vm_write_rx is skipped under cl.exe (GCC/Clang __atomic builtins in the extracted bodies).
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    add_host_test(clsec_vm_write_rx)
+    target_compile_definitions(test_clsec_vm_write_rx PRIVATE DUETOS_HOST_TEST=1)
+    host_kernel_function(clsec_vm_write_rx mm/address_space.cpp "UserCopyAttempt TryCopyUserMemoryOnce" clsec_try_copy_user_memory_once)
+    host_kernel_function(clsec_vm_write_rx mm/address_space.cpp "bool CopyUserMemoryTransaction" clsec_copy_user_memory_transaction)
+    host_kernel_function(clsec_vm_write_rx mm/address_space.cpp "bool AddressSpaceReadUserMemory" clsec_as_read_user_memory)
+    host_kernel_function(clsec_vm_write_rx mm/address_space.cpp "bool AddressSpaceWriteUserMemory" clsec_as_write_user_memory)
+    host_kernel_function(clsec_vm_write_rx syscall/syscall.cpp "bool CrossAsTransfer" clsec_cross_as_transfer)
+endif()
+add_host_test(clsec_iommu_strict_require)
+target_compile_definitions(test_clsec_iommu_strict_require PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_clsec_iommu_strict_require
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/iommu.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd_paging.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/amdvi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/dmar.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/ivrs.cpp"
+)
+# w3s-a2: lockless user-copy prewalk (mm/user_pte_walk.h) vs page-table reclaim: IRQ-masked per-page walk, single entry loads, PS entries fail closed.
+add_host_test(w3sa2_user_pte_walk)
+# w3s-a3: S10 munmap mseal check + io_uring ring teardown share one VM transaction (DoMunmap compiled verbatim).
+add_host_test(linux_munmap_uring_seal_w3s)
+target_compile_definitions(test_linux_munmap_uring_seal_w3s PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(linux_munmap_uring_seal_w3s subsystems/linux/syscall_mm.cpp "u64 PageUp" lmus_page_up)
+host_kernel_function(linux_munmap_uring_seal_w3s subsystems/linux/syscall_mm.cpp "void ReleaseJitPages" lmus_release_jit_pages)
+host_kernel_function(linux_munmap_uring_seal_w3s subsystems/linux/syscall_mm.cpp "i64 DoMunmap" lmus_do_munmap)
+# w3s-b3: memfd_create rejects unknown MFD_* bits (no longer fed to the OFD as O_* flags), accepts Linux-length names (<= 249), and a fresh memfd is empty; real extra_syscalls.cpp functions.
+add_host_test(linux_memfd_create_w3sb3)
+target_compile_definitions(test_linux_memfd_create_w3sb3 PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(linux_memfd_create_w3sb3 subsystems/linux/extra_syscalls.cpp "i64 MemfdCreateFlagsError" lmc_memfd_create_flags_error)
+host_kernel_function(linux_memfd_create_w3sb3 subsystems/linux/extra_syscalls.cpp "i64 MemfdCopyUserName" lmc_memfd_copy_user_name)
+host_kernel_function(linux_memfd_create_w3sb3 subsystems/linux/extra_syscalls.cpp "i32 MemfdAlloc" lmc_memfd_alloc)
+# w3s-c2: xHCI device lifecycle - XhciPortDetach frees every device DMA page once Disable Slot completes and quarantines them otherwise, a failed Address Device parks the record for the caller's Disable Slot, a HID completion in flight (HidConsumerClaim) holds off the page frees, hub status-change ring paths (S12/S24); class drivers get the exact device token + dma_released before the record resets, btusb detach / token re-check / ACL TX / drain timeout on the real live driver (built without DUETOS_HOST_TEST) (S11). GCC/Clang __atomic builtins, so skipped under cl.exe. usbnet_w3c4 above carries the CDC-ECM / RNDIS side of S11 (its drain-timeout case needs Threads).
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    add_host_test(xhci_lifecycle_w3sc2)
+    target_compile_definitions(test_xhci_lifecycle_w3sc2 PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(test_xhci_lifecycle_w3sc2 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_enum.cpp")
+    target_link_libraries(test_xhci_lifecycle_w3sc2 PRIVATE Threads::Threads)
+    add_host_test(btusb_lifecycle_w3sc2)
+    target_sources(test_btusb_lifecycle_w3sc2 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/btusb.cpp")
+    target_link_libraries(test_btusb_lifecycle_w3sc2 PRIVATE Threads::Threads)
+endif()
+target_link_libraries(test_usbnet_w3c4 PRIVATE Threads::Threads)
+# w3s-c3: S10 xHCI boot decode bounds include CAPLENGTH and the mapped size, not the BAR size (drivers/usb/usb.h XhciOpRegsFit/XhciPortRegsFit + real usb.cpp Mmio32 accessor bound + real DecodeXhciCaps with a serial fake), plus the real usb.cpp HCIVERSION BCD rendering.
+add_host_test(usb_xhci_decode_bounds_w3sc3)
+host_kernel_function(usb_xhci_decode_bounds_w3sc3 drivers/usb/usb.cpp "u32 Mmio32" w3sc3_usb_mmio32)
+host_kernel_function(usb_xhci_decode_bounds_w3sc3 drivers/usb/usb.cpp "void FormatXhciVersion" w3sc3_usb_format_version)
+host_kernel_function(usb_xhci_decode_bounds_w3sc3 drivers/usb/usb.cpp "const char* XhciPortSpeedName" w3sc3_usb_port_speed_name)
+host_kernel_function(usb_xhci_decode_bounds_w3sc3 drivers/usb/usb.cpp "void DecodeXhciCaps" w3sc3_usb_decode_xhci_caps)
+# w3s-a9: G9 debug subsystem - A-S11 inspect PE/ELF locators use wrap-free subtraction-form bounds (spawn latch runs them pre-validation); A-S15 process teardown releases the exiting pid's HW breakpoints; A-S16 remainder: BP recursion exit and the stepping session run under g_lock.
+add_host_test(inspect_bounds_w3s_a9)
+target_compile_definitions(test_inspect_bounds_w3s_a9 PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(inspect_bounds_w3s_a9 debug/inspect.cpp "u16 Rd16" w3sa9_rd16)
+host_kernel_function(inspect_bounds_w3s_a9 debug/inspect.cpp "u32 Rd32" w3sa9_rd32)
+host_kernel_function(inspect_bounds_w3s_a9 debug/inspect.cpp "u64 Rd64" w3sa9_rd64)
+host_kernel_function_optional(inspect_bounds_w3s_a9 debug/inspect.cpp "bool RangeInFile" w3sa9_range_in_file)
+host_kernel_function(inspect_bounds_w3s_a9 debug/inspect.cpp "bool InspectFindPeText" w3sa9_find_pe_text)
+host_kernel_function(inspect_bounds_w3s_a9 debug/inspect.cpp "bool InspectFindElfText" w3sa9_find_elf_text)
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    host_kernel_function_optional(diag_bp_reinsert_g3 debug/breakpoints.cpp "void DropHwEntry" w3sa9_g3_drop_hw_entry)
+    add_host_test(bp_owner_release_w3s_a9)
+    target_compile_definitions(test_bp_owner_release_w3s_a9 PRIVATE DUETOS_HOST_TEST=1 W3SA9_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../kernel")
+    host_kernel_function(bp_owner_release_w3s_a9 debug/breakpoints.cpp "BpEntry* FindHwBySlot" w3sa9_bp_find_hw_by_slot)
+    host_kernel_function(bp_owner_release_w3s_a9 debug/breakpoints.cpp "int AllocHwSlot" w3sa9_bp_alloc_hw_slot)
+    host_kernel_function(bp_owner_release_w3s_a9 debug/breakpoints.cpp "void DropHwEntry" w3sa9_bp_drop_hw_entry)
+    host_kernel_function(bp_owner_release_w3s_a9 debug/breakpoints.cpp "u32 BpRemoveAllForOwner" w3sa9_bp_remove_all_for_owner)
+endif()
+# w3s-d3: D-S6 full Mozilla Public Suffix List (generated kernel/net/psl_data.inc) behind cookie Domain= and schemeful same-site; real kernel/net/cookies.cpp.
+add_host_test(net_cookies_psl_w3sd3)
+target_compile_definitions(test_net_cookies_psl_w3sd3 PRIVATE DUETOS_HOST_TEST=1)
+target_include_directories(test_net_cookies_psl_w3sd3 BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+target_sources(test_net_cookies_psl_w3sd3 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/cookies.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp")
+# w3s-d8: G8 crypto/X.509 hardening - S5 constant-time AES S-box circuit, S17 strict DER RSA INTEGERs (no exponent truncation), S18/S19 wrap-safe block loops + GCM AAD cap, S23 IP-literal hosts match iPAddress SANs only (no dNSName/CN); real crypto TUs + x509_verify.cpp.
+add_host_test(crypto_hardening_w3s_d8)
+target_sources(test_crypto_hardening_w3s_d8 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_gcm.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/asn1.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/x509_verify.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/ec.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/util/datetime.cpp")
+if(NOT MSVC)
+    target_compile_options(test_crypto_hardening_w3s_d8 PRIVATE -Wno-comment)
+endif()
+# w3s-a5: the ISO's default GRUB entry never carries autologin=1 (A-S6); run.sh/screenshot.sh select autologin boots explicitly.
+add_test(NAME grub_default_entry_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-grub-default-entry-contract.py")
+add_test(NAME grub_heap_headroom_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-grub-heap-headroom-contract.py")
+# w3s-e2: G2 shell - E-S4 logout wipes every byte of the live and per-session history rings; E-S24 checkpoint list/verify are admin-only (verify forges service-control auth).
+add_host_test(w3s_e2_shell)
+target_compile_definitions(test_w3s_e2_shell PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_w3s_e2_shell PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_mux.cpp")
+host_kernel_function(w3s_e2_shell shell/shell_live_update.cpp "bool ParseU32" w3s_e2_parse_u32)
+host_kernel_function(w3s_e2_shell shell/shell_live_update.cpp "const char* CheckpointStateName" w3s_e2_checkpoint_state_name)
+host_kernel_function(w3s_e2_shell shell/shell_live_update.cpp "void SubcmdCheckpointList" w3s_e2_checkpoint_list)
+host_kernel_function(w3s_e2_shell shell/shell_live_update.cpp "void SubcmdCheckpointVerify" w3s_e2_checkpoint_verify)
+host_kernel_function(w3s_e2_shell shell/shell.cpp "ShellSessionLiveView LiveSessionView" w3s_e2_live_session_view)
+host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellHistorySecureWipe" w3s_e2_history_secure_wipe)
+# w3s-e3: desktop authority + per-user teardown (E-S6 Settings power, E-S13 RTC/NTP, E-S8 Files FAT, E-S7 Notes per-user file + session-bound desktop state (gate + shell su), E-S18 per-task SPKI record).
+add_host_test(w3s_e3_desktop_authz)
+target_include_directories(test_w3s_e3_desktop_authz PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+host_kernel_function_optional(w3s_e3_desktop_authz apps/settings.cpp "bool PowerActionAllowed" w3s_e3_settings_power_allowed)
+host_kernel_function(w3s_e3_desktop_authz apps/settings.cpp "void DoShutdownShim" w3s_e3_settings_shutdown_shim)
+host_kernel_function(w3s_e3_desktop_authz apps/settings.cpp "void DoRebootShim" w3s_e3_settings_reboot_shim)
+host_kernel_function(w3s_e3_desktop_authz apps/settings_datetime.cpp "bool ParseDateTime" w3s_e3_dt_parse)
+host_kernel_function_optional(w3s_e3_desktop_authz apps/settings_datetime.cpp "bool RtcChangeAllowed" w3s_e3_dt_rtc_allowed)
+host_kernel_function(w3s_e3_desktop_authz apps/settings_datetime.cpp "void OnRtcSetResult" w3s_e3_dt_on_rtc_set)
+host_kernel_function(w3s_e3_desktop_authz apps/settings_datetime.cpp "bool Key" w3s_e3_dt_key)
+host_kernel_function_optional(w3s_e3_desktop_authz apps/files.cpp "bool FatMutationAllowed" w3s_e3_files_fat_allowed)
+host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "bool KickTrashJob" w3s_e3_files_kick_trash)
+host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "void EmptyTrashAll" w3s_e3_files_empty_trash)
+host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "bool PermDeleteSelectedTrash" w3s_e3_files_perm_delete)
+host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "void CreateFat32EntryFromDialog" w3s_e3_files_create_entry)
+host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "void OnFat32RenameDialogResult" w3s_e3_files_rename_result)
+host_kernel_function_optional(w3s_e3_desktop_authz apps/notes_persist.cpp "bool UserNotesPath" w3s_e3_notes_user_path)
+host_kernel_function_optional(w3s_e3_desktop_authz apps/notes_persist.cpp "bool DesktopSessionUser" w3s_e3_notes_desktop_user)
+host_kernel_function_optional(w3s_e3_desktop_authz apps/notes_persist.cpp "bool SaveAtomic" w3s_e3_notes_save_atomic)
+host_kernel_function(w3s_e3_desktop_authz apps/notes_persist.cpp "bool NotesSave" w3s_e3_notes_save)
+host_kernel_function(w3s_e3_desktop_authz apps/notes_persist.cpp "bool NotesLoad" w3s_e3_notes_load)
+host_kernel_function(w3s_e3_desktop_authz apps/notes.cpp "void NotesResetForLogout" w3s_e3_notes_reset)
+host_kernel_function(w3s_e3_desktop_authz security/login.cpp "void CopyName" w3s_e3_login_copy_name)
+host_kernel_function(w3s_e3_desktop_authz security/login.cpp "void ScrubDesktopState" w3s_e3_login_scrub)
+host_kernel_function(w3s_e3_desktop_authz security/login.cpp "void BindDesktopToSession" w3s_e3_login_bind)
+host_kernel_function(w3s_e3_desktop_authz security/login.cpp "void HandDesktopTo" w3s_e3_login_hand_desktop)
+host_kernel_function(w3s_e3_desktop_authz security/login.cpp "SubmitOutcome SubmitAndHandOver" w3s_e3_login_submit_hand_over)
+host_kernel_function(w3s_e3_desktop_authz security/login.cpp "bool LoginDesktopFollowSession" w3s_e3_login_follow)
+host_kernel_function(w3s_e3_desktop_authz security/login.cpp "bool LoginFeedKeyFromSerial" w3s_e3_login_feed_serial)
+host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "bool StrEqI" w3s_e3_browser_str_eqi)
+host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "void StrCopyCap" w3s_e3_browser_str_copy_cap)
+host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "bool BrowserCertVerify" w3s_e3_browser_cert_verify)
+host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "void ResetVerifiedSpki" w3s_e3_browser_reset_spki)
+host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "bool TakeVerifiedSpki" w3s_e3_browser_take_spki)
+host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "void OnSetCookie" w3s_e3_browser_on_set_cookie)
+# w3s-e6: netd serve policy (half-closed wire-TCP peer still gets its echo within a send budget that cannot block; idle timeout; 4-slot cap); header included verbatim.
+add_host_test(netd_serve_policy_w3s_e6)
+target_include_directories(test_netd_serve_policy_w3s_e6 PRIVATE "${CMAKE_SOURCE_DIR}/../../userland/native-apps/netd")
+# w3s-a8: FwBlob::verified is provenance (trust-root signature), not just the SHA-256 digest; real PrepareFirmwareBlob over the real package parser / RSA verifier, built signatures-optional (Debug default) and signatures-required.
+add_host_test(fw_blob_provenance_w3s8)
+add_executable(test_fw_blob_provenance_required_w3s8 test_fw_blob_provenance_w3s8.cpp)
+add_test(NAME fw_blob_provenance_required_w3s8 COMMAND test_fw_blob_provenance_required_w3s8)
+host_kernel_function(fw_blob_provenance_w3s8 loader/firmware_loader.cpp "bool BlobSizeAccepted" w3s8_blob_size_accepted)
+host_kernel_function(fw_blob_provenance_w3s8 loader/firmware_loader.cpp "::duetos::core::Result<FwBlob> PrepareFirmwareBlob" w3s8_prepare_firmware_blob)
+foreach(_w3s8_t test_fw_blob_provenance_w3s8 test_fw_blob_provenance_required_w3s8)
+    target_link_libraries(${_w3s8_t} PRIVATE host_test_helper)
+    target_include_directories(${_w3s8_t} BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim" "${CMAKE_CURRENT_BINARY_DIR}")
+    target_sources(${_w3s8_t} PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/loader/firmware_package.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp")
+endforeach()
+target_compile_definitions(test_fw_blob_provenance_w3s8 PRIVATE DUETOS_BUILD_FLAVOR=1 DUETOS_FW_REQUIRE_SIGNATURE=0)
+target_compile_definitions(test_fw_blob_provenance_required_w3s8 PRIVATE DUETOS_BUILD_FLAVOR=1 DUETOS_FW_REQUIRE_SIGNATURE=1)
+# w3s-cg: S18 ath9k_htc download protocol per Linux hif_usb.c (shared base 0x501000, per-chip entry 0x903000/0x906000 from the VID/PID-matched target, never the overlapping size bands); real ath9k_htc_fw.cpp + ath9k_htc_upload.cpp incl. both boot self-tests.
+add_host_test(ath9k_htc_target_w3scg)
+target_compile_definitions(test_ath9k_htc_target_w3scg PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_ath9k_htc_target_w3scg PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/net/ath9k_htc_fw.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/net/ath9k_htc_upload.cpp")
+# w3s-e4: diagnostics rings and minidump (triage E G4). S2: each minidump Cursor owns its write position (no shared g_used to outrun past g_buf) and the module stream copies the DLL ledger through the try-lock ProcessTrySnapshotDllImagesForPanic. S22: event-trace and perf rings read each slot under a per-slot ticket sequence lock (no stale-lap or torn records). Verbatim minidump span + perf bodies against fakes; real event_trace.h. Skipped under cl.exe (inline asm, __atomic builtins).
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    add_host_test(diag_rings_minidump_w3s_e4)
+    target_compile_definitions(test_diag_rings_minidump_w3s_e4 PRIVATE DUETOS_HOST_TEST=1)
+    target_compile_options(test_diag_rings_minidump_w3s_e4 PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-function)
+    target_link_libraries(test_diag_rings_minidump_w3s_e4 PRIVATE Threads::Threads)
+    fuvm_extract_span(diag_rings_minidump_w3s_e4 diag/minidump.cpp "// ---------- Format constants" "\n// Last successfully-built minidump's byte count." w3s_e4_minidump_span)
+    host_kernel_function(diag_rings_minidump_w3s_e4 diag/perf_profile.cpp "void PerfRecord" w3s_e4_perf_record)
+    host_kernel_function(diag_rings_minidump_w3s_e4 diag/perf_profile.cpp "u64 PerfTotalSamples" w3s_e4_perf_total)
+    host_kernel_function(diag_rings_minidump_w3s_e4 diag/perf_profile.cpp "u32 PerfLiveCount" w3s_e4_perf_live)
+    host_kernel_function(diag_rings_minidump_w3s_e4 diag/perf_profile.cpp "u32 PerfSnapshot" w3s_e4_perf_snapshot)
+    host_kernel_function(diag_rings_minidump_w3s_e4 diag/perf_profile.cpp "u32 PerfSnapshotSince" w3s_e4_perf_since)
+    host_kernel_function(diag_rings_minidump_w3s_e4 diag/perf_profile.cpp "void PerfReset" w3s_e4_perf_reset)
+endif()
+# w3s-b2: per-process capture read cursors (B-S4 remainder) over the real audio backend.
+add_host_test(audio_capture_readers_w3sb2)
+target_compile_definitions(test_audio_capture_readers_w3sb2 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_audio_capture_readers_w3sb2 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda_hdmi.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb_audio.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/audio/audio_backend.cpp")
+# w3s-e1: ntdll NtAccessCheck / NtCheckTokenMembership / NtPrivilegeCheck evaluate the shared engine's token instead of granting everything (E-S17); token writes fail.
+if(NOT MSVC)
+    add_executable(test_w3s_e1_ntdll_access_check test_w3s_e1_ntdll_access_check.c)
+    target_compile_options(test_w3s_e1_ntdll_access_check PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast -Wno-cast-function-type)
+    add_test(NAME w3s_e1_ntdll_access_check COMMAND test_w3s_e1_ntdll_access_check)
+endif()
+# w3u-a5: deep-pass H5 time fixes. U15 S3 rebase (real timekeeper.cpp, fake HPET + TSC; HPET and invariant-TSC scenarios), B14 CMOS index/data lock (real rtc.cpp on a fake CMOS via a cpu.h shim), B29/B35 SYSTEMTIME->FILETIME date math (real RtcToFileTime + util/datetime.cpp).
+add_host_test(timekeeper_s3_resume_w3u_a5)
+target_compile_definitions(test_timekeeper_s3_resume_w3u_a5 PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_timekeeper_s3_resume_w3u_a5 PRIVATE Threads::Threads)
+add_host_test(timekeeper_s3_resume_tsc_w3u_a5)
+target_compile_definitions(test_timekeeper_s3_resume_tsc_w3u_a5 PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_timekeeper_s3_resume_tsc_w3u_a5 PRIVATE Threads::Threads)
+add_host_test(rtc_cmos_lock_w3u_a5)
+target_compile_definitions(test_rtc_cmos_lock_w3u_a5 PRIVATE DUETOS_HOST_TEST=1)
+target_include_directories(test_rtc_cmos_lock_w3u_a5 BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/w3u_a5_cmos_shim")
+target_sources(test_rtc_cmos_lock_w3u_a5 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/arch/x86_64/rtc.cpp")
+target_link_libraries(test_rtc_cmos_lock_w3u_a5 PRIVATE Threads::Threads)
+add_host_test(time_systemtime_w3u_a5)
+target_sources(test_time_systemtime_w3u_a5 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/util/datetime.cpp")
+host_kernel_function(time_systemtime_w3u_a5 syscall/time_syscall.cpp "u64 RtcToFileTime" w3u_a5_rtc_to_filetime)
+# w3u-a6: IpiCallEach admits only online peers and cancels an unclaimed call to a peer that went offline (B4/U8); ApicIdToDestination8 refuses x2APIC IDs above 0xFF (U6).
+add_host_test(ipi_call_offline_w3u_a6)
+target_compile_definitions(test_ipi_call_offline_w3u_a6 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_ipi_call_offline_w3u_a6 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/cpu/ipi_call.cpp")
+target_link_libraries(test_ipi_call_offline_w3u_a6 PRIVATE Threads::Threads)
+# w3u-c3: PCI group 3 (C-B10 ECAM base is bus-0 relative, C-B27 MSI-X x2APIC destination, C-U5/B28 failed bind frees its vector, C-B16 rescans log cached BARs instead of re-sizing live ones); real functions extracted verbatim.
+add_host_test(pci_msix_ecam_w3u_c3)
+target_compile_definitions(test_pci_msix_ecam_w3u_c3 PRIVATE DUETOS_HOST_TEST=1 DUETOS_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../kernel")
+host_kernel_function(pci_msix_ecam_w3u_c3 drivers/pci/pci.cpp "::duetos::core::Result<u8> PciMsixBindSimple" w3uc3_msix_bind_simple)
+host_kernel_function(pci_msix_ecam_w3u_c3 drivers/pci/pci.cpp "const Bar* EnumerationBars" w3uc3_enumeration_bars)
+# w3u-c1: C-U2 NVMe failed bring-up stops DMA before freeing; C-B18 AHCI splits >8-sector transfers; C-B41 RAID destroy unregisters, value cookies; C-U11 GPT re-probes a re-attached disk.
+add_host_test(storage_nvme_bringup_abort_w3u_c1)
+target_compile_definitions(test_storage_nvme_bringup_abort_w3u_c1 PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(storage_nvme_bringup_abort_w3u_c1 drivers/storage/nvme.cpp "bool WaitControllerNotReady" w3uc1_wait_not_ready)
+host_kernel_function(storage_nvme_bringup_abort_w3u_c1 drivers/storage/nvme.cpp "void FreeControllerDmaResources" w3uc1_free_dma)
+host_kernel_function_optional(storage_nvme_bringup_abort_w3u_c1 drivers/storage/nvme.cpp "void StopControllerDma" w3uc1_stop_dma)
+host_kernel_function_optional(storage_nvme_bringup_abort_w3u_c1 drivers/storage/nvme.cpp "void AbortBringUp" w3uc1_abort_bringup)
+host_kernel_function(storage_nvme_bringup_abort_w3u_c1 drivers/storage/nvme.cpp "bool BringUpControllerBound" w3uc1_bringup_bound)
+add_host_test(storage_ahci_chunked_xfer_w3u_c1)
+target_compile_definitions(test_storage_ahci_chunked_xfer_w3u_c1 PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function_optional(storage_ahci_chunked_xfer_w3u_c1 drivers/storage/ahci.cpp "i32 AhciTransferChunked" w3uc1_ahci_chunked)
+host_kernel_function(storage_ahci_chunked_xfer_w3u_c1 drivers/storage/ahci.cpp "i32 AhciBlockRead" w3uc1_ahci_read)
+host_kernel_function(storage_ahci_chunked_xfer_w3u_c1 drivers/storage/ahci.cpp "i32 AhciBlockWrite" w3uc1_ahci_write)
+if(NOT MSVC)
+add_host_test(storage_raid_destroy_w3u_c1)
+target_compile_definitions(test_storage_raid_destroy_w3u_c1 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_storage_raid_destroy_w3u_c1 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/raid.cpp")
+add_host_test(gpt_reattach_reprobe_w3u_c1)
+target_compile_definitions(test_gpt_reattach_reprobe_w3u_c1 PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1)
+target_sources(test_gpt_reattach_reprobe_w3u_c1 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/block.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/fs/gpt.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp")
+endif()
+# w3u-a2: page-cache fill vs write/truncate notes (A-B7), stores past a truncated EOF (A-B22),
+# a flush waits for another in-flight writeback of the file (A-B23); KMalloc serves size-class
+# bins when the freelist is empty (A-B24; real KMalloc + bin helpers extracted from kheap.cpp).
+add_host_test(mm_page_cache_w3ua2)
+target_compile_definitions(test_mm_page_cache_w3ua2 PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_mm_page_cache_w3ua2 PRIVATE Threads::Threads)
+add_host_test(mm_kheap_bins_w3ua2)
+target_compile_definitions(test_mm_kheap_bins_w3ua2 PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "inline u32 BinIndexForChunkSize" w3ua2_kheap_bin_index)
+host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "inline u64 RoundUp" w3ua2_kheap_round_up)
+host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "inline bool ChunkAdjacent" w3ua2_kheap_chunk_adjacent)
+host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "void FreelistInsertAndCoalesce" w3ua2_kheap_freelist_insert)
+host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "bool DrainBinsLocked" w3ua2_kheap_drain_bins)
+host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "void* KMalloc" w3ua2_kheap_kmalloc)
+# w3u-bd: Linux fs-mutation + RamVol (triage-B group D: B22 exclusive create, B23 frame rollback, B45 chmod/chown/utimensat); real tmpfs.cpp + syscall_fs_mut.cpp handlers verbatim. New helpers optional so a RED build against the pre-fix TU still configures.
+add_host_test(w3u_bd_fs_metadata)
+target_compile_definitions(test_w3u_bd_fs_metadata PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_w3u_bd_fs_metadata PRIVATE Threads::Threads)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "static inline bool RequireFsWrite" w3ubd_require_fs_write)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "void PublishRamVolEvent" w3ubd_publish_ramvol)
+host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "u32 StatModeOf" w3ubd_stat_mode_of)
+host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 ChmodUnstoredError" w3ubd_chmod_unstored_error)
+host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 ChownRequestError" w3ubd_chown_request_error)
+host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 UtimensTimespecError" w3ubd_utimens_timespec_error)
+host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 UtimesTimevalError" w3ubd_utimes_timeval_error)
+host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 RamVolChmodErrno" w3ubd_ramvol_chmod_errno)
+host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 ChmodCanonicalAt" w3ubd_chmod_canonical_at)
+host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 ChownCanonicalAt" w3ubd_chown_canonical_at)
+host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 TouchCanonicalAt" w3ubd_touch_canonical_at)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DoFchmodat" w3ubd_do_fchmodat)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DoFchmodat2" w3ubd_do_fchmodat2)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DoChmod" w3ubd_do_chmod)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DoFchmod" w3ubd_do_fchmod)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DoFchownat" w3ubd_do_fchownat)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DoChown" w3ubd_do_chown)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DoFchown" w3ubd_do_fchown)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DoLchown" w3ubd_do_lchown)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DoUtimensat" w3ubd_do_utimensat)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DoFutimesat" w3ubd_do_futimesat)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DoUtimes" w3ubd_do_utimes)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DoUtime" w3ubd_do_utime)
+# fu-chmod: FAT32 / exFAT chmod + chown are a silent no-op (vfat quiet). The real backend decision for
+# w3u_bd_fs_metadata: the stat-identity check, the path and fd resolvers, and the legacy /disk/0 helpers.
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_pathutil.cpp "const char* StripFatPrefix" fuchmod_strip_fat_prefix)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "static inline bool LinuxFat32MountVisible" fuchmod_fat32_mount_visible)
+host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "u64 StatU64At" fuchmod_stat_u64_at)
+host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "bool StatIsFat32Node" fuchmod_stat_is_fat32_node)
+host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "bool ResolveModelessFatForMutation" fuchmod_resolve_modeless_fat)
+host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "bool ModelessFatFd" fuchmod_modeless_fat_fd)
+# w3u-bc: Linux file I/O (triage group C): append section, DuetFS/FAT32 live end, writev units,
+# RWF_* flags, fsync (files, directories, kCapFsWrite gate), sendfile position.
+add_host_test(linux_file_io_w3ubc)
+target_compile_definitions(test_linux_file_io_w3ubc PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 FinishRegularIo" lfio_finish_io)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 FinishRegularWrite" lfio_finish_write)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "bool LinuxRegularWriteClamp" lfio_write_clamp)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "bool LinuxDuetFsLiveSize" lfio_duetfs_live_size)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 WriteRegularAcquired" lfio_write_regular)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 WriteMemfdAcquired" lfio_write_memfd)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 DoLseek" lfio_do_lseek)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "bool WritevGathers" lfio_writev_gathers)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 WriteIovecRegular" lfio_write_iovec_regular)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 DoWritev" lfio_do_writev)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 LinuxFlushFat32Volume" lfio_flush_fat32_volume)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 LinuxFlushDuetFsVolume" lfio_flush_duetfs_volume)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 LinuxFsyncDirectory" lfio_fsync_directory)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 LinuxFsyncAcquired" lfio_fsync_acquired)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 LinuxFsyncFd" lfio_fsync_fd)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 DoFsync" lfio_do_fsync)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 DoFdatasync" lfio_do_fdatasync)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "bool ValidateIovecTotal" lfio_validate_iovec_total)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 PreadvLoop" lfio_preadv_loop)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 PwritevLoop" lfio_pwritev_loop)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 PwritevAppend" lfio_pwritev_append)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 DoPreadv2" lfio_do_preadv2)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 DoPwritev2" lfio_do_pwritev2)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 DoSendfile" lfio_do_sendfile)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 DoSyncFileRange" lfio_do_sync_file_range)
+# w3u-d5: triage-D H5 HTTP/cookies - ParseUrl query/fragment split (http + browser), Host: with non-default port, interim 1xx skipped, per-hop Cookie provider across redirects, cookie Path=/dir/ prefix match + query-free path, malformed Max-Age ignored, staged COOKIES.TXT replace + COOKIES.TMP recovery/promotion, no wedge after a retained/recovery staging copy, empty-jar save wipes both names, browser hop cookies follow the auth session (E-S7), If-None-Match not forwarded across redirects, pool POST never replayed on stale EOF, cache skips Vary / honours Age / never stores redirected or bare-304 responses; real http.cpp, http_pool.cpp, cookies.cpp, browser.cpp ParseUrl / OnSetCookie / BuildHopCookies.
+add_host_test(net_http_cookies_w3u_d5)
+target_compile_definitions(test_net_http_cookies_w3u_d5 PRIVATE DUETOS_HOST_TEST=1)
+target_include_directories(test_net_http_cookies_w3u_d5 BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+target_sources(test_net_http_cookies_w3u_d5 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/http.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/http_pool.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/cookies.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp")
+host_kernel_function(net_http_cookies_w3u_d5 apps/browser.cpp "ParsedUrl ParseUrl" w3u_d5_browser_parse_url)
+host_kernel_function(net_http_cookies_w3u_d5 apps/browser.cpp "void OnSetCookie" w3u_d5_browser_on_set_cookie)
+host_kernel_function(net_http_cookies_w3u_d5 apps/browser.cpp "u32 BuildHopCookies" w3u_d5_browser_build_hop_cookies)
+# w3s-a4: A-S13 load-time Exploit Guard - per-image rules (guard-exploit=) checked at PE load: host image strict W^X + static flags, every pre-mapped DLL against the host rule incl. unsigned-DLL block (security/guard_exploit_load.h + real pe_loader.cpp ExploitGuardAdmitsLoadSet + real sxs_dll.cpp SxsExploitGuardAdmits); host identity is the leaf after the launcher tag.
+add_host_test(w3sa4_exploit_guard_load)
+target_compile_definitions(test_w3sa4_exploit_guard_load PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(w3sa4_exploit_guard_load loader/pe_loader.cpp "bool ExploitGuardAdmitsLoadSet" w3sa4_exploit_guard_admits_load_set)
+host_kernel_function(w3sa4_exploit_guard_load loader/sxs_dll.cpp "bool SxsExploitGuardAdmits" w3sa4_sxs_exploit_guard_admits)
+# w3u-bh: Linux time / signals / stubs (triage-B group H: B35 B53 B54 clock ids + TIMER_ABSTIME + 2^64 ns, B55 sigsetsize, rt_sigtimedwait, blocked fatal-default signals stay pending and terminate once unblocked (real PickEligible / LinuxWaitInterrupted), Linux default-action set, shared signal claim, per-thread CPU clocks limited to the thread group, U17 epoll_pwait sigmask, U23 U24 U25 acct/seccomp/syslog, U3 sync/syncfs under the volume lock, zero-timeout rt_sigtimedwait polls); kernel bodies compiled verbatim.
+add_host_test(linux_time_sig_w3ubh)
+target_compile_definitions(test_linux_time_sig_w3ubh PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_time.cpp "i64 LinuxCpuClockNowNs" bh_cpu_clock_now)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_time.cpp "u64 ClockAxisNowNs" bh_clock_axis_now)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_time.cpp "i64 SleepRelativeNs" bh_sleep_relative)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_time.cpp "i64 ReadSleepRequestNs" bh_read_sleep_request)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_time.cpp "i64 SleepRelativeWithRem" bh_sleep_relative_rem)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_time.cpp "i64 DoClockGetTime" bh_clock_gettime)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_time.cpp "i64 DoNanosleep" bh_nanosleep)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_time.cpp "i64 DoClockGetres" bh_clock_getres)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_time.cpp "i64 DoClockNanosleep" bh_clock_nanosleep)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/signal_deliver.cpp "bool LinuxClaimSignal" bh_claim_signal)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/signal_deliver.cpp "void LinuxUnclaimSignal" bh_unclaim_signal)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/signal_deliver.cpp "void LinuxResolveClaimedTimer" bh_resolve_claimed_timer)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/signal_deliver.cpp "void LinuxFillClaimedSiginfo" bh_fill_claimed_siginfo)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/signal_deliver.cpp "LinuxWaitResult LinuxInterruptibleWaitUntil" bh_wait_until)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/signal_deliver.cpp "u64 PendingForThread" bh_pending_for_thread)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/signal_deliver.cpp "u32 PickEligible" bh_pick_eligible)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/signal_deliver.cpp "bool LinuxWaitInterrupted" bh_wait_interrupted)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_sig.cpp "bool LinuxSignalIsFatalDefault" bh_fatal_default)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_sig.cpp "i64 LinuxSignalDeliverInfo" bh_deliver_info)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_sig.cpp "i64 DoRtSigaction" bh_rt_sigaction)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_sig.cpp "i64 DoRtSigprocmask" bh_rt_sigprocmask)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_sig.cpp "i64 DoRtSigpending" bh_rt_sigpending)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_sig.cpp "i64 DoRtSigtimedwait" bh_rt_sigtimedwait)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_async_io.cpp "i64 DoEpollPwait" bh_epoll_pwait)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_aux.cpp "i64 DoSeccomp" bh_seccomp)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_stub.cpp "i64 DoSyslog" bh_syslog)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_stub.cpp "i64 DoAcct" bh_acct)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_stub.cpp "i64 DoSync" bh_sync)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_stub.cpp "i64 DoSyncfs" bh_syncfs)
+# w3s-b4: G4 Linux syscall policy - B-S8 read/write on socket fds need kCapNet (DoWrite arm in linux_tty_serial_cap_deep, DoRead arm in linux_pipe_try_callsites), B-S20 openat2 validates struct open_how + RESOLVE_BENEATH/IN_ROOT/NO_SYMLINKS/NO_MAGICLINKS walk, B-S26 readlink of filesystem links needs kCapFsRead, B-S28 chdir resolves and requires a directory.
+host_kernel_function(linux_tty_serial_cap_deep subsystems/linux/syscall_io.cpp "bool LinuxSocketFdIoAllowed" lts_socket_fd_gate)
+host_kernel_function(linux_pipe_try_callsites subsystems/linux/syscall_io.cpp "bool LinuxSocketFdIoAllowed" lptc_socket_fd_gate)
+add_host_test(linux_path_policy_deep)
+target_compile_definitions(test_linux_path_policy_deep PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "bool StrEq" lpp_str_eq)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "bool StrStartsWith" lpp_str_starts_with)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "u64 StrLen" lpp_str_len)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "void CopyCStringBounded" lpp_copy_cstring_bounded)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "bool ParseUnsignedDecimal" lpp_parse_unsigned_decimal)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "const char* MatchProcSelfTail" lpp_match_proc_self_tail)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "bool MatchProcFdIndex" lpp_match_proc_fd_index)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "static inline bool RequireFsRead" lpp_require_fs_read)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "i64 LinuxResolveReadlink" lpp_resolve_readlink)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "i64 Openat2BaseDir" lpp_openat2_base_dir)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "bool Openat2IsVirtualLink" lpp_openat2_is_virtual_link)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "bool Openat2IsMagicLink" lpp_openat2_is_magic_link)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "void Openat2PopComponent" lpp_openat2_pop_component)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "i64 Openat2Walk" lpp_openat2_walk)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "i64 DoOpenat2" lpp_do_openat2)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_path.cpp "i64 DoChdir" lpp_do_chdir)
+# fu-readlink: readlink of a non-link is -EINVAL whatever the caps (DuetFS, RamVol and stat-probe arms); virtual /dev, /proc matchers
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "u8 MatchVirtualDev" lpp_match_virtual_dev)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "u8 MatchVirtualProcFile" lpp_match_virtual_proc_file)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "bool MatchVirtualDir" lpp_match_virtual_dir)
+
+# w3u-d2: socket layer (triage-D H2: BS13 IPv6 wire TCP, BS14 bound source port, BS15 UDP dst, BS16 connected UDP peer filter, BS17 IPv6 UDP source/MAC, BS19 EMSGSIZE); real net stack + IPv6 wire hook, helper thread for blocking connects.
+if(NOT MSVC)
+    add_host_test(net_socket_w3u_d2)
+    target_compile_definitions(test_net_socket_w3u_d2 PRIVATE DUETOS_HOST_TEST=1 DUETOS_ENABLE_IPV6_WIRE_HOOK=1)
+    target_compile_options(test_net_socket_w3u_d2 PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-variable -Wno-unused-parameter)
+    target_include_directories(test_net_socket_w3u_d2 BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+    target_include_directories(test_net_socket_w3u_d2 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include")
+    target_sources(test_net_socket_w3u_d2 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6_wire.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp" "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp" "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp")
+    add_dependencies(test_net_socket_w3u_d2 duetos_net_parsers_host_rust)
+    target_link_libraries(test_net_socket_w3u_d2 PRIVATE Threads::Threads "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
+    set_property(TARGET test_net_socket_w3u_d2 APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
+endif()
+# w3u-c2: virtio group 2 (C-B4 C-B5 C-B14 C-B20 C-B21 C-B22 C-U4 C-U25 C-U28 C-U29); real functions extracted verbatim.
+add_host_test(virtio_w3u_c2)
+target_compile_definitions(test_virtio_w3u_c2 PRIVATE DUETOS_HOST_TEST=1 DUETOS_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../kernel")
+host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_pci.cpp "bool ParkUnclaimedDevice" w3uc2_park_unclaimed)
+host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_pci.cpp "bool ResetDevice" w3uc2_reset_device)
+host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_blk.cpp "bool ParkKeepingDmaDomain" w3uc2_park_keeping)
+host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_blk.cpp "void QuiesceDevice" w3uc2_quiesce_device)
+host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_blk.cpp "bool UnwindFailedProbe" w3uc2_unwind_failed_probe)
+host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_blk.cpp "bool VirtioBlkIsAttached" w3uc2_blk_is_attached)
+host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_blk.cpp "bool VirtioBlkDetach" w3uc2_blk_detach)
+host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio.cpp "bool VirtioPciDetachDevice" w3uc2_pci_detach_device)
+host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio.cpp "::duetos::core::Result<void> VirtioShutdown" w3uc2_virtio_shutdown)
+host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_balloon.cpp "void VirtioBalloonQuiesce" w3uc2_balloon_quiesce)
+host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_vsock.cpp "void VirtioVsockQuiesce" w3uc2_vsock_quiesce)
+# w3s-cf: PCI ECAM planner refuses non-zero segment groups (S21) so the 64 MiB ECAM budget goes to reachable buses.
+add_host_test(pci_ecam_segment_w3scf)
+target_compile_definitions(test_pci_ecam_segment_w3scf PRIVATE DUETOS_HOST_TEST=1)

@@ -224,9 +224,9 @@ u32 CpuFreqSampleEffectiveMhz(u32 window_ms)
     if (!ReadMsrSafe(msr::kIa32Mperf, &mperf0) || !ReadMsrSafe(msr::kIa32Aperf, &aperf0))
         return 0;
 
-    const u64 start_ns = time::MonotonicNs();
-    const u64 window_ns = static_cast<u64>(window_ms) * 1000000ULL;
-    while (time::MonotonicNs() - start_ns < window_ns)
+    // Bounded even if the clocksource froze (SpinDeadline TSC backstop).
+    const time::SpinDeadline window = time::SpinDeadlineAfterNs(static_cast<u64>(window_ms) * 1000000ULL);
+    while (!time::SpinDeadlineExpired(window))
         asm volatile("pause" ::: "memory");
 
     u64 mperf1 = 0;

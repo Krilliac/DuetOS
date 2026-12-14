@@ -136,6 +136,13 @@ bool Fat32Probe(u32 block_handle, u32* out_index);
 /// unconditionally at boot (including Release builds).
 void Fat32ProbeAllBlockDevices();
 
+/// Probe-all restricted to block devices no probe-all pass has visited at
+/// their current device generation (registered or replaced since), RAM
+/// disks excluded (never system-volume candidates), then one full
+/// system-volume selection pass if anything changed. Cheap when nothing is
+/// new, so boot may call it repeatedly. Task context.
+void Fat32ProbeNewBlockDevices();
+
 /// Explicit, opt-in, strictly READ-ONLY mount for a foreign FAT32
 /// volume (e.g. Windows ESP, Linux FAT, removable USB media) for
 /// interop reading. Deliberately bypasses the DuetOS ownership-marker
@@ -152,6 +159,23 @@ bool Fat32MountForeignReadOnly(u32 block_handle, u32* out_index);
 
 u32 Fat32VolumeCount();
 const Volume* Fat32Volume(u32 index);
+
+/// The volume that holds the DuetOS system files (GUARD.DAT, TPMBASE.DAT;
+/// see fs/system_reserved.h): where security/guard.cpp and
+/// drivers/tpm/tpm_baseline_boot.cpp persist. Chosen by fs/system_volume.cpp
+/// from the install records (SYSVOL.DAT: the volume whose GPT partition GUID
+/// matches the one recorded at install), never by probe order,
+/// removable/fixed or the public ownership marker. nullptr before
+/// selection, while no unique match exists, and for the rest of the boot
+/// once a selection was revoked (contradicted by a later volume, the volume
+/// forgotten, or its block device replaced behind the same handle). Never
+/// moves from one volume to another.
+const Volume* Fat32SystemVolume();
+
+/// The ESP of the same install (boot-slot record, grub.cfg, /EFI). Same
+/// selection pass and lifetime as Fat32SystemVolume(); may be the same
+/// volume (DuetFS system partition or a legacy install). nullptr if none.
+const Volume* Fat32EspVolume();
 
 /// Best-effort scope for DIAGNOSTIC / TELEMETRY writers.
 ///
@@ -333,14 +357,28 @@ bool Fat32DeleteInRoot(const Volume* v, const char* name);
 /// Flush the volume's underlying block device. Routes through
 /// BlockDeviceFlush, which translates to an NVMe Flush or
 /// AHCI FLUSH CACHE EXT on real hardware so writes since the
-/// last flush are guaranteed to be on non-volatile media. v0
-/// destructive operations (Delete / Truncate-shrink) call this
-/// internally on success so a power-cut after the call cannot
-/// leave the on-disk image in a "FAT updated but cache lost"
-/// state. Userland fsync() will route here too once it lands.
-/// Returns true on success, false if the device refuses the
-/// flush (real-disk error, controller wedge).
+/// last flush are guaranteed to be on non-volatile media.
+/// Mutating operations order their own writes with internal
+/// flushes (see wiki/filesystem/FAT32.md "Crash consistency").
+/// Userland fsync() will route here too once it lands.
+/// Returns true on a durable flush. A device reporting
+/// kBlockFlushUnsupported is treated as success only because no
+/// barrier can be issued; its completed writes may still sit in a
+/// volatile cache (virtio 1.2 §5.2.6), so durability and crash ordering
+/// are not guaranteed. Fat32SyncStatus reports NoBarrier. False on a
+/// real flush error (controller wedge) or a null volume.
 bool Fat32Sync(const Volume* v);
+
+/// Tri-state flush outcome for callers that report durability.
+enum class Fat32SyncResult : u8
+{
+    Durable,   ///< writes before the call are on non-volatile media
+    NoBarrier, ///< device has no flush; writes are issued, durability unknown
+    Failed,    ///< flush error or null volume
+};
+
+/// Same flush as Fat32Sync, keeping the three outcomes apart.
+Fat32SyncResult Fat32SyncStatus(const Volume* v);
 
 /// Issue a batch TRIM/discard across the volume's free clusters.
 /// Walks the FAT looking for entry == 0 (free) and hands every

@@ -158,7 +158,7 @@ void SyncControlCenterTelemetryOutsideLock(bool* out_guard_on, bool* out_wg_on, 
     *out_guard_on = (duetos::security::GuardMode() != duetos::security::Mode::Off);
     const auto wg_st = duetos::net::wireguard::StatsRead();
     *out_wg_on = (wg_st.transport_tx + wg_st.transport_rx + wg_st.handshakes_init_tx) > 0ULL;
-    *out_vtd_on = duetos::drivers::iommu::IommuEnableEffective();
+    *out_vtd_on = duetos::drivers::iommu::IommuTranslationActive();
 }
 
 void ApplyControlCenterStatusLocked(bool guard_on, bool wg_on, bool vtd_on)
@@ -174,6 +174,20 @@ void NotifyShowKindSafe(const char* text, duetos::drivers::video::NotifyKind kin
     duetos::drivers::video::CompositorLock();
     duetos::drivers::video::NotifyShowKind(text, kind);
     duetos::drivers::video::CompositorUnlock();
+}
+
+// Every UI "Sleep" entry point (quick launcher, control center, Start
+// menu). PowerSuspendSystem picks S3 or S0ix from the platform's ACPI
+// tables, so an S0ix-only laptop sleeps instead of being refused. Task
+// context, compositor lock NOT held (the suspend path quiesces drivers
+// and may block). Shows the outcome as a notification.
+void SleepFromUi()
+{
+    const auto res = duetos::power::PowerSuspendSystem();
+    const char* outcome = res.used_s0ix ? duetos::power::S0ixOutcomeName(res.s0ix_outcome)
+                                        : duetos::power::SuspendOutcomeName(res.s3_outcome);
+    NotifyShowKindSafe(outcome, res.succeeded ? duetos::drivers::video::NotifyKind::Success
+                                              : duetos::drivers::video::NotifyKind::Warning);
 }
 
 } // namespace
@@ -281,7 +295,7 @@ void UiTickerTask(void*)
         strip_tel.cpu_pct = cpu_pct;
         strip_tel.ram_total_mb = static_cast<duetos::u32>((tot_frames * 4ULL) >> 10);
         strip_tel.ram_used_mb = static_cast<duetos::u32>((used_frames * 4ULL) >> 10);
-        strip_tel.vtd_active = duetos::drivers::iommu::IommuEnableEffective();
+        strip_tel.vtd_active = duetos::drivers::iommu::IommuTranslationActive();
         strip_tel.wg0_up = (wg_st.transport_tx + wg_st.transport_rx + wg_st.handshakes_init_tx) > 0ULL;
         strip_tel.guard_enforcing = (duetos::security::GuardMode() == duetos::security::Mode::Enforce);
 
@@ -844,7 +858,8 @@ void ExecuteQuickLaunchAction(const duetos::drivers::video::QuickLaunchAction& a
         }
         else
         {
-            duetos::core::AuthLogout();
+            // No session to end. No AuthLogout here: one could only end a
+            // session another console opened after the check above.
             duetos::core::LoginStart(duetos::core::LoginMode::Gui);
         }
         CompositorUnlock();
@@ -1020,9 +1035,7 @@ void ExecuteQuickLaunchAction(const duetos::drivers::video::QuickLaunchAction& a
         CloseOverlaysForQuickLauncher();
         compose_desktop_locked();
         CompositorUnlock();
-        const auto out = duetos::power::PowerSuspendToRam();
-        NotifyShowKindSafe(duetos::power::SuspendOutcomeName(out),
-                           (out == duetos::power::SuspendOutcome::Cycled) ? NotifyKind::Success : NotifyKind::Warning);
+        SleepFromUi();
         SerialWrite("[ui] s3 trigger complete\n");
         break;
     }
@@ -1059,6 +1072,18 @@ void ExecuteControlCenterAction(const duetos::drivers::video::ControlCenterActio
     {
     case ControlCenterActionKind::ToggleGuard:
     {
+        // Same authority as the shell `guard advisory|enforce` path
+        // (RequireCap kCapDebug, satisfied by an admin session): the
+        // Control Center must not let a non-admin or session-less
+        // desktop turn image-load enforcement off. The Control Center is
+        // driven from the local desktop, so only a Local admin session
+        // counts (a COM1 / drsh admin session does not).
+        if (!duetos::core::AuthLocalConsoleIsAdmin())
+        {
+            recompose("guard: admin required");
+            SerialWrite("[ui] cc toggle guard refused (not admin)\n");
+            break;
+        }
         const auto cur = duetos::security::GuardMode();
         const auto next = (cur == duetos::security::Mode::Enforce) ? duetos::security::Mode::Advisory
                                                                    : duetos::security::Mode::Enforce;
@@ -1075,7 +1100,7 @@ void ExecuteControlCenterAction(const duetos::drivers::video::ControlCenterActio
     }
     case ControlCenterActionKind::ToggleVtd:
     {
-        recompose(duetos::drivers::iommu::IommuEnableEffective() ? "VT-d IOMMU: active" : "VT-d IOMMU: inactive");
+        recompose(duetos::drivers::iommu::IommuTranslationActive() ? "VT-d IOMMU: active" : "VT-d IOMMU: inactive");
         SerialWrite("[ui] cc vtd\n");
         break;
     }
@@ -1132,9 +1157,7 @@ void ExecuteControlCenterAction(const duetos::drivers::video::ControlCenterActio
         DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
         CursorShow();
         CompositorUnlock();
-        const auto out = duetos::power::PowerSuspendToRam();
-        NotifyShowKindSafe(duetos::power::SuspendOutcomeName(out),
-                           (out == duetos::power::SuspendOutcome::Cycled) ? NotifyKind::Success : NotifyKind::Warning);
+        SleepFromUi();
         SerialWrite("[ui] cc s3 complete\n");
         break;
     }
@@ -1217,8 +1240,14 @@ void ExecuteAeroStartAction(const duetos::drivers::video::AeroStartAction& act)
         CompositorLock();
         if (!duetos::core::LoginIsActive())
         {
-            duetos::core::AuthLogout();
-            duetos::core::LoginStart(duetos::core::LoginMode::Gui);
+            // Desktop logout rule (LoginDesktopLogout): only a session
+            // opened at the local console, only the one checked; a COM1 /
+            // drsh session stays and the refusal is shown. GUI gate, never
+            // the stored (possibly stale Tty) mode.
+            const char* refusal =
+                duetos::core::DesktopLogoutRefusalText(duetos::core::LoginDesktopLogout(duetos::core::LoginMode::Gui));
+            if (refusal != nullptr)
+                NotifyShowKind(refusal, NotifyKind::Warning);
         }
         CompositorUnlock();
         SerialWrite("[ui] aero-start lock\n");
@@ -1231,9 +1260,7 @@ void ExecuteAeroStartAction(const duetos::drivers::video::AeroStartAction& act)
         break;
     case AeroStartActionKind::SleepS3:
     {
-        const auto out = duetos::power::PowerSuspendToRam();
-        NotifyShowKindSafe(duetos::power::SuspendOutcomeName(out),
-                           (out == duetos::power::SuspendOutcome::Cycled) ? NotifyKind::Success : NotifyKind::Warning);
+        SleepFromUi();
         break;
     }
     case AeroStartActionKind::Shutdown:
@@ -2776,6 +2803,19 @@ void KbdReaderTask(void*)
         // gate; the next successful login restores the desktop.
         // Bound separately from Ctrl+Alt+L (taskbar drag-lock)
         // so muscle-memory for the existing chord stays intact.
+        // This is the secure attention sequence: unlike the
+        // desktop logouts (LoginDesktopLogout: local-console
+        // sessions only, generation-checked) it ends ANY
+        // session, COM1 and drsh included, so a person at the
+        // keyboard can reclaim an UNLOCKED desktop. Limits:
+        // the chord comes from the kernel keyboard queue, fed
+        // by PS/2, USB and Bluetooth HID, the hypervisor's
+        // virtio-input and the drsh desktop channel's key
+        // injection (input provenance is not tracked), not
+        // only a keyboard at the machine; COM1 text and
+        // virtio-console cannot form it (no modifiers). While
+        // the gate is up keys go to the gate first (above), so
+        // this handler is not reached on a locked screen.
         if (ctrl && alt && (ev.code == 'k' || ev.code == 'K'))
         {
             // Capture session state BEFORE the compositor

@@ -253,7 +253,7 @@ faulting code itself.
 |------|-----|
 | `KBP_PROBE(...)` / `KBP_PROBE_V(...)` (`kernel/debug/probes.h`) | Fire a breakpoint-able probe on a failure leg; `ProbeArm::ArmedLog` probes log only when a regression occurs. Extend `ProbeId` + `kProbeTable` (one row each in probes.h/.cpp) for a new failure category. Authoring rules: `duetos-kernel-conventions`. |
 | `tools/debug/duetos-gdb-attach.sh` | Live GDB against the running kernel (TCP default, `--via-pty`, `--com /dev/ttyUSB0` for real HW; `--demo` halts at int3). Then `b duetos::debug::ProbeFire` halts at the exact frame a probe fires in. |
-| `probe` shell command (kernel shell, admin) | `probe list` / `probe arm <name> [--suspend]` / `probe disarm <name>` / `probe arm-all` / `probe disarm-all` — runtime probe arming without a rebuild. |
+| `probe` shell command (kernel shell, admin) | `probe list` / `probe arm <name>` / `probe disarm <name>` / `probe arm-all` / `probe disarm-all` — runtime log-arming without a rebuild. `--suspend` is refused (state unchanged); to stop at a probe, arm it and use GDB `b duetos::debug::ProbeFire`. |
 | `kernel/debug/` | breakpoints, tripwire, watch (data watchpoints), extable, disasm, syscall_scan, hot_patch, inspect. |
 | lockdep (`kernel/sync/lockdep.{h,cpp}`) | Lock-order inversion detection; `boot-log-analyze.sh` summarizes distinct `(held,id)` pairs — the selftest-A/B pair is the deliberate self-test; any other pair is a finding. Held-set is currently global (not per-task), so raw counts are timing-variable. |
 | fix journal (`kernel/diag/fix_journal.{h,cpp}`, shell `dfix`) | Kernel-side ledger of applied diagnostics/fixes; read-only `dfix` queries need no admin. `tools/qemu/dfix-apply-interactive.sh` / `dfix-to-branch.sh` consume it host-side. |

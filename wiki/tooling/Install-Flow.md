@@ -4,9 +4,9 @@
 > (game, tool, library) onto DuetOS without rebuilding the kernel.
 >
 > **Status:** end-to-end pipeline working over HTTP today; HTTPS
-> works against any server that accepts `TLS_RSA_WITH_AES_128_GCM_SHA256`
-> (most modern CDNs are ECDHE-only and reject — see
-> [TLS Roadmap](../networking/TLS-Roadmap.md) Tier 2 for the path).
+> negotiates TLS 1.3 (X25519, `TLS_AES_128_GCM_SHA256`) or TLS 1.2
+> ECDHE-ECDSA / ECDHE-RSA / RSA with a chain check against the embedded
+> root store — see [TLS Roadmap](../networking/TLS-Roadmap.md).
 
 ## The shape of the flow
 
@@ -21,7 +21,7 @@ vendored binary blob.
 
 | Step | Command | Notes |
 |------|---------|-------|
-| Fetch | `wget http://host/foo.zip /downloads/foo.zip` | HTTP works. HTTPS works for RSA-cipher servers. Reports Content-Type / Content-Length, decodes `Transfer-Encoding: chunked`, surfaces `Location:` on 3xx without auto-following. |
+| Fetch | `wget http://host/foo.zip /downloads/foo.zip` | HTTP works. HTTPS works (TLS 1.3, or TLS 1.2 ECDHE/RSA). Reports Content-Type / Content-Length, decodes `Transfer-Encoding: chunked`, surfaces `Location:` on 3xx without auto-following. |
 | Verify | `sha256sum /downloads/foo.zip` <br> `crc32 /downloads/foo.zip` | Streams via Fat32ReadFileStream — no scratch-cap. SHA-256 is the canonical published hash; CRC-32 is fast sanity. |
 | Extract | `unzip /downloads/foo.zip` | Lands at `/unzip/<archive>/...` on FAT32 vol 0. Auto-mkdirs intermediate directories so nested zip entries work. |
 | Install | `cp /unzip/foo/foo.dll /lib/foo.dll` <br> (or extract a zip whose entries land directly under `/lib/`) | Any `.dll` under FAT32 `/lib/` is auto-preloaded into every PE process. |
@@ -50,10 +50,10 @@ loader sees it everywhere.
 
 ## Limits the user should know about
 
-- **HTTPS reach** — only RSA-cipher servers work. Most modern
-  CDNs (GitHub, Cloudflare, Fastly, Google) are ECDHE-only and
-  will close the connection at ServerHello. Either find an
-  RSA-cipher mirror or wait for the [TLS Tier 2 slice](../networking/TLS-Roadmap.md#tier-2--tls-13--ecdsa--ecdh).
+- **HTTPS reach** — TLS 1.3 and TLS 1.2 ECDHE/RSA (AES-128-GCM only)
+  are supported; a server that offers no such suite, or a chain that
+  does not validate against the embedded root store, is refused. See
+  the [TLS Roadmap](../networking/TLS-Roadmap.md) for known limits.
 - **No SAN walk yet** — `wget https://...` verifies the leaf
   cert's CN against the URL hostname. A cert that only carries
   the hostname in a Subject Alternative Name extension (the

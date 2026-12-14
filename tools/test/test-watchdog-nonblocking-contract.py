@@ -95,17 +95,25 @@ class BestEffortApiExists(unittest.TestCase):
 
 
 class HeartbeatNeverBlocks(unittest.TestCase):
+    # The boot-slot writer (formerly PersistBootSlotState) is BootSlotStep:
+    # it loads and persists /boot/duetos-slot.cfg through the updater.
     def test_persist_takes_the_bounded_path(self) -> None:
-        fn = body(HEARTBEAT, "bool PersistBootSlotState(")
+        fn = body(HEARTBEAT, "bool BootSlotStep(")
         self.assertIn("Fat32BeginBestEffort", fn)
         self.assertIn("Fat32EndBestEffort", fn)
 
     def test_persist_returns_early_when_contended(self) -> None:
-        fn = body(HEARTBEAT, "bool PersistBootSlotState(")
+        fn = body(HEARTBEAT, "bool BootSlotStep(")
         i_try = fn.index("Fat32BeginBestEffort")
         window = fn[i_try : i_try + 400]
         self.assertIn("return false", window,
                       "on a failed acquire the writer must skip, not continue")
+        # The ESP read/write must come after the guarded early-return. It
+        # runs through BootSlotTransition (transition or re-persist).
+        self.assertLess(i_try, fn.index("BootSlotTransition("))
+        transition = body(HEARTBEAT, "BootSlotTransition(")
+        for call in ("UpdaterBeginBootAttempt", "UpdaterConfirmBootHealthy", "UpdaterPersistBootSlotState"):
+            self.assertIn(call, transition)
 
     def test_hung_task_tick_still_runs_from_the_beat(self) -> None:
         # If this moves, the rationale above changes and this contract

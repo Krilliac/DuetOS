@@ -25,6 +25,14 @@
 //     for that invocation, and never retain those pointers.
 // Native lengths are checked against the operation's documented work cap
 // before Rust constructs a slice.
+//
+// Locking: every call that takes a `Device` holds the global DuetFS
+// metadata lock (a sleeping mutex, kernel/fs/duetfs_block_dev.cpp) for the
+// whole call, so concurrent calls never interleave inode / block allocation
+// or directory updates. Calls may therefore sleep; never make one from IRQ
+// context or inside a spinlock / preempt-off section. Nested calls by the
+// lock's owner (e.g. from inside a block callback) do not re-lock.
+// Lock order: metadata lock -> block-I/O bounce mutex.
 
 #pragma once
 
@@ -60,6 +68,11 @@ inline constexpr u32 kXattrNameMax = 255;
 inline constexpr u32 kXattrValueMax = 1024;
 inline constexpr u32 kPathMax = 4096;
 inline constexpr u32 kMaxIoBytes = 1024 * kBlockSize;
+// Largest DuetFS file: the on-disk Node::size_bytes is u32. Bounds
+// duetfs_write_at's end offset and duetfs_truncate's size alike (mirrored by
+// FFI_MAX_FILE_BYTES in src/ffi.rs). kMaxIoBytes caps the bytes one call
+// moves, not the file.
+inline constexpr u32 kMaxFileBytes = 0xFFFFFFFFu;
 // Legacy single-block CRC-table (<= 4 MiB, crc_table_blocks == 1) layout LBAs
 // used by the 256 KiB boot RAM disk and <= 4 MiB self-tests. Larger images
 // (up to 128 MiB / 32768 blocks, 2..=32 CRC blocks) derive layout dynamically
@@ -108,6 +121,9 @@ inline constexpr u32 kStatusCorrupt = 13;
 inline constexpr u32 kStatusNotASymlink = 14;
 inline constexpr u32 kStatusXdevLink = 15;
 inline constexpr u32 kStatusSymlinkLoop = 16;
+// duetfs_probe result: could not probe (metadata lock refused inside a
+// critical section). Not a verdict on the device. Mirrors PROBE_REFUSED.
+inline constexpr u32 kProbeRefused = 2;
 
 // ----------------------------------------------------------------
 // Device descriptor
@@ -183,8 +199,10 @@ static_assert(alignof(FsckReport) == 4);
 // ----------------------------------------------------------------
 extern "C"
 {
-    /// Probe a device for a DuetFS v1 superblock. Returns 1 if valid,
-    /// 0 otherwise. Cheap — only inspects block 0.
+    /// Probe a device for a DuetFS superblock. Returns 1 if valid, 0 if
+    /// not DuetFS, kProbeRefused if it could not look (called inside a
+    /// critical section, where the metadata lock is refused). Cheap —
+    /// only inspects block 0.
     u32 duetfs_probe(const Device* dev);
 
     /// Format a fresh DuetFS image on the device. Wipes the
@@ -226,7 +244,16 @@ extern "C"
     /// Write `src_max` bytes from `src` to `node_id` starting at
     /// `offset`. Auto-grows the file (realloc + copy) if the write
     /// extends past the current extent. On success writes the byte
-    /// count to `*out_written`.
+    /// count to `*out_written`. `src_max` above kMaxIoBytes or a
+    /// write ending past kMaxFileBytes is kStatusInvalid.
+    ///
+    /// Offsets and sizes here are u32 because the on-disk
+    /// Node::size_bytes is u32. Callers hold u64 positions: range-check
+    /// BEFORE narrowing (EFBIG / EOF), never static_cast a raw u64
+    /// (tools/test/test-w2j-duetfs-offset-width-contract.py enforces this).
+    // GAP: no DuetFS file exceeds kMaxFileBytes (4 GiB - 1, the u32 on-disk
+    // size) — revisit with a node format that stores u64 sizes, and widen
+    // the u32 offsets of duetfs_read_file / write_at / truncate with it.
     u32 duetfs_write_at(const Device* dev, u32 node_id, u32 offset, const void* src, usize src_max, usize* out_written);
 
     /// Create a file (kind=kKindFile) or directory (kind=kKindDir)
@@ -243,9 +270,10 @@ extern "C"
     u32 duetfs_node_link_count(const Device* dev, u32 node_id, u32* out_link_count);
 
     /// Set a file's logical size to `new_size`, growing or shrinking
-    /// the underlying extent as needed. Grow allocates additional
-    /// blocks; shrink does NOT free extent blocks (free-on-shrink
-    /// lands in a follow-up slice).
+    /// the underlying extents as needed. Grow allocates zeroed blocks;
+    /// shrink frees full tail blocks and zeroes the retained partial
+    /// tail. `new_size` is u32, so always within kMaxFileBytes (the
+    /// ceiling duetfs_write_at's end offset shares).
     u32 duetfs_truncate(const Device* dev, u32 node_id, u32 new_size);
 
     /// Walk the metadata, recompute the should-be bitmap, verify
@@ -276,6 +304,13 @@ extern "C"
     /// Updates only the moved dirent without mutating sibling hard links'
     /// names; follows POSIX replacement rules when `new_path` exists.
     u32 duetfs_rename(const Device* dev, const u8* old_path, usize old_max, const u8* new_path, usize new_max);
+
+    /// Linux RENAME_NOREPLACE: as duetfs_rename, but an existing
+    /// `new_path` (even `old_path` itself) fails with kStatusNameExists and
+    /// nothing changes. The check and the move are one call under the
+    /// DuetFS metadata lock, so the target cannot appear in between.
+    u32 duetfs_rename_noreplace(const Device* dev, const u8* old_path, usize old_max, const u8* new_path,
+                                usize new_max);
 
     /// Read a raw 4096-byte block at `lba` from the device. Bypasses
     /// the FS layer — used by the journal self-test to verify

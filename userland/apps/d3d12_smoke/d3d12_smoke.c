@@ -57,24 +57,38 @@ typedef struct
     UINT Type, CPUPageProperty, MemoryPoolPreference, CreationNodeMask, VisibleNodeMask;
 } HeapProps;
 
-/* D3D12_RESOURCE_DESC partial layout d3d12.c reads:
- *   +0  Dimension       UINT
- *   +4  Alignment       UINT
- *   +8  Width           UINT64
- *   +16 Height          UINT
- *   +20 DepthOrArraySize WORD
- *   +22 MipLevels       WORD
- *   +24 Format          UINT
- * Total used by us: 28 bytes (rest can be zero). */
+/* D3D12_RESOURCE_DESC, canonical Win SDK x64 layout (56 bytes):
+ *   +0  Dimension        UINT (1 = BUFFER, 3 = TEXTURE2D)
+ *   +8  Alignment        UINT64
+ *   +16 Width            UINT64
+ *   +24 Height           UINT
+ *   +28 DepthOrArraySize WORD
+ *   +30 MipLevels        WORD
+ *   +32 Format           UINT
+ *   +36 SampleDesc       Count, Quality
+ *   +44 Layout (1 = ROW_MAJOR), +48 Flags */
 typedef struct
 {
-    UINT Dimension, Alignment;
+    UINT Dimension;
+    UINT64 Alignment;
     UINT64 Width;
     UINT Height;
     WORD DepthOrArraySize, MipLevels;
     UINT Format;
-    UINT _rest[10]; /* SampleDesc + Layout + Flags — not read */
+    UINT SampleCount, SampleQuality;
+    UINT Layout, Flags;
 } ResDesc;
+_Static_assert(sizeof(ResDesc) == 56, "D3D12_RESOURCE_DESC size");
+_Static_assert(__builtin_offsetof(ResDesc, Dimension) == 0, "Dimension");
+_Static_assert(__builtin_offsetof(ResDesc, Alignment) == 8, "Alignment");
+_Static_assert(__builtin_offsetof(ResDesc, Width) == 16, "Width");
+_Static_assert(__builtin_offsetof(ResDesc, Height) == 24, "Height");
+_Static_assert(__builtin_offsetof(ResDesc, DepthOrArraySize) == 28, "DepthOrArraySize");
+_Static_assert(__builtin_offsetof(ResDesc, MipLevels) == 30, "MipLevels");
+_Static_assert(__builtin_offsetof(ResDesc, Format) == 32, "Format");
+_Static_assert(__builtin_offsetof(ResDesc, SampleCount) == 36, "SampleDesc");
+_Static_assert(__builtin_offsetof(ResDesc, Layout) == 44, "Layout");
+_Static_assert(__builtin_offsetof(ResDesc, Flags) == 48, "Flags");
 
 void __cdecl mainCRTStartup(void)
 {
@@ -99,6 +113,11 @@ void __cdecl mainCRTStartup(void)
     hr = ((PFN_CreateQueue)dev_vt[8])(dev, &qd, NULL, &queue);
     Out("[d3d12_smoke] CreateCommandQueue    = ");
     Out((hr == 0 && queue) ? "PASS\r\n" : "FAIL\r\n");
+    if (hr != 0 || !queue)
+    {
+        Out("[ring3-d3d12-smoke] FAIL createqueue\r\n");
+        ExitProcess(1);
+    }
 
     /* slot 9 = CreateCommandAllocator(type, riid, **out) */
     void* alloc = NULL;
@@ -106,6 +125,11 @@ void __cdecl mainCRTStartup(void)
     hr = ((PFN_CreateAlloc)dev_vt[9])(dev, 0, NULL, &alloc);
     Out("[d3d12_smoke] CreateCommandAllocator= ");
     Out((hr == 0 && alloc) ? "PASS\r\n" : "FAIL\r\n");
+    if (hr != 0 || !alloc)
+    {
+        Out("[ring3-d3d12-smoke] FAIL createallocator\r\n");
+        ExitProcess(1);
+    }
 
     /* slot 12 = CreateCommandList(mask, type, alloc, pso, riid, **out) */
     void* list = NULL;
@@ -113,6 +137,11 @@ void __cdecl mainCRTStartup(void)
     hr = ((PFN_CreateList)dev_vt[12])(dev, 0, 0, alloc, NULL, NULL, &list);
     Out("[d3d12_smoke] CreateCommandList     = ");
     Out((hr == 0 && list) ? "PASS\r\n" : "FAIL\r\n");
+    if (hr != 0 || !list)
+    {
+        Out("[ring3-d3d12-smoke] FAIL createlist\r\n");
+        ExitProcess(1);
+    }
 
     /* slot 36 = CreateFence(initial, flags, riid, **out) */
     void* fence = NULL;
@@ -120,6 +149,11 @@ void __cdecl mainCRTStartup(void)
     hr = ((PFN_CreateFence)dev_vt[36])(dev, 0, 0, NULL, &fence);
     Out("[d3d12_smoke] CreateFence           = ");
     Out((hr == 0 && fence) ? "PASS\r\n" : "FAIL\r\n");
+    if (hr != 0 || !fence)
+    {
+        Out("[ring3-d3d12-smoke] FAIL createfence\r\n");
+        ExitProcess(1);
+    }
 
     /* slot 14 = CreateDescriptorHeap(desc, riid, **out) */
     HeapDesc hd = {2, 1, 0, 0}; /* type=RTV, num=1 */
@@ -128,6 +162,11 @@ void __cdecl mainCRTStartup(void)
     hr = ((PFN_CreateHeap)dev_vt[14])(dev, &hd, NULL, &heap);
     Out("[d3d12_smoke] CreateDescriptorHeap  = ");
     Out((hr == 0 && heap) ? "PASS\r\n" : "FAIL\r\n");
+    if (hr != 0 || !heap)
+    {
+        Out("[ring3-d3d12-smoke] FAIL createheap\r\n");
+        ExitProcess(1);
+    }
 
     /* slot 15 = GetDescriptorHandleIncrementSize(type) */
     typedef UINT (*PFN_GetInc)(void*, UINT);
@@ -141,7 +180,8 @@ void __cdecl mainCRTStartup(void)
     BYTE* p = (BYTE*)&rd;
     for (UINT i = 0; i < sizeof(rd); ++i)
         p[i] = 0;
-    rd.Dimension = 4; /* TEXTURE2D */
+    rd.Dimension = 3; /* TEXTURE2D */
+    rd.SampleCount = 1;
     /* 32x32 BGRA8 = 4 KiB — fits in 64 KiB Win32 heap. */
     rd.Width = 32;
     rd.Height = 32;
@@ -153,6 +193,11 @@ void __cdecl mainCRTStartup(void)
     hr = ((PFN_CreateRes)dev_vt[27])(dev, &hp, 0, &rd, 4 /*RENDER_TARGET*/, NULL, NULL, &res);
     Out("[d3d12_smoke] CreateCommittedRes    = ");
     Out((hr == 0 && res) ? "PASS\r\n" : "FAIL\r\n");
+    if (hr != 0 || !res)
+    {
+        Out("[ring3-d3d12-smoke] FAIL createcommittedres\r\n");
+        ExitProcess(1);
+    }
 
     /* Get heap CPU handle (slot 9 of heap vtable) */
     void** heap_vt = *(void***)heap;
@@ -181,6 +226,11 @@ void __cdecl mainCRTStartup(void)
     hr = ((PFN_CreateRS)dev_vt[16])(dev, 0, rootsig_blob, sizeof(rootsig_blob), NULL, &rootsig);
     Out("[d3d12_smoke] CreateRootSignature   = ");
     Out((hr == 0 && rootsig) ? "PASS\r\n" : "FAIL\r\n");
+    if (hr != 0 || !rootsig)
+    {
+        Out("[ring3-d3d12-smoke] FAIL createrootsig\r\n");
+        ExitProcess(1);
+    }
 
     /* slot 27 = CreateCommittedResource — buffer-shape resource for VB */
     static const char kPos[] = "POSITION";
@@ -206,10 +256,17 @@ void __cdecl mainCRTStartup(void)
     vb_desc.DepthOrArraySize = 1;
     vb_desc.MipLevels = 1;
     vb_desc.Format = 0;
+    vb_desc.SampleCount = 1;
+    vb_desc.Layout = 1; /* ROW_MAJOR */
     void* vb_res = NULL;
     hr = ((PFN_CreateRes)dev_vt[27])(dev, &hp_upload, 0, &vb_desc, 0, NULL, NULL, &vb_res);
     Out("[d3d12_smoke] CreateBufRes(36B)     = ");
     Out((hr == 0 && vb_res) ? "PASS\r\n" : "FAIL\r\n");
+    if (hr != 0 || !vb_res)
+    {
+        Out("[ring3-d3d12-smoke] FAIL createbufres\r\n");
+        ExitProcess(1);
+    }
 
     /* Map + copy the vertices in. Resource vtable: slot 8 = Map. */
     void** vbres_vt = *(void***)vb_res;
@@ -218,6 +275,11 @@ void __cdecl mainCRTStartup(void)
     hr = ((PFN_Map)vbres_vt[8])(vb_res, 0, NULL, &mapped);
     Out("[d3d12_smoke] VBRes::Map            = ");
     Out((hr == 0 && mapped) ? "PASS\r\n" : "FAIL\r\n");
+    if (hr != 0 || !mapped)
+    {
+        Out("[ring3-d3d12-smoke] FAIL map\r\n");
+        ExitProcess(1);
+    }
     if (mapped)
     {
         BYTE* d = (BYTE*)mapped;
@@ -260,6 +322,11 @@ void __cdecl mainCRTStartup(void)
     hr = ((PFN_CreateGPSO)dev_vt[10])(dev, psodesc, NULL, &pso);
     Out("[d3d12_smoke] CreateGraphicsPSO     = ");
     Out((hr == 0 && pso) ? "PASS\r\n" : "FAIL\r\n");
+    if (hr != 0 || !pso)
+    {
+        Out("[ring3-d3d12-smoke] FAIL createpso\r\n");
+        ExitProcess(1);
+    }
 
     /* List record sequence:
      *   slot 25 SetPipelineState

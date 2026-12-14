@@ -1,5 +1,7 @@
 #include "ntdll_internal.h"
 
+#include "../common/duet_security_acl.h"
+
 /* ------------------------------------------------------------------
  * NT misc sync + APC + event extras + token write surface
  * ------------------------------------------------------------------ */
@@ -166,6 +168,47 @@ __declspec(dllexport) NTSTATUS NtCallbackReturn(void* OutputBuffer, ULONG Output
     return Status;
 }
 
+/* ------------------------------------------------------------------
+ * Token write / query surface (E-S17).
+ *
+ * Every answer here comes from one userland token view: the default
+ * non-elevated snapshot the shared security engine
+ * (../common/duet_security_acl.h) builds, which is the same token
+ * advapi32's CheckTokenMembership / AccessCheck / GetTokenInformation
+ * evaluate. The kernel CapSet stays the real gate on every effect;
+ * these calls only answer questions a PE asks before deciding for
+ * itself (an RPC or service PE authorising its client), so they must
+ * never answer "yes" to something the token does not hold.
+ *
+ * Writes that would lower a token (drop groups, set a lower integrity
+ * level) have no backing store, so they fail instead of reporting a
+ * reduction that did not happen: a sandbox shim that believes it
+ * lowered its child would launch it with full authority.
+ * ------------------------------------------------------------------ */
+#define NTDLL_STATUS_NOT_IMPLEMENTED ((NTSTATUS)0xC0000002UL)
+#define NTDLL_STATUS_BUFFER_TOO_SMALL ((NTSTATUS)0xC0000023UL)
+#define NTDLL_STATUS_INVALID_SID ((NTSTATUS)0xC0000078UL)
+#define NTDLL_STATUS_INVALID_SECURITY_DESCR ((NTSTATUS)0xC0000079UL)
+
+/* PRIVILEGE_SET header is PrivilegeCount + Control (two ULONGs), then
+ * LUID_AND_ATTRIBUTES[PrivilegeCount] of 12 bytes each. */
+#define NTDLL_PRIVILEGE_SET_HEADER_BYTES 8u
+#define NTDLL_LUID_AND_ATTRIBUTES_BYTES 12u
+#define NTDLL_PRIVILEGE_SET_ALL_NECESSARY 1u
+#define NTDLL_SE_PRIVILEGE_USED_FOR_ACCESS 0x80000000u
+/* Local bound on a caller-supplied PrivilegeCount; Windows defines far
+ * fewer privileges than this, so a larger count is malformed input. */
+#define NTDLL_PRIVILEGE_CHECK_MAX 64u
+
+/* The token every check below evaluates. SYS_TOKEN_ADJUST is the only
+ * kernel token call and enabling a privilege through it can start a
+ * broker prompt, so it cannot be used as a query. */
+// GAP: default non-elevated snapshot (as advapi32), not the live CapSet — revisit when a token-query syscall lands.
+static void ntdll_token_view(DuetTokenState* tok)
+{
+    duet_sec_token_init_from_caps(tok, DUET_CAP_BIT_FS_READ | DUET_CAP_BIT_FS_WRITE, 1u);
+}
+
 __declspec(dllexport) NTSTATUS NtAdjustGroupsToken(HANDLE TokenHandle, BOOL ResetToDefault, void* NewState,
                                                    ULONG BufferLength, void* PreviousState, ULONG* ReturnLength)
 {
@@ -176,7 +219,8 @@ __declspec(dllexport) NTSTATUS NtAdjustGroupsToken(HANDLE TokenHandle, BOOL Rese
     (void)PreviousState;
     if (ReturnLength != (ULONG*)0)
         *ReturnLength = 0;
-    return NTSTATUS_SUCCESS;
+    // STUB: no per-token group store to disable groups in; fails rather than claiming the change.
+    return NTDLL_STATUS_NOT_IMPLEMENTED;
 }
 
 __declspec(dllexport) NTSTATUS NtSetInformationToken(HANDLE TokenHandle, ULONG TokenInformationClass,
@@ -186,15 +230,24 @@ __declspec(dllexport) NTSTATUS NtSetInformationToken(HANDLE TokenHandle, ULONG T
     (void)TokenInformationClass;
     (void)TokenInformation;
     (void)TokenInformationLength;
-    return NTSTATUS_SUCCESS;
+    // STUB: no writable token object (integrity level, default DACL, session); fails rather than claiming the change.
+    return NTDLL_STATUS_NOT_IMPLEMENTED;
 }
 
 __declspec(dllexport) NTSTATUS NtCheckTokenMembership(HANDLE TokenHandle, void* SidToCheck, BOOL* IsMember)
 {
-    (void)TokenHandle;
-    (void)SidToCheck;
-    if (IsMember != (BOOL*)0)
-        *IsMember = 1;
+    (void)TokenHandle; /* single userland token view; see ntdll_token_view */
+    if (IsMember == (BOOL*)0)
+        return NTSTATUS_INVALID_PARAMETER;
+    *IsMember = 0;
+    if (SidToCheck == (void*)0 || !duet_sec_sid_is_valid(SidToCheck))
+        return NTDLL_STATUS_INVALID_SID;
+    DuetTokenState tok;
+    ntdll_token_view(&tok);
+    int member = 0;
+    if (!duet_sec_check_token_membership(&tok, SidToCheck, &member))
+        return NTDLL_STATUS_INVALID_SID;
+    *IsMember = member ? 1 : 0;
     return NTSTATUS_SUCCESS;
 }
 
@@ -893,36 +946,110 @@ __declspec(dllexport) NTSTATUS NtResumeProcess(HANDLE ProcessHandle)
 }
 
 /* ------------------------------------------------------------------
- * NT access-check / privilege / impersonation — explicit
- * NotImpl / accept-pass facades. v0 cap-gates on kCapDebug etc.
- * at the kernel; the Win32 access-check surface is a façade.
- * NtAccessCheck returns granted=true so callers don't loop on
- * a stuck "permission denied"; the real gating is kernel-side.
- * NtRevertToSelf is success-no-op (no impersonation token to
- * revert from).
+ * NT access-check / privilege / impersonation.
+ *
+ * NtAccessCheck and NtPrivilegeCheck evaluate the caller's security
+ * descriptor / PRIVILEGE_SET against the token view above with the
+ * shared engine's canonical DACL walk (deny-before-allow, empty DACL
+ * denies, NULL DACL grants), the same answer advapi32 AccessCheck
+ * gives. They used to grant everything (E-S17), which let any PE that
+ * authorises its own clients with these calls accept anyone. The
+ * kernel still gates every real object access on its CapSet.
+ *
+ * NtRevertToSelf is success-no-op (no impersonation token to revert
+ * from).
  * ------------------------------------------------------------------ */
 __declspec(dllexport) NTSTATUS NtAccessCheck(void* SecurityDescriptor, HANDLE ClientToken, ULONG DesiredAccess,
                                              void* GenericMapping, void* PrivilegeSet, ULONG* PrivilegeSetLength,
-                                             ULONG* GrantedAccess, BOOL* AccessStatus)
+                                             ULONG* GrantedAccess, NTSTATUS* AccessStatus)
 {
-    (void)SecurityDescriptor;
-    (void)ClientToken;
-    (void)GenericMapping;
-    (void)PrivilegeSet;
-    (void)PrivilegeSetLength;
-    if (GrantedAccess != (ULONG*)0)
-        *GrantedAccess = DesiredAccess;
-    if (AccessStatus != (BOOL*)0)
-        *AccessStatus = 1;
+    (void)ClientToken; /* single userland token view; see ntdll_token_view */
+    if (GenericMapping == (void*)0 || GrantedAccess == (ULONG*)0 || AccessStatus == (NTSTATUS*)0)
+        return NTSTATUS_INVALID_PARAMETER;
+    *GrantedAccess = 0;
+    *AccessStatus = NTSTATUS_ACCESS_DENIED;
+    if (SecurityDescriptor == (void*)0 || !duet_sec_sd_is_valid(SecurityDescriptor))
+        return NTDLL_STATUS_INVALID_SECURITY_DESCR;
+
+    /* No privilege ever widens the grant here, so the PRIVILEGE_SET
+     * written back is always empty (count 0, control 0). */
+    if (PrivilegeSet != (void*)0)
+    {
+        if (PrivilegeSetLength == (ULONG*)0)
+            return NTSTATUS_INVALID_PARAMETER;
+        if (*PrivilegeSetLength < NTDLL_PRIVILEGE_SET_HEADER_BYTES)
+        {
+            *PrivilegeSetLength = NTDLL_PRIVILEGE_SET_HEADER_BYTES;
+            return NTDLL_STATUS_BUFFER_TOO_SMALL;
+        }
+        duet_sec_wr32((uint8_t*)PrivilegeSet, 0u);
+        duet_sec_wr32((uint8_t*)PrivilegeSet + 4u, 0u);
+        *PrivilegeSetLength = NTDLL_PRIVILEGE_SET_HEADER_BYTES;
+    }
+
+    DuetTokenState tok;
+    ntdll_token_view(&tok);
+    uint32_t granted = 0u;
+    int access_ok = 0;
+    uint32_t err = 0u;
+    if (!duet_sec_access_check(SecurityDescriptor, &tok, (uint32_t)DesiredAccess,
+                               (const DuetGenericMapping*)GenericMapping, &granted, &access_ok, &err))
+        return NTSTATUS_INVALID_PARAMETER;
+    if (access_ok)
+    {
+        *GrantedAccess = (ULONG)granted;
+        *AccessStatus = NTSTATUS_SUCCESS;
+    }
     return NTSTATUS_SUCCESS;
 }
 
+/* RequiredPrivileges is a PRIVILEGE_SET. Each entry the token holds
+ * enabled gets SE_PRIVILEGE_USED_FOR_ACCESS; *Result is TRUE when every
+ * entry is held (PRIVILEGE_SET_ALL_NECESSARY) or any one is (otherwise). */
 __declspec(dllexport) NTSTATUS NtPrivilegeCheck(HANDLE ClientToken, void* RequiredPrivileges, BOOL* Result)
 {
-    (void)ClientToken;
-    (void)RequiredPrivileges;
-    if (Result != (BOOL*)0)
-        *Result = 1;
+    (void)ClientToken; /* single userland token view; see ntdll_token_view */
+    if (RequiredPrivileges == (void*)0 || Result == (BOOL*)0)
+        return NTSTATUS_INVALID_PARAMETER;
+    *Result = 0;
+    uint8_t* set = (uint8_t*)RequiredPrivileges;
+    const uint32_t count = duet_sec_rd32(set);
+    const uint32_t control = duet_sec_rd32(set + 4u);
+    if (count > NTDLL_PRIVILEGE_CHECK_MAX)
+        return NTSTATUS_INVALID_PARAMETER;
+
+    DuetTokenState tok;
+    ntdll_token_view(&tok);
+    uint8_t held[128];
+    uint32_t held_len = 0u;
+    uint32_t err = 0u;
+    if (!duet_sec_get_token_info(&tok, DUET_TOKEN_PRIVILEGES, held, (uint32_t)sizeof(held), &held_len, &err))
+        return NTSTATUS_UNSUCCESSFUL;
+    const uint32_t held_count = duet_sec_rd32(held);
+
+    uint32_t matched = 0u;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        uint8_t* entry = set + NTDLL_PRIVILEGE_SET_HEADER_BYTES + i * NTDLL_LUID_AND_ATTRIBUTES_BYTES;
+        const uint32_t luid_low = duet_sec_rd32(entry);
+        const uint32_t luid_high = duet_sec_rd32(entry + 4u);
+        int has = 0;
+        /* Every real privilege LUID has HighPart 0; anything else is forged. */
+        for (uint32_t j = 0; luid_high == 0u && j < held_count && !has; ++j)
+        {
+            const uint8_t* h = held + 4u + j * NTDLL_LUID_AND_ATTRIBUTES_BYTES;
+            has = duet_sec_rd32(h) == luid_low && (duet_sec_rd32(h + 8u) & DUET_SE_PRIVILEGE_ENABLED) != 0u;
+        }
+        uint32_t attrs = duet_sec_rd32(entry + 8u);
+        attrs = has ? (attrs | NTDLL_SE_PRIVILEGE_USED_FOR_ACCESS) : (attrs & ~NTDLL_SE_PRIVILEGE_USED_FOR_ACCESS);
+        duet_sec_wr32(entry + 8u, attrs);
+        if (has)
+            ++matched;
+    }
+    if ((control & NTDLL_PRIVILEGE_SET_ALL_NECESSARY) != 0u)
+        *Result = (matched == count) ? 1 : 0;
+    else
+        *Result = (matched != 0u) ? 1 : 0;
     return NTSTATUS_SUCCESS;
 }
 

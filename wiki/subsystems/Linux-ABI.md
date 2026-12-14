@@ -70,8 +70,32 @@ The Linux thunks do **not** carry their own privilege model. Every
 effect a Linux binary can have on the system goes through a
 cap-gated native DuetOS syscall — file writes through `kCapFsWrite`,
 thread creation through `kCapSpawnThread`, and so on. Linux
-credential calls (`setuid`, `setgid`) remain ABI-shape facades that do not
-grant authority. Linux `prctl` security-narrowing controls (`PR_CAPBSET_READ`,
+credential calls are honest facades over a single modelled identity
+(uid = gid = 0, no Linux capability bits): `setuid` / `setgid` /
+`setre*id` / `setres*id` succeed only when the request changes nothing
+(the modelled id 0, or -1 "unchanged" for the `re`/`res` forms), and
+return `-EPERM` for any other id (`setuid(-1)` / `setgid(-1)` is
+`-EINVAL`, as on Linux). `setgroups`
+accepts only an empty list (`-EINVAL` above `NGROUPS_MAX`, else
+`-EPERM`). `capset` returns `-EPERM` for any non-zero bit (it used to
+report success for drops it never applied) and `capget` reports the
+empty set. For `_LINUX_CAPABILITY_VERSION_2` and `_3` both calls use two
+`__user_cap_data_struct` entries (24 bytes, bits 32+ included); v1 uses
+one (12 bytes). So a program that drops privilege and checks the result
+is never told a change happened when it did not
+(`kernel/subsystems/linux/syscall_cred.cpp`).
+
+**COM1 output is cap-gated.** fd 1/2 start as the reserved tty, which is
+COM1 (the kernel log). Writing there needs `kCapSerialConsole`, like
+native `SYS_WRITE`; the check is shared by `write` / `writev` on fd 1/2,
+`sendfile` to a reserved-tty fd (refused before any input is read) and
+`open("/dev/tty")` + `write`. A denial returns `-EACCES`, logs
+`[linux] denied tty-write`, and counts toward the sandbox denial
+threshold. When fd 1/2 have been redirected (pipe, regular file),
+`write` and `sendfile` follow the fd's real target. The Linux boot smoke
+workloads that print their results hold `kCapSerialConsole`
+(`ring3_smoke.cpp`); `linux-devtty-deny` / `linux-devtty-allow` exercise
+the `/dev/tty` path with and without it. Linux `prctl` security-narrowing controls (`PR_CAPBSET_READ`,
 `PR_CAPBSET_DROP`, `PR_GET/SET_SECUREBITS`, `PR_SET/GET_NO_NEW_PRIVS`,
 `PR_CAP_AMBIENT`) are **kernel-authoritative** (`kernel/subsystems/linux/linux_caps.h`,
 `kernel/proc/process.{h,cpp}`, `kernel/security/broker.cpp`): `no_new_privs`
@@ -103,12 +127,13 @@ syscall table:
 
 | Family | Source | What it covers |
 |--------|--------|----------------|
-| inotify | [`inotify.cpp`](../../kernel/subsystems/linux/inotify.cpp) | `inotify_init1` / `add_watch` / `rm_watch` filesystem-event watches. |
+| inotify | [`inotify.cpp`](../../kernel/subsystems/linux/inotify.cpp) | `inotify_init1` / `add_watch` / `rm_watch` filesystem-event watches. A watch is resolved like the caller's `open()` (namespace root, cwd, symlinks; `IN_DONT_FOLLOW` honoured) and keyed on the backend volume plus backend path, so a jailed process never sees events from outside its jail and a watch on one volume never sees another volume's events. A missing path is `-ENOENT`. Every Linux and Win32 FS-mutation publisher (including `syscall_fs_mut.cpp` unlink / mkdir / rmdir / rename / symlink) sends its volume with the event, and FAT32 event paths carry their leading `/` like the watch keys. |
 | fanotify | [`fanotify.cpp`](../../kernel/subsystems/linux/fanotify.cpp) | `fanotify_init` / `fanotify_mark` access-notification surface. |
 | keyrings | [`keyrings.cpp`](../../kernel/subsystems/linux/keyrings.cpp) | `add_key` / `request_key` / `keyctl` key-management calls. |
 | SysV IPC | [`sysv_ipc.cpp`](../../kernel/subsystems/linux/sysv_ipc.cpp) | `shmget`/`shmat`, `semget`/`semop`, `msgget`/`msgsnd` System V IPC. |
 | POSIX mqueues | [`msg_queues.cpp`](../../kernel/subsystems/linux/msg_queues.cpp) | `mq_open` / `mq_timedsend` / `mq_timedreceive` message queues. |
-| async I/O | [`syscall_async_io.cpp`](../../kernel/subsystems/linux/syscall_async_io.cpp) | `io_setup` / `io_submit` and the `io_uring_*` setup/enter surface. |
+| async I/O | [`syscall_async_io.cpp`](../../kernel/subsystems/linux/syscall_async_io.cpp) | `io_setup` / `io_submit` (Linux AIO). |
+| io_uring | [`extra_syscalls.cpp`](../../kernel/subsystems/linux/extra_syscalls.cpp) → [`fs/io_uring.cpp`](../../kernel/fs/io_uring.cpp), engine in [`fs/io_uring_engine.h`](../../kernel/fs/io_uring_engine.h) | `io_uring_setup` / `io_uring_enter` / `io_uring_register` (425-427); contract below. |
 | pidfd / splice | [`pidfd_splice.cpp`](../../kernel/subsystems/linux/pidfd_splice.cpp) | `pidfd_open` / `pidfd_send_signal` / `pidfd_getfd` plus `splice` / `tee` / `vmsplice`. |
 
 **A pidfd is a weak, pid-keyed reference.** The fd carries nothing but
@@ -145,6 +170,59 @@ process that `shmget`s the same key (correct POSIX). `shmat` also now honors
 `SHM_RDONLY` (a read-only attach no longer gets a writable mapping).
 (Security audit ML-01, CWE-281, 2026-06-07.)
 
+**io_uring contract.** The Linux thunk parses the ABI (the
+`io_uring_getevents_arg` of `IORING_ENTER_EXT_ARG`, the sigset) and the
+portable `IoUringEngine` runs the ring:
+
+- *IORING_FEAT_NODROP is real.* An SQE is admitted only while the CQ has a
+  free slot and the deferred-completion backlog is empty. A full CQ stops
+  submission (`-EBUSY` when nothing could be consumed, a short count
+  otherwise) instead of dropping CQEs, and the unconsumed SQEs stay offered
+  and are re-driven by the next enter, even one with `to_submit = 0`. Armed
+  `POLL_ADD` / `TIMEOUT` requests and parked link successors reserve no CQ
+  slot, so an empty CQ never returns `-EBUSY` and a `POLL_REMOVE` can always
+  cancel. A completion that meets a full CQ waits in a bounded per-ring FIFO
+  backlog (41 CQEs: one per request that can be armed or parked at once, plus
+  one synchronous CQE) with `IORING_SQ_CQ_OVERFLOW` set, and is flushed in
+  order as the CQ drains. `cq_overflow` would count only CQEs lost past that
+  bound, which the admission rule rules out.
+- *Links and drain wait for deferred requests.* `IOSQE_IO_LINK` /
+  `IOSQE_IO_HARDLINK` successors of a request that defers are consumed into a
+  16-entry park and start only when it posts; a failed `IO_LINK` predecessor
+  (including a `TIMEOUT` that expires with `-ETIME` and a poll canceled by
+  `POLL_REMOVE`) cancels them with `-ECANCELED`. Independent SQEs submitted
+  meanwhile are not held. `IOSQE_IO_DRAIN` waits, unconsumed in the SQ ring,
+  until nothing is in flight, and holds everything after it while it is
+  itself in flight.
+- *Fixed files check descriptor identity.* `IORING_REGISTER_FILES` records
+  each descriptor's slot generation; a fixed-file SQE fails with `-EBADF` once
+  the fd number names a different descriptor (close+reopen, `dup2`).
+- *GETEVENTS honours its arguments.* It waits until `min_complete` CQEs
+  (capped at `cq_entries`) are ready, the ext-arg timeout expires (`-ETIME`),
+  a handled signal is pending (`-EINTR`) or the ring closes; an idle ring keeps
+  waiting. The ring's exclusive-enter ownership is dropped while sleeping so
+  other submitters run. The caller's sigmask is installed for the call through
+  the `rt_sigsuspend` saved-mask slot (restored by the handler frame or at
+  syscall exit).
+- *NO_MMAP publication order.* `IORING_SETUP_NO_MMAP` copies the CQE array
+  first, then only kernel-owned header fields, with `cq_tail` last; user-owned
+  `sq_tail`, `cq_head` and `cq_flags` are never overwritten.
+- *munmap of a ring mapping honours mseal.* `DoMunmap` checks the seal,
+  tears down the ring's borrowed mapping (`IoUringUnmapRange`) and releases
+  the remaining pages inside one VM transaction (`ScopedProcessRuntimeAccess`,
+  the lock `DoMseal` records under), seal check first. A sibling thread's
+  `mseal(2)` therefore lands either wholly before (munmap gets `-EPERM`, ring
+  intact) or wholly after (ring already gone); the dispatcher does no
+  pre-check of its own. Lock order: `vm_transaction_lock` ->
+  `g_io_uring_lock` (dropped before every address-space edit).
+
+Host coverage: `tests/host/test_iouring_nodrop_link_w3be.cpp`,
+`test_iouring_b2_wave16.cpp` and `test_linux_munmap_uring_seal_w3s.cpp`
+(munmap/mseal transaction, with the source contract in
+`tools/test/test-linux-mmap-vm-receipt-contract.py`); boot coverage: `[io-uring-selftest] PASS`
+(deferred link, GETEVENTS `-ETIME`, `-EINTR`, and a wait that outlives the
+entry sweep).
+
 ## vDSO
 
 Every Linux ELF process gets a one-page vDSO blob mapped at a
@@ -161,11 +239,12 @@ mapping is Linux-ABI specific). Frame OOM during spawn leaves
 the fields zero and logs a `[linux/signal] no SA_RESTORER and no
 vDSO` warning at the first signal delivery on that process.
 
-**GAP:** the blob is not yet a real ELF shared object — no PHT,
-no dynamic symbol table, no `AT_SYSINFO_EHDR` in the auxv. Static
-binaries that never dynamic-resolve vDSO symbols work fine.
-Dynamic glibc that scans `AT_SYSINFO_EHDR` for `__vdso_*` exports
-will skip the page; promoting to a proper ELF .so is a follow-up.
+The blob is a real ELF shared object (`linux-vdso.so.1`, one PT_LOAD,
+DT_HASH + DT_GNU_HASH, symbol version `LINUX_2.6`) built by
+`tools/build/build-linux-vdso.sh`. Spawn passes its base as
+`AT_SYSINFO_EHDR` whenever the page is really mapped, and it exports
+`__kernel_rt_sigreturn`, `__vdso_clock_gettime`, `__vdso_gettimeofday`,
+`__vdso_time` and `__vdso_getcpu`.
 
 ## Key Difference from Win32 Path
 
@@ -180,12 +259,44 @@ will skip the page; promoting to a proper ELF .so is a follow-up.
 ## What Will Run
 
 Static-linked simple Linux binaries run today — the per-boot
-`synfull`-class self-tests are exactly this shape. Dynamic-linked
-binaries (`glibc` that scans `AT_SYSINFO_EHDR` for vDSO exports)
-still need the dynamic-loader path and the promoted ELF-`.so` vDSO;
-that is its own slice (see the vDSO GAP above).
+`synfull`-class self-tests are exactly this shape. Dynamic binaries: the
+kernel honours `PT_INTERP` and maps the interpreter (see
+"Dynamic linking" in the limits list below).
+
+## File Mutation Semantics
+
+`kernel/subsystems/linux/syscall_fs_mut.cpp` (plus the write path in
+`syscall_io.cpp`):
+
+| Call | Behaviour |
+|------|-----------|
+| `renameat2` flags | Checked before either path is read. Unknown bits, `RENAME_EXCHANGE` combined with `RENAME_NOREPLACE` or `RENAME_WHITEOUT`, and `RENAME_WHITEOUT` itself (no backend has overlay whiteouts) are `-EINVAL`. A flag a backend cannot honour fails; it never falls back to the replacing rename. |
+| `renameat2` RamVol (`/tmp`, `/run`) | `RENAME_NOREPLACE` and `RENAME_EXCHANGE` are both native and atomic (`RamVolRenameEx`, one hold of the RamVol lock). An exchange publishes a move each way. Each refusal has Linux's errno (`RamVolRenameStatus`): missing source, destination parent or exchange target `-ENOENT`; directory over a non-empty directory `-ENOTEMPTY`; file over directory `-EISDIR`; directory over file `-ENOTDIR`; directory into its own subtree (or exchanged with its descendant) `-EINVAL`; a sealed node `-EPERM`; the RamVol root `-EBUSY`. |
+| `renameat2` DuetFS | `RENAME_NOREPLACE` is atomic (`duetfs_rename_noreplace`, one call under the DuetFS metadata lock). `RENAME_EXCHANGE`: `-ENOENT` if either name is missing, else GAP `-EINVAL` (no atomic swap in DuetFS yet). |
+| `renameat2` FAT32 | `RENAME_NOREPLACE`: an existence pre-check, then the guarded rename (`Fat32RenameAtPathOverwriteIf`) vetoes any regular file that appeared at the target after it, inside the volume-guard hold; a directory that appeared there makes the rename fail, reported as `-EEXIST`. `RENAME_EXCHANGE`: `-ENOENT` if either name is missing, else GAP `-EINVAL`. |
+| `truncate` / `ftruncate` | A negative length is `-EINVAL`; a length above 4 GiB - 1 is `-EFBIG` (the fd size mirror and the FAT32 / DuetFS size fields are u32). Before this check, `truncate(path, 4 GiB)` reached the backends as `truncate(path, 0)`. A DuetFS size the file cannot hold is `-EFBIG` (extent table full) or `-ENOSPC` (volume full). memfd keeps its own sizing. |
+| `memfd_create` / memfd `fcntl` | Flags follow Linux `mm/memfd.c` (`MemfdCreateFlagsError`, `extra_syscalls.cpp`). The argument is an `unsigned int`. Unknown bits, and `MFD_EXEC` together with `MFD_NOEXEC_SEAL`, are `-EINVAL`. `MFD_HUGETLB` (no hugetlbfs), `MFD_NOEXEC_SEAL` and `MFD_EXEC` (no exec seals) are also `-EINVAL`, which is what a pre-6.3 kernel returns; callers retry without the flag. `MFD_CLOEXEC` and `MFD_ALLOW_SEALING` are accepted. The fd is always `O_RDWR`; the MFD bits used to be passed through as O_* status flags, so `MFD_CLOEXEC` read back as `O_WRONLY`. Names of up to 249 characters (`MFD_NAME_MAX_LEN`) are accepted and kept truncated to 31 for diagnostics; a longer name is `-EINVAL`. A fresh memfd is empty (`st_size` 0, one zeroed backing page). `F_ADD_SEALS` / `F_GET_SEALS` are `-EINVAL` (GAP: no seals). Host tests: `test_linux_memfd_create_w3sb3`, `test_linux_memfd_lifetime_deep`. |
+| `write` / `pwrite64` | Linux limit semantics against the 4 GiB - 1 file ceiling (DuetFS included): a write starting at or past it is `-EFBIG`; one crossing it is shortened to end there (checked without wrapping for offsets past 4 GiB). A DuetFS write the volume cannot hold is `-EFBIG` (extent table full) or `-ENOSPC`. Reads past a DuetFS file's u32 range return 0 (end of file). |
+| `O_APPEND` writes | The live-size probe, the write and the size commit run as one step under `g_linux_append_mutex` (`linux_append_section.h`), so two open file descriptions appending to one RamVol / FAT32 / DuetFS file or memfd never pick the same end of file. The end is the live one: RamVol `RamVolStat`, the FAT32 slot entry, DuetFS a lookup of the fd's path that must still name the fd's node (`LinuxDuetFsLiveSize`; `SEEK_END` uses the same live sizes). GAP: Win32 and native writers do not take the mutex; a DuetFS file renamed or unlinked while open falls back to the fd's size mirror. Host test: `test_linux_file_io_w3ubc`. |
+| `writev` | On a file (RamVol, ramfs, FAT32, DuetFS, ext4, NTFS, exFAT) or a memfd the vector is gathered into one 4 KiB unit per `WriteRegularAcquired` / `WriteMemfdAcquired` call (one OFD guard hold, one append section), so a record of up to 4 KiB spread over several elements lands contiguously. GAP: a longer vector is committed in 4 KiB units. Pipes, sockets, ptys, `/dev` devices (including `/dev/tty`) and cgroup control files go element by element through `write` (a cgroup file takes one command per write). |
+| `preadv2` / `pwritev2` | Offset -1 means the current file position, which advances (readv / writev). Accepted flags: `RWF_HIPRI` (no-op), `RWF_DSYNC` / `RWF_SYNC` (the fsync path runs before return; a flush error replaces the count), `RWF_APPEND` (written at the live end whatever the offset; the position moves only for offset -1; a pipe at an explicit offset is `-ESPIPE`). `RWF_NOWAIT`, `RWF_NOAPPEND`, `RWF_ATOMIC`, `RWF_DONTCACHE` and unknown bits are `-EOPNOTSUPP`. |
+| `fsync` / `fdatasync` / `sync_file_range` | Flush the device holding the file: FAT32 `Fat32SyncStatus`, DuetFS `BlockDeviceFlush` on the fd's block handle (a device with no flush command is not an error). A directory fd flushes the FAT32 or DuetFS volume its path maps to in the caller's namespace, so `fsync(dirfd)` after a rename makes the rename durable (GAP: a directory renamed or removed while open is judged by what its path names now). RamVol, ramfs and memfd return 0; ext4, NTFS and exFAT are read-only through this ABI and return 0 without a flush. Only a caller holding `kCapFsWrite` flushes; without it there is nothing of its own to flush and the call returns 0, so a sandboxed ELF cannot issue device flushes. A tty, pipe, eventfd, socket or virtual `/dev`, `/proc`, cgroup file is `-EINVAL` (`sync_file_range`: `-ESPIPE` for streams and devices, unknown flags or a negative range `-EINVAL`, and only `SYNC_FILE_RANGE_WRITE` flushes). GAP: dirty `MAP_SHARED` pages reach the backend at `msync` / `munmap`, not `fsync`. `sync` / `syncfs` (`syscall_stub.cpp`) are still no-op stubs that return 0. `NtFlushBuffersFile` forwards to `fsync` and treats `-EINVAL` (a pipe) as success, as `FlushFileBuffers` does. Host test: `test_linux_file_io_w3ubc`. |
+| `chmod` / `fchmod` / `fchmodat` / `fchmodat2`, `chown` / `fchown` / `lchown` / `fchownat` | Need `kCapFsWrite` and an existing target. RamVol stores the permission bits (`IN_ATTRIB`). FAT32 / exFAT: silent no-op whatever the mode or owner (vfat `quiet`), `-EROFS` on a read-only volume or mount; exFAT is read-only through the Linux ABI, so today it answers `-EROFS`. The quiet rule needs the `stat` answer itself to come from FAT32 / exFAT (`StatIsFat32Node` checks st_dev / st_ino), so the virtual `/dev`, `/proc` and cgroup objects and `/proc/self/fd/N` links never take it. DuetFS / ext4 / NTFS / ramfs / virtual objects: only the mode `stat` reports succeeds, anything else is `-EPERM`; chown accepts only uid/gid 0 or -1. `fchmodat2(AT_SYMLINK_NOFOLLOW)` on a symlink is `-EOPNOTSUPP`. GAP: DuetFS stores no mode, so `chmod +x` / `install -m755` there fail with `-EPERM` (owner decision pending). Host test: `test_w3u_bd_fs_metadata`. |
+| `sendfile` | Both descriptors are judged by what they are, not by number: a file `dup2`'d onto fd 0..2 works as input or output. With a NULL offset a seekable input is read at its file position and the position moves by the bytes the output accepted, so a short write to a full pipe loses nothing on the retry. |
+| `exit` / `exit_group` | `exit` ends only the calling thread; `exit_group` ends the whole process through the native process-wide kill (`sched::SchedKillByProcess`). The group exit status is write-once: the first group termination fixes it. |
 
 ## Known Limits / GAPs / STUBs
+
+- **io_uring limits** (`GAP:` markers in `kernel/fs/io_uring_engine.h`; the
+  saved-mask one is in `kernel/subsystems/linux/extra_syscalls.cpp`):
+  a registered file is identity-checked, not retained, so it does not
+  outlive `close()` of its fd (Linux keeps it open) and the backend still
+  re-resolves the fd number for the I/O; a deferred request whose link chain
+  tail exceeds the 16-entry park fails with `-ENOMEM`; `IOSQE_IO_DRAIN` on a
+  parked chain member is not re-applied when the chain resumes; signal
+  publication does not wake a GETEVENTS wait, which re-checks every 10 ticks
+  (100 ms); a masked GETEVENTS wait reports `-EINTR` before submitting when a
+  sibling thread already holds the process's saved-mask slot.
 
 - **Mount-aware file routing** — `syscall_file.cpp:104` carries a
   `GAP:` marker: regular file opens still default to FAT32 volume 0,
@@ -198,10 +309,36 @@ that is its own slice (see the vDSO GAP above).
   `tests/host/test_linux_cgroup_rt_wave22.cpp`) cleanly through the Linux
   FD layer. Full mount-table routing for arbitrary disk filesystems
   remains a follow-on.
-- **vDSO is not yet a real ELF `.so`** — no PHT, no dynamic symbol
-  table, no `AT_SYSINFO_EHDR` in the auxv (see the vDSO section).
-- **Dynamic linking** — no `ld.so` path yet; only static binaries
-  are validated.
+- **Dynamic linking** — the kernel honours `PT_INTERP`: spawn loads the
+  interpreter from the guest filesystem and maps it with `AT_BASE` set
+  (`kernel/proc/spawn.cpp`, `ElfLoadEx` in `kernel/loader/elf_loader.cpp`).
+  The stock image does not carry a libc yet: `tools/build/build-linux-dyn-test.sh`
+  builds a guest tree (musl 1.2.4 `libc.so` as `/lib/ld-musl-x86_64.so.1`,
+  `/etc/ld-musl-x86_64.path`, a dynamically linked `/usr/bin/dyn_main` that uses
+  `printf`, `malloc`, `pthread_create`/`join` and `dlopen`s
+  `/usr/lib/libdynplugin.so`) and `tools/test/linux-dyn-smoke.sh` stages it with
+  `DUETOS_STAGE_DIRS="=<tree>"`, boots with `elfexec=usr/bin/dyn_main` and greps
+  `[linux-dyn] RESULT PASS`. Before spawning, `ElfexecDeferredTask` and
+  `PeexecDeferredTask` in `kernel/core/boot_bringup.cpp` share one bounded wait
+  (`WaitForBootExecMounts`). It waits until `BootBringupDevices` has finished
+  its one-shot `/disk/N` mount loop (a release/acquire flag), FAT volume 0
+  exists and `/tmp` is the RamVol mount. It then checks once that `/disk/0`
+  names FAT volume 0. A volume that registered after the loop never gets a
+  `/disk/0` mount, so the check logs a WARN and the spawn goes ahead rather
+  than stalling. The wait is bounded at about 180 s, which covers a debug TCG
+  boot, and running out also logs a WARN naming the missing condition, then
+  goes ahead. With the disk already probed, the spawn follows the mount loop
+  within one 100 ms poll. Licence and version notes for the staged musl:
+  `third_party/musl/README.md`. glibc closures still load through
+  `tools/test/run-elf.sh`. A missing interpreter fails the spawn. GAP: the
+  tree is staged on the FAT32 root and found through the `/disk/0` fallback in
+  `ReadLinuxElfFile`; a DuetFS root layout and a `/usr` mount are not built yet.
+- **musl runtime findings (fixed)** — `clone` used to refuse any child stack
+  that was not 16-byte aligned (`LinuxValidateCloneStack`), but musl's `__clone`
+  passes `(top & -16) - 8`, so every `pthread_create` failed with `-EINVAL`.
+  Linux has no alignment demand; only null and non-user addresses are refused
+  (`tests/host/test_linux_security_hardening.cpp`). GAP: `membarrier` supports
+  only `QUERY`; musl falls back.
 - Re-derive the live per-handler inventory with
   `git grep -nE "// (STUB|GAP):" kernel/subsystems/linux`.
 

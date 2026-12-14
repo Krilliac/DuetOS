@@ -88,8 +88,9 @@ struct KEvent
 /// already-signaled manual-reset event is a no-op.
 void KEventSet(KEvent* e);
 
-/// Clear the signal on a manual-reset event. No-op on auto-reset
-/// (auto-reset clears itself on wake).
+/// Clear the signal (Win32 ResetEvent). Applies to both reset modes:
+/// an auto-reset event Set with no waiter queued keeps its pending
+/// signal until a wait consumes it or this call drops it.
 void KEventReset(KEvent* e);
 
 /// Block until the event is signaled. On auto-reset, atomically

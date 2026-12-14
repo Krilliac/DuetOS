@@ -55,6 +55,10 @@ struct BrokerRequest
     duetos::core::Process* proc; ///< Target process to receive the cap on Granted.
     duetos::core::Cap cap;       ///< Capability to elevate to.
     const char* reason;          ///< Short string shown in the prompt ("FILE WRITE", etc.).
+    /// Console that asked, shown in the prompt so whoever answers at the
+    /// local keyboard knows which console the lease is for ("COM1 SERIAL
+    /// CONSOLE"). nullptr: no origin line (the caller is a local process).
+    const char* origin;
 };
 
 /// Durable authority and live cached leases return immediately.

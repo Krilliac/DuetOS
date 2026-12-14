@@ -57,6 +57,7 @@ class ServiceControlIngressContract(unittest.TestCase):
             "RESTAGE": 6,
             "EXIT_DEQUEUE": 7,
             "EXIT_ACK": 8,
+            "MARK_DORMANT": 9,
         }
         for name, value in operations.items():
             self.assertRegex(PUBLIC, rf"DUET_SERVICE_CONTROL_OP_{name}\s*=\s*{value}")
@@ -73,12 +74,19 @@ class ServiceControlIngressContract(unittest.TestCase):
         self.assertNotRegex(body, r"capabilit(?:y|ies)")
         self.assertIn("uint64_t operation_token", body)
         self.assertIn("uint64_t event_sequence", body)
-        self.assertIn("uint64_t reserved[1]", body)
+        # DP-23: the last request word is MARK_DORMANT's readiness reason and
+        # must be zero for every other operation.
+        self.assertIn("uint64_t readiness_reason", body)
+        self.assertNotIn("reserved", body)
         self.assertIn("offsetof(duet_service_control_request_v1, operation_token) == 56", PUBLIC)
         self.assertIn("offsetof(duet_service_control_request_v1, event_sequence) == 64", PUBLIC)
+        self.assertIn("offsetof(duet_service_control_request_v1, readiness_reason) == 72", PUBLIC)
         self.assertIn("request.flags == 0", SOURCE)
-        self.assertIn("request.reserved[0] == 0", SOURCE)
-        self.assertNotIn("request.reserved[1]", SOURCE)
+        self.assertIn(
+            "request.operation != DUET_SERVICE_CONTROL_OP_MARK_DORMANT && request.readiness_reason != 0", SOURCE
+        )
+        self.assertIn("DormantReasonIsDeclarable(request.readiness_reason)", SOURCE)
+        self.assertNotIn("request.reserved", SOURCE)
         self.assertIn("event.reserved", SOURCE)
 
     def test_self_authority_is_derived_and_ready_is_one_atomic_public_call(self) -> None:
@@ -91,6 +99,25 @@ class ServiceControlIngressContract(unittest.TestCase):
         self.assertLess(
             SOURCE.index("ServiceLifecycleBrokerMarkReady("), SOURCE.index("ServiceDirectoryReleaseOperation(")
         )
+
+    def test_mark_dormant_is_self_service_and_never_reports_ready(self) -> None:
+        # Capability classification is an exhaustive switch, not an ordinal
+        # range, so a new self-service op cannot silently become privileged
+        # (or a privileged one silently self-service).
+        self.assertIn("bool OperationRequiresServiceControlCap(u16 operation)", SOURCE)
+        self.assertIn("OperationRequiresServiceControlCap(request_copy.operation)", SOURCE)
+        self.assertNotIn(">= DUET_SERVICE_CONTROL_OP_ENUMERATE", SOURCE)
+        classify = SOURCE[SOURCE.index("bool OperationRequiresServiceControlCap") :]
+        classify = classify[: classify.index("\n}\n")]
+        self.assertNotIn("default:", classify)
+        self_ops = classify[: classify.index("return false;")]
+        for op in ("DESCRIBE_SELF", "MARK_READY", "MARK_DORMANT"):
+            self.assertIn(f"DUET_SERVICE_CONTROL_OP_{op}:", self_ops)
+        self.assertEqual(SOURCE.count("ServiceLifecycleBrokerMarkDormant("), 1)
+        self.assertIn("RequestMatchesService(request_copy, runtime, service, true)", SOURCE)
+        self.assertIn("DUET_SERVICE_CONTROL_RESULT_SERVICE_DORMANT", SOURCE)
+        self.assertIn("result->ready = ServiceReadinessAdmitsClients(readiness.readiness) ? 1 : 0", SOURCE)
+        self.assertIn("int duet_service_mark_dormant(uint32_t reason);", PUBLIC)
 
     def test_supervisor_has_a_dedicated_non_wire_capability(self) -> None:
         self.assertRegex(PROCESS_H, r"kCapServiceControl\s*=\s*12")

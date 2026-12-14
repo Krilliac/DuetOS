@@ -53,6 +53,14 @@ static bool g_peer_dirty[kMaxCpuThreadsFs]{};
 static u32 g_running_thread_id = 1;
 static u32 g_current_thread_id = 1;
 static arch::GdbStopRendezvous g_stop_rendezvous{};
+// RFLAGS bits the running CPU must keep on a `c` / vCont continue. A stop
+// that came from a Z0 software breakpoint hit (OnGdbBpHit) arrives with
+// RFLAGS.TF already set by the BP subsystem so the original instruction
+// single-steps and the int3 is re-patched on the following #DB. Clearing
+// TF on continue (B55) left that re-patch pending forever, which silently
+// disarmed every software breakpoint after its first hit. Set per stop
+// session by GdbServerEnterAndWait once it owns the stop.
+static u64 g_resume_keep_rflags = 0;
 
 // A count rather than a timer deadline: the stop-loop runs with interrupts
 // disabled, so an IRQ-driven clock may not advance. One million collective
@@ -119,6 +127,17 @@ constinit util::SatU64 g_packets_handled = 0;
 
 // RFLAGS.TF — set on `s` (single-step), cleared on `c`.
 constexpr u64 kRflagsTf = 1ULL << 8;
+
+// RFLAGS for a `c` / vCont continue of the running CPU: drop any TF a
+// previous `s` set, keep the BP subsystem's reinsert TF (B55). Keeping
+// it is safe after a `z0` of the same breakpoint: debug::BpHandleDebug
+// re-patches 0xCC only while the BP still exists, and claims the step
+// because the stop session told it (BpNoteDebuggerResume(false)) that
+// the debugger did not ask for one.
+u64 ContinueRflags(u64 rflags)
+{
+    return (rflags & ~kRflagsTf) | g_resume_keep_rflags;
+}
 
 // GDB-installed breakpoint table — slot maps `(addr, kind)` to
 // the BreakpointId returned by the kernel's debug::Bp subsystem,
@@ -1083,6 +1102,9 @@ void HandlePacket()
                             {
                                 PeerFrameToSnapshot(peer->gdb_frozen_frame, g_peer_snapshots[peer_cpu]);
                             }
+                            // GAP: a step of a frozen peer that itself has a SW-breakpoint
+                            // reinsert pending is claimed by that reinsert — revisit with SMP
+                            // software breakpoints (BpInstallSoftware refuses SMP installs).
                             if (act == 's' || act == 'S')
                                 g_peer_snapshots[peer_cpu].rflags |= kRflagsTf;
                             else
@@ -1121,7 +1143,7 @@ void HandlePacket()
         if (picked == ResumeAction::Step)
             g_trap_snapshot.rflags |= kRflagsTf;
         else
-            g_trap_snapshot.rflags &= ~kRflagsTf;
+            g_trap_snapshot.rflags = ContinueRflags(g_trap_snapshot.rflags);
         g_resume_pending = picked;
         g_resume_signalled = true;
         return;
@@ -1133,8 +1155,9 @@ void HandlePacket()
         // send a fresh `T05`. TF clear targets g_trap_snapshot
         // directly (the running CPU's snapshot) — not
         // g_regs_writable, which a previous `Hg <peer>` may have
-        // pointed at a peer's read-only buffer.
-        g_trap_snapshot.rflags &= ~kRflagsTf;
+        // pointed at a peer's read-only buffer. A breakpoint stop keeps
+        // the BP subsystem's reinsert TF (g_resume_keep_rflags).
+        g_trap_snapshot.rflags = ContinueRflags(g_trap_snapshot.rflags);
         g_resume_pending = ResumeAction::Continue;
         g_resume_signalled = true;
         return;
@@ -1146,7 +1169,8 @@ void HandlePacket()
         // calls GdbServerEnterAndWait again — at which point we
         // send a fresh stop packet to GDB. No reply now. TF set
         // targets g_trap_snapshot directly for the same reason
-        // as `c` above.
+        // as `c` above. A step from a breakpoint stop is delivered after
+        // the BP subsystem's reinsert, see debug::BpNoteDebuggerResume.
         g_trap_snapshot.rflags |= kRflagsTf;
         g_resume_pending = ResumeAction::Step;
         g_resume_signalled = true;
@@ -1524,14 +1548,14 @@ void SendStop(StopReason reason)
 
 } // namespace
 
-void GdbServerEnterAndWait(StopReason reason)
+bool GdbServerEnterAndWait(StopReason reason, GdbServerRegSnapshot& stop_regs, bool keep_tf_on_continue)
 {
     if (g_sink == nullptr)
     {
         // Stub never had its output sink installed — there's no
         // attached debugger to talk to. Bail silently rather than
         // looping forever waiting for bytes that won't arrive.
-        return;
+        return false;
     }
 
     // SMP rendezvous: publish a fresh generation, NMI-broadcast a freeze to
@@ -1548,9 +1572,26 @@ void GdbServerEnterAndWait(StopReason reason)
         static constexpr char kNestedStopRejected[] =
             "[gdb-server] nested stop rejected: another generation is active\n";
         arch::SerialWriteNRecursiveFault(kNestedStopRejected, sizeof(kNestedStopRejected) - 1);
-        return;
+        return false;
     }
     g_stop_rendezvous = rendezvous;
+
+    // Only now, owning the stop generation, publish this CPU's registers
+    // into the shared session state (B22). Writing g_trap_snapshot before
+    // the claim let two CPUs trapping at once overwrite each other's
+    // snapshot, and the loser then wrote the winner's registers back into
+    // its own trap frame.
+    g_trap_snapshot = stop_regs;
+    // Trap context with IF=0 (the stop loop is single-CPU, IRQs masked), so
+    // the id names the CPU that took the stop for the whole session.
+    {
+        const u32 cpu_id = cpu::BspInstalled() && cpu::CurrentCpu() ? cpu::CurrentCpu()->cpu_id : 0;
+        g_running_thread_id = cpu_id + 1;
+        g_current_thread_id = g_running_thread_id;
+    }
+    g_resume_keep_rflags = keep_tf_on_continue ? kRflagsTf : 0;
+    GdbServerPublishRegisters(&g_trap_snapshot);
+    GdbServerPublishWritableRegisters(&g_trap_snapshot);
 
     // A frozen peer may own the normal COM1 spinlock. Build each line locally
     // and use the recursive-fault writer, whose lock attempt and fallback
@@ -1578,6 +1619,7 @@ void GdbServerEnterAndWait(StopReason reason)
     // existing tooling for reading peer-CPU snapshots applies.
     if (cpu::BspInstalled())
     {
+        // Stop loop: IF=0 on the stopped CPU, so the id cannot go stale.
         const u32 self_id = cpu::CurrentCpu() ? cpu::CurrentCpu()->cpu_id : 0;
         const u32 limit = arch::SmpCpuIdLimit();
         for (u32 id = 0; id < limit; ++id)
@@ -1630,6 +1672,10 @@ void GdbServerEnterAndWait(StopReason reason)
         GdbServerReceiveByte(byte);
     }
     g_last_resume = g_resume_pending;
+    // Tell the BP subsystem whether this context's pending SW-breakpoint
+    // reinsert step (if any) is also the debugger's step: a step-over from
+    // a breakpoint stop then gets its T05 after the int3 is re-patched.
+    debug::BpNoteDebuggerResume(g_resume_pending == ResumeAction::Step);
 
     // Commit any G-edited peer snapshots back to their frames
     // BEFORE releasing the freeze, so the peer iretq's with the
@@ -1646,6 +1692,14 @@ void GdbServerEnterAndWait(StopReason reason)
         g_peer_dirty[cpu] = false;
     }
 
+    // Hand the (possibly G-edited) registers back to the caller and drop
+    // the published pointers while this CPU still owns the session: after
+    // the release below another CPU may claim it and reuse g_trap_snapshot.
+    stop_regs = g_trap_snapshot;
+    GdbServerPublishRegisters(nullptr);
+    GdbServerPublishWritableRegisters(nullptr);
+    g_resume_keep_rflags = 0;
+
     // Release only the generation we established. A stale/nested stop owner
     // cannot clear a newer generation and resume its peers accidentally.
     if (!arch::SmpStopReleaseNmi(g_stop_rendezvous.generation))
@@ -1654,6 +1708,7 @@ void GdbServerEnterAndWait(StopReason reason)
         arch::SerialWriteNRecursiveFault(kReleaseRejected, sizeof(kReleaseRejected) - 1);
     }
     g_stop_rendezvous = {};
+    return true;
 }
 
 ResumeAction GdbServerLastResume()
@@ -1856,7 +1911,7 @@ void SnapshotToTrapFrame(const GdbServerRegSnapshot& snap, arch::TrapFrame* f)
     f->rflags = snap.rflags;
 }
 
-bool RouteToStopLoop(arch::TrapFrame* frame, StopReason reason, bool rollback_rip)
+bool RouteToStopLoop(arch::TrapFrame* frame, StopReason reason, bool rollback_rip, bool keep_tf_on_continue)
 {
     if (g_sink == nullptr)
     {
@@ -1873,7 +1928,12 @@ bool RouteToStopLoop(arch::TrapFrame* frame, StopReason reason, bool rollback_ri
         arch::SerialWriteNRecursiveFault(kNestedTrapConsumed, sizeof(kNestedTrapConsumed) - 1);
         return true;
     }
-    TrapFrameToSnapshot(frame, g_trap_snapshot);
+    // Capture into a CPU-private snapshot. The shared session state is
+    // only touched by GdbServerEnterAndWait after it has claimed the stop
+    // generation (B22); a CPU that loses that claim to a concurrent stop
+    // returns with its trap frame untouched.
+    GdbServerRegSnapshot stop_regs{};
+    TrapFrameToSnapshot(frame, stop_regs);
     if (rollback_rip)
     {
         // int3 is a TRAP — the saved RIP points to the byte after
@@ -1881,22 +1941,15 @@ bool RouteToStopLoop(arch::TrapFrame* frame, StopReason reason, bool rollback_ri
         // resume + z0-unpatched-byte sequence executes the original
         // instruction. Bias by -1 here; the SnapshotToTrapFrame
         // path then writes the GDB-edited RIP back to the frame.
-        g_trap_snapshot.rip -= 1;
+        stop_regs.rip -= 1;
     }
-    // Latch the running CPU's GDB thread id (cpu_id + 1) and
-    // default the current selection to it. Any prior session
-    // selection is dropped — peers from a previous stop are
-    // either still frozen (next broadcast captures fresh state)
-    // or long resumed.
-    const u32 cpu_id = cpu::BspInstalled() && cpu::CurrentCpu() ? cpu::CurrentCpu()->cpu_id : 0;
-    g_running_thread_id = cpu_id + 1;
-    g_current_thread_id = g_running_thread_id;
-    GdbServerPublishRegisters(&g_trap_snapshot);
-    GdbServerPublishWritableRegisters(&g_trap_snapshot);
-    GdbServerEnterAndWait(reason);
-    GdbServerPublishRegisters(nullptr);
-    GdbServerPublishWritableRegisters(nullptr);
-    SnapshotToTrapFrame(g_trap_snapshot, frame);
+    if (!GdbServerEnterAndWait(reason, stop_regs, keep_tf_on_continue))
+    {
+        // Another CPU owns the stop (or no sink): this trap is consumed
+        // and resumes exactly as it arrived.
+        return true;
+    }
+    SnapshotToTrapFrame(stop_regs, frame);
     return true;
 }
 
@@ -1911,11 +1964,13 @@ static void OnGdbBpHit(debug::BreakpointId id, arch::TrapFrame* frame)
     // reason from the BP type so GDB shows the right cause.
     //
     // The trap returns *after* this callback returns, at which
-    // point the CPU executes the original instruction, takes #DB
-    // (because TF was set), the BP subsystem re-patches the int3,
-    // and execution continues. From GDB's POV this is one
-    // continue-resumes-and-the-BP-stays-armed cycle, which is
-    // exactly what `swbreak+` semantics promise.
+    // point the CPU executes the original instruction and takes #DB
+    // (because TF was set); the BP subsystem re-patches the int3 if
+    // the BP still exists. After a `c` the reinsert claims that #DB
+    // and execution continues with the BP armed. After an `s` /
+    // vCont;s (GDB's step-over: z0, s, stop, Z0, c) the stop session
+    // marked the step as the debugger's (BpNoteDebuggerResume), so
+    // the #DB comes back to this stub as a SingleStep stop.
     StopReason reason = StopReason::SoftBreak;
     for (u32 s = 0; s < kMaxGdbBps; ++s)
     {
@@ -1926,7 +1981,11 @@ static void OnGdbBpHit(debug::BreakpointId id, arch::TrapFrame* frame)
             break;
         }
     }
-    (void)RouteToStopLoop(frame, reason, /*rollback_rip=*/false);
+    // For a software breakpoint the BP subsystem set RFLAGS.TF for the
+    // reinsert step; a `c` must keep it (B55). A hardware breakpoint has no
+    // reinsert step, so any TF it arrives with is not the BP subsystem's.
+    const bool reinsert_tf = reason == StopReason::SoftBreak && (frame->rflags & kRflagsTf) != 0;
+    (void)RouteToStopLoop(frame, reason, /*rollback_rip=*/false, reinsert_tf);
 }
 
 bool HandleSoftwareBreakpoint(arch::TrapFrame* frame)
@@ -1943,7 +2002,7 @@ bool HandleSoftwareBreakpoint(arch::TrapFrame* frame)
     // line N" and `c` resumes cleanly. Z0-installed BPs go
     // through OnGdbBpHit (with the BP subsystem's own rollback
     // already applied) — that path keeps rollback_rip=false.
-    return RouteToStopLoop(frame, StopReason::SoftBreak, /*rollback_rip=*/false);
+    return RouteToStopLoop(frame, StopReason::SoftBreak, /*rollback_rip=*/false, /*keep_tf_on_continue=*/false);
 }
 
 bool HandleDebugException(arch::TrapFrame* frame)
@@ -1955,7 +2014,7 @@ bool HandleDebugException(arch::TrapFrame* frame)
     // Clear RFLAGS.TF so the resume doesn't immediately re-step
     // unless GDB explicitly asks (the `s` handler re-sets it).
     frame->rflags &= ~(1ULL << 8);
-    return RouteToStopLoop(frame, StopReason::SingleStep, /*rollback_rip=*/false);
+    return RouteToStopLoop(frame, StopReason::SingleStep, /*rollback_rip=*/false, /*keep_tf_on_continue=*/false);
 }
 
 bool PollAsyncStop(arch::TrapFrame* frame)
@@ -1987,7 +2046,7 @@ bool PollAsyncStop(arch::TrapFrame* frame)
     // tells GDB SIGINT-equivalent, but our stop packet still
     // sends S05 (T05) — close enough for GDB's "user-requested
     // halt" UI, and avoids growing the StopReason enum.
-    return RouteToStopLoop(frame, StopReason::UserHalt, /*rollback_rip=*/false);
+    return RouteToStopLoop(frame, StopReason::UserHalt, /*rollback_rip=*/false, /*keep_tf_on_continue=*/false);
 }
 
 } // namespace duetos::diag::gdb

@@ -25,13 +25,16 @@
 #include "subsystems/linux/devpts_linux.h"
 #include "subsystems/linux/fanotify.h"
 #include "subsystems/linux/inotify.h"
+#include "subsystems/linux/linux_append_section.h"
 #include "subsystems/linux/linux_file_mmap.h"
+#include "subsystems/linux/linux_tty_gate.h"
 #include "subsystems/linux/syscall_async_io.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "subsystems/linux/syscall_pipe.h"
 #include "subsystems/linux/syscall_socket.h"
 
 #include "arch/x86_64/serial.h"
+#include "drivers/storage/block.h"
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
 #include "fs/fat32.h"
@@ -39,15 +42,22 @@
 #include "fs/mount.h"
 #include "fs/page_cache_identity.h"
 #include "fs/tmpfs.h"
+#include "fs/vfs.h"
 #include "ipc/pipe_pool.h"
 #include "log/klog.h"
 #include "mm/address_space.h"
 #include "proc/process.h"
+#include "sched/sched.h"
 #include "security/canary.h"
+#include "sync/lockdep.h"
 #include "util/nospec.h"
 
 namespace duetos::subsystems::linux::internal
 {
+
+// linux_append_section.h: serialises every Linux append-mode write (B19).
+constinit sched::Mutex g_linux_append_mutex = {
+    .owner = nullptr, .waiters = {}, .class_id = ::duetos::sync::kLockClassUnclassified};
 
 namespace
 {
@@ -57,6 +67,10 @@ namespace
 // issues writes over a few KiB. Cap matches the native int-0x80
 // write path so behaviour stays predictable across ABIs.
 constexpr u64 kLinuxIoMax = 4096;
+
+// LinuxFd::vfs_subkind of /dev/tty under kLinuxFdBackingVirtualDev (the
+// subkind table lives in syscall_file.cpp, which opens /dev/*).
+constexpr u8 kDevTty = 5;
 
 constexpr u32 kOAccmode = 0x3;
 constexpr u32 kOWronly = 0x1;
@@ -95,6 +109,37 @@ i64 FinishRegularWrite(core::Process* process, core::LinuxFdIoGuard* guard, core
     if (written != 0)
         core::RecordFsWrite(process, written);
     return result;
+}
+
+// Live size of the DuetFS file a Linux fd names. The fd's `size` is a per-OFD
+// mirror: once another open file description (or a path truncate) resizes
+// the file it is stale, and an O_APPEND write or SEEK_END placed by it would
+// land inside the other writer's data or leave a hole. The node is looked up
+// by the fd's path in the caller's namespace and accepted only when that
+// path still names the fd's node incarnation on the same volume.
+// GAP: no DuetFS stat-by-node FFI, so a file renamed or unlinked while open
+// falls back to the mirror (false) — revisit when the crate exports one.
+bool LinuxDuetFsLiveSize(const core::Process* process, const core::Process::LinuxFd& snap, u64* size_out)
+{
+    if (fs::duetfs::DuetFsNodeGeneration(snap.vfs_volume, snap.first_cluster) != snap.vfs_generation)
+        return false;
+    fs::VfsBackendTarget mapped{};
+    if (!fs::VfsMapPathForProcess(process, snap.path, sizeof(snap.path), &mapped) ||
+        mapped.backend != fs::VfsBackend::DuetFs || mapped.handle != snap.vfs_volume)
+        return false;
+    const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(mapped.handle);
+    if (dev.read == nullptr)
+        return false;
+    usize path_len = 0;
+    while (path_len < sizeof(mapped.backend_path) - 1 && mapped.backend_path[path_len] != '\0')
+        ++path_len;
+    fs::duetfs::LookupResult probe{};
+    if (fs::duetfs::duetfs_lookup(&dev, reinterpret_cast<const u8*>(mapped.backend_path), path_len + 1, &probe) !=
+            fs::duetfs::kStatusOk ||
+        probe.kind != fs::duetfs::kKindFile || probe.node_id != snap.first_cluster)
+        return false;
+    *size_out = probe.size_bytes;
+    return true;
 }
 
 i64 ReadRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* acquired, u64 user_buf, u64 len,
@@ -187,8 +232,35 @@ i64 ReadRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* a
     return FinishRegularIo(&guard, acquired, static_cast<i64>(to_copy));
 }
 
+// Largest file end any Linux regular-file write may produce: the OFD size
+// mirror (LinuxFdRegularMetadataCommit::size) and the FAT32 / DuetFS size
+// fields are u32.
+constexpr u64 kLinuxMaxFileEnd = 0xFFFFFFFFull;
+static_assert(kLinuxMaxFileEnd == fs::duetfs::kMaxFileBytes, "DuetFS file ceiling must match the fd size mirror");
+
+// Linux generic_write_check_limits against a backend's largest file end
+// `max_end`: a write starting at or past it is EFBIG (returns false); one
+// crossing it is shortened to end there (a short write). Checking `offset`
+// first keeps `max_end - offset` from wrapping for an offset past the limit
+// (which used to reach the backends narrowed to u32, i.e. write at offset -
+// 4 GiB).
+bool LinuxRegularWriteClamp(u64 offset, u64* len, u64 max_end)
+{
+    if (offset > max_end)
+        return false;
+    if (*len > max_end - offset)
+    {
+        if (offset == max_end)
+            return false;
+        *len = max_end - offset;
+    }
+    return true;
+}
+
+// `force_append` (pwritev2 RWF_APPEND): write at the live end of file whatever
+// `position` / O_APPEND say; the cursor still moves only when !positioned.
 i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* acquired, u64 user_buf, u64 len,
-                         bool positioned, u64 position, const void* kernel_src = nullptr)
+                         bool positioned, u64 position, const void* kernel_src = nullptr, bool force_append = false)
 {
     // Canary is descriptor-local and immutable for the lifetime of this exact
     // receipt, so trip the wall before taking the sleepable OFD I/O guard.
@@ -326,6 +398,26 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
     if (len == 0)
         return FinishRegularIo(&guard, acquired, 0);
 
+    // Copy the bytes in before the size probe: an append holds the append
+    // section from the probe to the size commit, never across a user fault.
+    u64 to_copy = len;
+    if (to_copy > kLinuxIoMax)
+        to_copy = kLinuxIoMax;
+    u8 kbuf[kLinuxIoMax];
+    if (kernel_src != nullptr)
+    {
+        const auto* src = static_cast<const u8*>(kernel_src);
+        for (u64 i = 0; i < to_copy; ++i)
+            kbuf[i] = src[i];
+    }
+    else if (!mm::CopyFromUser(kbuf, reinterpret_cast<const void*>(user_buf), to_copy))
+    {
+        return FinishRegularIo(&guard, acquired, kEFAULT);
+    }
+
+    const bool append = force_append || (!positioned && (status_flags & kOAppend) != 0);
+    const LinuxAppendSection append_section(append);
+
     u64 size = snapshot.size;
     if (snapshot.vfs_backing == core::Process::kLinuxFdBackingRamVol)
     {
@@ -333,6 +425,14 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         bool is_dir = false;
         bool sealed = false;
         if (fs::RamVolStat(snapshot.path, &live_size, &is_dir, &sealed))
+            size = live_size;
+    }
+    else if (append && snapshot.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
+    {
+        // Only an append needs the live end (a path lookup; a positioned
+        // DuetFS write addresses the node directly and keeps the mirror).
+        u64 live_size = size;
+        if (LinuxDuetFsLiveSize(process, snapshot, &live_size))
             size = live_size;
     }
     // FAT32: name the file by its directory slot + slot generation, never by
@@ -349,44 +449,29 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         size = fat_live.size_bytes;
     }
     u64 offset = position;
-    if (!positioned)
-    {
-        if (!core::LinuxFdIoGuardGetOffset(&guard, &offset))
-            return FinishRegularIo(&guard, acquired, kEBADF);
-        if ((status_flags & kOAppend) != 0)
-            offset = size;
-    }
+    if (!positioned && !core::LinuxFdIoGuardGetOffset(&guard, &offset))
+        return FinishRegularIo(&guard, acquired, kEBADF);
+    if (append)
+        offset = size;
     if (snapshot.vfs_backing == core::Process::kLinuxFdBackingFat32 && offset > size)
         return FinishRegularIo(&guard, acquired, kEINVAL);
 
-    u64 to_copy = len;
-    if (to_copy > kLinuxIoMax)
-        to_copy = kLinuxIoMax;
-    constexpr u64 kFat32MaxFileSize = static_cast<u64>(~u32(0));
-    if (to_copy > kFat32MaxFileSize - offset)
+    if (!LinuxRegularWriteClamp(offset, &to_copy, kLinuxMaxFileEnd))
         return FinishRegularIo(&guard, acquired, kEFBIG);
-
-    u8 kbuf[kLinuxIoMax];
-    if (kernel_src != nullptr)
-    {
-        const auto* src = static_cast<const u8*>(kernel_src);
-        for (u64 i = 0; i < to_copy; ++i)
-            kbuf[i] = src[i];
-    }
-    else if (!mm::CopyFromUser(kbuf, reinterpret_cast<const void*>(user_buf), to_copy))
-    {
-        return FinishRegularIo(&guard, acquired, kEFAULT);
-    }
 
     if (snapshot.vfs_backing == core::Process::kLinuxFdBackingRamVol)
     {
         if (fs::routing::IsKernelPrivateRamVolPath(snapshot.path))
             return FinishRegularIo(&guard, acquired, kEACCES);
-        const i64 rc = fs::RamVolWrite(snapshot.path, offset, kbuf, to_copy);
+        u64 ram_node = 0;
+        const i64 rc = fs::RamVolWrite(snapshot.path, offset, kbuf, to_copy, &ram_node);
         if (rc < 0)
             return FinishRegularIo(&guard, acquired, kEIO);
         const u64 written = static_cast<u64>(rc);
-        LinuxPageCacheNoteWrite(snapshot, offset, kbuf, written); // keep file mmaps coherent
+        // Keep file mmaps coherent, by the node the write reached (a path
+        // lookup now could already name another file).
+        fs::PageCacheNoteBackingWrite(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0),
+                                      snapshot.path, offset, kbuf, written);
         const u64 final_end = offset + written;
         core::LinuxFdRegularMetadataCommit commit{};
         commit.update_size = final_end > size;
@@ -414,9 +499,17 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         // A retired node id may belong to another file now: never write it.
         if (fs::duetfs::DuetFsNodeGeneration(snapshot.vfs_volume, snapshot.first_cluster) != snapshot.vfs_generation)
             return FinishRegularIo(&guard, acquired, kEIO);
+        // LinuxRegularWriteClamp above already bounds offset + to_copy by
+        // kMaxFileBytes (the u32 on-disk size), and to_copy <= kLinuxIoMax
+        // is within one FFI transfer, so the narrowing below is exact.
+        static_assert(kLinuxIoMax <= fs::duetfs::kMaxIoBytes, "one Linux write must fit one DuetFS transfer");
         usize duet_written = 0;
         const u32 st = fs::duetfs::duetfs_write_at(&dev, snapshot.first_cluster, static_cast<u32>(offset), kbuf,
                                                    static_cast<usize>(to_copy), &duet_written);
+        if (st == fs::duetfs::kStatusNoSpaceExtents)
+            return FinishRegularIo(&guard, acquired, kEFBIG); // the file cannot grow further
+        if (st == fs::duetfs::kStatusNoSpaceData)
+            return FinishRegularIo(&guard, acquired, kENOSPC);
         if (st != fs::duetfs::kStatusOk)
             return FinishRegularIo(&guard, acquired, kEIO);
         const u64 written = static_cast<u64>(duet_written);
@@ -580,7 +673,10 @@ i64 ReadMemfdAcquired(core::LinuxFdAcquired* acquired, u64 user_buf, u64 len, bo
     return FinishRegularIo(&guard, acquired, got);
 }
 
-i64 WriteMemfdAcquired(core::LinuxFdAcquired* acquired, u64 user_buf, u64 len, bool positioned, u64 position)
+// `kernel_src`, when set, supplies the bytes from a kernel buffer of at least
+// min(len, kLinuxIoMax) bytes (writev's gathered unit) instead of `user_buf`.
+i64 WriteMemfdAcquired(core::LinuxFdAcquired* acquired, u64 user_buf, u64 len, bool positioned, u64 position,
+                       bool force_append = false, const void* kernel_src = nullptr)
 {
     core::LinuxFdIoGuard guard{};
     if (!core::LinuxFdIoGuardEnter(acquired, &guard))
@@ -593,19 +689,25 @@ i64 WriteMemfdAcquired(core::LinuxFdAcquired* acquired, u64 user_buf, u64 len, b
     u32 status_flags = 0;
     if (!core::LinuxFdIoGuardGetStatusFlags(&guard, &status_flags))
         return FinishRegularIo(&guard, acquired, kEBADF);
-    u64 offset = position;
-    if (!positioned)
-    {
-        if (!core::LinuxFdIoGuardGetOffset(&guard, &offset))
-            return FinishRegularIo(&guard, acquired, kEBADF);
-        if ((status_flags & kOAppend) != 0)
-            offset = MemfdSize(acquired->snapshot.first_cluster);
-    }
     const u64 to_copy = (len > kLinuxIoMax) ? kLinuxIoMax : len;
     u8 kbuf[kLinuxIoMax];
-    if (!mm::CopyFromUser(kbuf, reinterpret_cast<const void*>(user_buf), to_copy))
-        return FinishRegularIo(&guard, acquired, kEFAULT);
-    const i64 wrote = MemfdWrite(acquired->snapshot.first_cluster, offset, kbuf, to_copy);
+    const void* src = kernel_src;
+    if (src == nullptr)
+    {
+        if (!mm::CopyFromUser(kbuf, reinterpret_cast<const void*>(user_buf), to_copy))
+            return FinishRegularIo(&guard, acquired, kEFAULT);
+        src = kbuf;
+    }
+    // A memfd is shared across processes (fd passing, fork): appends through
+    // separate descriptions are serialised like regular-file appends (B19).
+    const bool append = force_append || (!positioned && (status_flags & kOAppend) != 0);
+    const LinuxAppendSection append_section(append);
+    u64 offset = position;
+    if (!positioned && !core::LinuxFdIoGuardGetOffset(&guard, &offset))
+        return FinishRegularIo(&guard, acquired, kEBADF);
+    if (append)
+        offset = MemfdSize(acquired->snapshot.first_cluster);
+    const i64 wrote = MemfdWrite(acquired->snapshot.first_cluster, offset, src, to_copy);
     if (wrote < 0)
         return FinishRegularIo(&guard, acquired, wrote);
     if (!positioned && !core::LinuxFdIoGuardSetOffset(&guard, offset + static_cast<u64>(wrote)))
@@ -615,9 +717,84 @@ i64 WriteMemfdAcquired(core::LinuxFdAcquired* acquired, u64 user_buf, u64 len, b
 
 } // namespace
 
+// Gate for every Linux path that writes guest bytes to COM1 (reserved-tty
+// fd 1/2, sendfile to fd 1/2, /dev/tty in syscall_file.cpp). COM1 is the
+// kernel log and audit channel, so this is the same policy as native
+// SYS_WRITE (kernel/syscall/syscall.cpp DoWrite): kCapSerialConsole is
+// required, and a denial is counted toward the sandbox-denial threshold and
+// logged at the shared rate limit. Without it a sandboxed ELF could forge
+// kernel log lines or flood the serial port. Declared in linux_tty_gate.h.
+bool LinuxTtySerialWriteAllowed(const core::Process* p)
+{
+    if (p != nullptr && core::ProcessHasCap(p, core::kCapSerialConsole))
+        return true;
+    const u64 denial_index = core::RecordSandboxDenial(core::kCapSerialConsole);
+    if (p != nullptr && core::ShouldLogDenial(denial_index))
+    {
+        arch::SerialWrite("[linux] denied tty-write pid=");
+        arch::SerialWriteHex(p->pid);
+        arch::SerialWrite(" cap=");
+        arch::SerialWrite(core::CapName(core::kCapSerialConsole));
+        arch::SerialWrite(" denial_idx=");
+        arch::SerialWriteHex(denial_index);
+        arch::SerialWrite("\n");
+    }
+    return false;
+}
+
+namespace
+{
+
+// Socket fd data path gate (read / write and everything that funnels through
+// them: readv / writev / io_uring READ / WRITE). The native ABI checks kCapNet
+// on every SYS_SOCKET_OP, send and recv included, and the Linux dispatcher
+// checks it on every socket-family syscall number. Without this check a
+// socket fd obtained while the cap was held (or passed in over SCM_RIGHTS)
+// kept moving data after the cap was gone. Thread affinity: the calling
+// task's own syscall path; reads the caller's live cap snapshot, no lock.
+bool LinuxSocketFdIoAllowed(const core::Process* p)
+{
+    if (p != nullptr && core::ProcessHasCap(p, core::kCapNet))
+        return true;
+    const u64 denial_index = core::RecordSandboxDenial(core::kCapNet);
+    if (p != nullptr && core::ShouldLogDenial(denial_index))
+    {
+        arch::SerialWrite("[linux] denied socket-fd-io pid=");
+        arch::SerialWriteHex(p->pid);
+        arch::SerialWrite(" cap=Net denial_idx=");
+        arch::SerialWriteHex(denial_index);
+        arch::SerialWrite("\n");
+    }
+    return false;
+}
+
+// Reserved-tty (state 1) stdout/stderr write: copy up to kLinuxIoMax
+// bytes from the user buffer and emit them on COM1, behind the serial
+// console cap gate. The caller has already rejected fd 0.
+i64 LinuxTtyWriteToSerial(core::Process* p, u64 user_buf, u64 len)
+{
+    if (!LinuxTtySerialWriteAllowed(p))
+        return kEACCES;
+    const u64 to_copy = (len > kLinuxIoMax) ? kLinuxIoMax : len;
+    if (to_copy == 0)
+        return 0;
+    u8 kbuf[kLinuxIoMax];
+    if (!mm::CopyFromUser(kbuf, reinterpret_cast<const void*>(user_buf), to_copy))
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/io",
+                     "write(stdout/stderr): CopyFromUser failed -> EFAULT; user_buf", user_buf);
+        return kEFAULT;
+    }
+    arch::SerialWriteN(reinterpret_cast<const char*>(kbuf), to_copy);
+    return static_cast<i64>(to_copy);
+}
+
+} // namespace
+
 // Linux: write(fd, buf, count).
-//   fd 0/1/2 start in state 1 (reserved-tty): fd 1/2 write to COM1, fd 0
-//   returns -EBADF. When redirected (dup2/dup3 or spawn-time stdio pipe
+//   fd 0/1/2 start in state 1 (reserved-tty): fd 1/2 write to COM1 (only
+//   with kCapSerialConsole, else -EACCES), fd 0 returns -EBADF. When
+//   redirected (dup2/dup3 or spawn-time stdio pipe
 //   attachment), the slot holds a non-TTY kind (e.g. state 4 = PipeWrite)
 //   and dispatches through the normal fd table below.
 i64 DoWrite(u64 fd, u64 user_buf, u64 len)
@@ -657,37 +834,25 @@ i64 DoWrite(u64 fd, u64 user_buf, u64 len)
             KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/io", "write: tty stdin -> EBADF; fd", fd);
             return kEBADF;
         }
-        const u64 to_copy = (len > kLinuxIoMax) ? kLinuxIoMax : len;
-        if (to_copy == 0)
-            return 0;
-        u8 kbuf[kLinuxIoMax];
-        if (!mm::CopyFromUser(kbuf, reinterpret_cast<const void*>(user_buf), to_copy))
-        {
-            KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/io",
-                         "write(stdout/stderr): CopyFromUser failed -> EFAULT; user_buf", user_buf);
-            return kEFAULT;
-        }
-        arch::SerialWriteN(reinterpret_cast<const char*>(kbuf), to_copy);
-        return static_cast<i64>(to_copy);
+        return LinuxTtyWriteToSerial(p, user_buf, len);
     }
     // Pipe-write end → dispatch to kernel pipe pool.
     if (state == 4)
     {
         // O_NONBLOCK (pipe2 flag or F_SETFL): -EAGAIN instead of blocking
-        // when the ring is full and readers remain. Ready also covers
-        // "no readers" so the write below reports EPIPE without waiting.
+        // when the ring is full and readers remain; no readers is still EPIPE.
+        // PipeTryWrite decides under the pool lock: a readiness probe followed
+        // by the blocking PipeWrite let a competing writer fill the ring in
+        // the gap and park this O_NONBLOCK caller.
         bool nonblocking = false;
         if (!SnapshotAcquiredNonblocking(acquired, &nonblocking))
         {
             core::LinuxFdAcquiredRelease(&acquired);
             return kEBADF;
         }
-        if (nonblocking && len != 0 && !::duetos::ipc::PipeWriteReady(acquired.snapshot.first_cluster))
-        {
-            core::LinuxFdAcquiredRelease(&acquired);
-            return kEAGAIN;
-        }
-        const i64 result = ::duetos::ipc::PipeWrite(acquired.snapshot.first_cluster, user_buf, len);
+        const u32 pipe_idx = acquired.snapshot.first_cluster;
+        const i64 result = nonblocking ? ::duetos::ipc::PipeTryWrite(pipe_idx, user_buf, len)
+                                       : ::duetos::ipc::PipeWrite(pipe_idx, user_buf, len);
         core::LinuxFdAcquiredRelease(&acquired);
         if (result > 0)
             LinuxPollEventWake();
@@ -702,9 +867,14 @@ i64 DoWrite(u64 fd, u64 user_buf, u64 len)
             LinuxPollEventWake();
         return result;
     }
-    // Socket → dispatch to socket layer.
+    // Socket → dispatch to socket layer, behind the kCapNet gate.
     if (state == 6)
     {
+        if (!LinuxSocketFdIoAllowed(p))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEACCES;
+        }
         bool nonblocking = false;
         if (!SnapshotAcquiredNonblocking(acquired, &nonblocking))
         {
@@ -776,19 +946,17 @@ i64 DoRead(u64 fd, u64 user_buf, u64 len)
     if (state == 3)
     {
         // O_NONBLOCK: -EAGAIN instead of blocking when the ring is empty
-        // and writers remain. Ready also covers "no writers" (EOF -> 0).
+        // and writers remain; no writers is still EOF (0). PipeTryRead
+        // decides under the pool lock (see the DoWrite pipe arm).
         bool nonblocking = false;
         if (!SnapshotAcquiredNonblocking(acquired, &nonblocking))
         {
             core::LinuxFdAcquiredRelease(&acquired);
             return kEBADF;
         }
-        if (nonblocking && len != 0 && !::duetos::ipc::PipeReadReady(acquired.snapshot.first_cluster))
-        {
-            core::LinuxFdAcquiredRelease(&acquired);
-            return kEAGAIN;
-        }
-        const i64 result = ::duetos::ipc::PipeRead(acquired.snapshot.first_cluster, user_buf, len);
+        const u32 pipe_idx = acquired.snapshot.first_cluster;
+        const i64 result = nonblocking ? ::duetos::ipc::PipeTryRead(pipe_idx, user_buf, len)
+                                       : ::duetos::ipc::PipeRead(pipe_idx, user_buf, len);
         core::LinuxFdAcquiredRelease(&acquired);
         if (result > 0)
             LinuxPollEventWake();
@@ -803,9 +971,14 @@ i64 DoRead(u64 fd, u64 user_buf, u64 len)
             LinuxPollEventWake();
         return result;
     }
-    // Socket → dispatch to socket layer.
+    // Socket → dispatch to socket layer, behind the kCapNet gate.
     if (state == 6)
     {
+        if (!LinuxSocketFdIoAllowed(p))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEACCES;
+        }
         bool nonblocking = false;
         if (!SnapshotAcquiredNonblocking(acquired, &nonblocking))
         {
@@ -911,11 +1084,119 @@ i64 DoRead(u64 fd, u64 user_buf, u64 len)
     return ReadRegularAcquired(p, static_cast<u32>(fd), &acquired, user_buf, len, false, 0);
 }
 
-// Linux: writev(fd, iov, iovcnt). Each iovec is two u64s: base
-// pointer + length. We call DoWrite on each in order, totaling
-// the byte count. Short writes (DoWrite returning less than
-// requested) stop the scatter early — same semantics as the
-// kernel's real writev.
+namespace
+{
+
+// True for the fd kinds writev gathers (WriteIovecRegular): a memfd, and a
+// file on a real backend (RamVol, ramfs, FAT32, DuetFS, ext4, NTFS, exFAT;
+// /proc refuses writes either way). /dev devices and ptys are streams; a
+// cgroup control file takes one command per write (kCgroupFsMaxWriteLen), so
+// a gathered unit longer than that would be refused where element-by-element
+// writes succeed.
+bool WritevGathers(const core::Process::LinuxFd& snap)
+{
+    if (snap.state == 14)
+        return true;
+    return snap.state == 2 && snap.vfs_backing != core::Process::kLinuxFdBackingVirtualDev &&
+           snap.vfs_backing != core::Process::kLinuxFdBackingDevPts &&
+           snap.vfs_backing != core::Process::kLinuxFdBackingCgroup;
+}
+
+// A user iovec written to a file (WritevGathers): the vector is gathered into
+// one kernel buffer per kLinuxIoMax unit, and each unit goes through ONE
+// WriteRegularAcquired / WriteMemfdAcquired call -- one OFD guard hold and,
+// for an append, one append section. A record of up to kLinuxIoMax bytes
+// spread over several elements therefore lands contiguously, never
+// interleaved with another writer's (triage U18; Linux writes a whole writev
+// under one f_pos lock).
+// GAP: a vector longer than kLinuxIoMax is committed in kLinuxIoMax units,
+// each atomic on its own (the regular-file transfer unit of this ABI layer)
+// — revisit with a multi-unit WriteRegularAcquired.
+// `*not_regular` is set, with nothing written, when the fd is not a gathered
+// kind at the first unit; the caller then takes its per-element path. A fd
+// replaced mid-call ends the call short. `position` is used only when
+// `positioned`. Returns bytes written, or a negative errno when none were.
+i64 WriteIovecRegular(core::Process* process, u32 fd, u64 user_iov, u64 iovcnt, bool positioned, u64 position,
+                      bool force_append, bool* not_regular)
+{
+    struct IovEntry
+    {
+        u64 base;
+        u64 len;
+    };
+    *not_regular = false;
+    u64 next = 0;     // next iovec element to read
+    IovEntry cur{};   // element being gathered from
+    u64 consumed = 0; // bytes of `cur` already gathered
+    i64 total = 0;
+    u8 gather[kLinuxIoMax];
+    for (;;)
+    {
+        core::LinuxFdAcquired acquired{};
+        if (!core::LinuxFdAcquire(process, fd, 0, &acquired))
+            return (total > 0) ? total : kEBADF;
+        if (!WritevGathers(acquired.snapshot))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            *not_regular = (total == 0);
+            return total;
+        }
+
+        u64 gathered = 0;
+        bool fault = false;
+        while (gathered < kLinuxIoMax)
+        {
+            if (consumed == cur.len)
+            {
+                if (next == iovcnt)
+                    break;
+                if (!mm::CopyFromUser(&cur, reinterpret_cast<const void*>(user_iov + next * sizeof(IovEntry)),
+                                      sizeof(cur)))
+                {
+                    fault = true;
+                    break;
+                }
+                ++next;
+                consumed = 0;
+                continue;
+            }
+            u64 take = cur.len - consumed;
+            if (take > kLinuxIoMax - gathered)
+                take = kLinuxIoMax - gathered;
+            if (!mm::CopyFromUser(gather + gathered, reinterpret_cast<const void*>(cur.base + consumed), take))
+            {
+                fault = true;
+                break;
+            }
+            gathered += take;
+            consumed += take;
+        }
+        if (gathered == 0)
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            if (total > 0)
+                return total;
+            return fault ? kEFAULT : 0;
+        }
+
+        const u64 unit_position = position + static_cast<u64>(total);
+        const i64 n = (acquired.snapshot.state == 14)
+                          ? WriteMemfdAcquired(&acquired, 0, gathered, positioned, unit_position, force_append, gather)
+                          : WriteRegularAcquired(process, fd, &acquired, 0, gathered, positioned, unit_position, gather,
+                                                 force_append);
+        if (n < 0)
+            return (total > 0) ? total : n;
+        total += n;
+        if (static_cast<u64>(n) < gathered || fault)
+            return total;
+    }
+}
+
+} // namespace
+
+// Linux: writev(fd, iov, iovcnt). Each iovec is two u64s: base pointer +
+// length. Returns the bytes written in order; a short write stops the vector
+// early, as on Linux.
 i64 DoWritev(u64 fd, u64 user_iov, u64 iovcnt)
 {
     if (iovcnt == 0)
@@ -924,6 +1205,17 @@ i64 DoWritev(u64 fd, u64 user_iov, u64 iovcnt)
         return kEINVAL; // sanity cap
     if (user_iov > (~u64(0) - iovcnt * 16))
         return kEFAULT;
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr || fd >= 16)
+        return kEBADF;
+    // A file or memfd takes the gathered path (one guard per unit, U18);
+    // pipes, sockets, ttys, /dev devices and cgroup files go element by
+    // element through DoWrite, a short write stopping the scatter early.
+    bool not_regular = false;
+    const i64 regular = WriteIovecRegular(p, static_cast<u32>(util::MaskedIndex(fd, 16)), user_iov, iovcnt, false, 0,
+                                          false, &not_regular);
+    if (!not_regular)
+        return regular;
     i64 total = 0;
     for (u64 i = 0; i < iovcnt; ++i)
     {
@@ -1058,6 +1350,23 @@ i64 DoLseek(u64 fd, i64 offset, u64 whence)
             bool sealed = false;
             (void)fs::RamVolStat(snapshot.path, &live_size, &is_dir, &sealed);
             base = live_size;
+        }
+        else if (snapshot.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
+        {
+            // The live end, not this description's size mirror (stale once
+            // another description resized the file).
+            base = snapshot.size;
+            u64 live_size = 0;
+            if (LinuxDuetFsLiveSize(p, snapshot, &live_size))
+                base = live_size;
+        }
+        else if (snapshot.vfs_backing == core::Process::kLinuxFdBackingFat32 && snapshot.vfs_object != 0)
+        {
+            fs::fat32::DirEntry live{};
+            base = fs::Fat32LiveEntryFor(fs::fat32::Fat32Volume(snapshot.vfs_volume), snapshot.path,
+                                         snapshot.vfs_object, snapshot.vfs_generation, &live)
+                       ? live.size_bytes
+                       : snapshot.size;
         }
         else
         {
@@ -1233,21 +1542,141 @@ i64 DoIoctl(u64 fd, u64 cmd, u64 arg)
     }
 }
 
-// Linux: fsync(fd) / fdatasync(fd). v0 FAT32 writes are
-// synchronous (no page cache, every write hits the block device
-// before returning), so flushing is a no-op. Validate the fd —
-// Linux returns -EBADF for bogus fds even when the operation
-// would otherwise succeed.
-i64 DoFsync(u64 fd)
+// Linux: fsync(fd) / fdatasync(fd). Writes reach the block device before
+// returning, so durability is the device cache flush (LinuxFsyncAcquired);
+// fdatasync is the same flush (there is no separate metadata write-back).
+namespace
+{
+
+// Flush FAT32 volume `volume_index`: 0, or EIO when the flush failed. A
+// device without a flush command (Fat32SyncStatus NoBarrier) is not an error.
+i64 LinuxFlushFat32Volume(u32 volume_index)
+{
+    const auto* volume = fs::fat32::Fat32Volume(volume_index);
+    const bool ok = volume != nullptr && fs::fat32::Fat32SyncStatus(volume) != fs::fat32::Fat32SyncResult::Failed;
+    return ok ? 0 : kEIO;
+}
+
+// Flush the block device under the DuetFS volume `block_handle`. The boot
+// volume is the RAM image in .bss: nothing to flush. A device without a flush
+// command (kBlockFlushUnsupported, a positive value) is not an error.
+i64 LinuxFlushDuetFsVolume(u32 block_handle)
+{
+    if (block_handle == fs::duetfs::kBootHandleSentinel)
+        return 0;
+    return (drivers::storage::BlockDeviceFlush(block_handle) >= 0) ? 0 : kEIO;
+}
+
+// fsync on a directory fd. Create / rename / unlink metadata sits in the same
+// device cache as file data on FAT32 and DuetFS, so the durable-rename
+// pattern (write tmp, fsync, rename, fsync(dirfd)) needs this flush. A
+// directory fd records only its path, so the volume is found by mapping that
+// path in the caller's namespace. RamVol and ramfs hold nothing volatile;
+// ext4 / NTFS / exFAT and read-only mounts are never written here; SMB2 / NFS
+// keep no local write cache: 0 for all of them.
+// GAP: a directory renamed or removed while open is judged by what its path
+// names now (another volume is flushed, nothing mapped returns 0) — revisit
+// when a directory fd records its volume.
+i64 LinuxFsyncDirectory(const core::Process* process, const core::Process::LinuxFd& snap)
+{
+    fs::VfsBackendTarget mapped{};
+    if (!fs::VfsMapPathForProcess(process, snap.path, sizeof(snap.path), &mapped) || mapped.read_only)
+        return 0;
+    if (mapped.backend == fs::VfsBackend::Fat32)
+        return LinuxFlushFat32Volume(mapped.handle);
+    if (mapped.backend == fs::VfsBackend::DuetFs)
+        return LinuxFlushDuetFsVolume(mapped.handle);
+    return 0;
+}
+
+// Make what reached a Linux fd's file durable: fsync / fdatasync,
+// sync_file_range and pwritev2 RWF_[D]SYNC (triage U3). The backends write
+// through to their block device (no file-level writeback cache), so
+// durability is the device flush: FAT32 through Fat32SyncStatus, DuetFS by
+// the block handle the fd records, a directory through its mapped volume
+// (LinuxFsyncDirectory). RamVol, the embedded ramfs and a memfd hold nothing
+// volatile: 0 (Linux noop_fsync). ext4, NTFS and exFAT are read-only through
+// this ABI (the Linux open path refuses write access with EROFS), so a fd
+// there cannot have written anything: 0, no flush. A tty, pipe, eventfd,
+// socket, or a virtual /dev, /proc or cgroup file has no fsync: EINVAL, as on
+// Linux.
+// Only a caller holding kCapFsWrite flushes. Every Linux file write is gated
+// on it (WriteRegularAcquired), so without it there is nothing of the
+// caller's in the device cache, and a sandboxed ELF must not be able to issue
+// device flushes in a loop that a native process cannot. It gets 0.
+// GAP: dirty MAP_SHARED pages reach the backend at msync / munmap (the PTE
+// dirty scan), not here — revisit with write-protect dirty tracking.
+// Consumes `acquired`. Task context (the flush sleeps); no lock held.
+i64 LinuxFsyncAcquired(const core::Process* process, core::LinuxFdAcquired* acquired)
+{
+    const core::Process::LinuxFd& snap = acquired->snapshot;
+    enum class Kind
+    {
+        NoFsync,
+        NothingVolatile,
+        Fat32,
+        DuetFs,
+        Directory,
+    };
+    Kind kind = Kind::NoFsync;
+    if (snap.state == 14)
+        kind = Kind::NothingVolatile;
+    else if (snap.state == 11)
+        kind = Kind::Directory;
+    else if (snap.state == 2)
+    {
+        switch (snap.vfs_backing)
+        {
+        case core::Process::kLinuxFdBackingRamVol:
+        case core::Process::kLinuxFdBackingRamfs:
+        case core::Process::kLinuxFdBackingExt4:
+        case core::Process::kLinuxFdBackingNtfs:
+        case core::Process::kLinuxFdBackingExfat:
+            kind = Kind::NothingVolatile;
+            break;
+        case core::Process::kLinuxFdBackingFat32:
+            kind = Kind::Fat32;
+            break;
+        case core::Process::kLinuxFdBackingDuetFs:
+            kind = Kind::DuetFs;
+            break;
+        default: // VirtualDev, VirtualProc, DevPts, Cgroup
+            kind = Kind::NoFsync;
+            break;
+        }
+    }
+    i64 rc = 0;
+    if (kind == Kind::NoFsync)
+        rc = kEINVAL;
+    else if (kind == Kind::NothingVolatile || !core::ProcessHasCap(process, core::kCapFsWrite))
+        rc = 0;
+    else if (kind == Kind::Fat32)
+        rc = LinuxFlushFat32Volume(snap.vfs_volume);
+    else if (kind == Kind::DuetFs)
+        rc = LinuxFlushDuetFsVolume(snap.vfs_volume);
+    else
+        rc = LinuxFsyncDirectory(process, snap);
+    core::LinuxFdAcquiredRelease(acquired);
+    return rc;
+}
+
+i64 LinuxFsyncFd(u64 fd)
 {
     core::Process* p = core::CurrentProcess();
     if (p == nullptr || fd >= 16)
         return kEBADF;
+    fd = util::MaskedIndex(fd, 16);
     core::LinuxFdAcquired acquired{};
     if (!core::LinuxFdAcquire(p, static_cast<u32>(fd), 0, &acquired))
         return kEBADF;
-    core::LinuxFdAcquiredRelease(&acquired);
-    return 0;
+    return LinuxFsyncAcquired(p, &acquired);
+}
+
+} // namespace
+
+i64 DoFsync(u64 fd)
+{
+    return LinuxFsyncFd(fd);
 }
 i64 DoFdatasync(u64 fd)
 {
@@ -1437,21 +1866,66 @@ i64 SendfileReadRegular(core::Process* process, u64 fd, u8* kernel_dst, u64 len,
                                kernel_dst);
 }
 
+// True when sendfile's writes to `fd` go to COM1: fd 1/2 still the reserved
+// tty (state 1) slot, or any fd open on /dev/tty (state 2, VirtualDev
+// subkind 5, written through LinuxWriteVirtualFile). A redirected fd 1/2
+// (dup2 / spawn-time stdio pipe) is not.
+bool SendfileOutIsReservedTty(core::Process* process, u64 fd)
+{
+    if (fd >= 16)
+        return false;
+    const u64 masked_fd = util::MaskedIndex(fd, 16);
+    core::LinuxFdAcquired acquired{};
+    if (!core::LinuxFdAcquire(process, static_cast<u32>(masked_fd), 0, &acquired))
+        return false;
+    const core::Process::LinuxFd& snap = acquired.snapshot;
+    const bool reserved_tty = snap.state == 1 && (masked_fd == 1 || masked_fd == 2);
+    const bool dev_tty =
+        snap.state == 2 && snap.vfs_backing == core::Process::kLinuxFdBackingVirtualDev && snap.vfs_subkind == kDevTty;
+    core::LinuxFdAcquiredRelease(&acquired);
+    return reserved_tty || dev_tty;
+}
+
+// Write one sendfile chunk to `fd` according to what the fd actually is, the
+// same dispatch DoWrite uses: the reserved tty (fd 1/2 only, behind the
+// serial-console gate), a pipe write end, or a regular file. A redirected
+// stdout therefore receives the bytes instead of COM1.
 i64 SendfileWriteChunk(core::Process* process, u64 fd, const u8* kernel_src, u64 len)
 {
-    if (fd == 1 || fd == 2)
-    {
-        const u64 to_copy = (len > kLinuxIoMax) ? kLinuxIoMax : len;
-        if (to_copy > 0)
-            arch::SerialWriteN(reinterpret_cast<const char*>(kernel_src), to_copy);
-        return static_cast<i64>(to_copy);
-    }
-    if (fd == 0 || fd >= 16)
+    if (fd >= 16)
         return kEBADF;
     const u64 masked_fd = util::MaskedIndex(fd, 16);
     core::LinuxFdAcquired acquired{};
     if (!core::LinuxFdAcquire(process, static_cast<u32>(masked_fd), 0, &acquired))
         return kEBADF;
+    if (acquired.snapshot.state == 1)
+    {
+        core::LinuxFdAcquiredRelease(&acquired);
+        if (masked_fd != 1 && masked_fd != 2)
+            return kEBADF;
+        if (!LinuxTtySerialWriteAllowed(process))
+            return kEACCES;
+        const u64 to_copy = (len > kLinuxIoMax) ? kLinuxIoMax : len;
+        if (to_copy > 0)
+            arch::SerialWriteN(reinterpret_cast<const char*>(kernel_src), to_copy);
+        return static_cast<i64>(to_copy);
+    }
+    if (acquired.snapshot.state == 4)
+    {
+        bool nonblocking = false;
+        if (!SnapshotAcquiredNonblocking(acquired, &nonblocking))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEBADF;
+        }
+        const u32 pipe_idx = acquired.snapshot.first_cluster;
+        const i64 result = nonblocking ? ::duetos::ipc::PipeTryWriteKernel(pipe_idx, kernel_src, len)
+                                       : ::duetos::ipc::PipeWriteKernel(pipe_idx, kernel_src, len);
+        core::LinuxFdAcquiredRelease(&acquired);
+        if (result > 0)
+            LinuxPollEventWake();
+        return result;
+    }
     if (acquired.snapshot.state == 11)
     {
         core::LinuxFdAcquiredRelease(&acquired);
@@ -1475,19 +1949,93 @@ i64 DoPwritev(u64 fd, u64 user_iov, u64 iovcnt, i64 offset)
 {
     return PwritevLoop(fd, user_iov, iovcnt, offset);
 }
-// preadv2 / pwritev2: same as preadv / pwritev plus a `flags`
-// argument (RWF_HIPRI / RWF_DSYNC / RWF_SYNC / RWF_NOWAIT /
-// RWF_APPEND). v0 accepts them silently — the underlying
-// handlers don't observe per-call sync semantics.
+namespace
+{
+
+// preadv2 / pwritev2 RWF_* flags (include/uapi/linux/fs.h).
+constexpr u64 kRwfHipri = 0x01; // polled-I/O hint: no polled queues here, a no-op (as on Linux without one)
+constexpr u64 kRwfDsync = 0x02;
+constexpr u64 kRwfSync = 0x04;
+constexpr u64 kRwfAppend = 0x10;
+// Everything else is EOPNOTSUPP, Linux's answer for a flag the file or kernel
+// does not support: RWF_NOWAIT (0x08; no backend here can promise not to
+// block, Linux needs FMODE_NOWAIT), RWF_NOAPPEND (0x20), RWF_ATOMIC (0x40),
+// RWF_DONTCACHE (0x80) and unknown bits.
+constexpr u64 kRwfAccepted = kRwfHipri | kRwfDsync | kRwfSync | kRwfAppend;
+
+// pwritev2 RWF_APPEND: every byte goes to the live end of file, whatever the
+// offset; the cursor moves only for offset -1 (`use_cursor`). A file or memfd
+// takes the gathered path (one append section per unit). A pipe, socket, tty
+// or device has no end of file: with the cursor the flag changes nothing
+// there (as on Linux), with an explicit offset it is pwritev (ESPIPE for a
+// stream).
+i64 PwritevAppend(u64 fd, u64 user_iov, u64 iovcnt, bool use_cursor)
+{
+    if (iovcnt == 0)
+        return 0;
+    if (iovcnt > kIovMax)
+        return kEINVAL;
+    if (user_iov > (~u64(0) - iovcnt * sizeof(UserIovec)))
+        return kEFAULT;
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr || fd >= 16)
+        return kEBADF;
+    const u32 masked_fd = static_cast<u32>(util::MaskedIndex(fd, 16));
+    bool not_regular = false;
+    const i64 regular = WriteIovecRegular(p, masked_fd, user_iov, iovcnt, !use_cursor, 0, true, &not_regular);
+    if (!not_regular)
+        return regular;
+
+    core::LinuxFdAcquired probe{};
+    if (!core::LinuxFdAcquire(p, masked_fd, 0, &probe))
+        return kEBADF;
+    const u8 state = probe.snapshot.state;
+    core::LinuxFdAcquiredRelease(&probe);
+    if (state == 11)
+        return kEISDIR;
+    if (use_cursor)
+        return DoWritev(fd, user_iov, iovcnt);
+    // A /dev device, pty or cgroup file at an explicit offset: what pwritev
+    // does with it (a device has no end of file to append at).
+    return (state == 2) ? PwritevLoop(fd, user_iov, iovcnt, 0) : kESPIPE;
+}
+
+} // namespace
+
+// preadv2 / pwritev2: preadv / pwritev plus `flags`, and offset -1 meaning
+// "the current file position, which then advances" (readv / writev). Reads
+// accept RWF_DSYNC / RWF_SYNC / RWF_APPEND without effect, as Linux does.
 i64 DoPreadv2(u64 fd, u64 user_iov, u64 iovcnt, i64 offset, u64 flags)
 {
-    (void)flags;
+    if ((flags & ~kRwfAccepted) != 0)
+        return kEOPNOTSUPP;
+    if (offset == -1)
+        return DoReadv(fd, user_iov, iovcnt);
     return PreadvLoop(fd, user_iov, iovcnt, offset);
 }
 i64 DoPwritev2(u64 fd, u64 user_iov, u64 iovcnt, i64 offset, u64 flags)
 {
-    (void)flags;
-    return PwritevLoop(fd, user_iov, iovcnt, offset);
+    if ((flags & ~kRwfAccepted) != 0)
+        return kEOPNOTSUPP;
+    if (offset < -1)
+        return kEINVAL;
+    i64 rc = 0;
+    if ((flags & kRwfAppend) != 0)
+        rc = PwritevAppend(fd, user_iov, iovcnt, offset == -1);
+    else if (offset == -1)
+        rc = DoWritev(fd, user_iov, iovcnt);
+    else
+        rc = PwritevLoop(fd, user_iov, iovcnt, offset);
+    // RWF_DSYNC / RWF_SYNC: the bytes are durable before the call returns
+    // (Linux generic_write_sync, whose error replaces the count). A file
+    // kind without a flush (pipe, socket, tty) ignores the flag.
+    if (rc > 0 && (flags & (kRwfDsync | kRwfSync)) != 0)
+    {
+        const i64 flushed = LinuxFsyncFd(fd);
+        if (flushed < 0 && flushed != kEINVAL)
+            return flushed;
+    }
+    return rc;
 }
 
 // sendfile(out_fd, in_fd, offset_ptr, count) — fd-to-fd copy
@@ -1499,14 +2047,27 @@ i64 DoSendfile(u64 out_fd, u64 in_fd, u64 user_offset, u64 count)
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return kEBADF;
-    if (in_fd <= 2 || in_fd >= 16)
-        return (in_fd <= 2) ? kEINVAL : kEBADF;
-    if (out_fd == 0 || out_fd >= 16)
+    // Both descriptors are judged by what they are, never by number (B30): a
+    // file dup2'd onto fd 0..2 is a file. A reserved-tty in_fd is refused by
+    // SendfileReadRegular (EINVAL, not a regular file), a reserved-tty fd 0
+    // out by SendfileWriteChunk (EBADF).
+    if (in_fd >= 16 || out_fd >= 16)
         return kEBADF;
     if (count == 0)
         return 0;
+    // A reserved-tty fd 1/2 or a /dev/tty fd sends to COM1. Gate it before
+    // the first read so a denied caller does not consume input bytes it can
+    // never write. A redirected fd 1/2 is not COM1 and is not gated.
+    if (SendfileOutIsReservedTty(p, out_fd) && !LinuxTtySerialWriteAllowed(p))
+        return kEACCES;
 
     i64 off = 0;
+    // NULL offset on a seekable in_fd: read at its file position and move the
+    // position by the bytes the output ACCEPTED (B29). Advancing it by the
+    // bytes read, before the write, dropped the unwritten tail of a short or
+    // failed write (a full pipe) from the stream. A stream in_fd (lseek
+    // ESPIPE: /dev/tty, a pty) has no position and is read in place.
+    bool at_cursor = false;
     if (user_offset != 0)
     {
         if (!mm::CopyFromUser(&off, reinterpret_cast<const void*>(user_offset), sizeof(off)))
@@ -1514,6 +2075,17 @@ i64 DoSendfile(u64 out_fd, u64 in_fd, u64 user_offset, u64 count)
         if (off < 0)
             return kEINVAL;
     }
+    else
+    {
+        constexpr u64 kSeekCur = 1;
+        const i64 cursor = DoLseek(in_fd, 0, kSeekCur);
+        if (cursor >= 0)
+        {
+            off = cursor;
+            at_cursor = true;
+        }
+    }
+    const bool positioned = (user_offset != 0) || at_cursor;
 
     constexpr u64 kChunk = 4096;
     u8 chunk[kChunk];
@@ -1522,7 +2094,7 @@ i64 DoSendfile(u64 out_fd, u64 in_fd, u64 user_offset, u64 count)
     while (remaining > 0)
     {
         u64 want = remaining < kChunk ? remaining : kChunk;
-        if (user_offset != 0)
+        if (positioned)
         {
             if (off == kSignedI64Max)
                 break;
@@ -1530,8 +2102,8 @@ i64 DoSendfile(u64 out_fd, u64 in_fd, u64 user_offset, u64 count)
             if (want > max_step)
                 want = max_step;
         }
-        const i64 got = (user_offset != 0) ? SendfileReadRegular(p, in_fd, chunk, want, true, static_cast<u64>(off))
-                                           : SendfileReadRegular(p, in_fd, chunk, want, false, 0);
+        const i64 got = positioned ? SendfileReadRegular(p, in_fd, chunk, want, true, static_cast<u64>(off))
+                                   : SendfileReadRegular(p, in_fd, chunk, want, false, 0);
         if (got <= 0)
             return transferred > 0 ? transferred : got;
         const i64 put = SendfileWriteChunk(p, out_fd, chunk, static_cast<u64>(got));
@@ -1544,6 +2116,13 @@ i64 DoSendfile(u64 out_fd, u64 in_fd, u64 user_offset, u64 count)
             if (!mm::CopyToUser(reinterpret_cast<void*>(user_offset), &off, sizeof(off)))
                 return transferred > 0 ? transferred : kEFAULT;
         }
+        else if (at_cursor)
+        {
+            constexpr u64 kSeekSet = 0;
+            off += put;
+            if (DoLseek(in_fd, off, kSeekSet) < 0)
+                return transferred;
+        }
         if (put < got)
             break;
         remaining -= static_cast<u64>(put);
@@ -1551,15 +2130,16 @@ i64 DoSendfile(u64 out_fd, u64 in_fd, u64 user_offset, u64 count)
     return transferred;
 }
 
-// sync_file_range(fd, offset, nbytes, flags) — durable flush
-// of a byte range. v0 has no per-range flush; route to a
-// global Sync (close enough for correctness, way less
-// efficient than the spec asks). Caller's data lands.
+// sync_file_range(fd, offset, nbytes, flags) — durable flush of a byte range.
+// Flags (include/uapi/linux/fs.h): WAIT_BEFORE 1, WRITE 2, WAIT_AFTER 4.
+// Writes here complete synchronously, so the WAIT_* halves have nothing in
+// flight to wait for; WRITE flushes the fd's whole file through the fsync
+// path (no per-range flush exists; the whole file is a superset of the
+// range). A tty / pipe / socket / eventfd / device is ESPIPE, as on Linux.
 i64 DoSyncFileRange(u64 fd, u64 offset, u64 nbytes, u64 flags)
 {
-    (void)offset;
-    (void)nbytes;
-    (void)flags;
+    constexpr u64 kSyncFileRangeWrite = 0x2;
+    constexpr u64 kSyncFileRangeValid = 0x7;
     core::Process* process = core::CurrentProcess();
     if (process == nullptr || fd >= 16)
         return kEBADF;
@@ -1567,9 +2147,34 @@ i64 DoSyncFileRange(u64 fd, u64 offset, u64 nbytes, u64 flags)
     core::LinuxFdAcquired acquired{};
     if (!core::LinuxFdAcquire(process, static_cast<u32>(fd), 0, &acquired))
         return kEBADF;
-    const i64 result = DoSync();
-    core::LinuxFdAcquiredRelease(&acquired);
-    return result;
+    // loff_t offset / nbytes: unknown flags, a negative value or an end past
+    // the signed range is EINVAL.
+    const bool range_ok = offset <= static_cast<u64>(kSignedI64Max) && nbytes <= static_cast<u64>(kSignedI64Max) &&
+                          nbytes <= static_cast<u64>(kSignedI64Max) - offset;
+    if ((flags & ~kSyncFileRangeValid) != 0 || !range_ok)
+    {
+        core::LinuxFdAcquiredRelease(&acquired);
+        return kEINVAL;
+    }
+    const core::Process::LinuxFd& snap = acquired.snapshot;
+    const bool stream = (snap.state != 2 && snap.state != 11 && snap.state != 14) ||
+                        (snap.state == 2 && (snap.vfs_backing == core::Process::kLinuxFdBackingVirtualDev ||
+                                             snap.vfs_backing == core::Process::kLinuxFdBackingDevPts));
+    if (stream)
+    {
+        core::LinuxFdAcquiredRelease(&acquired);
+        return kESPIPE;
+    }
+    // /proc and cgroup files are regular files with nothing to write back.
+    const bool nothing_to_write = (flags & kSyncFileRangeWrite) == 0 ||
+                                  (snap.state == 2 && (snap.vfs_backing == core::Process::kLinuxFdBackingVirtualProc ||
+                                                       snap.vfs_backing == core::Process::kLinuxFdBackingCgroup));
+    if (nothing_to_write)
+    {
+        core::LinuxFdAcquiredRelease(&acquired);
+        return 0;
+    }
+    return LinuxFsyncAcquired(process, &acquired);
 }
 
 // fallocate(fd, mode, offset, len) — preallocate / punch /
@@ -1645,8 +2250,14 @@ i64 DoFallocate(u64 fd, u64 mode, u64 offset, u64 len)
         return FinishRegularIo(&guard, &acquired, kEFBIG);
     if (snapshot.vfs_backing == core::Process::kLinuxFdBackingRamVol)
     {
-        if (fs::routing::IsKernelPrivateRamVolPath(snapshot.path) || !fs::RamVolTruncate(snapshot.path, want_end))
+        u64 ram_node = 0;
+        if (fs::routing::IsKernelPrivateRamVolPath(snapshot.path) ||
+            !fs::RamVolTruncate(snapshot.path, want_end, &ram_node))
             return FinishRegularIo(&guard, &acquired, kEIO);
+        // By the node truncated; the shared note below has no RamVol node
+        // id (the fd names the file by path) and is a no-op for RamVol.
+        fs::PageCacheNoteBackingTruncate(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0),
+                                         snapshot.path, want_end);
     }
     else
     {

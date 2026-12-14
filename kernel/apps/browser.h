@@ -3,6 +3,11 @@
 #include "drivers/video/widget.h"
 #include "util/types.h"
 
+namespace duetos::web::priv
+{
+struct PrivOriginPolicy;
+} // namespace duetos::web::priv
+
 /*
  * DuetOS Browser — v0.
  *
@@ -223,7 +228,7 @@ bool IsArmed();
 void KillSwitchNoReload();
 void OnNavigation(bool stillPrivilegedOrigin);
 bool AffordanceVisibleFor(bool available, bool armed, bool originPriv);
-bool UrlIsPrivileged(const char* url);
+bool UrlIsPrivileged(const duetos::web::priv::PrivOriginPolicy& policy, const char* url);
 } // namespace priv_chrome_test
 
 /// Boot self-test — pure compute. Validates URL parsing

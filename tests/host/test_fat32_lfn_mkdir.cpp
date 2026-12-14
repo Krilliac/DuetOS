@@ -423,6 +423,27 @@ u32 ReadFatEntry(const Volume& v, u32 cluster)
     return LeU32(g_scratch + byte_in_sec) & 0x0FFFFFFFu;
 }
 
+// Stub of fat32.cpp's ReadFatLink over this file's FAT reader: the same
+// classification (End / Next / Error for a failed read, free, reserved, bad
+// or out-of-range link).
+FatLink ReadFatLink(const Volume& v, u32 cluster, u32* out_next)
+{
+    const u64 cluster_end = (static_cast<u64>(v.total_sectors) - v.data_start_sector) / v.sectors_per_cluster + 2u;
+    if (cluster < 2 || cluster >= cluster_end)
+        return FatLink::Error;
+    const u64 byte_off = static_cast<u64>(cluster) * 4;
+    const u64 lba = static_cast<u64>(v.reserved_sectors) + byte_off / v.bytes_per_sector;
+    if (!ReadSector(v.block_handle, lba))
+        return FatLink::Error;
+    const u32 entry = LeU32(g_scratch + byte_off % v.bytes_per_sector) & 0x0FFFFFFFu;
+    if (entry >= 0x0FFFFFF8u)
+        return FatLink::End;
+    if (entry < 2 || entry >= cluster_end)
+        return FatLink::Error;
+    *out_next = entry;
+    return FatLink::Next;
+}
+
 } // namespace duetos::fs::fat32::internal
 
 // =========================================================================

@@ -172,6 +172,14 @@ enum Cap : u32
     // routed deliberately. The cap targets the unsolicited
     // GLOBAL polling surface that turns any process into a
     // keylogger.
+    //
+    // Also gates microphone capture: SYS_AUDIO_READ and the
+    // capture ops (4..7, 9) of SYS_AUDIO_DEVICE_INFO
+    // (kernel/syscall/audio_syscall.cpp). Without it a caller
+    // sees "no capture device". Playback is not gated.
+    // GAP: microphone shares kCapInput; a dedicated capture cap
+    // is pending - revisit (every holder of input polling, e.g.
+    // the auditor / developer roles, can also record).
     kCapInput = 7,
 
     // Mutate the firewall rule table. Read access (snapshot the
@@ -838,6 +846,19 @@ struct Process
     u32 sxs_volume;
     char sxs_dir[40];
 
+    // Exploit Guard host identity (A-S13): the normalized leaf of the host
+    // name SpawnPeCommon handed to PeLoad (origin path, else spawn label),
+    // recorded by `security::RecordExploitGuardHostIdentity` and never
+    // mutated afterwards. Runtime LoadLibrary (`SYS_DLL_LOAD_FROM_PATH`)
+    // keys the host's `guard-exploit=` rule on THIS, not on `name` (the
+    // spawner's display label, which can differ from the image file and is
+    // cut to kNameCap), so spawn time and run time resolve the same rule.
+    // Empty when the host could not be identified (or the process was not
+    // spawned from a PE): runtime loads then fail closed while any rule is
+    // installed, exactly as the spawn-time check did. Size matches
+    // `security::kMaxImagePolicyNameLen` (static_assert in spawn.cpp).
+    char exploit_guard_host[64];
+
     // Win32 file-handle table — backs CreateFileW / ReadFile /
     // CloseHandle / SetFilePointerEx. Each slot is
     // tagged by `kind`: a Ramfs-backed slot stores a pointer to
@@ -1167,7 +1188,8 @@ struct Process
     struct Win32RegistryHandle
     {
         bool in_use;
-        u8 _pad[7];
+        u8 _pad[3];
+        u32 generation;      // key-slot generation at open; a mismatch means the key was deleted
         const void* reg_key; // borrowed RegKey* — opaque to process.h
     };
     static constexpr u64 kWin32RegistryCap = 8;
@@ -1359,8 +1381,9 @@ struct Process
     // Win32 directory iteration handles — backs FindFirstFile /
     // FindNextFile / NtQueryDirectoryFile via SYS_DIR_OPEN +
     // SYS_DIR_NEXT. Each open snapshots the directory's entries
-    // into a KMalloc'd array (capped at kWin32DirEntryMax = 256
-    // entries / handle); SYS_DIR_NEXT pumps the cursor through the
+    // into a KMalloc'd array (grown to at most fs::kDirSnapshotEntryMax =
+    // 4096 entries / handle, larger directories fail the open; see
+    // fs/dir_snapshot_core.h); SYS_DIR_NEXT pumps the cursor through the
     // snapshot and copies one entry per call to user. The snapshot
     // is freed on CloseHandle.
     //
@@ -1370,7 +1393,6 @@ struct Process
     // iterator).
     static constexpr u64 kWin32DirCap = 8;
     static constexpr u64 kWin32DirBase = 0xA00;
-    static constexpr u64 kWin32DirEntryMax = 256;
     struct Win32DirHandle
     {
         bool in_use;
@@ -1577,6 +1599,10 @@ struct Process
         u64 mask; // blocked-signals bitmask during handler
     };
     LinuxSigAction linux_sigactions[kLinuxSignalCount];
+    // GAP: Linux blocks signals per thread; this mask (and
+    // linux_sigsuspend_saved_mask) is shared by every thread of the process
+    // and a clone child does not get its own copy — revisit with per-thread
+    // signal state plus process-directed target-thread selection.
     u64 linux_signal_mask; // per-process blocked-signal bitmask (rt_sigprocmask)
 
     // Per-process rlimit soft caps. Only the ones the kernel can
@@ -1824,10 +1850,16 @@ struct Process
     };
     Process* linux_parent;
     u64 linux_parent_pid;
-    u32 linux_exit_code;
-    bool linux_was_signaled;
-    u8 linux_exit_signal;
-    u8 _linux_exit_pad[2];
+    // Linux group exit status, write-once, as ONE atomic word so a reader
+    // never sees "published" without the status: bit 31 published, bit 30
+    // killed by a signal, bits 8..14 the signal, bits 0..7 the exit code.
+    // The first group termination (exit_group, a fatal signal, or the final
+    // reap's fallback) sets it with a single CAS
+    // (ProcessLinuxPublishGroupExit); read it via ProcessLinuxGroupExitStatus.
+    u32 linux_group_exit;
+    // Most recent thread-only exit(2) status: the group status at the final
+    // reap when no group termination published one.
+    u32 linux_thread_exit_code;
     u64 linux_child_relation_count;
     LinuxChildRelation linux_child_relations[kLinuxChildRelationCap];
     u64 linux_child_event_sequence;
@@ -2631,6 +2663,33 @@ u64 ProcessLinuxRlimitSigpendingEffective(const Process* process);
 /// for a coalesced standard signal or a queue-full bare publication).
 i64 ProcessLinuxSignalSend(Process* target, const LinuxSigInfo& info, u64 target_tid, bool override_rlimit,
                            bool* queued_out = nullptr);
+
+/// Publish the Linux group exit status exactly once: one CAS installs the
+/// published bit together with the status, so no reader can observe one
+/// without the other. Later calls (a racing exit_group, fatal signal or the
+/// reap fallback) change nothing. Returns true for the winner. Any context;
+/// lock-free.
+bool ProcessLinuxPublishGroupExit(Process* process, bool was_signaled, u8 exit_signal, u32 exit_code);
+
+/// Process::linux_group_exit bits (exit code in 0..7, signal in 8..14).
+inline constexpr u32 kLinuxGroupExitPublished = 1u << 31;
+inline constexpr u32 kLinuxGroupExitSignaled = 1u << 30;
+
+/// Decoded Linux group exit status (all zero while unpublished).
+struct LinuxGroupExitStatus
+{
+    bool published;
+    bool was_signaled;
+    u8 exit_signal; // 0 unless was_signaled
+    u32 exit_code;  // 0..255; 0 when was_signaled
+};
+
+/// Atomic snapshot of the status ProcessLinuxPublishGroupExit installed.
+LinuxGroupExitStatus ProcessLinuxGroupExitStatus(const Process* process);
+
+/// Record a thread-only exit(2) status. It never touches the group status;
+/// the final reap publishes it only if no group termination did.
+void ProcessLinuxRecordThreadExit(Process* process, u32 exit_code);
 
 /// After a successful process-wide ProcessLinuxSignalClaimPending(signum),
 /// remove that instance's queued info. True when info was found. When

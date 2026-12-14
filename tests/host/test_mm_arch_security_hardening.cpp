@@ -215,8 +215,10 @@ void TestVmapOverflowModelAndContract()
 
     const std::string vmap = ReadRepoFile("kernel/subsystems/win32/vmap_syscall.cpp");
     EXPECT_TRUE(vmap.find("TryCeilPagesForVmap") != std::string::npos);
-    const std::string vfree = ExtractFunctionBlock(vmap, "void DoVirtualFree(");
-    const std::string vprot = ExtractFunctionBlock(vmap, "void DoVirtualProtect(");
+    // The bounds checks live in the tracker cores DoVirtualFree /
+    // DoVirtualProtect share with SYS_VM_FREE / SYS_VM_PROTECT.
+    const std::string vfree = ExtractFunctionBlock(vmap, "Win32VmapTrackedResult Win32VmapFreeTracked(");
+    const std::string vprot = ExtractFunctionBlock(vmap, "Win32VmapTrackedResult Win32VmapProtectTracked(");
     EXPECT_TRUE(vfree.find("TryCeilPagesForVmap(size_bytes, pages)") != std::string::npos);
     EXPECT_TRUE(vfree.find("first_page > (r.pages - pages)") != std::string::npos);
     EXPECT_TRUE(vprot.find("TryCeilPagesForVmap(size_bytes, pages)") != std::string::npos);

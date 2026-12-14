@@ -172,6 +172,19 @@ i64 Fat32CreateAtPath(const Volume* v, const char* path, const void* buf, u64 le
     g_mock_cookie_exists = true;
     return static_cast<i64>(len);
 }
+// CookieJarSave's staged replace (w3u-d5 BS36): commits straight to the mock.
+Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume* v, const char* final_path, const char*,
+                                                   const void* buf, u64 len)
+{
+    if (v == nullptr || final_path == nullptr || std::strcmp(final_path, "COOKIES.TXT") != 0 ||
+        (buf == nullptr && len != 0) || len > sizeof(g_mock_cookie_file))
+        return Fat32ReplaceStatus::Invalid;
+    if (len != 0)
+        std::memcpy(g_mock_cookie_file, buf, static_cast<std::size_t>(len));
+    g_mock_cookie_len = len;
+    g_mock_cookie_exists = true;
+    return Fat32ReplaceStatus::Committed;
+}
 } // namespace duetos::fs::fat32
 
 namespace duetos::drivers::video
@@ -304,7 +317,6 @@ void TestCookiePublicSuffixAndIpGuard()
         "netlify.app",
         "vercel.app",
         "cloudfront.net",
-        "amazonaws.com",
         "azurewebsites.net",
         "s3.amazonaws.com",
         ".CO.UK.",
@@ -317,7 +329,9 @@ void TestCookiePublicSuffixAndIpGuard()
         EXPECT_TRUE(CookieIsPublicSuffix(d));
     }
 
-    // Allowed eTLD+1 domains and degenerate inputs.
+    // Names that are not themselves public suffixes, and degenerate inputs.
+    // Not being a suffix does not make a name a valid Domain= scope: the
+    // guard also requires the host's registrable domain (see below).
     const char* allowed[] = {
         "example.com",
         "app.co.uk",
@@ -326,6 +340,9 @@ void TestCookiePublicSuffixAndIpGuard()
         "bucket.s3.amazonaws.com",
         "sub.example.com",
         "my-app.herokuapp.com",
+        // Not a Public Suffix List rule (only s3.amazonaws.com and other
+        // service sub-zones are), so it classifies as registrable (D-S6).
+        "amazonaws.com",
     };
     for (const char* d : allowed)
     {
@@ -352,6 +369,13 @@ void TestCookiePublicSuffixAndIpGuard()
     EXPECT_EQ(CookieBuildHeader("app.co.uk", "/", true, kNow, hdr, sizeof(hdr)), 0u);
     EXPECT_EQ(CookieBuildHeader("user.github.io", "/", true, kNow, hdr, sizeof(hdr)), 0u);
     EXPECT_EQ(CookieBuildHeader("site.pages.dev", "/", true, kNow, hdr, sizeof(hdr)), 0u);
+    EXPECT_EQ(CookieBuildHeader("bucket.s3.amazonaws.com", "/", true, kNow, hdr, sizeof(hdr)), 0u);
+
+    // A Domain= above a nested suffix is outside the setter's registrable
+    // domain even though it is not itself a suffix: one s3 tenant may not
+    // scope a cookie to amazonaws.com and reach every other tenant.
+    CookieSetFromHeader("bucket.s3.amazonaws.com", "/", "h=1; Domain=amazonaws.com; Path=/", kNow, true);
+    EXPECT_EQ(CookieBuildHeader("other.s3.amazonaws.com", "/", true, kNow, hdr, sizeof(hdr)), 0u);
     EXPECT_EQ(CookieBuildHeader("bucket.s3.amazonaws.com", "/", true, kNow, hdr, sizeof(hdr)), 0u);
 
     // Allowed eTLD+1 domain cookies succeed and match subdomains.

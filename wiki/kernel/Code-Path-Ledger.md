@@ -99,7 +99,11 @@ completion (called from `kernel/test/smoke_profile.cpp`):
 ```
 
 CI greps this verbatim — see `tools/test/boot-log-analyze.sh`
-for the parser. The same line fires from the panic path via
+for the parser. The analyzer flags only an initcall shortfall
+(`initcall:N/M` with N < M). The overall percentage has no floor: 512
+of its denominator is the full syscall and vector table, so it follows
+the profile (bringup 19%, ring3 / pe-winapi 29-30%), not boot health;
+per-site regressions go through `tools/test/kpath-coverage.sh`. The same line fires from the panic path via
 `DumpDiagnostics` so a crash log carries last-known coverage.
 
 ### Shell command

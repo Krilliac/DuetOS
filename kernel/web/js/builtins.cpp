@@ -789,6 +789,7 @@ Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u3
         // shared method below) can still be read.
         if (o->hostGet)
         {
+            I.arena.Poison(); // DP-13: host hook may retain JsValues in C++ state
             Result<JsValue> hr = o->hostGet(I, o, key, keyLen);
             if (!hr)
                 return hr;
@@ -2247,6 +2248,7 @@ static Result<JsValue> ArrUnshift(Interp& I, const JsValue& recv, const JsValue*
             return Err{ErrorCode::OutOfMemory};
     for (u32 i = oldLen; i > 0; --i)
         arr->elems[i - 1 + argc] = arr->elems[i - 1];
+    I.arena.NoteMutation(arr); // DP-13: stores the caller's values directly
     for (u32 i = 0; i < argc; ++i)
         arr->elems[i] = args[i];
     return JsValue::Int(static_cast<i64>(arr->length));
@@ -4638,6 +4640,7 @@ JsObject* FunctionProps(Interp& I, JsFunction* fn)
         return nullptr;
     if (!fn->props)
     {
+        I.arena.NoteMutation(fn); // DP-13: stored pointer into a possibly older function
         fn->props = ObjNew(I.arena, false);
         if (fn->props)
             fn->props->nullProto = true;
@@ -5319,7 +5322,10 @@ static Result<void> DefinePropertyFromDesc(Interp& I, const JsValue& target, con
             !enumChange && !cfgChange)
         {
             if (hasValue)
+            {
+                I.arena.NoteMutation(existing); // DP-13
                 existing->value = valV;
+            }
             if (hasWritable && !ToBoolean(wV))
                 existing->attrs = static_cast<u8>(existing->attrs | kPropReadOnly);
             return {};
@@ -5569,6 +5575,7 @@ static Result<JsValue> ObjectApi(Interp& I, u16 id, const JsValue& recv, const J
         if (a0.type != JsType::Object || !a0.as.obj)
             return a0;
         JsObject* o = a0.as.obj;
+        I.arena.NoteMutation(o); // DP-13: [[Prototype]] link is a stored pointer
         if (a1.type == JsType::Null)
         {
             if (o->nonExtensible && (o->proto || !o->nullProto))

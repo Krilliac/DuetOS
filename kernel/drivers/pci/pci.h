@@ -17,18 +17,25 @@
  * naturally aligned dword, but multi-register transactions such as BAR
  * sizing do: no peer may observe or overwrite a temporary probe value.
  *
- * Scope limits that will be fixed in later commits:
- *   - Bus enumeration is shallow: bus 0..3, device 0..31, function
- *     0..7. Recursive walking into PCI bridges comes when we care
- *     about anything beyond the root bus (q35 hangs everything
- *     interesting on bus 0; bus 1+ is typically empty until we hit
- *     a board with bridges).
+ * Enumeration walks bus 0, descends PCI-to-PCI bridges (secondary bus
+ * numbers as firmware assigned them), then sweeps every mapped segment-0
+ * ECAM bus as a safety net for multi-root layouts.
+ *
+ * Scope limits:
+ *   - Segment group 0 only. MCFG entries for other segments are neither
+ *     mapped nor walked (see `detail::PlanEcamWindow`).
  *   - BAR resource allocation is deferred. Drivers can inspect and size
  *     firmware-assigned type-0 BARs, but this layer does not relocate them.
  *   - No interrupt line / INTx routing (needs ACPI _PRT or MSI).
  *
- * Context: kernel. `PciEnumerate` runs once at boot; accessors are
- * read-only after.
+ * Context: kernel. `PciEnumerate` runs at boot and again after each
+ * `PciTeardown` (Device Manager Rescan, the "pci" fault-domain restart).
+ * GAP: the device table is not locked against readers during a
+ * Teardown/Enumerate cycle (`PciDevice` hands out references), and two
+ * concurrent cycles are not supported (a GUI Rescan racing the "pci"
+ * fault-domain restart: the device table, the enumeration BAR cache and
+ * the ECAM mapping pass are unlocked writers) — revisit when hot-plug
+ * needs rescans while drivers iterate the table.
  */
 
 namespace duetos::drivers::pci
@@ -64,19 +71,25 @@ struct Device
     bool subsystem_known;
 };
 
-/// Walk every (bus, device, function) on bus 0..3; cache and log each
-/// present device. Idempotent: a second call without an intervening
-/// `PciTeardown` returns immediately so the cached device list and
-/// ECAM mapping survive. Used as the driver fault-domain init hook
-/// for the "pci" domain.
+/// Walk bus 0, descend PCI-to-PCI bridges, and sweep every mapped
+/// segment-0 ECAM bus; cache and log each present device. The first call
+/// per boot also maps the MCFG ECAM apertures; later calls reuse them.
+/// Idempotent: a second call without an intervening `PciTeardown`
+/// returns immediately so the cached device list survives. Used as the
+/// driver fault-domain init hook for the "pci" domain.
 void PciEnumerate();
 
-/// Drop the cached device list + ECAM aperture so a subsequent
-/// `PciEnumerate` runs the bus walk again. The MMIO mapping for
-/// the previous ECAM aperture leaks (the arena is a bump
-/// allocator); same caveat the framebuffer teardown documents.
-/// Idempotent.
+/// Drop the cached device list so a subsequent `PciEnumerate` runs the
+/// bus walk again. The ECAM windows are kept (firmware-fixed apertures;
+/// the bump MMIO arena cannot reclaim them), so Teardown/Enumerate cycles
+/// cost no MMIO arena. Idempotent.
 void PciTeardown();
+
+/// Boot self-test, run right after the boot `PciEnumerate` and before any
+/// driver binds: two Teardown/Enumerate cycles must reuse the ECAM windows,
+/// grow the MMIO arena by nothing, and find the same devices. Emits
+/// `[pci-rescan-selftest] PASS|FAIL` and fires `kBootSelftestFail` on failure.
+void PciRescanSelfTest();
 
 /// Number of devices discovered by the most recent `PciEnumerate`.
 u64 PciDeviceCount();
@@ -258,7 +271,7 @@ constexpr bool BarIsAbove4GiB(const Bar& bar)
 
 struct EcamWindowPlan
 {
-    u64 phys_base = 0;
+    u64 phys_base = 0; // physical address of `start_bus`'s config space, not of bus 0
     u64 map_bytes = 0;
     u16 segment_group = 0;
     u8 start_bus = 0;
@@ -268,11 +281,17 @@ struct EcamWindowPlan
 
 /// Compute the bounded ECAM MMIO mapping span for one ACPI MCFG entry without
 /// exhausting the kernel MMIO arena.
+///
+/// Only segment group 0 is planned: the enumerator and every config accessor
+/// address segment 0 alone (DeviceAddress has no segment), so mapping another
+/// segment's aperture would spend shared arena budget on buses nothing can
+/// reach — and, when that entry precedes the segment-0 entry in MCFG, starve
+/// the segment-0 window of budget.
 constexpr EcamWindowPlan PlanEcamWindow(u64 base_address, u16 segment_group, u8 start_bus, u8 end_bus, u64 budget_bytes,
                                         u64 per_entry_cap_bytes = kMaxEcamBytesPerEntry)
 {
     constexpr u64 kBytesPerBus = 1ULL << 20u; // 1 MiB per bus (256 funcs * 4 KiB)
-    if (base_address == 0ULL || end_bus < start_bus || budget_bytes < kBytesPerBus ||
+    if (segment_group != 0u || base_address == 0ULL || end_bus < start_bus || budget_bytes < kBytesPerBus ||
         per_entry_cap_bytes < kBytesPerBus)
     {
         return EcamWindowPlan{};
@@ -285,8 +304,12 @@ constexpr EcamWindowPlan PlanEcamWindow(u64 base_address, u16 segment_group, u8 
     {
         return EcamWindowPlan{};
     }
+    // An MCFG entry's base address always corresponds to bus 0 of its segment,
+    // even when its bus range starts higher (PCI Firmware Spec MCFG table;
+    // Linux Documentation/PCI/acpi-info.rst). The aperture this plan maps
+    // starts at `start_bus`, which is where `EcamByteOffset` measures from.
     return EcamWindowPlan{
-        .phys_base = base_address,
+        .phys_base = base_address + (static_cast<u64>(start_bus) << 20u),
         .map_bytes = mapped_buses << 20u,
         .segment_group = segment_group,
         .start_bus = start_bus,
@@ -806,15 +829,19 @@ struct MsixRoute
 /// One-shot MSI-X setup for a single-vector device. Allocates an
 /// IRQ vector from the kernel pool (`IrqAllocVector`), installs
 /// `handler` on it, calls `PciMsixRouteSimple` to program the
-/// device's MSI-X entry `entry_index` routed to the BSP's LAPIC.
-/// Returns the allocated vector on success so the caller can enable
-/// device-specific interrupt-generation bits (USBCMD.IE, NVMe CQ
-/// IEN, etc.) that live OUTSIDE the PCI capability. The mapped
+/// device's MSI-X entry `entry_index` routed to the calling CPU's LAPIC
+/// (`LapicCurrentId`, x2APIC-aware). Returns the allocated vector on
+/// success so the caller can enable device-specific interrupt-generation
+/// bits (USBCMD.IE, NVMe CQ IEN, etc.) that live OUTSIDE the PCI
+/// capability. The mapped
 /// table base is written into `*out_route` if non-null.
 ///
-/// Failure modes: device lacks MSI-X capability → `Unsupported`;
-/// BAR missing / I/O → `IoError`; vector pool exhausted →
-/// `OutOfMemory`; table map failed → `OutOfMemory`.
+/// Failure modes: device lacks MSI-X capability, or the calling CPU's
+/// APIC ID exceeds the 8-bit compatibility-format destination →
+/// `Unsupported` (no vector consumed); BAR missing / I/O → `IoError`;
+/// vector pool exhausted → `OutOfMemory`; table map failed →
+/// `OutOfMemory`. Every failure after allocation returns the vector to
+/// the pool.
 ::duetos::core::Result<u8> PciMsixBindSimple(DeviceAddress addr, u16 entry_index, ::duetos::arch::IrqHandler handler,
                                              MsixRoute* out_route);
 

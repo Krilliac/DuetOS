@@ -818,18 +818,31 @@ void CopyInode(const DuetosExt4Inode& ino, InodeInfo& out)
         out.i_block[i] = ino.i_block[i];
 }
 
+// Outcome of translating a file-logical block to a physical block. A hole
+// (no extent / pointer covers the block, or an unwritten extent) reads as
+// zeroes; an Error (device read failure, corrupt tree, out-of-range block)
+// must surface as an error - reading it as a hole would hand the caller
+// zero-filled "data" for a block whose real contents were never read.
+enum class MapResult : u8
+{
+    Mapped,
+    Hole,
+    Error,
+};
+
 // Scan a single extent-tree node's leaf records (`buf`/`buf_len`,
-// `entries` records) for the one covering `logical`. Sets `phys` and
-// returns true on a hit; false for a hole, unwritten preallocated
-// extent (> 32768 blocks), or parse failure. Shared by the depth-0
-// and depth>0 paths of MapLogicalBlockExtent.
-bool ScanLeafForLogical(const u8* buf, u32 buf_len, u16 entries, u32 logical, u64& phys)
+// `entries` records) for the one covering `logical`. Sets `phys` on
+// Mapped; Hole for no covering extent or an unwritten preallocated
+// extent (> 32768 blocks); Error for a record that fails to parse or a
+// physical block that overflows. Shared by the depth-0 and depth>0
+// paths of MapLogicalBlockExtent.
+MapResult ScanLeafForLogical(const u8* buf, u32 buf_len, u16 entries, u32 logical, u64& phys)
 {
     for (u16 ei = 0; ei < entries; ++ei)
     {
         DuetosExt4Extent ext{};
         if (!duetos::fs::ext4_rust::duetos_ext4_parse_extent_leaf(buf, buf_len, ei, &ext))
-            return false;
+            return MapResult::Error;
         if (ext.length_blocks == 0)
             continue;
         // ext4 encodes unwritten (preallocated) extents as ee_len > 32768
@@ -843,15 +856,15 @@ bool ScanLeafForLogical(const u8* buf, u32 buf_len, u16 entries, u32 logical, u6
         if (u64(logical) >= ext_start && u64(logical) < ext_end)
         {
             if (unwritten)
-                return false; // unwritten extent reads as zeroes
+                return MapResult::Hole; // unwritten extent reads as zeroes
             u64 target = 0;
             if (AddOverflowU64(ext.physical_block, u64(logical) - ext_start, &target))
-                return false;
+                return MapResult::Error;
             phys = target;
-            return true;
+            return MapResult::Mapped;
         }
     }
-    return false;
+    return MapResult::Hole;
 }
 
 // Cap on extent-tree depth descended per lookup. ext4 trees are at
@@ -862,13 +875,14 @@ constexpr u32 kMaxExtentDepth = 16;
 // Translate a file-logical block index to its physical FS block by
 // descending the inode's extent tree (depth 0 inline, or depth>0 via
 // interior index nodes read into g_extent_node_scratch). Enforces
-// strictly decreasing depth per level to defeat cycles.
-bool MapLogicalBlockExtent(const Volume& v, const InodeInfo& inode, u32 logical, u32 sector_size, u64& phys)
+// strictly decreasing depth per level to defeat cycles. A failed node
+// read or a malformed node is an Error, never a Hole.
+MapResult MapLogicalBlockExtent(const Volume& v, const InodeInfo& inode, u32 logical, u32 sector_size, u64& phys)
 {
     using namespace duetos::fs::ext4_rust;
     DuetosExt4ExtentHeader hdr{};
     if (!duetos_ext4_parse_extent_header(inode.i_block, 60, &hdr))
-        return false;
+        return MapResult::Error;
 
     constexpr u16 kInlineMaxRecords = 4;
     if (hdr.depth == 0)
@@ -879,10 +893,10 @@ bool MapLogicalBlockExtent(const Volume& v, const InodeInfo& inode, u32 logical,
 
     if (sector_size == 0 || v.block_size < 12 || v.block_size > sizeof(g_extent_node_scratch) ||
         (v.block_size % sector_size) != 0)
-        return false;
+        return MapResult::Error;
     const u32 count_per_block = v.block_size / sector_size;
     if (count_per_block == 0)
-        return false;
+        return MapResult::Error;
     const u16 max_records_per_node = u16((v.block_size - 12) / 12);
 
     const u8* cur_buf = inode.i_block;
@@ -899,7 +913,7 @@ bool MapLogicalBlockExtent(const Volume& v, const InodeInfo& inode, u32 logical,
         {
             DuetosExt4ExtentIndex idx{};
             if (!duetos_ext4_parse_extent_index(cur_buf, cur_len, ei, &idx))
-                return false;
+                return MapResult::Error;
             if (idx.logical_block <= logical && (!have_child || idx.logical_block >= best_key))
             {
                 have_child = true;
@@ -908,18 +922,21 @@ bool MapLogicalBlockExtent(const Volume& v, const InodeInfo& inode, u32 logical,
             }
         }
         if (!have_child)
-            return false; // hole — logical is below the first index key.
+            return MapResult::Hole; // logical is below the first index key.
 
         u64 lba = 0;
         if (!BlockToLba(v, child_block, sector_size, &lba))
-            return false;
+            return MapResult::Error;
         if (drivers::storage::BlockDeviceRead(v.block_handle, lba, count_per_block, g_extent_node_scratch) < 0)
-            return false;
+        {
+            KLOG_DEBUG_V("fs/ext4", "extent node read failed at block", child_block);
+            return MapResult::Error;
+        }
 
         DuetosExt4ExtentHeader nhdr{};
         // Bound header decode strictly to v.block_size and require strictly decreasing depth.
         if (!duetos_ext4_parse_extent_header(g_extent_node_scratch, v.block_size, &nhdr) || nhdr.depth >= cur_depth)
-            return false;
+            return MapResult::Error;
         cur_buf = g_extent_node_scratch;
         cur_len = v.block_size;
         cur_entries = nhdr.entries < max_records_per_node ? nhdr.entries : max_records_per_node;
@@ -927,41 +944,47 @@ bool MapLogicalBlockExtent(const Volume& v, const InodeInfo& inode, u32 logical,
     }
 
     if (cur_depth != 0)
-        return false; // exceeded kMaxExtentDepth without reaching a leaf.
+        return MapResult::Error; // exceeded kMaxExtentDepth without reaching a leaf.
     return ScanLeafForLogical(cur_buf, cur_len, cur_entries, logical, phys);
 }
 
 // Read one 32-bit indirect block pointer at `index` inside indirect
-// block `ind_block`, using `g_extent_node_scratch`. Returns false on
-// hole (0), out-of-range block, or I/O failure.
-bool ReadIndirectPointer(const Volume& v, u32 sector_size, u64 ind_block, u64 index, u64* out_block)
+// block `ind_block`, using `g_extent_node_scratch`. Hole for an absent
+// indirect block (0) or a zero pointer; Error for bad geometry, an
+// out-of-range block, or an I/O failure.
+MapResult ReadIndirectPointer(const Volume& v, u32 sector_size, u64 ind_block, u64 index, u64* out_block)
 {
-    if (ind_block == 0 || v.block_size < 4 || v.block_size > sizeof(g_extent_node_scratch) || sector_size == 0 ||
+    if (ind_block == 0)
+        return MapResult::Hole;
+    if (v.block_size < 4 || v.block_size > sizeof(g_extent_node_scratch) || sector_size == 0 ||
         (v.block_size % sector_size) != 0)
-        return false;
+        return MapResult::Error;
     const u32 ptrs = v.block_size / 4;
     if (index >= ptrs)
-        return false;
+        return MapResult::Error;
     u64 lba = 0;
     if (!BlockToLba(v, ind_block, sector_size, &lba))
-        return false;
+        return MapResult::Error;
     const u32 count_per_block = v.block_size / sector_size;
     if (drivers::storage::BlockDeviceRead(v.block_handle, lba, count_per_block, g_extent_node_scratch) < 0)
-        return false;
+    {
+        KLOG_DEBUG_V("fs/ext4", "indirect block read failed at block", ind_block);
+        return MapResult::Error;
+    }
     const u32 next = LoadLe32(g_extent_node_scratch + u32(index) * 4u);
     if (next == 0)
-        return false;
+        return MapResult::Hole;
     *out_block = u64(next);
-    return true;
+    return MapResult::Mapped;
 }
 
 // Translate a file-logical block index to its physical FS block using
 // classic ext2/ext3 direct (0..11) + single/double/triple indirect
 // block pointers in `inode.i_block[0..60]`.
-bool MapLogicalBlockClassic(const Volume& v, const InodeInfo& inode, u32 logical, u32 sector_size, u64& phys)
+MapResult MapLogicalBlockClassic(const Volume& v, const InodeInfo& inode, u32 logical, u32 sector_size, u64& phys)
 {
     if (v.block_size < 4 || v.block_size > sizeof(g_extent_node_scratch))
-        return false;
+        return MapResult::Error;
     const u64 p = u64(v.block_size / 4);
     const u64 p2 = p * p;
 
@@ -969,9 +992,9 @@ bool MapLogicalBlockClassic(const Volume& v, const InodeInfo& inode, u32 logical
     {
         const u32 blk = LoadLe32(inode.i_block + logical * 4u);
         if (blk == 0)
-            return false;
+            return MapResult::Hole;
         phys = u64(blk);
-        return true;
+        return MapResult::Mapped;
     }
 
     u64 idx = u64(logical) - 12;
@@ -986,27 +1009,30 @@ bool MapLogicalBlockClassic(const Volume& v, const InodeInfo& inode, u32 logical
     {
         const u64 dbl = u64(LoadLe32(inode.i_block + 13u * 4u));
         u64 l1 = 0;
-        if (!ReadIndirectPointer(v, sector_size, dbl, idx / p, &l1))
-            return false;
+        const MapResult r1 = ReadIndirectPointer(v, sector_size, dbl, idx / p, &l1);
+        if (r1 != MapResult::Mapped)
+            return r1;
         return ReadIndirectPointer(v, sector_size, l1, idx % p, &phys);
     }
 
     idx -= p2;
     u64 p3 = 0;
     if (MulOverflowU64(p2, p, &p3) || idx >= p3)
-        return false;
+        return MapResult::Error; // beyond the triple-indirect range: no ext2/3 file reaches it.
     const u64 tri = u64(LoadLe32(inode.i_block + 14u * 4u));
     u64 l1 = 0;
     u64 l2 = 0;
-    if (!ReadIndirectPointer(v, sector_size, tri, idx / p2, &l1))
-        return false;
+    const MapResult r1 = ReadIndirectPointer(v, sector_size, tri, idx / p2, &l1);
+    if (r1 != MapResult::Mapped)
+        return r1;
     const u64 rem = idx % p2;
-    if (!ReadIndirectPointer(v, sector_size, l1, rem / p, &l2))
-        return false;
+    const MapResult r2 = ReadIndirectPointer(v, sector_size, l1, rem / p, &l2);
+    if (r2 != MapResult::Mapped)
+        return r2;
     return ReadIndirectPointer(v, sector_size, l2, rem % p, &phys);
 }
 
-bool MapLogicalBlock(const Volume& v, const InodeInfo& inode, u32 logical, u32 sector_size, u64& phys)
+MapResult MapLogicalBlock(const Volume& v, const InodeInfo& inode, u32 logical, u32 sector_size, u64& phys)
 {
     if (inode.uses_extents)
         return MapLogicalBlockExtent(v, inode, logical, sector_size, phys);
@@ -1546,13 +1572,79 @@ static i32 FindInHtreeDir(const Volume& v, const InodeInfo& dir, const char* nam
     for (u32 blk = 0; blk < kMaxDirBlocks && off < dir.size_bytes; ++blk)
     {
         u64 got = 0;
-        if (!Ext4ReadFile(v, dir, off, g_dir_scratch, bs, &got) || got == 0)
+        // A directory block that cannot be read is an I/O error, not a miss.
+        RESULT_TRY(Ext4ReadFile(v, dir, off, g_dir_scratch, bs, &got));
+        if (got == 0)
             break;
         if (FindDirentInBlock(g_dir_scratch, u32(got), name, out))
             return {};
         off += bs;
     }
     return Err{ErrorCode::NotFound};
+}
+
+::duetos::core::Result<void> Ext4ListDir(const Volume& v, const InodeInfo& dir, Ext4DirEntry* out_entries, u32 cap,
+                                         u32* out_count)
+{
+    Ext4Guard guard;
+    using ::duetos::core::Err;
+    using ::duetos::core::ErrorCode;
+    if (out_entries == nullptr || out_count == nullptr)
+        return Err{ErrorCode::InvalidArgument};
+    *out_count = 0;
+    if (v.block_size == 0 || v.block_size > sizeof(g_dir_scratch))
+        return Err{ErrorCode::InvalidArgument};
+    if ((dir.mode & kInodeModeMask) != kInodeModeDir)
+        return Err{ErrorCode::InvalidArgument};
+
+    // Linear walk of every data block. An htree directory lists the same
+    // way: its dx_root block starts with real "." / ".." records whose
+    // rec_len covers the index data, and each dx_node block is one fake
+    // inode=0 record spanning the block, so both parse as skipped records.
+    const u32 bs = v.block_size;
+    constexpr u32 kMaxDirBlocks = 4096; // matches Ext4FindInDir's bound
+    u32 produced = 0;
+    u64 off = 0;
+    u32 blk = 0;
+    for (; blk < kMaxDirBlocks && off < dir.size_bytes && produced < cap; ++blk)
+    {
+        u64 got = 0;
+        RESULT_TRY(Ext4ReadFile(v, dir, off, g_dir_scratch, bs, &got));
+        if (got == 0)
+            break;
+        u32 rec_off = 0;
+        while (rec_off + 8u <= u32(got) && produced < cap)
+        {
+            DuetosExt4DirEntry rec{};
+            const u32 consumed =
+                duetos::fs::ext4_rust::duetos_ext4_parse_dirent(g_dir_scratch, u32(got), rec_off, &rec);
+            if (consumed == 0)
+                break;
+            rec_off += consumed;
+            if (rec.ok == 0 || rec.inode == 0 ||
+                !Ext4DirentNameMatchable(g_dir_scratch + rec.name_offset, rec.name_len,
+                                         static_cast<u32>(sizeof(out_entries[0].name))))
+                continue;
+            const u8* nm = g_dir_scratch + rec.name_offset;
+            const bool dot = rec.name_len == 1 && nm[0] == '.';
+            const bool dotdot = rec.name_len == 2 && nm[0] == '.' && nm[1] == '.';
+            if (dot || dotdot)
+                continue;
+            Ext4DirEntry& e = out_entries[produced++];
+            e.inode = rec.inode;
+            e.file_type = rec.file_type;
+            for (u32 i = 0; i < u32(rec.name_len); ++i)
+                e.name[i] = char(nm[i]);
+            e.name[rec.name_len] = '\0';
+        }
+        off += bs;
+    }
+    // Stopping on the block bound with data left would end the listing
+    // early without saying so; report it instead.
+    if (produced < cap && blk == kMaxDirBlocks && off < dir.size_bytes)
+        return Err{ErrorCode::Overflow};
+    *out_count = produced;
+    return {};
 }
 
 ::duetos::core::Result<void> Ext4ReadFile(const Volume& v, const InodeInfo& inode, u64 offset, void* buf, u64 len,
@@ -1590,7 +1682,13 @@ static i32 FindInHtreeDir(const Volume& v, const InodeInfo& dir, const char* nam
         const u32 in_block = u32(file_pos % v.block_size);
 
         u64 phys = 0;
-        if (!MapLogicalBlock(v, inode, logical, sector_size, phys))
+        const MapResult map = MapLogicalBlock(v, inode, logical, sector_size, phys);
+        if (map == MapResult::Error)
+        {
+            KLOG_WARN("fs/ext4", "read: block map failed (I/O or corrupt tree)");
+            return Err{ErrorCode::IoError};
+        }
+        if (map == MapResult::Hole)
         {
             // Hole, unwritten extent, or unmapped logical block: ext4 reads as zeroes.
             const u32 chunk_max = v.block_size - in_block;
@@ -2437,9 +2535,10 @@ void PutDirentRaw(u8* dst, u32 ino, u16 rec_len, const char* name, u32 name_len,
     for (u64 b = 0u; b < parent_blocks && b <= 0xFFFFFFFFull && !inserted; ++b)
     {
         u64 phys = 0u;
-        if (!MapLogicalBlockExtent(v, parent_ino, static_cast<u32>(b), sector_size, phys))
+        const MapResult map = MapLogicalBlockExtent(v, parent_ino, static_cast<u32>(b), sector_size, phys);
+        if (map == MapResult::Hole)
             continue;
-        if (!ReadBlockInto(v, phys, sector_size, g_w_block_scratch))
+        if (map == MapResult::Error || !ReadBlockInto(v, phys, sector_size, g_w_block_scratch))
         {
             if (is_dir)
                 (void)FreeBlock(v, sector_size, child_dir_blk);
@@ -2624,7 +2723,11 @@ void PutDirentRaw(u8* dst, u32 ino, u16 rec_len, const char* name, u32 name_len,
         if (old_tail_logical <= 0xFFFFFFFFull)
         {
             u64 tail_phys = 0u;
-            if (MapLogicalBlockExtent(v, ino, static_cast<u32>(old_tail_logical), sector_size, tail_phys))
+            const MapResult tail_map =
+                MapLogicalBlockExtent(v, ino, static_cast<u32>(old_tail_logical), sector_size, tail_phys);
+            if (tail_map == MapResult::Error)
+                return Err{ErrorCode::IoError};
+            if (tail_map == MapResult::Mapped)
             {
                 const u32 z_start = static_cast<u32>(ino.size_bytes % bs);
                 const u32 z_end = (offset / bs == old_tail_logical) ? static_cast<u32>(offset % bs) : bs;
@@ -2654,7 +2757,16 @@ void PutDirentRaw(u8* dst, u32 ino, u16 rec_len, const char* name, u32 name_len,
         const u32 chunk = (rem < avail) ? static_cast<u32>(rem) : avail;
 
         u64 phys = 0u;
-        const bool mapped = MapLogicalBlockExtent(v, ino, logical, sector_size, phys);
+        const MapResult map = MapLogicalBlockExtent(v, ino, logical, sector_size, phys);
+        if (map == MapResult::Error)
+        {
+            // A block whose mapping cannot be read must not be treated as a
+            // hole: allocating over it would graft a second extent onto a
+            // logical block that may already be mapped.
+            RollbackAllocatedBlocks(v, sector_size, alloc_count);
+            return Err{ErrorCode::IoError};
+        }
+        const bool mapped = map == MapResult::Mapped;
         if (!mapped)
         {
             if (LogicalHitsUnwrittenInline(ino, logical))
@@ -2785,7 +2897,11 @@ void PutDirentRaw(u8* dst, u32 ino, u16 rec_len, const char* name, u32 name_len,
             if (tail_logical <= 0xFFFFFFFFull)
             {
                 u64 tail_phys = 0u;
-                if (MapLogicalBlockExtent(v, ino, static_cast<u32>(tail_logical), sector_size, tail_phys))
+                const MapResult tail_map =
+                    MapLogicalBlockExtent(v, ino, static_cast<u32>(tail_logical), sector_size, tail_phys);
+                if (tail_map == MapResult::Error)
+                    return Err{ErrorCode::IoError};
+                if (tail_map == MapResult::Mapped)
                 {
                     if (!ZeroBlockTail(v, sector_size, tail_phys, static_cast<u32>(ino.size_bytes % bs), bs))
                         return Err{ErrorCode::IoError};
@@ -2811,7 +2927,11 @@ void PutDirentRaw(u8* dst, u32 ino, u16 rec_len, const char* name, u32 name_len,
     if ((new_size % bs) != 0u && keep_blocks > 0u && (keep_blocks - 1u) <= 0xFFFFFFFFull)
     {
         u64 tail_phys = 0u;
-        if (MapLogicalBlockExtent(v, ino, static_cast<u32>(keep_blocks - 1u), sector_size, tail_phys))
+        const MapResult tail_map =
+            MapLogicalBlockExtent(v, ino, static_cast<u32>(keep_blocks - 1u), sector_size, tail_phys);
+        if (tail_map == MapResult::Error)
+            return Err{ErrorCode::IoError};
+        if (tail_map == MapResult::Mapped)
         {
             if (!ZeroBlockTail(v, sector_size, tail_phys, static_cast<u32>(new_size % bs), bs))
                 return Err{ErrorCode::IoError};

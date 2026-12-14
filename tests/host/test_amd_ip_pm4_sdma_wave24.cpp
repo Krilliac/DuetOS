@@ -281,6 +281,16 @@ bool VirtioGpuFlushScanout(u32, u32, u32, u32)
     return false;
 }
 
+bool VirtioGpuShutdown()
+{
+    return true;
+}
+
+VirtioGpuRestoreResult VirtioGpuRestoreScanout()
+{
+    return VirtioGpuRestoreResult::kNothingPreserved;
+}
+
 namespace intel
 {
 void Probe(GpuInfo&) {}
@@ -293,6 +303,10 @@ void Probe(GpuInfo&) {}
 namespace nvidia
 {
 void Probe(GpuInfo&) {}
+::duetos::core::Result<void> Bringup(GpuInfo&)
+{
+    return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+}
 } // namespace nvidia
 
 namespace amd
@@ -344,6 +358,16 @@ bool FramebufferRebindExternal(void*, u64, u32, u32, u32, u8)
 }
 
 void FramebufferSetPresentHook(FramebufferPresentFn) {}
+
+FramebufferInfo FramebufferGet()
+{
+    return FramebufferInfo{};
+}
+
+bool FramebufferAvailable()
+{
+    return false;
+}
 } // namespace duetos::drivers::video
 
 // =========================================================================

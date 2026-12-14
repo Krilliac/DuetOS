@@ -2,11 +2,13 @@
 """Reverse-look-up for shell::command hashes in CRTRACE entries.
 
 The kernel records `CleanroomTraceHashToken(cmd)` (a hash of the
-command name) in the `a` slot of each `shell::command` entry, and
-the same hash of `argv[1]` in the `c` slot. This helper hashes a
-list of candidate command names with the kernel's hash function
-and prints a hash -> name table you can grep CRTRACE output
-against.
+command name; 0 when the word is not a known command) in the `a`
+slot of each `shell::command` entry and argc in the `b` slot; the
+`c` slot is 0. No argument is ever hashed (captures from before
+2026-12-12 carried an `arg1_hash` of argv[1] in `c`). This helper
+hashes a list of candidate command names with the kernel's hash
+function and prints a hash -> name table you can grep CRTRACE
+output (`cmd_hash=0x...`) against.
 
 The kernel's hash function is in
 kernel/diag/cleanroom_trace.cpp:CleanroomTraceHashToken — RFC-

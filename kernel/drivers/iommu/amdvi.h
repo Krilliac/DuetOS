@@ -26,10 +26,16 @@
 namespace duetos::drivers::iommu
 {
 
+// Domain layout mirrors VT-d (vtd_paging.h): 1 = default (unity-only in a
+// Strict kernel boot), 2 = legacy 512 GiB identity for unconverted drivers
+// (Strict only), 3.. = isolated per-device domains, ids handed out
+// round-robin with failed-flush ids quarantined.
 inline constexpr u16 kAmdViDefaultDomainId = 1u;
-inline constexpr u16 kAmdViFirstIsolatedDomainId = 2u;
-inline constexpr u32 kAmdViMaxIsolatedDomains = 32u;
+inline constexpr u16 kAmdViLegacyIdentityDomainId = 2u;
+inline constexpr u16 kAmdViFirstIsolatedDomainId = 3u;
+inline constexpr u32 kAmdViMaxIsolatedDomains = 64u;
 inline constexpr u32 kAmdViMaxDeviceUnityRegions = 16u;
+inline constexpr u32 kAmdViMaxQuarantinedDomainIds = 16u;
 
 // AMD-Vi DTE Qword 2 Interrupt Remapping bitfields (AMD IOMMU Spec §2.2.2 Table 7).
 inline constexpr u32 kAmdViDteQ2IntTabLenShift = 1u; // bits 4:1 (DTE 132:129)
@@ -109,6 +115,10 @@ struct AmdViPagingState
     bool passthrough_fallback_identity;
     u32 unity_region_count;      // Merged IVMD + critical unity regions
     u32 high_unity_region_count; // Unity regions > 512 GiB mapped in PML4
+    // Strict unity-only default (DP-20): `pml4_phys` is then the unity-only
+    // default root and `legacy_pml4_phys` the 512 GiB identity tree.
+    bool default_unity_only;
+    u64 legacy_pml4_phys;
 };
 
 struct AmdViPagingBuildConfig
@@ -117,7 +127,46 @@ struct AmdViPagingBuildConfig
     bool allow_hw_passthrough = true;
     const UnityRange* unity_regions = nullptr;
     u32 unity_region_count = 0;
+    /// Strict only: unity-only default domain plus the legacy identity tree.
+    bool strict_unity_only = false;
 };
+
+/// Isolated domain-id allocator state (round-robin over
+/// [kAmdViFirstIsolatedDomainId, 0xFFFF], quarantined ids never reused).
+/// Callers serialise access with the domain table it pairs with.
+struct AmdViDidAllocator
+{
+    u16 next_did = kAmdViFirstIsolatedDomainId;
+    u32 quarantined_count = 0u;
+    u16 quarantined_dids[kAmdViMaxQuarantinedDomainIds]{};
+};
+
+/// Never hand `domain_id` out again (its destroy flush failed). False when
+/// the list is full; the allocator then refuses every new domain.
+bool AmdViQuarantineDomainId(AmdViDidAllocator& alloc, u16 domain_id);
+
+/// Replace the DTE at `slot` with `next` without exposing a torn entry to the
+/// IOMMU's walker: qword 0 is first rewritten with IR=IW=0 (V=1, TV=1: every
+/// DMA aborted), then qwords 1..3, then qword 0 of `next` last. V=0 is never
+/// used as the intermediate state because a V=0 DTE does not translate. The
+/// caller must then issue INVALIDATE_DEVTAB_ENTRY + COMPLETION_WAIT.
+void AmdViWriteDte(amdvi::AmdViDte* slot, const amdvi::AmdViDte& next);
+
+/// `next_cfg` encoded with the interrupt-remapping qwords (2 and 3: IV,
+/// IntTabLen, IG, IntTableRootPtr, IntCtl, the pass bits) taken from `current`,
+/// so a translation change never drops a live interrupt-remapping setup.
+[[nodiscard]] amdvi::AmdViDte AmdViComposeDtePreservingIr(const amdvi::AmdViDte& current,
+                                                          const amdvi::AmdViDteConfig& next_cfg);
+
+/// The blocked DTE (V=1, TV=1, Mode=0, IR=IW=0) with `current`'s interrupt
+/// qwords preserved: every DMA from the device aborts.
+[[nodiscard]] amdvi::AmdViDte AmdViBlockedDte(const amdvi::AmdViDte& current);
+
+#if defined(DUETOS_HOST_TEST)
+/// Host-test hook observing every DTE qword store made by AmdViWriteDte.
+using AmdViDteStoreHook = void (*)(const amdvi::AmdViDte* slot, u32 qword, u64 value);
+void AmdViSetDteStoreHookForHostTest(AmdViDteStoreHook hook);
+#endif
 
 struct AmdViDeviceDomain
 {
@@ -221,6 +270,14 @@ const AmdViIommuInfo* AmdViGetIommu(u32 idx);
 /// Poll the Event Log ring on every discovered AMD-Vi IOMMU.
 u32 AmdViPollEvents();
 
+/// Receiver for every drained IO_PAGE_FAULT event (`write` = event flag RW,
+/// 0x020). Called from AmdViDrainEventsOnMmio with no amdvi lock held.
+using AmdViFaultSink = void (*)(u16 device_id, u16 segment, u64 addr, u16 flags, bool write);
+
+/// Register (or clear with nullptr) the fault sink; iommu.cpp installs its
+/// fault ring here so amdvi.cpp keeps no link dependency on it.
+void AmdViSetFaultSink(AmdViFaultSink sink);
+
 /// Snapshot of cumulative AMD-Vi Event Log drain telemetry.
 AmdViEventStats AmdViEventStatsSnapshot();
 
@@ -255,7 +312,21 @@ u32 AmdViDrainEventsOnMmio(AmdViIommuInfo& info, amdvi::AmdViEvent* last_out, bo
 ::duetos::core::Result<u16> AmdViAssignDeviceDomainWithOps(const PageTableMemOps& ops, amdvi::AmdViDte* dte_table,
                                                            u32 dte_entries, AmdViDeviceDomain* domains, u32 max_domains,
                                                            u16 pci_segment, u16 devid, const UnityRange* all_unity,
-                                                           u32 all_unity_count);
+                                                           u32 all_unity_count, AmdViDidAllocator* did_alloc = nullptr);
+
+/// Point `devid`'s DTE at the legacy identity tree with DomainID
+/// kAmdViLegacyIdentityDomainId (interrupt qwords preserved, torn-free
+/// write). BadState when `paging` has no legacy tree.
+::duetos::core::Result<void> AmdViAssignLegacyIdentityWithOps(amdvi::AmdViDte* dte_table, u32 dte_entries,
+                                                              const AmdViPagingState& paging, u16 devid);
+
+/// Set SuppressFault (DTE bit 97) on a valid DTE: translation unchanged, only
+/// the IO_PAGE_FAULT event logging stops. NotFound when the DTE is not valid.
+::duetos::core::Result<void> AmdViSetDteSuppressFaultWithOps(amdvi::AmdViDte* dte_table, u32 dte_entries, u16 devid);
+
+/// Kernel wrappers (g_domain_lock + DEVTAB invalidation on every IOMMU).
+::duetos::core::Result<void> AmdViAssignLegacyIdentity(u16 devid);
+::duetos::core::Result<void> AmdViSuppressDeviceFaults(u16 devid);
 
 ::duetos::core::Result<void> AmdViMapDevicePagesWithOps(const PageTableMemOps& ops, AmdViDeviceDomain& domain, u64 iova,
                                                         u64 phys, u32 page_count, bool ir, bool iw);

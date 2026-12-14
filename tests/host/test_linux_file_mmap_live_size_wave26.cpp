@@ -8,12 +8,17 @@
 // FileCtxDestroy (the page cache's teardown after the last munmap) is a
 // FAT32 reap point: a mapping holds its file, so dropping the last one
 // must reap the volume (fs/fat32 Fat32ReapUnreferenced) after the context
-// is gone.
+// is gone. RamVol (w2h2): a mapping fills and writes back by node id, so an
+// unlinked / replaced file is never read from or written to through its old
+// name (EIO on write and on read -- SIGBUS, never zeros: the mapping holds
+// a node reference, so "gone" means the page cannot be served), and
+// FileCtxDestroy drops that reference (RamVolNodeRelease).
 
 #include "host_test_helper.h"
 
 #include "fs/duetfs/include/duetfs.h"
 #include "fs/fat32.h"
+#include "fs/tmpfs.h"
 #include "mm/kheap.h"
 #include "proc/process.h"
 
@@ -48,6 +53,9 @@ FakeFat g_fat;
 struct FakeRamVol
 {
     std::vector<u8> data;
+    u64 node = 41;    // node id of the live file at the path
+    bool live = true; // false: unlinked (the id is retired)
+    int node_writes = 0;
 };
 FakeRamVol g_ramvol;
 
@@ -59,6 +67,9 @@ struct DestroyLog
     int reaps = 0;
     const duetos::fs::fat32::Volume* reaped = nullptr;
     int frees_at_reap = -1; // frees already done when the reap ran
+    int ram_releases = 0;
+    u64 ram_released = 0;
+    int frees_at_ram_release = -1;
 };
 DestroyLog g_destroy;
 } // namespace
@@ -155,6 +166,41 @@ i64 RamVolWrite(const char*, u64 offset, const void* buf, u64 len)
     std::memcpy(g_ramvol.data.data() + offset, buf, len);
     return static_cast<i64>(len);
 }
+// Node-addressed I/O: in place, never past the live size, refused once the
+// id is retired.
+i64 RamVolWriteNode(const char*, u64 node_id, u64 offset, const void* buf, u64 len)
+{
+    if (!g_ramvol.live || node_id != g_ramvol.node)
+        return kRamVolNodeGone;
+    ++g_ramvol.node_writes;
+    if (offset >= g_ramvol.data.size())
+        return 0;
+    if (len > g_ramvol.data.size() - offset)
+        len = g_ramvol.data.size() - offset;
+    std::memcpy(g_ramvol.data.data() + offset, buf, len);
+    return static_cast<i64>(len);
+}
+i64 RamVolReadNode(const char*, u64 node_id, u64 offset, void* buf, u64 len)
+{
+    if (!g_ramvol.live || node_id != g_ramvol.node)
+        return kRamVolNodeGone;
+    if (offset >= g_ramvol.data.size())
+        return 0;
+    if (len > g_ramvol.data.size() - offset)
+        len = g_ramvol.data.size() - offset;
+    std::memcpy(buf, g_ramvol.data.data() + offset, len);
+    return static_cast<i64>(len);
+}
+u64 RamVolNodeAcquire(const char*)
+{
+    return g_ramvol.live ? g_ramvol.node : 0;
+}
+void RamVolNodeRelease(u64 node_id)
+{
+    ++g_destroy.ram_releases;
+    g_destroy.ram_released = node_id;
+    g_destroy.frees_at_ram_release = g_destroy.frees;
+}
 namespace routing
 {
 bool IsKernelPrivateRamVolPathFake(const char*)
@@ -167,6 +213,7 @@ bool IsKernelPrivateRamVolPathFake(const char*)
 namespace duetos::subsystems::linux::internal
 {
 
+[[maybe_unused]] constexpr i64 kENOENT = -2;
 constexpr i64 kEIO = -5;
 constexpr i64 kEACCES = -13;
 constexpr i64 kEROFS = -30;
@@ -330,15 +377,42 @@ void TestFat32MappingFollowsFileByIdentity()
 void TestRamVolWritebackNeverRegrowsTruncatedFile()
 {
     g_ramvol = FakeRamVol{};
+    g_ramvol.data.assign(10, 0x00); // truncated to 10 bytes after the page dirtied
     FileCtx ctx{};
     ctx.snap.vfs_backing = core::Process::kLinuxFdBackingRamVol;
+    ctx.snap.vfs_object = g_ramvol.node; // set by the mmap
     std::strncpy(ctx.snap.path, "/tmp/x", sizeof(ctx.snap.path) - 1);
     u8 page[4096];
     std::memset(page, 0x12, sizeof(page));
-    // The cache's live size is 10 bytes (truncated after the page dirtied).
+    // The cache's live size is 10 bytes too.
     const i64 wrote = Write(&ctx, 0, page, 4096, 10);
     EXPECT_EQ(wrote, 10);
     EXPECT_EQ(g_ramvol.data.size(), 10u);
+    EXPECT_EQ(g_ramvol.node_writes, 1);
+}
+
+// The mapping's file was unlinked and the name reused by a new file (a new
+// node id; unreachable while the mapping holds its reference): the
+// writeback is an I/O error and never touches the new file; a fill is an
+// I/O error (SIGBUS), never zeros.
+void TestRamVolRetiredNodeIsNeverTouched()
+{
+    g_ramvol = FakeRamVol{};
+    g_ramvol.data.assign(4096, 0x77);
+    FileCtx ctx{};
+    ctx.snap.vfs_backing = core::Process::kLinuxFdBackingRamVol;
+    ctx.snap.vfs_object = g_ramvol.node;
+    std::strncpy(ctx.snap.path, "/tmp/x", sizeof(ctx.snap.path) - 1);
+    u8 page[4096];
+    EXPECT_EQ(Read(&ctx, 0, page, 4096, 4096), 4096);
+    EXPECT_EQ(page[0], 0x77u);
+    g_ramvol.node = 42; // unlink + create under the same name
+    std::memset(page, 0x12, sizeof(page));
+    EXPECT_EQ(Write(&ctx, 0, page, 4096, 4096), -5); // EIO
+    EXPECT_EQ(g_ramvol.data[0], 0x77u);
+    EXPECT_EQ(g_ramvol.node_writes, 0);
+    std::memset(page, 0xAB, sizeof(page));
+    EXPECT_EQ(Read(&ctx, 0, page, 4096, 4096), -5); // EIO
 }
 
 // The page cache owns the context as a heap block (KMalloc) and hands it to
@@ -381,6 +455,10 @@ void TestLastFat32MunmapReapsVolume()
     FileCtxDestroy(HeapCtx(ram));
     EXPECT_EQ(g_destroy.frees, 1);
     EXPECT_EQ(g_destroy.reaps, 0);
+    // The mapping's node reference goes with the context (after its free).
+    EXPECT_EQ(g_destroy.ram_releases, 1);
+    EXPECT_EQ(g_destroy.ram_released, 5u);
+    EXPECT_EQ(g_destroy.frees_at_ram_release, 1);
 
     g_destroy = DestroyLog{};
     FileCtxDestroy(nullptr);
@@ -395,6 +473,7 @@ int main()
     TestFat32WritebackPastMmapSize();
     TestFat32TruncatedOrReplacedFileIsNotTouched();
     TestRamVolWritebackNeverRegrowsTruncatedFile();
+    TestRamVolRetiredNodeIsNeverTouched();
     TestFat32MappingFollowsFileByIdentity();
     TestLastFat32MunmapReapsVolume();
     return duetos_host_test::finish_main("linux_file_mmap_live_size_wave26");

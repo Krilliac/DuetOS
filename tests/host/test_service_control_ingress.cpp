@@ -51,6 +51,7 @@ struct Model
     u64 broker_epoch = 0xA11CE;
     ServiceLifecycleSnapshot rows[kRows]{};
     u32 mark_ready_calls = 0;
+    u32 mark_dormant_calls = 0;
     u32 directory_lookup_calls = 0;
     u32 directory_release_calls = 0;
     u32 activate_calls = 0;
@@ -70,16 +71,46 @@ void ResetModel()
     g_model = {};
     g_model.broker_epoch = 0xA11CE;
     g_model.rows[0] = ServiceLifecycleSnapshot{
-        0x100, ServiceTransitionPhase::Running,    3,     ServiceInstanceKey{0x10001, 101}, 0, 10, 1, 0, 0,
-        0,     ServiceLifecycleBuilderState::None, false,
+        0x100,
+        ServiceTransitionPhase::Running,
+        3,
+        ServiceInstanceKey{0x10001, 101},
+        0,
+        10,
+        1,
+        0,
+        0,
+        0,
+        ServiceLifecycleBuilderState::None,
+        kServiceReadinessInitial,
     };
     g_model.rows[1] = ServiceLifecycleSnapshot{
-        0x200, ServiceTransitionPhase::Stopped,    0,     kInvalidServiceInstanceKey, 1, 20, 0, 0, 0,
-        0,     ServiceLifecycleBuilderState::None, false,
+        0x200,
+        ServiceTransitionPhase::Stopped,
+        0,
+        kInvalidServiceInstanceKey,
+        1,
+        20,
+        0,
+        0,
+        0,
+        0,
+        ServiceLifecycleBuilderState::None,
+        kServiceReadinessInitial,
     };
     g_model.rows[2] = ServiceLifecycleSnapshot{
-        0x300, ServiceTransitionPhase::Failed,     4,     kInvalidServiceInstanceKey, 2, 30, 1, 0, 1,
-        1,     ServiceLifecycleBuilderState::None, false,
+        0x300,
+        ServiceTransitionPhase::Failed,
+        4,
+        kInvalidServiceInstanceKey,
+        2,
+        30,
+        1,
+        0,
+        1,
+        1,
+        ServiceLifecycleBuilderState::None,
+        kServiceReadinessInitial,
     };
 
     g_stage.package.manifest_plan.document.service_count = Model::kRows;
@@ -197,11 +228,50 @@ ServiceLifecycleDirectoryReadyResult ServiceLifecycleBrokerMarkReady(ServiceLife
     {
         return {ServiceLifecycleStatus::StaleGeneration, ServiceDirectoryStatus::StaleKey};
     }
-    g_model.rows[0].ready = true;
+    g_model.rows[0].readiness = kServiceReadinessServing;
     return {ServiceLifecycleStatus::Ok, ServiceDirectoryStatus::Ok};
 }
 
+// Mirrors the broker contract through the real pure readiness state machine:
+// exact current instance, Dormant-class reason, and no Ready -> Dormant edge.
+ServiceLifecycleStatus ServiceLifecycleBrokerMarkDormant(ServiceLifecycleBroker* broker,
+                                                         ServiceLifecycleInstanceToken instance,
+                                                         ServiceReadinessReason reason, u64 /*now_ns*/)
+{
+    ++g_model.mark_dormant_calls;
+    if (broker != Broker() || instance.start.broker_epoch != g_model.broker_epoch ||
+        instance.start.transition.service_identity != g_model.rows[0].service_identity ||
+        instance.start.transition.generation != g_model.rows[0].transition_generation ||
+        instance.process != g_model.rows[0].instance)
+    {
+        return ServiceLifecycleStatus::StaleGeneration;
+    }
+    if (ServiceReadinessReasonClass(reason) != ServiceReadiness::Dormant)
+        return ServiceLifecycleStatus::ReadinessRejected;
+    switch (ServiceReadinessDeclarePreview(g_model.rows[0].readiness, reason))
+    {
+    case ServiceReadinessDeclareResult::Rejected:
+        return ServiceLifecycleStatus::ReadinessRejected;
+    case ServiceReadinessDeclareResult::Replayed:
+        return ServiceLifecycleStatus::Ok;
+    case ServiceReadinessDeclareResult::Applied:
+        g_model.rows[0].readiness = ServiceReadinessState{ServiceReadiness::Dormant, reason};
+        return ServiceLifecycleStatus::Ok;
+    }
+    return ServiceLifecycleStatus::CorruptState;
+}
+
 } // namespace duetos::core
+
+namespace duetos::time
+{
+// The ingress stamps MARK_DORMANT with the monotonic clock; any nonzero
+// value satisfies the modelled broker.
+u64 MonotonicNs()
+{
+    return 1'000'000ULL;
+}
+} // namespace duetos::time
 
 namespace
 {
@@ -301,8 +371,8 @@ duet_service_control_result_v1 ExpectStructured(ServiceControlIngressState& stat
     EXPECT_EQ(result.version, DUET_SERVICE_CONTROL_ABI_VERSION);
     EXPECT_EQ(result.operation, request.operation);
     EXPECT_EQ(result.status, expected);
-    EXPECT_EQ(result.reserved8, 0);
-    EXPECT_EQ(result.reserved32, 0U);
+    // `ready` is the serving bit and must agree with the readiness mirror.
+    EXPECT_EQ(result.ready != 0, result.readiness == DUET_SERVICE_CONTROL_READINESS_READY);
     EXPECT_EQ(result.reserved[0], 0ULL);
     EXPECT_EQ(result.reserved[1], 0ULL);
     return result;
@@ -337,7 +407,7 @@ void TestValidationAndAuthorization()
     request.flags = 1;
     ExpectStructured(state, self, request, DUET_SERVICE_CONTROL_STATUS_INVALID_ARGUMENT);
     request = Request(DUET_SERVICE_CONTROL_OP_DESCRIBE_SELF);
-    request.reserved[0] = 1;
+    request.readiness_reason = 1;
     ExpectStructured(state, self, request, DUET_SERVICE_CONTROL_STATUS_INVALID_ARGUMENT);
     request = Request(DUET_SERVICE_CONTROL_OP_DESCRIBE_SELF);
     request.event_sequence = 1;
@@ -398,6 +468,73 @@ void TestAliasAndAtomicReady()
     ready.process_identity++;
     ExpectStructured(state, self, ready, DUET_SERVICE_CONTROL_STATUS_STALE);
     EXPECT_EQ(g_model.mark_ready_calls, 1U);
+}
+
+// DP-23: MARK_DORMANT is a self-service declaration that never reports ready.
+void TestMarkDormantIsSelfServiceAndNeverReady()
+{
+    ResetModel();
+    ServiceControlIngressState state{};
+    EXPECT_EQ(ServiceControlIngressInitialize(&state), ServiceControlIngressStatus::Ok);
+    const ServiceControlIngressCaller self = Caller(ProcessKey{0x10001, 101}, false);
+    const ServiceControlIngressCaller outsider = Caller(ProcessKey{0x99999, 999}, false);
+
+    // Only Dormant-class reasons are declarable; the broker is never reached
+    // for a malformed declaration.
+    for (const u64 bad : {static_cast<u64>(DUET_SERVICE_READINESS_REASON_NONE),
+                          static_cast<u64>(DUET_SERVICE_READINESS_REASON_AWAITING_DECLARATION),
+                          static_cast<u64>(DUET_SERVICE_READINESS_REASON_INSTANCE_ENDED),
+                          static_cast<u64>(DUET_SERVICE_READINESS_REASON_SERVING), 8ULL, 0x100000004ULL})
+    {
+        duet_service_control_request_v1 dormant = Request(DUET_SERVICE_CONTROL_OP_MARK_DORMANT);
+        BindRequestToRow(&dormant, 0, self.process);
+        dormant.readiness_reason = bad;
+        ExpectStructured(state, self, dormant, DUET_SERVICE_CONTROL_STATUS_INVALID_ARGUMENT);
+    }
+    // A readiness reason on any other operation is a malformed request.
+    duet_service_control_request_v1 ready_with_reason = Request(DUET_SERVICE_CONTROL_OP_MARK_READY);
+    BindRequestToRow(&ready_with_reason, 0, self.process);
+    ready_with_reason.readiness_reason = DUET_SERVICE_READINESS_REASON_DORMANT_NO_DEVICE;
+    ExpectStructured(state, self, ready_with_reason, DUET_SERVICE_CONTROL_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(g_model.mark_dormant_calls, 0U);
+    EXPECT_EQ(g_model.mark_ready_calls, 0U);
+
+    duet_service_control_request_v1 dormant = Request(DUET_SERVICE_CONTROL_OP_MARK_DORMANT);
+    BindRequestToRow(&dormant, 0, self.process);
+    dormant.readiness_reason = DUET_SERVICE_READINESS_REASON_DORMANT_INGRESS_UNAVAILABLE;
+    ExpectStructured(state, outsider, dormant, DUET_SERVICE_CONTROL_STATUS_ACCESS_DENIED);
+    EXPECT_EQ(g_model.mark_dormant_calls, 0U);
+
+    // No kCapServiceControl is needed: the row is derived from the caller.
+    duet_service_control_result_v1 result = ExpectStructured(state, self, dormant, DUET_SERVICE_CONTROL_STATUS_OK);
+    EXPECT_EQ(g_model.mark_dormant_calls, 1U);
+    EXPECT_EQ(result.ready, 0U);
+    EXPECT_EQ(result.readiness, static_cast<u8>(DUET_SERVICE_CONTROL_READINESS_DORMANT));
+    EXPECT_EQ(result.readiness_reason, static_cast<u32>(DUET_SERVICE_READINESS_REASON_DORMANT_INGRESS_UNAVAILABLE));
+    EXPECT_TRUE((result.flags & DUET_SERVICE_CONTROL_RESULT_SERVICE_DORMANT) != 0);
+    EXPECT_TRUE((result.flags & DUET_SERVICE_CONTROL_RESULT_SERVICE_READY) == 0);
+
+    // DESCRIBE_SELF keeps reporting dormant, not ready.
+    result =
+        ExpectStructured(state, self, Request(DUET_SERVICE_CONTROL_OP_DESCRIBE_SELF), DUET_SERVICE_CONTROL_STATUS_OK);
+    EXPECT_EQ(result.ready, 0U);
+    EXPECT_EQ(result.readiness, static_cast<u8>(DUET_SERVICE_CONTROL_READINESS_DORMANT));
+
+    // Stale identity is refused before the broker.
+    dormant.transition_generation--;
+    ExpectStructured(state, self, dormant, DUET_SERVICE_CONTROL_STATUS_STALE);
+    dormant.transition_generation++;
+    EXPECT_EQ(g_model.mark_dormant_calls, 1U);
+
+    // Dormant -> Ready once the service really serves; Ready -> Dormant is refused.
+    duet_service_control_request_v1 ready = Request(DUET_SERVICE_CONTROL_OP_MARK_READY);
+    BindRequestToRow(&ready, 0, self.process);
+    result = ExpectStructured(state, self, ready, DUET_SERVICE_CONTROL_STATUS_OK);
+    EXPECT_EQ(result.ready, 1U);
+    EXPECT_EQ(result.readiness, static_cast<u8>(DUET_SERVICE_CONTROL_READINESS_READY));
+    EXPECT_EQ(result.readiness_reason, static_cast<u32>(DUET_SERVICE_READINESS_REASON_SERVING));
+    ExpectStructured(state, self, dormant, DUET_SERVICE_CONTROL_STATUS_REPLAY_REJECTED);
+    EXPECT_TRUE(g_model.rows[0].readiness == kServiceReadinessServing);
 }
 
 void TestPlatformAndExactMutations()
@@ -517,6 +654,7 @@ int main()
 {
     TestValidationAndAuthorization();
     TestAliasAndAtomicReady();
+    TestMarkDormantIsSelfServiceAndNeverReady();
     TestPlatformAndExactMutations();
     TestExitDeliveryAndAckReplay();
     std::puts("service-control ingress: PASS");

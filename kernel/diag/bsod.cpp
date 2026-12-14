@@ -251,11 +251,31 @@ u32 DrawBacktrace(u32 x, u32 y_top, u64 rbp, u32 max_frames, u32 fg, u32 bg)
     u32 y = y_top;
     DrawString(x, y, "Backtrace:", fg, bg);
     y += kLineH;
+    // Same bound as panic.cpp's DumpBacktrace: at the outermost frame of
+    // an arena stack RBP sits at `top - 8`, so `[rbp + 8]` is the first
+    // quad of the next slot's guard page. Validating only `rbp` (B57) let
+    // the BSOD fault there and re-enter the trap path as a bogus stack
+    // overflow. Both quads must sit inside the slot RBP started in; a zero
+    // range means "not an arena stack" (boot stack, IST), where each quad
+    // still has to pass the coarse plausibility test on its own.
+    u64 usable_lo = 0;
+    u64 usable_hi = 0;
+    if (!::duetos::mm::KernelStackUsableRangeOf(rbp, &usable_lo, &usable_hi))
+    {
+        usable_lo = 0;
+        usable_hi = 0;
+    }
     for (u32 depth = 0; depth < max_frames; ++depth)
     {
-        if (!PlausibleStackPointer(rbp))
+        if (!PlausibleStackPointer(rbp) || !PlausibleStackPointer(rbp + 8))
         {
             DrawString(x + 2 * kGlyphW, y, "[end of chain]", fg, bg);
+            y += kLineH;
+            return y;
+        }
+        if (usable_hi != 0 && (rbp < usable_lo || rbp + 16 > usable_hi))
+        {
+            DrawString(x + 2 * kGlyphW, y, "[end of chain - frame outside stack bounds]", fg, bg);
             y += kLineH;
             return y;
         }
@@ -409,19 +429,30 @@ u32 DrawMitigationsLine(u32 x, u32 y, u32 fg, u32 bg)
 // so used/free reads in KiB.
 u32 DrawMemoryLine(u32 x, u32 y, u32 fg, u32 bg)
 {
-    const mm::KernelHeapStats h = mm::KernelHeapStatsRead();
+    // Never block here (B56): a CPU the panic NMI-halted may hold the heap
+    // lock forever, and the blocking read would leave a black screen
+    // instead of a BSOD. FreeFramesCount is a plain lock-free load.
+    mm::KernelHeapStats h = {};
+    const bool heap_ok = mm::KernelHeapStatsTryRead(&h);
     const u64 free_frames = mm::FreeFramesCount();
     DrawString(x, y, "Memory:    ", fg, bg);
     u32 cx = x + 11 * kGlyphW;
-    DrawString(cx, y, "heap_used=", fg, bg);
-    cx += 10 * kGlyphW;
-    cx = DrawDecU32(cx, y, static_cast<u32>(h.used_bytes / 1024), fg, bg);
-    DrawString(cx, y, "K  free=", fg, bg);
-    cx += 8 * kGlyphW;
-    cx = DrawDecU32(cx, y, static_cast<u32>(h.free_bytes / 1024), fg, bg);
-    DrawString(cx, y, "K  frag=", fg, bg);
-    cx += 8 * kGlyphW;
-    cx = DrawDecU32(cx, y, static_cast<u32>(h.free_chunk_count), fg, bg);
+    if (heap_ok)
+    {
+        DrawString(cx, y, "heap_used=", fg, bg);
+        cx += 10 * kGlyphW;
+        cx = DrawDecU32(cx, y, static_cast<u32>(h.used_bytes / 1024), fg, bg);
+        DrawString(cx, y, "K  free=", fg, bg);
+        cx += 8 * kGlyphW;
+        cx = DrawDecU32(cx, y, static_cast<u32>(h.free_bytes / 1024), fg, bg);
+        DrawString(cx, y, "K  frag=", fg, bg);
+        cx += 8 * kGlyphW;
+        cx = DrawDecU32(cx, y, static_cast<u32>(h.free_chunk_count), fg, bg);
+    }
+    else
+    {
+        cx += DrawString(cx, y, "heap=<lock held>", fg, bg) * kGlyphW;
+    }
     DrawString(cx, y, "  frames_free=", fg, bg);
     cx += 14 * kGlyphW;
     cx = DrawDecU32(cx, y, static_cast<u32>(free_frames), fg, bg);

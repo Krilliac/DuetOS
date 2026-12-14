@@ -77,9 +77,10 @@ using CertVerifyFn = bool (*)(const u8* leaf_der, u32 leaf_len, const u8* const*
                               u32 chain_count, const char* hostname, void* ctx);
 
 /// Install the process-wide certificate verifier. Pass nullptr to
-/// fall back to the permissive default (accept-any + one warning).
-/// Set once during init; not synchronised against concurrent
-/// handshakes.
+/// uninstall it: with no verifier every handshake FAILS CLOSED (the
+/// chain is refused; see RunCertVerifier). The fn/ctx pair is swapped
+/// under the verifier lock, so a concurrent handshake sees either the
+/// old pair or the new one, never a mix.
 void TlsSocketSetVerifier(CertVerifyFn fn, void* ctx);
 
 // ---------------------------------------------------------------------------
@@ -173,6 +174,18 @@ struct TlsSocketState
     /// `ConnectionIsEstablished(&s.conn)` checks keep working, but the
     /// TLS 1.2 key fields of `conn` are wiped and unused.
     Tls13Session t13;
+    /// TLS 1.3 post-handshake message reassembly (RFC 8446 §5.1: a handshake
+    /// message may span several handshake records). `post_hs` holds the
+    /// buffered prefix (4-byte header + partial body) of one message that did
+    /// not end inside its record; `post_hs_len` is its length. A fragmented
+    /// NewSessionTicket larger than the buffer is never cacheable
+    /// (kTls13MaxTicketBytes), so it is discarded: `post_hs_skip` counts the
+    /// bytes of it still to drop. Both are zero whenever no message is open.
+    /// Owned by the thread driving TlsSocketRecv; reset on handshake and close.
+    static constexpr u32 kPostHsReasmMax = 1024;
+    u8 post_hs[kPostHsReasmMax];
+    u32 post_hs_len;
+    u32 post_hs_skip;
 };
 
 /// Run the full handshake over `transport` to completion. The ClientHello
@@ -218,12 +231,17 @@ bool TlsSocketHandshakeWithKeys(TlsSocketState* s, const TlsTransport& transport
 i64 TlsSocketSend(TlsSocketState* s, const u8* pt, u32 len);
 
 /// Read + decrypt one inbound application-data record into `buf`.
-/// Returns plaintext bytes written (>0), 0 on orderly EOF (TCP EOF or a
-/// TLS close_notify), or <0 on error. TLS 1.2: one record per call (the
-/// record must fit in `cap`). TLS 1.3: stream semantics — handshake-type
-/// records (NewSessionTicket, KeyUpdate) are consumed transparently, and a
-/// record whose plaintext exceeds `cap` is delivered across successive calls
-/// (nothing is lost; the tail is buffered inside `s`).
+/// Returns plaintext bytes written (>0), 0 on orderly EOF (an authenticated
+/// TLS close_notify only), or <0 on error. A transport EOF without
+/// close_notify is a possible truncation attack (RFC 8446 §6.1) and returns
+/// <0, never 0. Every <0 return on an established connection (transport
+/// error, truncated / oversized record, bad MAC, fatal alert, truncation)
+/// retires the connection: keys are wiped and later calls fail closed.
+/// Both versions have stream semantics: a record whose plaintext exceeds
+/// `cap` is delivered across successive calls (nothing is lost; the tail is
+/// buffered inside `s`), and empty application records are skipped. TLS 1.3
+/// additionally consumes handshake-type records (NewSessionTicket, KeyUpdate)
+/// transparently.
 i64 TlsSocketRecv(TlsSocketState* s, u8* buf, u32 cap);
 
 /// Tear the connection down: marks the state machine Failed so a stale

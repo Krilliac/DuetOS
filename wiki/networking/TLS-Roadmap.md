@@ -143,6 +143,19 @@ documents the shipped client and its known limits.
 - Hostname matching takes the CN **only when subjectAltName is absent**
   (RFC 6125 §6.4.4). A SAN that is present but names no DNS host still
   suppresses the CN.
+- An **IP-literal host** (`10.0.0.1`, `2001:db8::1`, `[2001:db8::1]`) matches
+  only an `iPAddress` SAN, octet-exact: 4 bytes for IPv4, 16 for IPv6, so
+  `::ffff:10.0.0.1` does not match a 4-byte SAN. It never matches a
+  `dNSName` that spells the address and never falls back to the CN, even
+  when the certificate has no SAN (RFC 6125 §6.2.1, RFC 2818 §3.1). A host
+  made only of digits and dots, or containing `:`, is an IP-literal attempt;
+  one that does not parse strictly (`010.0.0.1`, `1.2.3.4.5`, a `%zone`,
+  a second `::`) matches nothing rather than being retried as a DNS name.
+- The RSA `SubjectPublicKeyInfo` INTEGERs (modulus and exponent) must be
+  strict DER: non-negative, minimal, and no longer than their buffer
+  (512 bytes for the modulus, 16 for the exponent). Nothing is truncated;
+  an over-long exponent used to be clamped to its leading 16 bytes, which
+  made this parser accept a different key from the one the CA signed.
 - Embedded root store (`x509_verify.cpp:1063`–`1209`) — DigiCert, Amazon,
   GlobalSign, GoDaddy/AffirmTrust, and ISRG (Let's Encrypt, incl. the
   RSA-4096 ISRG Root X1) roots, plus P-384 ECDSA roots (DigiCert Global
@@ -155,7 +168,7 @@ documents the shipped client and its known limits.
 | Need | Have |
 | --- | --- |
 | SHA-256 / SHA-384 / SHA-512 / HMAC | `kernel/crypto/sha256.h`, `sha384.{h,cpp}`, `sha512.{h,cpp}`, `hmac.h` |
-| AES-128-GCM AEAD | `kernel/crypto/aes_gcm.{h,cpp}` |
+| AES-128-GCM AEAD | `kernel/crypto/aes_gcm.{h,cpp}` — constant-time: bitsliced AES S-box, branchless GHASH; AAD and data each capped at 2^31 bytes |
 | TLS PRF (P_SHA256) | `net::tls::TlsPrfSha256` |
 | RSA PKCS#1 v1.5 & RSASSA-PSS verify | `kernel/crypto/rsa.{h,cpp}` (SHA-256 / SHA-384 / SHA-512) |
 | BigInt (4096-bit) | `kernel/crypto/bigint.{h,cpp}` |
@@ -209,8 +222,14 @@ Each layer pins a known-answer vector at boot (grep the serial transcript):
   usable. `SanSuppressionChecks()` pins the SAN-suppresses-CN rule
   through `HostMatches()` itself.
   Hosted mirrors: `tests/host/test_x509_verify.cpp`,
-  `tests/host/test_sha512_x509.cpp`, and
-  `tests/host/test_ed25519_x509.cpp` (gate every PR).
+  `tests/host/test_sha512_x509.cpp`,
+  `tests/host/test_ed25519_x509.cpp`, and
+  `tests/host/test_crypto_hardening_w3s_d8.cpp` (IP-literal host matching,
+  strict RSA INTEGERs, GCM AAD cap, wrap-safe block loops, constant-time
+  S-box) (gate every PR).
+- `AesSelfTest` checks the constant-time S-box circuit against the FIPS 197
+  table for all 256 inputs (and the inverse round trip) before the FIPS 197
+  Appendix B / C.1 / C.3 known-answer vectors; a mismatch panics.
 - `[tls] PASS (prf + cke + record-aead + transcript + finished +
   srv-fin verify)`.
 - `[net/tls-selftest] PASS (rfc8446 tls13)` (RFC 8448 key-schedule KATs,
@@ -259,6 +278,13 @@ Sourced from live `// GAP:` markers — re-derive with
   critical `ExtendedKeyUsage` enforcement (`serverAuth`/`clientAuth`/`OCSPSigning`).
   Unimplemented structured forms (`otherName [0]`, `x400Address [3]`,
   `ediPartyName [5]`) still fail closed rather than waving unvalidated entries through.
+- **No AES-NI path.** AES runs a bitsliced constant-time S-box in
+  software (`kernel/crypto/aes.cpp`); the kernel builds with `-mno-sse` and
+  has no kernel-mode SIMD save/restore section yet, so AES-NI waits for that
+  facility.
+- **RSA public exponent capped at 16 bytes** (`kernel/crypto/x509.cpp`) —
+  a larger (still valid, RFC 8017) exponent fails closed instead of
+  connecting; real CAs issue `e = 65537`.
 - **At most 32 extensions per certificate** — the duplicate-detection
   table is bounded, and a 33rd extension is refused rather than parsed
   with an incomplete duplicate check.
@@ -279,6 +305,43 @@ Sourced from live `// GAP:` markers — re-derive with
   and constant-time crypto hygiene (`wipe.h` barriers + branchless `aes_gcm`)
   are implemented and verified in `tls_rust` (96/96 tests), `fuzz_tls`, and
   `tests/host/test_tls13.cpp` + `test_tls12_ecdhe.cpp` + `test_crypto_tls_wave12.cpp`.
+- **Record streaming is independent of TCP segmentation.** TLS 1.2
+  `ConnectionFeed` reports a record split across reads as *incomplete*
+  rather than malformed (only a length over 2^14 + 2048 is fatal,
+  `record_overflow`). `TlsSocketHandshake` reads the TLS 1.2 flights
+  one whole record at a time, so it never reads past the server Finished,
+  and it compacts absorbed first-flight records; the flight is bounded
+  only by `Connection::kHsReasmMax` (16 KiB of handshake bytes). `Recv12`
+  takes records up to 2^14 + 2048 bytes into a heap buffer and parks the
+  plaintext in `conn.hs_reasm` exactly like `Recv13`, so a 16 KiB record
+  drains through any caller buffer size. It skips empty application-data
+  records, and an authenticated `close_notify` is the only 0 (EOF) in both
+  versions. A transport EOF without `close_notify`, even at a record
+  boundary, is a possible truncation attack (RFC 8446 §6.1, RFC 5246
+  §7.2.1): `TlsSocketRecv` returns <0, so an HTTP body read to EOF
+  fails instead of accepting a truncated body. That return, and a
+  transport error or a truncated / oversized record, retires the
+  connection (state Failed, keys wiped), so a retry cannot decrypt from
+  mid-record. TLS 1.3 post-handshake messages (NewSessionTicket, KeyUpdate)
+  are reassembled across handshake records in `TlsSocketState::post_hs`
+  (1 KiB). A fragmented ticket larger than that cannot fit a cache slot,
+  so it is skipped, and any other record type arriving mid-message is
+  fatal (RFC 8446 §5.1). Pinned by `TestTls12SplitFlight`,
+  `TestTls12RecvStream`, `TestTls13FragmentedTicket`,
+  `TestTls13FragmentedKeyUpdate` and the truncation cases in
+  `TestPostHandshakeEdges` in `tests/host/test_tls13.cpp`.
+- **One `signature_algorithms` list.** All three ClientHello builders that
+  offer TLS 1.3 (`Tls13BuildClientHello*`, including the 0-RTT hello) share
+  `kClientSigAlgs` in `tls13.cpp`: RSA-PSS-SHA256, ECDSA
+  P-256/P-384/P-521, and RSA PKCS#1 SHA-256/384.
+- **TLS 1.2 warning alerts other than `close_notify` are fatal**
+  (`tls.cpp` `ConnectionDecryptApp` GAP), and so is a HelloRequest on an
+  established connection.
+- **`supported_groups` = { x25519 } only** (`tls13.cpp` GAP). A strict
+  TLS 1.2 server whose ECDSA certificate sits on P-256/P-384 will not
+  select ECDHE-ECDSA (RFC 8422 §5.1). Advertising secp256r1 would let
+  servers pick an ECDHE group this client cannot compute, because there is
+  no constant-time P-256 ECDH. That is the change to make first.
 
 ## Troubleshooting
 
@@ -286,8 +349,9 @@ Sourced from live `// GAP:` markers — re-derive with
   the client doesn't implement (anything outside the RSA + ECDHE-ECDSA
   AES-128-GCM baseline). Check the server's offered suites.
 - **Chain verification fails on a site other browsers accept** — most
-  often an unsupported signature algorithm above (RSA-PSS, P-521,
-  Ed25519) or a chain deeper than 2. These fail closed by design.
+  often a certificate outside the supported set in Known Limits (a P-521
+  SPKI in the chain, SHA-1, Ed448), a chain deeper than `kMaxChainDepth`,
+  or an unimplemented critical extension. These fail closed by design.
 - **HTTPS "connects" but trusts anything** — the caller never installed a
   verifier (`tls_socket.cpp:174`). Call `TlsSocketSetVerifier`.
 

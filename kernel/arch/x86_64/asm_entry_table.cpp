@@ -76,14 +76,16 @@ const AsmEntry kAsmEntryAnchor[] = {
 void AsmEntryAnchorReport()
 {
     /* One-line boot summary so a regression that strips one of
-     * these stays observable without a source dive. We iterate
+     * these stays observable without a source dive. "Retained",
+     * not "registered": the table only pins the symbols against
+     * --gc-sections; nothing dispatches through it. We iterate
      * the table to keep both it and every entry it references
      * reachable from the live boot path — `--gc-sections` walks
      * forward from real call sites, so a runtime read here pins
      * the symbols against the linker's reachability analysis. */
     constexpr u32 count = sizeof(kAsmEntryAnchor) / sizeof(kAsmEntryAnchor[0]);
 
-    SerialWrite("[asm] entry stubs registered: ");
+    SerialWrite("[asm] entry stubs retained: ");
     SerialWriteHex(count);
     SerialWrite(" symbols\n");
 

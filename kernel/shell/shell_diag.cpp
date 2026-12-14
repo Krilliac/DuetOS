@@ -270,6 +270,8 @@ void DoStats()
     WriteU64Dec(stats.dedup_hits);
     ConsoleWrite("\n  trap-defer: ");
     WriteU64Dec(stats.trap_deferred);
+    ConsoleWrite("\n  trap-drop : ");
+    WriteU64Dec(stats.trap_dropped);
     ConsoleWrite("\n  fat32-sink: ");
     ConsoleWriteln(duetos::diag::FixJournalPersistInstalled() ? "online" : "offline");
 

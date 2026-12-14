@@ -49,6 +49,10 @@ i64 Fat32CreateAtPath(const Volume*, const char*, const void*, u64)
 {
     return -1;
 }
+Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume*, const char*, const char*, const void*, u64)
+{
+    return Fat32ReplaceStatus::Invalid;
+}
 } // namespace duetos::fs::fat32
 
 #if !defined(DUETOS_ENABLE_IPV6_WIRE_HOOK)

@@ -114,9 +114,37 @@ u32 DmarRmrrCount();
 /// Get the i-th RMRR. Returns nullptr for out-of-range.
 const dmar::DuetosDmarRmrr* DmarRmrr(u32 index);
 
-/// Export all valid cached RMRR entries as segment-scoped `UnityRange` records
-/// into `out[0..out_capacity)`. Returns the number of valid ranges exported.
+/// Export all valid cached RMRR entries as `UnityRange` records into
+/// `out[0..out_capacity)`. An RMRR whose device scopes are all PCI endpoints
+/// that resolve to a requester id becomes one record per scoped device
+/// (devid_start == devid_end == bdf), so an isolated domain only receives the
+/// RMRRs firmware listed for that device. An RMRR with no scope, an
+/// incomplete scope list, a sub-hierarchy / non-PCI scope or a path that does
+/// not resolve stays segment-wide (every device in the segment), which keeps
+/// the device that needs it working. Returns the number of records written.
 u32 DmarCollectUnityRegions(UnityRange* out, u32 out_capacity);
+
+/// Reads the secondary bus number of the PCI-to-PCI bridge at
+/// `segment:bus:dev.func` (config offset 0x19). False when no bridge answers.
+using DmarBridgeSecondaryBusFn = bool (*)(u16 segment, u8 bus, u8 dev, u8 func, u8* secondary_out);
+
+/// Resolve a device scope's path to the requester id of its last hop: the
+/// first hop is on `start_bus`, and each further hop is on the secondary bus
+/// of the bridge named by the previous one. False when a bridge on the path
+/// does not answer or the scope has no path. Segment 0 only (no segment
+/// argument reaches pci:: config reads).
+// GAP: only PCI segment 0 resolves; scopes on other segments fail closed
+// (their RMRRs stay segment-wide) — revisit with multi-segment ECAM support.
+bool DmarResolveScopeBdf(const dmar::DuetosDmarScope& scope, u16 segment, u16* bdf_out);
+
+/// Source-id of the IOAPIC with APIC id `ioapic_id` from the DRHD device
+/// scopes (type IOAPIC, enumeration id = APIC id). False when no DRHD lists
+/// it: VT-d interrupt remapping then refuses to remap that IOAPIC's pins.
+bool DmarIoapicSourceId(u8 ioapic_id, u16* sid_out);
+
+/// Override the bridge reader (host tests; nullptr restores the default,
+/// which reads PCI config space in the kernel and fails in host builds).
+void DmarSetBridgeSecondaryBusFn(DmarBridgeSecondaryBusFn fn);
 
 /// Boot-time self-test. Synthesises a small DMAR (one DRHD + one
 /// RMRR), passes it through `duetos_dmar_parse`, and asserts that
@@ -129,6 +157,12 @@ void DmarSelfTest();
 #if defined(DUETOS_HOST_TEST)
 void DmarResetForHostTest();
 bool DmarAddRmrrForHostTest(u16 segment, u64 base_address, u64 limit_address, u8 haw = 47u);
+bool DmarAddDrhdForHostTest(u8 flags, u16 segment, u64 register_base);
+/// Append one scope to RMRR (`rmrr` = true) or DRHD `index`; `path` holds
+/// `path_len` (device, function) pairs.
+bool DmarAddScopeForHostTest(bool rmrr, u32 index, u8 scope_type, u8 enumeration_id, u8 start_bus, const u8* path,
+                             u8 path_len);
+void DmarSetScopeIncompleteForHostTest(bool rmrr, u32 index);
 #endif
 
 } // namespace duetos::drivers::iommu

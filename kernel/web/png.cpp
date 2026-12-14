@@ -14,6 +14,11 @@ inline u32 LoadU32Be(const u8* p)
     return (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | u32(p[3]);
 }
 
+inline u16 LoadU16Be(const u8* p)
+{
+    return u16((u32(p[0]) << 8) | u32(p[1]));
+}
+
 constexpr u8 kSignature[kPngSignatureBytes] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
 
 // Colour-type codes (PNG IHDR byte 9).
@@ -107,8 +112,10 @@ struct DecodeCtx
     const u8* palette_alpha;
     u32 palette_count;
     bool have_trns_color;
-    u8 trns_gray;
-    u8 trns_r, trns_g, trns_b;
+    // tRNS sample values compared against ReadSample(raw_index=true): the
+    // full 16-bit sample at depth 16, the low byte at depth <= 8.
+    u16 trns_gray;
+    u16 trns_r, trns_g, trns_b;
 };
 
 /// row_bytes for a scanline of `pixels` pixels at the header's
@@ -122,8 +129,9 @@ inline u64 RowBytesFor(const Header& hdr, u64 pixels)
 /// Read sample `sample_idx` of pixel `px` from an unfiltered raw
 /// scanline `row` (length `row_len` bytes), scaling it to an 8-bit
 /// value. Handles 1/2/4/8/16-bit depths. For palette indices (depth
-/// <= 8) the caller wants the raw index, not a scaled value — pass
-/// `raw_index = true` to get the unscaled sample. Every byte index
+/// <= 8) and the tRNS comparison the caller wants the raw sample, not a
+/// scaled value — pass `raw_index = true` to get the unscaled sample
+/// (the full big-endian 16-bit value at depth 16). Every byte index
 /// is bounded against `row_len`; an out-of-range read returns 0,
 /// which the palette path rejects downstream.
 u32 ReadSample(const u8* row, u64 row_len, const Header& hdr, u64 px, u32 sample_idx, bool raw_index)
@@ -136,7 +144,10 @@ u32 ReadSample(const u8* row, u64 row_len, const Header& hdr, u64 px, u32 sample
         const u64 byte_off = sample_ordinal * 2u;
         if (byte_off + 1u >= row_len)
             return 0;
-        // Downsample 16->8: take the high byte (big-endian sample).
+        // raw_index: the full big-endian 16-bit sample (tRNS compares all
+        // 16 bits). Otherwise downsample 16->8 by taking the high byte.
+        if (raw_index)
+            return (u32(row[byte_off]) << 8) | row[byte_off + 1u];
         return row[byte_off];
     }
     if (depth == 8)
@@ -538,8 +549,8 @@ bool PngDecodeImpl(const u8* data, u32 len, PngArena& arena, PngImage* out, Apng
     bool have_palette = false;
     // tRNS for non-palette types: a single transparent sample value.
     bool have_trns_color = false;
-    u8 trns_gray = 0;
-    u8 trns_r = 0, trns_g = 0, trns_b = 0;
+    u16 trns_gray = 0;
+    u16 trns_r = 0, trns_g = 0, trns_b = 0;
     for (u32 i = 0; i < 256; ++i)
         palette_alpha[i] = 0xFF;
 
@@ -606,19 +617,21 @@ bool PngDecodeImpl(const u8* data, u32 len, PngArena& arena, PngImage* out, Apng
                     return false;
                 // tRNS stores a 16-bit sample regardless of depth. We
                 // compare against the *raw* sample ReadSample yields:
-                // for 16-bit that's the high byte; for 8 / sub-byte
+                // the full 16-bit value at depth 16; for 8 / sub-byte
                 // the low byte holds the actual value.
-                trns_gray = (hdr.bit_depth == 16) ? chunk_data[0] : chunk_data[1];
+                trns_gray = (hdr.bit_depth == 16) ? LoadU16Be(chunk_data) : chunk_data[1];
                 have_trns_color = true;
             }
             else if (hdr.color_type == kColorRgb)
             {
                 if (chunk_len != 6)
                     return false;
-                const u32 lo = (hdr.bit_depth == 16) ? 0u : 1u;
-                trns_r = chunk_data[0 + lo];
-                trns_g = chunk_data[2 + lo];
-                trns_b = chunk_data[4 + lo];
+                // Same rule as gray: full 16-bit samples at depth 16,
+                // the low byte of each sample at depth 8.
+                const bool wide = (hdr.bit_depth == 16);
+                trns_r = wide ? LoadU16Be(chunk_data + 0) : chunk_data[1];
+                trns_g = wide ? LoadU16Be(chunk_data + 2) : chunk_data[3];
+                trns_b = wide ? LoadU16Be(chunk_data + 4) : chunk_data[5];
                 have_trns_color = true;
             }
             // tRNS on RGBA / GrayAlpha is illegal; ignore tolerantly.
@@ -773,21 +786,36 @@ bool PngDecodeImpl(const u8* data, u32 len, PngArena& arena, PngImage* out, Apng
             return false;
         const u32 mark = arena.used;
 
-        // Assemble this frame's zlib stream from its IDAT / fdAT chunks.
+        // Assemble this frame's zlib stream from its IDAT / fdAT chunks. The
+        // frame owns every data chunk of its kind between its fcTL and the
+        // next fcTL / IEND; ancillary chunks in between (tEXt, PLTE before
+        // the default image's IDAT, ...) are walked past. IDAT chunks must be
+        // consecutive (PNG), so the default image ends at the first non-IDAT
+        // chunk after its data starts. The first walk already validated every
+        // chunk's length + CRC up to IEND, so the stride below stays in range.
         u32 zlen = 0;
         u32 pos = f.dataOff;
+        bool started = false;
         while (u64(pos) + 12 <= len)
         {
             const u32 clen = LoadU32Be(data + pos);
             const u8* t = data + pos + 4;
             const u8* cd = data + pos + 8;
+            if (TagEq(t, "fcTL") || TagEq(t, "IEND"))
+                break;
             u32 skip = 0;
             if (f.fromIdat && TagEq(t, "IDAT"))
                 skip = 0;
             else if (!f.fromIdat && TagEq(t, "fdAT"))
                 skip = 4; // 4-byte sequence number precedes the data
+            else if (f.fromIdat && started)
+                break; // the IDAT run ended
             else
-                break;
+            {
+                pos += 12 + clen; // ancillary chunk between fcTL and the data
+                continue;
+            }
+            started = true;
             if (clen < skip)
                 return false;
             const u32 n = clen - skip;

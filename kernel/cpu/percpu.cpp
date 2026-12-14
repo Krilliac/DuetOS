@@ -2,6 +2,7 @@
 
 #include "acpi/acpi.h"
 #include "arch/x86_64/gdt.h"
+#include "arch/x86_64/kpti.h"
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/smp.h"
@@ -16,69 +17,83 @@ namespace
 constexpr u32 kIa32GsBaseMsr = 0xC0000101u;
 
 // Static BSP struct. Every AP will have its own heap-allocated one.
-constinit PerCpu g_bsp_percpu = {
-    .cpu_id = 0,
-    .lapic_id = 0,
-    .current_task = nullptr,
-    .current_as = nullptr, // kernel AS = boot PML4, until a process is activated
-    .need_resched = false,
-    ._pad = {},
-    .kernel_rsp = 0,           // filled on first ring3 task switch-in (sched + ring3 smoke)
-    .user_rsp_scratch = 0,     // touched only by the syscall entry stub
-    .panic_snapshot_valid = 0, // capture is filled lazily by the NMI peer-snapshot path
-    ._pad2 = {},
-    .panic_snapshot_rip = 0,
-    .panic_snapshot_rsp = 0,
-    .panic_snapshot_task = nullptr,
-    .panic_snapshot_cr2 = 0,
-    .panic_snapshot_rflags = 0,
-    .panic_snapshot_irq_depth = 0,
-    .panic_snapshot_held_lock_count = 0,
-    .panic_snapshot_topmost_lock_acq_rip = 0,
-    .panic_snapshot_topmost_lock_addr = nullptr,
-    .held_locks_count = 0,
-    ._pad3 = 0,
-    .held_locks = {},
-    .held_lock_rips = {},
-    .gdb_frozen_generation = 0,
-    .gdb_snapshot_rip = 0,
-    .gdb_snapshot_rsp = 0,
-    .gdb_snapshot_rflags = 0,
-    .gdb_frozen_frame = nullptr,
-    .ctxsw_lock_to_release = nullptr,
-    .ctxsw_lock_flags = 0,
-    .ctxsw_dying_task_to_zombie = nullptr,
-    .runq_head = {},
-    .runq_tail = {},
-    .runq_head_idle = nullptr,
-    .runq_tail_idle = nullptr,
-    .tss = nullptr,
-    .cluster_id = 0,
-    .online = false,        // PerCpuInitBsp flips this to true after the BSP installs itself
-    .tlb_ipi_ready = false, // PerCpuInitBsp flips this to true — see the comment there
-    ._pad_topo = {},
-    .runq_normal_len = 0,
-    .runq_pop_counter = 0,
-    .runq_band_len = {},
-    .sched_tasks_live = 0,
-    .sched_tasks_sleeping = 0,
-    .sched_tasks_blocked = 0,
-    .sched_tasks_created = 0,
-    .sched_tasks_reaped = 0,
-    .sched_total_ticks = 0,
-    .sched_idle_ticks = 0,
-    .idle_task = nullptr,     // published by SchedStartIdle on each CPU
-    .scheduler_ready = false, // flipped to true at the end of SchedStartIdle / SchedEnterOnAp
-    ._pad_sched_ready = {},
-    .this_cpu_selftest_counter = 0,
-    .critnest = 0,                // steady-state: no critical section active
-    .deferred_preempt = 0,        // no pending preempt at boot
-    .critical_enter_count = 0,    // stats — bumped by CriticalEnter
-    .critical_exit_count = 0,     // stats — bumped by CriticalExit
-    .critical_deferred_count = 0, // stats — bumped on deferred preempt
-    .critical_max_nesting = 0,    // high-water mark across the boot
-    ._pad_critical = {},
+// Preceded by the BSP's KPTI entry area (arch/x86_64/kpti.h): one
+// page-aligned block, so the entry area owns whole pages directly below
+// the GS base and the PerCpu itself starts on its own page (only the entry
+// area is mapped into KPTI user roots).
+struct alignas(4096) BspPercpuBlock
+{
+    u8 kpti_entry_area[arch::kKptiEntryAreaBytes];
+    PerCpu pcpu;
 };
+constinit BspPercpuBlock g_bsp_block = {
+    .kpti_entry_area = {},
+    .pcpu =
+        {
+            .cpu_id = 0,
+            .lapic_id = 0,
+            .current_task = nullptr,
+            .current_as = nullptr, // kernel AS = boot PML4, until a process is activated
+            .need_resched = false,
+            ._pad = {},
+            .kernel_rsp = 0,           // filled on first ring3 task switch-in (sched + ring3 smoke)
+            .user_rsp_scratch = 0,     // touched only by the syscall entry stub
+            .panic_snapshot_valid = 0, // capture is filled lazily by the NMI peer-snapshot path
+            ._pad2 = {},
+            .panic_snapshot_rip = 0,
+            .panic_snapshot_rsp = 0,
+            .panic_snapshot_task = nullptr,
+            .panic_snapshot_cr2 = 0,
+            .panic_snapshot_rflags = 0,
+            .panic_snapshot_irq_depth = 0,
+            .panic_snapshot_held_lock_count = 0,
+            .panic_snapshot_topmost_lock_acq_rip = 0,
+            .panic_snapshot_topmost_lock_addr = nullptr,
+            .held_locks_count = 0,
+            ._pad3 = 0,
+            .held_locks = {},
+            .held_lock_rips = {},
+            .gdb_frozen_generation = 0,
+            .gdb_snapshot_rip = 0,
+            .gdb_snapshot_rsp = 0,
+            .gdb_snapshot_rflags = 0,
+            .gdb_frozen_frame = nullptr,
+            .ctxsw_lock_to_release = nullptr,
+            .ctxsw_lock_flags = 0,
+            .ctxsw_dying_task_to_zombie = nullptr,
+            .runq_head = {},
+            .runq_tail = {},
+            .runq_head_idle = nullptr,
+            .runq_tail_idle = nullptr,
+            .tss = nullptr,
+            .cluster_id = 0,
+            .online = false,        // PerCpuInitBsp flips this to true after the BSP installs itself
+            .tlb_ipi_ready = false, // PerCpuInitBsp flips this to true — see the comment there
+            ._pad_topo = {},
+            .runq_normal_len = 0,
+            .runq_pop_counter = 0,
+            .runq_band_len = {},
+            .sched_tasks_live = 0,
+            .sched_tasks_sleeping = 0,
+            .sched_tasks_blocked = 0,
+            .sched_tasks_created = 0,
+            .sched_tasks_reaped = 0,
+            .sched_total_ticks = 0,
+            .sched_idle_ticks = 0,
+            .idle_task = nullptr,     // published by SchedStartIdle on each CPU
+            .scheduler_ready = false, // flipped to true at the end of SchedStartIdle / SchedEnterOnAp
+            ._pad_sched_ready = {},
+            .this_cpu_selftest_counter = 0,
+            .critnest = 0,                // steady-state: no critical section active
+            .deferred_preempt = 0,        // no pending preempt at boot
+            .critical_enter_count = 0,    // stats — bumped by CriticalEnter
+            .critical_exit_count = 0,     // stats — bumped by CriticalExit
+            .critical_deferred_count = 0, // stats — bumped on deferred preempt
+            .critical_max_nesting = 0,    // high-water mark across the boot
+            ._pad_critical = {},
+        },
+};
+constinit PerCpu& g_bsp_percpu = g_bsp_block.pcpu;
 
 // One-shot flag so CurrentCpuIdOrBsp can return a sane value before
 // PerCpuInitBsp has run. Without it, reading GSBASE would return 0
@@ -135,6 +150,10 @@ void PerCpuInitBsp()
     arch::SerialWrite(" addr=");
     arch::SerialWriteHex(reinterpret_cast<u64>(&g_bsp_percpu));
     arch::SerialWrite("\n");
+
+    // KPTI decision + BSP conversion. Needs GSBASE + the TSS pointer above,
+    // and must precede every AddressSpace and SmpStartAps.
+    arch::KptiInitBsp();
 }
 
 PerCpu* CurrentCpu()

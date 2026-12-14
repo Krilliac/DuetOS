@@ -37,6 +37,186 @@ centrally through `SyscallGate` (`cap_table.def`). The FS backend
 trusts that the gate already ran. See
 [`security/Capabilities.md`](../security/Capabilities.md).
 
+### System-reserved paths (enforced inside the mutators)
+
+`kCapFsWrite` is not enough to touch the boot chain or the persisted trust
+state. On **every volume carrying the DuetOS ownership marker, plus the
+selected system volume and ESP** these paths are reserved:
+
+- `/boot` and everything below it (`grub/grub.cfg`, `duetos-slot.cfg`, the
+  staged slot kernels, `.duetos-installed`);
+- `/EFI` and everything below it (the firmware-loaded
+  `/EFI/BOOT/BOOTX64.EFI` the installer and updater stage);
+- the root files `GUARD.DAT`, `TPMBASE.DAT`, `SEALKEY.DAT`, `AUTH.DUE` and
+  `AUTH.DUET`, plus any name built from one of them with a `.`, `~` or space
+  suffix (`GUARD.DAT.tmp`).
+
+The predicate is `fs::PathIsSystemReservedShape` /
+`fs::IsSystemReservedPath` (`kernel/fs/system_reserved.h`). It compares whole
+segments case-insensitively, skips `.`, collapses `..`, and counts a path as
+reserved when any prefix of that walk is.
+
+Every marker volume is gated whether or not selection picked it, so probe
+order and the window before selection never leave a DuetOS boot chain
+ungated. The selected system volume and ESP are also gated by block handle,
+so a `Volume` copy with altered marker fields is still refused. A foreign
+writable FAT32 volume (a user's own stick being made into a boot stick) is
+not gated. Today that exemption is defensive only. Foreign volumes are
+mounted read-only (`Fat32MountForeignReadOnly`), so the registry holds no
+writable foreign volume. The rule is in place for a future read-write
+interop mount.
+
+### System-volume selection (install record)
+
+`Fat32SystemVolume()` and `Fat32EspVolume()` come from the selection in
+`kernel/fs/system_volume.{h,cpp}`. The installer records each volume's
+identity in a reserved root file, `SYSVOL.DAT` (64 bytes: magic, roles
+System / Esp, identity kind, partition GUID, a random install id shared by
+the ESP and system volume of one install, CRC32). The system volume is the
+one writable owned non-RAM volume whose record names its own GPT partition
+GUID. Probe order and removable vs fixed play no part: DuetOS may run from
+USB.
+
+A selection, from the records or by legacy adoption, is only made at the
+end of a probe-all pass, which sees every registered block device. A single
+`Fat32Probe` that adopts a new owned volume runs the decision again too,
+but there it can only revoke a selection, fill in a missing ESP, or defer
+to the next probe-all pass. So a self-consistent stick that probes alone is
+never selected before the real install's volumes are seen. Boot runs a
+probe-all once storage is up. At the end of device bring-up
+`SystemVolumeSettleStart` runs a late storage pass
+(`SystemVolumeLateStoragePass`: a GPT probe of whole disks and a
+`Fat32ProbeNewBlockDevices` probe of devices registered or replaced since
+the last probe-all, RAM disks excluded, then one full selection pass) and
+starts the `sysvol-settle` task, which repeats it every 0.5 s until 30 s
+after the last non-RAM block registration, and for 5 minutes at most.
+Every GPT / FAT32 probe-all at boot holds one storage-pass mutex, because
+`GptProbe` scans with static scratch. That covers the first probe, the
+settle task, and the deferred `peexec=` / `elfexec=` volume waits with
+their per-device `Fat32Probe` retries (`SystemVolumeStorageProbeAll`).
+The window is checked before each pass, so no pass starts after it
+closes. Each settle pass also notices a selected device that vanished
+without any new adoption (the block layer does not notify the FS) and
+revokes it. GAP: the installer's own `GptProbe`
+(`fs/installer.cpp`) does not take that mutex yet. GAP: there is no
+hot-plug notification (no block-registration callback, and the AHCI / NVMe
+/ SD reattach paths never call `Fat32Probe`), so a device registered after
+the settle window counts only when something probes it (shell `mount`,
+the installer). The state machine (`Fat32SelectionState`) works like
+this:
+
+- **Unresolved:** the decision is made again on the next adoption.
+- **Selected:** chosen from the install records.
+- **Provisional:** chosen by legacy adoption.
+- **Revoked:** nothing is selected for the rest of the boot.
+
+A selection never moves to another volume.
+
+- **A copied record** on another partition does not match its GUID and is
+  ignored with a WARN.
+- **Two self-consistent system records** (a stick forging its own): nothing
+  is selected. The system files stay RAM-only. The result is denial, never
+  takeover.
+- **A recorded volume next to an unrecorded legacy install** (a volume
+  holding `/boot/duetos-slot.cfg`, `/boot/.duetos-installed`, `GUARD.DAT` or
+  `TPMBASE.DAT` without a record): nothing is selected, in either probe
+  order. Otherwise a stick carrying its own record would beat a real
+  install that predates records.
+- **Records present, none matching:** nothing is selected and no migration
+  runs.
+- **No record anywhere** (installs that predate this): legacy adoption runs
+  only from a probe-all pass, never from one device probing alone. Volumes
+  holding install evidence must all sit on one disk, otherwise nothing is
+  selected. The system volume is the first candidate on that disk (the
+  first candidate overall when nothing holds evidence). The ESP is the
+  first volume there that holds `/boot/duetos-slot.cfg`. Both records are
+  written all or nothing, with a WARN. This is trust on first use, and
+  sealing slice 4 binds the identity into the sealed key blob.
+- **A later volume contradicts the selection** (a second matching record,
+  legacy evidence), or the selected volume vanishes: the selection is
+  revoked. "Vanishes" covers a forgotten volume and a block device
+  generation change, i.e. the device was replaced behind the same handle.
+  A selected ESP is held the same way: it vanishing or being contradicted
+  revokes, it is never refilled. A missing ESP may still be filled in
+  later.
+- **Self-consistent stick before the real disk registers:** a stick with
+  its own record that is alone at the probe-all pass is selected until the
+  real install's disk is probed; then the contradiction revokes it. Like
+  the legacy trust window, sealing slice 4 closes this.
+- **Non-GPT media** (whole-device FAT32; there is no MBR partition parser):
+  the record's install id is the only distinguishing value. Copying
+  `SYSVOL.DAT` to another such stick forges it, and selection then turns
+  ambiguous and picks nothing.
+- **RAM disks** (self-test scratch disks) are never candidates.
+
+A revoke runs the hooks registered with `SystemVolumeOnRevoke`. The TPM
+sealed baseline re-publishes boot integrity as CHANGED, with a
+`baseline=UNAVAILABLE system-volume=revoked possible-tampering` line. Guard
+withdraws the GUARD.DAT exceptions that volume supplied and rewrites its
+RamVol copy. GUARD.DAT itself is not rewritten, because a revoked
+selection has no volume. Two recorded
+installs attached at once read as "several DuetOS installs present; system
+volume undecided": a configuration problem, still fail closed.
+
+`SystemVolumeUnavailable()` tells consumers of the system files apart from
+"no DuetOS volume": it is true when the latest decision was Ambiguous or
+NoMatch, or a selection was revoked or its volume vanished. Then the TPM
+sealed baseline loads its store as an I/O error (outcome Error, boot
+integrity CHANGED, with a `baseline=UNAVAILABLE ... possible-tampering`
+line and a WARN), never as absent (NoStore, UNPINNED), and GUARD.DAT
+loading logs "system volume UNAVAILABLE". Contract:
+`tools/test/test-sysvol-unavailable-contract.py`.
+
+Reserved names also match with trailing dots or spaces (`/EFI.`, `/boot `,
+`GUARD.DAT. `). Windows and UEFI firmware drop those, so the shapes name
+the same directory or file.
+
+Every public mutator runs the gate with the volume guard held, before it
+changes anything (`kernel/fs/fat32_reserved.cpp`). That covers create, write
+by path, append, truncate, delete, mkdir, rmdir, replace, and both rename
+source and rename target. The identity-addressed calls
+(`Fat32WriteInPlace`, `Fat32AppendAtSlot`, `Fat32TruncateAtSlot`) are gated
+too. They resolve the live record and refuse it when it is a reserved root
+file, the `/boot` or `/EFI` record, or a record inside one of those trees.
+An open fd therefore cannot write a reserved file either. The verdict for a
+record location is cached per volume slot until the next path-addressed
+mutation or registry change, so fd writes and mmap writeback do not walk
+the directory trees on every call. `Fat32WriteInPlace` of an entry with no
+slot identity fails closed outside a scope; every lookup and walk fills
+`slot_pos`, so only hand-built entries reach that case. The Linux
+syscalls, the native and Win32 `/disk/<idx>/` routes, the kernel shell and
+in-kernel apps all reach the same gate.
+
+Every directory walk the identity gate decides from (the root pass that
+finds `/boot` and `/EFI`, the breadth-first walk of their subdirectories,
+and the root-record name lookup) uses `WalkDirOnDisk`: the whole chain up
+to the 2 MiB FAT32 directory maximum, failing (and so refusing) past it or
+on any read or link error. `WalkDirChain` is not used there because it
+stops after 64 clusters and reports the walk complete; until 2026-12 a
+reserved directory recorded past that point (a `/boot` subdirectory, or
+`/boot` itself in a long root) was never queued, and a write by identity
+into its tree was allowed. A chain-membership test (`ChainHolds`) that
+cannot read a link, or runs into a cycle, answers `Unknown`, which refuses
+and is never cached.
+
+The only way through is `fs::SystemFileWriteScope(vol)`, an RAII object that
+holds the volume lock and marks the volume for its lifetime. The volume lock
+is exclusive, so only FAT32 calls made by the scope's own task see the mark.
+The kernel's system-file writers take it: `SaveDiskExceptions`,
+tpm-baseline `SaveStore`, and the installer / updater ESP writers
+(`WriteSystemSentinel`, `StageFileVerified`, `StageBootArtifacts`,
+`PersistSlotStateWithRoot` (which the heartbeat, updater and shell
+`bootslot` reach through `PersistSlotState`), and the updater's
+`EnsureEspDirectory`). `Fat32Format` stamps every volume it formats as
+DuetOS-owned, so an installed ESP can be the system volume. Syscall,
+subsystem and `file_route` code must never construct one or call a deputy
+that does (the installer / updater entry points above), and
+`tests/host/test_system_reserved_w2r.cpp` scans those TUs for both.
+
+A refusal returns the mutator's normal failure value (`-1`, `false`,
+`Fat32ReplaceStatus::OldPreserved`) and logs a rate-limited WARN on the 1st,
+2nd, 4th, ... refusal.
+
 ## Long File Name (LFN) Walker
 
 FAT32 stores long filenames as a chain of 32-byte LFN entries
@@ -54,9 +234,51 @@ filenames from a corrupted directory.
 
 ## Cluster Walking
 
-Cluster chains are walked through the FAT (file allocation table) in
-the standard manner. The driver reads the FAT in 4 KiB chunks
-(matching NVMe's natural granularity).
+Cluster chains are walked through the FAT (file allocation table) one
+link at a time, through a per-volume single-sector FAT cache
+(`internal::ReadFatLink`, `kernel/fs/fat32.cpp`). A link read has three
+outcomes: `Next` (a data cluster inside the volume), `End` (an
+end-of-chain mark, 0x0FFFFFF8..0x0FFFFFFF) and `Error`. `Error` covers a
+failed FAT sector read, a source cluster that is not a data cluster, and
+an invalid link: free (0), reserved (1, 0x0FFFFFF0..0x0FFFFFF6), bad
+(0x0FFFFFF7) or past the volume. It WARNs once per occurrence.
+
+**An error is never the end of the chain.** Before 2026-12 a failed read
+returned 0x0FFFFFFF, and the write paths took it for the tail. Create in
+a full directory linked the fresh cluster after the first cluster whose
+link read failed. When the FAT read then succeeded inside
+`WriteFatEntry`, a mid-chain link was overwritten and every entry behind
+it was orphaned. Append, write-past-end, truncate and rmdir had the same
+fault (rmdir saw a cut-short directory as empty and freed it). Every
+chain walk now aborts on `Error`:
+
+| Path | On a link `Error` |
+|---|---|
+| `ReserveRunInDir` / `FindFreeRunInDir` (create, mkdir, rename planting) | fails, grows nothing (`FreeRun::IoError` is distinct from `Full`) |
+| `FindInDirByName` (every "name exists?" probe before a create) | `DirFind::IoError`, never `Absent`; walks with `WalkDirOnDisk` (whole chain, 2 MiB bound) |
+| rmdir emptiness test (`DirHasOnlyDots`) | not empty (refuses), via `WalkDirOnDisk` |
+| append / write-past-end tail walk | -1, no data, link or size written |
+| truncate | the cut point's link is read before the size store; -1, nothing written |
+| `WriteInPlace` | -1 |
+| `Fat32ReleaseChain` / rollback `FreeClusterChain` | stop before freeing the cluster, leak the rest (volume stays dirty, fsck probe) |
+| `WalkDirOnDisk`, `WalkDirChain` | return false (lookups fail rather than miss) |
+| `Fat32ReadFile` / `ReadAt` / `ReadFileStream` | -1 / false, never a short file |
+| reserved-path gate (`ChainHolds`, and its tree walks via `WalkDirOnDisk`) | `Unknown`, which refuses (fail closed) |
+| `RecordInRootDir` | "maybe": the root snapshot is refilled |
+
+The raw `internal::ReadFatEntry` (error reads as 0x0FFFFFFF) is left only
+for `Fat32Trim`, which discards free (0) entries only, so an error is the
+safe "not free". GAPs: `Fat32ListDirByCluster` returns the entries read so
+far on an I/O error, because its count API has no error channel. No
+mutator decides from that listing. `WalkDirChain` still reports a chain
+longer than 64 clusters as complete; no write decision uses it (name probes,
+the rmdir emptiness test and the reserved-path gate all walk with
+`WalkDirOnDisk`). Host test: `test_fat32_link_error_b2f` uses a fault device
+that fails chosen sector reads (persistent, fail-then-succeed, or one-shot),
+plus planted free, reserved, bad and out-of-range links. It has a case for
+each row above (the run-reservation row through create only, not mkdir or
+rename), and for the reserved gate with `/boot` records planted past the
+64th cluster of `/boot` and of the root.
 
 ## Geometry Validation & Foreign-FAT Read-Only Interop Mount
 
@@ -103,9 +325,30 @@ sticks), use the explicit opt-in read-only helpers:
   failure leaves the verified staging file for recovery. Session persistence
   uses `SESSION.TMP` this way and promotes it back to `SESSION.CFG` on boot.
   FAT32 still has no journal or atomic rename-over-existing primitive, so a
-  sudden power loss may leave both names. The final name remains authoritative
-  when both exist (the delete-old boundary was not crossed); staging is used
-  only when the final name is absent.
+  sudden power loss may leave both names (each operation is crash-ordered, see
+  [Crash consistency](#crash-consistency-durable-ordering)). The final name
+  remains authoritative when both exist (the delete-old boundary was not
+  crossed); staging is used only when the final name is absent.
+- **Selection trusts the volume's own record** until sealing slice 4. A
+  forged record on a GPT stick needs a GPT entry with the system
+  partition's GUID; on non-GPT media a copied `SYSVOL.DAT` suffices (see
+  [System-volume selection](#system-volume-selection-install-record)). A Linux caller refused by the reserved-path gate sees the mutator's
+  generic errno (`ENOENT` / `EIO`), not `EACCES`, unless the
+  persistence detector runs in Deny mode.
+- **No POSIX mode or owner.** FAT32 has no field for permission bits or an
+  owner, so Linux `chmod` / `fchmod` / `fchmodat(2)` and the `chown` family
+  succeed and change nothing (`ResolveModelessFatForMutation` /
+  `ModelessFatFd` in `kernel/subsystems/linux/syscall_fs_mut.cpp`), like
+  Linux vfat mounted with `quiet`: `install -m755`, `cp -p`, pip script
+  installs and tar run as root treat an error there as fatal. `stat` keeps
+  reporting 0644 (files) / 0755 (directories) and owner 0:0. A read-only
+  volume or mount answers `EROFS`; the target must exist and `kCapFsWrite`
+  is still required. The rule applies only when the `stat` answer itself
+  came from FAT32 (`StatIsFat32Node`: st_dev / st_ino of the mapped volume's
+  entry or of the legacy `/disk/0` entry), so `/dev/null`, `/proc/...`,
+  cgroup files, a `/proc/self/fd/N` link and ramfs nodes keep the `EPERM`
+  rule even when volume 0 holds a file of the same name. Host test:
+  `test_w3u_bd_fs_metadata` (`TestFatChmodChownQuiet`, `TestQuietIsFatOnly`).
 - **No FAT16 / FAT12 fallback.** FAT32 only.
 - **exFAT lives in [`kernel/fs/exfat.{h,cpp}`](../../kernel/fs/exfat.h)**
   as a sibling backend — probe + root-directory walk are wired
@@ -121,22 +364,122 @@ sticks), use the explicit opt-in read-only helpers:
 `Fat32Sync(volume)` routes `BlockDeviceFlush` through to the
 underlying NVMe/AHCI/virtio-blk backend so a successful return
 means metadata is on non-volatile media, not just in the
-controller's volatile write cache. `Fat32DeleteAtPath` and
-`Fat32TruncateAtPath` call this internally on success, so a
-power-cut after a successful unlink can no longer leave the
-volume in a "FAT updated but dir-entry deletion lost" half-state.
+controller's volatile write cache. A device reporting
+`kBlockFlushUnsupported` is treated as success only because no barrier can
+be issued; its completed writes may still sit in a volatile cache (virtio 1.2
+§5.2.6), so durability and crash ordering are not guaranteed.
+`Fat32SyncStatus` reports `NoBarrier`.
 
 `Fat32Trim(volume)` walks the FAT, coalesces contiguous runs of
 free clusters, and hands each run to `BlockDeviceDiscard`. The
 underlying backend turns this into an NVMe DSM Deallocate / AHCI
 DATA SET MANAGEMENT TRIM / virtio-blk DISCARD command, depending
 on which device is mounted. Drives the `fstrim <volume-index>`
-shell command.
+shell command. Every release of a published chain also discards its
+runs (after a flush, below); rollback frees of never-published clusters
+do not, and `Fat32Trim` recovers those hints.
 
-`FreeClusterChain` coalesces just-freed clusters into the
-longest contiguous run and discards each before returning, so
-even an automatic `unlink` issues the trim hint on SSDs without
-the caller having to know.
+## Crash consistency (durable ordering)
+
+A write cache may persist ANY subset of the writes issued between two
+flushes, in any order, so issue order alone proves nothing. The driver
+enforces two invariants with flushes (`Fat32Barrier`,
+`fat32_write_internal.h`):
+
+- **I1 publish** - a write that makes clusters reachable (a record's first
+  cluster or size, a FAT link from a published chain) is issued only after a
+  flush covering those clusters' FAT marks and contents.
+- **I2 release** - a write that makes clusters allocatable (FAT entry -> 0,
+  discard) is issued only after a flush covering the removal of the last
+  reference to them.
+
+W = write, F = flush:
+
+| Operation | Order | A crash leaves |
+|---|---|---|
+| Create | data + FAT marks -> F -> record | nothing (+ leak) or the whole file |
+| Append / extend | (first cluster: F -> record) ; each link from the tail: F (skipped when tail and new cluster share a FAT sector) -> link ; F -> size | old or new file |
+| Delete | W record 0xE5 -> F -> FAT zeros -> F -> discard | intact file, or gone + leak |
+| Truncate to 0 | W record (first 0, size 0) -> F -> zeros -> F -> discard | old, or empty + leak |
+| Shrink | W size -> F -> W FAT[last kept] = EOC -> F -> zeros -> F -> discard | old, new, or new + leak |
+| Rename | W plant dst -> F (skipped when both records share a sector) -> W src 0xE5 -> F | src, both (twin), or dst |
+| Rename over | delete dst (above) -> rename | as above, never neither |
+| Mkdir / dir growth | zeroed cluster + EOC -> F -> record / link | |
+
+Measured flushes per operation (host test `TestFlushCountsPerOp`, no discard
+/ discard): create 1, append 1, shrink 3/4, truncate-to-0 2/3, rename 2,
+delete 2/3, the volume's first mutation of a mount +1, a privileged
+`fs.write` replace about 7.
+
+`Fat32ReleaseChain` is the only path that returns a published chain to the
+pool; `FreeClusterChain` is only the rollback free for clusters that no
+issued write ever referenced. A failed write may still reach the media (a
+timeout), so when the write that would publish a chain (record, size, FAT
+link) fails, the chain is leaked with a WARN (`Fat32LeakUnpublished`), never
+freed. A failed flush WARNs and latches the volume's
+**frees-inhibited** flag until the next mount: every later release leaks
+(WARN) instead of freeing, so an unordered write can never alias two files.
+A device with no flush support has no barrier at all: operations proceed in
+issue order with one WARN per mount ("no flush support; crash ordering not
+guaranteed") and frees are not inhibited.
+
+**Dirty flag and mount-time scan.** Before its first metadata write each
+mount clears the FAT[1] clean-shutdown bit (bit 27, both FAT copies) and
+flushes. Only a mount that FOUND the volume clean sets the bit again at
+unmount, and only if nothing leaked, the shared table is empty and frees
+were never inhibited. A volume found dirty stays dirty until an fsck
+(chkdsk / fsck.fat) clears the bit: the scan below repairs torn renames only
+(first clusters - a shared tail is invisible to it) and never certifies the
+volume. A leak after a failed write (`Fat32LeakUnpublished`) or a release
+that stops early also keeps the volume dirty and fires the fsck probe; a
+failed trailing flush latches frees-inhibited (same effect).
+
+`Fat32Probe` on a writable volume whose bit is clear WARNs ("not cleanly
+unmounted; repairing torn renames only - run chkdsk/fsck") and runs
+`Fat32ReconcileSharedChains`, an exact first-cluster scan with no
+allocation, charged to one per-mount I/O budget (2 Mi directory-sector
+reads + FAT hops, about 1 GiB of directory data). A counting walk first
+finds the 2^20-cluster windows holding two or more first clusters (and
+flags records naming a cluster outside the volume: "needs fsck"); only
+those windows are scanned, over a static 128 KiB bitmap (one bit per
+cluster). Per window, pass 1 collects the 64 smallest repeated first
+clusters, pass 2 resolves that batch (distinct owners by record address,
+plus the first two records), and the window is walked again past the batch
+while repeats were dropped. Tree walks are iterative (depth 128, cycle =
+a directory that is its own ancestor), queue 32 subdirectories per
+directory walk (a directory is re-read once per 32 children, not once per
+child), and read every directory up to the 2 MiB FAT32 maximum. A
+directory reached through two records is walked twice; its records are
+deduplicated by address, so they never look like twins. Exactly two
+distinct regular-file records with equal first cluster, size and
+attributes are a torn rename: the second-encountered record is retired
+without freeing, then a flush. Anything else (3+ owners, mismatched size
+or attributes, a directory) drops nothing: the chain goes into the
+volume's shared table (32 rows) and is never freed, truncated or appended,
+and the mount WARNs "needs fsck" and fires the (reused)
+`kStorageDeviceGone` probe; when the table overflows, frees are inhibited
+and the scan stops. A scan that cannot finish (I/O error, malformed or
+cyclic directory, exhausted budget - e.g. a crafted cross-linked
+directory DAG) inhibits frees for that mount (WARN + probe); the next
+mount scans again. The probe refuses a BPB claiming more than 0x0FFFFFF5
+data clusters (`GeometryStatus::TooManyClusters`: cluster numbers are
+28-bit), dirent first clusters are masked to 28 bits, and the scan fails
+closed (incomplete) on any first cluster past its 256 windows. Clusters past
+the BPB-declared volume (but possibly still on the device) are never read
+as directory or file data (`ReadCluster`, the scan's walk: incomplete), and
+a FAT entry past the first FAT copy is never read (a chain walk reports
+it as an I/O error, see [Cluster Walking](#cluster-walking)). A rename whose source and destination share a chain
+but differ is refused. Whether Windows / Linux honour the clean bit is
+unverified. Host test: `test_fat32_mount_scan_w2f2` (5 GiB sparse
+volume, 12,000 files, 6,000 pairs 2^20 clusters apart, 100 twins, a
+directory named twice, a 2^40-path DAG).
+
+GAPs: cross-links in the middle of a chain need a per-cluster ownership map
+(the scan compares first clusters only); leaked clusters stay allocated
+until an fsck pass exists (there is no orphan registry); the scan is
+O(tree x windows) after every unclean shutdown; a twin retired at mount can
+leave the trash index naming the retired record; a volume once found dirty
+is rescanned at every mount until an external fsck clears its bit.
 
 ## Related Pages
 

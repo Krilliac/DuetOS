@@ -32,7 +32,9 @@ bool IsCurrentUserAdmin()
 #if defined(DUETOS_HOST_TEST)
     return (g_host_is_admin != nullptr) ? g_host_is_admin() : false;
 #else
-    return duetos::core::AuthIsAdmin();
+    // The calling line's admin authority (shell_internal.h), not the
+    // console-global role.
+    return ShellLineIsAdmin();
 #endif
 }
 
@@ -691,7 +693,7 @@ void CmdRdp(const char* args)
             SetCmdExit(2);
             return;
         }
-        // Pass auth_verified=true only after AuthIsAdmin() passed above;
+        // Pass auth_verified=true only after ShellLineIsAdmin() passed above;
         // RdpServerSession::BindSession still enforces unlocked Active session
         // ownership and kCapRemoteDesktop fail-closed.
         const rdp::RdpServerStatus st = pkg::GlobalRdpBind(sid, /*auth_verified=*/true);

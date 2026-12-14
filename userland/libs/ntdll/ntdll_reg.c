@@ -862,12 +862,3 @@ __declspec(dllexport) NTSTATUS NtDeleteValueKey(HANDLE KeyHandle, UNICODE_STRING
                      : "memory");
     return (NTSTATUS)status;
 }
-
-/* ------------------------------------------------------------------
- * NtFlushKey — persist any pending writes for the key.
- *
- * v0 has no on-disk hive, so flush is a success-no-op. Provided
- * for API completeness — well-behaved app installers call it
- * after a batch of NtSetValueKey calls to ensure the writes
- * land before the installer exits.
- * ------------------------------------------------------------------ */

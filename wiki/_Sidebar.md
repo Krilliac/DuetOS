@@ -5,6 +5,7 @@
 - [Getting Started](getting-started/Getting-Started.md)
 - [Architecture Overview](getting-started/Architecture-Overview.md)
 - [Project Pillars](getting-started/Project-Pillars.md)
+- [Running Third-Party Software](getting-started/Running-Third-Party-Software.md)
 - [History](getting-started/History.md)
 - [FAQ](getting-started/FAQ.md)
 
@@ -94,6 +95,7 @@
 - [TLS Client](networking/TLS-Roadmap.md)
 - [Firewall](networking/Firewall-Roadmap.md)
 - [DRSH Remote Access](networking/DRSH-Remote-Access.md)
+- [SMB2 Client](networking/SMB2-Client.md)
 
 ### Security
 - [Auth and Login](security/Auth-and-Login.md)
@@ -104,7 +106,9 @@
 - [Driver and Fault Domains](security/Driver-Domains.md)
 - [Persistence (secrets at rest)](security/Persistence.md)
 - [TPM 2.0 (sealing half only)](security/TPM.md)
+- [Sealed Auth Store (SEALKEY.DAT + AUTH.DUE)](security/Sealing.md)
 - [W^X / NX Enforcement](security/WX-Enforcement.md)
+- [KPTI](security/KPTI.md)
 - [Hardware Safety (default-inert contract)](security/Hardware-Safety.md)
 - [Intel ME / AMD PSP Mitigation](security/ME-PSP-Mitigation.md)
 - [Attack Simulation](security/Attack-Simulation.md)

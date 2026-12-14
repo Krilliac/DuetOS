@@ -14,6 +14,7 @@
 # Env vars:
 #   DUETOS_PRESET   — kernel preset (default x86_64-debug)
 #   DUETOS_TIMEOUT  — wall-clock cap in seconds (default 60)
+#   LOG             — serial log path (default build/<preset>/iommu-smoke-<vendor>.log)
 #   IOMMU_VENDOR    — "intel" (default), "amd", or "intel-intremap" — picks
 #                     which QEMU IOMMU device to plug in. Both paths exist in
 #                     the kernel; default to intel because it matches the slice
@@ -29,6 +30,39 @@
 #                     active` + `[iommu] intremap active vendor=amd` sentinels
 #                     (amd: `amd-iommu,intremap=on`; the IOAPIC is remapped
 #                     through its IVRS special-device DeviceID).
+#   IOMMU_STRICT    — "1": DP-20 Strict per-device domain run. Adds
+#                     `iommu=strict` to the cmdline, attaches the DMA device set
+#                     (AHCI disk, NVMe, e1000e, intel-hda, virtio-blk/net/rng/
+#                     balloon with iommu_platform=on), and requires
+#                     `[iommu] strict: default domain unity-only`, the
+#                     `[boot] DMA layer: per-device IOMMU domains active` line,
+#                     one `[iommu] domain bdf=.. driver=<tag>` per tag in
+#                     IOMMU_EXPECT_DRIVERS, no `legacy-identity` line for those
+#                     tags, and no `[iommu] DMA fault` line except the probe's.
+#                     With IOMMU_INTREMAP=1 on intel also `[vtd] intremap
+#                     ioapic id=`.
+#   IOMMU_EXPECT_DRIVERS — space-separated driver tags that must get a domain
+#                     (default "virtio-blk virtio-net virtio-rng virtio-balloon";
+#                     add ahci nvme e1000 hda once those drivers attach).
+#   IOMMU_FAULT_PROBE — "1": also pass `iommu-fault-probe=1` and require
+#                     `[dma-fault-probe] PASS bdf=<b> addr=<X>` plus a
+#                     `[iommu] DMA fault ... addr=<X>` line with the same address.
+#                     GAP: amd on QEMU < 10.2.0 also accepts `[dma-fault-probe]
+#                     BLOCKED` (write stopped, frame unchanged, no fault event):
+#                     those QEMUs log no IO_PAGE_FAULT for an all-zero PTE
+#                     (hw/i386/amd_iommu.c amdvi_page_walk returns on `!pte`
+#                     before amdvi_page_fault; v10.2.0's fetch_pte walk logs
+#                     it). The event leg is checked again once CI's QEMU is
+#                     10.2.0 or newer.
+#   IOMMU_MODE      — "strict" (default with IOMMU_STRICT=1) or "passthrough":
+#                     the negative control. passthrough + IOMMU_FAULT_PROBE=1
+#                     requires `[dma-fault-probe] NOFAULT` (no fault AND the
+#                     frame was written) instead of PASS.
+#   IOMMU_VENDOR=none — no-IOMMU control: no `[iommu] domain` line allowed and
+#                     the probe (if requested) must print `SKIP`.
+#   IOMMU_VIRTIO_PLATFORM — "1" (default) or "0": drop iommu_platform=on from
+#                     the virtio devices (negative control: the kernel must log
+#                     that ACCESS_PLATFORM was not offered).
 #
 # What this script proves:
 #   - DmarInit() actually decodes a real DMAR ACPI table (not just
@@ -62,6 +96,11 @@ PRESET="${DUETOS_PRESET:-x86_64-debug}"
 TIMEOUT_SECS="${DUETOS_TIMEOUT:-60}"
 VENDOR="${IOMMU_VENDOR:-intel}"
 INTREMAP="${IOMMU_INTREMAP:-0}"
+STRICT="${IOMMU_STRICT:-0}"
+FAULT_PROBE="${IOMMU_FAULT_PROBE:-0}"
+MODE="${IOMMU_MODE:-strict}"
+VIRTIO_PLATFORM="${IOMMU_VIRTIO_PLATFORM:-1}"
+EXPECT_DRIVERS="${IOMMU_EXPECT_DRIVERS:-virtio-blk virtio-net virtio-rng virtio-balloon}"
 
 if [[ "${VENDOR}" == "intel-intremap" ]]; then
     VENDOR="intel"
@@ -100,8 +139,12 @@ case "${VENDOR}" in
             )
         fi
         ;;
+    none)
+        IOMMU_DEVICE=""
+        EXPECT_LINE="^\[dmar\] |^\[ivrs\] |^\[iommu\] "
+        ;;
     *)
-        echo "iommu-smoke: unknown IOMMU_VENDOR='${VENDOR}' (use intel|amd|intel-intremap)" >&2
+        echo "iommu-smoke: unknown IOMMU_VENDOR='${VENDOR}' (use intel|amd|intel-intremap|none)" >&2
         exit 2
         ;;
 esac
@@ -111,17 +154,40 @@ REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
 BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
 BOOT_ISO="${BUILD_DIR}/duetos.iso"
 
-if [[ "${INTREMAP}" == "1" ]]; then
+if [[ "${STRICT}" == "1" && "${VENDOR}" == "intel" && "${INTREMAP}" == "1" ]]; then
+    EXTRA_EXPECT_LINES+=("^\[vtd\] intremap ioapic id=[0-9]+ sid=")
+fi
+if [[ "${STRICT}" == "1" && "${VENDOR}" != "none" && "${MODE}" == "strict" ]]; then
+    EXTRA_EXPECT_LINES+=(
+        "^\[iommu\] strict: default domain unity-only"
+        "^\[boot\] DMA layer: per-device IOMMU domains active"
+    )
+fi
+NEED_CMDLINE=0
+if [[ "${INTREMAP}" == "1" || "${STRICT}" == "1" ]]; then
+    NEED_CMDLINE=1
+fi
+
+if [[ "${NEED_CMDLINE}" == "1" ]]; then
     KERNEL_ELF="${BUILD_DIR}/kernel/duetos-kernel.elf"
     if [[ ! -f "${KERNEL_ELF}" ]]; then
         echo "iommu-smoke: no kernel ELF at ${KERNEL_ELF} — build preset ${PRESET} first" >&2
         exit 2
     fi
     if ! command -v grub-mkrescue >/dev/null 2>&1; then
-        echo "iommu-smoke: IOMMU_INTREMAP=1 requires grub-mkrescue to pass iommu=intremap" >&2
+        echo "iommu-smoke: IOMMU_INTREMAP=1 / IOMMU_STRICT=1 require grub-mkrescue to pass the cmdline" >&2
         exit 2
     fi
-    INTREMAP_CMDLINE="boot=desktop autologin=1 iommu=intremap"
+    INTREMAP_CMDLINE="boot=desktop autologin=1"
+    if [[ "${STRICT}" == "1" ]]; then
+        INTREMAP_CMDLINE="${INTREMAP_CMDLINE} iommu=${MODE}"
+    fi
+    if [[ "${INTREMAP}" == "1" ]]; then
+        INTREMAP_CMDLINE="${INTREMAP_CMDLINE} iommu=intremap"
+    fi
+    if [[ "${FAULT_PROBE}" == "1" ]]; then
+        INTREMAP_CMDLINE="${INTREMAP_CMDLINE} iommu-fault-probe=1"
+    fi
     if [[ -n "${DUETOS_EXTRA_CMDLINE:-}" ]]; then
         INTREMAP_CMDLINE="${INTREMAP_CMDLINE} ${DUETOS_EXTRA_CMDLINE}"
     fi
@@ -149,6 +215,8 @@ set timeout=0
 set default=0
 menuentry "DuetOS — IOMMU intremap smoke" {
     multiboot2 /boot/duetos-kernel.elf ${INTREMAP_CMDLINE}
+    # GRUB 2.12 EFI heap headroom before boot; see boot/grub/grub.cfg.
+    set duetos_heap_pad="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; for duetos_heap_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do set duetos_heap_pad="\${duetos_heap_pad}\${duetos_heap_pad}"; done; unset duetos_heap_pad; unset duetos_heap_i
     boot
 }
 EOF
@@ -174,16 +242,51 @@ if [[ ! -f "${OVMF_VARS}" ]]; then
     cp /usr/share/OVMF/OVMF_VARS_4M.fd "${OVMF_VARS}"
 fi
 
-LOG="${LOG:-/tmp/iommu-smoke.log}"
+# Per build tree and vendor by default: a shared /tmp name let concurrent runs
+# (other worktrees, the other vendor) overwrite each other's serial log.
+LOG="${LOG:-${BUILD_DIR}/iommu-smoke-${VENDOR}.log}"
 
 # Late-boot liveness marker: printed by the timer IRQ handler
 # (kernel/arch/x86_64/timer.cpp) every 5 s of ticks. It can only appear if
 # interrupt delivery survived IOMMU translation + intremap activation.
 LATE_BOOT_MARKER="\[tick-irq\] g_ticks="
 
-# Note: deliberately a minimal QEMU command — no NVMe / AHCI / xHCI
-# clutter. We only need DMAR/VT-d code path to run, so the smallest
-# possible device set keeps the boot fast and the log focused.
+# Without IOMMU_STRICT the QEMU command is deliberately minimal (only the
+# DMAR/VT-d decode path has to run). IOMMU_STRICT adds every DMA device class
+# DP-20 isolates; the virtio devices need iommu_platform=on, otherwise QEMU
+# lets them bypass the vIOMMU and their domains prove nothing.
+QEMU_IOMMU_ARGS=()
+if [[ -n "${IOMMU_DEVICE}" ]]; then
+    QEMU_IOMMU_ARGS=(-device "${IOMMU_DEVICE}")
+fi
+QEMU_DMA_ARGS=()
+if [[ "${STRICT}" == "1" ]]; then
+    DISK_DIR="${BUILD_DIR}/iommu-smoke-disks"
+    mkdir -p "${DISK_DIR}"
+    for d in ahci nvme vblk; do
+        [[ -f "${DISK_DIR}/${d}.img" ]] || truncate -s 16M "${DISK_DIR}/${d}.img"
+    done
+    VPLAT=",disable-legacy=on"
+    if [[ "${VIRTIO_PLATFORM}" == "1" ]]; then
+        VPLAT=",iommu_platform=on,disable-legacy=on"
+    fi
+    QEMU_DMA_ARGS=(
+        -drive "file=${DISK_DIR}/ahci.img,if=none,id=ahcidisk,format=raw"
+        -device "ide-hd,drive=ahcidisk,bus=ide.0"
+        -drive "file=${DISK_DIR}/nvme.img,if=none,id=nvmedisk,format=raw"
+        -device "nvme,drive=nvmedisk,serial=duetosiommu"
+        -netdev "user,id=net0" -device "e1000e,netdev=net0"
+        -device "intel-hda" -device "hda-duplex"
+        -drive "file=${DISK_DIR}/vblk.img,if=none,id=vblkdisk,format=raw"
+        -device "virtio-blk-pci,drive=vblkdisk${VPLAT}"
+        -netdev "user,id=net1" -device "virtio-net-pci,netdev=net1${VPLAT}"
+        -device "virtio-rng-pci${VPLAT}"
+        -device "virtio-balloon-pci${VPLAT}"
+        # An unconverted class (xHCI 0C/03/30): exercises the legacy-identity
+        # row + summary gate below with at least one real device.
+        -device "qemu-xhci"
+    )
+fi
 # The exit status is captured, not discarded: with -no-shutdown the guest
 # never powers off, so `timeout` ending QEMU (124) is the expected outcome;
 # anything else but 0 means QEMU itself failed.
@@ -196,7 +299,8 @@ timeout "${TIMEOUT_SECS}" qemu-system-x86_64 \
     -display none \
     -serial stdio \
     -no-reboot -no-shutdown \
-    -device "${IOMMU_DEVICE}" \
+    ${QEMU_IOMMU_ARGS[@]+"${QEMU_IOMMU_ARGS[@]}"} \
+    ${QEMU_DMA_ARGS[@]+"${QEMU_DMA_ARGS[@]}"} \
     -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
     -drive "if=pflash,format=raw,file=${OVMF_VARS}" \
     -drive "file=${BOOT_ISO},index=2,media=cdrom,readonly=on,format=raw" \
@@ -247,13 +351,93 @@ if [[ -z "${LATE_LINE}" || "${LATE_LINE}" -le "${LAST_SENTINEL_LINE}" ]]; then
     exit 1
 fi
 
-if [[ "${INTREMAP}" == "1" ]] && grep -qE "PANIC|DUETOS CRASH|triple fault" "${LOG}"; then
+fail_dp20() {
+    echo "iommu-smoke: FAIL -- $1" >&2
+    grep -nE "^\[iommu\]|^\[dma-fault-probe\]|^\[boot\] DMA layer" "${LOG}" | tail -40 >&2 || true
+    exit 1
+}
+
+if [[ "${STRICT}" == "1" && "${VENDOR}" == "none" ]]; then
+    grep -qE "^\[iommu\] domain bdf=" "${LOG}" && fail_dp20 "no-IOMMU control printed an [iommu] domain line"
+    if [[ "${FAULT_PROBE}" == "1" ]]; then
+        grep -qE "^\[dma-fault-probe\] SKIP" "${LOG}" || fail_dp20 "no-IOMMU control: probe did not print SKIP"
+    fi
+elif [[ "${STRICT}" == "1" && "${MODE}" == "passthrough" ]]; then
+    grep -qE "^\[iommu\] domain bdf=" "${LOG}" && fail_dp20 "passthrough control printed an isolated [iommu] domain line"
+    if [[ "${FAULT_PROBE}" == "1" ]]; then
+        grep -qE "^\[dma-fault-probe\] NOFAULT" "${LOG}" || fail_dp20 "passthrough control: probe did not print NOFAULT"
+    fi
+elif [[ "${STRICT}" == "1" ]]; then
+    for tag in ${EXPECT_DRIVERS}; do
+        grep -qE "^\[iommu\] domain bdf=[0-9a-fA-F:.x]+ .*driver=${tag}( |$)" "${LOG}" ||
+            fail_dp20 "no '[iommu] domain bdf=.. driver=${tag}' line"
+    done
+    # Only the unconverted classes (USB 0C/03, display 03/xx, Wi-Fi 02/80) may
+    # sit in the legacy identity domain.
+    while IFS= read -r lline; do
+        grep -qiE "class=(0C/03|03/[0-9A-F]{2}|02/80)/" <<< "${lline}" ||
+            fail_dp20 "unexpected legacy-identity device: ${lline}"
+    done < <(grep -E "^\[iommu\] legacy-identity bdf=" "${LOG}" || true)
+    # Every assigned device must have its own line-anchored row: the summary
+    # count has to be on a line of its own and equal the number of rows the
+    # class gate above just checked (a row glued onto another line escapes it).
+    LEGACY_SUMMARY="$(grep -E "^\[iommu\] legacy-identity devices=" "${LOG}" | tail -1 || true)"
+    LEGACY_SUMMARY="${LEGACY_SUMMARY%$'\r'}"
+    [[ "${LEGACY_SUMMARY}" =~ ^\[iommu\]\ legacy-identity\ devices=([0-9]+)$ ]] ||
+        fail_dp20 "legacy-identity summary line is '${LEGACY_SUMMARY:-absent}', want '[iommu] legacy-identity devices=<n>'"
+    LEGACY_COUNT="${BASH_REMATCH[1]}"
+    LEGACY_ROWS="$(grep -cE "^\[iommu\] legacy-identity bdf=" "${LOG}" || true)"
+    [[ "${LEGACY_COUNT}" == "${LEGACY_ROWS}" ]] ||
+        fail_dp20 "legacy-identity devices=${LEGACY_COUNT} but ${LEGACY_ROWS} line-anchored device rows"
+    if [[ "${VIRTIO_PLATFORM}" == "0" ]]; then
+        grep -qE "ACCESS_PLATFORM" "${LOG}" ||
+            fail_dp20 "virtio without iommu_platform: kernel did not log the missing ACCESS_PLATFORM"
+    fi
+    PROBE_ADDR=""
+    if [[ "${FAULT_PROBE}" == "1" ]]; then
+        PROBE_LINE="$(grep -E "^\[dma-fault-probe\] " "${LOG}" | tail -1 || true)"
+        PROBE_LINE="${PROBE_LINE%$'\r'}" # serial logs end lines with CR LF
+        # QEMU's amd-iommu logs an IO_PAGE_FAULT for a not-present PTE only
+        # from v10.2.0 (see the IOMMU_FAULT_PROBE note in the header).
+        QEMU_VER="$(qemu-system-x86_64 --version | sed -nE '1s/.*version ([0-9]+)\.([0-9]+).*/\1 \2/p')"
+        AMD_EVENT_GAP=0
+        if [[ "${VENDOR}" == "amd" && -n "${QEMU_VER}" ]]; then
+            read -r QEMU_MAJ QEMU_MIN <<< "${QEMU_VER}"
+            if ((QEMU_MAJ < 10 || (QEMU_MAJ == 10 && QEMU_MIN < 2))); then
+                AMD_EVENT_GAP=1
+            fi
+        fi
+        if [[ "${AMD_EVENT_GAP}" == "1" && "${PROBE_LINE}" == "[dma-fault-probe] BLOCKED "* ]]; then
+            grep -qE " isolated=1 fault=0 unchanged=1 issued=1 followup=1$" <<< "${PROBE_LINE}" ||
+                fail_dp20 "probe BLOCKED line has unexpected flags: '${PROBE_LINE}'"
+            echo "iommu-smoke: GAP -- QEMU ${QEMU_VER/ /.} amd-iommu logs no IO_PAGE_FAULT for a not-present PTE;" \
+                "checked that the out-of-domain write was blocked (frame unchanged), not the fault event"
+        else
+            [[ "${PROBE_LINE}" == "[dma-fault-probe] PASS "* ]] ||
+                fail_dp20 "probe line is '${PROBE_LINE:-absent}', want PASS"
+            PROBE_ADDR="$(sed -nE 's/.* addr=(0x[0-9A-Fa-f]+).*/\1/p' <<< "${PROBE_LINE}")"
+            [[ -n "${PROBE_ADDR}" ]] || fail_dp20 "probe PASS line carries no addr="
+            grep -qiE "^\[iommu\] DMA fault .*addr=${PROBE_ADDR}( |$)" "${LOG}" ||
+                fail_dp20 "no [iommu] DMA fault line with the probe address ${PROBE_ADDR}"
+        fi
+    fi
+    # Every DMA fault must be the probe's own.
+    while IFS= read -r fline; do
+        if [[ -z "${PROBE_ADDR}" ]] || ! grep -qiE "addr=${PROBE_ADDR}( |$)" <<< "${fline}"; then
+            fail_dp20 "unexpected DMA fault: ${fline}"
+        fi
+    done < <(grep -E "^\[iommu\] DMA fault vendor=" "${LOG}" || true)
+fi
+
+if [[ "${INTREMAP}" == "1" || "${STRICT}" == "1" ]] && grep -qE "PANIC|DUETOS CRASH|triple fault" "${LOG}"; then
     echo "iommu-smoke: FAIL — crash signature detected during intremap boot" >&2
     grep -nE "PANIC|DUETOS CRASH|triple fault" "${LOG}" | head -10 >&2
     exit 1
 fi
 
-if [[ "${INTREMAP}" == "1" ]]; then
+if [[ "${STRICT}" == "1" ]]; then
+    echo "iommu-smoke: OK — ${VENDOR^^} DP-20 ${MODE} run (drivers: ${EXPECT_DRIVERS}; fault probe=${FAULT_PROBE})"
+elif [[ "${INTREMAP}" == "1" ]]; then
     echo "iommu-smoke: OK — live ${VENDOR^^} IOMMU + intremap activation succeeded"
 else
     echo "iommu-smoke: OK — live ${VENDOR^^} IOMMU decode succeeded"

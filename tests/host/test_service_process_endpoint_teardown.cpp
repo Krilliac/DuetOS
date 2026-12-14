@@ -239,10 +239,10 @@ struct Fixture
         service = reserved.reservation.service;
         EXPECT_EQ(ServiceDirectoryPublishRegistration(&directory, &reserved.reservation, owner),
                   ServiceDirectoryStatus::Ok);
-        bool lifecycle_ready = false;
+        ServiceReadinessState lifecycle_ready = kServiceReadinessInitial;
         EXPECT_EQ(ServiceDirectoryCommitJointReady(&directory, service, owner, &lifecycle_ready),
                   ServiceDirectoryStatus::Ok);
-        EXPECT_TRUE(lifecycle_ready);
+        EXPECT_TRUE(lifecycle_ready == kServiceReadinessServing);
         const ServiceDirectoryLookupResult looked_up = ServiceDirectoryLookup(&directory, &name);
         EXPECT_EQ(looked_up.status, ServiceDirectoryStatus::Ok);
         pin = looked_up.pin;

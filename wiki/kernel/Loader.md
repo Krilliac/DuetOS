@@ -174,10 +174,33 @@ binary is in flight.
 Firmware is a different beast: opaque blobs from a vendor that drivers
 hand the device. The loader exists to enforce three things:
 
-- **Source policy** — `FwSetSourcePolicy()` controls whether firmware is
-  loaded from a built-in package, the FAT32 `/FIRMWARE/` directory, or
-  not at all. See [Wireless Firmware](../drivers/Wireless-Firmware.md)
-  for the trust model.
+- **Source policy** — `FwSetSourcePolicy()` chooses between the open
+  (`/lib/firmware/duetos/open/`) and vendor (`/lib/firmware/`) namespaces.
+  Both resolve only through the trusted ramfs root (`RamfsTrustedRoot()`),
+  i.e. files baked into the kernel image at build time
+  (`DUETOS_FIRMWARE_STAGING_DIR` → `tools/build/gen-firmware-ramfs.py`);
+  no disk volume is consulted. See
+  [Wireless Firmware](../drivers/Wireless-Firmware.md).
+- **Trust basis** — a `DUETFWPK` package always has its SHA-256 payload
+  digest checked, and its `FWSG` signature is verified against
+  `kFwTrustRoots` (the dev root in Debug only; the
+  `DUETOS_FW_TRUST_ROOT_HEADER` production root, or nothing, otherwise).
+  Signatures are **required** unless `DUETOS_FW_REQUIRE_SIGNATURE=0` (the
+  Debug default; a non-Debug configure with it OFF prints a CMake warning,
+  and a TU built without the define requires them). `FwBlob::verified`
+  means provenance: it is true only for a package whose signature
+  verified against a trust root. An unsigned package that a
+  `DUETOS_FW_REQUIRE_SIGNATURE=0` build lets load comes back with
+  `verified = false` and the hit line reads `(duetfw package, UNSIGNED:
+  DUETOS_FW_REQUIRE_SIGNATURE=0)`; a signed one reads `(duetfw package,
+  signature verified)`. The SHA-256 digest alone proves only that the
+  envelope is self-consistent, so it never sets the flag
+  (`tests/host/test_fw_blob_provenance_w3s8.cpp`). A raw (non-package)
+  blob is **trusted by the image**: the loader refuses any runtime-created
+  (mutable) ramfs node, so a raw blob can only be image-baked; it is
+  returned with `verified = false` and logged as `(raw, trusted by image)`.
+  Every refused package logs a `[W] core/fw-loader ... REFUSED` line with
+  the reason (no trusted root / unsigned / bad signature / lab opt-in).
 - **Trace ring** — every firmware load (request, hit, miss) leaves a
   one-liner in the firmware trace ring, readable with the shell `fw`
   command. The cleanroom-trace exercise in

@@ -165,6 +165,38 @@ struct [[gnu::packed]] MadtLocalX2Apic
     u32 processor_uid; // ACPI Processor UID (matches DSDT Device(_UID))
 };
 
+static_assert(sizeof(MadtIoApic) == 12, "MADT type-1 entry is 12 bytes (ACPI 6.5 5.2.12.3)");
+static_assert(sizeof(MadtIntSourceOverride) == 10, "MADT type-2 entry is 10 bytes (ACPI 6.5 5.2.12.5)");
+static_assert(sizeof(MadtLapicAddrOverride) == 12, "MADT type-5 entry is 12 bytes (ACPI 6.5 5.2.12.8)");
+static_assert(sizeof(MadtLocalX2Apic) == 16, "MADT type-9 entry is 16 bytes (ACPI 6.5 5.2.12.12)");
+
+// Smallest legal length (2-byte header included) of every MADT entry
+// type ParseMadt knows. The walk only proves the header fits; each typed
+// case then casts and reads its whole body, so an entry that declares a
+// shorter length than its type's body would read the next entry's bytes,
+// or past the table end for the final entry. Types not listed here are
+// skipped without touching their body, so the header is all they need.
+constexpr u8 MadtEntryMinLength(u8 type)
+{
+    switch (type)
+    {
+    case kMadtEntryLapic:
+        return 8;
+    case kMadtEntryIoApic:
+        return 12;
+    case kMadtEntryIntSourceOverride:
+        return 10;
+    case kMadtEntryLapicAddrOverride:
+        return 12;
+    case kMadtEntryLocalX2Apic:
+        return 16;
+    case kMadtEntryLocalX2ApicNmi:
+        return 12;
+    default:
+        return 2;
+    }
+}
+
 // Multiboot2 ACPI tag headers are identical in layout — an 8-byte tag
 // header followed by the actual RSDP bytes.
 struct [[gnu::packed]] MbAcpiTag
@@ -402,6 +434,16 @@ bool ChecksumOk(const void* p, u32 length)
         sum = static_cast<u8>(sum + bytes[i]);
     }
     return sum == 0;
+}
+
+// Gate for the FADT-referenced DSDT, applied once the whole table is
+// mapped: the same signature + checksum test every other consumed table
+// (and every SSDT) passes before its bytes are trusted. `h->length` has
+// already been bounded by AcpiTableLengthValid and mapped in full.
+bool DsdtTableValid(const SdtHeader* h)
+{
+    return h != nullptr && h->length >= sizeof(SdtHeader) && BytesEqual(h->signature, "DSDT", 4) &&
+           ChecksumOk(h, h->length);
 }
 
 // Tag walker that doesn't require any other helpers. We can't reuse the
@@ -805,6 +847,15 @@ void ParseMadt(const Madt& madt)
         {
             PanicAcpi("MADT entry runs past table length — malformed table");
         }
+        // The length fits the table but may still be shorter than the
+        // typed body read below. Skip such an entry rather than read
+        // its neighbour's bytes as an APIC ID or IOAPIC address.
+        if (h->length < MadtEntryMinLength(h->type))
+        {
+            KLOG_WARN_V("acpi", "MADT entry shorter than its type's minimum length; skipped", h->type);
+            cursor += h->length;
+            continue;
+        }
 
         switch (h->type)
         {
@@ -998,15 +1049,23 @@ void ParseFadt(const Fadt& fadt)
             KLOG_INFO_V("acpi", "FADT resolved 64-bit X_DSDT", ptrs.dsdt);
         }
         const auto* dsdt_probe = static_cast<const SdtHeader*>(AcpiTryMapPhys(ptrs.dsdt, sizeof(SdtHeader)));
-        if (dsdt_probe != nullptr && AcpiTableLengthValid(dsdt_probe->length) &&
-            AcpiTryMapPhys(ptrs.dsdt, dsdt_probe->length) != nullptr)
+        const auto* dsdt_full = (dsdt_probe != nullptr && AcpiTableLengthValid(dsdt_probe->length))
+                                    ? static_cast<const SdtHeader*>(AcpiTryMapPhys(ptrs.dsdt, dsdt_probe->length))
+                                    : nullptr;
+        if (dsdt_full == nullptr)
         {
-            g_dsdt_address = ptrs.dsdt;
-            g_dsdt_length = dsdt_probe->length;
+            KLOG_WARN_V("acpi", "FADT DSDT address unmappable or invalid length — DSDT unavailable", ptrs.dsdt);
+        }
+        else if (!DsdtTableValid(dsdt_full))
+        {
+            // Same policy as a corrupt SSDT: AmlInit and every DSDT
+            // scanner would otherwise walk unverified bytes.
+            KLOG_WARN_V("acpi", "FADT DSDT signature or checksum bad — DSDT ignored", ptrs.dsdt);
         }
         else
         {
-            KLOG_WARN_V("acpi", "FADT DSDT address unmappable or invalid length — DSDT unavailable", ptrs.dsdt);
+            g_dsdt_address = ptrs.dsdt;
+            g_dsdt_length = dsdt_full->length;
         }
     }
 }
@@ -2072,6 +2131,36 @@ void AcpiUnderflowSelfTest()
         }
     }
 
+    // DSDT gate: a well-formed synthetic DSDT passes; a wrong checksum
+    // byte or a wrong signature is refused, like a corrupt SSDT.
+    {
+        alignas(8) u8 dsdt_buf[sizeof(SdtHeader) + 4] = {};
+        auto* d = reinterpret_cast<SdtHeader*>(dsdt_buf);
+        d->signature[0] = 'D';
+        d->signature[1] = 'S';
+        d->signature[2] = 'D';
+        d->signature[3] = 'T';
+        d->length = sizeof(dsdt_buf);
+        d->revision = 2;
+        dsdt_buf[sizeof(SdtHeader)] = 0x10; // AML ScopeOp — arbitrary body bytes
+        dsdt_buf[sizeof(SdtHeader) + 1] = 0x05;
+        u8 sum = 0;
+        for (u8 b : dsdt_buf)
+            sum = static_cast<u8>(sum + b);
+        d->checksum = static_cast<u8>(0x100u - sum);
+        if (!DsdtTableValid(d))
+            core::Panic("acpi", "AcpiUnderflowSelfTest: well-formed DSDT refused");
+        d->checksum = static_cast<u8>(d->checksum + 1u);
+        if (DsdtTableValid(d))
+            core::Panic("acpi", "AcpiUnderflowSelfTest: bad-checksum DSDT accepted");
+        d->checksum = static_cast<u8>(d->checksum - 1u);
+        d->signature[0] = 'S'; // "SSDT": checksum still balances after the swap below
+        dsdt_buf[sizeof(SdtHeader) + 2] = static_cast<u8>(dsdt_buf[sizeof(SdtHeader) + 2] + ('D' - 'S'));
+        if (DsdtTableValid(d))
+            core::Panic("acpi", "AcpiUnderflowSelfTest: non-DSDT signature accepted as DSDT");
+    }
+    arch::SerialWrite("[acpi-test] dsdt signature/checksum gate PASS\n");
+
     arch::SerialWrite("[acpi-test] fadt 64-bit resolve PASS\n");
     arch::SerialWrite("[acpi-test] underflow guards PASS\n");
 }
@@ -2116,6 +2205,7 @@ void AcpiSleepPrepSelfTest()
 void AcpiMadtX2ApicSelfTest()
 {
     // Snapshot live state.
+    const auto saved_lapic_address = g_lapic_address;
     const u32 saved_count = g_lapic_count;
     LapicRecord saved_table[kMaxCpus];
     for (u32 i = 0; i < kMaxCpus && i < saved_count; ++i)
@@ -2205,12 +2295,59 @@ void AcpiMadtX2ApicSelfTest()
         core::Panic("acpi/madt", "x2APIC selftest: enabled flag round-trip wrong");
     }
 
-    // Restore live state.
+    // A type-1 (IOAPIC) entry that declares length 2 fits the table but
+    // not its 12-byte body: ParseMadt must skip it rather than read the
+    // next entry's bytes as an IOAPIC, and the well-formed IOAPIC after
+    // it must still register.
+    {
+        const u64 saved_ioapic_count = g_ioapic_count;
+        IoApicRecord saved_ioapics[kMaxIoapics];
+        for (u64 i = 0; i < kMaxIoapics && i < saved_ioapic_count; ++i)
+            saved_ioapics[i] = g_ioapics[i];
+        g_ioapic_count = 0;
+
+        constexpr u32 kShortBufBytes = sizeof(Madt) + 2 + sizeof(MadtIoApic);
+        alignas(8) u8 sbuf[kShortBufBytes] = {};
+        auto* sm = reinterpret_cast<Madt*>(sbuf);
+        sm->header.signature[0] = 'A';
+        sm->header.signature[1] = 'P';
+        sm->header.signature[2] = 'I';
+        sm->header.signature[3] = 'C';
+        sm->header.length = kShortBufBytes;
+        sm->local_apic_addr = 0xFEE00000u;
+        auto* short_entry = reinterpret_cast<MadtEntryHeader*>(sbuf + sizeof(Madt));
+        short_entry->type = kMadtEntryIoApic;
+        short_entry->length = 2;
+        auto* good = reinterpret_cast<MadtIoApic*>(sbuf + sizeof(Madt) + 2);
+        good->header.type = kMadtEntryIoApic;
+        good->header.length = sizeof(MadtIoApic);
+        good->id = 7;
+        good->address = 0xFEC01000u;
+        good->gsi_base = 24;
+
+        ParseMadt(*sm);
+        const u64 parsed = g_ioapic_count;
+        const bool good_ok =
+            parsed == 1u && g_ioapics[0].id == 7 && g_ioapics[0].address == 0xFEC01000u && g_ioapics[0].gsi_base == 24u;
+
+        g_ioapic_count = saved_ioapic_count;
+        for (u64 i = 0; i < kMaxIoapics && i < saved_ioapic_count; ++i)
+            g_ioapics[i] = saved_ioapics[i];
+        if (!good_ok)
+        {
+            core::PanicWithValue("acpi/madt", "short-entry selftest: truncated IOAPIC entry was parsed",
+                                 static_cast<u64>(parsed));
+        }
+    }
+
+    // Restore live state. ParseMadt also rewrites the LAPIC base from
+    // each synthetic table, so put the firmware value back too.
+    g_lapic_address = saved_lapic_address;
     g_lapic_count = saved_count;
     for (u32 i = 0; i < kMaxCpus && i < saved_count; ++i)
         g_lapics[i] = saved_table[i];
 
-    arch::SerialWrite("[acpi/madt-x2apic-selftest] PASS\n");
+    arch::SerialWrite("[acpi/madt-x2apic-selftest] PASS (x2apic, short-entry skip)\n");
 }
 
 bool AcpiFindTablePhys(const char* sig4, u64* out_phys, u32* out_len)

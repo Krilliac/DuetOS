@@ -1,4 +1,6 @@
 #include "core/service.h"
+#include "core/service_boot_report.h"
+#include "core/service_bootstrap_live.h"
 #include "drivers/video/console.h"
 #include "shell/shell_internal.h"
 #include "util/string.h"
@@ -15,6 +17,13 @@
  *
  * Read-only listing is open to any logged-in user; mutating verbs are
  * admin-gated, mirroring `drshd`.
+ *
+ * The listing has two tables: the compatibility manager's programs (STATE
+ * is process liveness only), then the authenticated boot services with
+ * their readiness (DP-23): `ready` means serving, `dormant` means healthy
+ * but intentionally not serving, `blocked` means never started because a
+ * dependency failed, never declared readiness, or was itself not started.
+ * REASON says why.
  */
 
 namespace duetos::core::shell::internal
@@ -74,6 +83,39 @@ void PrintList()
     }
 }
 
+void PadTo(u32 written, u32 column)
+{
+    for (u32 p = written; p < column; ++p)
+        ConsoleWrite(" ");
+}
+
+void PrintBootServices()
+{
+    duetos::core::ServiceBootReportRow row{};
+    if (!duetos::core::ServiceBootstrapLiveReportRowAtV1(0, &row))
+    {
+        ConsoleWriteln("BOOT SERVICES: activation pass has not run");
+        return;
+    }
+    ConsoleWriteln("BOOT SERVICE   STATE     REASON");
+    for (u32 index = 0; duetos::core::ServiceBootstrapLiveReportRowAtV1(index, &row); ++index)
+    {
+        // Manifest names are length-delimited bytes; copy into a bounded,
+        // NUL-terminated buffer before handing them to the console.
+        constexpr u32 kNameMax = 32;
+        char name[kNameMax + 1] = {};
+        const u32 length = row.name_length < kNameMax ? row.name_length : kNameMax;
+        for (u32 c = 0; c < length; ++c)
+            name[c] = row.name[c];
+        ConsoleWrite(name);
+        PadTo(length, 15);
+        const char* state = duetos::core::ServiceBootOutcomeName(duetos::core::ServiceBootOutcomeFor(row));
+        ConsoleWrite(state);
+        PadTo(static_cast<u32>(StrLen(state)), 10);
+        ConsoleWriteln(duetos::core::ServiceBootReasonText(row));
+    }
+}
+
 } // namespace
 
 void CmdSvc(u32 argc, char** argv)
@@ -81,6 +123,7 @@ void CmdSvc(u32 argc, char** argv)
     if (argc < 2 || StrEqual(argv[1], "list") || StrEqual(argv[1], "status"))
     {
         PrintList();
+        PrintBootServices();
         return;
     }
 

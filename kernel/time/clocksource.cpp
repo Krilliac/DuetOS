@@ -4,6 +4,15 @@
  * See `clocksource.h` for the public contract. This TU owns the
  * fixed-size registry, the best-rating selector, and the boot
  * self-test.
+ *
+ * Locking: `g_registry_lock` (irqsave spinlock) guards g_registry /
+ * g_registry_count. Registration is no longer boot-only: the runtime
+ * clocksource watchdog (timekeeper.cpp) registers a fallback source and
+ * re-selects from a timer-IRQ cyclic on any CPU. Order: g_registry_lock,
+ * then g_current_lock (the seqlock writer). Readers of the current
+ * source (ClocksourceCurrent, the MonotonicNs hot path) take only the
+ * seqlock read side, never the registry lock. Registered providers are
+ * never freed, so a pointer handed out stays valid after the lock drops.
  */
 
 #include "time/clocksource.h"
@@ -11,6 +20,7 @@
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
 #include "sync/seqlock.h"
+#include "sync/spinlock.h"
 #include "util/result.h"
 #include "util/string.h"
 #include "util/types.h"
@@ -23,6 +33,7 @@ namespace
 
 const Clocksource* g_registry[kMaxClocksources] = {};
 u32 g_registry_count = 0;
+constinit sync::SpinLock g_registry_lock = {};
 // `g_current` is a single 8-byte pointer load — atomic on x86 —
 // but a SeqLock is added (plan B1-followup) so a future clock-
 // source hot-swap path can publish a NEW pointer + auxiliary
@@ -41,6 +52,25 @@ using duetos::core::StrEqual;
     core::Panic("time/clocksource", what);
 }
 
+// Best monotonic provider (g_registry_lock held).
+const Clocksource* SelectBestLocked()
+{
+    const Clocksource* best = nullptr;
+    for (u32 i = 0; i < g_registry_count; ++i)
+    {
+        const Clocksource* cs = g_registry[i];
+        if (!cs->monotonic)
+        {
+            continue;
+        }
+        if (best == nullptr || cs->rating > best->rating)
+        {
+            best = cs;
+        }
+    }
+    return best;
+}
+
 } // namespace
 
 ::duetos::core::Result<void> ClocksourceRegister(const Clocksource* cs)
@@ -49,6 +79,7 @@ using duetos::core::StrEqual;
     {
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
     }
+    sync::SpinLockGuard guard(g_registry_lock);
     if (g_registry_count >= kMaxClocksources)
     {
         return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
@@ -59,11 +90,13 @@ using duetos::core::StrEqual;
 
 u32 ClocksourceCount()
 {
+    sync::SpinLockGuard guard(g_registry_lock);
     return g_registry_count;
 }
 
 const Clocksource* ClocksourceGet(u32 index)
 {
+    sync::SpinLockGuard guard(g_registry_lock);
     if (index >= g_registry_count)
     {
         return nullptr;
@@ -80,6 +113,7 @@ const Clocksource* ClocksourceGet(u32 index)
 
 const Clocksource* ClocksourceFind(const char* name)
 {
+    sync::SpinLockGuard guard(g_registry_lock);
     for (u32 i = 0; i < g_registry_count; ++i)
     {
         if (StrEqual(g_registry[i]->name, name))
@@ -92,20 +126,8 @@ const Clocksource* ClocksourceFind(const char* name)
 
 const Clocksource* ClocksourceSelectBest()
 {
-    const Clocksource* best = nullptr;
-    for (u32 i = 0; i < g_registry_count; ++i)
-    {
-        const Clocksource* cs = g_registry[i];
-        if (!cs->monotonic)
-        {
-            continue;
-        }
-        if (best == nullptr || cs->rating > best->rating)
-        {
-            best = cs;
-        }
-    }
-    return best;
+    sync::SpinLockGuard guard(g_registry_lock);
+    return SelectBestLocked();
 }
 
 const Clocksource* ClocksourceCurrent()
@@ -126,8 +148,12 @@ const Clocksource* ClocksourceCurrent()
 
 void ClocksourceRefreshCurrent()
 {
+    // Select and publish under one registry hold, so two concurrent
+    // refreshes (or a refresh racing a register) cannot publish a stale
+    // choice last.
+    sync::SpinLockGuard guard(g_registry_lock);
     sync::SeqLockWriteGuard g(g_current_lock);
-    g_current = ClocksourceSelectBest();
+    g_current = SelectBestLocked();
 }
 
 namespace
@@ -174,7 +200,7 @@ void ClocksourceSelfTest()
 {
     arch::SerialWrite("[time] clocksource self-test: register / find / select-best\n");
 
-    const u32 baseline_count = g_registry_count;
+    const u32 baseline_count = ClocksourceCount();
 
     if (ClocksourceRegister(&g_st_mono).has_value() == false)
     {
@@ -184,7 +210,7 @@ void ClocksourceSelfTest()
     {
         PanicCs("Register non-monotonic provider failed");
     }
-    if (g_registry_count != baseline_count + 2)
+    if (ClocksourceCount() != baseline_count + 2)
     {
         PanicCs("Registry count drifted");
     }
@@ -240,6 +266,31 @@ void ClocksourceSelfTest()
     if (best->resolution_ns() != 10)
     {
         PanicCs("Resolution accessor returned wrong value");
+    }
+
+    // Take the synthetic providers out again. Left registered, the
+    // rating-1000 fake would win the next ClocksourceRefreshCurrent (the
+    // runtime clocksource watchdog's demotion) and MonotonicNs() would
+    // turn into a call counter.
+    {
+        sync::SpinLockGuard guard(g_registry_lock);
+        u32 kept = 0;
+        for (u32 i = 0; i < g_registry_count; ++i)
+        {
+            if (g_registry[i] != &g_st_mono && g_registry[i] != &g_st_nonmono)
+            {
+                g_registry[kept++] = g_registry[i];
+            }
+        }
+        for (u32 i = kept; i < g_registry_count; ++i)
+        {
+            g_registry[i] = nullptr;
+        }
+        g_registry_count = kept;
+    }
+    if (ClocksourceFind("selftest-mono") != nullptr || ClocksourceFind("selftest-nonmono") != nullptr)
+    {
+        PanicCs("Synthetic providers not removed");
     }
 
     arch::SerialWrite("[time] clocksource self-test OK (registry, find, select-best verified).\n");

@@ -152,10 +152,13 @@ const char* FwPackageSourceKindName(FwPackageSourceKind source_kind)
 
 bool FwPackageSignatureRequired()
 {
-#if defined(DUETOS_FW_REQUIRE_SIGNATURE) && DUETOS_FW_REQUIRE_SIGNATURE
-    return true;
-#else
+    // Fail closed: only an explicit DUETOS_FW_REQUIRE_SIGNATURE=0 (the root
+    // CMake option, Debug default) turns the requirement off. A TU built
+    // without the define (a hosted harness, a forgotten flag) requires it.
+#if defined(DUETOS_FW_REQUIRE_SIGNATURE) && !DUETOS_FW_REQUIRE_SIGNATURE
     return false;
+#else
+    return true;
 #endif
 }
 
@@ -164,10 +167,12 @@ namespace
 
 const FwTrustRoot* LookupTrustRoot(u16 pubkey_id)
 {
-    for (u32 i = 0; i < kFwTrustRootCount; ++i)
+    // Range walk (kFwTrustRootCount may be 0); the no-root placeholder of a
+    // release build without DUETOS_FW_TRUST_ROOT_HEADER has no modulus.
+    for (const FwTrustRoot& root : kFwTrustRoots)
     {
-        if (kFwTrustRoots[i].pubkey_id == pubkey_id)
-            return &kFwTrustRoots[i];
+        if (root.modulus_be != nullptr && root.pubkey_id == pubkey_id)
+            return &root;
     }
     return nullptr;
 }
@@ -331,6 +336,9 @@ bool FwPackageLooksLike(const u8* blob, u32 blob_size)
     // already matched above, so we know any signature failure here
     // is an authenticity problem (wrong key, forged sig, malformed
     // trailer fields), not a transport corruption.
+    // Refusals are reported by the caller (firmware_loader.cpp WARNs per
+    // refused load); the parser stays silent so self-tests and the policy
+    // parser cannot mask a later real refusal.
     if (!VerifyTrailer(blob, blob_size, payload_offset, payload_size, parsed))
         return ::duetos::core::Err{ErrorCode::PermissionDenied};
 
@@ -349,27 +357,39 @@ void FwPackageSelfTest()
 
     FwPackageParsed parsed{};
     auto r = FwPackageParse(pkg, pkg_size, &parsed);
-    KASSERT(r.has_value(), "loader/firmware_package", "open package parse failed");
-    KASSERT(parsed.valid, "loader/firmware_package", "package valid=false");
-    KASSERT(parsed.family == FwPackageFamily::Ath9kHtc, "loader/firmware_package", "wrong family");
-    KASSERT(parsed.source_kind == FwPackageSourceKind::OpenSource, "loader/firmware_package", "wrong source kind");
-    KASSERT(FwPackageHasFlag(parsed, kFwPackageFlagSourceRebuildable), "loader/firmware_package",
-            "source flag missing");
-    KASSERT(FwPackageHasFlag(parsed, kFwPackageFlagRegulatoryLocked), "loader/firmware_package",
-            "regulatory flag missing");
-    KASSERT(FwPackageLoadAllowed(parsed, /*allow_custom_lab_image=*/false), "loader/firmware_package",
-            "open package should load by default");
-    KASSERT(parsed.payload_size == 16 && parsed.payload[0] == 0x88 && parsed.payload[15] == 0x3C,
-            "loader/firmware_package", "payload view mismatch");
+    if (FwPackageSignatureRequired())
+    {
+        // Release default: an unsigned package is refused outright.
+        KASSERT(!r.has_value() && r.error() == ErrorCode::PermissionDenied, "loader/firmware_package",
+                "unsigned package accepted while signatures are required");
+        KASSERT(!FwPackageLoadAllowed(parsed, /*allow_custom_lab_image=*/true), "loader/firmware_package",
+                "refused package still loadable");
+    }
+    else
+    {
+        KASSERT(r.has_value(), "loader/firmware_package", "open package parse failed");
+        KASSERT(parsed.valid, "loader/firmware_package", "package valid=false");
+        KASSERT(parsed.family == FwPackageFamily::Ath9kHtc, "loader/firmware_package", "wrong family");
+        KASSERT(parsed.source_kind == FwPackageSourceKind::OpenSource, "loader/firmware_package", "wrong source kind");
+        KASSERT(FwPackageHasFlag(parsed, kFwPackageFlagSourceRebuildable), "loader/firmware_package",
+                "source flag missing");
+        KASSERT(FwPackageHasFlag(parsed, kFwPackageFlagRegulatoryLocked), "loader/firmware_package",
+                "regulatory flag missing");
+        KASSERT(FwPackageLoadAllowed(parsed, /*allow_custom_lab_image=*/false), "loader/firmware_package",
+                "open package should load by default");
+        KASSERT(parsed.payload_size == 16 && parsed.payload[0] == 0x88 && parsed.payload[15] == 0x3C,
+                "loader/firmware_package", "payload view mismatch");
 
-    MakeSelfTestPackage(pkg, &pkg_size, /*custom_lab_image=*/true);
-    auto lab = FwPackageParse(pkg, pkg_size, &parsed);
-    KASSERT(lab.has_value(), "loader/firmware_package", "lab package parse failed");
-    KASSERT(!FwPackageLoadAllowed(parsed, /*allow_custom_lab_image=*/false), "loader/firmware_package",
-            "lab package loaded without opt-in");
-    KASSERT(FwPackageLoadAllowed(parsed, /*allow_custom_lab_image=*/true), "loader/firmware_package",
-            "lab package refused with opt-in");
+        MakeSelfTestPackage(pkg, &pkg_size, /*custom_lab_image=*/true);
+        auto lab = FwPackageParse(pkg, pkg_size, &parsed);
+        KASSERT(lab.has_value(), "loader/firmware_package", "lab package parse failed");
+        KASSERT(!FwPackageLoadAllowed(parsed, /*allow_custom_lab_image=*/false), "loader/firmware_package",
+                "lab package loaded without opt-in");
+        KASSERT(FwPackageLoadAllowed(parsed, /*allow_custom_lab_image=*/true), "loader/firmware_package",
+                "lab package refused with opt-in");
+    }
 
+    // The payload digest is checked before any signature policy.
     pkg[kDuetFwPackageHeaderBytes + 3] ^= 0x55;
     FwPackageParsed bad{};
     auto bad_r = FwPackageParse(pkg, pkg_size, &bad);
@@ -390,6 +410,16 @@ void FwPackageSelfTest()
     // --emit-test-fixture`.
     FwPackageParsed signed_parsed{};
     auto signed_r = FwPackageParse(testvec::kFwTestPackage, testvec::kFwTestPackageBytes, &signed_parsed);
+    if (!kFwDevRootTrusted)
+    {
+        // Release: the dev key (whose private half is committed) is not a
+        // firmware root, so its signature is an unknown-key failure.
+        KASSERT(!signed_r.has_value() && signed_r.error() == ErrorCode::PermissionDenied, "loader/firmware_package",
+                "dev-signed package accepted outside a Debug build");
+        KASSERT(!signed_parsed.signature_verified, "loader/firmware_package", "dev signature verified in release");
+        arch::SerialWrite("[fw-package] selftest pass (release: dev-signed and unsigned packages refused)\n");
+        return;
+    }
     KASSERT(signed_r.has_value(), "loader/firmware_package", "signed test package parse failed");
     KASSERT(signed_parsed.has_signature, "loader/firmware_package", "signed test package: trailer not detected");
     KASSERT(signed_parsed.signature_verified, "loader/firmware_package",

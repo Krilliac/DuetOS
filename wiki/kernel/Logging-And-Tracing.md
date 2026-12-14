@@ -120,9 +120,33 @@ It also emits a structurally-valid Windows minidump (`.dmp`,
 `MemoryList` + `ExceptionStream` + `SystemInfo`) byte-by-byte over
 QEMU's debugcon (port `0xE9` → `${BUILD_DIR}/duetos.dmp` on the
 host). Loadable in Visual Studio / WinDbg / VSCode-cppvsdbg / Python
-`minidump` library / Mozilla `minidump-stackwalk`. Real-hardware
-persistence (raw-block write to a reserved LBA) is on the
-[Roadmap](../reference/Roadmap.md#crash-dump-persistence-to-disk).
+`minidump` library / Mozilla `minidump-stackwalk`. The same bytes are
+written to the DuetOS crash-dump GPT partition on NVMe or AHCI when
+one exists; real-hardware verification of that write is on the
+[Roadmap](../reference/Roadmap.md#crash-dump-persistence--real-hardware-verification).
+
+An unhandled ring-3 fault emits the same dump from the faulting CPU
+while every other CPU keeps running, so the static dump buffer is
+owned through a lock-free emit claim: a second CPU that crashes while
+a dump is in progress logs `[minidump] another dump is in progress;
+this dump skipped` and goes on reaping its task. Only a real kernel
+panic (peers NMI-halted) takes the buffer over. The module list is
+copied from the process's DLL ledger with one try-lock
+(`ProcessTrySnapshotDllImagesForPanic`, never a spin); when a sibling
+thread's `LoadLibrary` holds the ledger the dump logs `[minidump]
+module list omitted: DLL ledger busy` and carries an empty module
+list. Each build owns its write cursor, so the buffer cannot be
+overrun even by a build that bypassed the claim.
+
+The event-trace (`tracer dump`) and PMU sample (`perf dump`) rings
+read every slot under a per-slot ticket sequence lock (odd while a
+writer fills it, even = that ticket published): a snapshot returns a
+record only if its slot held the expected ticket before and after the
+copy. A slot still being written, already overwritten by a newer lap,
+or rewritten mid-copy is skipped, never returned as a record stitched
+from two events. A writer that finds its slot mid-write by another
+writer a lap away drops its own record instead of waiting (it still
+counts in the ring total), since both writers can run in NMI context.
 
 ## Code Path Coverage
 

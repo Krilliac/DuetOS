@@ -2,6 +2,7 @@
 
 #if !defined(DUETOS_HOST_TEST)
 #include "acpi/acpi.h"
+#include "drivers/pci/pci.h"
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
 #include "log/klog.h"
@@ -175,6 +176,91 @@ const dmar::DuetosDmarRmrr* DmarRmrr(u32 index)
     return &g_dmar.rmrrs[index];
 }
 
+namespace
+{
+
+#if !defined(DUETOS_HOST_TEST)
+bool PciBridgeSecondaryBus(u16 segment, u8 bus, u8 dev, u8 func, u8* secondary_out)
+{
+    if (segment != 0u)
+        return false;
+    const pci::DeviceAddress a{bus, dev, func, 0};
+    if ((pci::PciConfigRead32(a, 0x00u) & 0xFFFFu) == 0xFFFFu)
+        return false;
+    // Header type 1 (PCI-to-PCI bridge) only; bit 7 is the multi-function flag.
+    if ((pci::PciConfigRead8(a, 0x0Eu) & 0x7Fu) != 0x01u)
+        return false;
+    *secondary_out = pci::PciConfigRead8(a, 0x19u);
+    return true;
+}
+constinit DmarBridgeSecondaryBusFn g_bridge_secondary_bus = &PciBridgeSecondaryBus;
+constexpr DmarBridgeSecondaryBusFn kDefaultBridgeSecondaryBus = &PciBridgeSecondaryBus;
+#else
+constinit DmarBridgeSecondaryBusFn g_bridge_secondary_bus = nullptr;
+constexpr DmarBridgeSecondaryBusFn kDefaultBridgeSecondaryBus = nullptr;
+#endif
+
+void AppendUnity(UnityRange* out, u32 out_capacity, u32* count, const DmarRmrrRange& r, u16 devid_start, u16 devid_end)
+{
+    if (*count >= out_capacity)
+        return;
+    UnityRange u{};
+    u.phys_start = r.phys_start;
+    u.phys_end = r.phys_end;
+    u.segment = r.segment;
+    u.devid_start = devid_start;
+    u.devid_end = devid_end;
+    u.read = true;
+    u.write = true;
+    u.global = false;
+    out[(*count)++] = u;
+}
+
+} // namespace
+
+void DmarSetBridgeSecondaryBusFn(DmarBridgeSecondaryBusFn fn)
+{
+    g_bridge_secondary_bus = (fn != nullptr) ? fn : kDefaultBridgeSecondaryBus;
+}
+
+bool DmarResolveScopeBdf(const dmar::DuetosDmarScope& scope, u16 segment, u16* bdf_out)
+{
+    if (bdf_out == nullptr || scope.path_len == 0u || scope.path_len > dmar::kDmarMaxScopePath)
+        return false;
+    u8 bus = scope.start_bus;
+    for (u32 hop = 0u; hop + 1u < scope.path_len; ++hop)
+    {
+        u8 secondary = 0u;
+        if (g_bridge_secondary_bus == nullptr ||
+            !g_bridge_secondary_bus(segment, bus, scope.path[2u * hop], scope.path[2u * hop + 1u], &secondary))
+            return false;
+        bus = secondary;
+    }
+    const u8 dev = scope.path[2u * (scope.path_len - 1u)];
+    const u8 func = scope.path[2u * (scope.path_len - 1u) + 1u];
+    if (dev >= 32u || func >= 8u)
+        return false;
+    *bdf_out = static_cast<u16>((static_cast<u16>(bus) << 8) | (static_cast<u16>(dev) << 3) | func);
+    return true;
+}
+
+bool DmarIoapicSourceId(u8 ioapic_id, u16* sid_out)
+{
+    if (!DmarPresent() || sid_out == nullptr)
+        return false;
+    for (u32 d = 0u; d < g_dmar.n_drhds; ++d)
+    {
+        const dmar::DuetosDmarDrhd& drhd = g_dmar.drhds[d];
+        for (u32 i = 0u; i < drhd.n_scopes && i < dmar::kDmarMaxScopes; ++i)
+        {
+            const dmar::DuetosDmarScope& sc = drhd.scopes[i];
+            if (sc.scope_type == dmar::kDmarScopeIoapic && sc.enumeration_id == ioapic_id)
+                return DmarResolveScopeBdf(sc, drhd.segment, sid_out);
+        }
+    }
+    return false;
+}
+
 u32 DmarCollectUnityRegions(UnityRange* out, u32 out_capacity)
 {
     if (!DmarPresent() || out == nullptr || out_capacity == 0u)
@@ -184,21 +270,27 @@ u32 DmarCollectUnityRegions(UnityRange* out, u32 out_capacity)
     u32 count = 0u;
     for (u32 i = 0u; i < g_dmar.n_rmrrs && count < out_capacity; ++i)
     {
-        const DmarRmrrRange r = BuildRmrrUnityRange(g_dmar.rmrrs[i], max_bits);
+        const dmar::DuetosDmarRmrr& rmrr = g_dmar.rmrrs[i];
+        const DmarRmrrRange r = BuildRmrrUnityRange(rmrr, max_bits);
         if (!r.valid)
             continue;
 
-        UnityRange u{};
-        u.phys_start = r.phys_start;
-        u.phys_end = r.phys_end;
-        u.segment = r.segment;
-        u.devid_start = 0x0000u;
-        u.devid_end = 0xFFFFu;
-        u.read = true;
-        u.write = true;
-        // RMRRs parsed without per-BDF device scopes apply to all devices in their PCI segment.
-        u.global = false;
-        out[count++] = u;
+        // Narrow to the listed devices only when every scope is a PCI endpoint
+        // that resolves; anything else keeps the RMRR segment-wide.
+        u16 bdfs[dmar::kDmarMaxScopes]{};
+        bool narrow = rmrr.n_scopes > 0u && rmrr.n_scopes <= dmar::kDmarMaxScopes && rmrr.scope_incomplete == 0u;
+        for (u32 s = 0u; narrow && s < rmrr.n_scopes; ++s)
+        {
+            narrow = rmrr.scopes[s].scope_type == dmar::kDmarScopePciEndpoint &&
+                     DmarResolveScopeBdf(rmrr.scopes[s], rmrr.segment, &bdfs[s]);
+        }
+        if (!narrow)
+        {
+            AppendUnity(out, out_capacity, &count, r, 0x0000u, 0xFFFFu);
+            continue;
+        }
+        for (u32 s = 0u; s < rmrr.n_scopes; ++s)
+            AppendUnity(out, out_capacity, &count, r, bdfs[s], bdfs[s]);
     }
     return count;
 }
@@ -308,6 +400,7 @@ void DmarResetForHostTest()
 {
     g_dmar = dmar::DuetosDmar{};
     g_initialized = false;
+    g_bridge_secondary_bus = nullptr;
 }
 
 bool DmarAddRmrrForHostTest(u16 segment, u64 base_address, u64 limit_address, u8 haw)
@@ -323,6 +416,50 @@ bool DmarAddRmrrForHostTest(u16 segment, u64 base_address, u64 limit_address, u8
     e.base_address = base_address;
     e.limit_address = limit_address;
     return true;
+}
+
+bool DmarAddDrhdForHostTest(u8 flags, u16 segment, u64 register_base)
+{
+    if (g_dmar.n_drhds >= dmar::kDmarMaxDrhds)
+        return false;
+    g_initialized = true;
+    g_dmar.ok = 1u;
+    dmar::DuetosDmarDrhd& e = g_dmar.drhds[g_dmar.n_drhds++];
+    e = dmar::DuetosDmarDrhd{};
+    e.flags = flags;
+    e.segment = segment;
+    e.register_base = register_base;
+    return true;
+}
+
+bool DmarAddScopeForHostTest(bool rmrr, u32 index, u8 scope_type, u8 enumeration_id, u8 start_bus, const u8* path,
+                             u8 path_len)
+{
+    if (path_len > dmar::kDmarMaxScopePath || (path_len > 0u && path == nullptr))
+        return false;
+    if (rmrr ? index >= g_dmar.n_rmrrs : index >= g_dmar.n_drhds)
+        return false;
+    u8& n = rmrr ? g_dmar.rmrrs[index].n_scopes : g_dmar.drhds[index].n_scopes;
+    if (n >= dmar::kDmarMaxScopes)
+        return false;
+    dmar::DuetosDmarScope& sc = rmrr ? g_dmar.rmrrs[index].scopes[n] : g_dmar.drhds[index].scopes[n];
+    sc = dmar::DuetosDmarScope{};
+    sc.scope_type = scope_type;
+    sc.enumeration_id = enumeration_id;
+    sc.start_bus = start_bus;
+    sc.path_len = path_len;
+    for (u32 i = 0u; i < 2u * path_len; ++i)
+        sc.path[i] = path[i];
+    ++n;
+    return true;
+}
+
+void DmarSetScopeIncompleteForHostTest(bool rmrr, u32 index)
+{
+    if (rmrr && index < g_dmar.n_rmrrs)
+        g_dmar.rmrrs[index].scope_incomplete = 1u;
+    else if (!rmrr && index < g_dmar.n_drhds)
+        g_dmar.drhds[index].scope_incomplete = 1u;
 }
 #endif
 

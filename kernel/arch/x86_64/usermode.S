@@ -28,7 +28,8 @@
 
 .intel_syntax noprefix
 
-.section .text
+/* .entry.text: mapped in the KPTI user root (see kpti.h). */
+.section .entry.text, "ax", @progbits
 .align 16
 .extern SchedUserBootstrapComplete
 .global EnterUserMode
@@ -62,6 +63,18 @@ EnterUserModeWithGs:
     push    rdx
     call    SchedUserBootstrapComplete
     pop     rdx
+    pop     rsi
+    pop     rdi
+    /* User GS-base ceiling (arch/x86_64/user_gs_base.h): a kernel-half
+     * value comes back as 0, with a WARN + kUserGsBaseRefused probe. Kernel
+     * GS is still live here. Two pushes + 8 keep rsp%16==0 at the call. */
+    push    rdi
+    push    rsi
+    sub     rsp, 8
+    mov     rdi, rdx
+    call    SchedSanitizeEntryGsBase
+    mov     rdx, rax
+    add     rsp, 8
     pop     rsi
     pop     rdi
     /* Disable interrupts from the moment we start setting up segments.
@@ -102,7 +115,18 @@ EnterUserModeWithGs:
      * wrmsr if caller passed 0 — the `mov gs, ax` already set it
      * to zero and wrmsr would just repeat that. Clobbers rax, rcx,
      * rdx (all caller-saved; rdi, rsi preserved so we can push
-     * them below). */
+     * them below).
+     *
+     * User GS-base ceiling: the CPL0 swapgs-recovery gate in isr_common
+     * (exceptions.S) classifies a GS base with bit 63 set as the kernel's,
+     * so a user GS base must never reach the kernel half. The value was
+     * already sanitized (and any refusal logged) by SchedSanitizeEntryGsBase
+     * above; this inline clamp is the backstop that holds even if that
+     * call is ever bypassed (GS base stays 0 from the `mov gs, ax` load).
+     * CR4.FSGSBASE is never enabled, so ring 3 cannot write it. */
+    mov     rax, rdx
+    shr     rax, 47
+    jnz     1f
     test    rdx, rdx
     jz      1f
     mov     rax, rdx                /* low 32 */
@@ -150,6 +174,13 @@ EnterUserModeWithGs:
     xor     r14d, r14d
     xor     r15d, r15d
 
+    /* KPTI: kpti_return_to_user wants the kernel GS live (it swaps back
+     * after loading the user root); flags are free, iretq reloads them. */
+    cmp     byte ptr [rip + g_kpti_active], 0
+    je      7f
+    swapgs
+    jmp     kpti_return_to_user
+7:
     iretq
 
     /* Unreachable — iretq either enters user mode or #GPs. The ud2
@@ -189,6 +220,17 @@ EnterUserModeThread:
     pop     rdx
     pop     rsi
     pop     rdi
+    /* User GS-base ceiling, as in EnterUserModeWithGs. Three pushes keep
+     * rsp%16==0 at the call. */
+    push    rdi
+    push    rsi
+    push    rcx
+    mov     rdi, rdx
+    call    SchedSanitizeEntryGsBase
+    mov     rdx, rax
+    pop     rcx
+    pop     rsi
+    pop     rdi
     mov     r15, rcx                /* stash user_rcx; r15 is scrubbed below anyway */
 
     cli
@@ -200,6 +242,9 @@ EnterUserModeThread:
     mov     fs, ax
     mov     gs, ax
 
+    mov     rax, rdx                /* user GS-base ceiling, see above */
+    shr     rax, 47
+    jnz     2f
     test    rdx, rdx
     jz      2f
     mov     rax, rdx
@@ -232,6 +277,13 @@ EnterUserModeThread:
     xor     r14d, r14d
     xor     r15d, r15d
 
+    /* KPTI: kpti_return_to_user wants the kernel GS live (it swaps back
+     * after loading the user root); flags are free, iretq reloads them. */
+    cmp     byte ptr [rip + g_kpti_active], 0
+    je      7f
+    swapgs
+    jmp     kpti_return_to_user
+7:
     iretq
 
     ud2
@@ -356,6 +408,13 @@ EnterUserMode32:
     xor     r14d, r14d
     xor     r15d, r15d
 
+    /* KPTI: kpti_return_to_user wants the kernel GS live (it swaps back
+     * after loading the user root); flags are free, iretq reloads them. */
+    cmp     byte ptr [rip + g_kpti_active], 0
+    je      7f
+    swapgs
+    jmp     kpti_return_to_user
+7:
     iretq
 
     ud2
@@ -381,6 +440,13 @@ EnterUserModeForkFrame:
     push    rdi
     call    SchedUserBootstrapComplete
     pop     rdi
+    /* User GS-base ceiling, as in EnterUserModeWithGs: sanitize the frame's
+     * gs_base in place. One push keeps rsp%16==0 at the call. */
+    push    rdi
+    mov     rdi, [rdi + 0x98]
+    call    SchedSanitizeEntryGsBase
+    pop     rdi
+    mov     [rdi + 0x98], rax
 
     cli
     swapgs
@@ -402,6 +468,9 @@ EnterUserModeForkFrame:
 1:
     /* Restore user GS_BASE when non-zero. */
     mov     rdx, [rdi + 0x98]
+    mov     rax, rdx                /* user GS-base ceiling, see EnterUserModeWithGs */
+    shr     rax, 47
+    jnz     2f
     test    rdx, rdx
     jz      2f
     mov     rax, rdx
@@ -437,6 +506,13 @@ EnterUserModeForkFrame:
     mov     r15, [rdi + 0x70]
     mov     rdi, [rdi + 0x28]
 
+    /* KPTI: kpti_return_to_user wants the kernel GS live (it swaps back
+     * after loading the user root); flags are free, iretq reloads them. */
+    cmp     byte ptr [rip + g_kpti_active], 0
+    je      7f
+    swapgs
+    jmp     kpti_return_to_user
+7:
     iretq
 
     ud2

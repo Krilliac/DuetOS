@@ -8,6 +8,7 @@
 #include "fs/boot_slot.h"
 #include "fs/fat32.h"
 #include "fs/installer.h"
+#include "fs/system_reserved.h"
 #include "log/klog.h"
 
 namespace duetos::fs::updater
@@ -70,6 +71,9 @@ void Sha256UpdateU64(crypto::Sha256Ctx& ctx, const u8* data, u64 len)
 
 bool EnsureEspDirectory(const fat32::Volume* vol, const char* path)
 {
+    // /boot is system-reserved (fs/system_reserved.h); the updater is a
+    // kernel system-file writer.
+    SystemFileWriteScope system_scope(vol);
     fat32::DirEntry e{};
     if (fat32::Fat32LookupPath(vol, path, &e))
         return (e.attributes & 0x10u) != 0;
@@ -336,6 +340,10 @@ const char* UpdateStatusName(UpdateStatus s)
         return "PersistStateFailed";
     case UpdateStatus::NoPendingUpdate:
         return "NoPendingUpdate";
+    case UpdateStatus::RunningSlotUnknown:
+        return "RunningSlotUnknown";
+    case UpdateStatus::PendingNotRunning:
+        return "PendingNotRunning";
     }
     return "?";
 }
@@ -564,30 +572,6 @@ UpdateStatus UpdaterApplyBundleWithKeyTable(const fat32::Volume* esp_vol, const 
     return ast;
 }
 
-UpdateStatus UpdaterConfirmHealthy(const fat32::Volume* esp_vol, boot_slot::State* out_state)
-{
-    if (esp_vol == nullptr)
-        return UpdateStatus::InvalidArgs;
-    if (fat32::Fat32VolumeIsReadOnly(esp_vol))
-        return UpdateStatus::EspReadOnly;
-
-    const boot_slot::State cur = ResolveCurrentStateForEsp(esp_vol);
-    boot_slot::Slot target = cur.active;
-    if (cur.pending == boot_slot::Slot::kA || cur.pending == boot_slot::Slot::kB)
-        target = cur.pending;
-    if (target != boot_slot::Slot::kA && target != boot_slot::Slot::kB)
-        return UpdateStatus::InvalidSlotState;
-
-    const boot_slot::State next = boot_slot::MarkHealthy(cur, target);
-    if (!installer::PersistSlotState(esp_vol, next))
-        return UpdateStatus::PersistStateFailed;
-
-    boot_slot::SetCurrentState(next);
-    if (out_state != nullptr)
-        *out_state = next;
-    return UpdateStatus::Ok;
-}
-
 UpdateStatus UpdaterRollback(const fat32::Volume* esp_vol, boot_slot::State* out_state)
 {
     if (esp_vol == nullptr)
@@ -609,8 +593,73 @@ UpdateStatus UpdaterRollback(const fat32::Volume* esp_vol, boot_slot::State* out
     return UpdateStatus::Ok;
 }
 
-UpdateStatus UpdaterCommitOrRollbackFromTries(const fat32::Volume* esp_vol, bool boot_healthy,
-                                              boot_slot::State* out_state)
+namespace
+{
+
+// The slot this kernel was booted from, as far as the kernel can tell:
+// GRUB's `slot=`, and only when it names a slot the record knows (active or
+// pending). The kernel cannot measure which image it is: no multiboot2 tag
+// names the loaded file, both slot kernels sit on the same ESP partition
+// (the bootdev tag is identical for both) and the image carries no
+// per-build identity to compare with the slot files. So a boot without
+// `slot=` (legacy entry, hand-edited entry) or with a slot the record does
+// not expect is "unknown" and never charges, confirms or promotes anything;
+// it used to be treated as the record's active slot.
+// GAP: a `slot=` edited at the GRUB prompt to name the pending slot is still
+// believed -- revisit with a per-image identity marker linked into the kernel
+// and recorded per slot when the updater stages it.
+boot_slot::Slot ResolveRunningSlot(const boot_slot::State& record, boot_slot::Slot cmdline_slot)
+{
+    if (cmdline_slot != boot_slot::Slot::kA && cmdline_slot != boot_slot::Slot::kB)
+        return boot_slot::Slot::kInvalid;
+    if (cmdline_slot != record.active && cmdline_slot != record.pending)
+        return boot_slot::Slot::kInvalid;
+    return cmdline_slot;
+}
+
+// Install `next` in RAM and, when `write` is set and the ESP is writable,
+// persist it (slot record + regenerated grub.cfg).
+UpdateStatus PublishBootSlotState(const fat32::Volume* esp_vol, const boot_slot::State& next, bool write,
+                                  boot_slot::State* out_state)
+{
+    boot_slot::SetCurrentState(next);
+    if (out_state != nullptr)
+        *out_state = next;
+    if (esp_vol == nullptr)
+        return UpdateStatus::PersistStateFailed;
+    if (fat32::Fat32VolumeIsReadOnly(esp_vol))
+        return UpdateStatus::EspReadOnly;
+    if (write && !installer::PersistSlotState(esp_vol, next))
+        return UpdateStatus::PersistStateFailed;
+    return UpdateStatus::Ok;
+}
+
+// GRUB's `duetos_tries` from /boot/grub/grubenv, or -1 when the ESP has no
+// readable environment block (a pre-grubenv install, or no /boot/grub).
+i32 LoadGrubEnvTries(const fat32::Volume* esp_vol)
+{
+    fat32::DirEntry entry{};
+    if (esp_vol == nullptr || !fat32::Fat32LookupPath(esp_vol, boot_slot::kGrubEnvPath, &entry) ||
+        (entry.attributes & 0x10u) != 0)
+        return -1;
+    u8 env[boot_slot::kGrubEnvBytes];
+    const i64 n = fat32::Fat32ReadFile(esp_vol, &entry, env, sizeof(env));
+    if (n <= 0)
+        return -1;
+    return boot_slot::GrubEnvLoaderTries(env, static_cast<u64>(n));
+}
+
+bool SameSlotRecord(const boot_slot::State& a, const boot_slot::State& b)
+{
+    return a.active == b.active && a.pending == b.pending && a.last_healthy == b.last_healthy &&
+           a.tries_remaining == b.tries_remaining && a.installed_epoch == b.installed_epoch &&
+           a.pending_epoch == b.pending_epoch;
+}
+
+} // namespace
+
+UpdateStatus UpdaterConfirmHealthy(const fat32::Volume* esp_vol, boot_slot::Slot running_slot,
+                                   boot_slot::State* out_state)
 {
     if (esp_vol == nullptr)
         return UpdateStatus::InvalidArgs;
@@ -618,34 +667,20 @@ UpdateStatus UpdaterCommitOrRollbackFromTries(const fat32::Volume* esp_vol, bool
         return UpdateStatus::EspReadOnly;
 
     const boot_slot::State cur = ResolveCurrentStateForEsp(esp_vol);
+    if (cur.active != boot_slot::Slot::kA && cur.active != boot_slot::Slot::kB)
+        return UpdateStatus::InvalidSlotState;
+    // B41: the commit promotes only the slot this kernel actually booted.
+    // Picking `cur.pending` unconditionally let `update commit` on the old
+    // slot promote a never-booted image (and advance the anti-rollback
+    // epoch to it), defeating the A/B fallback.
+    const boot_slot::Slot running = ResolveRunningSlot(cur, running_slot);
+    if (running == boot_slot::Slot::kInvalid)
+        return UpdateStatus::RunningSlotUnknown;
     const bool has_pending = (cur.pending == boot_slot::Slot::kA || cur.pending == boot_slot::Slot::kB);
+    if (has_pending && running != cur.pending)
+        return UpdateStatus::PendingNotRunning;
 
-    if (!has_pending)
-    {
-        if (!boot_healthy)
-        {
-            if (out_state != nullptr)
-                *out_state = cur;
-            return UpdateStatus::NoPendingUpdate;
-        }
-        return UpdaterConfirmHealthy(esp_vol, out_state);
-    }
-
-    boot_slot::State next = cur;
-    if (boot_healthy && cur.tries_remaining > 0)
-    {
-        next = boot_slot::MarkHealthy(cur, cur.pending);
-    }
-    else if (!boot_healthy && cur.tries_remaining > 1)
-    {
-        next.tries_remaining = static_cast<u8>(cur.tries_remaining - 1u);
-    }
-    else
-    {
-        // Tries exhausted (<= 1 on unhealthy boot, or already 0 on fallback).
-        next = boot_slot::Rollback(cur);
-    }
-
+    const boot_slot::State next = boot_slot::MarkHealthy(cur, running);
     if (!installer::PersistSlotState(esp_vol, next))
         return UpdateStatus::PersistStateFailed;
 
@@ -653,6 +688,52 @@ UpdateStatus UpdaterCommitOrRollbackFromTries(const fat32::Volume* esp_vol, bool
     if (out_state != nullptr)
         *out_state = next;
     return UpdateStatus::Ok;
+}
+
+UpdateStatus UpdaterBeginBootAttempt(const fat32::Volume* esp_vol, boot_slot::Slot cmdline_slot,
+                                     boot_slot::State* out_state)
+{
+    // The persisted record is the source of truth (B13): the in-RAM state is
+    // Default() plus the cmdline slot at this point, and saving that would
+    // reset installed_epoch (the anti-rollback floor) and drop `pending`.
+    const boot_slot::State cur = ResolveCurrentStateForEsp(esp_vol);
+    const boot_slot::Slot running = ResolveRunningSlot(cur, cmdline_slot);
+    // GRUB already spent a try from its grubenv mirror if it booted the
+    // pending entry (and for every earlier attempt that died before storage
+    // mounted); fold that in with min() instead of charging twice.
+    const boot_slot::State next = boot_slot::BeginBootAttemptWithLoaderTries(cur, running, LoadGrubEnvTries(esp_vol));
+    // Rewrite when the record changed, or when grub.cfg disagrees with it:
+    // a crash between the state-file commit and the grub.cfg regenerate
+    // leaves the old `set default`, and an unchanged record would otherwise
+    // never move it.
+    const bool write = !SameSlotRecord(cur, next) || !installer::BootSlotGrubCfgCurrent(esp_vol, next);
+    const UpdateStatus rc = PublishBootSlotState(esp_vol, next, write, out_state);
+    if (rc == UpdateStatus::Ok && running == boot_slot::Slot::kInvalid)
+        return UpdateStatus::RunningSlotUnknown;
+    return rc;
+}
+
+UpdateStatus UpdaterPersistBootSlotState(const fat32::Volume* esp_vol, const boot_slot::State& state)
+{
+    return PublishBootSlotState(esp_vol, state, true, nullptr);
+}
+
+UpdateStatus UpdaterConfirmBootHealthy(const fat32::Volume* esp_vol, boot_slot::Slot cmdline_slot,
+                                       boot_slot::State* out_state)
+{
+    const boot_slot::State cur = ResolveCurrentStateForEsp(esp_vol);
+    const boot_slot::Slot running = ResolveRunningSlot(cur, cmdline_slot);
+    if (running == boot_slot::Slot::kInvalid)
+    {
+        // Never confirm or promote a slot the kernel cannot identify; the
+        // record (and any pending install's tries) stays as it is.
+        (void)PublishBootSlotState(esp_vol, cur, false, out_state);
+        return UpdateStatus::RunningSlotUnknown;
+    }
+    const boot_slot::State next = boot_slot::MarkHealthy(cur, running);
+    // Always written: refreshes last_healthy / tries on disk and regenerates
+    // grub.cfg from the record, matching the pre-existing heartbeat persist.
+    return PublishBootSlotState(esp_vol, next, true, out_state);
 }
 
 void UpdaterSelfTest()

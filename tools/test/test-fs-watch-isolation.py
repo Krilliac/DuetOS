@@ -36,6 +36,16 @@ LEGACY_FS_SUBSYSTEM_INCLUDES = {
 }
 
 
+def is_digit_separator(source: str, index: int) -> bool:
+    """True for the ' of a C++14 digit separator (1'000'000), which is not a
+    character literal. The token holding it starts with a digit; a prefixed
+    character literal (L'x', u8'x') starts with a letter."""
+    start = index
+    while start > 0 and (source[start - 1].isalnum() or source[start - 1] in "_'"):
+        start -= 1
+    return start < index and source[start].isdigit()
+
+
 def code_only(source: str) -> str:
     """Blank C/C++ comments while preserving includes, string literals, and line structure."""
     masked = list(source)
@@ -60,6 +70,9 @@ def code_only(source: str) -> str:
             end += 2
             blank(index, end)
             index = end
+            continue
+        if source[index] == "'" and is_digit_separator(source, index):
+            index += 1
             continue
         if source[index] in "\"'":
             quote = source[index]

@@ -394,7 +394,8 @@ u64 PeStreamImageSizeOf(const u8* hdr, u64 hdr_len, u64 total_file_len);
 u32 PeStreamEnumImportDlls(const PeByteSource& src, const u8* hdr, u64 hdr_len, PeImportDllFn fn, void* ctx);
 PeLoadResult PeLoadStream(const PeByteSource& src, const u8* hdr, u64 hdr_len, duetos::mm::AddressSpace* as,
                           const char* program_name, u64 aslr_delta, const DllImage* preloaded_dlls = nullptr,
-                          u64 preloaded_dll_count = 0, const char* cmdline = nullptr);
+                          u64 preloaded_dll_count = 0, const char* cmdline = nullptr,
+                          const char* guard_host_name = nullptr);
 
 /// Load a validated PE into `as`. On failure, the AS may hold
 /// partial mappings — caller must AddressSpaceRelease. Mirror
@@ -427,9 +428,16 @@ PeLoadResult PeLoadStream(const PeByteSource& src, const u8* hdr, u64 hdr_len, d
 /// bypassing the trampoline page. Misses fall through to
 /// Win32ThunksLookup so existing PEs are unaffected. Pass
 /// nullptr / 0 to disable (the pre-DLL-loader behaviour).
+///
+/// `guard_host_name`: the spawn's Exploit Guard host name
+/// (`security::ExploitGuardHostName(origin_path, label)`), the same string
+/// whose identity the spawner records on the Process for runtime
+/// LoadLibrary. The per-image rule (`guard-exploit=`) is keyed on its leaf
+/// after the last '/', '\\' or ':'; nullptr or empty falls back to
+/// `program_name`.
 PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, const char* program_name,
                     u64 aslr_delta, const DllImage* preloaded_dlls = nullptr, u64 preloaded_dll_count = 0,
-                    const char* cmdline = nullptr);
+                    const char* cmdline = nullptr, const char* guard_host_name = nullptr);
 
 /// Transfer any (IAT-slot-VA, function-name) pairs the loader
 /// staged for catch-all imports during the most recent PeLoad

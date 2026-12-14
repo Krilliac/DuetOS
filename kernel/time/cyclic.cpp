@@ -45,6 +45,7 @@
 #include "sched/sched.h"
 #include "sync/spinlock.h"
 #include "time/tick.h"
+#include "time/timekeeper.h"
 #include "util/types.h"
 
 namespace duetos::time
@@ -587,6 +588,9 @@ void CyclicInstall()
     g_installed = true;
     sched::SchedCreate(&LowDispatcherMain, nullptr, "kcyclic-low");
     arch::SerialWrite("[cyclic] installed (kcyclic-low spawned)\n");
+    // The timekeeper's runtime clocksource watchdog needs the dispatcher,
+    // which did not exist yet when TimekeeperInit ran.
+    TimekeeperWatchdogInstall();
 }
 
 namespace

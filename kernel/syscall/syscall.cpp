@@ -59,6 +59,7 @@
 #include "arch/x86_64/rtc.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
+#include "arch/x86_64/user_rflags.h"
 #include "debug/bp_syscall.h"
 #include "debug/breakpoints.h"
 #include "debug/probes.h"
@@ -85,6 +86,7 @@
 #include "net/socket.h"
 #include "net/stack.h"
 #include "sched/sched.h"
+#include "security/guard.h"
 #include "subsystems/graphics/graphics.h"
 #include "subsystems/translation/translate.h"
 #include "subsystems/win32/gdi_dib.h"
@@ -326,6 +328,14 @@ constexpr u64 kStatusNotImplemented = 0xC0000002ULL;
 constexpr u64 kStatusNoMemory = 0xC0000017ULL;
 constexpr u64 kStatusConflictingAddresses = 0xC0000018ULL;
 constexpr u64 kStatusProcessIsTerminating = 0xC000010AULL;
+
+// Largest range one NT VM call (SYS_VM_ALLOCATE / FREE / PROTECT) walks page
+// by page while holding the target's vm_transaction_lock. An untracked range
+// is one SYS_VM_ALLOCATE allocation, which this same cap bounds, and Win32
+// confines Free/Protect to one allocation, so no legitimate call exceeds it;
+// a larger request is refused instead of letting an unprivileged guest spin
+// the kernel through up to 2^35 page walks under the lock.
+constexpr u64 kNtVmMaxRangeBytes = 0x40000000ULL; // 1 GiB
 
 // Layout the SYS_PROCESS_VM_QUERY caller buffer must conform to.
 // Byte-compatible with the prefix of MEMORY_BASIC_INFORMATION
@@ -1995,7 +2005,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         const u64 size = frame->rdx;
         const u32 protect = static_cast<u32>(frame->r8);
         const u64 user_out = frame->r9;
-        if (size == 0 || size > 0x40000000ULL /* 1 GiB cap */)
+        if (size == 0 || size > kNtVmMaxRangeBytes)
         {
             frame->rax = kStatusInvalidParameter;
             return;
@@ -2073,6 +2083,15 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = kStatusInvalidParameter;
             return;
         }
+        // Reserved-but-uncommitted pages of a Win32 VirtualAlloc region are
+        // absent from the AS, so the reservation below alone would let a hint
+        // map inside them behind the region tracker's back. target_runtime
+        // holds the VM lock the tracker query needs.
+        if (subsystems::win32::Win32VmapRangeOverlapsTracked(target, base_va, base_va + aligned_size))
+        {
+            frame->rax = kStatusConflictingAddresses;
+            return;
+        }
         // Reserve the entire range before installing a frame. The AS-scoped,
         // non-reused token excludes ordinary VM_FREE/remap and makes every
         // failure rollback exact even if sibling tasks race this syscall.
@@ -2143,9 +2162,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
 
     case SYS_VM_FREE:
     {
-        // NtFreeVirtualMemory(handle, base, size, FreeType). v0
-        // always releases (MEM_RELEASE / MEM_DECOMMIT collapse
-        // onto the same unmap-and-free path).
+        // NtFreeVirtualMemory(handle, base, size, FreeType). FreeType is
+        // exactly one of MEM_DECOMMIT / MEM_RELEASE (no placeholder
+        // support). A base inside a Win32 VirtualAlloc region goes through
+        // the region tracker with the full contract (MEM_RELEASE with
+        // size 0 frees the whole reservation; MEM_DECOMMIT keeps it), so
+        // NtFreeVirtualMemory and VirtualFree share one implementation.
         Process* caller = CurrentProcess();
         if (caller == nullptr)
         {
@@ -2155,6 +2177,14 @@ void SyscallDispatch(arch::TrapFrame* frame)
         const u64 handle = frame->rdi;
         const u64 base = frame->rsi;
         const u64 size = frame->rdx;
+        const u64 free_type = frame->r10;
+        constexpr u64 kMemDecommit = 0x4000;
+        constexpr u64 kMemRelease = 0x8000;
+        if ((free_type != kMemDecommit && free_type != kMemRelease) || base == 0)
+        {
+            frame->rax = kStatusInvalidParameter;
+            return;
+        }
         constexpr u64 kCurrentProcess = static_cast<u64>(-1);
         ScopedProcessRef target_ref;
         Process* target = caller;
@@ -2174,29 +2204,50 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 return;
             }
         }
+        // Holds target->vm_transaction_lock, the tracker's lock contract.
+        ScopedProcessRuntimeAccess target_runtime(target);
+        if (!target_runtime)
+        {
+            frame->rax = kStatusProcessIsTerminating;
+            return;
+        }
+        const subsystems::win32::Win32VmapTrackedResult tracked =
+            subsystems::win32::Win32VmapFreeTracked(target, base, size, free_type);
+        if (tracked != subsystems::win32::Win32VmapTrackedResult::NotTracked)
+        {
+            frame->rax =
+                tracked == subsystems::win32::Win32VmapTrackedResult::Ok ? kStatusSuccess : kStatusInvalidParameter;
+            return;
+        }
+        // Untracked range (an SYS_VM_ALLOCATE allocation): there is no
+        // reservation to keep, so DECOMMIT and RELEASE both unmap.
+        // GAP: SYS_VM_ALLOCATE records no allocation extent, so the
+        // size-0 whole-reservation form cannot be honoured here — revisit
+        // when SYS_VM_ALLOCATE moves onto the Win32 vmap region tracker.
         const u64 page_size = mm::kPageSize;
         // Same gate as SYS_VM_ALLOCATE / SYS_VM_PROTECT — without
         // overflow guards a hostile (or buggy) caller can pass
         // size = UINT64_MAX so `(size + page_size - 1)` wraps to a
         // small value, then march the loop into the kernel half and
-        // drive AddressSpaceUnmapUserPage into PanicAs.
+        // drive AddressSpaceUnmapUserPage into PanicAs. The loop below has
+        // no early exit (absent pages are skipped, not refused), so the page
+        // count is bounded by kNtVmMaxRangeBytes, not just the user-half limit.
         const u64 kVmUserMax = mm::UserMaxAddressForMode(target->user_is_pe32);
-        if (size == 0 || size > kVmUserMax)
+        if (size == 0 || size > kVmUserMax || size > kNtVmMaxRangeBytes)
         {
             frame->rax = kStatusInvalidParameter;
             return;
         }
-        const u64 aligned_size = (size + page_size - 1) & ~(page_size - 1);
+        // Every page holding a byte of [base, base + size), as on Windows; the
+        // offset term cannot overflow with size <= kNtVmMaxRangeBytes.
         const u64 aligned_base = base & ~(page_size - 1);
-        if (aligned_size == 0 || !mm::IsUserAddressRangeForLimit(aligned_base, aligned_size, kVmUserMax))
+        const u64 aligned_size = ((base - aligned_base) + size + page_size - 1) & ~(page_size - 1);
+        if (aligned_size == 0 || !mm::IsUserAddressRangeForLimit(aligned_base, aligned_size, kVmUserMax) ||
+            subsystems::win32::Win32VmapRangeOverlapsTracked(target, aligned_base, aligned_base + aligned_size))
         {
+            // A range straddling a tracked region would unmap its pages
+            // behind the tracker's back.
             frame->rax = kStatusInvalidParameter;
-            return;
-        }
-        ScopedProcessRuntimeAccess target_runtime(target);
-        if (!target_runtime)
-        {
-            frame->rax = kStatusProcessIsTerminating;
             return;
         }
         for (u64 va = aligned_base; va < aligned_base + aligned_size; va += page_size)
@@ -2268,12 +2319,20 @@ void SyscallDispatch(arch::TrapFrame* frame)
             return;
         }
         const u64 page_size = mm::kPageSize;
-        const u64 aligned_size = (size + page_size - 1) & ~(page_size - 1);
+        // Every page holding a byte of [base, base + size), as on Windows. A
+        // size whose rounding would wrap is refused, not wrapped to a small range.
         const u64 aligned_base = base & ~(page_size - 1);
+        const u64 offset_in_page = base - aligned_base;
+        const bool size_wraps = size > ~u64{0} - offset_in_page - (page_size - 1);
+        const u64 aligned_size = size_wraps ? 0 : ((offset_in_page + size + page_size - 1) & ~(page_size - 1));
         // Same gate as SYS_VM_ALLOCATE: AddressSpaceProtectUserPage
         // panics on a kernel-half virt, so refuse out-of-range inputs
         // here instead of letting an unprivileged caller DoS the kernel.
-        if (aligned_size == 0 || !mm::IsUserAddressRangeForMode(aligned_base, aligned_size, target->user_is_pe32))
+        // A zero length is refused outright, as NtProtectVirtualMemory does
+        // (and as the tracked path below does): with an unaligned base the
+        // page-cover rounding alone would turn size 0 into one whole page.
+        if (size == 0 || aligned_size == 0 ||
+            !mm::IsUserAddressRangeForMode(aligned_base, aligned_size, target->user_is_pe32))
         {
             frame->rax = kStatusInvalidParameter;
             return;
@@ -2284,39 +2343,66 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = kStatusProcessIsTerminating;
             return;
         }
-        u32 first_old_protect = 0x04; // best-effort: PAGE_READWRITE
+        // A Win32 VirtualAlloc region goes through the region tracker, so
+        // NtProtectVirtualMemory and VirtualProtect share one implementation
+        // (W^X/JIT policy, guard pages, the region's real old protection).
+        const subsystems::win32::Win32VmapTrackedResult tracked =
+            subsystems::win32::Win32VmapProtectTracked(caller, target, base, size, protect, user_old);
+        if (tracked != subsystems::win32::Win32VmapTrackedResult::NotTracked)
+        {
+            if (tracked == subsystems::win32::Win32VmapTrackedResult::Ok)
+                frame->rax = kStatusSuccess;
+            else if (tracked == subsystems::win32::Win32VmapTrackedResult::OutFault)
+                frame->rax = kStatusAccessViolation; // same as the untracked path below
+            else
+                frame->rax = kStatusInvalidParameter;
+            return;
+        }
+        constexpr u32 kPageGuard = 0x100;
+        if ((protect & kPageGuard) != 0 || aligned_size > kNtVmMaxRangeBytes ||
+            subsystems::win32::Win32VmapRangeOverlapsTracked(target, aligned_base, aligned_base + aligned_size))
+        {
+            // Guard arming is bookkept per tracked region only (the fault
+            // path could never un-arm an untracked page), straddling into a
+            // tracked region would desynchronise its recorded protection
+            // from the live PTEs, and the walk below (one TLB shootdown per
+            // page) is bounded like SYS_VM_FREE's.
+            frame->rax = kStatusInvalidParameter;
+            return;
+        }
+        // Unlike VirtualFree, NtProtectVirtualMemory is NOT idempotent over
+        // not-present pages: Win32 fails the whole call when any page in the
+        // range is uncommitted, and changes nothing. Probe every page first.
+        for (u64 va = aligned_base; va < aligned_base + aligned_size; va += page_size)
+        {
+            if ((mm::AddressSpaceProbePteRaw(target->as, va) & mm::kPagePresent) == 0)
+            {
+                frame->rax = kStatusInvalidParameter;
+                return;
+            }
+        }
+        if (user_old != 0)
+        {
+            // *OldProtect is the first page's protection before the change,
+            // delivered before anything is modified so a faulting out-pointer
+            // leaves the range untouched.
+            const u32 first_old_protect =
+                subsystems::win32::Win32ProtFromUserPte(mm::AddressSpaceProbePteRaw(target->as, aligned_base));
+            if (!mm::CopyToUser(reinterpret_cast<void*>(user_old), &first_old_protect, sizeof(first_old_protect)))
+            {
+                frame->rax = kStatusAccessViolation;
+                return;
+            }
+        }
         bool any_protect_failed = false;
         for (u64 va = aligned_base; va < aligned_base + aligned_size; va += page_size)
         {
-            // Unlike VirtualFree, NtProtectVirtualMemory is NOT
-            // idempotent over not-present pages — Win32 returns
-            // STATUS_INVALID_PARAMETER when asked to change protection
-            // on an unmapped page. Track partial-failure so the caller
-            // sees the contract-correct status; the pages that DID
-            // change remain changed (Win32 has no rollback semantics
-            // here either).
             if (!mm::AddressSpaceProtectUserPage(target->as, va, pte_flags | mm::kPagePresent))
             {
                 any_protect_failed = true;
             }
         }
-        if (any_protect_failed)
-        {
-            frame->rax = kStatusInvalidParameter;
-            return;
-        }
-        if (user_old != 0)
-        {
-            if (!mm::CopyToUser(reinterpret_cast<void*>(user_old), &first_old_protect, sizeof(first_old_protect)))
-            {
-                // Same contract as VM_ALLOCATE / QUERY_INFORMATION:
-                // *OldProtect must be set on STATUS_SUCCESS or the
-                // caller reads uninitialised memory.
-                frame->rax = kStatusAccessViolation;
-                return;
-            }
-        }
-        frame->rax = kStatusSuccess;
+        frame->rax = any_protect_failed ? kStatusInvalidParameter : kStatusSuccess;
         return;
     }
 
@@ -3874,21 +3960,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
         {
             task_frame.rip = ctx.Rip;
             task_frame.rsp = ctx.Rsp;
-            // RFLAGS sanitisation: keep IF on (otherwise the
-            // target wakes with interrupts disabled and the
-            // kernel deadlocks at the next timer tick), force
-            // IOPL = 0 (no port-IO privilege gift), clear NT
-            // and TF (no nested-task chains, no single-step
-            // surprises). The caller's choice of arithmetic /
-            // comparison flags is preserved.
-            constexpr u64 kRflagsIf = 1ULL << 9;
-            constexpr u64 kRflagsTf = 1ULL << 8;
-            constexpr u64 kRflagsNt = 1ULL << 14;
-            constexpr u64 kRflagsIoplMask = 0x3ULL << 12;
-            u64 new_flags = static_cast<u64>(ctx.EFlags);
-            new_flags |= kRflagsIf;
-            new_flags &= ~(kRflagsTf | kRflagsNt | kRflagsIoplMask);
-            task_frame.rflags = new_flags;
+            // RFLAGS: the shared ring-3 allow-list (arch/x86_64/
+            // user_rflags.h). The caller's arithmetic flags, DF and
+            // RF survive; IF and reserved bit 1 are forced; IOPL,
+            // NT, TF, VM, AC and ID are cleared. A clear-list here
+            // used to pass VM, AC and ID through to iretq.
+            task_frame.rflags = arch::SanitizeUserRflags(static_cast<u64>(ctx.EFlags));
             // Force ring-3 selectors matching the target's execution mode so a
             // caller cannot pass kernel selectors (ring 0) or promote a compat
             // 32-bit thread (0x3B/0x43) into 64-bit long mode (0x2B/0x33).
@@ -5188,6 +5265,10 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 for (; proc->sxs_dir[di] != '\0' && di + 1 < sizeof(exe_src.dir); ++di)
                     exe_src.dir[di] = proc->sxs_dir[di];
                 exe_src.dir[di] = '\0';
+                // A-S13: bind this runtime load to the host's Exploit Guard
+                // rule, keyed on the identity recorded at spawn (not the
+                // display label in proc->name).
+                exe_src.host_image = proc->exploit_guard_host;
 
                 ::duetos::loader::SxsSource src = exe_src;
                 bool subdir_in_src = false;
@@ -5419,6 +5500,19 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // array.
         const u8* bytes = n->file_bytes;
         const u64 len = n->file_size;
+        // A-S13: the /lib copy is bound by the host's Exploit Guard rule too,
+        // as the same /LIB bytes are at spawn time; keyed on the identity
+        // recorded at spawn (not the display label in proc->name).
+        if (!::duetos::security::GuardAdmitDllImage(proc->exploit_guard_host, kpath, bytes, len))
+        {
+            arch::SerialWrite("[dll-load] exploit guard refused path=\"");
+            arch::SerialWrite(kpath);
+            arch::SerialWrite("\"\n");
+            constexpr u32 kErrorInvalidImageHash = 577;
+            (void)sched::SetCurrentTaskWin32LastError(kErrorInvalidImageHash);
+            frame->rax = 0;
+            return;
+        }
         const bool dyn = PeIsDynamicBase(bytes, len);
         const u64 want_size = PeImageSizeOf(bytes, len);
         const u64 want_pref = PePreferredBaseOf(bytes, len);

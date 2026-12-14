@@ -61,6 +61,24 @@ void IoApicResume();
 /// redir_count) window.
 void IoApicRoute(u32 gsi, u8 vector, u8 lapic_id, u8 isa_irq);
 
+/// Narrow a mode-normalised APIC ID (`arch::LapicCurrentId()`, never an
+/// open-coded `LapicRead(kLapicRegId) >> 24`, which is 0 for every CPU
+/// under x2APIC) to the 8-bit physical destination an IOAPIC redirection
+/// entry (bits 63:56) or an xAPIC-format MSI address (bits 19:12) carries.
+/// Returns false for an x2APIC ID above 0xFF: that CPU is not addressable
+/// in either format, and truncating would deliver to a different CPU.
+// GAP: IDs above 0xFF need interrupt-remapping (remappable-format) routes —
+// revisit when IoApicRoute / MSI programming take a 32-bit destination.
+constexpr bool ApicIdToDestination8(u32 apic_id, u8* out_dest)
+{
+    if (apic_id > 0xFFu || out_dest == nullptr)
+    {
+        return false;
+    }
+    *out_dest = static_cast<u8>(apic_id);
+    return true;
+}
+
 /// Set / clear the mask bit on the redirection entry for `gsi`. Leaves
 /// vector + delivery fields untouched. No-op (silent) for unknown GSIs
 /// to make driver teardown tolerant of partially-configured state.

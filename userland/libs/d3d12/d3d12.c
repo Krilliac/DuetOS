@@ -151,31 +151,63 @@ static ULONG res_Release(D12ResImpl* self)
     return self->refcount;
 }
 
-/* GetDesc — slot 10. D3D12_RESOURCE_DESC is 72 bytes. */
+/* D3D12_RESOURCE_DESC per the Win SDK (d3d12.h), x64: Dimension@0 (4-byte
+ * enum, then pad), Alignment@8 (UINT64), Width@16 (UINT64), Height@24,
+ * DepthOrArraySize@28, MipLevels@30, Format@32, SampleDesc@36 (Count,
+ * Quality), Layout@44, Flags@48 = 56 bytes. */
+typedef struct D12ResourceDescC
+{
+    UINT Dimension;
+    UINT64 Alignment;
+    UINT64 Width;
+    UINT Height;
+    WORD DepthOrArraySize;
+    WORD MipLevels;
+    UINT Format;
+    UINT SampleCount;
+    UINT SampleQuality;
+    UINT Layout;
+    UINT Flags;
+} D12ResourceDescC;
+_Static_assert(sizeof(D12ResourceDescC) == 56, "D3D12_RESOURCE_DESC size");
+_Static_assert(__builtin_offsetof(D12ResourceDescC, Alignment) == 8, "D3D12_RESOURCE_DESC::Alignment");
+_Static_assert(__builtin_offsetof(D12ResourceDescC, Width) == 16, "D3D12_RESOURCE_DESC::Width");
+_Static_assert(__builtin_offsetof(D12ResourceDescC, Height) == 24, "D3D12_RESOURCE_DESC::Height");
+_Static_assert(__builtin_offsetof(D12ResourceDescC, DepthOrArraySize) == 28, "D3D12_RESOURCE_DESC::DepthOrArraySize");
+_Static_assert(__builtin_offsetof(D12ResourceDescC, MipLevels) == 30, "D3D12_RESOURCE_DESC::MipLevels");
+_Static_assert(__builtin_offsetof(D12ResourceDescC, Format) == 32, "D3D12_RESOURCE_DESC::Format");
+_Static_assert(__builtin_offsetof(D12ResourceDescC, SampleCount) == 36, "D3D12_RESOURCE_DESC::SampleDesc");
+_Static_assert(__builtin_offsetof(D12ResourceDescC, Layout) == 44, "D3D12_RESOURCE_DESC::Layout");
+_Static_assert(__builtin_offsetof(D12ResourceDescC, Flags) == 48, "D3D12_RESOURCE_DESC::Flags");
+
+/* D3D12_RESOURCE_DIMENSION: 0 UNKNOWN, 1 BUFFER, 2 TEXTURE1D, 3 TEXTURE2D, 4 TEXTURE3D. */
+#define D12_DIM_BUFFER 1u
+#define D12_DIM_TEXTURE2D 3u
+
+/* GetDesc — slot 10. D3D12_RESOURCE_DESC is 56 bytes. */
 static void res_GetDesc(D12ResImpl* self, void* desc)
 {
     if (!desc)
         return;
-    BYTE* d = (BYTE*)desc;
-    dx_memzero(d, 72);
+    D12ResourceDescC* d = (D12ResourceDescC*)desc;
+    dx_memzero(d, sizeof(*d));
+    d->DepthOrArraySize = 1;
+    d->MipLevels = 1;
+    d->SampleCount = 1;
     if (self->kind == 1)
     {
-        *(UINT*)(d + 0) = 1;                    /* Dimension = BUFFER */
-        *(UINT64*)(d + 8) = self->linear_bytes; /* Width = byte count */
-        *(UINT*)(d + 16) = 1;                   /* Height */
-        *(WORD*)(d + 20) = 1;                   /* DepthOrArraySize */
-        *(WORD*)(d + 22) = 1;                   /* MipLevels */
-        *(UINT*)(d + 24) = 0;                   /* Format = UNKNOWN */
+        d->Dimension = D12_DIM_BUFFER;
+        d->Width = self->linear_bytes; /* byte count */
+        d->Height = 1;
+        d->Format = 0; /* DXGI_FORMAT_UNKNOWN */
+        d->Layout = 1; /* D3D12_TEXTURE_LAYOUT_ROW_MAJOR (required for buffers) */
     }
     else
     {
-        *(UINT*)(d + 0) = 4;             /* Dimension = TEXTURE2D */
-        *(UINT*)(d + 4) = 0;             /* Alignment */
-        *(UINT64*)(d + 8) = self->width; /* Width */
-        *(UINT*)(d + 16) = self->height; /* Height */
-        *(WORD*)(d + 20) = 1;            /* DepthOrArraySize */
-        *(WORD*)(d + 22) = 1;            /* MipLevels */
-        *(UINT*)(d + 24) = self->format;
+        d->Dimension = D12_DIM_TEXTURE2D;
+        d->Width = self->width;
+        d->Height = self->height;
+        d->Format = self->format;
     }
 }
 
@@ -408,13 +440,67 @@ static D12HeapImpl* heap_alloc(UINT type, UINT num)
  * ---------------------------------------------------------------- */
 
 #define FENCE_VTBL_SLOTS 11
+#define D12_FENCE_MAX_WAITERS 16
 
+/* One pending SetEventOnCompletion: `evt` is signalled once the fence
+ * value reaches `target`. */
+typedef struct D12FenceWaiter
+{
+    UINT64 target;
+    HANDLE evt;
+} D12FenceWaiter;
+
+/* ID3D12Fence is free-threaded: a render thread may Signal while another
+ * thread arms SetEventOnCompletion. `lock` (a test-and-set spinlock) guards
+ * `waiters` / `waiter_count`; `value` is read and written atomically so
+ * GetCompletedValue and the NULL-event wait need no lock. Events are fired
+ * after the lock is dropped so a SYS_EVENT_SET wake never runs under it. */
 struct D12FenceImpl
 {
     void* const* lpVtbl;
     ULONG refcount;
     UINT64 value;
+    int lock;
+    UINT waiter_count;
+    D12FenceWaiter waiters[D12_FENCE_MAX_WAITERS];
 };
+
+static void fence_lock(D12FenceImpl* f)
+{
+    while (__atomic_exchange_n(&f->lock, 1, __ATOMIC_ACQUIRE) != 0)
+    {
+        while (__atomic_load_n(&f->lock, __ATOMIC_RELAXED) != 0)
+        {
+        }
+    }
+}
+static void fence_unlock(D12FenceImpl* f)
+{
+    __atomic_store_n(&f->lock, 0, __ATOMIC_RELEASE);
+}
+
+/* Publish a new completed value and fire every armed event it reaches.
+ * Shared by ID3D12Fence::Signal (CPU side) and ID3D12CommandQueue::Signal
+ * (v0 queues complete synchronously, so the queue signal lands at once). */
+static void fence_signal_value(D12FenceImpl* f, UINT64 v)
+{
+    HANDLE fire[D12_FENCE_MAX_WAITERS];
+    UINT nfire = 0;
+    fence_lock(f);
+    __atomic_store_n(&f->value, v, __ATOMIC_RELEASE);
+    UINT keep = 0;
+    for (UINT i = 0; i < f->waiter_count; ++i)
+    {
+        if (f->waiters[i].target <= v)
+            fire[nfire++] = f->waiters[i].evt;
+        else
+            f->waiters[keep++] = f->waiters[i];
+    }
+    f->waiter_count = keep;
+    fence_unlock(f);
+    for (UINT i = 0; i < nfire; ++i)
+        (void)dx_event_set(fire[i]);
+}
 
 static HRESULT fence_QueryInterface(D12FenceImpl* self, REFIID riid, void** out)
 {
@@ -437,6 +523,7 @@ static ULONG fence_Release(D12FenceImpl* self)
 {
     if (--self->refcount == 0)
     {
+        /* Armed events are dropped unsignalled, as when a real fence dies. */
         dx_heap_free(self);
         return 0;
     }
@@ -444,24 +531,47 @@ static ULONG fence_Release(D12FenceImpl* self)
 }
 static UINT64 fence_GetCompletedValue(D12FenceImpl* self)
 {
-    return self ? self->value : 0;
+    return self ? __atomic_load_n(&self->value, __ATOMIC_ACQUIRE) : 0;
 }
+/* SetEventOnCompletion(value, hEvent): signal hEvent once the fence reaches
+ * `value` -- at once if it already has, else from the Signal that gets
+ * there. A NULL hEvent blocks the caller until then (SDK contract), polling
+ * the atomic value; only another thread's Signal can complete it, exactly
+ * as a wait on a GPU fence nobody signals never returns on Windows. */
 static HRESULT fence_SetEventOnCompletion(D12FenceImpl* self, UINT64 v, HANDLE evt)
 {
-    (void)v;
-    (void)evt;
-    /* In v0 every queued op completes synchronously, so any value
-     * up to `self->value` is "already complete" — the event would
-     * be signalled immediately. We don't have an event API here;
-     * apps that wait on events should poll GetCompletedValue. */
-    (void)self;
+    if (!self)
+        return DX_E_POINTER;
+    if (!evt)
+    {
+        while (__atomic_load_n(&self->value, __ATOMIC_ACQUIRE) < v)
+            dx_sleep_ms(1);
+        return DX_S_OK;
+    }
+    fence_lock(self);
+    if (__atomic_load_n(&self->value, __ATOMIC_ACQUIRE) >= v)
+    {
+        fence_unlock(self);
+        (void)dx_event_set(evt);
+        return DX_S_OK;
+    }
+    if (self->waiter_count >= D12_FENCE_MAX_WAITERS)
+    {
+        fence_unlock(self);
+        // GAP: at most 16 armed events per fence — revisit when a title queues deeper frame pipelines.
+        return DX_E_OUTOFMEMORY;
+    }
+    self->waiters[self->waiter_count].target = v;
+    self->waiters[self->waiter_count].evt = evt;
+    self->waiter_count++;
+    fence_unlock(self);
     return DX_S_OK;
 }
 static HRESULT fence_Signal(D12FenceImpl* self, UINT64 v)
 {
     if (!self)
         return DX_E_POINTER;
-    self->value = v;
+    fence_signal_value(self, v);
     return DX_S_OK;
 }
 
@@ -1958,7 +2068,7 @@ static HRESULT q_Signal(D12QueueImpl* self, D12FenceImpl* fence, UINT64 value)
 {
     (void)self;
     if (fence && fence->lpVtbl == g_fence_vtbl)
-        fence->value = value;
+        fence_signal_value(fence, value);
     return DX_S_OK;
 }
 static HRESULT q_Wait(D12QueueImpl* self, D12FenceImpl* fence, UINT64 value)
@@ -2176,12 +2286,11 @@ static HRESULT d12dev_GetDeviceRemovedReason(D12DeviceImpl* self)
 
 /* CreateCommittedResource(heapProps, heapFlags, desc, initialState,
  *   optimizedClear, riid, ppResource).
- * D3D12_RESOURCE_DESC: Dimension(0,4B), Alignment(4,4B), Width(8,8B),
- *   Height(16,4B), DepthOrArraySize(20,2B), MipLevels(22,2B),
- *   Format(24,4B), ...
+ * desc is a D3D12_RESOURCE_DESC (D12ResourceDescC above: Width at +16,
+ *   Height at +24, Format at +32).
  *
  * D3D12_RESOURCE_DIMENSION: 0 UNKNOWN, 1 BUFFER, 2 TEXTURE1D,
- *   3 TEXTURE2D (legacy), 4 TEXTURE2D, 5 TEXTURE3D. We treat 1 as
+ *   3 TEXTURE2D, 4 TEXTURE3D. We treat 1 as
  *   buffer (linear bytes = Width); everything else as a 2D texture. */
 static HRESULT d12dev_CreateCommittedResource(D12DeviceImpl* self, const void* heap_props, UINT heap_flags,
                                               const void* desc, UINT initial_state, const void* opt_clear, REFIID riid,
@@ -2197,11 +2306,11 @@ static HRESULT d12dev_CreateCommittedResource(D12DeviceImpl* self, const void* h
     *out = NULL;
     if (!desc)
         return DX_E_INVALIDARG;
-    const BYTE* d = (const BYTE*)desc;
-    UINT dim = *(const UINT*)(d + 0);
-    UINT64 w64 = *(const UINT64*)(d + 8);
-    UINT h = *(const UINT*)(d + 16);
-    UINT fmt = *(const UINT*)(d + 24);
+    const D12ResourceDescC* d = (const D12ResourceDescC*)desc;
+    UINT dim = d->Dimension;
+    UINT64 w64 = d->Width;
+    UINT h = d->Height;
+    UINT fmt = d->Format;
     /* Width is a 64-bit field. Truncating it to 32 bits silently
      * under-allocates: a caller passing Width = 0x1_0000_0040 would
      * get a 64-byte buffer, then overflow the userland heap when it
@@ -2210,7 +2319,7 @@ static HRESULT d12dev_CreateCommittedResource(D12DeviceImpl* self, const void* h
     if (w64 > 0xFFFFFFFFu)
         return DX_E_OUTOFMEMORY;
     UINT w = (UINT)(w64 & 0xFFFFFFFFu);
-    if (dim == 1)
+    if (dim == D12_DIM_BUFFER)
     {
         D12ResImpl* r = res_alloc_buffer(w, initial_state);
         if (!r)

@@ -32,6 +32,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import struct
@@ -562,6 +563,8 @@ def stage_desktop_iso(build_dir: Path, work_dir: Path, theme: str = "duet", extr
         GRUB_GFX_PREAMBLE
         + 'menuentry "DuetOS Live UX & Security Suite" {\n'
         + f"    multiboot2 /boot/duetos-kernel.elf {cmdline}\n"
+        + "    # GRUB 2.12 EFI heap headroom before boot; see boot/grub/grub.cfg.\n"
+        + '    set duetos_heap_pad="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; for duetos_heap_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do set duetos_heap_pad="${duetos_heap_pad}${duetos_heap_pad}"; done; unset duetos_heap_pad; unset duetos_heap_i\n'
         + "    boot\n"
         + "}\n"
     )
@@ -1128,21 +1131,52 @@ def run_drsh_and_purple_stage(
         )
 
 
+ADMIN_OTP_RE = re.compile(r"\[auth\] first-boot admin one-time password: ([a-z0-9]+)")
+
+
+def read_admin_one_time_password(serial_text: str) -> str:
+    """The admin one-time password the kernel printed to serial ("" if none).
+
+    There is no well-known default credential (deep-pass A-S3): AuthInit (or
+    the end of the boot self-test window) prints a fresh one per boot.
+    """
+    matches = ADMIN_OTP_RE.findall(serial_text)
+    return matches[-1] if matches else ""
+
+
 def run_live_admin_purple_stage(
     qmp: QmpClient,
     serial_log: Path,
     drsh_host: str,
     drsh_port: int,
     drsh_password: str,
-    admin_password: str = "admin",
+    admin_password: str = "",
     drsh_enabled: bool = False,
     step_delay: float = 0.08,
     connect_timeout: float = 15.0,
 ) -> StageResult:
-    """Authenticate as admin and execute live ``purple`` 20/20 scorecard verification."""
+    """Authenticate as admin and execute live ``purple`` 20/20 scorecard verification.
+
+    An empty ``admin_password`` means "use the first-boot one-time password
+    from the serial log". That password cannot open a session (forced change
+    at first login), so the stage logs in with ``login admin <one-time> <new>``
+    and a fresh random new password.
+    """
     t0 = time.monotonic()
     transport = "qmp-tty"
     shell_output = ""
+    login_args = admin_password
+    if not admin_password:
+        one_time = read_admin_one_time_password(read_serial_text(serial_log))
+        login_args = f"{one_time} {secrets.token_hex(8)}" if one_time else ""
+        if not one_time:
+            return StageResult(
+                name="live_admin_purple_scorecard",
+                ok=False,
+                duration_ms=round((time.monotonic() - t0) * 1000, 1),
+                details={"transport": transport},
+                error="no '[auth] first-boot admin one-time password' line on serial",
+            )
     try:
         if drsh_enabled and drsh_port > 0:
             import drsh_os_attack
@@ -1155,7 +1189,7 @@ def run_live_admin_purple_stage(
                 connect_timeout=connect_timeout,
             )
             try:
-                login_out = shell.run(f"login admin {admin_password}", timeout=10.0)
+                login_out = shell.run(f"login admin {login_args}", timeout=10.0)
                 if "AUTHENTICATION FAILED" in login_out.upper():
                     return StageResult(
                         name="live_admin_purple_scorecard",
@@ -1195,7 +1229,7 @@ def run_live_admin_purple_stage(
             qmp.send_key(["ctrl", "alt", "t"], settle_s=tty_settle)
             qmp.type_text("exit\n", gap_s=step_delay)
             time.sleep(tty_settle)
-            qmp.type_text(f"login admin {admin_password}\n", gap_s=step_delay)
+            qmp.type_text(f"login admin {login_args}\n", gap_s=step_delay)
             time.sleep(tty_settle)
             qmp.type_text("purple\n", gap_s=step_delay)
             wait_budget = 45.0 if step_delay >= 0.01 else 1.5
@@ -1252,7 +1286,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--drsh-host", default=os.environ.get("DRSH_HOST", "127.0.0.1"))
     parser.add_argument("--drsh-port", type=int, default=0, help="loopback DRSH port (0 = auto when booting QEMU)")
     parser.add_argument("--drsh-password", default=os.environ.get("DRSH_PASSWORD", "test"), help=argparse.SUPPRESS)
-    parser.add_argument("--admin-password", default=os.environ.get("DUETOS_ADMIN_PASSWORD", "admin"), help=argparse.SUPPRESS)
+    parser.add_argument("--admin-password", default=os.environ.get("DUETOS_ADMIN_PASSWORD", ""), help=argparse.SUPPRESS)
     parser.add_argument("--drsh-mode", choices=("auto", "require", "skip"), default="auto")
     parser.add_argument(
         "--run-purple",

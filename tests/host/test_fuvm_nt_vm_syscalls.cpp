@@ -1,0 +1,638 @@
+// Host tests for the NT VM syscall back ends in kernel/syscall/syscall.cpp:
+// the SYS_VM_ALLOCATE / SYS_VM_FREE / SYS_VM_PROTECT switch-case bodies and
+// the kNtVmMaxRangeBytes cap, extracted verbatim from the shipping TU by the
+// fu-vm block in tests/host/CMakeLists.txt. The address-space, process and
+// Win32 region-tracker calls they make are modelled here; the page model's
+// protect primitive applies the real mm/address_space.h sticky-W^X
+// predicates exactly as AddressSpaceProtectUserPage does.
+//
+// Covers (w3a-h10): the untracked SYS_VM_FREE page-loop bound, the
+// STATUS_CONFLICTING_ADDRESSES refusal, straddling-range refusals, OutFault,
+// free_type validation, the foreign (kCapDebug) tracked path and the caller
+// it hands the tracker, unaligned-base page coverage, and RW -> RX on an
+// untracked allocation.
+
+#include "host_test_helper.h"
+
+#include "arch/x86_64/traps.h"
+#include "core/panic.h"
+#include "mm/address_space.h"
+#include "mm/frame_allocator.h"
+#include "mm/page.h"
+#include "mm/paging.h"
+#include "mm/uaccess_bounds.h"
+#include "proc/process.h"
+#include "subsystems/win32/vmap_syscall.h"
+
+#include <array>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <set>
+#include <vector>
+
+namespace
+{
+
+using duetos::u32;
+using duetos::u64;
+
+struct Reservation
+{
+    u64 lo = 0;
+    u64 hi = 0;
+    u64 token = 0;
+    bool active = false;
+};
+
+struct TrackedRange
+{
+    u64 lo = 0;
+    u64 hi = 0;
+};
+
+struct TrackerCall
+{
+    const duetos::core::Process* caller = nullptr;
+    const duetos::core::Process* target = nullptr;
+    u64 base = 0;
+    u64 size = 0;
+    u64 arg = 0; // free_type or new protection
+};
+
+constexpr u64 kFaultUserVa = 0xDEAD0000ULL;
+constexpr u64 kForeignHandle = 0x44ULL;
+
+struct HostModel
+{
+    std::map<const duetos::mm::AddressSpace*, std::map<u64, u64>> ptes; // page va -> pte flags
+    std::map<const duetos::mm::AddressSpace*, std::vector<Reservation>> reservations;
+    std::map<u64, std::array<duetos::u8, 4096>> frames;
+    u64 next_frame = 0x100000ULL;
+    u64 next_token = 1;
+    u64 next_mmap = 0x50000000ULL;
+    u64 unmap_calls = 0;
+    u64 protect_calls = 0;
+    u64 denials = 0;
+    duetos::core::Process* current = nullptr;
+    duetos::core::Process* foreign = nullptr;
+    std::set<const duetos::core::Process*> terminating;
+    std::map<const duetos::core::Process*, std::set<u32>> caps;
+    std::map<const duetos::core::Process*, std::vector<TrackedRange>> tracked;
+    duetos::subsystems::win32::Win32VmapTrackedResult tracked_result =
+        duetos::subsystems::win32::Win32VmapTrackedResult::Ok;
+    std::vector<TrackerCall> free_calls;
+    std::vector<TrackerCall> protect_tracker_calls;
+
+    void Reset() { *this = HostModel{}; }
+
+    bool InTracked(const duetos::core::Process* p, u64 va) const
+    {
+        const auto it = tracked.find(p);
+        if (it == tracked.end())
+            return false;
+        for (const auto& r : it->second)
+        {
+            if (va >= r.lo && va < r.hi)
+                return true;
+        }
+        return false;
+    }
+};
+
+HostModel g_m;
+
+} // namespace
+
+namespace duetos::core
+{
+[[noreturn]] void Panic(const char*, const char*)
+{
+    std::abort();
+}
+
+Process* CurrentProcess()
+{
+    return g_m.current;
+}
+
+bool ProcessHasCap(const Process* process, Cap cap)
+{
+    const auto it = g_m.caps.find(process);
+    return it != g_m.caps.end() && it->second.contains(static_cast<u32>(cap));
+}
+
+u64 RecordSandboxDenial(Cap)
+{
+    ++g_m.denials;
+    return 0;
+}
+
+Process* ProcessLookupWin32ProcessHandleRetained(Process*, u64 handle)
+{
+    return handle == kForeignHandle ? g_m.foreign : nullptr;
+}
+
+void ProcessRelease(Process*) {}
+
+ScopedProcessRuntimeAccess::ScopedProcessRuntimeAccess(Process* process)
+    : m_process(g_m.terminating.contains(process) ? nullptr : process)
+{
+}
+
+ScopedProcessRuntimeAccess::~ScopedProcessRuntimeAccess() = default;
+
+bool ProcessReserveMmapRange(Process*, u64 size_bytes, u64* base_out)
+{
+    *base_out = g_m.next_mmap;
+    g_m.next_mmap += size_bytes;
+    return true;
+}
+
+UserAbiWordStatus ProcessCopyUserAbiWordTo(const Process*, void* user_dst, u64 value)
+{
+    if (reinterpret_cast<u64>(user_dst) == kFaultUserVa)
+        return UserAbiWordStatus::Fault;
+    std::memcpy(user_dst, &value, sizeof(value));
+    return UserAbiWordStatus::Ok;
+}
+} // namespace duetos::core
+
+namespace duetos::subsystems::win32
+{
+bool Win32VmapRangeOverlapsTracked(const core::Process* proc, u64 lo, u64 hi)
+{
+    const auto it = g_m.tracked.find(proc);
+    if (it == g_m.tracked.end())
+        return false;
+    for (const auto& r : it->second)
+    {
+        if (lo < r.hi && r.lo < hi)
+            return true;
+    }
+    return false;
+}
+
+Win32VmapTrackedResult Win32VmapFreeTracked(core::Process* proc, u64 base_va, u64 size_bytes, u64 free_type)
+{
+    if (!g_m.InTracked(proc, base_va))
+        return Win32VmapTrackedResult::NotTracked;
+    g_m.free_calls.push_back(TrackerCall{nullptr, proc, base_va, size_bytes, free_type});
+    return g_m.tracked_result;
+}
+
+Win32VmapTrackedResult Win32VmapProtectTracked(const core::Process* caller, core::Process* proc, u64 base_va,
+                                               u64 size_bytes, u64 new_prot, u64)
+{
+    if (!g_m.InTracked(proc, base_va))
+        return Win32VmapTrackedResult::NotTracked;
+    g_m.protect_tracker_calls.push_back(TrackerCall{caller, proc, base_va, size_bytes, new_prot});
+    return g_m.tracked_result;
+}
+
+u32 Win32ProtFromUserPte(u64 pte)
+{
+    const bool writable = (pte & mm::kPageWritable) != 0;
+    if ((pte & mm::kPageNoExecute) == 0)
+        return writable ? 0x40u : 0x20u;
+    return writable ? 0x04u : 0x02u;
+}
+} // namespace duetos::subsystems::win32
+
+namespace duetos::mm
+{
+core::Result<PhysAddr> AllocateFrame()
+{
+    const u64 paddr = g_m.next_frame;
+    g_m.next_frame += kPageSize;
+    g_m.frames[paddr].fill(0xA5); // non-zero so the handler's zero-fill is observable
+    return paddr;
+}
+
+void FreeFrame(PhysAddr frame)
+{
+    g_m.frames.erase(frame);
+}
+
+void* PhysToVirt(PhysAddr phys)
+{
+    return g_m.frames.at(phys).data();
+}
+
+bool AddressSpaceReserveUserRange(AddressSpace* as, u64 lo, u64 hi, AddressSpaceReservationToken* out_token)
+{
+    for (const auto& r : g_m.reservations[as])
+    {
+        if (r.active && lo < r.hi && r.lo < hi)
+            return false;
+    }
+    for (const auto& [va, pte] : g_m.ptes[as])
+    {
+        (void)pte;
+        if (va >= lo && va < hi)
+            return false;
+    }
+    const u64 tok = g_m.next_token++;
+    g_m.reservations[as].push_back(Reservation{lo, hi, tok, true});
+    *out_token = AddressSpaceReservationToken(as, tok);
+    return true;
+}
+
+bool AddressSpaceMapReservedUserPage(AddressSpace* as, const AddressSpaceReservationToken& token, u64 virt, PhysAddr,
+                                     u64 flags)
+{
+    for (const auto& r : g_m.reservations[as])
+    {
+        if (r.active && r.token == token.value_ && virt >= r.lo && virt < r.hi)
+        {
+            // Same sticky stamping as MapOwnedUserPage.
+            g_m.ptes[as][virt] = UserPteStickyFlagsForMap(flags) | kPagePresent;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool AddressSpaceCommitUserReservation(AddressSpace* as, const AddressSpaceReservationToken& token, u64 lo, u64 hi)
+{
+    for (auto& r : g_m.reservations[as])
+    {
+        if (r.active && r.token == token.value_ && r.lo == lo && r.hi == hi)
+        {
+            r.active = false;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool AddressSpaceReleaseUserReservation(AddressSpace* as, const AddressSpaceReservationToken& token, u64 lo, u64 hi)
+{
+    for (auto& r : g_m.reservations[as])
+    {
+        if (r.active && r.token == token.value_ && r.lo == lo && r.hi == hi)
+        {
+            for (u64 va = lo; va < hi; va += kPageSize)
+                g_m.ptes[as].erase(va);
+            r.active = false;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool AddressSpaceUnmapUserPage(AddressSpace* as, u64 virt)
+{
+    ++g_m.unmap_calls;
+    return g_m.ptes[as].erase(virt) != 0;
+}
+
+u64 AddressSpaceProbePteRaw(const AddressSpace* as, u64 virt)
+{
+    const auto as_it = g_m.ptes.find(as);
+    if (as_it == g_m.ptes.end())
+        return 0;
+    const auto it = as_it->second.find(virt);
+    return it == as_it->second.end() ? 0 : it->second;
+}
+
+// Mirrors AddressSpaceProtectUserPage's policy core: owned present mapping,
+// the sticky W^X refusal, then the merged-flags update (no COW in the model).
+bool AddressSpaceProtectUserPage(AddressSpace* as, u64 virt, u64 new_flags)
+{
+    ++g_m.protect_calls;
+    auto& pages = g_m.ptes[as];
+    const auto it = pages.find(virt);
+    if (it == pages.end())
+        return false;
+    if (UserProtectGrantsExecOnEverWritable(it->second, new_flags))
+        return false;
+    it->second = UserPteMergedFlagsForProtect(it->second, new_flags) | kPagePresent;
+    return true;
+}
+
+bool CopyToUser(void* user_dst, const void* kernel_src, u64 len)
+{
+    if (reinterpret_cast<u64>(user_dst) == kFaultUserVa)
+        return false;
+    std::memcpy(user_dst, kernel_src, len);
+    return true;
+}
+} // namespace duetos::mm
+
+namespace duetos::core
+{
+namespace
+{
+#include "fuvm_nt_vm_constants.inc"
+
+void HostSysVmAllocate(arch::TrapFrame* frame)
+{
+#include "fuvm_case_sys_vm_allocate.inc"
+}
+
+void HostSysVmFree(arch::TrapFrame* frame)
+{
+#include "fuvm_case_sys_vm_free.inc"
+}
+
+void HostSysVmProtect(arch::TrapFrame* frame)
+{
+#include "fuvm_case_sys_vm_protect.inc"
+}
+} // namespace
+} // namespace duetos::core
+
+namespace
+{
+
+using namespace duetos;
+using namespace duetos::core;
+
+constexpr u64 kSelf = static_cast<u64>(-1);
+constexpr u64 kPage = mm::kPageSize;
+constexpr u64 kMemDecommit = 0x4000;
+constexpr u64 kMemRelease = 0x8000;
+constexpr u64 kStSuccess = 0;
+constexpr u64 kStAccessViolation = 0xC0000005ULL;
+constexpr u64 kStInvalidHandle = 0xC0000008ULL;
+constexpr u64 kStInvalidParameter = 0xC000000DULL;
+constexpr u64 kStAccessDenied = 0xC0000022ULL;
+constexpr u64 kStConflictingAddresses = 0xC0000018ULL;
+constexpr u64 kStProcessIsTerminating = 0xC000010AULL;
+
+struct TestProc
+{
+    mm::AddressSpace as{};
+    std::unique_ptr<Process> proc;
+};
+
+std::unique_ptr<TestProc> MakeProc()
+{
+    auto tp = std::make_unique<TestProc>();
+    tp->proc = std::make_unique<Process>();
+    std::memset(static_cast<void*>(tp->proc.get()), 0, sizeof(Process));
+    tp->proc->as = &tp->as;
+    return tp;
+}
+
+u64 Alloc(u64 handle, u64 hint, u64 size, u64 protect, u64 user_out)
+{
+    arch::TrapFrame f{};
+    f.rdi = handle;
+    f.rsi = hint;
+    f.rdx = size;
+    f.r8 = protect;
+    f.r9 = user_out;
+    HostSysVmAllocate(&f);
+    return f.rax;
+}
+
+u64 Free(u64 handle, u64 base, u64 size, u64 free_type)
+{
+    arch::TrapFrame f{};
+    f.rdi = handle;
+    f.rsi = base;
+    f.rdx = size;
+    f.r10 = free_type;
+    HostSysVmFree(&f);
+    return f.rax;
+}
+
+u64 Protect(u64 handle, u64 base, u64 size, u64 protect, u64 user_old)
+{
+    arch::TrapFrame f{};
+    f.rdi = handle;
+    f.rsi = base;
+    f.rdx = size;
+    f.r10 = protect;
+    f.r8 = user_old;
+    HostSysVmProtect(&f);
+    return f.rax;
+}
+
+bool Mapped(const TestProc& tp, u64 va)
+{
+    return (mm::AddressSpaceProbePteRaw(&tp.as, va) & mm::kPagePresent) != 0;
+}
+
+// The untracked SYS_VM_FREE loop has no early exit; before the cap a size just
+// under the user-half limit walked ~2^35 pages under vm_transaction_lock.
+void TestFreeHugeUntrackedSizeRefusedWithoutWalk()
+{
+    g_m.Reset();
+    auto tp = MakeProc();
+    g_m.current = tp->proc.get();
+    EXPECT_EQ(Free(kSelf, 0x50000000ULL, 2ULL << 30, kMemRelease), kStInvalidParameter);
+    EXPECT_EQ(g_m.unmap_calls, 0u);
+    // At the cap the walk is bounded and the call succeeds.
+    EXPECT_EQ(Free(kSelf, 0x50000000ULL, kNtVmMaxRangeBytes, kMemRelease), kStSuccess);
+    EXPECT_EQ(g_m.unmap_calls, kNtVmMaxRangeBytes / kPage);
+    // SYS_VM_ALLOCATE shares the same cap.
+    EXPECT_EQ(Alloc(kSelf, 0, kNtVmMaxRangeBytes + 1, 0x04, 0), kStInvalidParameter);
+}
+
+void TestFreeArgumentAndAuthorityValidation()
+{
+    g_m.Reset();
+    auto tp = MakeProc();
+    auto other = MakeProc();
+    g_m.current = tp->proc.get();
+    g_m.foreign = other->proc.get();
+    g_m.tracked[tp->proc.get()].push_back(TrackedRange{0x60000000ULL, 0x60010000ULL});
+    EXPECT_EQ(Free(kSelf, 0x60000000ULL, 0, 0), kStInvalidParameter);
+    EXPECT_EQ(Free(kSelf, 0x60000000ULL, 0, kMemDecommit | kMemRelease), kStInvalidParameter);
+    EXPECT_EQ(Free(kSelf, 0, kPage, kMemRelease), kStInvalidParameter);
+    EXPECT_TRUE(g_m.free_calls.empty());
+    EXPECT_EQ(Free(kSelf, 0x50000000ULL, 0, kMemRelease), kStInvalidParameter); // untracked size 0
+    EXPECT_EQ(Free(kForeignHandle, 0x60000000ULL, 0, kMemRelease), kStAccessDenied);
+    EXPECT_EQ(g_m.denials, 1u);
+    g_m.caps[tp->proc.get()].insert(kCapDebug);
+    EXPECT_EQ(Free(0x99, 0x60000000ULL, 0, kMemRelease), kStInvalidHandle);
+    g_m.terminating.insert(other->proc.get());
+    EXPECT_EQ(Free(kForeignHandle, 0x60000000ULL, 0, kMemRelease), kStProcessIsTerminating);
+    EXPECT_TRUE(g_m.free_calls.empty());
+}
+
+void TestFreeTrackedRoutingAndStraddle()
+{
+    g_m.Reset();
+    auto tp = MakeProc();
+    auto other = MakeProc();
+    g_m.current = tp->proc.get();
+    g_m.foreign = other->proc.get();
+    g_m.tracked[tp->proc.get()].push_back(TrackedRange{0x60000000ULL, 0x60010000ULL});
+    g_m.tracked[other->proc.get()].push_back(TrackedRange{0x61000000ULL, 0x61010000ULL});
+    EXPECT_EQ(Free(kSelf, 0x60000000ULL, 0, kMemRelease), kStSuccess);
+    g_m.tracked_result = subsystems::win32::Win32VmapTrackedResult::Failed;
+    EXPECT_EQ(Free(kSelf, 0x60001000ULL, kPage, kMemDecommit), kStInvalidParameter);
+    EXPECT_EQ(g_m.free_calls.size(), 2u);
+    EXPECT_EQ(g_m.free_calls[1].arg, kMemDecommit);
+    // Untracked base whose range reaches into the tracked region.
+    EXPECT_EQ(Free(kSelf, 0x5FFFF000ULL, 2 * kPage, kMemRelease), kStInvalidParameter);
+    EXPECT_EQ(g_m.unmap_calls, 0u);
+    // Foreign tracked path, kCapDebug held: the tracker sees the target.
+    g_m.caps[tp->proc.get()].insert(kCapDebug);
+    g_m.tracked_result = subsystems::win32::Win32VmapTrackedResult::Ok;
+    EXPECT_EQ(Free(kForeignHandle, 0x61000000ULL, 0, kMemRelease), kStSuccess);
+    EXPECT_EQ(g_m.free_calls.back().target, other->proc.get());
+}
+
+void TestFreeUnalignedBaseCoversTouchedPages()
+{
+    g_m.Reset();
+    auto tp = MakeProc();
+    g_m.current = tp->proc.get();
+    u64 base = 0;
+    EXPECT_EQ(Alloc(kSelf, 0, 2 * kPage, 0x04, reinterpret_cast<u64>(&base)), kStSuccess);
+    EXPECT_TRUE(Mapped(*tp, base) && Mapped(*tp, base + kPage));
+    // [base + 0xFFF, base + 0x1001) touches both pages.
+    EXPECT_EQ(Free(kSelf, base + 0xFFF, 2, kMemDecommit), kStSuccess);
+    EXPECT_FALSE(Mapped(*tp, base));
+    EXPECT_FALSE(Mapped(*tp, base + kPage));
+}
+
+void TestAllocateRefusalsAndRollback()
+{
+    g_m.Reset();
+    auto tp = MakeProc();
+    g_m.current = tp->proc.get();
+    g_m.tracked[tp->proc.get()].push_back(TrackedRange{0x60000000ULL, 0x60010000ULL});
+    // A hint inside a tracked region's reserved-but-uncommitted pages.
+    EXPECT_EQ(Alloc(kSelf, 0x60004000ULL, kPage, 0x04, 0), kStConflictingAddresses);
+    EXPECT_TRUE(g_m.ptes[&tp->as].empty());
+    // A hint over an existing mapping.
+    u64 base = 0;
+    EXPECT_EQ(Alloc(kSelf, 0, kPage, 0x04, reinterpret_cast<u64>(&base)), kStSuccess);
+    EXPECT_EQ(Alloc(kSelf, base, kPage, 0x04, 0), kStConflictingAddresses);
+    // Kernel-half hint, zero size, unknown protection.
+    EXPECT_EQ(Alloc(kSelf, 0xFFFF800000000000ULL, kPage, 0x04, 0), kStInvalidParameter);
+    EXPECT_EQ(Alloc(kSelf, 0, 0, 0x04, 0), kStInvalidParameter);
+    EXPECT_EQ(Alloc(kSelf, 0, kPage, 0x03, 0), kStInvalidParameter);
+    // A faulting out-pointer unwinds every page it mapped.
+    const std::size_t before = g_m.ptes[&tp->as].size();
+    EXPECT_EQ(Alloc(kSelf, 0, 3 * kPage, 0x04, kFaultUserVa), kStAccessViolation);
+    EXPECT_EQ(g_m.ptes[&tp->as].size(), before);
+    // Success path: zero-filled RW+NX pages at the reported base.
+    u64 rw = 0;
+    EXPECT_EQ(Alloc(kSelf, 0, kPage, 0x40 /* RWX -> RW+NX */, reinterpret_cast<u64>(&rw)), kStSuccess);
+    const u64 pte = mm::AddressSpaceProbePteRaw(&tp->as, rw);
+    EXPECT_TRUE((pte & mm::kPageWritable) != 0);
+    EXPECT_TRUE((pte & mm::kPageNoExecute) != 0);
+    bool zeroed = true;
+    for (const auto& [paddr, bytes] : g_m.frames)
+    {
+        (void)paddr;
+        for (const auto b : bytes)
+            zeroed = zeroed && b == 0;
+    }
+    EXPECT_TRUE(zeroed);
+}
+
+// Item (5) of the reviewed commit claimed untracked SYS_VM_PROTECT allowed
+// RW -> RX. It does not: the sticky ever-writable bit refuses it directly and
+// through an RO hop. What remains is the asymmetry that a never-written page
+// may be allocated or protected executable without kCapJitCode.
+void TestProtectUntrackedRwToRxRefused()
+{
+    g_m.Reset();
+    auto tp = MakeProc();
+    g_m.current = tp->proc.get();
+    u64 base = 0;
+    EXPECT_EQ(Alloc(kSelf, 0, kPage, 0x04, reinterpret_cast<u64>(&base)), kStSuccess);
+    EXPECT_EQ(Protect(kSelf, base, kPage, 0x20 /* PAGE_EXECUTE_READ */, 0), kStInvalidParameter);
+    EXPECT_TRUE((mm::AddressSpaceProbePteRaw(&tp->as, base) & mm::kPageNoExecute) != 0);
+    u32 old = 0;
+    EXPECT_EQ(Protect(kSelf, base, kPage, 0x02, reinterpret_cast<u64>(&old)), kStSuccess);
+    EXPECT_EQ(old, 0x04u);
+    EXPECT_EQ(Protect(kSelf, base, kPage, 0x20, 0), kStInvalidParameter); // RW -> RO -> RX laundering
+    EXPECT_TRUE((mm::AddressSpaceProbePteRaw(&tp->as, base) & mm::kPageNoExecute) != 0);
+    u64 rx = 0;
+    EXPECT_EQ(Alloc(kSelf, 0, kPage, 0x20, reinterpret_cast<u64>(&rx)), kStSuccess);
+    EXPECT_EQ(mm::AddressSpaceProbePteRaw(&tp->as, rx) & (mm::kPageNoExecute | mm::kPageWritable), 0u);
+}
+
+void TestProtectUntrackedRangeRules()
+{
+    g_m.Reset();
+    auto tp = MakeProc();
+    g_m.current = tp->proc.get();
+    g_m.tracked[tp->proc.get()].push_back(TrackedRange{0x60000000ULL, 0x60010000ULL});
+    u64 base = 0;
+    EXPECT_EQ(Alloc(kSelf, 0, 2 * kPage, 0x04, reinterpret_cast<u64>(&base)), kStSuccess);
+    // [base + 0xFFF, base + 0x1001) touches both pages.
+    EXPECT_EQ(Protect(kSelf, base + 0xFFF, 2, 0x02, 0), kStSuccess);
+    EXPECT_EQ(mm::AddressSpaceProbePteRaw(&tp->as, base + kPage) & mm::kPageWritable, 0u);
+    // PAGE_GUARD outside the tracker, a hole, a faulting OldProtect: refused, nothing changed.
+    EXPECT_EQ(Protect(kSelf, base, kPage, 0x104, 0), kStInvalidParameter);
+    EXPECT_EQ(Protect(kSelf, base, 3 * kPage, 0x04, 0), kStInvalidParameter);
+    g_m.protect_calls = 0;
+    EXPECT_EQ(Protect(kSelf, base, kPage, 0x04, kFaultUserVa), kStAccessViolation);
+    EXPECT_EQ(g_m.protect_calls, 0u);
+    // Straddling from untracked into tracked, an over-cap range, a wrapping size.
+    EXPECT_EQ(Protect(kSelf, 0x5FFFF000ULL, 2 * kPage, 0x02, 0), kStInvalidParameter);
+    EXPECT_EQ(Protect(kSelf, base, kNtVmMaxRangeBytes + kPage, 0x02, 0), kStInvalidParameter);
+    EXPECT_EQ(Protect(kSelf, base + 0xFFF, ~u64{0} - 0x800, 0x02, 0), kStInvalidParameter);
+    EXPECT_EQ(g_m.protect_calls, 0u);
+}
+
+// cl-sec (1): a zero length is STATUS_INVALID_PARAMETER even with an unaligned
+// base, whose page-cover rounding would otherwise make it one whole page.
+void TestProtectUntrackedZeroSizeRefused()
+{
+    g_m.Reset();
+    auto tp = MakeProc();
+    g_m.current = tp->proc.get();
+    u64 base = 0;
+    EXPECT_EQ(Alloc(kSelf, 0, kPage, 0x04, reinterpret_cast<u64>(&base)), kStSuccess);
+    g_m.protect_calls = 0;
+    u32 old = 0xA5A5A5A5u;
+    EXPECT_EQ(Protect(kSelf, base + 0x10, 0, 0x02, reinterpret_cast<u64>(&old)), kStInvalidParameter);
+    EXPECT_EQ(Protect(kSelf, base, 0, 0x02, 0), kStInvalidParameter);
+    EXPECT_EQ(g_m.protect_calls, 0u);
+    EXPECT_EQ(old, 0xA5A5A5A5u); // nothing delivered
+    EXPECT_TRUE((mm::AddressSpaceProbePteRaw(&tp->as, base) & mm::kPageWritable) != 0);
+}
+
+void TestProtectTrackedResultsAndForeignCaller()
+{
+    g_m.Reset();
+    auto tp = MakeProc();
+    auto other = MakeProc();
+    g_m.current = tp->proc.get();
+    g_m.foreign = other->proc.get();
+    g_m.tracked[tp->proc.get()].push_back(TrackedRange{0x60000000ULL, 0x60010000ULL});
+    g_m.tracked[other->proc.get()].push_back(TrackedRange{0x61000000ULL, 0x61010000ULL});
+    EXPECT_EQ(Protect(kSelf, 0x60000000ULL, kPage, 0x02, 0), kStSuccess);
+    g_m.tracked_result = subsystems::win32::Win32VmapTrackedResult::OutFault;
+    EXPECT_EQ(Protect(kSelf, 0x60000000ULL, kPage, 0x02, 0), kStAccessViolation);
+    g_m.tracked_result = subsystems::win32::Win32VmapTrackedResult::Failed;
+    EXPECT_EQ(Protect(kSelf, 0x60000000ULL, kPage, 0x02, 0), kStInvalidParameter);
+    EXPECT_EQ(g_m.protect_tracker_calls.back().caller, tp->proc.get());
+    EXPECT_EQ(g_m.protect_tracker_calls.back().target, tp->proc.get());
+    EXPECT_EQ(Protect(kForeignHandle, 0x61000000ULL, kPage, 0x20, 0), kStAccessDenied);
+    g_m.caps[tp->proc.get()].insert(kCapDebug);
+    g_m.tracked_result = subsystems::win32::Win32VmapTrackedResult::Ok;
+    EXPECT_EQ(Protect(kForeignHandle, 0x61000000ULL, kPage, 0x20, 0), kStSuccess);
+    // The tracker gets the CALLER as well as the target, so it can hold the
+    // caller to its own JIT authority (see test_fuvm_vmap_foreign_jit).
+    EXPECT_EQ(g_m.protect_tracker_calls.back().caller, tp->proc.get());
+    EXPECT_EQ(g_m.protect_tracker_calls.back().target, other->proc.get());
+}
+
+} // namespace
+
+int main()
+{
+    TestFreeHugeUntrackedSizeRefusedWithoutWalk();
+    TestFreeArgumentAndAuthorityValidation();
+    TestFreeTrackedRoutingAndStraddle();
+    TestFreeUnalignedBaseCoversTouchedPages();
+    TestAllocateRefusalsAndRollback();
+    TestProtectUntrackedRwToRxRefused();
+    TestProtectUntrackedRangeRules();
+    TestProtectUntrackedZeroSizeRefused();
+    TestProtectTrackedResultsAndForeignCaller();
+    return ::duetos_host_test::finish_main("fuvm_nt_vm_syscalls");
+}

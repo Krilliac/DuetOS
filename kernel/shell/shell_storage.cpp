@@ -463,11 +463,11 @@ void CmdMkfsDuetfs(u32 argc, char** argv)
 // `install <handle> INSTALL` — run the disk-installer pipeline.
 // DESTRUCTIVE. Lays down a fresh GPT (ESP + system + crash-dump),
 // formats the ESP and system, generates /esp/boot/grub/grub.cfg,
-// stages the experimental direct UEFI loader and optional kernel bytes,
-// and mounts the new partitions at /esp + /system. It does not install
-// GRUB's BIOS/EFI boot images, so this is layout preparation rather than
-// a supported bootable installation. Admin-gated; requires the literal
-// "INSTALL" confirmation token to proceed.
+// stages GRUB's x86_64-efi image as the ESP's BOOTX64.EFI plus optional
+// kernel bytes, and mounts the new partitions at /esp + /system. The GRUB
+// image is meant to boot the disk under UEFI (not yet proven by
+// installer-uefi-boot-smoke.sh); no BIOS boot image is written.
+// Admin-gated; requires the literal "INSTALL" confirmation token to proceed.
 void CmdInstall(u32 argc, char** argv)
 {
     namespace storage = duetos::drivers::storage;
@@ -482,9 +482,9 @@ void CmdInstall(u32 argc, char** argv)
         ConsoleWriteln("  --duetfs  format the system partition as DuetFS (journalled, CRC,");
         ConsoleWriteln("            encryption-capable). Default: FAT32 (interoperable).");
         ConsoleWriteln("");
-        ConsoleWriteln("layout (~100 MiB minimum):");
+        ConsoleWriteln("layout (~550 MiB minimum):");
         ConsoleWriteln("  LBA 0..33       — PMBR + primary GPT");
-        ConsoleWriteln("  LBA 34..        — ESP (FAT32, 64 MiB)");
+        ConsoleWriteln("  LBA 34..        — ESP (FAT32, 512 MiB)");
         ConsoleWriteln("  LBA esp_end+1.. — System (FAT32 or DuetFS, takes remaining space)");
         ConsoleWriteln("  last 4 MiB      — Crash-dump (kDuetCrashDumpTypeGuid)");
         ConsoleWriteln("  trailing 33 LBA — Backup GPT");
@@ -542,6 +542,12 @@ void CmdInstall(u32 argc, char** argv)
     {
         ConsoleWrite("install: failed — ");
         ConsoleWriteln(inst::StatusName(st));
+        if (st == inst::Status::DiskTooSmall)
+        {
+            ConsoleWrite("install: the disk is too small; at least ");
+            WriteHexCol(inst::kMinInstallSectors, 0);
+            ConsoleWriteln(" sectors are needed (512 MiB ESP + 34 MiB system + crash dump)");
+        }
         return;
     }
     ConsoleWriteln("install: complete");

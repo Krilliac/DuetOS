@@ -53,6 +53,8 @@ struct UiLiveHookStats
     u64 windows_opened = 0u;
     u64 windows_focused = 0u;
     u64 windows_closed = 0u;
+    u64 windows_untracked = 0u; // WindowRegister notifications the compositor could not bind
+    u64 titles_changed = 0u;
     u64 narrations_drained = 0u;
     u64 audio_cues_emitted = 0u;
     u64 audio_cues_suppressed = 0u;
@@ -73,7 +75,16 @@ struct UiLiveHookStats
 /// Notify the accessibility compositor that a desktop window opened (or
 /// refresh its bounds if `window_id` is already registered).
 /// `window_id` must be non-zero (e.g. `WindowPublicHandle(h)`).
+/// A registration the compositor cannot bind (table or node pool full) bumps
+/// `UiLiveHookStats::windows_untracked` and logs a WARN (kernel builds): the
+/// window is then invisible to the screen reader.
 void UiNotifyWindowOpened(u32 window_id, const char* title, i32 x, i32 y, i32 w, i32 h, u32 session_id = 0u);
+
+/// Rename the accessibility root node of `window_id` after its title changed
+/// (`drivers::video::WindowSetTitle`, e.g. Win32 `SetWindowText`). An explicit
+/// title replaces any localized-title binding. No-op for untracked windows.
+/// Takes only leaf spinlocks, so it is safe under `CompositorLock()`.
+void UiNotifyWindowTitleChanged(u32 window_id, const char* title);
 
 /// Notify both `GlobalA11yCompositor()` and `GlobalImeInputBridge()` that
 /// `window_id` gained keyboard focus at caret anchor `(anchor_x, anchor_y)`
@@ -201,6 +212,22 @@ void UiResetLiveHooks(bool reset_bridges = false, bool screen_reader_enabled = f
 /// overlay rect layout/clamping, and narration cue draining.
 /// Emits `[ime-a11y-hooks-selftest] PASS (...)\n` or FAIL +
 /// `KBP_PROBE_V(ProbeId::kBootSelftestFail, 0x2208u)`.
+/// The test drives the GLOBAL compositor / IME bridge / locale state and
+/// resets it, so it must run before the first `WindowRegister`. If any live
+/// window binding or a11y node already exists it refuses to run (FAIL
+/// `live-state-present`) instead of wiping the desktop's accessibility tree.
+/// On completion it restores the boot defaults (screen reader on, en-US,
+/// IME idle) that a selftests-off boot starts with.
 void ImeA11yLiveHooksSelfTest();
+
+#if !defined(DUETOS_HOST_TEST)
+/// Boot self-test run after the boot desktop windows are registered: every
+/// live window in the desktop registry must resolve to an a11y root node (names
+/// are not compared: apps may bind localized root names). Emits
+/// `[a11y-coverage-selftest] PASS (windows=N)` or FAIL + probe 0x2218.
+/// Boot-only: walks the registry without `CompositorLock` (not yet usable
+/// before the boot context becomes a scheduler task); never call at runtime.
+void UiA11yWindowCoverageSelfTest();
+#endif
 
 } // namespace duetos::i18n

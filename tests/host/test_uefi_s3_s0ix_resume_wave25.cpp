@@ -771,6 +771,29 @@ void TestS3VsS0ixModeDispatch()
         EXPECT_EQ(PowerS0ixStats().total_cycles_entered, 0ULL);
     }
 
+    // Case 5 (H7 / U18): with neither S3 nor S0ix available the dispatcher
+    // must report the S3 gate's precise refusal, the same one the UI's
+    // former direct PowerSuspendToRam call showed, not a blanket
+    // NoAcpiSleepState.
+    g_plat.Reset();
+    g_plat.has_s3 = true; // \_S3 package present, but no FACS waking vector
+    {
+        EXPECT_EQ(static_cast<int>(PowerSuspendModeProbe()), static_cast<int>(SuspendMode::Unsupported));
+        const PowerSuspendDispatchResult r = PowerSuspendSystem(10u);
+        EXPECT_EQ(static_cast<int>(r.s3_outcome), static_cast<int>(SuspendOutcome::NoWakingVector));
+        EXPECT_FALSE(r.succeeded);
+        EXPECT_EQ(g_plat.s3_enter_calls, 0u);
+    }
+    g_plat.Reset();
+    EXPECT_TRUE(PowerSuspendVeto("nvme-unrestorable", "cannot restore controller"));
+    {
+        const PowerSuspendDispatchResult r = PowerSuspendSystem(10u);
+        EXPECT_EQ(static_cast<int>(r.mode), static_cast<int>(SuspendMode::Unsupported));
+        EXPECT_EQ(static_cast<int>(r.s3_outcome), static_cast<int>(SuspendOutcome::DeviceRefused));
+        EXPECT_FALSE(r.used_s0ix);
+        EXPECT_EQ(g_plat.s3_enter_calls, 0u);
+    }
+
     g_plat.Reset();
 }
 

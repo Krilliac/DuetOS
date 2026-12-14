@@ -3,7 +3,8 @@
  *
  * See hda_pcm.h for the contract. Ownership and threading:
  *   - g_streams[] is a fixed table (one playback, one capture slot). Each
- *     open stream owns two DMA-coherent DMA32 allocations (BDL page + ring)
+ *     open stream owns two DMA-coherent DMA32 allocations (BDL page + ring),
+ *     both mapped in the controller's DMA domain (hda::ControllerDmaDevice),
  *     and one armed stream descriptor; HdaPcmClose returns all three.
  *   - Open / Start / Stop / Close issue codec verbs and MMIO and run in task
  *     context; they are not re-entrant with each other for the same slot
@@ -150,10 +151,15 @@ u32 SampleDmaPos(const PcmStream& s)
         pin = p.value().pin_node;
     }
 
-    auto bdl_r = mm::AllocDmaCoherent(kHdaBdlBytes, mm::Zone::Dma32);
+    // The controller DMAs the BDL and the ring: both are mapped in its
+    // IOMMU domain (DP-20). No DMA identity means the controller went away.
+    mm::DmaDevice* const dma_dev = ControllerDmaDevice();
+    if (dma_dev == nullptr)
+        return fail(::duetos::core::ErrorCode::NotReady);
+    auto bdl_r = mm::AllocDmaCoherent(*dma_dev, kHdaBdlBytes, mm::Zone::Dma32);
     if (!bdl_r.has_value())
         return fail(bdl_r.error());
-    auto ring_r = mm::AllocDmaCoherent(ring_bytes, mm::Zone::Dma32);
+    auto ring_r = mm::AllocDmaCoherent(*dma_dev, ring_bytes, mm::Zone::Dma32);
     if (!ring_r.has_value())
     {
         mm::FreeDmaCoherent(bdl_r.value());
@@ -515,7 +521,8 @@ void HdaPcmService(HdaPcmHandle h)
     // so the tail clears the FIFO), with a wall-clock guard.
     // Underruns are only counted while tone data was still owed; the drain
     // into silence after the last frame is the expected end of stream.
-    const u64 deadline = time::MonotonicNs() + (static_cast<u64>(duration_ms) + 3000u) * 1000000ull;
+    // SpinDeadline: the guard holds even if the clocksource froze.
+    const time::SpinDeadline deadline = time::SpinDeadlineAfterNs((static_cast<u64>(duration_ms) + 3000u) * 1000000ull);
     u64 underruns_in_tone = 0u;
     for (;;)
     {
@@ -526,7 +533,7 @@ void HdaPcmService(HdaPcmHandle h)
             underruns_in_tone = stats.value().xruns;
         if (stats.has_value() && stats.value().hw_bytes >= total_bytes + 4096u)
             break;
-        if (time::MonotonicNs() >= deadline)
+        if (time::SpinDeadlineExpired(deadline))
             break;
         for (u32 i = 0u; i < 64u; ++i)
             arch::Inb(0x80); // ~64 us of I/O delay; lets QEMU's clock run

@@ -4,6 +4,7 @@
 #include "drivers/audio/hda.h"
 #include "drivers/audio/hda_hdmi.h"
 #include "drivers/usb/usb_audio.h"
+#include "subsystems/audio/audio_capture_readers.h"
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
@@ -38,7 +39,10 @@ struct DmaBuffer
     PhysAddr phys;
     duetos::u64 size;
 };
-inline ::duetos::core::Result<DmaBuffer> AllocDmaCoherent(duetos::u64, Zone)
+// Incomplete registry slot type: the host allocator always refuses, so no
+// DmaDevice is ever dereferenced.
+using DmaDevice = ::duetos::mm::DmaDevice;
+inline ::duetos::core::Result<DmaBuffer> AllocDmaCoherent(DmaDevice&, duetos::u64, Zone)
 {
     return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
 }
@@ -72,6 +76,20 @@ inline duetos::u64 MonotonicNs()
     g_host_ns += 1000000ULL;
     return g_host_ns;
 }
+// Same arm / check shape as the kernel's time::SpinDeadline, over the fake
+// clock above.
+struct SpinDeadline
+{
+    duetos::u64 deadline_ns;
+};
+inline SpinDeadline SpinDeadlineAfterNs(duetos::u64 ns)
+{
+    return SpinDeadline{MonotonicNs() + ns};
+}
+inline bool SpinDeadlineExpired(const SpinDeadline& d)
+{
+    return MonotonicNs() >= d.deadline_ns;
+}
 } // namespace time
 
 #define KLOG_WARN(subsys, msg)                                                                                         \
@@ -81,7 +99,10 @@ inline duetos::u64 MonotonicNs()
         (void)(msg);                                                                                                   \
     } while (0)
 
+#define KLOG_ONCE_WARN(subsys, msg) KLOG_WARN(subsys, msg)
+
 alignas(16) duetos::i16 g_host_pcm_ring[kBufferFrames * kChannels] = {};
+alignas(16) duetos::i16 g_host_cap_ring[kCaptureBufferFrames * kChannels] = {};
 #endif
 
 inline duetos::u8 AtomicLoadU8(const duetos::u8* p)
@@ -218,23 +239,20 @@ struct CaptureState
 constinit CaptureState g_cap = {false, false, false, 0, 0, 0, 0, {}, {}};
 constinit sync::SpinLock g_capture_lock = {};
 constinit AudioCaptureRingState g_cap_ring = {};
+// One read cursor per recording process over the shared g_cap_ring
+// (audio_capture_readers.h). Guarded by g_capture_lock.
+constinit AudioCaptureReaderTable g_cap_readers = {};
 
 const drivers::audio::AudioControllerInfo* FindHdaController()
 {
 #if defined(DUETOS_HOST_TEST)
     return nullptr;
 #else
-    using drivers::audio::AudioController;
-    using drivers::audio::AudioControllerCount;
-    using drivers::audio::AudioKind;
-    const u64 n = AudioControllerCount();
-    for (u64 i = 0; i < n; ++i)
-    {
-        const auto& a = AudioController(i);
-        if (a.kind == AudioKind::Hda && a.mmio_virt != nullptr)
-            return &a;
-    }
-    return nullptr;
+    // The controller hda::BringUp actually brought up (it may prefer the
+    // onboard PCH/FCH controller over an earlier GPU HDMI one). The stream
+    // descriptors programmed below, and the DMA identity the buffers are
+    // mapped for, both belong to this one controller.
+    return drivers::audio::hda::ActiveController();
 #endif
 }
 
@@ -307,8 +325,18 @@ void LogPhase(const char* msg)
         return Err{ErrorCode::Busy};
     }
 
+    // The controller DMAs the BDL and the ring: both are mapped in its IOMMU
+    // domain (DP-20).
+    mm::DmaDevice* const dma_dev = drivers::audio::hda::ControllerDmaDevice();
+    if (dma_dev == nullptr)
+    {
+        drivers::audio::hda::HdaReleaseRoute(kOut, kMe);
+        LogPhase("HDA controller has no DMA identity - skipping init");
+        return Err{ErrorCode::NotReady};
+    }
+
     // Allocate BDL (one page — covers up to 256 entries; we use 4).
-    auto bdl_r = mm::AllocDmaCoherent(4096, mm::Zone::Dma32);
+    auto bdl_r = mm::AllocDmaCoherent(*dma_dev, 4096, mm::Zone::Dma32);
     if (!bdl_r.has_value())
     {
         drivers::audio::hda::HdaReleaseRoute(kOut, kMe);
@@ -318,7 +346,7 @@ void LogPhase(const char* msg)
     g.bdl = bdl_r.value();
 
     // Allocate the audio ring.
-    auto pcm_r = mm::AllocDmaCoherent(kBufferBytes, mm::Zone::Dma32);
+    auto pcm_r = mm::AllocDmaCoherent(*dma_dev, kBufferBytes, mm::Zone::Dma32);
     if (!pcm_r.has_value())
     {
         mm::FreeDmaCoherent(g.bdl);
@@ -928,6 +956,9 @@ duetos::u32 ReleaseProducersForOwner(duetos::u64 owner_pid)
         }
     }
     sync::SpinLockRelease(g_mixer_lock, flags);
+    // Same teardown hook releases the owner's capture read cursor (and stops
+    // the microphone when it was the last recorder).
+    (void)ReleaseCaptureReaderForOwner(owner_pid);
     return released;
 }
 
@@ -952,7 +983,14 @@ duetos::u32 ReleaseProducersForOwner(duetos::u64 owner_pid)
     if (!drivers::audio::hda::HdaClaimRoute(kIn, kMe))
         return Err{ErrorCode::Busy};
 
-    auto bdl_r = mm::AllocDmaCoherent(4096, mm::Zone::Dma32);
+    // Capture BDL + ring: mapped in the controller's IOMMU domain (DP-20).
+    mm::DmaDevice* const dma_dev = drivers::audio::hda::ControllerDmaDevice();
+    if (dma_dev == nullptr)
+    {
+        drivers::audio::hda::HdaReleaseRoute(kIn, kMe);
+        return Err{ErrorCode::NotReady};
+    }
+    auto bdl_r = mm::AllocDmaCoherent(*dma_dev, 4096, mm::Zone::Dma32);
     if (!bdl_r.has_value())
     {
         drivers::audio::hda::HdaReleaseRoute(kIn, kMe);
@@ -960,7 +998,7 @@ duetos::u32 ReleaseProducersForOwner(duetos::u64 owner_pid)
     }
     g_cap.bdl = bdl_r.value();
 
-    auto pcm_r = mm::AllocDmaCoherent(kCaptureBufferBytes, mm::Zone::Dma32);
+    auto pcm_r = mm::AllocDmaCoherent(*dma_dev, kCaptureBufferBytes, mm::Zone::Dma32);
     if (!pcm_r.has_value())
     {
         FreeCaptureDma();
@@ -1076,6 +1114,7 @@ duetos::u32 ReleaseProducersForOwner(duetos::u64 owner_pid)
         g_cap.adc_node = 0;
         g_cap.pin_node = 0;
         CaptureRingInit(&g_cap_ring, kCaptureBufferFrames);
+        CaptureReadersResetCursors(&g_cap_readers, g_cap_ring.write_abs_frame);
         sync::SpinLockRelease(g_capture_lock, flags);
     }
 
@@ -1171,10 +1210,11 @@ void CaptureWriteSilence()
             dst[i] = 0;
     }
     CaptureRingInit(&g_cap_ring, kCaptureBufferFrames);
+    CaptureReadersResetCursors(&g_cap_readers, g_cap_ring.write_abs_frame);
     sync::SpinLockRelease(g_capture_lock, flags);
 }
 
-duetos::u32 ReadCapturePcmS16Stereo(duetos::i16* out_samples, duetos::u32 max_frames)
+duetos::u32 ReadCapturePcmS16Stereo(duetos::u64 owner_pid, duetos::i16* out_samples, duetos::u32 max_frames)
 {
     if (out_samples == nullptr || max_frames == 0)
         return 0;
@@ -1189,13 +1229,42 @@ duetos::u32 ReadCapturePcmS16Stereo(duetos::i16* out_samples, duetos::u32 max_fr
     if (running)
         mm::DmaSyncForCpu(g_cap.pcm, 0, kCaptureBufferBytes);
     if (g_cap_ring.buffer_frames == 0)
+    {
         CaptureRingInit(&g_cap_ring, kCaptureBufferFrames);
+        CaptureReadersResetCursors(&g_cap_readers, g_cap_ring.write_abs_frame);
+    }
     if (running && dma_pos != 0)
         CaptureRingSyncDmaPos(&g_cap_ring, dma_pos);
-    const duetos::u32 frames =
-        CaptureRingRead(&g_cap_ring, static_cast<const duetos::i16*>(g_cap.pcm.virt), out_samples, max_frames);
+    // Each recorder reads through its own cursor (audio_capture_readers.h):
+    // the shared ring's write position is synced above, but no reader moves
+    // another reader's cursor, so one recorder cannot drain or skip audio
+    // another recorder has not read yet.
+    const duetos::u32 reader_id = CaptureReaderFindOrAcquire(&g_cap_readers, &g_cap_ring, owner_pid);
+    duetos::u32 frames = 0;
+    if (reader_id != kInvalidCaptureReader)
+    {
+        frames = CaptureReaderRead(&g_cap_readers.slots[reader_id], &g_cap_ring,
+                                   static_cast<const duetos::i16*>(g_cap.pcm.virt), out_samples, max_frames);
+    }
     sync::SpinLockRelease(g_capture_lock, flags);
+    if (reader_id == kInvalidCaptureReader)
+        KLOG_ONCE_WARN("subsystems/audio", "capture reader table full; extra recorder reads 0 frames");
     return frames;
+}
+
+bool ReleaseCaptureReaderForOwner(duetos::u64 owner_pid)
+{
+    auto flags = sync::SpinLockAcquire(g_capture_lock);
+    const bool released = CaptureReaderRelease(&g_cap_readers, owner_pid);
+    const bool last_reader_gone = released && CaptureReaderCount(&g_cap_readers) == 0;
+    sync::SpinLockRelease(g_capture_lock, flags);
+    // The microphone runs only while a recorder holds a cursor. Stop it
+    // outside g_capture_lock (StreamRun touches HDA MMIO). A recorder that
+    // reads concurrently re-runs CaptureStart on its next SYS_AUDIO_READ, so
+    // losing that race costs one empty read, never a stuck-off microphone.
+    if (last_reader_gone && AtomicLoadBool(&g_cap.running))
+        (void)CaptureStop();
+    return released;
 }
 
 duetos::u32 WriteCaptureTestPattern(const duetos::i16* samples, duetos::u32 frame_count)
@@ -1209,7 +1278,10 @@ duetos::u32 WriteCaptureTestPattern(const duetos::i16* samples, duetos::u32 fram
         return 0;
     }
     if (g_cap_ring.buffer_frames == 0)
+    {
         CaptureRingInit(&g_cap_ring, kCaptureBufferFrames);
+        CaptureReadersResetCursors(&g_cap_readers, g_cap_ring.write_abs_frame);
+    }
     const duetos::u32 written =
         CaptureRingWriteInject(&g_cap_ring, static_cast<duetos::i16*>(g_cap.pcm.virt), samples, frame_count);
     sync::SpinLockRelease(g_capture_lock, flags);
@@ -1476,7 +1548,7 @@ duetos::u32 AudioWritePcmConverted(const duetos::i16* samples, duetos::u32 frame
 }
 
 #if defined(DUETOS_HOST_TEST)
-void AudioHostTestReset(bool activate_hda_ring)
+void AudioHostTestReset(bool activate_hda_ring, bool activate_capture_ring)
 {
     g = {};
     g_cap = {};
@@ -1486,6 +1558,17 @@ void AudioHostTestReset(bool activate_hda_ring)
     AtomicStoreBool(&g_muted, false);
     CursorTableInit(&g_cursor_table, kBufferFrames, kDefaultLeadFrames);
     CaptureRingInit(&g_cap_ring, kCaptureBufferFrames);
+    g_cap_readers = {};
+    for (duetos::u32 i = 0u; i < kCaptureBufferFrames * kChannels; ++i)
+        g_host_cap_ring[i] = 0;
+    if (activate_capture_ring)
+    {
+        // Armed-but-stopped capture stream backed by a host buffer: reads
+        // and WriteCaptureTestPattern run the real ring + reader code.
+        g_cap.active = true;
+        g_cap.pcm.virt = g_host_cap_ring;
+        g_cap.pcm.size = kCaptureBufferBytes;
+    }
     for (duetos::u32 i = 0u; i < kAudioMaxOwnerMixers; ++i)
         g_owner_mixers[i] = {};
     for (duetos::u32 i = 0u; i < kBufferFrames * kChannels; ++i)
@@ -1904,9 +1987,10 @@ void SelfTest()
     if (Start().has_value())
     {
         const duetos::u32 pos0 = StreamPos();
-        const duetos::u64 deadline = time::MonotonicNs() + 50ull * 1000 * 1000; // 50 ms
+        // 50 ms, bounded even if the clocksource froze.
+        const time::SpinDeadline deadline = time::SpinDeadlineAfterNs(50ull * 1000 * 1000);
         duetos::u32 pos1 = pos0;
-        while (time::MonotonicNs() < deadline)
+        while (!time::SpinDeadlineExpired(deadline))
         {
             pos1 = StreamPos();
             if (pos1 != pos0)
@@ -2039,14 +2123,27 @@ void SelfTest()
     if (CaptureIsActive())
     {
         CaptureWriteSilence();
+        // Two kernel-sentinel owners (never a real PID) register their read
+        // cursors first (a first read acquires the cursor at the write head
+        // and returns 0), then BOTH must receive the whole injected pattern:
+        // one recorder must not drain the other's audio.
+        constexpr duetos::u64 kSelfTestReaderA = 0xFFFFFFFFFFFFFF01ULL;
+        constexpr duetos::u64 kSelfTestReaderB = 0xFFFFFFFFFFFFFF02ULL;
         const duetos::i16 pat[4 * kChannels] = {111, -222, 333, -444, 555, -666, 777, -888};
-        duetos::i16 out[4 * kChannels] = {};
+        duetos::i16 out_a[4 * kChannels] = {};
+        duetos::i16 out_b[4 * kChannels] = {};
+        const duetos::u32 pre_a = ReadCapturePcmS16Stereo(kSelfTestReaderA, out_a, 4);
+        const duetos::u32 pre_b = ReadCapturePcmS16Stereo(kSelfTestReaderB, out_b, 4);
         const duetos::u32 inj = WriteCaptureTestPattern(pat, 4);
-        const duetos::u32 rd = ReadCapturePcmS16Stereo(out, 4);
-        bool cap_ok = (inj == 4 && rd == 4 && CaptureBufferFrames() == kCaptureBufferFrames);
+        const duetos::u32 rd_a = ReadCapturePcmS16Stereo(kSelfTestReaderA, out_a, 4);
+        const duetos::u32 rd_b = ReadCapturePcmS16Stereo(kSelfTestReaderB, out_b, 4);
+        const bool rel_a = ReleaseCaptureReaderForOwner(kSelfTestReaderA);
+        const bool rel_b = ReleaseCaptureReaderForOwner(kSelfTestReaderB);
+        bool cap_ok = (pre_a == 0 && pre_b == 0 && inj == 4 && rd_a == 4 && rd_b == 4 && rel_a && rel_b &&
+                       CaptureBufferFrames() == kCaptureBufferFrames);
         for (duetos::u32 i = 0; cap_ok && i < 4 * kChannels; ++i)
         {
-            if (out[i] != pat[i])
+            if (out_a[i] != pat[i] || out_b[i] != pat[i])
                 cap_ok = false;
         }
         if (CaptureStart().has_value())

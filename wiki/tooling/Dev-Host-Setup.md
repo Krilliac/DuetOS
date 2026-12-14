@@ -19,6 +19,13 @@ sudo apt-get install -y qemu-system-x86 grub-common grub-pc-bin grub-efi-amd64-b
 # build emits the smoke PE blobs as _len=0 stubs and ring3-* PE
 # tests can't actually load).
 sudo apt-get install -y gcc-mingw-w64-x86-64 gcc-mingw-w64-i686
+# Linux dynamic-runtime fixtures: musl-gcc builds the dynamically linked
+# test ELF and supplies the loader/libc staged as /lib/ld-musl-x86_64.so.1
+# (tools/build/build-linux-dyn-test.sh, tools/test/linux-dyn-smoke.sh;
+# version and licence notes in third_party/musl/README.md). Without root,
+# `apt-get download musl musl-tools musl-dev`, `dpkg -x` each .deb into a
+# prefix and export it as MUSL_ROOT.
+sudo apt-get install -y musl musl-tools musl-dev
 # Live-debug toolbox: GDB stub attach, syscall/process tracing,
 # fd/lock inspection, network capture. Install these EVERY session
 # the moment a runtime-behaviour task is on the table — the GDB

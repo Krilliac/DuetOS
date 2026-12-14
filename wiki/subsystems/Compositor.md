@@ -1225,7 +1225,22 @@ the caller owns. In-kernel native apps are trusted code and call the compositor 
 - **IME / Accessibility / App i18n (Wave 22)**: live PS/2 + xHCI
   keyboard events feed `ImeInputBridge`, widget/window focus updates
   `A11yCompositorBridge` (`live_ui_hooks.{h,cpp}`, `hid_keyboard.cpp`,
-  `widget.cpp`, `boot_tasks.cpp`), core desktop apps (`notes.cpp`,
+  `widget.cpp`, `boot_tasks.cpp`). The bridge tracks one a11y root per
+  desktop window-registry slot (`kMaxCompositorWindows ==
+  drivers::video::kMaxWindows == 40`, static_asserted in
+  `live_ui_hooks.cpp`; the 64-node tree keeps 24 nodes for child widgets);
+  a registration that still cannot bind bumps
+  `UiLiveHookStats::windows_untracked` and logs a WARN. `WindowSetTitle`
+  (Win32 `SetWindowText`) renames the window's a11y root via
+  `UiNotifyWindowTitleChanged`, overriding any localized-title binding.
+  The three i18n / IME / a11y boot self-tests reset the global tree, so
+  they run before the first boot `WindowRegister`;
+  `ImeA11yLiveHooksSelfTest` refuses to run over live bindings
+  (`FAIL (live-state-present)`) and restores the boot defaults (screen
+  reader on, en-US). `[a11y-coverage-selftest] PASS (windows=N)`, run after
+  the boot desktop exists, proves every live window resolves to an a11y
+  root (binding only; names are not compared because apps may bind a
+  localized root name). Core desktop apps (`notes.cpp`,
   `settings_display.cpp`, `devicemgr.cpp`, `terminal.cpp`) consume
   `i18n::LookupString`, and `Files` (`files.cpp`) enforces protected-root
   and canary/suspicious-extension delete blocking on writable ramfs.

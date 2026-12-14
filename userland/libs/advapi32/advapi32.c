@@ -33,14 +33,15 @@
  *     that write keys get told "yes it worked" but the value
  *     isn't stored.
  *
- * Remaining non-registry entries (tokens, GetUserName,
- * SystemFunction036) are unchanged from the earlier
- * stubs-only build.
+ * Remaining non-registry entries (tokens, GetUserName) are
+ * unchanged from the earlier stubs-only build. SystemFunction036 /
+ * CryptGenRandom draw from the kernel CSPRNG (SYS_RANDOM_BYTES).
  *
  * Build: tools/build/build-advapi32-dll.sh.
  */
 
 #include "../common/duet_security_acl.h"
+#include "../common/duet_capi_hash.h"
 
 #if defined(__clang__)
 #pragma clang attribute push(__attribute__((minsize)), apply_to = function)
@@ -74,10 +75,66 @@ typedef unsigned long LSTATUS; /* 32-bit Win32 error code */
  * /nodefaultlib with no import table, so it issues the syscall
  * itself rather than calling across to kernel32 — one source of
  * truth, no second error slot. */
+#ifndef DUETOS_ADVAPI32_HOST_TEST
 static void adv_set_last_error(DWORD err)
 {
     long discard;
     __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long)10), "D"((long)err) : "memory");
+}
+
+/* SYS_RANDOM_BYTES (212): fill [buf, buf+len) from the kernel CSPRNG
+ * (RDSEED/RDRAND-seeded). Returns the byte count written; a short count
+ * means the kernel refused the buffer or faulted part-way. Host tests
+ * (DUETOS_ADVAPI32_HOST_TEST) supply their own definitions of both
+ * syscall wrappers. */
+static long long adv_random_bytes(void* buf, unsigned long long len)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)212), "D"((long long)(unsigned long long)buf), "S"((long long)len)
+                     : "memory");
+    return rv;
+}
+
+/* SYS_COMPAT_QUERY (206): the per-process app-compat policy bits the PE
+ * loader baked in from `<exe>.duetcompat` (CompatPolicyBits in
+ * kernel/syscall/syscall.h). */
+static unsigned long long adv_compat_query_raw(void)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)206) : "memory");
+    return (unsigned long long)rv;
+}
+#elif !defined(DUETOS_ADVAPI32_HOST_COMPAT)
+/* Host tests that do not exercise the compat policy see "no policy". */
+static unsigned long long adv_compat_query_raw(void)
+{
+    return 0;
+}
+#endif /* DUETOS_ADVAPI32_HOST_TEST */
+
+/* App-compat `ignore_etw`: EventRegister / EventWrite* succeed as no-ops so
+ * a binary whose ETW use misbehaves can run. The policy never changes for a
+ * process's lifetime, so it is read once; racing first callers all store the
+ * same answer. Bit values mirror kernel/syscall/syscall.h. */
+#define ADV_COMPAT_BIT_IGNORE_ETW (1ull << 1)
+#define ADV_COMPAT_CACHE_PRIMED (1ull << 63)
+/* Handle EventRegister hands out under ignore_etw; nonzero so callers that
+ * treat 0 as "not registered" still take their registered path. */
+#define ADV_ETW_IGNORED_HANDLE 1ull
+
+static unsigned long long g_adv_compat_cache = 0;
+
+static int adv_ignore_etw(void)
+{
+    unsigned long long bits = g_adv_compat_cache;
+    if ((bits & ADV_COMPAT_CACHE_PRIMED) == 0)
+    {
+        bits = adv_compat_query_raw() | ADV_COMPAT_CACHE_PRIMED;
+        g_adv_compat_cache = bits;
+    }
+    return (bits & ADV_COMPAT_BIT_IGNORE_ETW) != 0;
 }
 
 static void* adv_heap_alloc(size_t bytes)
@@ -162,6 +219,8 @@ static DuetEtwState* adv_get_etw_state(void)
  * ------------------------------------------------------------------ */
 
 #define ERROR_ACCESS_DENIED 5UL
+#define ERROR_REGISTRY_IO_FAILED 1016UL
+#define ERROR_KEY_DELETED 1018UL
 
 static void reg_w_to_a(const wchar_t16* src, char* dst, DWORD cap)
 {
@@ -212,6 +271,12 @@ static LSTATUS adv_ntstatus_to_win32(long long status, LSTATUS invalid_handle_er
         return ERROR_NOT_ENOUGH_MEMORY;
     if (st == 0xC0000120u) /* STATUS_CANCELLED */
         return ERROR_OPERATION_ABORTED;
+    if (st == 0xC0000121u) /* STATUS_CANNOT_DELETE: key still has subkeys */
+        return ERROR_ACCESS_DENIED;
+    if (st == 0xC000017Cu) /* STATUS_KEY_DELETED: handle outlived its key */
+        return ERROR_KEY_DELETED;
+    if (st == 0xC000014Du) /* STATUS_REGISTRY_IO_FAILED: hive write failed */
+        return ERROR_REGISTRY_IO_FAILED;
     return ERROR_FILE_NOT_FOUND;
 }
 
@@ -310,6 +375,18 @@ __declspec(dllexport) LSTATUS RegCloseKey(HANDLE hKey)
         return ERROR_SUCCESS;
     (void)adv_sys_reg3(2 /* kOpClose */, (long long)norm, 0, 0);
     return ERROR_SUCCESS;
+}
+
+__declspec(dllexport) LSTATUS RegFlushKey(HANDLE hKey)
+{
+    /* The kernel saves REGISTRY.HIV on every mutation; the flush op
+     * validates the key (open handle or predefined root), retries a save
+     * that failed, and reports ERROR_REGISTRY_IO_FAILED if the disk copy
+     * still does not match. It writes the root volume, so a process
+     * without kCapFsWrite gets ERROR_ACCESS_DENIED. */
+    const unsigned long long norm = adv_norm_hkey(hKey);
+    const long long st = adv_sys_reg3(6 /* kOpFlushKey */, (long long)norm, 0, 0);
+    return adv_ntstatus_to_win32(st, ERROR_INVALID_HANDLE);
 }
 
 static LSTATUS reg_query_value_sys(HANDLE hKey, const char* name, DWORD* type, unsigned char* data, DWORD* cb)
@@ -453,12 +530,10 @@ __declspec(dllexport) LSTATUS RegDeleteKeyA(HANDLE hKey, const char* subkey)
     if (hKey == (HANDLE)0 || !subkey)
         return ERROR_INVALID_PARAMETER;
     const unsigned long long norm_parent = adv_norm_hkey(hKey);
-    long long st = adv_sys_reg3(11 /* kOpDeleteKey */, (long long)norm_parent, (long long)subkey, 0);
-    if (st == 0)
-        return ERROR_SUCCESS;
-    /* Keep static/absent delete non-fatal for smoke compatibility when static key cannot be deleted. */
-    if ((unsigned int)st == 0xC0000022u || (unsigned int)st == 0xC0000034u)
-        return ERROR_SUCCESS;
+    /* Every failure reaches the caller: a built-in key (ACCESS_DENIED), a
+     * key with subkeys (CANNOT_DELETE -> ERROR_ACCESS_DENIED) and an absent
+     * key (ERROR_FILE_NOT_FOUND) are not deleted. */
+    const long long st = adv_sys_reg3(11 /* kOpDeleteKey */, (long long)norm_parent, (long long)subkey, 0);
     return adv_ntstatus_to_win32(st, ERROR_INVALID_HANDLE);
 }
 
@@ -1000,28 +1075,70 @@ __declspec(dllexport) LSTATUS RegGetValueW(HANDLE hkey, const wchar_t16* lpSubKe
     return ERROR_SUCCESS;
 }
 
+/* Delete every subkey of `key`, depth first. The kernel refuses to
+ * delete a key that still has subkeys, so children go before parents.
+ * Index 0 is re-read after each delete; a child that cannot be deleted
+ * (a built-in key) stops the walk with its error instead of looping.
+ * Recursion is bounded by the kernel's 128-byte key path. */
+static LSTATUS adv_delete_subkeys(HANDLE key)
+{
+    for (;;)
+    {
+        char name[128];
+        DWORD cb = (DWORD)sizeof(name);
+        LSTATUS st = RegEnumKeyExA(key, 0, name, &cb, (DWORD*)0, (char*)0, (DWORD*)0, (void*)0);
+        if (st == ERROR_NO_MORE_ITEMS)
+            return ERROR_SUCCESS;
+        if (st != ERROR_SUCCESS)
+            return st;
+        HANDLE child = (HANDLE)0;
+        st = RegOpenKeyExA(key, name, 0, 0, &child);
+        if (st != ERROR_SUCCESS)
+            return st;
+        st = adv_delete_subkeys(child);
+        RegCloseKey(child);
+        if (st != ERROR_SUCCESS)
+            return st;
+        st = RegDeleteKeyA(key, name);
+        if (st != ERROR_SUCCESS)
+            return st;
+    }
+}
+
+/* RegDeleteTreeW: with a subkey, delete it and everything below it;
+ * without one, delete every subkey and value of hKey but keep hKey. */
 __declspec(dllexport) LSTATUS RegDeleteTreeW(HANDLE hKey, const wchar_t16* lpSubKey)
 {
     if (lpSubKey != (const wchar_t16*)0 && lpSubKey[0] != 0)
     {
         HANDLE opened = (HANDLE)0;
-        const LSTATUS st = RegOpenKeyExW(hKey, lpSubKey, 0, 0, &opened);
+        LSTATUS st = RegOpenKeyExW(hKey, lpSubKey, 0, 0, &opened);
         if (st != ERROR_SUCCESS)
             return st;
+        st = adv_delete_subkeys(opened);
         RegCloseKey(opened);
+        if (st != ERROR_SUCCESS)
+            return st;
+        /* Deleting the key drops its values with it. */
         return RegDeleteKeyW(hKey, lpSubKey);
     }
 
-    for (int guard = 0; guard < 64; ++guard)
+    const LSTATUS sub = adv_delete_subkeys(hKey);
+    if (sub != ERROR_SUCCESS)
+        return sub;
+    for (;;)
     {
         char vname[64];
         DWORD nlen = (DWORD)sizeof(vname);
-        if (RegEnumValueA(hKey, 0, vname, &nlen, (DWORD*)0, (DWORD*)0, (unsigned char*)0, (DWORD*)0) != ERROR_SUCCESS)
-            break;
-        if (RegDeleteValueA(hKey, vname) != ERROR_SUCCESS)
-            break;
+        const LSTATUS en = RegEnumValueA(hKey, 0, vname, &nlen, (DWORD*)0, (DWORD*)0, (unsigned char*)0, (DWORD*)0);
+        if (en == ERROR_NO_MORE_ITEMS)
+            return ERROR_SUCCESS;
+        if (en != ERROR_SUCCESS)
+            return en;
+        const LSTATUS del = RegDeleteValueA(hKey, vname);
+        if (del != ERROR_SUCCESS)
+            return del;
     }
-    return ERROR_SUCCESS;
 }
 
 __declspec(dllexport) LSTATUS RegNotifyChangeKeyValue(HANDLE hKey, BOOL bWatchSubtree, DWORD dwNotifyFilter,
@@ -1038,8 +1155,7 @@ __declspec(dllexport) LSTATUS RegNotifyChangeKeyValue(HANDLE hKey, BOOL bWatchSu
 }
 
 /* ------------------------------------------------------------------
- * Tokens / privileges — pretend success. GetUserName +
- * SystemFunction036 likewise.
+ * Tokens / privileges — pretend success. GetUserName likewise.
  * ------------------------------------------------------------------ */
 
 __declspec(dllexport) BOOL OpenProcessToken(HANDLE hProcess, DWORD access, HANDLE* token)
@@ -1269,26 +1385,39 @@ __declspec(dllexport) BOOL GetUserNameW(wchar_t16* buffer, DWORD* cb)
     return 1;
 }
 
-static unsigned long long g_rand_ctr = 0x9E3779B97F4A7C15ULL;
+/* The kernel caps one SYS_RANDOM_BYTES call at 1 MiB (kRandomBytesMax). */
+#define ADV_RANDOM_CHUNK_MAX (1ULL << 20)
 
-/* SystemFunction036 (RtlGenRandom) — used by ucrtbase /
- * vcruntime as their fallback entropy source. Mix in the kernel
- * performance counter on every call so the byte stream isn't
- * static across process lifetime. NOT formally cryptographic. */
-__declspec(dllexport) BOOL SystemFunction036(void* buf, DWORD len)
+/* Fill buf from the kernel CSPRNG, chunked to the per-call cap. Returns 1
+ * only when every byte came from the kernel; any short or negative count
+ * fails the whole call. There is deliberately no fallback generator. */
+static BOOL adv_csprng_fill(void* buf, DWORD len)
 {
-    if (!buf || len == 0)
-        return 1;
-    long long ticks;
-    __asm__ volatile("int $0x80" : "=a"(ticks) : "a"((long long)13) : "memory");
-    g_rand_ctr ^= (unsigned long long)ticks;
     unsigned char* p = (unsigned char*)buf;
-    for (DWORD i = 0; i < len; ++i)
+    unsigned long long done = 0;
+    while (done < (unsigned long long)len)
     {
-        g_rand_ctr = g_rand_ctr * 6364136223846793005ULL + 1442695040888963407ULL;
-        p[i] = (unsigned char)(g_rand_ctr >> 56);
+        const unsigned long long room = (unsigned long long)len - done;
+        const unsigned long long chunk = room < ADV_RANDOM_CHUNK_MAX ? room : ADV_RANDOM_CHUNK_MAX;
+        const long long got = adv_random_bytes(p + done, chunk);
+        if (got < 0 || (unsigned long long)got != chunk)
+            return 0;
+        done += chunk;
     }
     return 1;
+}
+
+/* SystemFunction036 (RtlGenRandom). ucrtbase rand_s and vcruntime take
+ * keys and nonces from here, so it must be cryptographically strong: it
+ * draws from the kernel CSPRNG (SYS_RANDOM_BYTES) and returns FALSE when
+ * the kernel cannot fill the whole buffer. */
+__declspec(dllexport) BOOL SystemFunction036(void* buf, DWORD len)
+{
+    if (len == 0)
+        return 1;
+    if (!buf)
+        return 0;
+    return adv_csprng_fill(buf, len);
 }
 
 /* SID helpers backed by shared duet_security_acl.h engine. */
@@ -1778,18 +1907,44 @@ __declspec(dllexport) BOOL CryptAcquireContextW(unsigned long long* h, const adv
     return 1;
 }
 
+/* The verify-context CSP is one shared constant handle with no per-acquire
+ * state, so release only validates its arguments.
+ * A foreign handle reports ERROR_INVALID_HANDLE, matching CryptCreateHash;
+ * the Win32 docs also list NTE_BAD_UID for an invalid hProv, the alternative
+ * if a caller is found that tests for it. */
 __declspec(dllexport) BOOL CryptReleaseContext_real(unsigned long long h, DWORD flags)
 {
-    (void)h;
-    (void)flags;
+    if (h != DUET_CAPI_PROV_HANDLE)
+    {
+        adv_set_last_error(DUET_CAPI_ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if (flags != 0)
+    {
+        adv_set_last_error(DUET_CAPI_NTE_BAD_FLAGS);
+        return 0;
+    }
+    // GAP: no per-acquire reference count; the handle stays usable after release - revisit with key containers.
     return 1;
 }
 
-/* CryptGenRandom — bridge to SystemFunction036. */
+/* CryptGenRandom: kernel CSPRNG via SystemFunction036. On failure the
+ * buffer contents are unspecified and the last error is NTE_FAIL. */
+#define ADV_NTE_FAIL 0x80090020UL
 __declspec(dllexport) BOOL CryptGenRandom(unsigned long long h, DWORD len, unsigned char* buf)
 {
     (void)h;
-    return SystemFunction036(buf, len);
+    if (len != 0 && !buf)
+    {
+        adv_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (!SystemFunction036(buf, len))
+    {
+        adv_set_last_error((DWORD)ADV_NTE_FAIL);
+        return 0;
+    }
+    return 1;
 }
 
 /* ==================================================================
@@ -2526,6 +2681,13 @@ __declspec(dllexport) DWORD SetEntriesInAclW(DWORD cCountOfExplicitEntries, void
 __declspec(dllexport) DWORD EventRegister(const void* provider_id, void* callback, void* context,
                                           unsigned long long* handle)
 {
+    if (adv_ignore_etw())
+    {
+        if (handle == (unsigned long long*)0)
+            return ERROR_INVALID_PARAMETER;
+        *handle = ADV_ETW_IGNORED_HANDLE;
+        return ERROR_SUCCESS;
+    }
     DuetEtwState* st = adv_get_etw_state();
     if (!st)
         return ERROR_NOT_ENOUGH_MEMORY;
@@ -2534,6 +2696,8 @@ __declspec(dllexport) DWORD EventRegister(const void* provider_id, void* callbac
 
 __declspec(dllexport) DWORD EventUnregister(unsigned long long handle)
 {
+    if (adv_ignore_etw())
+        return ERROR_SUCCESS;
     DuetEtwState* st = adv_get_etw_state();
     if (!st)
         return ERROR_INVALID_HANDLE;
@@ -2542,6 +2706,8 @@ __declspec(dllexport) DWORD EventUnregister(unsigned long long handle)
 
 __declspec(dllexport) BOOL EventEnabled(unsigned long long handle, const void* descriptor)
 {
+    if (adv_ignore_etw())
+        return 0; /* no session ever consumes a dropped event */
     DuetEtwState* st = adv_get_etw_state();
     if (!st)
         return 0;
@@ -2551,6 +2717,8 @@ __declspec(dllexport) BOOL EventEnabled(unsigned long long handle, const void* d
 __declspec(dllexport) DWORD EventWriteTransfer(unsigned long long handle, const void* descriptor, const void* activity,
                                                const void* related, DWORD count, void* data)
 {
+    if (adv_ignore_etw())
+        return ERROR_SUCCESS;
     DuetEtwState* st = adv_get_etw_state();
     if (!st)
         return ERROR_INVALID_HANDLE;
@@ -2877,6 +3045,8 @@ __declspec(dllexport) DWORD EventSetInformation(unsigned long long RegHandle, in
                                                 void* EventInformation, DWORD InformationLength)
 {
     (void)InformationClass;
+    if (adv_ignore_etw())
+        return ERROR_SUCCESS;
     if (InformationLength > 0u && EventInformation == (void*)0)
     {
         return ERROR_INVALID_PARAMETER;
@@ -3043,10 +3213,12 @@ __declspec(dllexport) BOOL CryptDecrypt(unsigned long long hKey, unsigned long l
     return 0;
 }
 
+/* No export creates a key object (no CryptGenKey/DeriveKey/ImportKey), so
+ * no key handle is ever valid. */
 __declspec(dllexport) BOOL CryptDestroyKey(unsigned long long hKey)
 {
-    (void)hKey;
-    return 1;
+    adv_set_last_error(hKey == 0 ? DUET_CAPI_ERROR_INVALID_PARAMETER : DUET_CAPI_NTE_BAD_KEY);
+    return 0;
 }
 
 __declspec(dllexport) BOOL CryptEnumProvidersW(DWORD dwIndex, DWORD* pdwReserved, DWORD dwFlags, DWORD* pdwProvType,
@@ -3163,130 +3335,53 @@ __declspec(dllexport) BOOL CryptReleaseContext(unsigned long long h, DWORD flags
     return CryptReleaseContext_real(h, flags);
 }
 
-typedef struct
+/* Legacy CryptoAPI hashes: MD5 / SHA-1 / SHA-256 objects from the core
+ * shared with advapi32_32.dll (common/duet_capi_hash.h). The exports only
+ * validate the provider and turn a core error into SetLastError + FALSE. */
+static BOOL adv_capi_result(unsigned int err)
 {
-    int in_use;
-    DWORD alg_id;
-    DWORD hash_len;
-    unsigned long long h0, h1, h2, h3;
-} AdvHashState;
-
-static AdvHashState g_adv_hashes[16];
+    if (err == 0)
+        return 1;
+    adv_set_last_error((DWORD)err);
+    return 0;
+}
 
 __declspec(dllexport) BOOL CryptCreateHash(unsigned long long hProv, DWORD algid, unsigned long long hKey,
                                            DWORD dwFlags, unsigned long long* phHash)
 {
-    (void)hProv;
-    (void)hKey;
-    (void)dwFlags;
-    if (!phHash)
-        return 0;
-    for (int i = 0; i < 16; ++i)
-    {
-        if (!g_adv_hashes[i].in_use)
-        {
-            g_adv_hashes[i].in_use = 1;
-            g_adv_hashes[i].alg_id = algid;
-            /* CALG_MD5=0x8003 (16B), CALG_SHA1=0x8004 (20B), CALG_SHA_256=0x800C (32B) */
-            g_adv_hashes[i].hash_len = (algid == 0x8003u) ? 16u : ((algid == 0x8004u) ? 20u : 32u);
-            g_adv_hashes[i].h0 = 0xCBF29CE484222325ULL ^ (unsigned long long)algid;
-            g_adv_hashes[i].h1 = 0x84222325CBF29CE4ULL;
-            g_adv_hashes[i].h2 = 0x9E3779B97F4A7C15ULL;
-            g_adv_hashes[i].h3 = 0xD1B54A32D192ED03ULL;
-            *phHash = 0xA5000001ULL + (unsigned long long)i;
-            return 1;
-        }
-    }
-    adv_set_last_error(8UL /* ERROR_NOT_ENOUGH_MEMORY */);
-    return 0;
+    if (phHash)
+        *phHash = 0;
+    if (phHash && hProv != DUET_CAPI_PROV_HANDLE)
+        return adv_capi_result(DUET_CAPI_ERROR_INVALID_HANDLE); /* documented CryptCreateHash error */
+    return adv_capi_result(duet_capi_create((unsigned int)algid, hKey, (unsigned int)dwFlags, phHash));
+}
+
+__declspec(dllexport) BOOL CryptDuplicateHash(unsigned long long hHash, DWORD* pdwReserved, DWORD dwFlags,
+                                              unsigned long long* phHash)
+{
+    return adv_capi_result(duet_capi_duplicate(hHash, pdwReserved != 0, (unsigned int)dwFlags, phHash));
 }
 
 __declspec(dllexport) BOOL CryptHashData(unsigned long long hHash, const unsigned char* pbData, DWORD dwDataLen,
                                          DWORD dwFlags)
 {
-    (void)dwFlags;
-    if (hHash < 0xA5000001ULL || hHash >= 0xA5000011ULL)
-        return 0;
-    AdvHashState* st = &g_adv_hashes[hHash - 0xA5000001ULL];
-    if (!st->in_use)
-        return 0;
-    if (pbData)
-    {
-        for (DWORD i = 0; i < dwDataLen; ++i)
-        {
-            unsigned long long b = pbData[i];
-            st->h0 = (st->h0 ^ b) * 0x100000001B3ULL;
-            st->h1 = (st->h1 ^ (b + i)) * 0x100000001B3ULL;
-            st->h2 = (st->h2 + (b << (i & 7u))) * 0x9E3779B97F4A7C15ULL;
-            st->h3 ^= st->h0 ^ (st->h1 >> 7);
-        }
-    }
-    return 1;
+    return adv_capi_result(duet_capi_hash_data(hHash, pbData, (unsigned int)dwDataLen, (unsigned int)dwFlags));
 }
 
 __declspec(dllexport) BOOL CryptGetHashParam(unsigned long long hHash, DWORD dwParam, unsigned char* pbData,
                                              DWORD* pdwDataLen, DWORD dwFlags)
 {
-    (void)dwFlags;
-    if (hHash < 0xA5000001ULL || hHash >= 0xA5000011ULL || !pdwDataLen)
-        return 0;
-    AdvHashState* st = &g_adv_hashes[hHash - 0xA5000001ULL];
-    if (!st->in_use)
-        return 0;
-    if (dwParam == 4u /* HP_HASHSIZE */)
-    {
-        if (!pbData)
-        {
-            *pdwDataLen = 4u;
-            return 1;
-        }
-        if (*pdwDataLen < 4u)
-        {
-            *pdwDataLen = 4u;
-            adv_set_last_error(ERROR_INSUFFICIENT_BUFFER);
-            return 0;
-        }
-        *(DWORD*)pbData = st->hash_len;
-        *pdwDataLen = 4u;
-        return 1;
-    }
-    if (dwParam == 2u /* HP_HASHVAL */)
-    {
-        DWORD n = st->hash_len;
-        if (!pbData)
-        {
-            *pdwDataLen = n;
-            return 1;
-        }
-        if (*pdwDataLen < n)
-        {
-            *pdwDataLen = n;
-            adv_set_last_error(ERROR_INSUFFICIENT_BUFFER);
-            return 0;
-        }
-        unsigned long long lanes[4] = {st->h0, st->h1, st->h2, st->h3};
-        const unsigned char* src = (const unsigned char*)lanes;
-        for (DWORD i = 0; i < n; ++i)
-            pbData[i] = src[i];
-        *pdwDataLen = n;
-        return 1;
-    }
-    if (dwParam == 1u /* HP_ALGID */)
-    {
-        if (pbData && *pdwDataLen >= 4u)
-            *(DWORD*)pbData = st->alg_id;
-        *pdwDataLen = 4u;
-        return 1;
-    }
-    adv_set_last_error(ERROR_INVALID_PARAMETER);
-    return 0;
+    if (!pdwDataLen)
+        return adv_capi_result(duet_capi_get_param(hHash, (unsigned int)dwParam, pbData, 0, (unsigned int)dwFlags));
+    unsigned int len = (unsigned int)*pdwDataLen;
+    const unsigned int err = duet_capi_get_param(hHash, (unsigned int)dwParam, pbData, &len, (unsigned int)dwFlags);
+    *pdwDataLen = len;
+    return adv_capi_result(err);
 }
 
 __declspec(dllexport) BOOL CryptDestroyHash(unsigned long long hHash)
 {
-    if (hHash >= 0xA5000001ULL && hHash < 0xA5000011ULL)
-        g_adv_hashes[hHash - 0xA5000001ULL].in_use = 0;
-    return 1;
+    return adv_capi_result(duet_capi_destroy(hHash));
 }
 
 __declspec(dllexport) BOOL GetCurrentHwProfileA(void* lpHwProfileInfo)

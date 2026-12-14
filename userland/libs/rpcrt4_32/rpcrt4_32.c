@@ -28,6 +28,17 @@ typedef unsigned RPC_STATUS;
 
 #define RPC32_BINDING_MAGIC 0x42435052u /* "RPCB" */
 #define RPC32_SYS_RANDOM_BYTES 212
+#define RPC32_S_UUID_NO_ADDRESS 1739u
+
+#ifndef DUETOS_RPCRT4_32_HOST_TEST
+/* 16 bytes from the kernel CSPRNG (SYS_RANDOM_BYTES returns the count
+ * written). Returns 1 only on a full fill. Host tests
+ * (DUETOS_RPCRT4_32_HOST_TEST) supply their own definition. */
+static int rpc32_random16(unsigned char b[16])
+{
+    return duet_syscall2(RPC32_SYS_RANDOM_BYTES, (unsigned)(unsigned long)b, 16u) == 16;
+}
+#endif
 
 typedef struct Rpc32Binding
 {
@@ -72,15 +83,9 @@ __declspec(dllexport) RPC_STATUS __stdcall UuidCreate(RpcUuid* uuid)
     if (uuid == 0)
         return RPC32_S_INVALID_ARG;
     unsigned char b[16];
-    if (duet_syscall2(RPC32_SYS_RANDOM_BYTES, (unsigned)(unsigned long)b, 16u) != 16)
-    {
-        unsigned s = (unsigned)duet_syscall0(RPC32_SYS_PERF_COUNTER) ^ (unsigned)(unsigned long)uuid;
-        for (unsigned i = 0; i < 16; ++i)
-        {
-            s = s * 1664525u + 1013904223u;
-            b[i] = (unsigned char)(s >> 24);
-        }
-    }
+    /* No fallback generator: a v4 UUID must never be predictable. */
+    if (!rpc32_random16(b))
+        return RPC32_S_UUID_NO_ADDRESS;
     b[7] = (unsigned char)((b[7] & 0x0Fu) | 0x40u); /* version 4 (Data3 high nibble) */
     b[8] = (unsigned char)((b[8] & 0x3Fu) | 0x80u); /* RFC 4122 variant */
     RpcUuidFromBytes(uuid, b);

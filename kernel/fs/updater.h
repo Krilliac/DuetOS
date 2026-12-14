@@ -119,6 +119,8 @@ enum class UpdateStatus : u32
     StageEfiFailed = 16,
     PersistStateFailed = 17,
     NoPendingUpdate = 18,
+    RunningSlotUnknown = 19, // no trustworthy `slot=`; nothing charged/confirmed
+    PendingNotRunning = 20,  // commit asked while the pending slot is not the running one
 };
 
 const char* UpdateStatusName(UpdateStatus s);
@@ -178,6 +180,9 @@ bool UpdaterLoadEspState(const fat32::Volume* esp_vol, boot_slot::State* out_sta
 ///      in-place epoch advance for EFI-only updates) and persists
 ///      `/boot/duetos-slot.cfg` + `/boot/grub/grub.cfg` via
 ///      `installer::PersistSlotState`.
+// GAP: no production caller (only UpdaterSelfTest and host tests) — the tree
+// has no release signing key or trust-anchor provisioning; wire an
+// authorized `update apply <path>` once release keys exist.
 UpdateStatus UpdaterApplyBundle(const fat32::Volume* esp_vol, const u8* bundle, u64 bundle_len,
                                 const u8 trusted_pubkey[crypto::kEd25519PublicKeyBytes], u64 min_epoch,
                                 UpdateApplyResult* out_res = nullptr);
@@ -187,24 +192,50 @@ UpdateStatus UpdaterApplyBundleWithKeyTable(const fat32::Volume* esp_vol, const 
                                             const TrustedKey* keys, u32 key_count, u64 min_epoch,
                                             UpdateApplyResult* out_res = nullptr);
 
-/// Confirm the running / newly-booted slot as healthy (`boot_slot::MarkHealthy`),
-/// promoting any pending slot + advancing `installed_epoch`, and persisting
+/// Operator commit (`update commit`): confirm the slot this kernel is running
+/// from as healthy (`boot_slot::MarkHealthy`) and persist
 /// `/boot/duetos-slot.cfg` + `/boot/grub/grub.cfg` onto `esp_vol`.
-UpdateStatus UpdaterConfirmHealthy(const fat32::Volume* esp_vol, boot_slot::State* out_state = nullptr);
+/// `running_slot` is the bootloader's `slot=` (`boot_slot::BootRunningSlot()`)
+/// and is checked against the persisted record:
+///   - pending install, running == pending: promote it, advance `installed_epoch`.
+///   - pending install, running == active: `PendingNotRunning`, nothing written
+///     (committing would promote an image that never booted).
+///   - no pending install, running == active: refresh `last_healthy`.
+///   - running slot unknown (no `slot=`, or a slot the record does not name):
+///     `RunningSlotUnknown`, nothing written.
+UpdateStatus UpdaterConfirmHealthy(const fat32::Volume* esp_vol, boot_slot::Slot running_slot,
+                                   boot_slot::State* out_state = nullptr);
 
 /// Roll back to `last_healthy` (`boot_slot::Rollback`), clearing any pending
 /// slot/epoch and persisting `/boot/duetos-slot.cfg` + `/boot/grub/grub.cfg`.
 UpdateStatus UpdaterRollback(const fat32::Volume* esp_vol, boot_slot::State* out_state = nullptr);
 
-/// Drive the A/B tries-remaining boot policy against `esp_vol`:
-///   - If `boot_healthy` is true and a pending slot has `tries_remaining > 0`,
-///     promotes it via `MarkHealthy` and persists.
-///   - If `boot_healthy` is false and `tries_remaining > 1`, decrements
-///     `tries_remaining` and persists.
-///   - If `tries_remaining` is exhausted (`<= 1` on unhealthy boot, or `0` on
-///     any boot with pending set), rolls back to `last_healthy` and persists.
-UpdateStatus UpdaterCommitOrRollbackFromTries(const fat32::Volume* esp_vol, bool boot_healthy,
-                                              boot_slot::State* out_state = nullptr);
+/// Boot-path A/B accounting, phase 1: call once per boot after the ESP is
+/// mounted and BEFORE the boot is declared healthy. Loads the persisted
+/// `/boot/duetos-slot.cfg` (falling back to the in-RAM state when the ESP has
+/// none), resolves the running slot (`cmdline_slot` = the bootloader's
+/// `slot=`, or the record's active slot when it passed none), applies
+/// `boot_slot::BeginBootAttempt`, persists the record (and grub.cfg) only when
+/// it changed, and installs the result as the in-RAM current state.
+/// `esp_vol == nullptr` or a read-only ESP: the transition is applied in RAM
+/// only and `PersistStateFailed` / `EspReadOnly` is returned.
+UpdateStatus UpdaterBeginBootAttempt(const fat32::Volume* esp_vol, boot_slot::Slot cmdline_slot,
+                                     boot_slot::State* out_state = nullptr);
+
+/// Boot-path A/B accounting, phase 2: the boot reached steady state.
+/// Re-loads the persisted record (never trusting the in-RAM copy over it),
+/// applies `boot_slot::MarkHealthy(record, running)` -- promoting `pending`
+/// with its epoch only when this boot ran the pending slot, refreshing
+/// `last_healthy` when it ran the active slot -- persists, and installs the
+/// result in RAM. Same null / read-only handling as phase 1.
+UpdateStatus UpdaterConfirmBootHealthy(const fat32::Volume* esp_vol, boot_slot::Slot cmdline_slot,
+                                       boot_slot::State* out_state = nullptr);
+
+/// Persist an already computed boot-slot record again (slot record +
+/// grub.cfg + flush) without re-running any transition. The retry path for a
+/// phase-1/phase-2 persist failure: the state file may already hold the
+/// charged record, so re-running the transition would charge a second try.
+UpdateStatus UpdaterPersistBootSlotState(const fat32::Volume* esp_vol, const boot_slot::State& state);
 
 /// Boot-time self-test (`[updater-selftest] PASS`): exercises a real signed
 /// RFC 8032 Ed25519 bundle round-trip, payload/signature tamper rejection,

@@ -7,6 +7,7 @@
 #include "fs/ramfs.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
+#include "sched/sched.h"
 #include "sync/adaptive_mutex.h"
 #else
 #include <mutex>
@@ -15,10 +16,14 @@
 #include "mm/kheap.h"
 #include "security/event_ring.h"
 #include "security/password_hash.h"
+#include "security/auth_store_read.h"
 #include "security/persistence.h"
+#include "security/seal_key.h"
 #include "sync/lockdep.h"
 #include "sync/spinlock.h"
 #include "time/timekeeper.h"
+#include "util/build_config.h"
+#include "util/random.h"
 #include "util/string.h"
 
 namespace duetos::core
@@ -44,10 +49,21 @@ struct Account
     u32 failed_attempts;
     u32 total_logins;
     u32 password_gen;
+    u8 flags; // kAccountFlag*; sealed into the snapshot record
 };
 
+// Account flags (sealed in AccountSnapshotRecord byte +34).
+// MustChange: the account holds a one-time password. It verifies only
+//   through AuthVerifyOneTimePassword / AuthChangePassword; AuthVerify
+//   and AuthLogin refuse it. Cleared by any password change.
+// WeakSecret: that one-time password was drawn without hardware entropy.
+constexpr u8 kAccountFlagMustChange = 0x01u;
+constexpr u8 kAccountFlagWeakSecret = 0x02u;
+constexpr u8 kAccountFlagsKnown = kAccountFlagMustChange | kAccountFlagWeakSecret;
+
 // All accesses to `g_accounts`, `g_session`, `g_decoy_record`, `g_initialized`,
-// `g_persist_suspended`, `g_custom_backend`, `g_has_custom_backend`, and
+// `g_persist_suspended`, `g_persist_blocked`, `g_custom_backend`, `g_has_custom_backend`,
+// `g_sealed_mode`, `g_sealed_store`, `g_restored_public_key`, and
 // `g_fallback_sealed_*` are serialized by `g_auth_lock`.
 //
 // LOCKING CONTRACT: NEVER log (`KLOG_*`, `SerialWrite`), NEVER call
@@ -64,12 +80,50 @@ struct Session
     bool active;
     AuthRole role;
     char name[kAuthNameMax];
+    AuthChannel channel; // console the session was opened from (zeroed = Local)
 };
 
 constinit Session g_session = {};
 
+// Session generation (AuthSessionSnapshot::generation): bumped under
+// g_auth_lock by every write to g_session, so a snapshot names one session in
+// one state. Kept outside Session because the session writes SecureZero it.
+constinit u64 g_session_generation = 0;
+
+// Caller holds g_auth_lock and has just written g_session.
+void SessionChangedLocked()
+{
+    ++g_session_generation;
+}
+
+// Per-task input channels (AuthTaskChannelBind): drsh session tasks bind
+// Remote around each shell line. Protected by g_auth_lock.
+// Kernel build: a binding is also registered on the bound task's
+// abandonable-ownership ledger (sched.h), so a task killed mid-line has its
+// slot released by the reaper instead of leaking it (16 slots; a full table
+// refuses serial / remote lines). `abandon` is the first member, so the
+// standard-layout struct and its node are pointer-interconvertible.
+struct TaskChannel
+{
+#if !defined(DUETOS_HOST_TEST)
+    duetos::sched::AbandonableOwnershipNode abandon; // on the bound task's ledger while used
+#endif
+    bool used;
+    u64 task_id;
+    AuthChannel channel;
+};
+constexpr u32 kMaxTaskChannels = 16;
+constinit TaskChannel g_task_channels[kMaxTaskChannels] = {};
+
 bool g_initialized = false;
 bool g_persist_suspended = false;
+// Set by AuthInit when a sealed store exists but cannot be read (wrong key,
+// tampered, unknown format or flag bits, newer version). The store is kept
+// untouched and nothing is saved this boot (AuthSavePersisted refuses), so a
+// flipped byte or a downgrade never turns into a factory reset. Cleared by
+// the next AuthInit or by an admin through AuthReplaceUnreadableStore.
+// Guarded by g_auth_lock.
+bool g_persist_blocked = false;
 u32 g_next_password_gen = 1u;
 
 // Serializes snapshot-capture + Argon2id/AEAD sealing + storage I/O strictly
@@ -116,6 +170,21 @@ constexpr const char* kAuthDefaultBootSealKey = "duetos-auth-boot-seal-v1";
 
 AuthPersistenceBackend g_custom_backend{};
 bool g_has_custom_backend = false;
+
+// Durable sealed store (AuthAttachSealedStore). Attached: the only save /
+// load target. Unavailable: a sealed store exists but is locked this boot,
+// so nothing is saved anywhere. g_restored_public_key: the live table was
+// adopted from the public-key store (forgeable), so a migration flags its
+// admins must-change. All three guarded by g_auth_lock.
+enum class SealedMode : u8
+{
+    None,
+    Attached,
+    Unavailable,
+};
+SealedMode g_sealed_mode = SealedMode::None;
+AuthSealedStore g_sealed_store{};
+bool g_restored_public_key = false;
 
 // In-kernel sealed snapshot fallback store (used when RamVol is unavailable
 // or in host tests without a custom backend).
@@ -189,6 +258,21 @@ void StrCopy(char* dst, const char* src, u32 cap)
         dst[i] = src[i];
     }
     dst[i] = '\0';
+}
+
+// Caller holds g_auth_lock. Ends the open session, if any: the slot is
+// zeroed and the generation moves. Returns whether a session was open. The
+// caller logs "session end" after dropping the lock (no logging under it).
+bool EndSessionLocked()
+{
+    if (!g_session.active)
+    {
+        return false;
+    }
+    SecureZero(&g_session, sizeof(Session));
+    g_session.role = AuthRole::Guest;
+    SessionChangedLocked();
+    return true;
 }
 
 u32 BoundedStrLenU32(const char* s)
@@ -294,6 +378,281 @@ Account* FindAccountLocked(const char* username)
     return nullptr;
 }
 
+// ---------------------------------------------------------------
+// First-boot admin provisioning (deep-pass A-S3).
+//
+// There is no well-known default credential. `admin` is seeded with a
+// random one-time password written to the local console and shown on
+// the local login screen; `guest` is seeded disabled (random password
+// nobody is told). Boot self-test builds seed `admin` with
+// kAuthBootSelfTestPassword for the in-kernel self-tests and rotate it
+// to a one-time password when AuthEndBootSelfTestWindow runs.
+//
+// g_first_boot_pw / g_first_boot_pw_active / g_first_boot_admin_gen and
+// g_selftest_window_* / g_selftest_rotating are guarded by g_auth_lock.
+//
+// The must-change state lives in the account record (kAccountFlagMustChange,
+// sealed with the store). g_first_boot_pw is only the plaintext for the local
+// login screen, valid while admin is flagged and password_gen still equals
+// g_first_boot_admin_gen. A store restored with a flagged admin gets a fresh
+// one-time password on AuthInit: the old one (only ever on an earlier boot's
+// COM1) is dead.
+// ---------------------------------------------------------------
+constexpr u32 kFirstBootPasswordChars = 16;
+// 32 symbols (5 bits each, no 'l'/'1'/'0'/'8' look-alikes): 16 chars = 80 bits.
+constexpr char kFirstBootAlphabet[] = "abcdefghijkmnopqrstuvwxyz2345679";
+static_assert(sizeof(kFirstBootAlphabet) - 1u == 32u, "alphabet must be 32 symbols (5-bit mask)");
+constexpr u32 kDisabledPasswordChars = 48;
+static_assert(kDisabledPasswordChars < kAuthPasswordMax, "disabled password must fit the password cap");
+
+constinit char g_first_boot_pw[kFirstBootPasswordChars + 1] = {};
+constinit bool g_first_boot_pw_active = false;
+constinit u32 g_first_boot_admin_gen = 0u;
+constinit bool g_selftest_window_open = false;
+constinit bool g_selftest_window_closed = false;
+constinit bool g_selftest_rotating = false;
+
+// Fill `out[0..n)` with random alphabet symbols and NUL-terminate at out[n].
+// Returns true when the RNG had hardware backing (RDRAND/RDSEED). On the
+// software fallback the pool is seeded only from TSC/HPET/uptime, which a
+// local attacker can partly model: the caller marks the credential weak.
+// There is no other entropy source to wait for at this point of boot, so
+// we still draw it; the forced change at first login replaces it.
+bool RandomPasswordInto(char* out, u32 n)
+{
+    const bool hardware = duetos::core::RandomCurrentTier() != duetos::core::EntropyTier::Splitmix;
+    u8 raw[kDisabledPasswordChars];
+    if (n > kDisabledPasswordChars)
+    {
+        n = kDisabledPasswordChars;
+    }
+    duetos::core::RandomFillBytes(raw, n);
+    for (u32 i = 0; i < n; ++i)
+    {
+        out[i] = kFirstBootAlphabet[raw[i] & 31u];
+    }
+    out[n] = '\0';
+    SecureZero(raw, sizeof(raw));
+    return hardware;
+}
+
+// Write the one-time password to COM1 only. Deliberately NOT klog (klog
+// is persisted and replayed into crash dumps) and NOT the framebuffer
+// console (its grid and mux history are rendered later by the Terminal
+// app for whoever sits at the desktop). The local login screen renders it
+// from g_first_boot_pw until the forced change retires it. Must be called
+// OUTSIDE g_auth_lock.
+void AnnounceFirstBootPassword(const char* pw, bool weak)
+{
+    duetos::arch::SerialWrite("[auth] first-boot admin one-time password: ");
+    duetos::arch::SerialWrite(pw);
+    duetos::arch::SerialWrite("\n[auth] log in as admin with it; the login gate then requires a new password\n");
+    if (weak)
+    {
+        KLOG_WARN("auth", "first-boot admin password drawn WITHOUT hardware entropy (software RNG fallback): "
+                          "treat it as weak and change it at first login");
+    }
+}
+
+// True while admin holds a one-time password (flagged). Also wipes the
+// displayable plaintext once it no longer matches admin's record. Caller
+// holds g_auth_lock.
+bool FirstBootPasswordInForceLocked()
+{
+    const Account* a = FindAccountLocked("admin");
+    const bool must_change = a != nullptr && a->has_password && (a->flags & kAccountFlagMustChange) != 0;
+    if (g_first_boot_pw_active && (!must_change || a->password_gen != g_first_boot_admin_gen))
+    {
+        SecureZero(g_first_boot_pw, sizeof(g_first_boot_pw));
+        g_first_boot_pw_active = false;
+    }
+    return must_change;
+}
+
+bool AccountMustChangeLocked(const char* username)
+{
+    const Account* a = FindAccountLocked(username);
+    return a != nullptr && a->has_password && (a->flags & kAccountFlagMustChange) != 0;
+}
+
+// Install `pw` (already hashed into `fresh`) as admin's one-time password.
+// Caller holds g_auth_lock. Returns false if admin is missing.
+bool InstallFirstBootPasswordLocked(const Account& fresh, const char* pw, bool weak)
+{
+    Account* a = FindAccountLocked("admin");
+    if (a == nullptr || !fresh.has_password)
+    {
+        return false;
+    }
+    a->record = fresh.record;
+    a->has_password = true;
+    a->password_gen = NextPasswordGenLocked();
+    a->failed_attempts = 0;
+    a->locked_until_ns = 0;
+    a->flags = static_cast<u8>(kAccountFlagMustChange | (weak ? kAccountFlagWeakSecret : 0u));
+    for (u32 i = 0; i <= kFirstBootPasswordChars; ++i)
+    {
+        g_first_boot_pw[i] = pw[i];
+    }
+    g_first_boot_pw_active = true;
+    g_first_boot_admin_gen = a->password_gen;
+    return true;
+}
+
+// If `admin` still holds the boot self-test credential, or a one-time
+// password from an earlier boot (flagged must-change; its plaintext is not
+// known to this boot), replace it with a fresh one-time password. Runs up
+// to two KDFs, so OUTSIDE g_auth_lock. The replacement installs only if the
+// admin record did not change while the KDFs ran (password_gen unchanged).
+void RotateAdminIfSelfTestCredential()
+{
+    Account snap{};
+    bool found = false;
+    duetos::security::PasswordHashRecordV2 decoy_copy{};
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        decoy_copy = g_decoy_record;
+        const Account* a = FindAccountLocked("admin");
+        if (a != nullptr && a->has_password)
+        {
+            snap = *a;
+            found = true;
+        }
+    }
+    if (!found)
+    {
+        return;
+    }
+    const bool stale_one_time = (snap.flags & kAccountFlagMustChange) != 0;
+    const bool well_known = stale_one_time || VerifyPasswordOnAccount(&snap, kAuthBootSelfTestPassword, decoy_copy);
+    const u32 snap_gen = snap.password_gen;
+    SecureZero(&snap, sizeof(Account));
+    if (!well_known)
+    {
+        return;
+    }
+    if (stale_one_time)
+    {
+        KLOG_WARN("auth", "restored admin still held an unchanged one-time password: issuing a fresh one");
+    }
+
+    char pw[kFirstBootPasswordChars + 1];
+    const bool hardware = RandomPasswordInto(pw, kFirstBootPasswordChars);
+    Account fresh{};
+    SetAccountPassword(&fresh, pw);
+    bool installed = false;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        const Account* a = FindAccountLocked("admin");
+        if (a != nullptr && a->password_gen == snap_gen)
+        {
+            installed = InstallFirstBootPasswordLocked(fresh, pw, !hardware);
+        }
+    }
+    SecureZero(&fresh, sizeof(Account));
+    if (installed)
+    {
+        (void)AuthSavePersisted();
+        AnnounceFirstBootPassword(pw, !hardware);
+    }
+    SecureZero(pw, sizeof(pw));
+}
+
+// True when admin's current record verifies against the boot self-test
+// credential. Runs one KDF, so OUTSIDE g_auth_lock.
+bool AdminHoldsSelfTestCredential()
+{
+    Account snap{};
+    bool found = false;
+    duetos::security::PasswordHashRecordV2 decoy_copy{};
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        decoy_copy = g_decoy_record;
+        const Account* a = FindAccountLocked("admin");
+        if (a != nullptr && a->has_password)
+        {
+            snap = *a;
+            found = true;
+        }
+    }
+    const bool holds = found && VerifyPasswordOnAccount(&snap, kAuthBootSelfTestPassword, decoy_copy);
+    SecureZero(&snap, sizeof(Account));
+    return holds;
+}
+
+// A store written by an older build may carry a passwordless guest, which
+// VerifyPasswordOnAccount would accept with an empty password. Give it a
+// random password nobody is told (disabled), like a freshly seeded guest.
+void DisablePasswordlessGuest()
+{
+    bool passwordless = false;
+    u32 gen = 0u;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        const Account* g = FindAccountLocked("guest");
+        if (g != nullptr && !g->has_password)
+        {
+            passwordless = true;
+            gen = g->password_gen;
+        }
+    }
+    if (!passwordless)
+    {
+        return;
+    }
+    char pw[kDisabledPasswordChars + 1];
+    (void)RandomPasswordInto(pw, kDisabledPasswordChars);
+    Account fresh{};
+    SetAccountPassword(&fresh, pw);
+    SecureZero(pw, sizeof(pw));
+    bool installed = false;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        Account* g = FindAccountLocked("guest");
+        if (g != nullptr && !g->has_password && g->password_gen == gen && fresh.has_password)
+        {
+            g->record = fresh.record;
+            g->has_password = true;
+            g->password_gen = NextPasswordGenLocked();
+            installed = true;
+        }
+    }
+    SecureZero(&fresh, sizeof(Account));
+    if (installed)
+    {
+        (void)AuthSavePersisted();
+        KLOG_WARN("auth", "restored store had a passwordless guest: disabled it (random password)");
+    }
+}
+
+// The admin password the in-kernel self-tests may use right now: the
+// boot self-test credential while its window is open, otherwise the
+// still-unused first-boot one-time password (hosted tests run without a
+// window). Returns false when neither is known.
+bool SelfTestAdminPassword(char* out, u32 cap)
+{
+    if (out == nullptr || cap <= kFirstBootPasswordChars)
+    {
+        return false;
+    }
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        if (g_selftest_window_open)
+        {
+            StrCopy(out, kAuthBootSelfTestPassword, cap);
+            return true;
+        }
+    }
+    return AuthFirstBootAdminPassword(out, cap);
+}
+
+// Verify admin against the self-test password through the path its kind
+// needs: a one-time password only verifies via AuthVerifyOneTimePassword.
+bool SelfTestVerifyAdmin(const char* pw)
+{
+    return AuthPasswordChangeRequired("admin") ? AuthVerifyOneTimePassword("admin", pw) : AuthVerify("admin", pw);
+}
+
 Account* AllocAccountLocked()
 {
     for (u32 i = 0; i < kAuthMaxAccounts; ++i)
@@ -366,11 +725,14 @@ const char* ResolveSealKey(bool has_custom, const AuthPersistenceBackend& backen
     return kAuthDefaultBootSealKey;
 }
 
-bool DefaultBackendRead(const char* path, u8* out, u32 cap, u32* out_len)
+// Read the sealed store from the default backend. NotFound only when no
+// store exists anywhere; an existing store that cannot be read whole is
+// Unreadable (auth_store_read.h), never mistaken for "no store".
+AuthStoreRead DefaultBackendRead(const char* path, u8* out, u32 cap, u32* out_len)
 {
     if (out == nullptr || out_len == nullptr || cap == 0)
     {
-        return false;
+        return AuthStoreRead::Unreadable;
     }
 #if !defined(DUETOS_HOST_TEST)
     if (path != nullptr)
@@ -379,55 +741,56 @@ bool DefaultBackendRead(const char* path, u8* out, u32 cap, u32* out_len)
         bool is_dir = false;
         if (duetos::fs::RamVolStat(path, &sz, &is_dir, nullptr))
         {
-            // Persisted file exists on RamVol: fail closed on empty, directory,
-            // oversized, or unreadable state — never fall back to an older mirror.
-            if (is_dir || sz == 0 || sz > cap)
+            // Persisted file exists on RamVol: never fall back to an older
+            // mirror, and never call an unreadable one "absent".
+            const AuthStoreRead node = AuthStoreClassifyNode(true, is_dir, sz, cap);
+            if (node != AuthStoreRead::Ok)
             {
-                return false;
+                return node;
             }
             const i64 got = duetos::fs::RamVolRead(path, 0, out, sz);
-            if (got != static_cast<i64>(sz))
+            if (AuthStoreClassifyRead(sz, got) != AuthStoreRead::Ok)
             {
-                return false;
+                return AuthStoreRead::Unreadable;
             }
             *out_len = static_cast<u32>(sz);
-            return true;
+            return AuthStoreRead::Ok;
         }
         const duetos::fs::RamfsNode* node = duetos::fs::VfsLookup(duetos::fs::RamfsTrustedRoot(), path, 64);
         if (node != nullptr)
         {
-            if (node->type != duetos::fs::RamfsNodeType::kFile)
+            const bool is_file = node->type == duetos::fs::RamfsNodeType::kFile;
+            const u64 fsz = is_file ? duetos::fs::RamfsFileSize(node) : 0u;
+            const AuthStoreRead cls = AuthStoreClassifyNode(true, !is_file, fsz, cap);
+            if (cls != AuthStoreRead::Ok)
             {
-                return false;
-            }
-            const u64 fsz = duetos::fs::RamfsFileSize(node);
-            if (fsz == 0 || fsz > cap)
-            {
-                return false;
+                return cls;
             }
             const u64 copied = duetos::fs::RamfsCopyFileBytes(node, 0, out, fsz);
-            if (copied != fsz)
+            if (AuthStoreClassifyRead(fsz, static_cast<i64>(copied)) != AuthStoreRead::Ok)
             {
-                return false;
+                return AuthStoreRead::Unreadable;
             }
             *out_len = static_cast<u32>(fsz);
-            return true;
+            return AuthStoreRead::Ok;
         }
     }
 #else
     (void)path;
 #endif
+    // In-memory fallback (no RamVol yet, or host tests).
     duetos::sync::SpinLockGuard guard(g_auth_lock);
-    if (g_fallback_sealed_len == 0 || g_fallback_sealed_len > cap)
+    const AuthStoreRead cls = AuthStoreClassifyNode(g_fallback_sealed_len != 0, false, g_fallback_sealed_len, cap);
+    if (cls != AuthStoreRead::Ok)
     {
-        return false;
+        return cls;
     }
     for (u32 i = 0; i < g_fallback_sealed_len; ++i)
     {
         out[i] = g_fallback_sealed_blob[i];
     }
     *out_len = g_fallback_sealed_len;
-    return true;
+    return AuthStoreRead::Ok;
 }
 
 bool DefaultBackendWrite(const char* path, const u8* data, u32 len)
@@ -506,6 +869,29 @@ bool DefaultBackendWrite(const char* path, const u8* data, u32 len)
     return true;
 }
 
+enum class PersistLoad : u8
+{
+    NoStore,    // nothing stored (or the backend could not read anything)
+    Restored,   // adopted
+    Unreadable, // a store exists but failed authentication or parsing
+};
+
+// What AuthReplaceUnreadableStore re-checks inside SavePersistedImpl's
+// first locked step (under the persist mutex): the same admin session on
+// the same console. `refusal` receives NotBlocked / SessionChanged when the
+// check fails (left untouched otherwise).
+struct ReplaceAuthority
+{
+    const char* admin_name;
+    AuthChannel channel;
+    AuthReplaceResult* refusal;
+};
+
+// Defined with the persistence bridge below.
+PersistLoad LoadPersistedImpl();
+bool SavePersistedImpl(bool replace_unreadable, const ReplaceAuthority* authority = nullptr);
+bool SavePersistedHeld(bool replace_unreadable, const ReplaceAuthority* authority);
+
 } // namespace
 
 void AuthInit()
@@ -517,21 +903,48 @@ void AuthInit()
     // the cheaper emulator count under any VMM.
     const u32 decoy_iters = duetos::security::PasswordDefaultIterations();
 
+    // Boot self-test builds seed the self-test credential until the window
+    // closes; everything else gets a random one-time password (A-S3).
+    bool selftest_window = false;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        selftest_window = kBootSelfTests && !g_selftest_window_closed;
+    }
+    char admin_pw[kFirstBootPasswordChars + 1];
+    bool admin_pw_weak = false;
+    if (selftest_window)
+    {
+        StrCopy(admin_pw, kAuthBootSelfTestPassword, sizeof(admin_pw));
+    }
+    else
+    {
+        admin_pw_weak = !RandomPasswordInto(admin_pw, kFirstBootPasswordChars);
+    }
+    // Guest is disabled: a random password that is never stored anywhere
+    // else or shown to anyone.
+    char guest_pw[kDisabledPasswordChars + 1];
+    (void)RandomPasswordInto(guest_pw, kDisabledPasswordChars);
+
     // Prepare the built-in admin/guest seeds OUTSIDE g_auth_lock because
     // PasswordHashCreateV2 allocates Argon2id scratch via KMalloc.
     Account default_admin{};
     default_admin.in_use = true;
     default_admin.role = AuthRole::Admin;
-    SetAccountPassword(&default_admin, "admin");
+    SetAccountPassword(&default_admin, admin_pw);
+    if (!selftest_window)
+    {
+        default_admin.flags = static_cast<u8>(kAccountFlagMustChange | (admin_pw_weak ? kAccountFlagWeakSecret : 0u));
+    }
     StrCopy(default_admin.name, "admin", kAuthNameMax);
     default_admin.created_ns = NowNs();
 
     Account default_guest{};
     default_guest.in_use = true;
     default_guest.role = AuthRole::Guest;
-    SetAccountPassword(&default_guest, "");
+    SetAccountPassword(&default_guest, guest_pw);
     StrCopy(default_guest.name, "guest", kAuthNameMax);
     default_guest.created_ns = NowNs();
+    SecureZero(guest_pw, sizeof(guest_pw));
 
     // Seed default admin/guest FIRST so the live table always starts from a
     // clean fail-closed baseline before probing persisted sealed storage.
@@ -543,12 +956,31 @@ void AuthInit()
             SecureZero(&g_accounts[i], sizeof(Account));
         }
         SecureZero(&g_session, sizeof(Session));
+        SessionChangedLocked();
         g_accounts[0] = default_admin;
         g_accounts[0].password_gen = NextPasswordGenLocked();
         g_accounts[1] = default_guest;
         g_accounts[1].password_gen = NextPasswordGenLocked();
         g_initialized = true;
         g_persist_suspended = true;
+        g_persist_blocked = false;
+        g_restored_public_key = false;
+        SecureZero(g_first_boot_pw, sizeof(g_first_boot_pw));
+        g_first_boot_pw_active = false;
+        g_first_boot_admin_gen = 0u;
+        if (selftest_window)
+        {
+            g_selftest_window_open = true;
+        }
+        else
+        {
+            for (u32 i = 0; i <= kFirstBootPasswordChars; ++i)
+            {
+                g_first_boot_pw[i] = admin_pw[i];
+            }
+            g_first_boot_pw_active = true;
+            g_first_boot_admin_gen = g_accounts[0].password_gen;
+        }
     }
     SecureZero(&default_admin, sizeof(Account));
     SecureZero(&default_guest, sizeof(Account));
@@ -556,19 +988,174 @@ void AuthInit()
     // Attempt to load and authenticate any persisted sealed account snapshot
     // (/system/secrets/auth.duet or an installed custom backend). If valid and
     // non-empty, adopt it cleanly; otherwise persist and keep the seeded defaults.
-    const bool restored = AuthLoadPersisted();
+    const PersistLoad load = LoadPersistedImpl();
+    const bool restored = load == PersistLoad::Restored;
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);
         g_persist_suspended = false;
+        g_persist_blocked = load == PersistLoad::Unreadable;
+    }
+    if (load == PersistLoad::Unreadable)
+    {
+        // Never overwrite a store that failed to parse: run this boot on the
+        // RAM-only defaults below (AuthSavePersisted refuses), loudly.
+        KLOG_WARN("auth", "auth store unreadable; changes will not be saved (admin: unlock --auth-store)");
+        duetos::arch::SerialWrite(
+            "[auth] auth store unreadable; changes will not be saved this boot (admin: unlock --auth-store)\n");
     }
     if (restored)
     {
+        // The adopted store has its own admin record: the seeded one-time
+        // password is gone, so stop offering it.
+        {
+            duetos::sync::SpinLockGuard guard(g_auth_lock);
+            SecureZero(g_first_boot_pw, sizeof(g_first_boot_pw));
+            g_first_boot_pw_active = false;
+            g_first_boot_admin_gen = 0u;
+        }
+        SecureZero(admin_pw, sizeof(admin_pw));
         KLOG_INFO("auth", "restored persisted sealed account snapshot");
+        DisablePasswordlessGuest();
+        // Inside a boot self-test window the window credential is usable only
+        // if the adopted admin still holds it (a store sealed inside this
+        // window); then the window rotation replaces it later. Otherwise
+        // close the window (the self-tests skip instead of failing against
+        // an operator password) and replace a self-test credential or an
+        // unchanged one-time password from an earlier boot with a fresh
+        // one-time password that this boot announces and displays.
+        if (!(selftest_window && AdminHoldsSelfTestCredential()))
+        {
+            if (selftest_window)
+            {
+                duetos::sync::SpinLockGuard guard(g_auth_lock);
+                g_selftest_window_open = false;
+            }
+            RotateAdminIfSelfTestCredential();
+        }
         return;
     }
 
     (void)AuthSavePersisted();
-    KLOG_INFO("auth", "seeded default accounts (admin, guest) — V2 records, Argon2id default");
+    if (selftest_window)
+    {
+        KLOG_INFO("auth", "seeded accounts: admin holds the boot self-test credential until the window closes");
+    }
+    else
+    {
+        AnnounceFirstBootPassword(admin_pw, admin_pw_weak);
+        KLOG_INFO("auth", "seeded accounts: admin one-time password on the local console, guest disabled");
+    }
+    SecureZero(admin_pw, sizeof(admin_pw));
+}
+
+void AuthEndBootSelfTestWindow()
+{
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        if (g_selftest_window_closed || g_selftest_rotating)
+        {
+            return;
+        }
+        if (!g_selftest_window_open)
+        {
+            g_selftest_window_closed = true;
+            return;
+        }
+        // AuthLogin refuses every login from here until the new record is
+        // installed, so no session can open on the window credential while
+        // the KDF below runs.
+        g_selftest_rotating = true;
+    }
+
+    // Unconditional replacement: everything admin held inside the window
+    // was set by a boot self-test, so none of it is a secret worth keeping.
+    char pw[kFirstBootPasswordChars + 1];
+    const bool hardware = RandomPasswordInto(pw, kFirstBootPasswordChars);
+    Account fresh{};
+    SetAccountPassword(&fresh, pw);
+    bool installed = false;
+    bool dropped_session = false;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        installed = InstallFirstBootPasswordLocked(fresh, pw, !hardware);
+        g_selftest_window_open = false;
+        g_selftest_window_closed = true;
+        g_selftest_rotating = false;
+        if (g_session.active)
+        {
+            SecureZero(&g_session, sizeof(Session));
+            g_session.role = AuthRole::Guest;
+            SessionChangedLocked();
+            dropped_session = true;
+        }
+    }
+    SecureZero(&fresh, sizeof(Account));
+    if (installed)
+    {
+        (void)AuthSavePersisted();
+        AnnounceFirstBootPassword(pw, !hardware);
+    }
+    else
+    {
+        KLOG_WARN("auth", "boot self-test window closed with no admin account: no one-time password installed");
+    }
+    SecureZero(pw, sizeof(pw));
+    if (dropped_session)
+    {
+        KLOG_WARN("auth", "ended a session opened during the boot self-test window");
+    }
+    KLOG_INFO("auth", "boot self-test credential window closed");
+}
+
+bool AuthPasswordChangeRequired(const char* username)
+{
+    if (username == nullptr)
+    {
+        return false;
+    }
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    (void)FirstBootPasswordInForceLocked(); // retire a stale display copy
+    return AccountMustChangeLocked(username);
+}
+
+bool AuthFirstBootPasswordWeak()
+{
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    if (!FirstBootPasswordInForceLocked())
+    {
+        return false;
+    }
+    const Account* a = FindAccountLocked("admin");
+    return a != nullptr && (a->flags & kAccountFlagWeakSecret) != 0;
+}
+
+bool AuthFirstBootAdminPassword(char* out, u32 cap)
+{
+    if (out == nullptr || cap == 0u)
+    {
+        return false;
+    }
+    out[0] = '\0';
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    // Retires (and wipes) the password once admin changed it.
+    if (!FirstBootPasswordInForceLocked() || !g_first_boot_pw_active || cap <= kFirstBootPasswordChars)
+    {
+        return false;
+    }
+    for (u32 i = 0; i <= kFirstBootPasswordChars; ++i)
+    {
+        out[i] = g_first_boot_pw[i];
+    }
+    return true;
+}
+
+bool AuthSelfTestAdminPassword(char* out, u32 cap)
+{
+    if (out != nullptr && cap > 0u)
+    {
+        out[0] = '\0';
+    }
+    return SelfTestAdminPassword(out, cap);
 }
 
 bool AuthIsAuthenticated()
@@ -595,7 +1182,47 @@ bool AuthIsAdmin()
     return g_session.active && g_session.role == AuthRole::Admin;
 }
 
-bool AuthVerify(const char* username, const char* password)
+namespace
+{
+
+// Count one failed password check against `name` and lock the account at
+// the threshold. Takes g_auth_lock itself; logs and publishes outside it.
+void CountFailedAttempt(const char* name, u64 now_ns)
+{
+    namespace sec = duetos::security;
+    bool just_locked = false;
+    u32 fails = 0;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        Account* a = FindAccountLocked(name);
+        if (a != nullptr)
+        {
+            if (a->failed_attempts < 0xFFFFFFFFu)
+            {
+                ++a->failed_attempts;
+            }
+            fails = a->failed_attempts;
+            if (a->failed_attempts >= kAuthLockoutThreshold && a->locked_until_ns == 0)
+            {
+                a->locked_until_ns = now_ns + kAuthLockoutDurationNs;
+                just_locked = true;
+            }
+        }
+    }
+    if (just_locked)
+    {
+        sec::EventRingPublishKind(sec::EventKind::AuthAccountLocked, 0u, static_cast<u64>(fails),
+                                  kAuthLockoutDurationNs, name);
+        KLOG_WARN("auth", "account locked (consecutive failures)");
+    }
+    sec::EventRingPublishKind(sec::EventKind::AuthLoginFailure, 0u, 0ULL, static_cast<u64>(fails), name);
+}
+
+// Shared verify path. `one_time_only` selects which accounts may succeed:
+// false = ordinary passwords only (a flagged one-time password is refused
+// after the full KDF and counted as a failure); true = only an account
+// that holds a one-time password (the forced-change pre-check).
+bool VerifyImpl(const char* username, const char* password, bool one_time_only)
 {
     namespace sec = duetos::security;
     const u64 now_ns = NowNs();
@@ -666,35 +1293,16 @@ bool AuthVerify(const char* username, const char* password)
         return false;
     }
 
-    if (!VerifyPasswordOnAccount(&snap, pw, decoy_copy))
+    // Right password through the wrong path counts as a failure too: a
+    // one-time password never authenticates through AuthVerify (broker,
+    // login, lazy users), and AuthVerifyOneTimePassword never accepts an
+    // ordinary one. Counting it keeps the failure counter from becoming an
+    // oracle for a correct one-time password guess.
+    const bool one_time_account = (snap.flags & kAccountFlagMustChange) != 0;
+    if (!VerifyPasswordOnAccount(&snap, pw, decoy_copy) || one_time_account != one_time_only)
     {
         SecureZero(&snap, sizeof(Account));
-        bool just_locked = false;
-        u32 fails = 0;
-        {
-            duetos::sync::SpinLockGuard guard(g_auth_lock);
-            Account* a = FindAccountLocked(name_buf);
-            if (a != nullptr)
-            {
-                if (a->failed_attempts < 0xFFFFFFFFu)
-                {
-                    ++a->failed_attempts;
-                }
-                fails = a->failed_attempts;
-                if (a->failed_attempts >= kAuthLockoutThreshold && a->locked_until_ns == 0)
-                {
-                    a->locked_until_ns = now_ns + kAuthLockoutDurationNs;
-                    just_locked = true;
-                }
-            }
-        }
-        if (just_locked)
-        {
-            sec::EventRingPublishKind(sec::EventKind::AuthAccountLocked, 0u, static_cast<u64>(fails),
-                                      kAuthLockoutDurationNs, name_buf);
-            KLOG_WARN("auth", "account locked (consecutive failures)");
-        }
-        sec::EventRingPublishKind(sec::EventKind::AuthLoginFailure, 0u, 0ULL, static_cast<u64>(fails), name_buf);
+        CountFailedAttempt(name_buf, now_ns);
         return false;
     }
 
@@ -728,6 +1336,11 @@ bool AuthVerify(const char* username, const char* password)
             {
                 a->record = upgraded_rec;
                 a->password_gen = NextPasswordGenLocked();
+                // Same password, new hash: the one-time password stays in force.
+                if (g_first_boot_pw_active && g_first_boot_admin_gen == snapshot_gen && StrEqual(a->name, "admin"))
+                {
+                    g_first_boot_admin_gen = a->password_gen;
+                }
                 should_persist_upgrade = g_initialized && !g_persist_suspended;
             }
             a->failed_attempts = 0;
@@ -756,8 +1369,178 @@ bool AuthVerify(const char* username, const char* password)
     return true;
 }
 
+} // namespace
+
+bool AuthVerify(const char* username, const char* password)
+{
+    return VerifyImpl(username, password, false);
+}
+
+void AuthMarkSessionSerialConsole()
+{
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    if (g_session.active)
+    {
+        g_session.channel = AuthChannel::Serial;
+        SessionChangedLocked();
+    }
+}
+
+AuthSessionSnapshot AuthCurrentSession()
+{
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    AuthSessionSnapshot snapshot{};
+    snapshot.active = g_session.active;
+    snapshot.role = g_session.active ? g_session.role : AuthRole::Guest;
+    snapshot.channel = g_session.active ? g_session.channel : AuthChannel::Local;
+    snapshot.generation = g_session_generation;
+    return snapshot;
+}
+
+bool AuthLocalConsoleIsAdmin()
+{
+    return AuthSnapshotAdminOnLine(AuthCurrentSession(), AuthChannel::Local);
+}
+
+#if !defined(DUETOS_HOST_TEST)
+namespace
+{
+
+// Reaper callback (sched.h): the bound task died with its binding held. Runs
+// outside g_sched_lock after the node was detached, so the slot is free to
+// clear. Task ids are never reused, so no live task can match it meanwhile.
+void ReleaseAbandonedTaskChannel(duetos::sched::AbandonableOwnershipNode* node)
+{
+    auto* tc = reinterpret_cast<TaskChannel*>(node);
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    *tc = TaskChannel{};
+}
+
+} // namespace
+#endif
+
+bool AuthTaskChannelBind(u64 task_id, AuthChannel channel)
+{
+#if !defined(DUETOS_HOST_TEST)
+    // Only the current task binds itself: the reaper ledger is per task.
+    if (task_id != duetos::sched::CurrentTaskId())
+        return false;
+    // Claim and ledger registration are one step: no cancellation can
+    // finalise between them (sched.h; kernel-only tasks are never cancelled
+    // outside their own explicit boundaries, and this makes the same hold
+    // for a process-backed caller), so a claimed slot is always on the
+    // ledger or rolled back.
+    duetos::sched::ScopedTaskCancellationDeferral no_cancel;
+#endif
+    TaskChannel* claimed = nullptr;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        TaskChannel* free_slot = nullptr;
+        for (TaskChannel& tc : g_task_channels)
+        {
+            if (tc.used && tc.task_id == task_id)
+            {
+                tc.channel = channel;
+                return true;
+            }
+            if (!tc.used && free_slot == nullptr)
+                free_slot = &tc;
+        }
+        if (free_slot == nullptr)
+            return false;
+        free_slot->used = true;
+        free_slot->task_id = task_id;
+        free_slot->channel = channel;
+        claimed = free_slot;
+    }
+#if !defined(DUETOS_HOST_TEST)
+    // Outside g_auth_lock (the ledger takes g_sched_lock). Only this task
+    // touches its own claimed slot until it is tracked.
+    claimed->abandon = duetos::sched::AbandonableOwnershipNode{nullptr, nullptr, nullptr, &ReleaseAbandonedTaskChannel};
+    if (!duetos::sched::SchedTrackCurrentAbandonableOwnership(&claimed->abandon))
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        *claimed = TaskChannel{};
+        return false;
+    }
+#else
+    (void)claimed;
+#endif
+    return true;
+}
+
+void AuthTaskChannelUnbind(u64 task_id)
+{
+#if !defined(DUETOS_HOST_TEST)
+    // Untrack and free are one step (see AuthTaskChannelBind): a slot is
+    // never left off the ledger yet still claimed.
+    duetos::sched::ScopedTaskCancellationDeferral no_cancel;
+#endif
+    TaskChannel* bound = nullptr;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        for (TaskChannel& tc : g_task_channels)
+        {
+            if (tc.used && tc.task_id == task_id)
+                bound = &tc;
+        }
+        if (bound == nullptr)
+            return; // idempotent
+#if defined(DUETOS_HOST_TEST)
+        *bound = TaskChannel{};
+        return;
+#endif
+    }
+#if !defined(DUETOS_HOST_TEST)
+    // Leave the reaper ledger first (outside g_auth_lock), then free the
+    // slot. Untrack fails only when the caller is not the bound task; then
+    // the slot stays until that task unbinds or the reaper releases it.
+    if (!duetos::sched::SchedUntrackCurrentAbandonableOwnership(&bound->abandon))
+        return;
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    *bound = TaskChannel{};
+#endif
+}
+
+AuthChannel AuthTaskChannelOr(u64 task_id, AuthChannel fallback)
+{
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    for (const TaskChannel& tc : g_task_channels)
+    {
+        if (tc.used && tc.task_id == task_id)
+            return tc.channel;
+    }
+    return fallback;
+}
+
+bool AuthVerifyOneTimePassword(const char* username, const char* password)
+{
+    return VerifyImpl(username, password, true);
+}
+
 bool AuthLogin(const char* username, const char* password)
 {
+    return AuthLoginOn(username, password, AuthChannel::Local);
+}
+
+bool AuthLoginOn(const char* username, const char* password, AuthChannel channel)
+{
+    // Refuse while the boot self-test credential is being rotated, and
+    // refuse admin while it holds the one-time password (the caller must
+    // run AuthChangePassword first: forced change at first login).
+    bool window_era = false;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        if (g_selftest_rotating)
+        {
+            return false;
+        }
+        if (username != nullptr && AccountMustChangeLocked(username))
+        {
+            return false;
+        }
+        window_era = g_selftest_window_open;
+    }
     if (!AuthVerify(username, password))
     {
         return false;
@@ -765,12 +1548,17 @@ bool AuthLogin(const char* username, const char* password)
     bool ok = false;
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);
+        // A verify against the window credential must not open a session
+        // once the window closed (or started closing) during the KDF.
+        const bool stale_window = g_selftest_rotating || (window_era && !g_selftest_window_open);
         const Account* a = FindAccountLocked(username);
-        if (a != nullptr)
+        if (a != nullptr && !stale_window && (a->flags & kAccountFlagMustChange) == 0)
         {
             g_session.active = true;
             g_session.role = a->role;
+            g_session.channel = channel; // the COM1 login gate marks Serial afterwards
             StrCopy(g_session.name, a->name, kAuthNameMax);
+            SessionChangedLocked();
             ok = true;
         }
     }
@@ -787,17 +1575,32 @@ void AuthLogout()
     bool was_active = false;
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);
-        was_active = g_session.active;
-        if (was_active)
-        {
-            SecureZero(&g_session, sizeof(Session));
-            g_session.role = AuthRole::Guest;
-        }
+        was_active = EndSessionLocked();
     }
     if (was_active)
     {
         KLOG_INFO("auth", "session end");
     }
+}
+
+bool AuthLogoutIfGeneration(u64 generation, char* ended_user, u32 ended_user_cap)
+{
+    bool ended = false;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        if (g_session_generation == generation && g_session.active)
+        {
+            // Unchanged generation: the slot was not written since the
+            // caller's snapshot, so this is the session it checked.
+            StrCopy(ended_user, g_session.name, ended_user_cap);
+            ended = EndSessionLocked();
+        }
+    }
+    if (ended)
+    {
+        KLOG_INFO("auth", "session end");
+    }
+    return ended;
 }
 
 bool AuthAddUser(const char* username, const char* password, AuthRole role)
@@ -887,7 +1690,14 @@ bool AuthDeleteUser(const char* username)
         {
             return false;
         }
+        // The deleted user's session ends in this same hold: a logout after
+        // the lock drops could instead end a session another console opened
+        // in between.
         was_session_user = g_session.active && StrEqual(g_session.name, a->name);
+        if (was_session_user)
+        {
+            (void)EndSessionLocked();
+        }
         StrCopy(name_copy, a->name, kAuthNameMax);
         role = a->role;
         SecureZero(a, sizeof(Account));
@@ -904,7 +1714,7 @@ bool AuthDeleteUser(const char* username)
                                            0ULL, name_copy);
     if (was_session_user)
     {
-        AuthLogout();
+        KLOG_INFO("auth", "session end");
     }
     if (should_persist)
     {
@@ -920,10 +1730,19 @@ bool AuthChangePassword(const char* username, const char* old_password, const ch
         return false;
     }
 
+    // A change must change something: refuse new == old before any KDF.
+    if (old_password != nullptr && StrEqual(old_password, new_password))
+    {
+        return false;
+    }
+
+    const u64 now_ns = NowNs();
     Account snap{};
     duetos::security::PasswordHashRecordV2 decoy_copy{};
     bool found = false;
+    bool locked = false;
     u32 snapshot_gen = 0u;
+    char name_buf[kAuthNameMax] = {};
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);
         decoy_copy = g_decoy_record;
@@ -933,6 +1752,8 @@ bool AuthChangePassword(const char* username, const char* old_password, const ch
             snap = *a;
             snapshot_gen = a->password_gen;
             found = true;
+            locked = a->locked_until_ns != 0 && now_ns < a->locked_until_ns;
+            StrCopy(name_buf, a->name, kAuthNameMax);
         }
     }
     if (!found)
@@ -942,10 +1763,17 @@ bool AuthChangePassword(const char* username, const char* old_password, const ch
 
     if (old_password != nullptr)
     {
+        // Same failure accounting and lockout as AuthVerify: a locked
+        // account refuses (after the KDF, so timing does not reveal the
+        // lock), and a wrong old password counts toward the lockout.
         const bool old_ok = VerifyPasswordOnAccount(&snap, old_password, decoy_copy);
-        if (!old_ok)
+        if (!old_ok || locked)
         {
             SecureZero(&snap, sizeof(Account));
+            if (!old_ok)
+            {
+                CountFailedAttempt(name_buf, now_ns);
+            }
             return false;
         }
     }
@@ -967,6 +1795,8 @@ bool AuthChangePassword(const char* username, const char* old_password, const ch
             a->has_password = staged.has_password;
             a->record = staged.record;
             a->password_gen = NextPasswordGenLocked();
+            a->flags = 0u;                          // a changed password is never one-time
+            (void)FirstBootPasswordInForceLocked(); // wipes the retired one-time password now
             // Password change is a clean slate: zero the failure counter
             // and lift any standing lockout.
             a->failed_attempts = 0;
@@ -1017,6 +1847,7 @@ bool AuthSetRole(const char* username, AuthRole role)
         if (g_session.active && StrEqual(g_session.name, a->name))
         {
             g_session.role = role;
+            SessionChangedLocked();
         }
         should_persist = changed && g_initialized && !g_persist_suspended;
     }
@@ -1155,7 +1986,7 @@ bool AuthAccountByName(const char* username, AccountView* view)
 //
 //   struct AuthSnapshotPayload {
 //     u8  magic[4];                   // 'D','A','U','T'
-//     u32 format_version;             // = 1
+//     u32 format_version;             // = 2 (1 still loads, see below)
 //     u32 account_count;              // 1..kAuthMaxAccounts
 //     u32 record_size;                // = kAccountSnapshotRecordBytes (148)
 //     u32 reserved[2];                // zero
@@ -1166,7 +1997,9 @@ bool AuthAccountByName(const char* username, AccountView* view)
 //     u8  name[kAuthNameMax];        // 32, NUL-padded
 //     u8  role;                       //  1, AuthRole
 //     u8  has_password;               //  1, 0/1
-//     u8  reserved[2];                //  2, zero
+//     u8  flags;                      //  1, kAccountFlag* (MustChange, WeakSecret);
+//                                     //     v1: reserved, must be zero
+//     u8  reserved;                   //  1, zero
 //     PasswordHashRecordV2 record;    // 72, algorithm-tagged KDF record
 //     u64 created_ns;                 //  8
 //     u64 last_login_ns;              //  8
@@ -1186,7 +2019,14 @@ namespace
 {
 
 constexpr u8 kAuthSnapshotMagic[4] = {'D', 'A', 'U', 'T'};
-constexpr u32 kAuthSnapshotFormatVersion = 1;
+// v2 seals kAccountFlag* in record byte +34. A v1 store (byte +34 reserved
+// zero) predates the sealed one-time state and has no "password changed
+// since install" marker, so loading it flags EVERY admin with a password
+// MustChange: one forced change (for `admin`, a fresh one-time password on
+// AuthInit) is the safe default, since any of them may still hold an
+// earlier build's one-time password as an ordinary password.
+constexpr u32 kAuthSnapshotFormatVersion = 2;
+constexpr u32 kAuthSnapshotFormatVersionV1 = 1;
 constexpr u32 kAuthSubHeaderBytes = 24; // magic(4) + ver(4) + count(4) + rec_size(4) + reserved(8)
 constexpr u32 kAccountSnapshotRecordBytes = 148;
 constexpr u32 kAuthMaxPayloadBytes = kAuthSubHeaderBytes + kAuthMaxAccounts * kAccountSnapshotRecordBytes;
@@ -1194,6 +2034,9 @@ constexpr u32 kAuthMaxPayloadBytes = kAuthSubHeaderBytes + kAuthMaxAccounts * kA
 static_assert(kAuthNameMax == 32, "AccountSnapshotRecord layout assumes name=32");
 static_assert(sizeof(duetos::security::PasswordHashRecordV2) == 72,
               "AccountSnapshotRecord layout assumes V2 record=72");
+// Every sealed save must fit AUTH.DUE's payload, or SealStoreEncode refuses it.
+static_assert(kAuthMaxPayloadBytes <= duetos::security::seal::kStoreMaxPayloadBytes,
+              "the account table outgrows the sealed AUTH.DUE payload");
 static_assert(kAuthMaxPayloadBytes + duetos::security::kPersistenceHeaderBytes +
                       duetos::security::kPersistenceMacBytes <=
                   kAuthPersistedEnvelopeCap,
@@ -1248,7 +2091,8 @@ bool EncodeAccount(const Account& a, u8 out[kAccountSnapshotRecordBytes])
     }
     out[kAuthNameMax + 0] = static_cast<u8>(a.role);
     out[kAuthNameMax + 1] = a.has_password ? 1u : 0u;
-    // [+2..+3] reserved (already zero).
+    out[kAuthNameMax + 2] = a.flags;
+    // [+3] reserved (already zero).
     u32 off = kAuthNameMax + 4;
     // PasswordHashRecordV2: version(4) + algorithm(4) + salt(16) + hash(32) + params(16) = 72.
     StoreU32LE(out + off, a.record.version);
@@ -1298,7 +2142,7 @@ bool EncodeAccount(const Account& a, u8 out[kAccountSnapshotRecordBytes])
     return off == kAccountSnapshotRecordBytes;
 }
 
-bool DecodeAccount(const u8 in[kAccountSnapshotRecordBytes], Account& a)
+bool DecodeAccount(const u8 in[kAccountSnapshotRecordBytes], Account& a, u32 format_version)
 {
     a = Account{};
     a.in_use = true;
@@ -1323,6 +2167,23 @@ bool DecodeAccount(const u8 in[kAccountSnapshotRecordBytes], Account& a)
         return false;
     }
     a.has_password = (raw_has_pw != 0u);
+    const u8 raw_flags = in[kAuthNameMax + 2];
+    if (format_version == kAuthSnapshotFormatVersionV1)
+    {
+        if (raw_flags != 0u)
+        {
+            return false; // reserved in v1
+        }
+        a.flags = (a.role == AuthRole::Admin && a.has_password) ? kAccountFlagMustChange : 0u;
+    }
+    else
+    {
+        if ((raw_flags & static_cast<u8>(~kAccountFlagsKnown)) != 0u)
+        {
+            return false; // unknown flag bits: fail closed
+        }
+        a.flags = raw_flags;
+    }
     u32 off = kAuthNameMax + 4;
     a.record.version = LoadU32LE(in + off);
     off += 4;
@@ -1463,18 +2324,87 @@ u32 AuthSnapshotEncodedSize()
     return duetos::security::PersistenceEncodedSize(1, payload);
 }
 
-bool AuthExportSnapshot(const char* password, const AuthSnapshotParams& params, u8* out, u32 out_capacity, u32* out_len)
+namespace
 {
-    if (password == nullptr || out == nullptr)
+
+// Encode the account table into `plain` (kAuthMaxPayloadBytes). Caller holds
+// g_auth_lock, so the table the caller checked is the table encoded.
+bool EncodeSnapshotPlainLocked(u8* plain, u32* payload_out)
+{
+    const u32 n = CountActiveAccountsLocked();
+    if (n == 0)
     {
         return false;
     }
+    const u32 payload_bytes = ComputePayloadBytes(n);
+    if (payload_bytes > kAuthMaxPayloadBytes || payload_bytes > 0xFFFFu)
+    {
+        return false;
+    }
+
+    u32 off = 0;
+    for (u32 i = 0; i < 4; ++i)
+    {
+        plain[off++] = kAuthSnapshotMagic[i];
+    }
+    StoreU32LE(plain + off, kAuthSnapshotFormatVersion);
+    off += 4;
+    StoreU32LE(plain + off, n);
+    off += 4;
+    StoreU32LE(plain + off, kAccountSnapshotRecordBytes);
+    off += 4;
+    StoreU32LE(plain + off, 0);
+    off += 4;
+    StoreU32LE(plain + off, 0);
+    off += 4;
+
+    bool encode_ok = true;
+    for (u32 i = 0; i < kAuthMaxAccounts; ++i)
+    {
+        if (!g_accounts[i].in_use)
+        {
+            continue;
+        }
+        if (!EncodeAccount(g_accounts[i], plain + off))
+        {
+            encode_ok = false;
+            break;
+        }
+        off += kAccountSnapshotRecordBytes;
+    }
+    KASSERT(encode_ok && off == payload_bytes, "auth/persist", "payload encoder size drift");
+    *payload_out = payload_bytes;
+    return true;
+}
+
+// Defined after AuthImportSnapshot.
+bool ImportPlainPayload(const u8* plain, u32 record_size);
+
+// Seal an encoded payload (Argon2id; never under g_auth_lock).
+bool SealSnapshotPlain(const u8* plain, u32 payload_bytes, const char* password, const AuthSnapshotParams& params,
+                       u8* out, u32 out_capacity, u32* out_len)
+{
     const usize raw_pw_len = StrLen(password);
     if (raw_pw_len == 0 || raw_pw_len > static_cast<usize>(~u32{0}))
     {
         return false;
     }
-    const u32 pw_len = static_cast<u32>(raw_pw_len);
+    duetos::security::PersistenceParams pp{};
+    pp.memory_kib = params.memory_kib;
+    pp.time_cost = params.time_cost;
+    pp.parallelism = params.parallelism;
+    return duetos::security::PersistenceEncode(plain, 1, payload_bytes, password, static_cast<u32>(raw_pw_len), pp, out,
+                                               out_capacity, out_len);
+}
+
+} // namespace
+
+bool AuthExportSnapshot(const char* password, const AuthSnapshotParams& params, u8* out, u32 out_capacity, u32* out_len)
+{
+    if (password == nullptr || out == nullptr || password[0] == '\0')
+    {
+        return false;
+    }
 
     // Heap-allocate plaintext staging buffer outside g_auth_lock so stack
     // frames stay well below 2 KiB and Argon2id scratch never crowds the stack.
@@ -1485,60 +2415,15 @@ bool AuthExportSnapshot(const char* password, const AuthSnapshotParams& params, 
     }
     ScopedZeroFree plain_guard{plain, kAuthMaxPayloadBytes};
 
-    u32 n = 0;
     u32 payload_bytes = 0;
-    u32 off = 0;
-    bool encode_ok = true;
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);
-        n = CountActiveAccountsLocked();
-        if (n == 0)
+        if (!EncodeSnapshotPlainLocked(plain, &payload_bytes))
         {
             return false;
-        }
-        payload_bytes = ComputePayloadBytes(n);
-        if (payload_bytes > kAuthMaxPayloadBytes || payload_bytes > 0xFFFFu)
-        {
-            return false;
-        }
-
-        for (u32 i = 0; i < 4; ++i)
-        {
-            plain[off++] = kAuthSnapshotMagic[i];
-        }
-        StoreU32LE(plain + off, kAuthSnapshotFormatVersion);
-        off += 4;
-        StoreU32LE(plain + off, n);
-        off += 4;
-        StoreU32LE(plain + off, kAccountSnapshotRecordBytes);
-        off += 4;
-        StoreU32LE(plain + off, 0);
-        off += 4;
-        StoreU32LE(plain + off, 0);
-        off += 4;
-
-        for (u32 i = 0; i < kAuthMaxAccounts; ++i)
-        {
-            if (!g_accounts[i].in_use)
-            {
-                continue;
-            }
-            if (!EncodeAccount(g_accounts[i], plain + off))
-            {
-                encode_ok = false;
-                break;
-            }
-            off += kAccountSnapshotRecordBytes;
         }
     }
-    KASSERT(encode_ok && off == payload_bytes, "auth/persist", "payload encoder size drift");
-
-    duetos::security::PersistenceParams pp{};
-    pp.memory_kib = params.memory_kib;
-    pp.time_cost = params.time_cost;
-    pp.parallelism = params.parallelism;
-    return duetos::security::PersistenceEncode(plain, 1, payload_bytes, password, pw_len, pp, out, out_capacity,
-                                               out_len);
+    return SealSnapshotPlain(plain, payload_bytes, password, params, out, out_capacity, out_len);
 }
 
 bool AuthImportSnapshot(const char* password, const u8* in, u32 in_len)
@@ -1574,6 +2459,17 @@ bool AuthImportSnapshot(const char* password, const u8* in, u32 in_len)
     {
         return false;
     }
+    return ImportPlainPayload(plain, record_size);
+}
+
+namespace
+{
+
+// Validate a decrypted account payload and, only if every record decodes,
+// replace the live table with it (the session ends). Shared by the
+// public-key envelope and the sealed store.
+bool ImportPlainPayload(const u8* plain, u32 record_size)
+{
     if (record_size < kAuthSubHeaderBytes || record_size > kAuthMaxPayloadBytes)
     {
         return false;
@@ -1587,7 +2483,7 @@ bool AuthImportSnapshot(const char* password, const u8* in, u32 in_len)
         }
     }
     const u32 ver = LoadU32LE(plain + 4);
-    if (ver != kAuthSnapshotFormatVersion)
+    if (ver != kAuthSnapshotFormatVersion && ver != kAuthSnapshotFormatVersionV1)
     {
         return false;
     }
@@ -1619,7 +2515,7 @@ bool AuthImportSnapshot(const char* password, const u8* in, u32 in_len)
     u32 off = kAuthSubHeaderBytes;
     for (u32 i = 0; i < account_count; ++i)
     {
-        if (!DecodeAccount(plain + off, scratch[i]))
+        if (!DecodeAccount(plain + off, scratch[i], ver))
         {
             return false;
         }
@@ -1654,9 +2550,12 @@ bool AuthImportSnapshot(const char* password, const u8* in, u32 in_len)
             }
         }
         SecureZero(&g_session, sizeof(Session));
+        SessionChangedLocked();
     }
     return true;
 }
+
+} // namespace
 
 void AuthSetPersistenceBackend(const AuthPersistenceBackend* backend)
 {
@@ -1673,9 +2572,91 @@ void AuthSetPersistenceBackend(const AuthPersistenceBackend* backend)
 
 bool AuthSavePersisted()
 {
-    AuthPersistMutexGuard persist_guard;
+    return SavePersistedImpl(false);
+}
 
-    const u32 needed = AuthSnapshotEncodedSize();
+namespace
+{
+
+// `replace_unreadable`: the admin recovery path. Writes over a blocked
+// (unreadable) store and lifts the block only once the write succeeded,
+// all under the persist mutex so no other save interleaves.
+bool SavePersistedImpl(bool replace_unreadable, const ReplaceAuthority* authority)
+{
+    AuthPersistMutexGuard persist_guard;
+    return SavePersistedHeld(replace_unreadable, authority);
+}
+
+// SavePersistedImpl's body; the caller holds g_auth_persist_mutex.
+bool SavePersistedHeld(bool replace_unreadable, const ReplaceAuthority* authority)
+{
+    // Allocations first: nothing may allocate under g_auth_lock.
+    u8* plain = static_cast<u8*>(duetos::mm::KMalloc(kAuthMaxPayloadBytes));
+    if (plain == nullptr)
+    {
+        return false;
+    }
+    ScopedZeroFree plain_guard{plain, kAuthMaxPayloadBytes};
+    // Heap-allocate the envelope buffer outside g_auth_lock so Argon2id's
+    // scratch chain never crowds the kernel task stack.
+    u8* envelope = static_cast<u8*>(duetos::mm::KMalloc(kAuthPersistedEnvelopeCap));
+    if (envelope == nullptr)
+    {
+        return false;
+    }
+    ScopedZeroFree env_guard{envelope, kAuthPersistedEnvelopeCap};
+
+    u32 payload_bytes = 0;
+    SealedMode sealed_mode = SealedMode::None;
+    AuthSealedStore sealed{};
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        if (g_persist_blocked && !replace_unreadable)
+        {
+            return false; // keep the unreadable store as it is
+        }
+        // Replacement: the deciding check, made under the persist mutex so no
+        // other save interleaves between it and the write, and under the same
+        // g_auth_lock hold as the account-table snapshot, so the table
+        // written is exactly the table present when the admin's authority
+        // was confirmed (no account change slips in between).
+        if (authority != nullptr && !g_persist_blocked)
+        {
+            *authority->refusal = AuthReplaceResult::NotBlocked;
+            return false;
+        }
+        if (authority != nullptr &&
+            (!g_session.active || g_session.role != AuthRole::Admin || g_session.channel != authority->channel ||
+             !StrEqual(g_session.name, authority->admin_name)))
+        {
+            *authority->refusal = AuthReplaceResult::SessionChanged;
+            return false;
+        }
+        if (g_sealed_mode == SealedMode::Unavailable)
+        {
+            return false; // a locked sealed store: never write anywhere else
+        }
+        sealed_mode = g_sealed_mode;
+        sealed = g_sealed_store;
+        if (!EncodeSnapshotPlainLocked(plain, &payload_bytes))
+        {
+            return false;
+        }
+    }
+
+    if (sealed_mode == SealedMode::Attached)
+    {
+        // The durable sealed store is the only target once attached.
+        const bool sealed_ok = sealed.save != nullptr && sealed.save(sealed.ctx, plain, payload_bytes);
+        if (sealed_ok && replace_unreadable)
+        {
+            duetos::sync::SpinLockGuard guard(g_auth_lock);
+            g_persist_blocked = false;
+        }
+        return sealed_ok;
+    }
+
+    const u32 needed = duetos::security::PersistenceEncodedSize(1, payload_bytes);
     if (needed == 0 || needed > kAuthPersistedEnvelopeCap)
     {
         return false;
@@ -1686,21 +2667,12 @@ bool AuthSavePersisted()
     SnapshotBackend(&has_custom, &backend);
     const char* seal_key = ResolveSealKey(has_custom, backend);
 
-    // Heap-allocate the envelope buffer outside g_auth_lock so Argon2id's
-    // scratch chain never crowds the kernel task stack.
-    u8* envelope = static_cast<u8*>(duetos::mm::KMalloc(kAuthPersistedEnvelopeCap));
-    if (envelope == nullptr)
-    {
-        return false;
-    }
-    ScopedZeroFree env_guard{envelope, kAuthPersistedEnvelopeCap};
-
     AuthSnapshotParams params{};
     params.memory_kib = 16;
     params.time_cost = 1;
     params.parallelism = 1;
     u32 written = 0;
-    bool ok = AuthExportSnapshot(seal_key, params, envelope, kAuthPersistedEnvelopeCap, &written);
+    bool ok = SealSnapshotPlain(plain, payload_bytes, seal_key, params, envelope, kAuthPersistedEnvelopeCap, &written);
     if (ok && written > 0 && written <= kAuthPersistedEnvelopeCap)
     {
         if (has_custom)
@@ -1716,17 +2688,57 @@ bool AuthSavePersisted()
     {
         ok = false;
     }
+    if (ok && replace_unreadable)
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        g_persist_blocked = false;
+    }
     return ok;
 }
+
+} // namespace
 
 bool AuthSyncPersisted()
 {
     return AuthSavePersisted();
 }
 
-bool AuthLoadPersisted()
+namespace
+{
+
+PersistLoad LoadPersistedImpl()
 {
     AuthPersistMutexGuard persist_guard;
+
+    SealedMode sealed_mode = SealedMode::None;
+    AuthSealedStore sealed{};
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        sealed_mode = g_sealed_mode;
+        sealed = g_sealed_store;
+    }
+    if (sealed_mode == SealedMode::Unavailable)
+    {
+        return PersistLoad::Unreadable; // locked: never read the public-key store instead
+    }
+    if (sealed_mode == SealedMode::Attached)
+    {
+        u8* plain = static_cast<u8*>(duetos::mm::KMalloc(kAuthMaxPayloadBytes));
+        if (plain == nullptr)
+        {
+            return PersistLoad::Unreadable;
+        }
+        ScopedZeroFree plain_guard{plain, kAuthMaxPayloadBytes};
+        u32 len = 0;
+        const AuthSealedLoad r = (sealed.load != nullptr) ? sealed.load(sealed.ctx, plain, kAuthMaxPayloadBytes, &len)
+                                                          : AuthSealedLoad::IoError;
+        if (r == AuthSealedLoad::NoStore)
+        {
+            return PersistLoad::NoStore;
+        }
+        return (r == AuthSealedLoad::Ok && ImportPlainPayload(plain, len)) ? PersistLoad::Restored
+                                                                           : PersistLoad::Unreadable;
+    }
 
     bool has_custom = false;
     AuthPersistenceBackend backend{};
@@ -1736,27 +2748,199 @@ bool AuthLoadPersisted()
     u8* envelope = static_cast<u8*>(duetos::mm::KMalloc(kAuthPersistedEnvelopeCap));
     if (envelope == nullptr)
     {
-        return false;
+        return PersistLoad::Unreadable; // could not look: never overwrite blindly
     }
     ScopedZeroFree env_guard{envelope, kAuthPersistedEnvelopeCap};
 
     u32 read_len = 0;
-    bool got = false;
+    AuthStoreRead read = AuthStoreRead::NotFound;
     if (has_custom)
     {
-        got = (backend.read != nullptr) &&
-              backend.read(kAuthPersistedPath, envelope, kAuthPersistedEnvelopeCap, &read_len, backend.ctx);
+        // GAP: the custom backend's bool read cannot say "exists but unreadable", so false counts as
+        // absent - revisit when a real custom backend (TPM-sealed store) defines a tri-state read.
+        const bool got = (backend.read != nullptr) &&
+                         backend.read(kAuthPersistedPath, envelope, kAuthPersistedEnvelopeCap, &read_len, backend.ctx);
+        read = !got ? AuthStoreRead::NotFound : AuthStoreClassifyNode(true, false, read_len, kAuthPersistedEnvelopeCap);
     }
     else
     {
-        got = DefaultBackendRead(kAuthPersistedPath, envelope, kAuthPersistedEnvelopeCap, &read_len);
+        read = DefaultBackendRead(kAuthPersistedPath, envelope, kAuthPersistedEnvelopeCap, &read_len);
     }
-    if (!got || read_len == 0 || read_len > kAuthPersistedEnvelopeCap)
+    if (read == AuthStoreRead::NotFound)
     {
-        return false;
+        return PersistLoad::NoStore;
     }
-    return AuthImportSnapshot(seal_key, envelope, read_len);
+    if (read == AuthStoreRead::Unreadable)
+    {
+        return PersistLoad::Unreadable;
+    }
+    if (!AuthImportSnapshot(seal_key, envelope, read_len))
+    {
+        return PersistLoad::Unreadable;
+    }
+    if (StrEqual(seal_key, kAuthDefaultBootSealKey))
+    {
+        // Adopted under the public constant: anyone could have written it.
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        g_restored_public_key = true;
+    }
+    return PersistLoad::Restored;
 }
+
+} // namespace
+
+bool AuthLoadPersisted()
+{
+    return LoadPersistedImpl() == PersistLoad::Restored;
+}
+
+bool AuthPersistenceBlocked()
+{
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    return g_persist_blocked;
+}
+
+AuthReplaceResult AuthReplaceUnreadableStore(AuthChannel from, const char* password)
+{
+    char admin_name[kAuthNameMax] = {};
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        if (!g_persist_blocked)
+            return AuthReplaceResult::NotBlocked;
+        if (!g_session.active || g_session.role != AuthRole::Admin)
+            return AuthReplaceResult::NotAdmin;
+        // A network shell never destroys the kept store, whoever is logged in.
+        if (from == AuthChannel::Remote || g_session.channel == AuthChannel::Remote)
+            return AuthReplaceResult::RemoteRefused;
+        // Same rule as the guard prompt (GuardPromptAcceptsChannel): only the
+        // console that owns the admin session may destroy the kept store.
+        if (g_session.channel != from)
+            return AuthReplaceResult::WrongChannel;
+        StrCopy(admin_name, g_session.name, kAuthNameMax);
+    }
+    // Re-authenticate the session's own admin. A wrong password counts
+    // toward that account's lockout like any failed login.
+    if (password == nullptr || !VerifyImpl(admin_name, password, false))
+    {
+        KLOG_WARN("auth", "unreadable auth store NOT replaced: admin password re-entry failed");
+        return AuthReplaceResult::BadPassword;
+    }
+    // The session may have ended, switched user or moved console while the
+    // (slow) password hash ran: SavePersistedImpl re-checks it under the
+    // persist mutex before writing. The block is lifted inside it only after
+    // the write.
+    AuthReplaceResult refusal = AuthReplaceResult::SaveFailed;
+    const ReplaceAuthority authority{admin_name, from, &refusal};
+    if (!SavePersistedImpl(true, &authority))
+    {
+        if (refusal == AuthReplaceResult::SaveFailed)
+            KLOG_WARN("auth", "replacing the unreadable auth store failed; persistence stays blocked");
+        return refusal;
+    }
+    KLOG_WARN("auth", "admin replaced the unreadable auth store with the current accounts");
+    // aux1 = 1: auth store replaced and persistence resumed (tag = admin).
+    duetos::security::EventRingPublishKind(duetos::security::EventKind::PersistenceModeChanged, 0u, 1ULL, 0ULL,
+                                           admin_name);
+    return AuthReplaceResult::Replaced;
+}
+
+AuthSealedAttach AuthAttachSealedStore(const AuthSealedStore& store)
+{
+    AuthSealedAttach result = AuthSealedAttach::Blocked;
+    bool flagged_admins = false;
+    {
+        AuthPersistMutexGuard persist_guard;
+        u8* plain = static_cast<u8*>(duetos::mm::KMalloc(kAuthMaxPayloadBytes));
+        ScopedZeroFree plain_guard{plain, kAuthMaxPayloadBytes};
+        u32 len = 0;
+        AuthSealedLoad load = AuthSealedLoad::IoError;
+        if (plain != nullptr && store.load != nullptr && store.save != nullptr)
+        {
+            load = store.load(store.ctx, plain, kAuthMaxPayloadBytes, &len);
+        }
+        {
+            duetos::sync::SpinLockGuard guard(g_auth_lock);
+            g_sealed_store = store;
+            g_sealed_mode = SealedMode::Attached;
+        }
+        if (load == AuthSealedLoad::Ok && ImportPlainPayload(plain, len))
+        {
+            // A block set by AuthInit protected the public-key store, which
+            // the sealed store supersedes.
+            duetos::sync::SpinLockGuard guard(g_auth_lock);
+            g_persist_blocked = false;
+            result = AuthSealedAttach::Restored;
+        }
+        else if (load == AuthSealedLoad::NoStore)
+        {
+            {
+                duetos::sync::SpinLockGuard guard(g_auth_lock);
+                if (g_restored_public_key)
+                {
+                    // Same rule as the v1 decode: a forgeable source never
+                    // carries an admin password over unchanged.
+                    for (u32 i = 0; i < kAuthMaxAccounts; ++i)
+                    {
+                        Account& a = g_accounts[i];
+                        if (a.in_use && a.role == AuthRole::Admin && a.has_password)
+                        {
+                            a.flags = static_cast<u8>(a.flags | kAccountFlagMustChange);
+                            flagged_admins = true;
+                        }
+                    }
+                }
+                // The block protected the public-key store, which the sealed
+                // store supersedes; this write does not touch it.
+                g_persist_blocked = false;
+            }
+            result = SavePersistedHeld(false, nullptr) ? AuthSealedAttach::Migrated : AuthSealedAttach::MigrationFailed;
+        }
+        if (result != AuthSealedAttach::Restored && result != AuthSealedAttach::Migrated)
+        {
+            duetos::sync::SpinLockGuard guard(g_auth_lock);
+            g_persist_blocked = true; // RAM-only; the store is kept as it is
+        }
+    }
+
+    if (result == AuthSealedAttach::Restored)
+    {
+        // As AuthInit does for a restored store: the seeded one-time password
+        // is void, a passwordless guest is disabled, and an admin still on a
+        // one-time password from an earlier boot gets a fresh one (saved).
+        {
+            duetos::sync::SpinLockGuard guard(g_auth_lock);
+            SecureZero(g_first_boot_pw, sizeof(g_first_boot_pw));
+            g_first_boot_pw_active = false;
+            g_first_boot_admin_gen = 0u;
+        }
+        DisablePasswordlessGuest();
+        RotateAdminIfSelfTestCredential();
+    }
+    if (flagged_admins)
+    {
+        KLOG_WARN("auth", "migrated a public-key auth store into the sealed store: admin passwords must be changed");
+    }
+    return result;
+}
+
+void AuthSealedStoreUnavailable()
+{
+    AuthPersistMutexGuard persist_guard;
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    g_sealed_mode = SealedMode::Unavailable;
+    g_sealed_store = AuthSealedStore{};
+    g_persist_blocked = true;
+}
+
+#if defined(DUETOS_HOST_TEST)
+void AuthSealedResetForTest()
+{
+    AuthPersistMutexGuard persist_guard;
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    g_sealed_mode = SealedMode::None;
+    g_sealed_store = AuthSealedStore{};
+}
+#endif
 
 void AuthClearPersistedForTest()
 {
@@ -1775,6 +2959,14 @@ void AuthClearPersistedForTest()
 
 void AuthPersistSelfTest()
 {
+    char admin_pw[kFirstBootPasswordChars + 8];
+    if (!SelfTestAdminPassword(admin_pw, sizeof(admin_pw)))
+    {
+        // Restored store holding an operator password: nothing to prove
+        // against, and the probe must not disturb the operator's store.
+        duetos::arch::SerialWrite("[auth-persist-selftest] SKIP (restored store, admin credential unknown)\n");
+        return;
+    }
     auto cleanup_default = []()
     {
         AuthSetPersistenceBackend(nullptr);
@@ -1835,7 +3027,25 @@ void AuthPersistSelfTest()
         EmitAuthPersistFail("rotated-pw-rejected");
         return;
     }
-    if (!AuthVerify("admin", "admin"))
+    if (AuthPasswordChangeRequired("admin"))
+    {
+        // Admin was sealed holding an unchanged one-time password: the
+        // reboot must have retired it and issued a fresh one.
+        if (SelfTestVerifyAdmin(admin_pw))
+        {
+            cleanup_default();
+            EmitAuthPersistFail("stale-one-time-password-accepted");
+            return;
+        }
+        (void)AuthUnlockUser("admin");
+        if (!SelfTestAdminPassword(admin_pw, sizeof(admin_pw)))
+        {
+            cleanup_default();
+            EmitAuthPersistFail("one-time-password-reissue");
+            return;
+        }
+    }
+    if (!SelfTestVerifyAdmin(admin_pw))
     {
         cleanup_default();
         EmitAuthPersistFail("admin-reload-verify");
@@ -1890,9 +3100,12 @@ void AuthPersistSelfTest()
         return;
     }
 
-    // Simulated reboot against tampered blob MUST fail closed to clean defaults.
+    // Simulated reboot against tampered blob MUST fail closed to clean
+    // defaults, keep the bad store and save nothing (persistence blocked).
+    duetos::arch::SerialWrite("[auth-persist-selftest] next 'auth store unreadable' WARN is the deliberate tamper\n");
     AuthInit();
-    if (AuthAccountByName("w22cust", &v) || AuthAccountCount() != 2u || !AuthVerify("admin", "admin"))
+    if (!AuthPersistenceBlocked() || AuthSavePersisted() || !SelfTestAdminPassword(admin_pw, sizeof(admin_pw)) ||
+        AuthAccountByName("w22cust", &v) || AuthAccountCount() != 2u || !SelfTestVerifyAdmin(admin_pw))
     {
         cleanup_default();
         EmitAuthPersistFail("tamper-reboot-fallback");
@@ -1903,12 +3116,14 @@ void AuthPersistSelfTest()
     AuthSetPersistenceBackend(nullptr);
     AuthInit();
     (void)AuthUnlockUser("admin");
-    if (AuthAccountByName("w22probe", &v) || !AuthAccountByName("admin", &v) || !AuthAccountByName("guest", &v))
+    if (AuthPersistenceBlocked() || AuthAccountByName("w22probe", &v) || !AuthAccountByName("admin", &v) ||
+        !AuthAccountByName("guest", &v))
     {
         EmitAuthPersistFail("post-restore");
         return;
     }
 
+    SecureZero(admin_pw, sizeof(admin_pw));
     EmitAuthPersistPass("seal-reload-tamper-failclosed");
 }
 
@@ -1917,6 +3132,12 @@ void AuthSnapshotSelfTest()
     // Seed-state has admin/guest already (AuthInit ran). Add a
     // probe slot so we can tell whether import reverted a runtime
     // mutation.
+    char admin_pw[kFirstBootPasswordChars + 8];
+    if (!SelfTestAdminPassword(admin_pw, sizeof(admin_pw)))
+    {
+        duetos::arch::SerialWrite("[auth-snapshot-selftest] SKIP (restored store, admin credential unknown)\n");
+        return;
+    }
     KASSERT(AuthAddUser("snapseed", "snapseed-pw", AuthRole::User), "auth/snapshot",
             "self-test: failed to seed snapseed");
 
@@ -1950,7 +3171,8 @@ void AuthSnapshotSelfTest()
             "self-test: postsnap survived import (mutation not reverted)");
     KASSERT(AuthVerify("snapseed", "snapseed-pw"), "auth/snapshot",
             "self-test: snapseed Argon2id record didn't round-trip through snapshot");
-    KASSERT(AuthVerify("admin", "admin"), "auth/snapshot", "self-test: admin defaults didn't round-trip");
+    KASSERT(SelfTestVerifyAdmin(admin_pw), "auth/snapshot", "self-test: admin record didn't round-trip");
+    SecureZero(admin_pw, sizeof(admin_pw));
 
     // Wrong password rejects.
     KASSERT(!AuthImportSnapshot("wrong-password", envelope, written), "auth/snapshot",
@@ -2069,10 +3291,23 @@ void AuthLazyMigrationSelfTest()
 
 void AuthSelfTest()
 {
-    if (!AuthVerify("admin", "admin"))
+    // Boot self-tests run inside the self-test credential window
+    // (kBootSelfTests builds only); see AuthEndBootSelfTestWindow.
+    // A restored store holding an operator password closes the window
+    // (AuthInit): the positive admin check is then skipped, not failed.
+    char admin_pw[kFirstBootPasswordChars + 8];
+    if (SelfTestAdminPassword(admin_pw, sizeof(admin_pw)))
     {
-        Panic("auth", "self-test: seeded admin/admin rejected");
+        if (!SelfTestVerifyAdmin(admin_pw))
+        {
+            Panic("auth", "self-test: current admin credential rejected");
+        }
     }
+    else
+    {
+        duetos::arch::SerialWrite("[auth-selftest] admin positive check SKIP (restored store, credential unknown)\n");
+    }
+    SecureZero(admin_pw, sizeof(admin_pw));
     if (AuthVerify("admin", "wrong"))
     {
         Panic("auth", "self-test: wrong password for admin accepted");
@@ -2081,23 +3316,22 @@ void AuthSelfTest()
     {
         Panic("auth", "self-test: unknown account accepted");
     }
-    if (!AuthVerify("guest", ""))
+    // Guest is seeded disabled (A-S3): no empty-password login.
+    if (AuthVerify("guest", ""))
     {
-        Panic("auth", "self-test: empty password for guest rejected");
-    }
-    if (AuthVerify("guest", "x"))
-    {
-        Panic("auth", "self-test: non-empty password accepted for empty-password guest");
+        Panic("auth", "self-test: passwordless guest login accepted");
     }
     AccountView v{};
     if (!AuthAccountByName("admin", &v) || !v.has_password)
     {
         Panic("auth", "self-test: admin account view missing has_password");
     }
-    if (!AuthAccountByName("guest", &v) || v.has_password)
+    if (!AuthAccountByName("guest", &v) || !v.has_password)
     {
-        Panic("auth", "self-test: guest account view reports has_password");
+        Panic("auth", "self-test: guest account is not disabled (no password record)");
     }
+    // The guest probe above counted one failure; keep the seed state clean.
+    (void)AuthUnlockUser("guest");
 
     // Lockout state machine: drive a probe account through the
     // threshold, confirm it locks, confirm AuthUnlockUser releases

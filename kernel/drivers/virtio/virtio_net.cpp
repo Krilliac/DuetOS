@@ -7,6 +7,7 @@
 #include "drivers/net/wireless_watch.h"
 #include "drivers/pci/pci.h"
 #include "log/klog.h"
+#include "mm/dma.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 #include "net/stack.h"
@@ -100,7 +101,9 @@ struct NetState
     u8* header_virt;
     mm::PhysAddr tx_buffer_phys;
     u8* tx_buffer_virt;
-    mm::PhysAddr rx_frame_phys[kRxFrames];
+    // All RX buffers in one contiguous run: one entry in the DP-20
+    // per-device range table instead of one per frame.
+    mm::DmaBuffer rx_dma;
     mm::PhysAddr rx_buffer_phys[contract::kRxSlots];
     u8* rx_buffer_virt[contract::kRxSlots];
     u32 rx_posted_mask;
@@ -140,7 +143,7 @@ constinit NetState g_net = {
     .header_virt = nullptr,
     .tx_buffer_phys = mm::kNullFrame,
     .tx_buffer_virt = nullptr,
-    .rx_frame_phys = {},
+    .rx_dma = {},
     .rx_buffer_phys = {},
     .rx_buffer_virt = {},
     .rx_posted_mask = 0,
@@ -213,6 +216,21 @@ bool ReadTransportFingerprint(pci::DeviceAddress address, contract::TransportFin
             const u8 cfg_type = pci::PciConfigRead8(address, static_cast<u8>(cursor + 3));
             if (cap_length < 16)
                 return false;
+            // Only the four structures this driver maps are BAR-resident
+            // receipts. VIRTIO_PCI_CAP_PCI_CFG (type 5) is a config-space
+            // access window whose bar/offset/length are driver-written and
+            // read as zero until then (QEMU exposes it on every modern
+            // function); other cap types are never dereferenced. Requiring a
+            // valid BAR extent for them rejected every QEMU virtio-net.
+            const bool mapped_structure = cfg_type == kVirtioCfgCommon || cfg_type == kVirtioCfgNotify ||
+                                          cfg_type == kVirtioCfgIsr || cfg_type == kVirtioCfgDevice;
+            if (!mapped_structure)
+            {
+                if (next == cursor)
+                    return false;
+                cursor = next;
+                continue;
+            }
             const u8 bir = pci::PciConfigRead8(address, static_cast<u8>(cursor + 4));
             const u32 offset = pci::PciConfigRead32(address, static_cast<u8>(cursor + 8));
             const u32 length = pci::PciConfigRead32(address, static_cast<u8>(cursor + 12));
@@ -348,8 +366,7 @@ void ClearRuntimeFields(NetState& state)
     state.header_virt = nullptr;
     state.tx_buffer_phys = mm::kNullFrame;
     state.tx_buffer_virt = nullptr;
-    for (u32 i = 0; i < kRxFrames; ++i)
-        state.rx_frame_phys[i] = mm::kNullFrame;
+    state.rx_dma = {};
     for (u32 i = 0; i < contract::kRxSlots; ++i)
     {
         state.rx_buffer_phys[i] = mm::kNullFrame;
@@ -417,65 +434,56 @@ bool PrepareDevice(NetState& state)
     return true;
 }
 
-void FreeQueueFrames(VirtioQueue& queue)
-{
-    if (queue.desc_phys != mm::kNullFrame)
-        mm::FreeFrame(queue.desc_phys);
-    if (queue.avail_phys != mm::kNullFrame)
-        mm::FreeFrame(queue.avail_phys);
-    if (queue.used_phys != mm::kNullFrame)
-        mm::FreeFrame(queue.used_phys);
-    queue = {};
-}
-
+// Every device-visible page is released through its allocator: queue rings by
+// VirtioQueueTeardown, header/TX pages by VirtioDmaFreePage, the RX run by
+// FreeDmaCoherent. Each unmaps from the DP-20 domain first and leaks the
+// memory if the unmap fails, so the device can never reach reused frames.
 void FreeDmaStorage(NetState& state)
 {
     KASSERT(!state.dma_published, "drivers/virtio/net", "free while device can DMA");
     if (!state.dma_armed)
         return;
 
-    FreeQueueFrames(state.txq);
-    FreeQueueFrames(state.rxq);
-    if (state.header_phys != mm::kNullFrame)
-        mm::FreeFrame(state.header_phys);
-    if (state.tx_buffer_phys != mm::kNullFrame)
-        mm::FreeFrame(state.tx_buffer_phys);
-    for (u32 i = 0; i < kRxFrames; ++i)
-    {
-        if (state.rx_frame_phys[i] != mm::kNullFrame)
-            mm::FreeFrame(state.rx_frame_phys[i]);
-    }
+    VirtioQueueTeardown(&state.txq);
+    VirtioQueueTeardown(&state.rxq);
+    VirtioDmaFreePage(&state.layout, state.header_phys);
+    VirtioDmaFreePage(&state.layout, state.tx_buffer_phys);
+    mm::FreeDmaCoherent(state.rx_dma);
+    state.header_phys = mm::kNullFrame;
+    state.header_virt = nullptr;
+    state.tx_buffer_phys = mm::kNullFrame;
+    state.tx_buffer_virt = nullptr;
+    state.rx_dma = {};
     state.dma_armed = false;
 }
 
+// Header page, TX staging page and the contiguous RX run, all mapped in the
+// function's DMA domain (attached by VirtioPciProbe) when it has one.
 bool AllocatePacketBuffers(NetState& state)
 {
-    auto header = mm::AllocateFrame();
-    if (!header)
+    void* header_virt = nullptr;
+    if (!VirtioDmaAllocPage(&state.layout, &state.header_phys, &header_virt))
         return false;
-    state.header_phys = header.value();
-    state.header_virt = static_cast<u8*>(mm::PhysToVirt(state.header_phys));
+    state.header_virt = static_cast<u8*>(header_virt);
     *reinterpret_cast<contract::NetHeader*>(state.header_virt) = {};
 
-    auto tx = mm::AllocateFrame();
-    if (!tx)
+    void* tx_virt = nullptr;
+    if (!VirtioDmaAllocPage(&state.layout, &state.tx_buffer_phys, &tx_virt))
         return false;
-    state.tx_buffer_phys = tx.value();
-    state.tx_buffer_virt = static_cast<u8*>(mm::PhysToVirt(state.tx_buffer_phys));
+    state.tx_buffer_virt = static_cast<u8*>(tx_virt);
 
-    for (u32 frame = 0; frame < kRxFrames; ++frame)
+    constexpr u64 kRxBytes = u64(kRxFrames) * mm::kPageSize;
+    auto rx = state.layout.dma_device != nullptr
+                  ? mm::AllocDmaCoherent(*state.layout.dma_device, kRxBytes, mm::Zone::Normal)
+                  : mm::AllocDmaCoherent(kRxBytes, mm::Zone::Normal);
+    if (!rx)
+        return false;
+    state.rx_dma = rx.value();
+    u8* const base = static_cast<u8*>(state.rx_dma.virt);
+    for (u32 slot = 0; slot < contract::kRxSlots; ++slot)
     {
-        auto allocated = mm::AllocateFrame();
-        if (!allocated)
-            return false;
-        state.rx_frame_phys[frame] = allocated.value();
-        u8* const base = static_cast<u8*>(mm::PhysToVirt(allocated.value()));
-        for (u32 offset = 0; offset < kRxBuffersPerFrame; ++offset)
-        {
-            const u32 slot = frame * kRxBuffersPerFrame + offset;
-            state.rx_buffer_phys[slot] = allocated.value() + offset * contract::kRxBufferBytes;
-            state.rx_buffer_virt[slot] = base + offset * contract::kRxBufferBytes;
-        }
+        state.rx_buffer_phys[slot] = state.rx_dma.phys + u64(slot) * contract::kRxBufferBytes;
+        state.rx_buffer_virt[slot] = base + u64(slot) * contract::kRxBufferBytes;
     }
     return true;
 }
@@ -532,7 +540,12 @@ bool ReadActivation(NetState& state, u64 negotiated_features, VirtioNetActivatio
     const bool read_status = (negotiated_features & kNetFeatureStatus) != 0;
     if (read_mac || read_status)
     {
-        if (state.layout.device_cfg == nullptr)
+        // virtio_net_config: mac[6] at 0, u16 status at 6. A config window
+        // shorter than a negotiated field fails activation (no read past it).
+        if (state.layout.device_cfg == nullptr ||
+            (read_mac && !VirtioDeviceCfgCovers(state.layout.device_cfg_length, 0u, 6u)) ||
+            (read_status && !VirtioDeviceCfgCovers(state.layout.device_cfg_length, static_cast<u32>(kNetStatusOffset),
+                                                   static_cast<u32>(sizeof(u16)))))
             return false;
         bool stable = false;
         for (u32 attempt = 0; attempt < 8 && !stable; ++attempt)
@@ -782,17 +795,27 @@ bool RetireUnstartedWorker(NetState& state, u64 generation)
            driver_lifetime::DriverWorkerLeaseAcknowledge(&state.rx_worker, generation);
 }
 
+// MSI-X messages are bus-master writes, so the vector goes back to the pool
+// only once BME is off (or the function is gone). If BME could not be
+// verified off, the vector stays allocated with its handler (which only bumps
+// a counter and wakes rx_wait) so a late message can never reach a new owner.
+void ReleaseIrqVector(NetState& state, bool device_cannot_signal)
+{
+    if (state.irq_vector == 0)
+        return;
+    if (device_cannot_signal)
+        arch::IrqFreeVector(state.irq_vector);
+    else
+        KLOG_WARN_V("drivers/virtio/net", "BME not verified off; quarantining MSI-X vector", state.irq_vector);
+    state.irq_vector = 0;
+}
+
 contract::TeardownProof StopHardwareAndDisarm(NetState& state, bool joins_complete, bool stack_unbound)
 {
     contract::TeardownProof proof{};
     proof.worker_joined = joins_complete;
     proof.operations_drained = driver_lifetime::DriverOperationGatePinCount(&state.operations) == 0;
     proof.stack_unbound = stack_unbound;
-    if (state.irq_vector != 0)
-    {
-        arch::IrqInstall(state.irq_vector, nullptr);
-        state.irq_vector = 0;
-    }
     // Clear BME before the device reset, then require both independent
     // read-back proofs before releasing DMA. If the device physically
     // vanished (PCI vendor/device == 0xFFFF/0xFFFFFFFF), it cannot DMA.
@@ -800,13 +823,15 @@ contract::TeardownProof StopHardwareAndDisarm(NetState& state, bool joins_comple
     {
         proof.bus_master_disabled = true;
         proof.device_reset = true;
-        state.dma_published = false;
-        return proof;
     }
-    proof.bus_master_disabled = SetBusMaster(state, false);
-    proof.device_reset = ResetDevice(state);
+    else
+    {
+        proof.bus_master_disabled = SetBusMaster(state, false);
+        proof.device_reset = ResetDevice(state);
+    }
     if (proof.device_reset && proof.bus_master_disabled)
         state.dma_published = false;
+    ReleaseIrqVector(state, proof.bus_master_disabled);
     return proof;
 }
 
@@ -866,6 +891,25 @@ bool QuiesceStartedContext(NetState& state)
     return true;
 }
 
+// Forget the staged transport and release its DP-20 DMA identity. Callers have
+// proven no queue memory is armed (FreeDmaStorage ran, or nothing was ever
+// allocated). DmaDeviceDetach waits for IOTLB flushes, so it runs after the
+// lifecycle lock is dropped (process context).
+void DropStagedTransport(NetState& state)
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(state.lifecycle_lock);
+    mm::DmaDevice* const dma_device = state.layout.dma_device;
+    state.transport_staged = false;
+    state.layout = {};
+    state.transport_fingerprint = {};
+    state.pci_command_safe = 0;
+    state.s3_suspended = false;
+    state.phase = LifecyclePhase::Idle;
+    sync::SpinLockRelease(state.lifecycle_lock, flags);
+    if (dma_device != nullptr)
+        mm::DmaDeviceDetach(dma_device);
+}
+
 } // namespace
 
 bool VirtioNetProbe(const VirtioPciLayout& layout)
@@ -914,7 +958,13 @@ bool VirtioNetProbe(const VirtioPciLayout& layout)
     }
     if (!ResetDevice(g_net) || !SetBusMaster(g_net, false))
     {
-        SetPhase(g_net, LifecyclePhase::Quarantined);
+        // Returning false makes the fabric park its copy of the layout, which
+        // detaches the DMA identity: drop this copy's pointer so no later
+        // path detaches (or allocates through) a released registry slot.
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_net.lifecycle_lock);
+        g_net.layout.dma_device = nullptr;
+        g_net.phase = LifecyclePhase::Quarantined;
+        sync::SpinLockRelease(g_net.lifecycle_lock, flags);
         KLOG_ERROR("drivers/virtio/net", "staged transport did not reach reset+BME-off state");
         return false;
     }
@@ -946,13 +996,7 @@ bool VirtioNetRestart(pci::DeviceAddress expected_address, u32 iface_index, Virt
         static_cast<u32>(kVirtioVendorId) | (static_cast<u32>(VirtioModernDeviceId(VirtioClass::kNetwork)) << 16);
     if (vendor_device != expected_vendor_device || (class_revision >> 24) != 0x02)
     {
-        const sync::IrqFlags flags = sync::SpinLockAcquire(g_net.lifecycle_lock);
-        g_net.transport_staged = false;
-        g_net.layout = {};
-        g_net.transport_fingerprint = {};
-        g_net.pci_command_safe = 0;
-        g_net.phase = LifecyclePhase::Idle;
-        sync::SpinLockRelease(g_net.lifecycle_lock, flags);
+        DropStagedTransport(g_net);
         KLOG_ERROR("drivers/virtio/net", "staged BDF identity disappeared");
         return false;
     }
@@ -970,13 +1014,7 @@ bool VirtioNetRestart(pci::DeviceAddress expected_address, u32 iface_index, Virt
     if (!ReadTransportFingerprint(expected_address, &current_fingerprint) ||
         !contract::SameTransport(g_net.transport_fingerprint, current_fingerprint))
     {
-        const sync::IrqFlags flags = sync::SpinLockAcquire(g_net.lifecycle_lock);
-        g_net.transport_staged = false;
-        g_net.layout = {};
-        g_net.transport_fingerprint = {};
-        g_net.pci_command_safe = 0;
-        g_net.phase = LifecyclePhase::Idle;
-        sync::SpinLockRelease(g_net.lifecycle_lock, flags);
+        DropStagedTransport(g_net);
         KLOG_ERROR("drivers/virtio/net", "staged capability/BAR fingerprint changed");
         return false;
     }
@@ -1153,16 +1191,9 @@ bool VirtioNetDetach(pci::DeviceAddress addr)
     MarkDeviceFaulted(g_net);
     (void)driver_lifetime::DriverOperationGateClose(&g_net.operations);
     const bool quiesced = VirtioNetQuiesce();
+    // A failed quiesce retains the DMA storage, so the domain stays too.
     if (quiesced)
-    {
-        const sync::IrqFlags flags = sync::SpinLockAcquire(g_net.lifecycle_lock);
-        g_net.transport_staged = false;
-        g_net.layout = {};
-        g_net.transport_fingerprint = {};
-        g_net.pci_command_safe = 0;
-        g_net.s3_suspended = false;
-        sync::SpinLockRelease(g_net.lifecycle_lock, flags);
-    }
+        DropStagedTransport(g_net);
     return quiesced;
 }
 
@@ -1214,6 +1245,12 @@ void VirtioNetSuspendResume()
     {
         g_net.rx_posted_mask = 0u;
         g_net.dma_published = true;
+        // The reset dropped the RX queue's MSI-X route; restore it before
+        // DRIVER_OK (the device latches it then). A refused route leaves RX on
+        // the worker's timed poll (it already wakes every kRxPollSleepTicks).
+        if (g_net.irq_vector != 0u && !VirtioQueueMsixVectorSet(&g_net.layout, &g_net.rxq, /*msix_entry=*/0u))
+            KLOG_WARN_V("drivers/virtio/net", "resume: RX MSI-X route refused; polling, vector",
+                        static_cast<u64>(g_net.irq_vector));
         if (SetBusMaster(g_net, true))
         {
             VirtioMarkDriverOk(&g_net.layout);

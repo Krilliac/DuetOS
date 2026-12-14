@@ -1,0 +1,87 @@
+# Running Third-Party Software
+
+> **Audience:** Mixed -- users trying a program, contributors choosing the next runtime gap
+>
+> **Execution context:** Both (kernel loaders + userland DLLs / guest libc)
+>
+> **Maturity:** active -- static Linux ELFs and MSVC PEs run; dynamic Linux, C++ runtime, installers, .NET and GPU compute are planned
+
+## Overview
+
+DuetOS runs foreign binaries through two **facades** over one kernel. Neither
+subsystem drives the OS; both translate an ABI and issue cap-gated native
+syscalls ([Subsystem Isolation](../kernel/Subsystem-Isolation.md)). This page
+says what works today, how to try it, and what each larger runtime (Python,
+compilers, .NET, GPU compute) still needs. The work items live in the
+[Roadmap](../reference/Roadmap.md#third-party-runtimes--approved-plan-2026-12-12).
+
+## When to Read
+
+Read this before porting a program or when asking "will X run?".
+
+## Windows PE (Win32 subsystem)
+
+- The PE is mapped, relocated, and its IAT bound to preloaded DuetOS userland
+  DLLs under `userland/libs/`; `int 0x80` enters the kernel
+  ([Win32 PE Subsystem](../subsystems/Win32-PE-Subsystem.md),
+  [PE Loader](../subsystems/PE-Loader.md)).
+- A real 80 KB MSVC binary (`windows-kill.exe`, 52 imports, SEH + TLS) runs on
+  every boot. An import the loader cannot resolve is bound to a miss-logger
+  that names the function when called (`[win32-miss]`), so a failing app tells
+  you which export to add.
+- Per-export status (REAL / STUB / MISSING) is in
+  [Win32 Surface Status](../reference/Win32-Surface-Status.md).
+- Test hook: the `peexec=<FATPATH>` kernel command-line option runs a PE from
+  the FAT volume at boot (`kernel/core/boot_bringup.cpp`).
+
+What PE programs need beyond today:
+
+| Need | Gap | Roadmap item |
+|------|-----|--------------|
+| C++ programs using exceptions, locale, iostreams | `msvcp140` is now real for throw helpers, C threads, `exception_ptr` and narrow iostreams; locale facets and `notify_all_at_thread_exit` are still stubs and `std::system_error` is thrown as `runtime_error` (see [Win32 Surface Status](../reference/Win32-Surface-Status.md)) | Real `msvcp140` |
+| Installers (`.msi`), registry-heavy apps | 32-slot registry pool, no `msi.dll` ([Win32 Registry](../subsystems/Win32-Registry.md)) | Registry growth + `msi.dll` |
+| .NET / managed executables | Needs a hosted CLR; deferred | .NET through the Win32 path |
+| D3D / GPU apps | Rendering is CPU-side | GPU compute (Roadmap) |
+
+## Linux ELF (Linux subsystem)
+
+- `SpawnElfLinux` loads the ELF; Linux syscalls are translated to native ones
+  (~360 handled, [Linux ABI](../subsystems/Linux-ABI.md)). Static binaries are
+  the validated default and run in the per-boot self-tests (`synfull` and
+  friends).
+- Dynamic binaries: the kernel honours `PT_INTERP` and maps the interpreter,
+  searching the exact path and then fixed fallbacks
+  (`/lib64/ld-musl-x86_64.so.1`, `/usr/lib/ld-musl-x86_64.so.1`, four glibc
+  `ld-linux-x86-64.so.2` locations) in `kernel/proc/spawn.cpp`. **No
+  loader, libc or `/usr` tree ships in the OS image**; a missing
+  interpreter fails the spawn.
+- To try any ELF (static or dynamic), use `tools/test/run-elf.sh <host-elf>`:
+  it stages the binary, the interpreter and the `ldd` closure onto the FAT32
+  image at their exact guest paths and boots QEMU with `elfexec=`.
+- File routing: opens are process-root aware and dispatch across the visible
+  mounts via `fs::VfsMapPathForProcess` (`kernel/subsystems/linux/syscall_file.cpp`);
+  FAT32 volume 0 is only the last fallback. What is missing is an image-built
+  `/usr` volume and its mount-table entry.
+
+What Linux programs need beyond today:
+
+| Program | Needs | Roadmap item |
+|---------|-------|--------------|
+| Dynamic C programs, CPython | Shipped musl loader + libc, `/usr` layout and mount entry | Linux dynamic runtime |
+| gcc / clang, make | The above plus fork/exec/pipe/mmap endurance | Native compilers on DuetOS |
+| PyTorch | Python plus a real GPU compute path (Vulkan backend) | GPU compute |
+| CUDA software | Not possible: needs NVIDIA's proprietary kernel driver | Out of scope |
+
+## Capability surface
+
+Both facades obey the same gates: writes need `kCapFsWrite`, console output
+`kCapSerialConsole`, thread creation `kCapSpawnThread`. A third-party binary
+never gets more than a native process with the same caps
+([Capabilities](../security/Capabilities.md)).
+
+## Related Pages
+
+- [Roadmap](../reference/Roadmap.md) -- the ordered plan
+- [Win32 PE Subsystem](../subsystems/Win32-PE-Subsystem.md)
+- [Linux ABI](../subsystems/Linux-ABI.md)
+- [Image Loaders](../kernel/Loader.md)

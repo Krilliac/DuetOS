@@ -15,9 +15,6 @@ void OriginPredicateSelfTest()
         KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, c);
     };
 
-    // Start clean: with no pins configured, everything MUST fail closed.
-    SpkiPinClearAll();
-
     SpkiPin zeroPin{};
     SpkiPin legacyPlaceholder{};
     for (duetos::u32 i = 0; i < 32; ++i)
@@ -29,104 +26,93 @@ void OriginPredicateSelfTest()
     SpkiPin backup{};
     for (duetos::u32 i = 0; i < 32; ++i)
         backup.sha256[i] = static_cast<duetos::u8>(0xC3u ^ (i * 5u));
+    SpkiPin other{};
+    for (duetos::u32 i = 0; i < 32; ++i)
+        other.sha256[i] = static_cast<duetos::u8>(0x5Au + i);
+
+    // Synthetic rule (the real rules come from the signed policy, DP-22).
+    SpkiPinSet pins{};
+    pins.pins[0] = good;
+    pins.pins[1] = backup;
+    pins.count = 2u;
+    const OriginRule rule{"claude.ai", "/code", 443u, &pins};
+    const SpkiPinSet emptyPins{};
+    const OriginRule noPinRule{"claude.ai", "/code", 443u, &emptyPins};
 
     auto base = [&](const char* sc, const char* h, const char* p, bool redir, const SpkiPin* pin)
     { return OriginCheck{sc, h, p, redir, pin}; };
 
-    // 0: unconfigured pin set and placeholder pins must fail closed.
-    if (IsPrivilegedOrigin(base("https", "claude.ai", "/code/x", false, &good)) || SpkiPinConfigure(zeroPin) ||
-        SpkiPinConfigure(legacyPlaceholder))
+    // 0: a rule with an empty pin set and placeholder leaf pins fail closed.
+    if (OriginMatchesRule(base("https", "claude.ai", "/code/x", false, &good), noPinRule) ||
+        OriginMatchesRule(base("https", "claude.ai", "/code", false, &zeroPin), rule) ||
+        OriginMatchesRule(base("https", "claude.ai", "/code", false, &legacyPlaceholder), rule))
     {
         fail(0);
         return;
     }
-
-    // Configure primary + backup rotation pin.
-    if (!SpkiPinConfigure(good) || !SpkiPinConfigure(backup) || SpkiPinCount() != 2u)
+    // 1: the exact origin, direct load, primary or backup pin -> true.
+    if (!OriginMatchesRule(base("https", "claude.ai", "/code/x", false, &good), rule) ||
+        !OriginMatchesRule(base("https", "claude.ai", "/code", false, &backup), rule))
     {
-        SpkiPinClearAll();
-        fail(9);
-        return;
-    }
-
-    // 1: the exact privileged origin, direct load, configured pin (primary or backup) → true.
-    if (!IsPrivilegedOrigin(base("https", "claude.ai", "/code/x", false, &good)) ||
-        !IsPrivilegedOrigin(base("https", "claude.ai", "/code", false, &backup)))
-    {
-        SpkiPinClearAll();
         fail(1);
         return;
     }
-    // 2: http (not https) → false.
-    if (IsPrivilegedOrigin(base("http", "claude.ai", "/code", false, &good)))
+    // 2: http (not https) -> false.
+    if (OriginMatchesRule(base("http", "claude.ai", "/code", false, &good), rule))
     {
-        SpkiPinClearAll();
         fail(2);
         return;
     }
-    // 3: a different host → false.
-    if (IsPrivilegedOrigin(base("https", "evil.com", "/code", false, &good)))
+    // 3/4: a different host or a subdomain -> false (exact host only).
+    if (OriginMatchesRule(base("https", "evil.com", "/code", false, &good), rule))
     {
-        SpkiPinClearAll();
         fail(3);
         return;
     }
-    // 4: a subdomain of claude.ai → false (exact host only).
-    if (IsPrivilegedOrigin(base("https", "app.claude.ai", "/code", false, &good)))
+    if (OriginMatchesRule(base("https", "app.claude.ai", "/code", false, &good), rule))
     {
-        SpkiPinClearAll();
         fail(4);
         return;
     }
-    // 5: a path outside /code (including prefix spoof /codegen and dot/encoded
-    // traversal escapes) → false.
-    if (IsPrivilegedOrigin(base("https", "claude.ai", "/login", false, &good)) ||
-        IsPrivilegedOrigin(base("https", "claude.ai", "/codegen", false, &good)) ||
-        IsPrivilegedOrigin(base("https", "claude.ai", "/code/../login", false, &good)) ||
-        IsPrivilegedOrigin(base("https", "claude.ai", "/code/%2e%2e/login", false, &good)) ||
-        IsPrivilegedOrigin(base("https", "claude.ai", "/code/..", false, &good)) ||
-        IsPrivilegedOrigin(base("https", "claude.ai", "/code/.", false, &good)))
+    // 5: a path outside the prefix (incl. /codegen and dot/encoded escapes).
+    if (OriginMatchesRule(base("https", "claude.ai", "/login", false, &good), rule) ||
+        OriginMatchesRule(base("https", "claude.ai", "/codegen", false, &good), rule) ||
+        OriginMatchesRule(base("https", "claude.ai", "/code/../login", false, &good), rule) ||
+        OriginMatchesRule(base("https", "claude.ai", "/code/%2e%2e/login", false, &good), rule) ||
+        OriginMatchesRule(base("https", "claude.ai", "/code/..", false, &good), rule) ||
+        OriginMatchesRule(base("https", "claude.ai", "/code/.", false, &good), rule))
     {
-        SpkiPinClearAll();
         fail(5);
         return;
     }
-    // 5b: non-443 port → false.
+    // 6: reached via a redirect -> false (the lexical leg still matches).
+    if (OriginMatchesRule(base("https", "claude.ai", "/code", true, &good), rule) ||
+        !OriginMatchesRuleLexical(base("https", "claude.ai", "/code", true, nullptr), rule))
     {
-        OriginCheck badPort = base("https", "claude.ai", "/code", false, &good);
-        badPort.port = 8443u;
-        if (IsPrivilegedOrigin(badPort))
-        {
-            SpkiPinClearAll();
-            fail(10);
-            return;
-        }
-    }
-    // 6: reached via a redirect → false.
-    if (IsPrivilegedOrigin(base("https", "claude.ai", "/code", true, &good)))
-    {
-        SpkiPinClearAll();
         fail(6);
         return;
     }
-    // 7: a wrong / zero / placeholder / null pin → false (fail closed).
-    if (IsPrivilegedOrigin(base("https", "claude.ai", "/code", false, &zeroPin)) ||
-        IsPrivilegedOrigin(base("https", "claude.ai", "/code", false, &legacyPlaceholder)))
+    // 7: a pin outside the rule's set, or a null pin -> false.
+    if (OriginMatchesRule(base("https", "claude.ai", "/code", false, &other), rule) ||
+        OriginMatchesRule(base("https", "claude.ai", "/code", false, nullptr), rule))
     {
-        SpkiPinClearAll();
         fail(7);
         return;
     }
-    if (IsPrivilegedOrigin(base("https", "claude.ai", "/code", false, nullptr)))
+    // 8: the port must equal the rule's port exactly.
     {
-        SpkiPinClearAll();
-        fail(8);
-        return;
+        OriginCheck badPort = base("https", "claude.ai", "/code", false, &good);
+        badPort.port = 8443u;
+        const OriginRule altPortRule{"claude.ai", "/code", 8443u, &pins};
+        if (OriginMatchesRule(badPort, rule) || !OriginMatchesRule(badPort, altPortRule))
+        {
+            fail(8);
+            return;
+        }
     }
 
-    SpkiPinClearAll();
-    arch::SerialWrite("[priv-origin-selftest] PASS (fail-closed unconfigured/placeholder + configured/rotation SPKI "
-                      "pins + exact-origin + https + /code + no-redirect)\n");
+    arch::SerialWrite("[priv-origin-selftest] PASS (per-rule exact host/port/prefix, https-only, no-redirect, "
+                      "rotation SPKI pins, placeholder/empty-pin fail-closed, dot/encoded escapes)\n");
 }
 
 } // namespace duetos::apps::browser::priv

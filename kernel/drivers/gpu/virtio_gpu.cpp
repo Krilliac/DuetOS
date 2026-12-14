@@ -30,6 +30,7 @@
 #include "log/klog.h"
 #include "drivers/gpu/gpu_resources.h"
 #include "drivers/pci/pci.h"
+#include "drivers/video/framebuffer.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 #include "mm/paging.h"
@@ -57,6 +58,12 @@ constexpr u8 kVirtioCfgNotify = 2;
 constexpr u8 kVirtioCfgIsr = 3;
 constexpr u8 kVirtioCfgDevice = 4;
 
+// Smallest window each structure needs. common_cfg must reach the end
+// of queue_device (0x30 + 8): BringUp writes every register up to it,
+// and the generic transport (virtio_pci.cpp) applies the same floor.
+// notify must hold the u16 doorbell; ISR / device need one byte.
+constexpr u32 kCommonCfgMinLength = 0x38;
+
 // Common config register offsets (virtio 1.0 §4.1.4.3).
 constexpr u64 kCcDeviceFeatureSelect = 0x00;
 constexpr u64 kCcDeviceFeature = 0x04;
@@ -69,8 +76,24 @@ constexpr u64 kCcNumQueues = 0x12;
 [[maybe_unused]] constexpr u8 kStatusDriverOk = 0x04;
 [[maybe_unused]] constexpr u8 kStatusFeaturesOk = 0x08;
 
+// Layout of the PCI function the driver state (g_cq, g_scanout, the
+// pending cleanup) belongs to. GpuInit probes every virtio-gpu function
+// but the driver drives one device: the function whose probe was adopted
+// last while no other function held live state (VirtioGpuProbe).
+// g_bound / g_bound_addr name that function; g_last is its layout.
+// Written from VirtioGpuProbe and VirtioGpuShutdown (GpuInit / driver-
+// domain teardown, one caller at a time).
 constinit VirtioGpuLayout g_last = {};
 constinit u32 g_notify_length = 0;
+constinit bool g_bound = false;
+constinit pci::DeviceAddress g_bound_addr = {};
+
+#if defined(DUETOS_HOST_TEST)
+// Fake device that never completes a reset: the status byte reads back
+// this value after the driver writes 0 (plain host memory would always
+// read the 0 back). 0 = the reset completes.
+constinit u8 g_test_stuck_status = 0;
+#endif
 
 u8 CapRead8(pci::DeviceAddress a, u8 off)
 {
@@ -83,6 +106,92 @@ u16 CapRead16(pci::DeviceAddress a, u8 off)
 u32 CapRead32(pci::DeviceAddress a, u8 off)
 {
     return pci::PciConfigRead32(a, off);
+}
+
+// Cap-region mappings made by earlier probes. The MMIO arena is a bump
+// allocator that never reclaims virtual ranges (mm/paging.h), and every
+// driver-domain restart re-runs VirtioGpuProbe, so a re-probe reuses the
+// mapping of an identical (base, bytes) window instead of growing the
+// arena by up to four windows per restart. PCI BARs are not reassigned
+// at runtime, so a cached window still names the same registers.
+// Written only from VirtioGpuProbe (GpuInit / driver-domain restart, one
+// caller at a time); never unmapped.
+struct CapMapping
+{
+    u64 base_phys;
+    u64 bytes;
+    void* virt;
+};
+constexpr u32 kMaxCapMappings = 8;
+constinit CapMapping g_cap_maps[kMaxCapMappings] = {};
+constinit u32 g_cap_map_count = 0;
+
+void* MapCapWindow(u64 base_phys, u64 bytes)
+{
+    for (u32 i = 0; i < g_cap_map_count; ++i)
+    {
+        if (g_cap_maps[i].base_phys == base_phys && g_cap_maps[i].bytes == bytes)
+            return g_cap_maps[i].virt;
+    }
+    void* virt = mm::MapMmio(base_phys, bytes);
+    if (virt != nullptr && g_cap_map_count < kMaxCapMappings)
+        g_cap_maps[g_cap_map_count++] = CapMapping{base_phys, bytes, virt};
+    return virt;
+}
+
+// First instance wins (virtio 1.1 §4.1.4: the driver SHOULD use the first
+// instance of each structure type it can support).
+bool HaveCapType(const VirtioGpuLayout& L, u8 cfg_type)
+{
+    switch (cfg_type)
+    {
+    case kVirtioCfgCommon:
+        return L.common_cfg != nullptr;
+    case kVirtioCfgNotify:
+        return L.notify != nullptr;
+    case kVirtioCfgIsr:
+        return L.isr != nullptr;
+    case kVirtioCfgDevice:
+        return L.device_cfg != nullptr;
+    default:
+        return false;
+    }
+}
+
+// Write 0 to device_status and poll (bounded) for the device to report
+// the reset complete by reading back 0. Returns the final status byte:
+// 0 means the reset completed.
+u8 ResetDeviceStatus(volatile u8* common_cfg)
+{
+    *reinterpret_cast<volatile u8*>(common_cfg + kCcDeviceStatus) = 0;
+#if defined(DUETOS_HOST_TEST)
+    if (g_test_stuck_status != 0)
+        *reinterpret_cast<volatile u8*>(common_cfg + kCcDeviceStatus) = g_test_stuck_status;
+#endif
+    // The budget is QEMU-sized (its reset is synchronous). A slow real
+    // device that needs longer reads as an unconfirmed reset, which fails
+    // the driver-domain teardown (GpuShutdown -> Timeout) rather than
+    // reusing memory the device may still own.
+    for (u32 i = 0; i < 1000; ++i)
+    {
+        if (*reinterpret_cast<volatile u8*>(common_cfg + kCcDeviceStatus) == 0)
+            break;
+        asm volatile("pause" ::: "memory");
+    }
+    return *reinterpret_cast<volatile u8*>(common_cfg + kCcDeviceStatus);
+}
+
+// Defined with the controlq / scanout state further down.
+void HandleDeviceReset(bool reset_confirmed);
+bool DriverHoldsDevice();
+
+u32 MinCapLength(u8 cfg_type)
+{
+    if (cfg_type == kVirtioCfgCommon)
+        return kCommonCfgMinLength;
+    if (cfg_type == kVirtioCfgNotify)
+        return sizeof(u16);
+    return 1;
 }
 
 volatile u8* MapCapRegion(pci::DeviceAddress a, u8 bir, u32 offset, u32 length, u64* out_phys)
@@ -100,7 +209,7 @@ volatile u8* MapCapRegion(pci::DeviceAddress a, u8 bir, u32 offset, u32 length, 
     const u64 base_phys = region_phys & ~kPageMask;
     const u64 leading = region_phys - base_phys;
     const u64 bytes = (leading + length + kPageMask) & ~kPageMask;
-    void* virt = mm::MapMmio(base_phys, bytes);
+    void* virt = MapCapWindow(base_phys, bytes);
     if (virt == nullptr)
         return nullptr;
     return static_cast<volatile u8*>(virt) + leading;
@@ -120,6 +229,7 @@ VirtioGpuLayout VirtioGpuProbe(u8 bus, u8 device, u8 function)
     const u16 status = CapRead16(addr, 0x06);
     if ((status & (1U << 4)) == 0)
         return L;
+    u32 notify_length = 0;
     u8 cursor = CapRead8(addr, 0x34) & 0xFC;
     for (int hops = 0; hops < 48 && cursor != 0; ++hops)
     {
@@ -132,9 +242,27 @@ VirtioGpuLayout VirtioGpuProbe(u8 bus, u8 device, u8 function)
             const u8 bir = CapRead8(addr, static_cast<u8>(cursor + 4));
             const u32 offset = CapRead32(addr, static_cast<u8>(cursor + 8));
             const u32 length = CapRead32(addr, static_cast<u8>(cursor + 12));
+            // Only the common / notify / ISR / device caps describe a BAR
+            // window. cfg_type 5 (PCI configuration access) is driven
+            // through config space and its bar/offset/length are zero on
+            // QEMU, so mapping it only logged a spurious "map failed";
+            // unknown types are ignored the same way.
+            const bool has_bar_window = cfg_type >= kVirtioCfgCommon && cfg_type <= kVirtioCfgDevice;
+            // A window shorter than its structure would let BringUp's
+            // register writes run past the mapping (a 4-byte common cap
+            // still gets queue_desc written at +0x20), so reject it before
+            // mapping anything.
+            const bool too_short = has_bar_window && length < MinCapLength(cfg_type);
+            const bool wanted = has_bar_window && !too_short && !HaveCapType(L, cfg_type);
             u64 phys = 0;
-            volatile u8* mapped = MapCapRegion(addr, bir, offset, length, &phys);
-            if (mapped == nullptr)
+            volatile u8* mapped = wanted ? MapCapRegion(addr, bir, offset, length, &phys) : nullptr;
+            if (too_short)
+            {
+                KLOG_WARN_V("drivers/gpu/virtio_gpu", "capability ignored: window shorter than its structure; cfg_type",
+                            cfg_type);
+                KLOG_DEBUG_V("drivers/gpu/virtio_gpu", "short capability length", length);
+            }
+            else if (wanted && mapped == nullptr)
             {
                 arch::SerialWrite("[virtio-gpu] cap cfg_type=");
                 arch::SerialWriteHex(cfg_type);
@@ -142,7 +270,7 @@ VirtioGpuLayout VirtioGpuProbe(u8 bus, u8 device, u8 function)
                 arch::SerialWriteHex(bir);
                 arch::SerialWrite(")\n");
             }
-            else
+            else if (mapped != nullptr)
             {
                 switch (cfg_type)
                 {
@@ -151,15 +279,12 @@ VirtioGpuLayout VirtioGpuProbe(u8 bus, u8 device, u8 function)
                     L.common_cfg_phys = phys;
                     break;
                 case kVirtioCfgNotify:
-                    if (length >= sizeof(u16))
+                    L.notify = mapped;
+                    L.notify_phys = phys;
+                    notify_length = length;
+                    if (cap_len >= 20)
                     {
-                        L.notify = mapped;
-                        L.notify_phys = phys;
-                        g_notify_length = length;
-                        if (cap_len >= 20)
-                        {
-                            L.notify_off_multiplier = CapRead32(addr, static_cast<u8>(cursor + 16));
-                        }
+                        L.notify_off_multiplier = CapRead32(addr, static_cast<u8>(cursor + 16));
                     }
                     break;
                 case kVirtioCfgIsr:
@@ -180,18 +305,25 @@ VirtioGpuLayout VirtioGpuProbe(u8 bus, u8 device, u8 function)
         cursor = next;
     }
 
+    // The driver state describes one function (g_bound_addr). A second
+    // virtio-gpu function must neither drop that state nor repoint g_last
+    // at registers the state does not describe while the bound device
+    // still holds it (queue up, or a poisoned queue it may still DMA
+    // into); it is left unused, as the bound device keeps the display.
+    const bool same_function =
+        g_bound && g_bound_addr.bus == bus && g_bound_addr.device == device && g_bound_addr.function == function;
+    const bool other_function_holds_driver = g_bound && !same_function && DriverHoldsDevice();
+
     if (L.common_cfg != nullptr)
     {
         // Reset: write 0 to device_status, read back until 0 to
         // confirm the controller saw it. virtio 1.0 §3.1.1.
-        *reinterpret_cast<volatile u8*>(L.common_cfg + kCcDeviceStatus) = 0;
-        for (u32 i = 0; i < 1000; ++i)
-        {
-            if (*reinterpret_cast<volatile u8*>(L.common_cfg + kCcDeviceStatus) == 0)
-                break;
-            asm volatile("pause" ::: "memory");
-        }
-        L.device_status_after_reset = *reinterpret_cast<volatile u8*>(L.common_cfg + kCcDeviceStatus);
+        L.device_status_after_reset = ResetDeviceStatus(L.common_cfg);
+        // A driver-domain restart re-runs this probe on a device the
+        // previous GpuInit configured; the reset just destroyed that
+        // configuration, so the driver state describing it goes too.
+        if (!other_function_holds_driver)
+            HandleDeviceReset(L.device_status_after_reset == 0);
         L.num_queues = *reinterpret_cast<volatile u16*>(L.common_cfg + kCcNumQueues);
         // Snapshot low-32 of device features.
         *reinterpret_cast<volatile u32*>(L.common_cfg + kCcDeviceFeatureSelect) = 0;
@@ -213,7 +345,24 @@ VirtioGpuLayout VirtioGpuProbe(u8 bus, u8 device, u8 function)
         arch::SerialWrite("[virtio-gpu] common_cfg capability not found — probe aborted\n");
     }
 
+    if (other_function_holds_driver)
+    {
+        KLOG_INFO_V("drivers/gpu/virtio_gpu",
+                    "additional virtio-gpu function left unused; driver stays on common_cfg phys",
+                    g_last.common_cfg_phys);
+        return L;
+    }
+    if (L.common_cfg == nullptr && same_function)
+    {
+        // Nothing was reset, so the bound device and the driver state
+        // describing it are unchanged; keep both rather than leave live
+        // queue / scanout state behind an absent layout.
+        return L;
+    }
     g_last = L;
+    g_notify_length = notify_length;
+    g_bound = L.common_cfg != nullptr;
+    g_bound_addr = addr;
     return L;
 }
 
@@ -268,6 +417,22 @@ struct VirtqUsedHdr
 // advertised queue_size. 32 is well under every sane device cap
 // (QEMU's virtio-gpu exposes 256) and keeps per-queue memory tiny.
 constexpr u16 kQueueSize = 32;
+
+// VIRTIO_F_VERSION_1 is feature bit 32: bit 0 of feature page 1.
+constexpr u32 kFeatureHiVersion1 = 1u << 0;
+
+// Controlq size to program for a device advertising `dev_qsize`: the
+// largest power of two <= min(dev_qsize, kQueueSize), or 0 when that is
+// below 2 (every command is a desc 0 -> desc 1 chain).
+constexpr u16 ChooseControlqSize(u16 dev_qsize)
+{
+    u16 size = kQueueSize;
+    while (size > dev_qsize)
+        size = static_cast<u16>(size >> 1);
+    return size >= 2 ? size : 0;
+}
+static_assert(ChooseControlqSize(0) == 0 && ChooseControlqSize(1) == 0 && ChooseControlqSize(2) == 2);
+static_assert(ChooseControlqSize(24) == 16 && ChooseControlqSize(256) == kQueueSize);
 
 // common_cfg offsets (virtio 1.0 §4.1.4.3) — any we didn't need in
 // the probe.
@@ -324,9 +489,10 @@ struct ControlQ
 {
     bool up;
     // A timed-out or malformed completion leaves the device-owned
-    // descriptor chain and response page live. Do not recycle the
-    // queue until a reset path exists; callers fall back to the CPU
-    // framebuffer instead.
+    // descriptor chain and response page live. The queue is not
+    // recycled until a completed device reset (HandleDeviceReset, on a
+    // driver-domain restart) releases them; until then callers fall
+    // back to the CPU framebuffer.
     bool faulted;
     u16 queue_size;
     u16 last_used_idx; // last `used->idx` we consumed
@@ -353,6 +519,11 @@ struct ControlQ
 
 constinit ControlQ g_cq = {};
 constinit VirtioDisplayInfo g_last_display = {};
+
+#if defined(DUETOS_HOST_TEST)
+constinit VirtioGpuTestResponder g_test_responder = nullptr;
+alignas(4) constinit u16 g_test_notify_sink = 0;
+#endif
 
 u8 ReadStatus()
 {
@@ -463,6 +634,29 @@ fail:
     return false;
 }
 
+void ZeroRingPage(volatile void* page)
+{
+    auto* bytes = static_cast<volatile u8*>(page);
+    for (u64 i = 0; i < 4096; ++i)
+        bytes[i] = 0;
+}
+
+// Ring pages outlive a completed device reset (HandleDeviceReset keeps
+// them, see there), so a re-bring-up zeroes and reprograms the same five
+// pages instead of allocating new ones.
+bool PrepareQueueRings(ControlQ& q)
+{
+    if (q.desc == nullptr)
+        return AllocateQueueRings(q);
+    ZeroRingPage(q.desc);
+    ZeroRingPage(q.avail_hdr);
+    ZeroRingPage(q.used_hdr);
+    ZeroRingPage(q.req_buf);
+    ZeroRingPage(q.resp_buf);
+    q.queue_size = kQueueSize;
+    return true;
+}
+
 } // namespace
 
 bool VirtioGpuBringUp()
@@ -472,8 +666,8 @@ bool VirtioGpuBringUp()
         arch::SerialWrite("[virtio-gpu] bring-up: controlq faulted; CPU fallback remains active\n");
         return false;
     }
-    if (g_cq.up)
-        return true;
+    // Layout first: a live `up` flag never outlives the layout it was
+    // brought up against.
     if (!g_last.present || g_last.common_cfg == nullptr || g_last.notify == nullptr)
     {
         // The probe walks the PCI capability list to find the
@@ -485,52 +679,61 @@ bool VirtioGpuBringUp()
                    "bring-up failed: missing common_cfg or notify region — run VirtioGpuProbe first");
         return false;
     }
+    if (g_cq.up)
+        return true;
 
     // Spec step 2 + 3: ACK → DRIVER. Status was zero after reset in
     // VirtioGpuProbe, so start fresh.
     WriteStatus(kStsAck);
     WriteStatus(kStsAck | kStsDriver);
 
-    // Spec step 4: feature negotiation. Accept no features — a
-    // bare GET_DISPLAY_INFO has no feature dependencies. Read device
-    // features just for the log.
-    Write32(kCcDeviceFeatureSelect, 0);
-    const u32 feat_lo = *reinterpret_cast<volatile u32*>(g_last.common_cfg + kCcDeviceFeature);
+    // Spec step 4: feature negotiation. This is a modern (virtio 1.x)
+    // PCI transport, so VIRTIO_F_VERSION_1 (bit 32, feature page 1 bit
+    // 0) is mandatory: the driver MUST accept it when offered (virtio
+    // 1.1 §6.1) and a device that does not offer it is a legacy-only
+    // device this driver does not speak. No device-specific feature is
+    // needed — the 2D cycle (GET_DISPLAY_INFO, CREATE_2D, ATTACH,
+    // SET_SCANOUT, TRANSFER, FLUSH) has no feature dependencies — so
+    // VIRGL / EDID / RESOURCE_UUID in page 0 are left unaccepted.
+    Write32(kCcDeviceFeatureSelect, 1);
+    const u32 feat_hi = *reinterpret_cast<volatile u32*>(g_last.common_cfg + kCcDeviceFeature);
+    if ((feat_hi & kFeatureHiVersion1) == 0)
+    {
+        arch::SerialWrite("[virtio-gpu] bring-up: device does not offer VIRTIO_F_VERSION_1 (legacy-only) — FAILED\n");
+        WriteStatus(kStsFailed);
+        return false;
+    }
     Write32(kCcDriverFeatureSelect, 0);
     Write32(kCcDriverFeature, 0);
     Write32(kCcDriverFeatureSelect, 1);
-    Write32(kCcDriverFeature, 0);
-    (void)feat_lo;
+    Write32(kCcDriverFeature, kFeatureHiVersion1);
 
     // Spec step 5: FEATURES_OK. Spec step 6: read back and confirm.
     WriteStatus(kStsAck | kStsDriver | kStsFeaturesOk);
     if ((ReadStatus() & kStsFeaturesOk) == 0)
     {
-        arch::SerialWrite("[virtio-gpu] bring-up: device rejected empty feature set — FAILED\n");
+        arch::SerialWrite("[virtio-gpu] bring-up: device rejected VERSION_1-only feature set — FAILED\n");
         WriteStatus(kStsFailed);
         return false;
     }
 
     // Spec step 7: queue setup. We only need controlq (queue 0).
+    // SubmitControlq chains descriptors 0 -> 1 for every command, so a
+    // ring smaller than 2 cannot carry one request; split-ring sizes
+    // must be powers of two (virtio 1.0 §2.4), so take the largest power
+    // of two that fits both the device's cap and kQueueSize.
     Write16(kCcQueueSelect, 0);
     const u16 dev_qsize = Read16(kCcQueueSize);
-    if (dev_qsize == 0)
+    const u16 chosen_qsize = ChooseControlqSize(dev_qsize);
+    if (chosen_qsize == 0)
     {
-        arch::SerialWrite("[virtio-gpu] bring-up: controlq size=0 — device has no controlq?\n");
+        arch::SerialWrite("[virtio-gpu] bring-up: controlq size=");
+        arch::SerialWriteHex(dev_qsize);
+        arch::SerialWrite(" cannot hold a 2-descriptor command — FAILED\n");
         WriteStatus(kStsFailed);
         return false;
     }
-    if (dev_qsize < kQueueSize)
-    {
-        // Honour the device's cap if it's smaller than our default.
-        Write16(kCcQueueSize, dev_qsize);
-        g_cq.queue_size = dev_qsize;
-    }
-    else
-    {
-        Write16(kCcQueueSize, kQueueSize);
-        g_cq.queue_size = kQueueSize;
-    }
+    Write16(kCcQueueSize, chosen_qsize);
 
     // Validate notify offset BEFORE allocating ring frames so a malformed
     // device fails cleanly without leaking the 5 queue pages.
@@ -544,12 +747,16 @@ bool VirtioGpuBringUp()
         return false;
     }
 
-    if (!AllocateQueueRings(g_cq))
+    if (!PrepareQueueRings(g_cq))
     {
         arch::SerialWrite("[virtio-gpu] bring-up: ring allocation failed (out of contiguous frames)\n");
         WriteStatus(kStsFailed);
         return false;
     }
+    // PrepareQueueRings defaults queue_size to kQueueSize; the ring the
+    // device was told about is `chosen_qsize`, and every avail/used slot
+    // index must wrap at that size, not at the allocation's capacity.
+    g_cq.queue_size = chosen_qsize;
 
     Write64(kCcQueueDesc, g_cq.desc_phys);
     Write64(kCcQueueDriver, g_cq.avail_phys);
@@ -636,6 +843,22 @@ bool SubmitControlq(u32 req_len, u32 resp_len, u32* resp_bytes_out)
     asm volatile("" ::: "memory");
     asm volatile("mfence" ::: "memory");
     *reinterpret_cast<volatile u16*>(g_cq.notify_reg) = 0;
+
+#if defined(DUETOS_HOST_TEST)
+    // Fake device: complete the chain synchronously, like a host that
+    // services the notify before the first poll.
+    if (g_test_responder != nullptr)
+    {
+        const u32 written = g_test_responder(g_cq.req_buf, req_len, g_cq.resp_buf, resp_len);
+        if (written != 0)
+        {
+            const u16 used_slot_fake = g_cq.last_used_idx % g_cq.queue_size;
+            g_cq.used_ring[used_slot_fake].id = 0;
+            g_cq.used_ring[used_slot_fake].len = written;
+            g_cq.used_hdr->idx = static_cast<u16>(g_cq.last_used_idx + 1);
+        }
+    }
+#endif
 
     u64 spins = 0;
     while (g_cq.used_hdr->idx == g_cq.last_used_idx)
@@ -904,15 +1127,91 @@ constinit bool g_scanout_enabled = true;
 constinit GpuResourceHandle g_scanout_surface = kInvalidGpuResource;
 constinit GpuResourceHandle g_scanout_vram = kInvalidGpuResource;
 
+// `active` is the ownership word: whoever clears it (atomic exchange)
+// owns the record and frees its backing. Two paths free the same run:
+// TryReleasePendingResource after the UNREF ACK (modeset / setup, under
+// CompositorLock) and HandleDeviceReset (driver-domain restart, which
+// cannot take CompositorLock), so exactly one of them may win. The other
+// fields are written before `active` is published (release) and are only
+// meaningful while it is set.
 struct PendingResourceCleanup
 {
-    bool active;
+    bool active; // accessed only through __atomic builtins
+    // False when the backing is not ours to free on UNREF ACK: the
+    // previous-mode recovery in VirtioGpuResetScanout reattaches the
+    // backing the CPU framebuffer still maps, which stays retained.
+    bool free_backing;
     u32 resource_id;
     ::duetos::mm::PhysAddr backing_phys;
     u64 backing_bytes;
 };
 
 constinit PendingResourceCleanup g_pending_cleanup = {};
+
+// Old scanout backing retired by a successful mode reset. The device let
+// go of it at the RESOURCE_UNREF ACK, but the CPU framebuffer
+// (framebuffer.cpp g_info.virt) keeps pointing at it until DisplaySetMode
+// rebinds it to the new backing, and not every framebuffer writer is
+// serialised by the compositor lock DisplaySetMode holds: the BSOD painter
+// (diag/bsod.cpp) draws through FramebufferGet() from any CPU with no
+// lock. So the frames are freed only once FramebufferGet() is observed to
+// have moved off them (TryReleaseRetiredBacking), never inside the reset.
+//
+// Concurrency: TryReleaseRetiredBacking runs from VirtioGpuFlushScanout,
+// which the compositor reaches under CompositorLock but the BSOD path
+// reaches lock-free (bsod.cpp -> FramebufferPresent -> gpu.cpp present
+// hook). Ownership of the slot is therefore claimed with an atomic state
+// word, so exactly one caller frees a retired run and the fields are never
+// rewritten while another CPU reads them:
+//   kRetiredEmpty  -> kRetiredBusy   (publisher CAS, fills fields)
+//   kRetiredBusy   -> kRetiredActive (publisher, release store)
+//   kRetiredActive -> kRetiredBusy   (releaser CAS: inspect, maybe free)
+//   kRetiredBusy   -> kRetiredEmpty  (after the free) or -> kRetiredActive
+//                                     (framebuffer still maps it)
+//
+// GAP: check-then-free, no framebuffer-wide grace period — a painter that
+// copied FramebufferGet() before the rebind and paints outside
+// CompositorLock could still write after the free. Every compositor-side
+// painter (cursor, dialog, menu, widget renderers) holds CompositorLock,
+// which DisplaySetMode also holds across reset + rebind, so they cannot.
+// The other framebuffer mover, a driver-domain restart, runs without that
+// lock, so it never retires a run the framebuffer maps: HandleDeviceReset
+// preserves it for VirtioGpuRestoreScanout and GpuInit does not rebind it
+// (it retires only a run the framebuffer is already off).
+// The one lock-free painter is the BSOD, and the panic path NMIs every
+// peer and waits for them to halt before BsodRender (core/panic.cpp:1195 /
+// :1204 in Panic, :1306 / :1311 in PanicWithValue: PanicBroadcastNmi then
+// PanicWaitPeersHalt), so no other CPU paints concurrently; the residual
+// window is that bounded wait timing out on a wedged peer. Closing it fully needs a framebuffer epoch every painter passes —
+// revisit if a second lock-free painter appears.
+constexpr u8 kRetiredEmpty = 0;
+constexpr u8 kRetiredBusy = 1;
+constexpr u8 kRetiredActive = 2;
+
+struct RetiredBacking
+{
+    u8 state; // kRetired*; accessed only through __atomic builtins
+    ::duetos::mm::PhysAddr phys;
+    u64 bytes;
+    void* va;
+};
+
+constinit RetiredBacking g_retired_backing = {};
+
+// Publish (phys, bytes, va) as the retired run. False if the slot is occupied (a prior
+// retired run has not been released yet).
+bool PublishRetiredBacking(::duetos::mm::PhysAddr phys, u64 bytes, void* va)
+{
+    u8 expected = kRetiredEmpty;
+    if (!__atomic_compare_exchange_n(&g_retired_backing.state, &expected, kRetiredBusy, /*weak=*/false,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return false;
+    g_retired_backing.phys = phys;
+    g_retired_backing.bytes = bytes;
+    g_retired_backing.va = va;
+    __atomic_store_n(&g_retired_backing.state, kRetiredActive, __ATOMIC_RELEASE);
+    return true;
+}
 
 constexpr u32 kScanoutResourceId = 1;
 constexpr u32 kScanoutId = 0;
@@ -966,9 +1265,42 @@ void FreeScanoutBacking(::duetos::mm::PhysAddr backing_phys, u64 backing_bytes)
     ::duetos::mm::FreeContiguousFrames(backing_phys, pages);
 }
 
+// Whether the CPU framebuffer's live target points anywhere inside the
+// run [va, va + bytes).
+bool FramebufferMapsRun(const ::duetos::drivers::video::FramebufferInfo& fb, const void* va, u64 bytes)
+{
+    const auto* fb_va = static_cast<const u8*>(fb.virt);
+    const auto* lo = static_cast<const u8*>(va);
+    return fb_va != nullptr && lo != nullptr && fb_va >= lo && fb_va < lo + bytes;
+}
+
+// Free the retired backing once the CPU framebuffer no longer maps it.
+// Called from the scanout entry points; a no-op while the framebuffer
+// still points anywhere inside the retired run.
+void TryReleaseRetiredBacking()
+{
+    // Claim the slot: only the caller that wins Active -> Busy may touch
+    // the fields, so two CPUs flushing at once cannot both free the run.
+    u8 expected = kRetiredActive;
+    if (!__atomic_compare_exchange_n(&g_retired_backing.state, &expected, kRetiredBusy, /*weak=*/false,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return;
+    if (FramebufferMapsRun(::duetos::drivers::video::FramebufferGet(), g_retired_backing.va, g_retired_backing.bytes))
+    {
+        __atomic_store_n(&g_retired_backing.state, kRetiredActive, __ATOMIC_RELEASE);
+        return;
+    }
+    FreeScanoutBacking(g_retired_backing.phys, g_retired_backing.bytes);
+    g_retired_backing.phys = 0;
+    g_retired_backing.bytes = 0;
+    g_retired_backing.va = nullptr;
+    __atomic_store_n(&g_retired_backing.state, kRetiredEmpty, __ATOMIC_RELEASE);
+    arch::SerialWrite("[virtio-gpu] resource-lifecycle: framebuffer rebound; retired backing released\n");
+}
+
 bool TryReleasePendingResource()
 {
-    if (!g_pending_cleanup.active)
+    if (!__atomic_load_n(&g_pending_cleanup.active, __ATOMIC_ACQUIRE))
         return true;
     if (!g_cq.up || g_cq.faulted)
         return false;
@@ -981,31 +1313,39 @@ bool TryReleasePendingResource()
     if (SubmitHeaderCommandResultFor(sizeof(ResUnref), "RESOURCE_UNREF(cleanup)") != HeaderCommandResult::kOk)
         return false;
 
-    FreeScanoutBacking(g_pending_cleanup.backing_phys, g_pending_cleanup.backing_bytes);
-    g_pending_cleanup = {};
-    arch::SerialWrite("[virtio-gpu] resource-lifecycle: cleanup ACKed; backing released\n");
+    // A device reset on another CPU (HandleDeviceReset) may have claimed
+    // and released the record while the UNREF was in flight.
+    if (!__atomic_exchange_n(&g_pending_cleanup.active, false, __ATOMIC_ACQ_REL))
+        return true;
+    const bool free_backing = g_pending_cleanup.free_backing;
+    if (free_backing)
+        FreeScanoutBacking(g_pending_cleanup.backing_phys, g_pending_cleanup.backing_bytes);
+    arch::SerialWrite(free_backing ? "[virtio-gpu] resource-lifecycle: cleanup ACKed; backing released\n"
+                                   : "[virtio-gpu] resource-lifecycle: cleanup ACKed; backing retained (CPU-mapped)\n");
     return true;
 }
 
-void RememberPendingResource(::duetos::mm::PhysAddr backing_phys, u64 backing_bytes)
+void RememberPendingResource(::duetos::mm::PhysAddr backing_phys, u64 backing_bytes, bool free_backing)
 {
-    g_pending_cleanup.active = true;
+    g_pending_cleanup.free_backing = free_backing;
     g_pending_cleanup.resource_id = kScanoutResourceId;
     g_pending_cleanup.backing_phys = backing_phys;
     g_pending_cleanup.backing_bytes = backing_bytes;
+    __atomic_store_n(&g_pending_cleanup.active, true, __ATOMIC_RELEASE);
     arch::SerialWrite("[virtio-gpu] resource-lifecycle: retaining backing until RESOURCE_UNREF is ACKed\n");
 }
 
 bool CleanupFailedSetup(::duetos::mm::PhysAddr backing_phys, u64 backing_bytes, bool resource_may_exist,
-                        const char* stage)
+                        bool owns_backing, const char* stage)
 {
     if (!resource_may_exist)
     {
-        FreeScanoutBacking(backing_phys, backing_bytes);
+        if (owns_backing)
+            FreeScanoutBacking(backing_phys, backing_bytes);
         return false;
     }
 
-    RememberPendingResource(backing_phys, backing_bytes);
+    RememberPendingResource(backing_phys, backing_bytes, owns_backing);
     if (!TryReleasePendingResource())
     {
         arch::SerialWrite("[virtio-gpu] setup-scanout: ");
@@ -1015,9 +1355,76 @@ bool CleanupFailedSetup(::duetos::mm::PhysAddr backing_phys, u64 backing_bytes, 
     return false;
 }
 
-} // namespace
+// Backing supplied by the caller instead of freshly allocated. The
+// caller keeps ownership on failure: no setup failure path frees it.
+struct ExistingBacking
+{
+    ::duetos::mm::PhysAddr phys;
+    u64 bytes;
+    void* va;
+};
 
-bool VirtioGpuSetupScanout(u32 width, u32 height)
+// Scanout backing a completed device reset kept because the CPU
+// framebuffer maps it at exactly the scanout's geometry (HandleDeviceReset).
+// VirtioGpuRestoreScanout re-creates scanout 0 on it, so a driver-domain
+// restart never moves the framebuffer: GpuInit runs without CompositorLock,
+// and a rebind there could (a) change the geometry under the compose shadow
+// framebuffer.cpp sized at its first compose (FillRect clips to the
+// framebuffer's width/height but writes at the shadow's pitch, so a larger
+// size writes past the shadow) and (b) let the old run be freed while a
+// compose blit that read the old FramebufferGet() is still copying into
+// it. Owned by the driver while `backing.va != nullptr`; ownership moves
+// back to g_scanout on a successful restore. Same thread affinity as
+// g_scanout (driver entry points, process context).
+struct PreservedBacking
+{
+    ExistingBacking backing;
+    u32 width;
+    u32 height;
+};
+
+constinit PreservedBacking g_preserved_backing = {};
+
+// Re-point scanout 0 at the live scanout resource after a reset detached
+// it but could not tear the resource down. While DPMS has the scanout
+// detached (g_scanout_enabled false) the detach changed nothing, so there
+// is nothing to re-bind.
+bool RebindLiveScanoutResource()
+{
+    if (!g_scanout_enabled)
+        return true;
+    ClearIoBuffers(sizeof(SetScanout), sizeof(GpuCtrlHdr));
+    auto* req = reinterpret_cast<volatile SetScanout*>(g_cq.req_buf);
+    FillCtrlHdr(&req->hdr, kCmdSetScanout);
+    req->r.x = 0;
+    req->r.y = 0;
+    req->r.width = g_scanout.width;
+    req->r.height = g_scanout.height;
+    req->scanout_id = g_scanout.scanout_id;
+    req->resource_id = g_scanout.resource_id;
+    return SubmitHeaderCommand(sizeof(SetScanout), "SET_SCANOUT(rebind)");
+}
+
+// A reset left the old scanout detached (or, after a controlq fault, in
+// an unknown state) while its resource may still hold `backing`, which
+// the CPU framebuffer also still maps. Mark the scanout down so modeset
+// and the present path stop treating it as live, retire the accountant
+// handles, and queue the resource's UNREF for the next SetupScanoutOn.
+// The backing is never freed (free_backing=false): the framebuffer may
+// keep drawing into it until something rebinds it.
+void AbandonDetachedScanout(const ExistingBacking& backing)
+{
+    g_scanout.ready = false;
+    if (g_scanout_surface != kInvalidGpuResource)
+        GpuSurfaceRelease(g_scanout_surface);
+    if (g_scanout_vram != kInvalidGpuResource)
+        GpuVramRelease(g_scanout_vram);
+    g_scanout_surface = kInvalidGpuResource;
+    g_scanout_vram = kInvalidGpuResource;
+    RememberPendingResource(backing.phys, backing.bytes, /*free_backing=*/false);
+}
+
+bool SetupScanoutOn(u32 width, u32 height, const ExistingBacking* existing)
 {
     if (g_scanout.ready && g_scanout.width == width && g_scanout.height == height)
         return true;
@@ -1046,21 +1453,39 @@ bool VirtioGpuSetupScanout(u32 width, u32 height)
 
     const u64 pitch = static_cast<u64>(width) * 4;
     const u64 bytes = pitch * height;
-    const u64 pages = (bytes + kPageSize - 1) / kPageSize;
-    auto base_r = ::duetos::mm::AllocateContiguousFrames(pages);
-    if (!base_r)
+    const bool owns_backing = (existing == nullptr);
+    ::duetos::mm::PhysAddr base = 0;
+    void* backing_va = nullptr;
+    if (existing != nullptr)
     {
-        arch::SerialWrite("[virtio-gpu] setup-scanout: could not allocate ");
-        arch::SerialWriteHex(pages);
-        arch::SerialWrite(" contiguous frames for backing\n");
-        return false;
+        // Reattach a backing the caller still owns (and the CPU
+        // framebuffer may still map). Keep its pixels.
+        if (existing->va == nullptr || existing->bytes < bytes)
+        {
+            arch::SerialWrite("[virtio-gpu] setup-scanout: supplied backing too small\n");
+            return false;
+        }
+        base = existing->phys;
+        backing_va = existing->va;
     }
-    const ::duetos::mm::PhysAddr base = base_r.value();
-    void* backing_va = ::duetos::mm::PhysToVirt(base);
-    // Zero the backing so the first flush shows a predictable colour
-    // rather than stale kernel memory.
-    for (u64 i = 0; i < bytes; ++i)
-        static_cast<u8*>(backing_va)[i] = 0;
+    else
+    {
+        const u64 pages = (bytes + kPageSize - 1) / kPageSize;
+        auto base_r = ::duetos::mm::AllocateContiguousFrames(pages);
+        if (!base_r)
+        {
+            arch::SerialWrite("[virtio-gpu] setup-scanout: could not allocate ");
+            arch::SerialWriteHex(pages);
+            arch::SerialWrite(" contiguous frames for backing\n");
+            return false;
+        }
+        base = base_r.value();
+        backing_va = ::duetos::mm::PhysToVirt(base);
+        // Zero the backing so the first flush shows a predictable colour
+        // rather than stale kernel memory.
+        for (u64 i = 0; i < bytes; ++i)
+            static_cast<u8*>(backing_va)[i] = 0;
+    }
 
     bool resource_may_exist = false;
 
@@ -1075,7 +1500,7 @@ bool VirtioGpuSetupScanout(u32 width, u32 height)
         req->height = height;
         const HeaderCommandResult result = SubmitHeaderCommandResultFor(sizeof(ResCreate2d), "RESOURCE_CREATE_2D");
         if (result != HeaderCommandResult::kOk)
-            return CleanupFailedSetup(base, bytes, result == HeaderCommandResult::kTransportFailure,
+            return CleanupFailedSetup(base, bytes, result == HeaderCommandResult::kTransportFailure, owns_backing,
                                       "RESOURCE_CREATE_2D");
         resource_may_exist = true;
     }
@@ -1092,7 +1517,7 @@ bool VirtioGpuSetupScanout(u32 width, u32 height)
         req->entries[0].padding = 0;
         if (SubmitHeaderCommandResultFor(sizeof(ResourceAttachBacking), "RESOURCE_ATTACH_BACKING") !=
             HeaderCommandResult::kOk)
-            return CleanupFailedSetup(base, bytes, resource_may_exist, "RESOURCE_ATTACH_BACKING");
+            return CleanupFailedSetup(base, bytes, resource_may_exist, owns_backing, "RESOURCE_ATTACH_BACKING");
     }
 
     // 3) SET_SCANOUT
@@ -1107,7 +1532,7 @@ bool VirtioGpuSetupScanout(u32 width, u32 height)
         req->scanout_id = kScanoutId;
         req->resource_id = kScanoutResourceId;
         if (SubmitHeaderCommandResultFor(sizeof(SetScanout), "SET_SCANOUT") != HeaderCommandResult::kOk)
-            return CleanupFailedSetup(base, bytes, resource_may_exist, "SET_SCANOUT");
+            return CleanupFailedSetup(base, bytes, resource_may_exist, owns_backing, "SET_SCANOUT");
     }
 
     g_scanout.ready = true;
@@ -1149,8 +1574,171 @@ bool VirtioGpuSetupScanout(u32 width, u32 height)
     return true;
 }
 
+// The bound device (g_bound_addr) was reset: VirtioGpuProbe re-ran on a
+// driver-domain restart, or VirtioGpuShutdown tore the domain down. A
+// completed reset (status read back 0, virtio 1.1 §2.1.2) wipes that
+// device's controlq programming, every host resource and the scanout
+// binding, and it keeps no reference to guest memory. Drop the driver
+// state that described them: otherwise BringUp's `g_cq.up` early return
+// and SetupScanoutOn's same-size early return report a configured device
+// that no longer exists, and the next command waits on a queue the
+// device forgot. VirtioGpuProbe never calls this for a function other
+// than the bound one while the bound one holds the driver state.
+//
+// Reset not completed: the device may still own the ring, request and
+// response pages and any attached backing, so nothing is freed or reused
+// and an existing queue is poisoned (BringUp refuses a faulted queue).
+//
+// GAP: GpuShutdown / GpuInit do not take CompositorLock (the shell can run
+// `domain restart` from a desktop terminal that already holds it, and the
+// heartbeat thread's FaultDomainTick restarts a faulted domain), so a
+// compositor flush, or a modeset on another CPU while a restart that does
+// not hold CompositorLock (the heartbeat path) runs, can race a restart. No crash path is known for a racing
+// flush; the race is not proven memory-safe until the restart is
+// serialised against the driver's other entry points. What the code does
+// to bound it:
+//   - The five controlq pages are kept, not freed; the next BringUp zeroes
+//     and reprograms them (PrepareQueueRings).
+//   - queue_size and notify_reg are not cleared here: `up == false` gates
+//     new submissions and BringUp rewrites both, so a racing submit always
+//     divides by a non-zero size and rings a doorbell inside a cap window
+//     that is never unmapped (MapCapWindow).
+//   - The pending UNREF record is claimed by atomic exchange, so this
+//     reset and a racing TryReleasePendingResource free its backing once.
+//   - The framebuffer-mapped backing is preserved and re-adopted, never
+//     freed, so the restart neither rebinds the framebuffer (no geometry
+//     change under the compose shadow) nor frees memory a compose blit
+//     may still be copying into.
+// What the race can still do: the racing command and the restart's own
+// commands share the descriptor, request and response pages, and
+// g_scanout / g_last_display are rewritten under the racing reader (plain
+// data races on driver-owned words). The device may then execute a
+// garbled command or see an unexpected avail entry, which faults the new
+// queue or fails a restart-time command (CPU framebuffer fallback until
+// the next restart), and a modeset that queues an UNREF after this reset
+// leaves a stale record that makes the restart's scanout setup fail the
+// same way. A modeset racing such a restart is worse: its
+// VirtioGpuResetScanout holds the old backing by value, so if this reset
+// preserves that run while the modeset later retires (and, after its
+// rebind, frees) it or re-attaches it, the run can end up owned twice —
+// a double free or a scanout on freed frames. That interleaving needs the
+// modeset's whole teardown to straddle the reset; revisit with a driver
+// lock taken by every entry point (try-lock on the lock-free BSOD flush).
+void HandleDeviceReset(bool reset_confirmed)
+{
+    g_cq.up = false;
+    ResetLastDisplay();
+    if (!reset_confirmed)
+    {
+        if (g_cq.desc != nullptr)
+        {
+            g_cq.faulted = true;
+            KLOG_WARN("drivers/gpu/virtio_gpu", "device reset not confirmed; controlq poisoned, buffers retained");
+        }
+        return;
+    }
+    g_cq.faulted = false;
+    g_cq.last_used_idx = 0;
+    g_cq.next_avail = 0;
+
+    // The host resource a queued UNREF named is gone. A backing that
+    // cleanup was to free is fresh and never CPU-mapped (free_backing),
+    // and the device no longer holds it.
+    if (__atomic_exchange_n(&g_pending_cleanup.active, false, __ATOMIC_ACQ_REL) && g_pending_cleanup.free_backing)
+        FreeScanoutBacking(g_pending_cleanup.backing_phys, g_pending_cleanup.backing_bytes);
+
+    // The scanout backing is what the CPU framebuffer maps, also after a
+    // failed mode reset left the scanout down (its fields stay set then).
+    // While the framebuffer maps it at the scanout's geometry it is
+    // preserved for VirtioGpuRestoreScanout (see g_preserved_backing), so
+    // the restart re-creates the scanout on it and never rebinds the
+    // framebuffer. Otherwise it is retired: a later scanout call frees it
+    // once FramebufferGet() is observed off it.
+    if (g_scanout.backing_va != nullptr)
+    {
+        TryReleaseRetiredBacking();
+        const auto fb = ::duetos::drivers::video::FramebufferGet();
+        const bool fb_on_backing =
+            fb.virt == g_scanout.backing_va && fb.width == g_scanout.width && fb.height == g_scanout.height;
+        if (fb_on_backing && g_preserved_backing.backing.va == nullptr)
+        {
+            g_preserved_backing = {{static_cast<::duetos::mm::PhysAddr>(g_scanout.backing_phys),
+                                    g_scanout.backing_bytes, g_scanout.backing_va},
+                                   g_scanout.width,
+                                   g_scanout.height};
+            KLOG_DEBUG_V("drivers/gpu/virtio_gpu", "device reset: framebuffer backing preserved for restore (bytes)",
+                         g_scanout.backing_bytes);
+        }
+        else if (!PublishRetiredBacking(static_cast<::duetos::mm::PhysAddr>(g_scanout.backing_phys),
+                                        g_scanout.backing_bytes, g_scanout.backing_va))
+        {
+            // Same bounded leak as a mode reset with a busy retired slot.
+            KLOG_WARN("drivers/gpu/virtio_gpu", "device reset: retired slot busy; scanout backing kept allocated");
+        }
+    }
+    if (g_scanout_surface != kInvalidGpuResource)
+        GpuSurfaceRelease(g_scanout_surface);
+    if (g_scanout_vram != kInvalidGpuResource)
+        GpuVramRelease(g_scanout_vram);
+    g_scanout_surface = kInvalidGpuResource;
+    g_scanout_vram = kInvalidGpuResource;
+    g_scanout = {};
+    // GAP: DPMS state (dpms.cpp) is not replayed onto the re-created
+    // scanout — a restart while the display is DPMS-off brings the scanout
+    // back enabled while dpms.cpp still reports the low-power state —
+    // revisit when GpuInit re-applies the DPMS target after SetupScanout.
+    g_scanout_enabled = true;
+}
+
+// Whether the bound device may still reference driver memory or carries a
+// live queue: up, or poisoned by a timeout / unconfirmed reset. A queue
+// that is neither was never published or was released by a completed
+// reset, so another function may take the driver over.
+bool DriverHoldsDevice()
+{
+    return g_cq.up || g_cq.faulted;
+}
+
+} // namespace
+
+bool VirtioGpuSetupScanout(u32 width, u32 height)
+{
+    TryReleaseRetiredBacking();
+    if (g_preserved_backing.backing.va != nullptr)
+    {
+        // The framebuffer draws into the preserved run; a scanout on other
+        // frames would leave it there (see g_preserved_backing).
+        KLOG_WARN("drivers/gpu/virtio_gpu", "setup-scanout refused: framebuffer backing awaits restore");
+        return false;
+    }
+    return SetupScanoutOn(width, height, nullptr);
+}
+
+VirtioGpuRestoreResult VirtioGpuRestoreScanout()
+{
+    if (g_preserved_backing.backing.va == nullptr)
+        return VirtioGpuRestoreResult::kNothingPreserved;
+    if (g_scanout.ready)
+    {
+        // Unreachable after a completed reset (it clears g_scanout); a live
+        // scanout here is not ours to replace.
+        KLOG_WARN("drivers/gpu/virtio_gpu", "restore-scanout: a scanout is already live; preserved backing kept");
+        return VirtioGpuRestoreResult::kFailed;
+    }
+    // SetupScanoutOn never frees a supplied backing, on success or failure.
+    if (!SetupScanoutOn(g_preserved_backing.width, g_preserved_backing.height, &g_preserved_backing.backing))
+    {
+        KLOG_WARN("drivers/gpu/virtio_gpu", "restore-scanout failed; framebuffer stays on the preserved backing");
+        return VirtioGpuRestoreResult::kFailed;
+    }
+    g_preserved_backing = {};
+    arch::SerialWrite("[virtio-gpu] restore-scanout OK: scanout re-created on the framebuffer's backing\n");
+    return VirtioGpuRestoreResult::kRestored;
+}
+
 bool VirtioGpuResetScanout(u32 width, u32 height)
 {
+    TryReleaseRetiredBacking();
     if (g_scanout.ready && g_scanout.width == width && g_scanout.height == height)
         return true;
     if (!g_scanout.ready)
@@ -1166,12 +1754,17 @@ bool VirtioGpuResetScanout(u32 width, u32 height)
         return false;
     }
 
-    // Remember the live geometry so that if the new-size setup fails
-    // AFTER we've torn the old resource down (a device-command failure
-    // the feasibility probe below can't predict), we can rebuild the
-    // PREVIOUS mode instead of leaving the screen bound to freed memory.
+    // Remember the live geometry AND backing so that if the new-size
+    // setup fails AFTER we've torn the old resource down (a device-command
+    // failure the feasibility probe below can't predict), we can rebuild
+    // the PREVIOUS mode on the very same frames. The CPU framebuffer
+    // (framebuffer.cpp) maps this backing until the caller rebinds it, so
+    // the frames are not returned to the allocator unless a replacement
+    // scanout on DIFFERENT frames is committed.
     const u32 old_width = g_scanout.width;
     const u32 old_height = g_scanout.height;
+    const ExistingBacking old_backing = {static_cast<::duetos::mm::PhysAddr>(g_scanout.backing_phys),
+                                         g_scanout.backing_bytes, g_scanout.backing_va};
 
     // Feasibility probe: confirm the new backing run is allocatable
     // BEFORE tearing the live scanout down. If the contiguous frames
@@ -1203,26 +1796,53 @@ bool VirtioGpuResetScanout(u32 width, u32 height)
         req->r.height = g_scanout.height;
         req->scanout_id = g_scanout.scanout_id;
         req->resource_id = 0u; // detach
-        if (!SubmitHeaderCommand(sizeof(SetScanout), "SET_SCANOUT(detach)"))
+        const HeaderCommandResult detach = SubmitHeaderCommandResultFor(sizeof(SetScanout), "SET_SCANOUT(detach)");
+        if (detach == HeaderCommandResult::kDeviceError)
+            return false; // host refused the detach: old mode still bound and intact
+        if (detach == HeaderCommandResult::kTransportFailure)
+        {
+            // The controlq faulted mid-detach: the host scanout state is
+            // unknown and no further command (UNREF, re-bind) can be sent.
+            AbandonDetachedScanout(old_backing);
+            arch::SerialWrite("[virtio-gpu] reset-scanout: detach did not complete; scanout down, old backing "
+                              "retained\n");
             return false;
+        }
     }
 
-    // RESOURCE_UNREF the old 2D resource. The host drops its backing
-    // reference; we then return the guest frames to the allocator.
+    // RESOURCE_UNREF the old 2D resource. Its ACK means the host dropped
+    // its backing reference (UNREF detaches backing), so the device no
+    // longer reads these frames; the CPU framebuffer still may.
     {
         ClearIoBuffers(sizeof(ResUnref), sizeof(GpuCtrlHdr));
         auto* req = reinterpret_cast<volatile ResUnref*>(g_cq.req_buf);
         FillCtrlHdr(&req->hdr, kCmdResourceUnref);
         req->resource_id = g_scanout.resource_id;
         req->padding = 0;
-        if (!SubmitHeaderCommand(sizeof(ResUnref), "RESOURCE_UNREF"))
+        const HeaderCommandResult unref = SubmitHeaderCommandResultFor(sizeof(ResUnref), "RESOURCE_UNREF");
+        if (unref != HeaderCommandResult::kOk)
+        {
+            // The detach above was ACKed, so the host no longer scans the
+            // old resource out, but the resource (and the backing the CPU
+            // framebuffer maps) still exists. Re-bind it so the old mode is
+            // live again instead of reporting "ready" over a dark scanout;
+            // only a device-error UNREF leaves a controlq to try that on.
+            if (unref == HeaderCommandResult::kDeviceError && RebindLiveScanoutResource())
+            {
+                arch::SerialWrite("[virtio-gpu] reset-scanout: RESOURCE_UNREF refused; previous resource re-bound, "
+                                  "old mode kept\n");
+                return false;
+            }
+            AbandonDetachedScanout(old_backing);
+            arch::SerialWrite("[virtio-gpu] reset-scanout: RESOURCE_UNREF failed and the previous resource could "
+                              "not be re-bound; scanout down, old backing retained\n");
             return false;
+        }
     }
 
-    // Return the old backing frames + retire the resource-accountant
-    // handles so the leak detector's snapshot stays honest.
-    const u64 old_pages = (g_scanout.backing_bytes + kPageSize - 1) / kPageSize;
-    ::duetos::mm::FreeContiguousFrames(static_cast<::duetos::mm::PhysAddr>(g_scanout.backing_phys), old_pages);
+    // Retire the resource-accountant handles so the leak detector's
+    // snapshot stays honest; whichever scanout is rebuilt below
+    // registers fresh ones.
     if (g_scanout_surface != kInvalidGpuResource)
         GpuSurfaceRelease(g_scanout_surface);
     if (g_scanout_vram != kInvalidGpuResource)
@@ -1241,22 +1861,54 @@ bool VirtioGpuResetScanout(u32 width, u32 height)
     arch::SerialWrite("x");
     arch::SerialWriteHex(height);
     arch::SerialWrite("\n");
-    if (VirtioGpuSetupScanout(width, height))
+    if (SetupScanoutOn(width, height, nullptr))
+    {
+        // The new scanout lives on fresh frames and the device dropped the
+        // old ones at the UNREF ACK, but the CPU framebuffer still maps
+        // them until the caller rebinds it. Retire them; the next scanout
+        // entry point (normally the compose's flush) frees them once
+        // FramebufferGet() has moved to the new backing.
+        if (!PublishRetiredBacking(old_backing.phys, old_backing.bytes, old_backing.va))
+        {
+            // An earlier retired run is still framebuffer-mapped (its
+            // rebind never happened) or being released right now. Keep
+            // this one allocated for the boot rather than guess which run
+            // the framebuffer will land on: a deliberate, bounded leak of
+            // one framebuffer-sized run per occurrence.
+            arch::SerialWrite("[virtio-gpu] reset-scanout: retired slot busy; old backing kept allocated\n");
+        }
         return true;
+    }
 
-    // New-size setup failed on a device command AFTER teardown — the old
-    // backing is already freed, so there is no previous scanout left to
-    // fall back to passively. Best-effort: rebuild the PREVIOUS mode from
-    // scratch (its frames were just returned to the allocator, so the
-    // contiguous run is available again) so the display recovers rather
-    // than going dark. Return false either way: the REQUESTED mode was
-    // not applied. The caller rebinds the framebuffer to whatever scanout
-    // is live (recovered old mode, or none) by checking `ready`.
+    // New-size setup failed on a device command AFTER teardown. Best
+    // effort: rebuild the PREVIOUS mode on the SAME frames, which the CPU
+    // framebuffer still maps, so the display recovers with its pixels
+    // intact. Return false either way: the REQUESTED mode was not applied.
+    // The caller rebinds the framebuffer to whatever scanout is live
+    // (recovered old mode, or none) by checking `ready`.
     arch::SerialWrite("[virtio-gpu] reset-scanout: new-mode setup failed; restoring previous mode\n");
-    if (old_width != 0 && old_height != 0 && VirtioGpuSetupScanout(old_width, old_height))
+    if (old_width != 0 && old_height != 0 && SetupScanoutOn(old_width, old_height, &old_backing))
+    {
         arch::SerialWrite("[virtio-gpu] reset-scanout: previous mode restored\n");
-    else
-        arch::SerialWrite("[virtio-gpu] reset-scanout: RECOVERY FAILED — scanout is down\n");
+        return false;
+    }
+
+    // Nothing could be rebuilt. The framebuffer still points at the old
+    // frames and there is no live scanout to repoint it at, so keep them
+    // allocated for the boot: returning them would let the compositor's
+    // blits land in whatever the allocator hands out next. Only a
+    // driver-domain restart reclaims the run (HandleDeviceReset retires
+    // it; it is freed once the restarted GpuInit rebinds the
+    // framebuffer), so without one every such double failure (new mode
+    // AND previous-mode rebuild both fail) leaks one framebuffer-sized
+    // run. In practice that is one per boot: with the scanout down,
+    // DisplayModesetAvailable() is false and no further reset is issued.
+    arch::SerialWrite("[virtio-gpu] reset-scanout: RECOVERY FAILED — scanout is down; old backing retained "
+                      "(framebuffer still maps it) phys=");
+    arch::SerialWriteHex(old_backing.phys);
+    arch::SerialWrite("/");
+    arch::SerialWriteHex(old_backing.bytes);
+    arch::SerialWrite("\n");
     return false;
 }
 
@@ -1267,6 +1919,10 @@ const VirtioScanoutInfo& VirtioGpuScanoutInfo()
 
 bool VirtioGpuFlushScanout(u32 x, u32 y, u32 w, u32 h)
 {
+    // The compose that calls this has already presented into the live
+    // framebuffer, so after a mode reset this is where the retired backing
+    // is normally released.
+    TryReleaseRetiredBacking();
     if (!g_scanout.ready)
         return false;
     // When the scanout has been detached via SET_SCANOUT(resource=0)
@@ -1363,5 +2019,77 @@ bool VirtioGpuSetScanoutEnabled(bool enable)
         (void)VirtioGpuFlushScanout(0, 0, g_scanout.width, g_scanout.height);
     return true;
 }
+
+bool VirtioGpuShutdown()
+{
+    if (g_last.common_cfg == nullptr)
+        return true; // never probed (absent device, safe mode) or already shut down
+    const bool reset = ResetDeviceStatus(g_last.common_cfg) == 0;
+    HandleDeviceReset(reset);
+    if (!reset)
+    {
+        KLOG_WARN("drivers/gpu/virtio_gpu", "shutdown: device did not complete reset; state retained");
+        return false;
+    }
+    g_last = {};
+    g_notify_length = 0;
+    g_bound = false;
+    g_bound_addr = {};
+    KLOG_INFO("drivers/gpu/virtio_gpu", "shutdown: device reset; controlq and scanout released");
+    return true;
+}
+
+#if defined(DUETOS_HOST_TEST)
+bool VirtioGpuInstallTestControlq(VirtioGpuTestResponder responder)
+{
+    g_bound = false;
+    g_test_stuck_status = 0;
+    g_cq = {};
+    g_scanout = {};
+    g_pending_cleanup = {};
+    g_retired_backing = {};
+    g_preserved_backing = {};
+    g_scanout_enabled = true;
+    g_scanout_surface = kInvalidGpuResource;
+    g_scanout_vram = kInvalidGpuResource;
+    if (!AllocateQueueRings(g_cq))
+        return false;
+    g_cq.notify_reg = reinterpret_cast<volatile u8*>(&g_test_notify_sink);
+    g_cq.up = true;
+    g_test_responder = responder;
+    return true;
+}
+
+void VirtioGpuInstallTestDevice(volatile u8* common_cfg, volatile u8* notify, u32 notify_len,
+                                VirtioGpuTestResponder responder)
+{
+    g_cq = {};
+    g_scanout = {};
+    g_pending_cleanup = {};
+    g_retired_backing = {};
+    g_preserved_backing = {};
+    g_scanout_enabled = true;
+    g_scanout_surface = kInvalidGpuResource;
+    g_scanout_vram = kInvalidGpuResource;
+    g_bound = false;
+    g_test_stuck_status = 0;
+    g_last = {};
+    g_last.present = true;
+    g_last.common_cfg = common_cfg;
+    g_last.notify = notify;
+    g_notify_length = notify_len;
+    g_test_responder = responder;
+}
+
+u16 VirtioGpuTestControlqSize()
+{
+    return g_cq.queue_size;
+}
+
+void VirtioGpuTestSetResetStuck(u8 status)
+{
+    g_test_stuck_status = status;
+}
+#endif
 
 } // namespace duetos::drivers::gpu

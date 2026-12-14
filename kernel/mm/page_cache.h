@@ -50,8 +50,9 @@ struct PageCacheFileOps
     /// errno.
     i64 (*read)(void* ctx, u64 offset, void* dst, u64 len, u64 file_size);
     /// Write `len` bytes at `offset` (never extends the file; `file_size` as
-    /// for read). Returns bytes written or a negative errno. nullptr = the
-    /// file is read-only.
+    /// for read). Returns bytes written or a negative errno; -2 (ENOENT) /
+    /// -116 (ESTALE) = this file no longer exists (never write to whatever
+    /// holds its name now). nullptr = the file is read-only.
     i64 (*write)(void* ctx, u64 offset, const void* src, u64 len, u64 file_size);
     /// Release `ctx`. Called exactly once.
     void (*destroy)(void* ctx);
@@ -84,7 +85,18 @@ PageCacheFile* PageCacheFileOpen(const PageCacheFileIdentity& id, u64 size, cons
 void PageCacheFileRetain(PageCacheFile* file);
 
 /// Drop a reference. The last one writes back dirty pages, releases the
-/// cached frames and destroys the ctx.
+/// cached frames and destroys the ctx. If the writeback fails (pages stay
+/// dirty), the file object is RETAINED instead -- frames, dirty data and ctx
+/// kept, identity still "in use" -- and retried: a reopen of the same
+/// identity resurrects it, and each later last release of any file retries
+/// one retained file (as do opens, PageCacheWriteback and a once-a-second
+/// retry thread, oldest first). Only transient errors retain: a permanent
+/// one (EROFS, EACCES, ...) drops the data loudly; ENOENT / ESTALE (the
+/// backing object was unlinked) drops it quietly -- the file is gone. After
+/// a bounded number of failed retries (8), or when the retained backlog
+/// exceeds its caps -- 16 files / 2048 dirty pages, plus the retained files
+/// being retried at that moment -- (oldest dropped first), the dirty pages
+/// are dropped with a KLOG_ERROR and PageCacheStats counts them.
 void PageCacheFileRelease(PageCacheFile* file);
 
 u64 PageCacheFileSize(const PageCacheFile* file);
@@ -112,7 +124,10 @@ PageCacheGetStatus PageCacheGetPage(PageCacheFile* file, u64 index, bool require
 void PageCacheNoteFrameDirty(PhysAddr frame);
 
 /// Write every dirty page of `file` back. Returns 0, or a negative errno
-/// (-5, EIO) if any page failed (those stay dirty).
+/// (-5, EIO) if any page failed (those stay dirty). A backend answering
+/// ENOENT / ESTALE (the file was unlinked while mapped) is not a failure:
+/// the object is marked gone, never written again, and returns 0; its
+/// dirty pages stay cached for the mappings.
 i64 PageCacheWriteback(PageCacheFile* file);
 
 /// Keep cached pages coherent with a write(2)-style store that bypassed the
@@ -146,6 +161,9 @@ struct PageCacheStats
     u64 evictions;
     u64 writebacks;
     u64 writeback_errors;
+    u64 retained_files;      // released files kept for a writeback retry (current)
+    u64 dropped_dirty_pages; // dirty pages lost after the retry budget ran out (gone files excluded)
+    u64 retained_evictions;  // retained files dropped because the backlog caps were hit (total)
 };
 PageCacheStats PageCacheStatsRead();
 

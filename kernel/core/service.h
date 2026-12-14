@@ -33,7 +33,10 @@
  *   - Services run with the trusted cap-set + trusted budgets, like
  *     the boot spawns they replace. A per-service sandbox profile is a
  *     future knob (GAP, below) — today every manifest entry is a
- *     kernel-shipped, kernel-trusted program.
+ *     kernel-shipped, kernel-trusted program. Exception (DP-23): a name
+ *     the authenticated service manifest also governs (netd) launches
+ *     with legacy caps AND that row's capability ceiling, and is refused
+ *     when the manifest cannot be read (service_compat_caps.h).
  *   - Restart policy is Never (oneshot) or Always (respawn-on-exit).
  *     The five boot programs are Never; `netd` (the resident TCP echo
  *     daemon) is the first Always entry. OnFailure (respawn only on

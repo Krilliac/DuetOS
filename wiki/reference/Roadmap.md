@@ -295,22 +295,6 @@ landed.)
   re-compile kernel with `-fcf-protection=branch` + per-IDT-vector
   `ENDBR64` prologues, and flip CR4.CET on verified hardware.
 
-### KPTI enable (settled — DEFERRED)
-
-- **Status:** runtime probe
-  (`arch::CpuMitigationsGet().needs_kpti`) is in tree; on a
-  `RDCL_NO=0` boot it emits a loud serial WARN.
-- **Why deferred:** every CPU in the hardware-target matrix
-  reports `RDCL_NO=1` in silicon, making KPTI a 5–30% syscall
-  cost mitigating an attack the hardware already prevents.
-- **Re-open triggers:** a target-fleet CPU lacking `RDCL_NO=1`,
-  or a workload that crosses a trust boundary the hardware can't
-  enforce.
-
----
-
-## Storage and filesystem
-
 ### FAT32 — intra-volume I/O lock-drop (residual)
 
 - **Per-volume lock granularity — LANDED (Wave 14, `259cfadd`).**
@@ -542,7 +526,7 @@ and `kernel/drivers/npu/npu.cpp:50,66`).
   rogue device is confined. No-ops without a DMAR; `iommu=off` cmdline
   escape hatch; verified under `DUETOS_IOMMU_DEVICE=1 tools/qemu/run.sh`
   (translation ENABLED, all device I/O works, 0 faults).
-- **Residual:** (1) **AMD-Vi driver landed (Wave 18, unverified on real AMD silicon):** `kernel/drivers/iommu/amdvi.{h,cpp}` and `amdvi_regs.h` implement MMIO/EFR decode, 256-bit DTEs, 3/4-level identity paging + IVMD ranges, 4 KiB command/event rings, and `AmdViSelfTest` wired into `IommuInit`/`IommuEnableAtBoot` (`iommu.cpp`); bare-metal AMD boot remains pending hardware access. (2) **DMAR fault reporting & MSI IRQ `0x58` landed (Wave 15).** (3) Interrupt remapping (`intremap`) is decoded but not programmed. (4) Per-device domains (real isolation vs the shared identity map) are a later slice.
+- **Residual:** (1) **AMD-Vi driver landed (Wave 18, unverified on real AMD silicon):** `kernel/drivers/iommu/amdvi.{h,cpp}` and `amdvi_regs.h` implement MMIO/EFR decode, 256-bit DTEs, 3/4-level identity paging + IVMD ranges, 4 KiB command/event rings, and `AmdViSelfTest` wired into `IommuInit`/`IommuEnableAtBoot` (`iommu.cpp`); bare-metal AMD boot remains pending hardware access. (2) **DMAR fault reporting & MSI IRQ `0x58` landed (Wave 15).** (3) Interrupt remapping is live on both vendors for IOAPIC pins (VT-d through the DRHD-scoped IOAPIC hook, AMD through the IVRS special-device IRT). MSI/MSI-X still go unremapped (PciMsixRouteSimple does not call IommuAllocIntrRemapEntry), so VT-d keeps GCMD.CFI. (4) Per-device domains landed (DP-20) for AHCI, NVMe, e1000, Intel wired (igb/igc/I219), rtl8125, pcnet, HDA and the virtio drivers. The legacy identity domain remains for xHCI (0C/03), GPU/display (03/xx) and Wi-Fi (02/80) until those drivers attach per device (delete each case from `IommuLegacyIdentityCandidate` when its driver converts). Under QEMU < 10.2.0 AMD isolation blocks DMA but no AMD fault event is logged (QEMU limit); iommu-smoke.sh accepts the probe's BLOCKED verdict there with a GAP line and needs PASS again once CI runs QEMU >= 10.2.0.
 - **Precondition for every new bus-master driver:** map only
   driver-owned buffers into device address space; validate descriptor
   targets. (Hardware-Safety pre-landing row "DMA without IOMMU".)
@@ -691,7 +675,8 @@ managed PE's entry point is a stub that hands control to a runtime. Supporting
 it is not a DLL surface to fill in but a **runtime to host** — metadata and IL
 parsing, a JIT or interpreter, a garbage collector, and the CLR's own threading
 and exception models layered on top of the SEH work already landed. Every other
-open Win32 item (COM, SxS manifests, console, fibers, D3D9, DirectWrite) is
+open Win32 item (console, fibers, D3D9, DirectWrite; COM and SxS manifests
+have landed) is
 bounded by "implement these functions"; this one is bounded by "implement
 another language runtime", and is a multi-session project of its own.
 
@@ -702,8 +687,8 @@ header rather than a confusing loader error -- worth checking that it does.
 
 ### ~~DECISION: should `theme=duet` become the boot default?~~ — SETTLED
 
-**`theme=duet` is the boot default.** `boot/grub/grub.cfg` sets `set default=11`
-(`boot=desktop theme=duet autologin=1`), and `kernel/drivers/video/theme.cpp:1086`
+**`theme=duet` is the boot default.** `boot/grub/grub.cfg` sets `set default=9`
+(`boot=desktop theme=duet`, login-gated; entry 11 is its `autologin=1` twin), and `kernel/drivers/video/theme.cpp:1287`
 initializes `constinit ThemeId g_current = ThemeId::Duet;`. Flat Classic and
 other themes remain selectable via `theme=` cmdline, `Ctrl+Alt+Y`, or Settings.
 
@@ -956,7 +941,7 @@ that `DUETOS_SMOKE_PROFILE` sidecar ISOs in `tools/qemu/run.sh`
 intentionally omit the GRUB `gfxmode=1024x768x32` / `gfxpayload=keep`
 preamble (so `[blend-selftest]` prints `SKIP (framebuffer not available)`
 on minimal serial smoke profiles), whereas the canonical ISO (`boot/grub/grub.cfg`
-default entry 11, `theme=duet`) and `DUETOS_EXTRA_CMDLINE` sidecars
+default entry 9, `theme=duet`, login-gated; run.sh `DUETOS_AUTOLOGIN=1` boots the same theme with `autologin=1`) and `DUETOS_EXTRA_CMDLINE` sidecars
 include GRUB gfxmode setup and emit `[blend-selftest] PASS` +
 `[tactility-selftest] PASS`. Wave 15 aligned `tools/test/tactility-soak.sh`
 to the `theme=duet` default, wired `DUETOS_EXTRA_CMDLINE` theme overrides,
@@ -1014,16 +999,22 @@ rather than inherit the launch path's extension guess. See
   legacy PBKDF2 rows, hardened with strict parallelism/time/overflow bounds
   and lazy migration on `AuthVerify`). Verified via `tests/host/test_auth_argon2_v2.cpp`.
   See [`RBAC-and-Elevation`](../security/RBAC-and-Elevation.md#argon2id-rollout).
-- **v1 — Persistence (RBAC landed Wave 10/11; Auth residual).**
-  `RbacInit` now persists and reloads `/system/secrets/rbac.duet` via
-  Argon2id + ChaCha20-Poly1305 sealed envelopes (`RbacSavePersisted` /
-  `RbacLoadPersisted`, SMP-guarded by `g_rbac_lock` in Wave 11).
-  Remaining: wire `AuthInit` account-table persistence to
-  `/system/secrets/` and TPM wrap-key sealing.
-- **v1 — First-boot installer flow.** Replace the hardcoded
-  `admin / admin` seed with a userland install wizard launched
-  by init when `/system/secrets/` is empty. Blocks on the
-  persistence work above.
+- **v1 — Persistence (Auth landed in sealing slice 4; RBAC residual).**
+  The account table is durable on an installed system: `AUTH.DUE` on the
+  install-recorded system FAT32 volume, sealed (ChaCha20-Poly1305) under a
+  key derived from the per-install root key in `SEALKEY.DAT` (TPM PolicyPCR
+  seal, or an Argon2id boot passphrase on TPM-less machines), with a TPM NV
+  rollback counter. See [Sealing](../security/Sealing.md). Not
+  `/system/secrets/`: that RamVol path is only the RAM-only store of a
+  machine without an installed system volume. Remaining: `RbacInit` still
+  persists `/system/secrets/rbac.duet` (RamVol) under the in-kernel constant
+  `kRbacDefaultBootSealKey`. Move it under the install root key next to
+  `AUTH.DUE` in a later sealing slice.
+- **v1 — First-boot installer flow.** Replace the per-boot random
+  admin one-time password (deep-pass A-S3; printed to COM1 only, never
+  to the console) with a userland
+  install wizard launched by init when the system volume has no sealed store yet (no `AUTH.DUE`).
+  Blocks on the persistence work above.
 - **v1 — Secure Attention Key.** Reserve Ctrl+Alt+Del at the
   PS/2 driver level → kernel-drawn full-screen broker prompt, so
   a paranoid user can force a known-good prompt. The v0 modal is
@@ -1052,6 +1043,16 @@ rather than inherit the launch path's extension guess. See
   (`XhciPortDetach`/`XhciPortReattach`/`XhciHotplugPoll`), verified by
   `HotplugRecoverySelfTest` and `tests/host/test_hotplug_usb_audio_wave19.cpp`.
 - **Residual:** real-hardware physical drive/USB cable pull & insert soak validation.
+
+### Browser — wire the HTTP keep-alive pool and response cache (US13)
+
+`kernel/net/http_pool.{h,cpp}` is correct and has been host-tested since
+w3u-d5, but only its boot self-test calls it; the browser's FetchUrl calls
+`HttpRequest` directly. Decisions needed first: a cache key or purge that
+covers the auth session and Cookie (the jar clears on su/login, the cache
+must too); leaf SPKI attribution for priv-origin pinning on cache hits and
+reused connections; moving TlsState lifetime into `HttpClose`; and a lock
+for the shared pool/cache state.
 
 ### Network Status — real RF scan
 
@@ -1124,6 +1125,170 @@ rather than inherit the launch path's extension guess. See
 
 - **Landed:** Magnifier, docked 4-layer On-Screen Keyboard (`kernel/drivers/video/osk.{h,cpp}`, `[osk-selftest] PASS`, Wave 19), AT-SPI-equivalent 64-node accessibility tree + screen-reader narrator queue (`kernel/accessibility/screen_reader.{h,cpp}`, `[i18n-ime-a11y-selftest] PASS`, Wave 20), Wave 21 `A11yCompositorBridge` (`kernel/accessibility/a11y_compositor.{h,cpp}`, `[i18n-a11y-bridge-selftest] PASS`), and Wave 22 live widget/window focus hooks + audio-cue narration draining (`kernel/i18n/live_ui_hooks.{h,cpp}`, `kernel/drivers/video/widget.cpp`, `[ime-a11y-hooks-selftest] PASS`, `tests/host/test_ime_a11y_live_hooks_wave22.cpp`).
 - **Residual:** spoken phoneme/TTS synthesis engine over HDA/USB audio beyond tone cues.
+
+---
+
+## Third-party runtimes — approved plan (2026-12-12)
+
+The approved order for running real third-party software beyond the
+single-binary case. How ELF and PE apps run **today**, and what each runtime
+needs, is explained on [Running Third-Party Software](../getting-started/Running-Third-Party-Software.md);
+the entries below are the work to close each gap. Every "Today" claim cites
+the file that proves it. Acceptance is always a boot-smoke or host test that
+**fails against the tree before the work** — a runtime that merely compiles is
+not done.
+
+### Linux dynamic runtime — musl loader, `/usr` layout, CPython (then glibc)
+
+- **Status:** musl half landed (staged, not shipped); CPython and glibc absent.
+- **Today:** `PT_INTERP` loading, the musl/glibc fallback tables and the
+  libc syscall surface are in the tree (`kernel/proc/spawn.cpp`,
+  `kernel/loader/elf_loader.cpp`). `tools/build/build-linux-dyn-test.sh`
+  stages musl 1.2.4 (`/lib/ld-musl-x86_64.so.1`, `/etc/ld-musl-x86_64.path`,
+  the MIT notice) plus a dynamic `dyn_main` that `dlopen`s
+  `/usr/lib/libdynplugin.so`, and `tools/test/linux-dyn-smoke.sh` boots it
+  to `[linux-dyn] RESULT PASS`. Package and licence notes:
+  `third_party/musl/README.md`. The image does not carry musl by default;
+  the tree is staged on the FAT32 root ([Linux ABI](../subsystems/Linux-ABI.md),
+  "Dynamic linking").
+- **Scope (remaining):** (1) image-builder and mount-table support for a
+  shipped `/usr` tree (DuetFS root layout; `tools/build/`); (2) CPython
+  built against musl, running a script that uses `os`, `threading`, `socket`
+  and the `ctypes`-free stdlib; (3) only then ship glibc (`ld.so.cache`,
+  locale and NSS data, and the `/proc`/`/sys` surface it probes).
+- **Acceptance:** a boot smoke that runs `python3 -c "import sys, json,
+  threading; print(...)"` and greps a PASS line; a host test pinning the
+  loader fallback tables (`kMuslLdFallbacks` / `kGlibcLdFallbacks`).
+- **Depends on:** image-builder and mount-table support for the `/usr` tree
+  (`tools/build/`); file routing itself is already process-root aware.
+- **Blocks:** native compilers (below), PyTorch, any Linux userland.
+
+### Real `msvcp140`
+
+- **Status:** concurrency, the `_X*` throwers, `__ExceptionPtr*`, `_Lockit` and
+  narrow cout/cin are real; locale, fstream and `std::system_error` are not.
+- **Today:** `userland/libs/msvcp140/` (`msvcp140.c` + `msvcp140_throw.c`, built
+  by `tools/build/build-msvcp140-dll.sh`) provides real `_Mtx_*` / `_Cnd_*` /
+  `_Thrd_*` primitives over `SYS_WAIT_ON_ADDRESS` / `SYS_WAKE_BY_ADDRESS` /
+  `SYS_THREAD_CREATE`; the `std::_X*` helpers raise real C++ exceptions through
+  vcruntime140's `_CxxThrowException`; `__ExceptionPtr*` and `std::_Lockit` are
+  real; narrow `cout` / `cerr` / `clog` / `cin` with decimal number extraction.
+  Pinned by the `msvcp_pe` test PE in the pe-winapi smoke. Still shims
+  (each carries a `// STUB:` / `// GAP:` marker): `std::locale` and facet data,
+  `std::system_error` / `error_category` (`_Throw_C_error` throws
+  `runtime_error`), `fstream`, `wcin`, hex/octal and exponent number parsing,
+  `notify_all_at_thread_exit`, and `regex_error` message text.
+- **Scope:** real `std::locale` / `facet` / `codecvt` / `ctype` classic-locale
+  data; `basic_ios` / `fstream` over `kernel32` file APIs; `std::string`
+  out-of-line members MSVC code imports; `std::system_error` with
+  `generic_category` / `system_category`; `<filesystem>` and `<regex>` error
+  plumbing; `wcin` and the remaining `ios_base` basefield formatting.
+- **Acceptance:** a PE built with MSVC (or clang-cl) that uses `try/catch` on
+  `std::out_of_range`, `std::locale("")`, `std::ifstream` and `std::regex`
+  runs in the smoke harness and prints PASS; the matching rows in
+  Win32-Surface-Status flip from STUB to REAL.
+- **Depends on:** SEH/unwind (landed); nothing else.
+
+### Registry beyond 32 slots, and `msi.dll` for real installers
+
+- **Status:** deliberately small v0; no MSI at all.
+- **Today:** runtime writes land in a **32-slot** sidecar pool; paths are
+  capped at 128 chars, names at 64, payload at 256 bytes; a full pool fails the write
+  with `STATUS_INSUFFICIENT_RESOURCES` (`SidecarAlloc` returns null); app-created
+  keys share a 64-slot pool with a 16-key per-process, per-boot share
+  (`kDynKeysPerProcess`)
+  ([Win32 Registry](../subsystems/Win32-Registry.md); implementation
+  `kernel/subsystems/win32/registry.cpp`, `registry_hive.cpp`, reached through
+  `userland/libs/advapi32/advapi32.c`). There is no `msi` directory under
+  `userland/libs/` and no `msiexec`.
+- **Scope:** (1) replace the fixed pool with a growable keyed store (hash by
+  full path, per-key value lists, bounded by a per-process and a global byte
+  quota) with a full store still failing the write
+  (never losing a value); raise
+  the 256-byte payload cap (installers write long `REG_MULTI_SZ` / blobs);
+  keep the persisted hive format versioned; the quota owner should be durable
+  (per user, persisted in the `k|` record) so it survives reboots; (2) `msi.dll` +
+  `msiexec.exe` implementing the installer-visible `MsiOpenDatabase`,
+  `MsiInstallProduct`, `MsiEnumProducts` family over a table/cabinet reader,
+  with file writes going through `SYS_FILE_WRITE` (cap-gated, per the
+  subsystem-isolation rules).
+- **Acceptance:** a host test inserting >1000 keys then reading all back and
+  surviving a hive save/load; a boot smoke that installs a small `.msi`
+  fixture and finds its files and `Uninstall` registry key.
+- **Depends on:** registry rework before `msi.dll`; the
+  [RBAC + elevation broker](#rbac--elevation-broker--v1-follow-ups) for
+  per-machine installs.
+
+### Native Linux gcc / clang on DuetOS (self-hosting)
+
+- **Status:** not started; gated on the Linux dynamic runtime.
+- **Today:** the OS is cross-built from a host; nothing in-tree compiles on
+  DuetOS. Static binaries run (per-boot `synfull`-class self-tests,
+  [Linux ABI](../subsystems/Linux-ABI.md) "What Will Run").
+- **Scope:** run a musl-hosted `gcc` or `clang` + `binutils` + `make`
+  (and `sh`) on the guest, first compiling a one-file C program, then
+  rebuilding the compiler's own test program, then a DuetOS userland tool.
+  Exercises `fork`/`execve` chains, pipes, many small files, `mmap` of
+  large objects and long-lived processes — the load that exposes VFS
+  and memory-manager bugs.
+- **Acceptance:** in-guest `cc hello.c -o hello && ./hello` prints PASS in a
+  boot smoke; an in-guest build of a small multi-file project matches a
+  host-built checksum.
+- **Depends on:** Linux dynamic runtime (musl, `/usr`), mount-aware
+  routing is already in place. A sustained-FS-write soak (many small
+  files, long-lived writers) is part of this item's scope, not a separate
+  entry.
+
+### .NET through the Win32 path
+
+- **Status:** deferred, owner-acknowledged; see
+  [.NET / CLR hosting](#net--clr-hosting--deferred-owner-acknowledged-2026-07-29).
+  That section holds the scope and rationale; it is **not duplicated here**.
+- **What this plan adds:** the route is the **Win32/PE path** (hosting the
+  Windows CLR or a compatible runtime as PE DLLs over the existing NT
+  surface), not a Linux `dotnet` host. It therefore depends on the
+  `msvcp140` item above (the CLR is C++) and the registry item (the CLR reads
+  `HKLM\SOFTWARE\Microsoft\.NET*`). COM (LANDED 2026-07-29) and SxS manifests
+  (LANDED 2026-07-30) are no longer dependencies; see the Win32 backlog.
+- **Open check carried from that section:** a managed PE should fail with a
+  diagnostic naming the CLR header. A search of `kernel/loader/*.cpp` and
+  `kernel/subsystems/win32/*.cpp` for a COM-descriptor / CLR check found
+  none — **UNVERIFIED** at runtime; add the check and a test when this is
+  picked up.
+
+### GPU compute — real GPU driver, Vulkan compute, then PyTorch Vulkan
+
+- **Status:** no hardware compute path exists.
+- **Today:** the Vulkan ICD is **CPU-side**: `vkCmdDispatch` runs the SPIR-V
+  interpreter on the CPU (`kernel/subsystems/graphics/graphics_vk.cpp`,
+  `ShaderDispatchCompute`) and the ICD "does not route through the Intel ring"
+  (the older line 96 of [Vulkan ICD](../subsystems/Vulkan-ICD.md) is stale on
+  this; see [Graphics Drivers](../drivers/Graphics-Drivers.md) "Known limits").
+  Intel iGPU submission is a NOOP/`MI_STORE_DWORD` self-test, unverified on
+  silicon (the *Intel iGPU command submission* entry above). AMD and NVIDIA
+  have encoders and RPC framing (PM4/SDMA encoders, GPUVM PTE encoding, GSP
+  multi-page cmdq/msgq with typed RPC codecs) but hardware submission is
+  fail-closed or observation-only (`kernel/drivers/gpu/amd_gpu*.cpp`, `nvidia_gsp_*.cpp`); there is **no GPU
+  command queue exposed to userland**.
+- **Scope, in order:** (1) one real driver reaching verified batch execution
+  (Intel Gen9 per the existing entry, or AMD GFX9+), with a kernel GPU
+  virtual-memory/ownership model and fences; (2) a userland submission
+  interface, cap-gated, with per-process GPU address spaces and the IOMMU in
+  front of DMA (see the IOMMU entries); (3) the Vulkan ICD retargeted from the
+  CPU interpreter to that queue for compute (SPIR-V → device ISA, or a vendor
+  compiler); (4) a Linux/musl CPython plus PyTorch built with its Vulkan
+  backend (`USE_VULKAN`), running a tensor add and a small matmul.
+- **CUDA is explicitly out of scope.** CUDA needs NVIDIA's proprietary
+  kernel driver (`nvidia.ko` / the closed `libcuda` stack) and their
+  userspace; there is no open implementation to host, and DuetOS cannot
+  load a Linux kernel module. NVIDIA GPUs are reachable only through the
+  Vulkan path once an open NVIDIA driver (GSP) exists.
+- **Acceptance:** a GPU-resident compute shader writes a checksum buffer that
+  the CPU reads back and compares against the CPU interpreter result; then the
+  PyTorch tensor smoke prints PASS on hardware (QEMU has no Intel/AMD GPU
+  model, so this needs the real-hardware bench named in the Intel entry).
+- **Depends on:** Linux dynamic runtime + CPython; IOMMU; the Intel/AMD driver
+  entries.
 
 ---
 
@@ -1552,9 +1717,12 @@ done, it is merely written.
     baseline pinned with `tpm.baseline=`. A mismatch warns and never
     refuses to boot — refusing would be the lock-out behaviour the
     design set out to avoid. Detection only: nothing signs a PCR set
-    and nothing sends one anywhere. Remaining limitation, recorded as a
-    `// GAP:` — the baseline shares storage with the thing it measures,
-    which needs the writable persistent store to fix properly.
+    and nothing sends one anywhere. The isolated sealed baseline
+    (TPMBASE.DAT, `tpm.baseline=seal`/`require`) is anchored to TPM NV
+    counter 0x018D0E02, which narrows rollback and catches deletion;
+    remaining `// GAP:` (tpm_measure.h) — `seal` after deleting the store
+    re-provisions without owner authorisation (rollback narrowed, not
+    closed), and nothing has run against a physical TPM/swtpm.
 30. **Secure Boot chain verification.**
 31. ~~**Bluetooth (HCI + L2CAP/RFCOMM/GATT/A2DP + UART H4/H5).**~~ **LANDED (Waves 19 & 23):** HCI parser + `btusb` ACL/LE scan+connect transport + L2CAP B/K-frame mux + TS 07.10 RFCOMM + ATT/GATT Battery (`0x180F`) / HOGP (`0x1812` LE HID binding) + AVDTP v1.3 / SBC A2DP (`kernel/net/bluetooth/`, `[bt-upper-selftest] PASS`, `test_bt_l2cap_gatt_a2dp_wave19`), plus Wave 23 HCI UART H4 / Three-Wire H5 framing + vendor baud negotiation (`btuart.{h,cpp}`, `BtUartSelfTest`, `test_usb_storage_bt_wave23`); physical HW radio pairing remains HW-gated.
 32. **Precision touchpad HID & PTP transport** — freestanding HID Usage Page `0x0D` PTP 5-contact decoder, palm rejection, 1F/2F/3F/4F gestures (`kernel/drivers/input/touchpad.{h,cpp}`, `[touchpad-selftest] PASS`, Wave 20), Wave 21 dynamic PTP descriptor parser, bit-aligned report decoder, compositor gesture translator, multi-device manager, and `fuzz_touchpad` (`touchpad_hid.{h,cpp}`), plus Wave 23 `touchpad_ptp.{h,cpp}` (`TouchpadPtpSelfTest` wired in `boot_bringup.cpp`) and `smbus_i2c.{h,cpp}` controller probing landed; physical I2C/USB PTP hardware binding remains HW-gated.
@@ -1618,10 +1786,10 @@ done, it is merely written.
     matrix & distance-weighted scheduler load balancer landed; huge pages and
     memory compression remain).
 54. ~~**io_uring-style async I/O.**~~ **LANDED (Wave 16):** SQ/CQ ring engine (`kernel/fs/io_uring.{h,cpp}`, `test_iouring_b2_wave16.cpp`).
-55. **Real-time scheduling class & cgroup-style resource limits** — Wave 20 freestanding `SCHED_FIFO`/`SCHED_RR` (`1..99`) O(1) bitmap + RT bandwidth throttle (`kernel/sched/rt_policy.{h,cpp}`) and hierarchical cgroup v2 controller (`kernel/proc/cgroup.{h,cpp}`, `[rt-cgroup-selftest] PASS`), Wave 21 `/sys/fs/cgroup` v2 control-file engine (`kernel/proc/cgroup_fs.{h,cpp}`, `[cgroup-fs-selftest] PASS`), and Wave 22 Linux `/sys/fs/cgroup` syscall bridge + `sched_setscheduler`/`sched_getscheduler`/`sched_setparam`/`sched_getparam`/`sched_get_priority_{min,max}`/`sched_rr_get_interval` (`kernel/subsystems/linux/{cgroup_linux.{h,cpp},syscall_sched.cpp}`, `[cgroup-linux-selftest] PASS`, `tests/host/test_linux_cgroup_rt_wave22.cpp`) landed; full RT runqueue preemption inside `sched.cpp` remains follow-on.
+55. **Real-time scheduling class & cgroup-style resource limits** — Wave 20 freestanding `SCHED_FIFO`/`SCHED_RR` (`1..99`) O(1) bitmap + RT bandwidth throttle (`kernel/sched/rt_policy.{h,cpp}`) and hierarchical cgroup v2 controller (`kernel/proc/cgroup.{h,cpp}`, `[rt-cgroup-selftest] PASS`), Wave 21 `/sys/fs/cgroup` v2 control-file engine (`kernel/proc/cgroup_fs.{h,cpp}`, `[cgroup-fs-selftest] PASS`), and Wave 22 Linux `/sys/fs/cgroup` syscall bridge + `sched_setscheduler`/`sched_getscheduler`/`sched_setparam`/`sched_getparam`/`sched_get_priority_{min,max}`/`sched_rr_get_interval` (`kernel/subsystems/linux/{cgroup_linux.{h,cpp},syscall_sched.cpp}`, `[cgroup-linux-selftest] PASS`, `tests/host/test_linux_cgroup_rt_wave22.cpp`) landed; `CLONE_THREAD` now charges `pids.max` and cgroup `getdents64` lists the extended control files (w3u-a12). Full RT runqueue preemption inside `sched.cpp`, scheduler/mm/IO enforcement of `cpu.max`/`memory.max`/`io.max`, and `cgroup.subtree_control` delegation remain follow-on (GAP-marked).
 56. **Checkpoint / restore** — Wave 20 deterministic CRC32 binary image codec (`kernel/proc/checkpoint.{h,cpp}`), Wave 21 A/B-slot CRC32-verified VFS stream controller (`kernel/proc/checkpoint_io.{h,cpp}`), and Wave 22 `SYS_CHECKPOINT_OP = 238` syscall & `CheckpointSessionRegistry` (`kernel/core/sys_checkpoint_livepatch.{h,cpp}`, `[chkpt-livepatch-sys-selftest] PASS`, `tests/host/test_checkpoint_livepatch_syscall_wave22.cpp`) landed; live multi-thread process freeze/rehydrate remains follow-on.
 57. **Kernel live patching** — Wave 20 atomic staging/quiescence/rel32/KCFI + rollback ledger (`kernel/core/livepatch.{h,cpp}`), Wave 21 signed Ed25519+SHA-256 ELF64 `.kpatch` relocator (`kernel/core/livepatch_elf.{h,cpp}`), and Wave 22 `SYS_LIVEPATCH_OP = 239` cap-gated syscall + `live-update` shell integration (`kernel/core/sys_checkpoint_livepatch.{h,cpp}`, `kernel/shell/shell_live_update.cpp`, `[chkpt-livepatch-sys-selftest] PASS`, `fuzz_kpatch`) landed.
-58. **Crash reporting with symbolisation; sampling profiler** — Wave 20 multi-frame callstack sampling profiler + hotspot fold/report formatter (`kernel/diag/profiler.{h,cpp}`, `[checkpoint-profiler-selftest] PASS`) + Wave 21 folded flamegraph/top-K/heartbeat perf reporter (`kernel/diag/perf_report.{h,cpp}`, `heartbeat.cpp`, `[checkpoint-perf-selftest] PASS`) landed alongside `perf_profile.{h,cpp}`; live PMU NMI hook remains follow-on.
+58. **Crash reporting with symbolisation; sampling profiler** — Wave 20 multi-frame callstack sampling profiler + hotspot fold/report formatter (`kernel/diag/profiler.{h,cpp}`, `[checkpoint-profiler-selftest] PASS`) + Wave 21 folded flamegraph/top-K/heartbeat perf reporter (`kernel/diag/perf_report.{h,cpp}`, `heartbeat.cpp`, `[checkpoint-perf-selftest] PASS`) landed alongside `perf_profile.{h,cpp}`; the PMU NMI sampling hook is live (`kernel/arch/x86_64/nmi_watchdog.cpp` calls `diag::PerfRecord` on every counter-0 overflow it owns, f71c68bc); the heartbeat forwards the PMU samples taken since the last beat into the profiler's default session (`PerfSnapshotSince` + `BridgePmuSamplesToProfiler`), so the `[kheartbeat] perf` line reports real samples where perfmon exists.
 
 ### Tier 7 — the differentiator
 

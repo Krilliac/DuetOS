@@ -706,9 +706,8 @@ void CmdStat(u32 argc, char** argv)
     // tmpfs first (flat namespace).
     if (const char* tmp_leaf = TmpLeaf(path); tmp_leaf != nullptr && *tmp_leaf != '\0')
     {
-        const char* bytes = nullptr;
         u32 len = 0;
-        if (!duetos::fs::TmpFsRead(tmp_leaf, &bytes, &len))
+        if (!duetos::fs::TmpFsRead(tmp_leaf, nullptr, &len))
         {
             ConsoleWrite("STAT: NO SUCH FILE: ");
             ConsoleWriteln(path);

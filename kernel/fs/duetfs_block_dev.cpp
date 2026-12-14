@@ -15,9 +15,11 @@
 // stores the handle in the cookie pointer itself (cast through
 // uptr to avoid a heap alloc).
 
+#include "cpu/critical.h"
 #include "drivers/storage/block.h"
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
+#include "log/klog.h"
 #include "sched/sched.h"
 #include "sync/lockdep.h"
 #include "sync/spinlock.h"
@@ -200,7 +202,59 @@ i32 BlockHandleWrite(void* cookie, u32 lba, const u8* src)
     return drivers::storage::BlockDeviceWrite(handle, sector_lba, sectors_per_block, g_block_io_bounce);
 }
 
+// ---- Metadata lock ----------------------------------------------------
+//
+// Held by the Rust crate (src/meta_lock.rs) across every FFI call that
+// takes a Device, so one call's Fs::open / node + block allocation /
+// directory update / journal commit never interleaves with another's (two
+// creates used to scan the node table concurrently and publish the same
+// inode). Global across volumes: block transfers already share one bounce
+// buffer, so per-volume locks would add no parallelism. Lock order: this
+// mutex, then g_block_io_mutex (taken per transfer inside the call).
+constinit sched::Mutex g_meta_mutex = {
+    .owner = nullptr, .waiters = {}, .class_id = duetos::sync::kLockClassUnclassified};
+
+// duetos_duetfs_meta_lock results; mirrored as LOCK_* in src/meta_lock.rs.
+constexpr u32 kMetaLockNotNeeded = 0;
+constexpr u32 kMetaLockTaken = 1;
+constexpr u32 kMetaLockRefused = 2;
+
 } // namespace
+
+// kMetaLockTaken when this call took g_meta_mutex (the caller passes it back
+// to duetos_duetfs_meta_unlock). kMetaLockNotNeeded when no scheduler task
+// exists yet (single-threaded early boot) or the calling task already owns
+// it (a nested call). kMetaLockRefused inside a critical section, where the
+// mutex cannot be slept on: the Rust side then FAILS the FFI call (fail
+// closed) rather than run it unlocked and race another task's allocation.
+// Such a caller is a bug to fix at its site; the WARN names it once.
+extern "C" u32 duetos_duetfs_meta_lock()
+{
+    sched::Task* me = sched::CurrentTask();
+    if (me == nullptr)
+    {
+        return kMetaLockNotNeeded;
+    }
+    if (__atomic_load_n(&g_meta_mutex.owner, __ATOMIC_ACQUIRE) == me)
+    {
+        return kMetaLockNotNeeded;
+    }
+    if (cpu::CriticalNesting() != 0)
+    {
+        KLOG_ONCE_WARN("duetfs", "FFI call inside a critical section refused (metadata lock cannot sleep)");
+        return kMetaLockRefused;
+    }
+    sched::MutexLock(&g_meta_mutex);
+    return kMetaLockTaken;
+}
+
+extern "C" void duetos_duetfs_meta_unlock(u32 taken)
+{
+    if (taken == kMetaLockTaken)
+    {
+        sched::MutexUnlock(&g_meta_mutex);
+    }
+}
 
 Device MakeMemoryDevice(u8* buf, usize len, bool read_only)
 {
@@ -303,7 +357,7 @@ bool ProbeBlockHandle(u32 block_handle)
         }
     }
     const Device dev = MakeBlockHandleDevice(block_handle);
-    return duetfs_probe(&dev) != 0;
+    return duetfs_probe(&dev) == 1; // kProbeRefused is "could not look", not a volume
 }
 
 } // namespace duetos::fs::duetfs

@@ -39,7 +39,15 @@ namespace duetos::subsystems::linux::internal
 namespace
 {
 
+// renameat2 flags (include/uapi/linux/fs.h).
 constexpr u64 kRenameNoreplace = 0x1;
+constexpr u64 kRenameExchange = 0x2;
+constexpr u64 kRenameWhiteout = 0x4;
+constexpr i64 kRenameEBUSY = -16; // EBUSY; syscall_internal.h has no shared constant
+
+// open(2) access mode (include/uapi/asm-generic/fcntl.h).
+constexpr u32 kOAccmode = 0x3;
+constexpr u32 kORdonly = 0x0;
 
 // Subsystem isolation gate. Every Linux-ABI FS-mutation handler in this
 // TU calls this first; on miss it records the denial and returns -EACCES.
@@ -144,6 +152,37 @@ u32 Fat32VolumeIndexOf(const fs::fat32::Volume* v)
     return 0;
 }
 
+// fs_watch publishers of this TU. Every event carries its volume
+// (FsWatchPublishOnVolume) so inotify matches it only against watches on
+// that same volume: DuetFS / FAT32 event paths are volume-relative, so a
+// bare "/x" matched the same name on every volume. Paths are the backend
+// paths inotify keys its watches on (VfsBackendTarget::backend_path): the
+// full RamVol path, or the volume-relative path with its leading '/'.
+void PublishRamVolEvent(const char* rv_abs, u32 mask)
+{
+    fs::FsWatchPublishOnVolume(fs::FsWatchVolume{static_cast<u32>(fs::VfsBackend::RamVol), 0}, rv_abs, mask);
+}
+
+void PublishDuetFsEvent(u32 duet_handle, const char* duet_sub, u32 mask)
+{
+    fs::FsWatchPublishOnVolume(fs::FsWatchVolume{static_cast<u32>(fs::VfsBackend::DuetFs), duet_handle}, duet_sub,
+                               mask);
+}
+
+// The FAT32 calls here take the leaf WITHOUT its leading '/'; watch keys
+// (and the Win32 router's FAT32 events) carry it, so add it back.
+void PublishFat32Event(const fs::fat32::Volume* v, const char* leaf, u32 mask)
+{
+    char path[258];
+    u32 n = 0;
+    path[n++] = '/';
+    for (const char* c = (leaf[0] == '/') ? leaf + 1 : leaf; *c != '\0' && n < sizeof(path) - 1; ++c)
+        path[n++] = *c;
+    path[n] = '\0';
+    fs::FsWatchPublishOnVolume(fs::FsWatchVolume{static_cast<u32>(fs::VfsBackend::Fat32), Fat32VolumeIndexOf(v)}, path,
+                               mask);
+}
+
 const fs::fat32::Volume* ResolveFat32ForMutation(const core::Process* p, const char* canon, char (&out_leaf)[256])
 {
     out_leaf[0] = '\0';
@@ -166,6 +205,36 @@ const fs::fat32::Volume* ResolveFat32ForMutation(const core::Process* p, const c
     if (!LinuxFat32MountVisible(p))
         return nullptr;
     return CopyMutPath(out_leaf, StripFatPrefix(canon)) ? fs::fat32::Fat32Volume(0) : nullptr;
+}
+
+// truncate / ftruncate length gate, in Linux order: a negative length is
+// EINVAL; a length past the largest file a Linux fd can describe is EFBIG
+// (the OFD size mirror and the FAT32 / DuetFS size fields are u32). Every
+// backend arm below narrows the length to u32 after this gate; without it
+// truncate(path, 4 GiB) became truncate(path, 0).
+i64 LinuxTruncateLengthError(u64 length)
+{
+    if (static_cast<i64>(length) < 0)
+        return kEINVAL;
+    static_assert(fs::duetfs::kMaxFileBytes == 0xFFFFFFFFu, "DuetFS file ceiling must match the fd size mirror");
+    if (length > 0xFFFFFFFFull)
+        return kEFBIG;
+    return 0;
+}
+
+// errno for a failed duetfs_truncate (length already within kMaxFileBytes,
+// the u32 on-disk size, by LinuxTruncateLengthError). A file that cannot
+// grow further (per-file extent table full) is EFBIG, as Linux reports a
+// size the filesystem cannot hold; a full volume is ENOSPC; else EIO.
+i64 DuetFsTruncateErrno(u32 st)
+{
+    if (st == fs::duetfs::kStatusNoSpaceExtents)
+        return kEFBIG;
+    if (st == fs::duetfs::kStatusNoSpaceData)
+        return kENOSPC;
+    if (st == fs::duetfs::kStatusReadOnly)
+        return kEROFS;
+    return kEIO;
 }
 
 // Helper for ftruncate on memfd fds (state 14) so DoFtruncate's regular-file
@@ -203,7 +272,7 @@ i64 UnlinkCanonical(core::Process* p, const char* canon)
             return kEACCES;
         if (!fs::RamVolUnlink(rv_abs))
             return kENOENT;
-        fs::FsWatchPublish(rv_abs, fs::FsWatchMask::kDelete);
+        PublishRamVolEvent(rv_abs, fs::FsWatchMask::kDelete);
         return 0;
     }
 
@@ -224,7 +293,7 @@ i64 UnlinkCanonical(core::Process* p, const char* canon)
             return kENOENT;
         if (st != fs::duetfs::kStatusOk)
             return kEIO;
-        fs::FsWatchPublish(duet_sub, fs::FsWatchMask::kDelete);
+        PublishDuetFsEvent(duet_handle, duet_sub, fs::FsWatchMask::kDelete);
         return 0;
     }
 
@@ -240,7 +309,7 @@ i64 UnlinkCanonical(core::Process* p, const char* canon)
         return kEACCES;
     if (!fs::fat32::Fat32DeleteAtPath(v, leaf))
         return kENOENT;
-    fs::FsWatchPublish(leaf, fs::FsWatchMask::kDelete);
+    PublishFat32Event(v, leaf, fs::FsWatchMask::kDelete);
     return 0;
 }
 
@@ -267,7 +336,7 @@ i64 MkdirCanonical(core::Process* p, const char* canon)
             return kEEXIST;
         if (!fs::RamVolMkdir(rv_abs))
             return kEIO;
-        fs::FsWatchPublish(rv_abs, fs::FsWatchMask::kCreate | fs::FsWatchMask::kIsDir);
+        PublishRamVolEvent(rv_abs, fs::FsWatchMask::kCreate | fs::FsWatchMask::kIsDir);
         return 0;
     }
 
@@ -290,7 +359,7 @@ i64 MkdirCanonical(core::Process* p, const char* canon)
             return kENOENT;
         if (st != fs::duetfs::kStatusOk)
             return kEIO;
-        fs::FsWatchPublish(duet_sub, fs::FsWatchMask::kCreate | fs::FsWatchMask::kIsDir);
+        PublishDuetFsEvent(duet_handle, duet_sub, fs::FsWatchMask::kCreate | fs::FsWatchMask::kIsDir);
         return 0;
     }
 
@@ -307,7 +376,7 @@ i64 MkdirCanonical(core::Process* p, const char* canon)
         return kEEXIST;
     if (!fs::fat32::Fat32MkdirAtPath(v, leaf))
         return kEIO;
-    fs::FsWatchPublish(leaf, fs::FsWatchMask::kCreate | fs::FsWatchMask::kIsDir);
+    PublishFat32Event(v, leaf, fs::FsWatchMask::kCreate | fs::FsWatchMask::kIsDir);
     return 0;
 }
 
@@ -336,7 +405,7 @@ i64 RmdirCanonical(core::Process* p, const char* canon)
             return kENOTDIR;
         if (!fs::RamVolRmdir(rv_abs))
             return kENOTEMPTY;
-        fs::FsWatchPublish(rv_abs, fs::FsWatchMask::kDelete | fs::FsWatchMask::kIsDir);
+        PublishRamVolEvent(rv_abs, fs::FsWatchMask::kDelete | fs::FsWatchMask::kIsDir);
         return 0;
     }
 
@@ -362,7 +431,7 @@ i64 RmdirCanonical(core::Process* p, const char* canon)
             return kENOTEMPTY;
         if (st != fs::duetfs::kStatusOk)
             return kEIO;
-        fs::FsWatchPublish(duet_sub, fs::FsWatchMask::kDelete | fs::FsWatchMask::kIsDir);
+        PublishDuetFsEvent(duet_handle, duet_sub, fs::FsWatchMask::kDelete | fs::FsWatchMask::kIsDir);
         return 0;
     }
 
@@ -381,12 +450,40 @@ i64 RmdirCanonical(core::Process* p, const char* canon)
         return kENOTDIR;
     if (!fs::fat32::Fat32RmdirAtPath(v, leaf))
         return kENOTEMPTY;
-    fs::FsWatchPublish(leaf, fs::FsWatchMask::kDelete | fs::FsWatchMask::kIsDir);
+    PublishFat32Event(v, leaf, fs::FsWatchMask::kDelete | fs::FsWatchMask::kIsDir);
+    return 0;
+}
+
+// RENAME_NOREPLACE veto for Fat32RenameAtPathOverwriteIf. `ctx` is the
+// source DirEntry found by the pre-check; only that slot is allowed, so a
+// regular file at the destination -- even one created after the pre-check --
+// vetoes the rename inside the volume-guard hold that would replace it.
+bool Fat32NoReplaceAllow(const fs::fat32::Volume* v, const fs::fat32::DirEntry& e, void* ctx)
+{
+    (void)v;
+    const auto* src = static_cast<const fs::fat32::DirEntry*>(ctx);
+    return e.slot_pos == src->slot_pos && e.slot_gen == src->slot_gen;
+}
+
+// renameat2 flag gate, in Linux order (fs/namei.c do_renameat2): unknown
+// bits, EXCHANGE combined with NOREPLACE / WHITEOUT, and WHITEOUT itself
+// (no backend has overlay whiteouts) are EINVAL. A flag a backend cannot
+// honour must fail; it never degrades to the replacing rename.
+i64 RenameFlagsError(u64 flags)
+{
+    if ((flags & ~(kRenameNoreplace | kRenameExchange | kRenameWhiteout)) != 0)
+        return kEINVAL;
+    if ((flags & kRenameExchange) != 0 && (flags & (kRenameNoreplace | kRenameWhiteout)) != 0)
+        return kEINVAL;
+    if ((flags & kRenameWhiteout) != 0)
+        return kEINVAL;
     return 0;
 }
 
 i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_canon, u64 flags)
 {
+    if (const i64 frc = RenameFlagsError(flags); frc != 0)
+        return frc;
     if (!RequireFsWrite(p))
         return kEACCES;
 
@@ -410,18 +507,41 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
             return kEACCES;
         if (::duetos::security::PersistenceCheck(new_rv_abs, "rename-dst"))
             return kEACCES;
-        if ((flags & kRenameNoreplace) != 0)
+        // RamVol does NOREPLACE and EXCHANGE natively: the existence check /
+        // swap and the relink are one hold of the RamVol lock.
+        const fs::RamVolRenameMode mode = (flags & kRenameExchange) != 0    ? fs::RamVolRenameMode::Exchange
+                                          : (flags & kRenameNoreplace) != 0 ? fs::RamVolRenameMode::NoReplace
+                                                                            : fs::RamVolRenameMode::Replace;
+        switch (fs::RamVolRenameEx(old_rv_abs, new_rv_abs, mode))
         {
-            u64 sz = 0;
-            bool is_dir = false;
-            bool sealed = false;
-            if (fs::RamVolStat(new_rv_abs, &sz, &is_dir, &sealed))
-                return kEEXIST;
-        }
-        if (!fs::RamVolRename(old_rv_abs, new_rv_abs))
+        case fs::RamVolRenameStatus::Ok:
+            break;
+        case fs::RamVolRenameStatus::Exists:
+            return kEEXIST;
+        case fs::RamVolRenameStatus::Invalid:
+            return kEINVAL;
+        case fs::RamVolRenameStatus::NotEmpty:
+            return kENOTEMPTY;
+        case fs::RamVolRenameStatus::IsDir:
+            return kEISDIR;
+        case fs::RamVolRenameStatus::NotDir:
+            return kENOTDIR;
+        case fs::RamVolRenameStatus::Busy:
+            return kRenameEBUSY; // Linux: renaming a mount point
+        case fs::RamVolRenameStatus::Sealed:
+            return kEPERM; // Linux: renaming an immutable inode
+        case fs::RamVolRenameStatus::NotFound:
+        default:
             return kENOENT;
-        fs::FsWatchPublish(old_rv_abs, fs::FsWatchMask::kMovedFrom);
-        fs::FsWatchPublish(new_rv_abs, fs::FsWatchMask::kMovedTo);
+        }
+        PublishRamVolEvent(old_rv_abs, fs::FsWatchMask::kMovedFrom);
+        PublishRamVolEvent(new_rv_abs, fs::FsWatchMask::kMovedTo);
+        if (mode == fs::RamVolRenameMode::Exchange)
+        {
+            // Linux reports an exchange as two moves (fsnotify_move each way).
+            PublishRamVolEvent(new_rv_abs, fs::FsWatchMask::kMovedFrom);
+            PublishRamVolEvent(old_rv_abs, fs::FsWatchMask::kMovedTo);
+        }
         return 0;
     }
 
@@ -446,24 +566,35 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
         const auto dev = fs::duetfs::DeviceForMountHandle(old_duet_h);
         if (dev.read == nullptr)
             return kEIO;
-        if ((flags & kRenameNoreplace) != 0)
+        const u8* old_path = reinterpret_cast<const u8*>(old_duet_sub);
+        const u8* new_path = reinterpret_cast<const u8*>(new_duet_sub);
+        const usize old_max = static_cast<usize>(MutPathLen(old_duet_sub) + 1);
+        const usize new_max = static_cast<usize>(MutPathLen(new_duet_sub) + 1);
+        if ((flags & kRenameExchange) != 0)
         {
+            // Linux resolves both names before asking the filesystem: a
+            // missing one is ENOENT.
             fs::duetfs::LookupResult probe{};
-            if (fs::duetfs::duetfs_lookup(&dev, reinterpret_cast<const u8*>(new_duet_sub),
-                                          static_cast<usize>(MutPathLen(new_duet_sub) + 1),
-                                          &probe) == fs::duetfs::kStatusOk)
-                return kEEXIST;
+            if (fs::duetfs::duetfs_lookup(&dev, old_path, old_max, &probe) != fs::duetfs::kStatusOk ||
+                fs::duetfs::duetfs_lookup(&dev, new_path, new_max, &probe) != fs::duetfs::kStatusOk)
+                return kENOENT;
+            // GAP: DuetFS has no atomic two-name swap -- RENAME_EXCHANGE is
+            // EINVAL (as Linux on a filesystem without it) until ops.rs grows one.
+            return kEINVAL;
         }
-        const u32 st = fs::duetfs::DuetFsRenameTracked(&dev, old_duet_h, reinterpret_cast<const u8*>(old_duet_sub),
-                                                       static_cast<usize>(MutPathLen(old_duet_sub) + 1),
-                                                       reinterpret_cast<const u8*>(new_duet_sub),
-                                                       static_cast<usize>(MutPathLen(new_duet_sub) + 1));
+        // NOREPLACE checks and moves in one FFI call (one metadata-lock
+        // hold). It replaces nothing, so no node needs the tracked retire.
+        const u32 st = (flags & kRenameNoreplace) != 0
+                           ? fs::duetfs::duetfs_rename_noreplace(&dev, old_path, old_max, new_path, new_max)
+                           : fs::duetfs::DuetFsRenameTracked(&dev, old_duet_h, old_path, old_max, new_path, new_max);
+        if (st == fs::duetfs::kStatusNameExists)
+            return kEEXIST;
         if (st == fs::duetfs::kStatusNotFound)
             return kENOENT;
         if (st != fs::duetfs::kStatusOk)
             return kEIO;
-        fs::FsWatchPublish(old_duet_sub, fs::FsWatchMask::kMovedFrom);
-        fs::FsWatchPublish(new_duet_sub, fs::FsWatchMask::kMovedTo);
+        PublishDuetFsEvent(old_duet_h, old_duet_sub, fs::FsWatchMask::kMovedFrom);
+        PublishDuetFsEvent(old_duet_h, new_duet_sub, fs::FsWatchMask::kMovedTo);
         return 0;
     }
 
@@ -485,32 +616,352 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
         return kEACCES;
     if (::duetos::security::PersistenceCheck(new_leaf, "rename-dst"))
         return kEACCES;
+    if ((flags & kRenameExchange) != 0)
+    {
+        // Both names must exist (Linux resolves them first): else ENOENT.
+        fs::fat32::DirEntry probe{};
+        if (!fs::fat32::Fat32LookupPath(old_v, old_leaf, &probe) ||
+            !fs::fat32::Fat32LookupPath(old_v, new_leaf, &probe))
+            return kENOENT;
+        // GAP: FAT32 has no atomic two-name swap -- RENAME_EXCHANGE is EINVAL.
+        return kEINVAL;
+    }
     if ((flags & kRenameNoreplace) != 0)
     {
+        // The pre-check reports any existing target (directories included);
+        // the guarded rename's veto closes the window after it for regular
+        // files. A directory created there makes the overwrite rename fail
+        // (it never replaces a directory); that failure is classified below.
         fs::fat32::DirEntry probe{};
         if (fs::fat32::Fat32LookupPath(old_v, new_leaf, &probe))
             return kEEXIST;
+        fs::fat32::DirEntry src{};
+        if (!fs::fat32::Fat32LookupPath(old_v, old_leaf, &src))
+            return kENOENT;
+        const fs::fat32::Fat32GuardedStatus gst =
+            fs::fat32::Fat32RenameAtPathOverwriteIf(old_v, old_leaf, new_leaf, &Fat32NoReplaceAllow, &src);
+        if (gst == fs::fat32::Fat32GuardedStatus::Vetoed)
+            return kEEXIST;
+        if (gst != fs::fat32::Fat32GuardedStatus::Ok)
+        {
+            // Nothing was renamed; classify the errno only. A target that
+            // exists now appeared after the pre-check: EEXIST, as NOREPLACE
+            // promises, not a generic I/O error.
+            if (fs::fat32::Fat32LookupPath(old_v, new_leaf, &probe))
+                return kEEXIST;
+            if (!fs::fat32::Fat32LookupPath(old_v, old_leaf, &probe))
+                return kENOENT;
+            return kEIO;
+        }
     }
-    if (!fs::fat32::Fat32RenameAtPathOverwrite(old_v, old_leaf, new_leaf))
+    else if (!fs::fat32::Fat32RenameAtPathOverwrite(old_v, old_leaf, new_leaf))
+    {
         return kEIO;
-    fs::FsWatchPublish(old_leaf, fs::FsWatchMask::kMovedFrom);
-    fs::FsWatchPublish(new_leaf, fs::FsWatchMask::kMovedTo);
+    }
+    PublishFat32Event(old_v, old_leaf, fs::FsWatchMask::kMovedFrom);
+    PublishFat32Event(old_v, new_leaf, fs::FsWatchMask::kMovedTo);
     return 0;
 }
 
 } // namespace
 
-// chmod / fchmod / chown / fchown / lchown: v0 has no permission
-// model and no uid/gid model, but mutating metadata requires write
-// capability and target existence matching other FS-mutation handlers.
+namespace
+{
+
+// *at() flag bits (include/uapi/linux/fcntl.h).
+constexpr u64 kAtSymlinkNofollow = 0x100;
+constexpr u64 kAtEmptyPath = 0x1000;
+// chown's "leave this id unchanged" value, (uid_t)-1.
+constexpr u32 kOwnerUnchanged = 0xFFFFFFFFu;
+// utimensat's special tv_nsec values (include/uapi/linux/stat.h).
+constexpr i64 kUtimeNow = (i64{1} << 30) - 1;
+constexpr i64 kUtimeOmit = (i64{1} << 30) - 2;
+// st_mode file-type bits.
+constexpr u32 kStatIfmt = 0170000;
+constexpr u32 kStatIflnk = 0120000;
+
+// st_mode of a 144-byte Linux struct stat (offset 24, little-endian), as
+// LinuxStatCanonicalPath / LinuxFillStatFromSnapshot fill it.
+u32 StatModeOf(const u8* st)
+{
+    return static_cast<u32>(st[24]) | (static_cast<u32>(st[25]) << 8) | (static_cast<u32>(st[26]) << 16) |
+           (static_cast<u32>(st[27]) << 24);
+}
+
+// chmod of a file whose backend stores no permission bits (and is not
+// FAT32 / exFAT, see ResolveModelessFatForMutation): stat reports a fixed
+// mode for it, so only a request for exactly that mode can succeed. Any
+// other request is EPERM -- never a success that stat then contradicts.
+// GAP: only RamVol stores permission bits; DuetFS / ext4 / NTFS and the
+// virtual / pipe / socket / memfd objects do not -- revisit when a
+// backend's on-disk format carries a mode.
+i64 ChmodUnstoredError(u32 reported_mode, u64 mode)
+{
+    const u32 want = static_cast<u32>(mode) & fs::kRamVolModePermMask;
+    return (want == (reported_mode & fs::kRamVolModePermMask)) ? 0 : kEPERM;
+}
+
+// chown: every file reports owner 0:0 (FillStatRaw) and no backend stores an
+// owner, so only "unchanged" ((uid_t)-1) or 0 can succeed; any other id is
+// EPERM (what Linux returns to a caller that may not give the file away).
+// GAP: no uid/gid model for Linux processes (authority is capabilities) --
+// revisit if one lands.
+i64 ChownRequestError(u64 uid, u64 gid)
+{
+    const u32 u = static_cast<u32>(uid);
+    const u32 g = static_cast<u32>(gid);
+    const bool uid_ok = (u == kOwnerUnchanged || u == 0);
+    const bool gid_ok = (g == kOwnerUnchanged || g == 0);
+    return (uid_ok && gid_ok) ? 0 : kEPERM;
+}
+
+// utimensat's times array: null ("now" for both), or two timespecs whose
+// tv_nsec is UTIME_NOW, UTIME_OMIT or in [0, 1e9) (Linux nsec_valid).
+i64 UtimensTimespecError(u64 user_times)
+{
+    if (user_times == 0)
+        return 0;
+    i64 ts[4] = {};
+    if (!mm::CopyFromUser(ts, reinterpret_cast<const void*>(user_times), sizeof(ts)))
+        return kEFAULT;
+    for (u32 i = 0; i < 2; ++i)
+    {
+        const i64 nsec = ts[i * 2 + 1];
+        if (nsec == kUtimeNow || nsec == kUtimeOmit)
+            continue;
+        if (nsec < 0 || nsec >= 1000000000)
+            return kEINVAL;
+    }
+    return 0;
+}
+
+// utimes / futimesat's times array: null, or two timevals whose tv_usec is
+// in [0, 1e6) (Linux do_futimesat). No UTIME_NOW / UTIME_OMIT here.
+i64 UtimesTimevalError(u64 user_times)
+{
+    if (user_times == 0)
+        return 0;
+    i64 tv[4] = {};
+    if (!mm::CopyFromUser(tv, reinterpret_cast<const void*>(user_times), sizeof(tv)))
+        return kEFAULT;
+    for (u32 i = 0; i < 2; ++i)
+    {
+        const i64 usec = tv[i * 2 + 1];
+        if (usec < 0 || usec >= 1000000)
+            return kEINVAL;
+    }
+    return 0;
+}
+
+// Little-endian u64 field of a 144-byte Linux struct stat: st_dev at 0,
+// st_ino at 8 (as syscall_file.cpp FillStatRaw writes them).
+u64 StatU64At(const u8* st, u32 off)
+{
+    u64 v = 0;
+    for (u32 i = 0; i < 8; ++i)
+        v |= static_cast<u64>(st[off + i]) << (i * 8);
+    return v;
+}
+
+// True when the stat answer `st` is FAT32 volume `vol_idx`'s node at `leaf`
+// (volume-relative, no leading '/'): the identity syscall_file.cpp
+// StatFat32Path writes for it. A volume root reports st_dev vol_idx + 1 and
+// st_ino root_cluster; any other entry st_dev 1 and st_ino its first cluster
+// (FillStatFromEntry). LinuxStatCanonicalPath answers the virtual /dev,
+// /proc, /dev/pts and cgroup paths before any mount lookup, with st_dev 0,
+// 2, 5 / 9 or 10, or the fstat of the fd behind a /proc/self/fd/N-style
+// link; this check is what keeps those paths off the FAT32 quiet rule.
+bool StatIsFat32Node(const fs::fat32::Volume* v, u32 vol_idx, const char* leaf, const u8* st)
+{
+    constexpr u64 kStatDevFat32Entry = 1;
+    if (v == nullptr || leaf == nullptr)
+        return false;
+    const u64 dev = StatU64At(st, 0);
+    const u64 ino = StatU64At(st, 8);
+    if (leaf[0] == '\0' || (leaf[0] == '/' && leaf[1] == '\0'))
+        return dev == static_cast<u64>(vol_idx) + 1 && ino == v->root_cluster;
+    if (dev != kStatDevFat32Entry)
+        return false;
+    fs::fat32::DirEntry entry{};
+    return fs::fat32::Fat32LookupPath(v, leaf, &entry) && ino == entry.first_cluster;
+}
+
+// FAT32 and exFAT have no field for a POSIX owner or permission bits, so
+// chmod and chown on them succeed and change nothing, as Linux vfat / exfat
+// mounted with `quiet` do (owner decision 2026-12-13): `install -m755`,
+// `cp -p`, pip script installs and tar run as root treat EPERM there as a
+// hard error. stat keeps reporting the fixed 0644 / 0755 and owner 0:0. A
+// read-only volume is EROFS first, as Linux checks the mount before the
+// filesystem. True when `st`, the LinuxStatCanonicalPath answer for
+// `canon`, came from FAT32 / exFAT; *out_read_only then says whether that
+// volume refuses writes. The backend is the one stat's step 3 / 5 would
+// pick (a mapped FAT32 / exFAT target, else the legacy /disk/0 view), and
+// the stat identity must match it, so a path stat answered itself (the
+// virtual /dev, /proc, /dev/pts and cgroup objects) or from another
+// backend (RamVol, ramfs, DuetFS, ext4, NTFS) is never quiet. Every exFAT
+// target is read-only through the Linux ABI (VfsMapPath* marks it so; open
+// refuses write access).
+bool ResolveModelessFatForMutation(const core::Process* p, const char* canon, const u8* st, bool* out_read_only)
+{
+    constexpr u64 kStatDevExfat = 8;
+    *out_read_only = false;
+    if (p == nullptr || canon == nullptr || st == nullptr)
+        return false;
+    fs::VfsBackendTarget mapped{};
+    if (fs::VfsMapPathForProcess(p, canon, 256, &mapped) && mapped.backend != fs::VfsBackend::Ramfs)
+    {
+        if (mapped.backend == fs::VfsBackend::Fat32)
+        {
+            const fs::fat32::Volume* v = fs::fat32::Fat32Volume(mapped.handle);
+            const char* leaf = (mapped.backend_path[0] == '/') ? (mapped.backend_path + 1) : mapped.backend_path;
+            if (!StatIsFat32Node(v, mapped.handle, leaf, st))
+                return false;
+            *out_read_only = mapped.read_only || fs::fat32::Fat32VolumeIsReadOnly(v);
+            return true;
+        }
+        if (mapped.backend == fs::VfsBackend::Exfat && StatU64At(st, 0) == kStatDevExfat)
+        {
+            *out_read_only = mapped.read_only;
+            return true;
+        }
+        return false;
+    }
+    if (!LinuxFat32MountVisible(p))
+        return false;
+    const fs::fat32::Volume* v0 = fs::fat32::Fat32Volume(0);
+    if (!StatIsFat32Node(v0, 0, StripFatPrefix(canon), st))
+        return false;
+    *out_read_only = fs::fat32::Fat32VolumeIsReadOnly(v0);
+    return true;
+}
+
+// fd twin of ResolveModelessFatForMutation: a regular file opened on FAT32 /
+// exFAT, or a directory fd whose path stats as a FAT32 / exFAT node. A
+// FAT32 fd whose volume has gone away is refused as read-only
+// (Fat32VolumeIsReadOnly(nullptr) is true, as for every FAT32 mutator).
+// GAP: a directory fd is resolved by the path it was opened with (directory
+// snapshot fds carry no backend), so a directory renamed since is judged by
+// whatever now holds that path -- revisit if directory fds gain a backend tag.
+bool ModelessFatFd(core::Process* p, const core::Process::LinuxFd& snap, bool* out_read_only)
+{
+    *out_read_only = false;
+    if (snap.state == 11) // directory snapshot (OpenDirSnapshotFd)
+    {
+        u8 st[144];
+        return LinuxStatCanonicalPath(p, snap.path, true, st) == 0 &&
+               ResolveModelessFatForMutation(p, snap.path, st, out_read_only);
+    }
+    if (snap.state != 2)
+        return false;
+    if (snap.vfs_backing == core::Process::kLinuxFdBackingFat32)
+    {
+        *out_read_only = fs::fat32::Fat32VolumeIsReadOnly(fs::fat32::Fat32Volume(snap.vfs_volume));
+        return true;
+    }
+    if (snap.vfs_backing == core::Process::kLinuxFdBackingExfat)
+    {
+        *out_read_only = true;
+        return true;
+    }
+    return false;
+}
+
+// Store `mode` on the RamVol node `rv_abs` (the only backend that keeps
+// permission bits). EPERM for a sealed node, ENOENT if it went away.
+i64 RamVolChmodErrno(const char* rv_abs, u64 mode)
+{
+    if (::duetos::security::CanaryCheck(rv_abs, "chmod"))
+        return kEACCES;
+    if (::duetos::security::PersistenceCheck(rv_abs, "chmod"))
+        return kEACCES;
+    if (!fs::RamVolChmod(rv_abs, static_cast<u32>(mode)))
+        return fs::RamVolMode(rv_abs, nullptr) ? kEPERM : kENOENT;
+    PublishRamVolEvent(rv_abs, fs::FsWatchMask::kAttrib);
+    return 0;
+}
+
+// chmod by path, after the *at() flags are decoded. The target must exist
+// (stat), RamVol stores the bits, FAT32 / exFAT accept anything and keep
+// nothing, every other backend takes only its reported mode.
+i64 ChmodCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, u64 mode, bool follow_final)
+{
+    if (!RequireFsWrite(p))
+        return kEACCES;
+    char canon[256];
+    const i64 prc = CopyAndCanonicalizeLinuxPathAt(p, dirfd, user_path, canon, follow_final);
+    if (prc < 0)
+        return prc;
+    u8 sbuf[144];
+    const i64 src = LinuxStatCanonicalPath(p, canon, follow_final, sbuf);
+    if (src < 0)
+        return src;
+    const u32 reported = StatModeOf(sbuf);
+    // fchmodat2(AT_SYMLINK_NOFOLLOW) on a symlink: Linux has no symlink modes.
+    if ((reported & kStatIfmt) == kStatIflnk)
+        return kEOPNOTSUPP;
+    bool denied = false;
+    char rv_abs[256];
+    if (ResolveRamVolForMutation(p, canon, rv_abs, &denied))
+        return denied ? kEACCES : RamVolChmodErrno(rv_abs, mode);
+    bool read_only = false;
+    if (ResolveModelessFatForMutation(p, canon, sbuf, &read_only))
+        return read_only ? kEROFS : 0;
+    return ChmodUnstoredError(reported, mode);
+}
+
+// chown by path: the target must exist (stat); FAT32 / exFAT accept any
+// owner and keep none (ResolveModelessFatForMutation), everything else
+// follows ChownRequestError.
+i64 ChownCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, u64 uid, u64 gid, bool follow_final)
+{
+    if (!RequireFsWrite(p))
+        return kEACCES;
+    char canon[256];
+    const i64 prc = CopyAndCanonicalizeLinuxPathAt(p, dirfd, user_path, canon, follow_final);
+    if (prc < 0)
+        return prc;
+    u8 sbuf[144];
+    const i64 src = LinuxStatCanonicalPath(p, canon, follow_final, sbuf);
+    if (src < 0)
+        return src;
+    bool read_only = false;
+    if (ResolveModelessFatForMutation(p, canon, sbuf, &read_only))
+        return read_only ? kEROFS : 0;
+    return ChownRequestError(uid, gid);
+}
+
+// utime / utimes / futimesat / utimensat by path, after the times array was
+// validated: the target must exist (stat).
+// GAP: Linux stat reports no timestamps (every st_*tim is 0), so a valid
+// request has nothing observable to update and succeeds -- revisit by
+// storing into the fs::file_times overlay (fs/file_times.h, today Win32
+// SetFileTime only) once Linux stat reads it.
+i64 TouchCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, bool follow_final)
+{
+    if (!RequireFsWrite(p))
+        return kEACCES;
+    char canon[256];
+    const i64 prc = CopyAndCanonicalizeLinuxPathAt(p, dirfd, user_path, canon, follow_final);
+    if (prc < 0)
+        return prc;
+    u8 sbuf[144];
+    return LinuxStatCanonicalPath(p, canon, follow_final, sbuf);
+}
+
+} // namespace
+
+// chmod / fchmod / chown / fchown / lchown: a request takes effect (RamVol
+// stores permission bits), is a silent no-op (FAT32 / exFAT, vfat `quiet`;
+// see ResolveModelessFatForMutation), or fails rather than report success
+// for a change stat would contradict. Mutating metadata needs kCapFsWrite
+// and an existing target, like every other FS-mutation handler here.
 i64 DoChmod(u64 user_path, u64 mode)
 {
-    return DoFchmodat(kAtFdCwd, user_path, mode, 0);
+    return ChmodCanonicalAt(core::CurrentProcess(), kAtFdCwd, user_path, mode, true);
 }
 
 i64 DoFchmod(u64 fd, u64 mode)
 {
-    (void)mode;
     core::Process* p = core::CurrentProcess();
     if (p == nullptr || fd >= 16)
         return kEBADF;
@@ -519,41 +970,82 @@ i64 DoFchmod(u64 fd, u64 mode)
     core::LinuxFdAcquired acquired{};
     if (!core::LinuxFdAcquire(p, static_cast<u32>(fd), 0, &acquired))
         return kEBADF;
+    i64 rc = 0;
+    const core::Process::LinuxFd& snap = acquired.snapshot;
+    u8 sbuf[144];
+    bool read_only = false;
+    if (!RequireFsWrite(p))
+    {
+        rc = kEACCES;
+    }
+    else if (snap.state == 2 && snap.vfs_backing == core::Process::kLinuxFdBackingRamVol)
+    {
+        // GAP: addressed by the path the fd was opened with (RamVol fds carry
+        // no node handle), so a file renamed or replaced since is missed or
+        // hit in its place — revisit with RamVol fd node handles.
+        rc = fs::routing::IsKernelPrivateRamVolPath(snap.path) ? kEACCES : RamVolChmodErrno(snap.path, mode);
+    }
+    else if (ModelessFatFd(p, snap, &read_only))
+    {
+        rc = read_only ? kEROFS : 0;
+    }
+    else
+    {
+        // Every other object reports a fixed mode (fstat); only that one.
+        rc = LinuxFillStatFromSnapshot(p, snap, sbuf) ? ChmodUnstoredError(StatModeOf(sbuf), mode) : kEBADF;
+    }
     core::LinuxFdAcquiredRelease(&acquired);
-    return 0;
+    return rc;
 }
 
 i64 DoChown(u64 user_path, u64 uid, u64 gid)
 {
-    (void)uid;
-    (void)gid;
-    return DoChmod(user_path, 0);
+    return ChownCanonicalAt(core::CurrentProcess(), kAtFdCwd, user_path, uid, gid, true);
 }
 
 i64 DoFchown(u64 fd, u64 uid, u64 gid)
 {
-    (void)uid;
-    (void)gid;
-    return DoFchmod(fd, 0);
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr || fd >= 16)
+        return kEBADF;
+    // Spectre v1 nospec — see syscall_io.cpp DoWrite for rationale.
+    fd = util::MaskedIndex(fd, 16);
+    core::LinuxFdAcquired acquired{};
+    if (!core::LinuxFdAcquire(p, static_cast<u32>(fd), 0, &acquired))
+        return kEBADF;
+    if (!RequireFsWrite(p))
+    {
+        core::LinuxFdAcquiredRelease(&acquired);
+        return kEACCES;
+    }
+    bool read_only = false;
+    const bool quiet = ModelessFatFd(p, acquired.snapshot, &read_only);
+    core::LinuxFdAcquiredRelease(&acquired);
+    if (quiet)
+        return read_only ? kEROFS : 0;
+    return ChownRequestError(uid, gid);
 }
 
+// lchown: chown of the link itself (the final symlink is not followed).
 i64 DoLchown(u64 user_path, u64 uid, u64 gid)
 {
-    return DoChown(user_path, uid, gid);
+    return ChownCanonicalAt(core::CurrentProcess(), kAtFdCwd, user_path, uid, gid, false);
 }
 
+// utime(path, struct utimbuf*): whole seconds, nothing to range-check; an
+// unreadable buffer is EFAULT.
 i64 DoUtime(u64 user_path, u64 user_buf)
 {
-    (void)user_buf;
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return kEIO;
-    char canon[256];
-    const i64 rc = CopyAndCanonicalizeLinuxPath(p, user_path, canon, true);
-    if (rc < 0)
-        return rc;
-    u8 sbuf[144];
-    return LinuxStatCanonicalPath(p, canon, true, sbuf);
+    if (user_buf != 0)
+    {
+        i64 utimbuf[2] = {};
+        if (!mm::CopyFromUser(utimbuf, reinterpret_cast<const void*>(user_buf), sizeof(utimbuf)))
+            return kEFAULT;
+    }
+    return TouchCanonicalAt(p, kAtFdCwd, user_path, true);
 }
 
 // mknod(path, mode, dev): create a special file (FIFO, char,
@@ -572,6 +1064,8 @@ i64 DoTruncate(u64 user_path, u64 length)
     core::Process* p = core::CurrentProcess();
     if (!RequireFsWrite(p))
         return kEACCES;
+    if (const i64 lrc = LinuxTruncateLengthError(length); lrc != 0)
+        return lrc;
     char canon[256];
     const i64 prc = CopyAndCanonicalizeLinuxPath(p, user_path, canon, true);
     if (prc < 0)
@@ -587,10 +1081,11 @@ i64 DoTruncate(u64 user_path, u64 length)
             return kEACCES;
         if (::duetos::security::PersistenceCheck(rv_abs, "truncate"))
             return kEACCES;
-        if (!fs::RamVolTruncate(rv_abs, length))
+        u64 ram_node = 0;
+        if (!fs::RamVolTruncate(rv_abs, length, &ram_node))
             return kEIO;
-        fs::PageCacheNoteBackingTruncate(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, 0, 0), rv_abs,
-                                         length);
+        fs::PageCacheNoteBackingTruncate(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0),
+                                         rv_abs, length);
         return 0;
     }
 
@@ -611,8 +1106,9 @@ i64 DoTruncate(u64 user_path, u64 length)
             return kENOENT;
         if (probe.kind != fs::duetfs::kKindFile)
             return kEISDIR;
-        if (fs::duetfs::duetfs_truncate(&dev, probe.node_id, static_cast<u32>(length)) != fs::duetfs::kStatusOk)
-            return kEIO;
+        const u32 tst = fs::duetfs::duetfs_truncate(&dev, probe.node_id, static_cast<u32>(length));
+        if (tst != fs::duetfs::kStatusOk)
+            return DuetFsTruncateErrno(tst);
         fs::PageCacheNoteBackingTruncate(
             fs::BackingIdentityOf(core::Process::kLinuxFdBackingDuetFs, duet_handle, probe.node_id,
                                   fs::duetfs::DuetFsNodeGeneration(duet_handle, probe.node_id)),
@@ -660,6 +1156,8 @@ i64 DoFtruncate(u64 fd, u64 length)
     const i64 memfd_rc = TryFtruncateMemfd(p, static_cast<u32>(fd), length);
     if (memfd_rc != 1)
         return memfd_rc;
+    if (const i64 lrc = LinuxTruncateLengthError(length); lrc != 0)
+        return lrc;
 
     core::LinuxFdAcquired acquired{};
     if (!core::LinuxFdAcquire(p, static_cast<u32>(fd), 2, &acquired))
@@ -686,6 +1184,16 @@ i64 DoFtruncate(u64 fd, u64 length)
         core::LinuxFdAcquiredRelease(&acquired);
         return kEBADF;
     }
+    // Linux: ftruncate needs a description opened for writing (FMODE_WRITE),
+    // else EINVAL. The access mode lives in the shared OFD status flags.
+    u32 status_flags = 0;
+    const bool have_flags = core::LinuxFdIoGuardGetStatusFlags(&guard, &status_flags);
+    if (!have_flags || (status_flags & kOAccmode) == kORdonly)
+    {
+        core::LinuxFdIoGuardExit(&guard);
+        core::LinuxFdAcquiredRelease(&acquired);
+        return have_flags ? kEINVAL : kEBADF;
+    }
     core::LinuxFdRegularMetadataCommit identity_commit{};
     // OFD-authoritative backing state (a dup/fork sibling may have refreshed
     // the identity since the acquire snapshot).
@@ -693,26 +1201,33 @@ i64 DoFtruncate(u64 fd, u64 length)
     (void)core::LinuxFdRefreshRetainedRegular(&acquired, &guard, &fresh);
     if (acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingRamVol)
     {
+        u64 ram_node = 0;
         if (fs::routing::IsKernelPrivateRamVolPath(acquired.snapshot.path) ||
-            !fs::RamVolTruncate(acquired.snapshot.path, length))
+            !fs::RamVolTruncate(acquired.snapshot.path, length, &ram_node))
         {
             core::LinuxFdIoGuardExit(&guard);
             core::LinuxFdAcquiredRelease(&acquired);
             return kEIO;
         }
+        // By the node truncated; the shared LinuxPageCacheNoteTruncate below
+        // carries no RamVol node id and is a no-op for RamVol.
+        fs::PageCacheNoteBackingTruncate(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0),
+                                         acquired.snapshot.path, length);
     }
     else if (acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
     {
         const auto dev = fs::duetfs::DeviceForMountHandle(acquired.snapshot.vfs_volume);
         // A retired node id may belong to another file now: never touch it.
-        if (dev.read == nullptr ||
-            fs::duetfs::DuetFsNodeGeneration(fresh.vfs_volume, fresh.first_cluster) != fresh.vfs_generation ||
-            fs::duetfs::duetfs_truncate(&dev, acquired.snapshot.first_cluster, static_cast<u32>(length)) !=
-                fs::duetfs::kStatusOk)
+        const bool live = dev.read != nullptr && fs::duetfs::DuetFsNodeGeneration(
+                                                     fresh.vfs_volume, fresh.first_cluster) == fresh.vfs_generation;
+        const u32 tst =
+            live ? fs::duetfs::duetfs_truncate(&dev, acquired.snapshot.first_cluster, static_cast<u32>(length))
+                 : fs::duetfs::kStatusIo;
+        if (tst != fs::duetfs::kStatusOk)
         {
             core::LinuxFdIoGuardExit(&guard);
             core::LinuxFdAcquiredRelease(&acquired);
-            return kEIO;
+            return DuetFsTruncateErrno(tst);
         }
     }
     else if (acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingFat32)
@@ -881,7 +1396,7 @@ i64 DoSymlinkat(u64 target, i64 newdirfd, u64 linkpath)
             return kEEXIST;
         if (!fs::RamVolSymlink(rv_abs, target_buf))
             return kEIO;
-        fs::FsWatchPublish(rv_abs, fs::FsWatchMask::kCreate);
+        PublishRamVolEvent(rv_abs, fs::FsWatchMask::kCreate);
         return 0;
     }
 
@@ -906,7 +1421,7 @@ i64 DoSymlinkat(u64 target, i64 newdirfd, u64 linkpath)
             return kENOENT;
         if (st != fs::duetfs::kStatusOk)
             return kEIO;
-        fs::FsWatchPublish(duet_sub, fs::FsWatchMask::kCreate);
+        PublishDuetFsEvent(duet_handle, duet_sub, fs::FsWatchMask::kCreate);
         return 0;
     }
 
@@ -920,6 +1435,9 @@ i64 DoRenameat(i64 olddirfd, u64 oldpath, i64 newdirfd, u64 newpath)
 
 i64 DoRenameat2(i64 olddirfd, u64 oldpath, i64 newdirfd, u64 newpath, u64 flags)
 {
+    // Linux rejects bad flags before touching either path.
+    if (const i64 frc = RenameFlagsError(flags); frc != 0)
+        return frc;
     olddirfd = static_cast<i64>(static_cast<i32>(olddirfd));
     newdirfd = static_cast<i64>(static_cast<i32>(newdirfd));
     core::Process* p = core::CurrentProcess();
@@ -936,32 +1454,37 @@ i64 DoRenameat2(i64 olddirfd, u64 oldpath, i64 newdirfd, u64 newpath, u64 flags)
     return RenameCanonical(p, old_canon, new_canon, flags);
 }
 
+// fchownat(dirfd, path, uid, gid, flags). GAP: AT_EMPTY_PATH is accepted
+// but an empty path is not resolved to dirfd itself (path lookup gives
+// ENOENT) — revisit with AT_EMPTY_PATH in the shared path resolver.
 i64 DoFchownat(i64 dirfd, u64 user_path, u64 uid, u64 gid, u64 flags)
 {
-    (void)uid;
-    (void)gid;
-    return DoFchmodat(dirfd, user_path, 0, flags);
+    dirfd = static_cast<i64>(static_cast<i32>(dirfd));
+    if ((flags & ~(kAtSymlinkNofollow | kAtEmptyPath)) != 0)
+        return kEINVAL;
+    return ChownCanonicalAt(core::CurrentProcess(), dirfd, user_path, uid, gid, (flags & kAtSymlinkNofollow) == 0);
 }
 
+// futimesat(dirfd, path, struct timeval[2]): no flags.
 i64 DoFutimesat(i64 dirfd, u64 user_path, u64 user_times)
 {
-    return DoUtimensat(dirfd, user_path, user_times, 0);
-}
-
-i64 DoFchmodat(i64 dirfd, u64 user_path, u64 mode, u64 flags)
-{
-    (void)mode;
     dirfd = static_cast<i64>(static_cast<i32>(dirfd));
     core::Process* p = core::CurrentProcess();
-    if (!RequireFsWrite(p))
-        return kEACCES;
-    const bool follow_final = (flags & 0x100u) == 0;
-    char canon[256];
-    const i64 prc = CopyAndCanonicalizeLinuxPathAt(p, dirfd, user_path, canon, follow_final);
-    if (prc < 0)
-        return prc;
-    u8 sbuf[144];
-    return LinuxStatCanonicalPath(p, canon, follow_final, sbuf);
+    if (p == nullptr)
+        return kEIO;
+    if (const i64 trc = UtimesTimevalError(user_times); trc != 0)
+        return trc;
+    return TouchCanonicalAt(p, dirfd, user_path, true);
+}
+
+// fchmodat(dirfd, path, mode) takes no flags argument (Linux passes 0 to
+// do_fchmodat); the dispatcher hands over r10 regardless, which is whatever
+// the caller left there, so it is ignored. fchmodat2 carries real flags.
+i64 DoFchmodat(i64 dirfd, u64 user_path, u64 mode, u64 flags)
+{
+    (void)flags;
+    dirfd = static_cast<i64>(static_cast<i32>(dirfd));
+    return ChmodCanonicalAt(core::CurrentProcess(), dirfd, user_path, mode, true);
 }
 
 i64 DoFaccessat(i64 dirfd, u64 user_path, u64 mode, u64 flags)
@@ -985,25 +1508,25 @@ i64 DoFaccessat2(i64 dirfd, u64 user_path, u64 mode, u64 flags)
     return DoFaccessat(dirfd, user_path, mode, flags);
 }
 
+// utimensat(dirfd, path, struct timespec[2], flags); path == NULL is
+// futimens(dirfd). Flags and times are validated as Linux does before
+// anything is looked up. GAP: AT_EMPTY_PATH with an empty path is not
+// resolved to dirfd (see DoFchownat).
 i64 DoUtimensat(i64 dirfd, u64 user_path, u64 user_times, u64 flags)
 {
-    (void)user_times;
     dirfd = static_cast<i64>(static_cast<i32>(dirfd));
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return kEIO;
+    if ((flags & ~(kAtSymlinkNofollow | kAtEmptyPath)) != 0)
+        return kEINVAL;
+    if (const i64 trc = UtimensTimespecError(user_times); trc != 0)
+        return trc;
     if (user_path != 0)
-    {
-        if (!RequireFsWrite(p))
-            return kEACCES;
-        const bool follow_final = (flags & 0x100u) == 0;
-        char canon[256];
-        const i64 prc = CopyAndCanonicalizeLinuxPathAt(p, dirfd, user_path, canon, follow_final);
-        if (prc < 0)
-            return prc;
-        u8 sbuf[144];
-        return LinuxStatCanonicalPath(p, canon, follow_final, sbuf);
-    }
+        return TouchCanonicalAt(p, dirfd, user_path, (flags & kAtSymlinkNofollow) == 0);
+    // futimens: Linux refuses AT_SYMLINK_NOFOLLOW without a path.
+    if ((flags & kAtSymlinkNofollow) != 0)
+        return kEINVAL;
     if (dirfd == kAtFdCwd)
         return kEFAULT;
     if (dirfd < 0 || dirfd >= 16)
@@ -1026,14 +1549,20 @@ i64 DoMknodat(i64 dirfd, u64 user_path, u64 mode, u64 dev)
     return DoMknod(user_path, mode, dev);
 }
 
+// utimes(path, struct timeval[2]).
 i64 DoUtimes(u64 user_path, u64 user_times)
 {
-    return DoUtimensat(kAtFdCwd, user_path, user_times, 0);
+    return DoFutimesat(kAtFdCwd, user_path, user_times);
 }
 
+// fchmodat2(dirfd, path, mode, flags): AT_SYMLINK_NOFOLLOW (a symlink is
+// EOPNOTSUPP) and AT_EMPTY_PATH (see DoFchownat's GAP); anything else EINVAL.
 i64 DoFchmodat2(i64 dirfd, u64 user_path, u64 mode, u64 flags)
 {
-    return DoFchmodat(dirfd, user_path, mode, flags);
+    dirfd = static_cast<i64>(static_cast<i32>(dirfd));
+    if ((flags & ~(kAtSymlinkNofollow | kAtEmptyPath)) != 0)
+        return kEINVAL;
+    return ChmodCanonicalAt(core::CurrentProcess(), dirfd, user_path, mode, (flags & kAtSymlinkNofollow) == 0);
 }
 
 } // namespace duetos::subsystems::linux::internal

@@ -749,6 +749,8 @@ namespace duetos::subsystems::linux
 void LinuxSchedOnTaskExit(u64 tid)
 {
     internal::LinuxSchedOnTaskExitImpl(tid);
+    // Release the CLONE_THREAD pids.max charge this task holds (if any).
+    LinuxCgroupOnTaskExit(tid);
     // Linux discards a dead thread's private pending set (tgkill /
     // SIGEV_THREAD_ID instances) with the thread. Runs on the exiting task
     // itself (SchedExitTerminal / the Linux exit path), so CurrentProcess()

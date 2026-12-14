@@ -13,7 +13,6 @@
 
 /* IIDs */
 static const DxGuid kIID_IDirect3D9 = {0x81bdcbca, 0x64d4, 0x426d, {0xae, 0x8d, 0xad, 0x01, 0x47, 0xf4, 0x27, 0x5c}};
-static const DxGuid kIID_IDirect3D9Ex = {0x02177241, 0x69fc, 0x400c, {0x8f, 0xf1, 0x93, 0xa4, 0x4d, 0xf6, 0x86, 0x1d}};
 static const DxGuid kIID_IDirect3DDevice9 = {
     0xd0223b96, 0xbf7a, 0x43fd, {0x92, 0xbd, 0xa4, 0x3b, 0x0d, 0x82, 0xb9, 0xeb}};
 static const DxGuid kIID_IDirect3DResource9 = {
@@ -41,6 +40,8 @@ static const DxGuid kIID_IDirect3DTexture9 = {
  * ---------------------------------------------------------------- */
 
 #define D9_BUF_VTBL_SLOTS 16
+#define D9_D3DERR_INVALIDCALL 0x8876086cUL  /* MAKE_D3DHRESULT(2156) */
+#define D9_D3DERR_NOTAVAILABLE 0x8876086aUL /* MAKE_D3DHRESULT(2154) */
 
 typedef struct D9BufImpl
 {
@@ -282,6 +283,11 @@ static ULONG d9d_Release(D9DeviceImpl* self)
 {
     if (--self->refcount == 0)
     {
+        /* Drop the references SetStreamSource / SetIndices took. */
+        if (self->stream_vb)
+            d9buf_Release(self->stream_vb);
+        if (self->index_buffer)
+            d9buf_Release(self->index_buffer);
         if (self->bb)
             dx_bb_destroy(self->bb);
         dx_heap_free(self);
@@ -477,23 +483,41 @@ static HRESULT d9d_GetFVF(D9DeviceImpl* self, DWORD* out)
     return DX_S_OK;
 }
 
-/* SetStreamSource(streamNumber, vb, offset, stride) — slot 100. */
+/* SetStreamSource(streamNumber, vb, offset, stride) — slot 100. The device
+ * holds a COM reference on the bound buffer, as the D3D9 runtime does, so an
+ * app that Releases its VB while it is still bound cannot leave the draw
+ * path reading freed storage. */
 static HRESULT d9d_SetStreamSource(D9DeviceImpl* self, UINT stream, D9BufImpl* vb, UINT offset, UINT stride)
 {
-    if (!self || stream != 0)
-        return DX_S_OK; /* multi-stream not in v0; quietly accept */
-    self->stream_vb = (vb && vb->lpVtbl == g_d9_vb_vtbl) ? vb : NULL;
+    if (!self)
+        return DX_E_POINTER;
+    if (stream >= 16u) /* D3DCAPS9.MaxStreams */
+        return D9_D3DERR_INVALIDCALL;
+    // GAP: streams 1..15 are accepted and ignored (FVF draws read stream 0 only) — revisit with vertex declarations.
+    if (stream != 0)
+        return DX_S_OK;
+    D9BufImpl* nvb = (vb && vb->lpVtbl == g_d9_vb_vtbl) ? vb : NULL;
+    if (nvb)
+        d9buf_AddRef(nvb);
+    if (self->stream_vb)
+        d9buf_Release(self->stream_vb);
+    self->stream_vb = nvb;
     self->stream_offset = offset;
     self->stream_stride = stride;
     return DX_S_OK;
 }
 
-/* SetIndices(ib) — slot 104. */
+/* SetIndices(ib) — slot 104. Holds a COM reference like SetStreamSource. */
 static HRESULT d9d_SetIndices(D9DeviceImpl* self, D9BufImpl* ib)
 {
     if (!self)
         return DX_E_POINTER;
-    self->index_buffer = (ib && ib->lpVtbl == g_d9_ib_vtbl) ? ib : NULL;
+    D9BufImpl* nib = (ib && ib->lpVtbl == g_d9_ib_vtbl) ? ib : NULL;
+    if (nib)
+        d9buf_AddRef(nib);
+    if (self->index_buffer)
+        d9buf_Release(self->index_buffer);
+    self->index_buffer = nib;
     return DX_S_OK;
 }
 
@@ -573,15 +597,24 @@ static int d9_project_vertex(D9DeviceImpl* self, const float* xyz, BOOL pretrans
     return dxr_project(&v, vp_x, vp_y, vp_w, vp_h, out_x, out_y);
 }
 
-/* Pull (x, y, color) for a vertex from raw bytes via the bound FVF. */
-static int d9_read_vertex(D9DeviceImpl* self, const BYTE* base, UINT idx, UINT stride, int* out_x, int* out_y,
-                          DWORD* out_color)
+/* Pull (x, y, color) for a vertex from raw bytes via the bound FVF.
+ * `limit` is the number of readable bytes at `base` (the bound vertex
+ * buffer past its stream offset); a vertex whose bytes do not fit is
+ * refused, so an index or start vertex past the end never reads outside
+ * the buffer. limit == 0 means caller-owned memory of unknown size
+ * (DrawPrimitiveUP), which the caller sized from primcount. */
+static int d9_read_vertex(D9DeviceImpl* self, const BYTE* base, SIZE_T limit, UINT idx, UINT stride, int* out_x,
+                          int* out_y, DWORD* out_color)
 {
-    const BYTE* p = base + (SIZE_T)idx * stride;
     BOOL pretransformed = (self->fvf & 0x004) != 0;
     int pos_bytes = d9_fvf_pos_bytes(self->fvf);
     if (pos_bytes == 0)
         return 0;
+    const SIZE_T need = (SIZE_T)pos_bytes + (d9_fvf_has_diffuse(self->fvf) ? 4u : 0u);
+    const SIZE_T at = (SIZE_T)idx * (SIZE_T)stride;
+    if (limit != 0 && (at > limit || limit - at < need))
+        return 0;
+    const BYTE* p = base + at;
     float xyz[4] = {0};
     dx_memcpy(xyz, p, pos_bytes);
     if (!d9_project_vertex(self, xyz, pretransformed, out_x, out_y))
@@ -620,10 +653,12 @@ static UINT d9_primcount_to_indexcount(UINT type, UINT primcount)
 }
 
 /* Walk a primitive batch, calling raster on each triangle. base is
- * the pointer to the first vertex; idx_lookup maps a primitive-local
- * index to a vertex-buffer-relative index. */
-static void d9_emit_prims(D9DeviceImpl* self, const BYTE* base, UINT stride, UINT type, UINT vstart, UINT primcount,
-                          const void* indices, UINT index_stride)
+ * the pointer to the first vertex (vb_limit readable bytes, 0 = unknown);
+ * `indices` (idx_count entries) maps a primitive-local index to a
+ * vertex-buffer-relative index. A primitive with an index past idx_count
+ * or a vertex past vb_limit is skipped. */
+static void d9_emit_prims(D9DeviceImpl* self, const BYTE* base, SIZE_T vb_limit, UINT stride, UINT type, UINT vstart,
+                          UINT primcount, const void* indices, UINT index_stride, UINT idx_count)
 {
     UINT v0_off = vstart;
     if (!self->bb)
@@ -667,6 +702,8 @@ static void d9_emit_prims(D9DeviceImpl* self, const BYTE* base, UINT stride, UIN
             UINT ia = a, ib = b, ic = c;
             if (indices)
             {
+                if (a >= idx_count || b >= idx_count || c >= idx_count)
+                    continue;
                 if (index_stride == 4)
                 {
                     ia = ((const UINT*)indices)[a];
@@ -682,11 +719,11 @@ static void d9_emit_prims(D9DeviceImpl* self, const BYTE* base, UINT stride, UIN
             }
             int x0, y0, x1, y1, x2, y2;
             DWORD c0, c1, c2;
-            if (!d9_read_vertex(self, base, ia + v0_off, stride, &x0, &y0, &c0))
+            if (!d9_read_vertex(self, base, vb_limit, ia + v0_off, stride, &x0, &y0, &c0))
                 continue;
-            if (!d9_read_vertex(self, base, ib + v0_off, stride, &x1, &y1, &c1))
+            if (!d9_read_vertex(self, base, vb_limit, ib + v0_off, stride, &x1, &y1, &c1))
                 continue;
-            if (!d9_read_vertex(self, base, ic + v0_off, stride, &x2, &y2, &c2))
+            if (!d9_read_vertex(self, base, vb_limit, ic + v0_off, stride, &x2, &y2, &c2))
                 continue;
             if (c0 == c1 && c1 == c2)
                 dxr_fill_tri(bb, x0, y0, x1, y1, x2, y2, c0);
@@ -704,6 +741,8 @@ static void d9_emit_prims(D9DeviceImpl* self, const BYTE* base, UINT stride, UIN
             UINT ia = a, ib = b;
             if (indices)
             {
+                if (a >= idx_count || b >= idx_count)
+                    continue;
                 if (index_stride == 4)
                 {
                     ia = ((const UINT*)indices)[a];
@@ -717,9 +756,9 @@ static void d9_emit_prims(D9DeviceImpl* self, const BYTE* base, UINT stride, UIN
             }
             int x0, y0, x1, y1;
             DWORD c0, c1;
-            if (!d9_read_vertex(self, base, ia + v0_off, stride, &x0, &y0, &c0))
+            if (!d9_read_vertex(self, base, vb_limit, ia + v0_off, stride, &x0, &y0, &c0))
                 continue;
-            if (!d9_read_vertex(self, base, ib + v0_off, stride, &x1, &y1, &c1))
+            if (!d9_read_vertex(self, base, vb_limit, ib + v0_off, stride, &x1, &y1, &c1))
                 continue;
             (void)c1;
             dxr_line(bb, x0, y0, x1, y1, c0);
@@ -734,8 +773,11 @@ static HRESULT d9d_DrawPrimitive(D9DeviceImpl* self, UINT type, UINT vstart, UIN
         return DX_E_POINTER;
     if (!self->stream_vb || self->stream_stride == 0)
         return DX_E_INVALIDARG;
+    if (self->stream_offset >= self->stream_vb->bytes)
+        return D9_D3DERR_INVALIDCALL;
     const BYTE* base = self->stream_vb->storage + self->stream_offset;
-    d9_emit_prims(self, base, self->stream_stride, type, vstart, primcount, NULL, 0);
+    const SIZE_T limit = (SIZE_T)(self->stream_vb->bytes - self->stream_offset);
+    d9_emit_prims(self, base, limit, self->stream_stride, type, vstart, primcount, NULL, 0, 0);
     return DX_S_OK;
 }
 
@@ -749,13 +791,19 @@ static HRESULT d9d_DrawIndexedPrimitive(D9DeviceImpl* self, UINT type, INT base_
         return DX_E_POINTER;
     if (!self->stream_vb || self->stream_stride == 0 || !self->index_buffer)
         return DX_E_INVALIDARG;
+    UINT index_stride = self->index_buffer->stride == 4u ? 4u : 2u;
+    const SIZE_T idx_off = (SIZE_T)start_idx * index_stride;
+    if (self->stream_offset >= self->stream_vb->bytes || idx_off >= self->index_buffer->bytes)
+        return D9_D3DERR_INVALIDCALL;
     const BYTE* vb_base = self->stream_vb->storage + self->stream_offset;
-    UINT index_stride = self->index_buffer->stride;
-    const BYTE* idx_base = self->index_buffer->storage + start_idx * index_stride;
+    const SIZE_T vb_limit = (SIZE_T)(self->stream_vb->bytes - self->stream_offset);
+    const BYTE* idx_base = self->index_buffer->storage + idx_off;
+    const UINT idx_count = (UINT)(((SIZE_T)self->index_buffer->bytes - idx_off) / index_stride);
     /* d9_emit_prims expects vstart as an offset added to each
      * primitive-local index AFTER index lookup; baseVertex is added
-     * here. */
-    d9_emit_prims(self, vb_base, self->stream_stride, type, (UINT)base_vertex, primcount, idx_base, index_stride);
+     * here (modulo 2^32, so a negative base still lands right). */
+    d9_emit_prims(self, vb_base, vb_limit, self->stream_stride, type, (UINT)base_vertex, primcount, idx_base,
+                  index_stride, idx_count);
     return DX_S_OK;
 }
 
@@ -766,7 +814,7 @@ static HRESULT d9d_DrawPrimitiveUP(D9DeviceImpl* self, UINT type, UINT primcount
         return DX_E_POINTER;
     if (!data || stride == 0)
         return DX_E_INVALIDARG;
-    d9_emit_prims(self, (const BYTE*)data, stride, type, 0, primcount, NULL, 0);
+    d9_emit_prims(self, (const BYTE*)data, 0, stride, type, 0, primcount, NULL, 0, 0);
     return DX_S_OK;
 }
 
@@ -787,25 +835,163 @@ static UINT d9d_GetAvailableTextureMem(D9DeviceImpl* self)
     return 256u * 1024u * 1024u;
 }
 
-/* GetDeviceCaps — slot 7. Fill D3DCAPS9 (496 bytes) with v0
+/* D3DCAPS9 per the Win SDK (d3d9caps.h). Every member is a DWORD/UINT/float
+ * and the two shader-cap sub-structs are DWORD arrays, so the size is 304
+ * bytes on both x86 and x64. */
+typedef struct D9VsCaps20C
+{
+    DWORD Caps;
+    INT DynamicFlowControlDepth;
+    INT NumTemps;
+    INT StaticFlowControlDepth;
+} D9VsCaps20C;
+typedef struct D9PsCaps20C
+{
+    DWORD Caps;
+    INT DynamicFlowControlDepth;
+    INT NumTemps;
+    INT StaticFlowControlDepth;
+    INT NumInstructionSlots;
+} D9PsCaps20C;
+typedef struct D9Caps9C
+{
+    DWORD DeviceType;
+    UINT AdapterOrdinal;
+    DWORD Caps;
+    DWORD Caps2;
+    DWORD Caps3;
+    DWORD PresentationIntervals;
+    DWORD CursorCaps;
+    DWORD DevCaps;
+    DWORD PrimitiveMiscCaps;
+    DWORD RasterCaps;
+    DWORD ZCmpCaps;
+    DWORD SrcBlendCaps;
+    DWORD DestBlendCaps;
+    DWORD AlphaCmpCaps;
+    DWORD ShadeCaps;
+    DWORD TextureCaps;
+    DWORD TextureFilterCaps;
+    DWORD CubeTextureFilterCaps;
+    DWORD VolumeTextureFilterCaps;
+    DWORD TextureAddressCaps;
+    DWORD VolumeTextureAddressCaps;
+    DWORD LineCaps;
+    DWORD MaxTextureWidth;
+    DWORD MaxTextureHeight;
+    DWORD MaxVolumeExtent;
+    DWORD MaxTextureRepeat;
+    DWORD MaxTextureAspectRatio;
+    DWORD MaxAnisotropy;
+    float MaxVertexW;
+    float GuardBandLeft;
+    float GuardBandTop;
+    float GuardBandRight;
+    float GuardBandBottom;
+    float ExtentsAdjust;
+    DWORD StencilCaps;
+    DWORD FVFCaps;
+    DWORD TextureOpCaps;
+    DWORD MaxTextureBlendStages;
+    DWORD MaxSimultaneousTextures;
+    DWORD VertexProcessingCaps;
+    DWORD MaxActiveLights;
+    DWORD MaxUserClipPlanes;
+    DWORD MaxVertexBlendMatrices;
+    DWORD MaxVertexBlendMatrixIndex;
+    float MaxPointSize;
+    DWORD MaxPrimitiveCount;
+    DWORD MaxVertexIndex;
+    DWORD MaxStreams;
+    DWORD MaxStreamStride;
+    DWORD VertexShaderVersion;
+    DWORD MaxVertexShaderConst;
+    DWORD PixelShaderVersion;
+    float PixelShader1xMaxValue;
+    DWORD DevCaps2;
+    float MaxNpatchTessellationLevel;
+    DWORD Reserved5;
+    UINT MasterAdapterOrdinal;
+    UINT AdapterOrdinalInGroup;
+    UINT NumberOfAdaptersInGroup;
+    DWORD DeclTypes;
+    DWORD NumSimultaneousRTs;
+    DWORD StretchRectFilterCaps;
+    D9VsCaps20C VS20Caps;
+    D9PsCaps20C PS20Caps;
+    DWORD VertexTextureFilterCaps;
+    DWORD MaxVShaderInstructionsExecuted;
+    DWORD MaxPShaderInstructionsExecuted;
+    DWORD MaxVertexShader30InstructionSlots;
+    DWORD MaxPixelShader30InstructionSlots;
+} D9Caps9C;
+_Static_assert(sizeof(D9Caps9C) == 304, "D3DCAPS9 size");
+_Static_assert(__builtin_offsetof(D9Caps9C, MaxTextureWidth) == 88, "D3DCAPS9::MaxTextureWidth");
+_Static_assert(__builtin_offsetof(D9Caps9C, MaxTextureHeight) == 92, "D3DCAPS9::MaxTextureHeight");
+_Static_assert(__builtin_offsetof(D9Caps9C, MaxStreams) == 188, "D3DCAPS9::MaxStreams");
+_Static_assert(__builtin_offsetof(D9Caps9C, VertexShaderVersion) == 196, "D3DCAPS9::VertexShaderVersion");
+_Static_assert(__builtin_offsetof(D9Caps9C, MaxVertexShaderConst) == 200, "D3DCAPS9::MaxVertexShaderConst");
+_Static_assert(__builtin_offsetof(D9Caps9C, PixelShaderVersion) == 204, "D3DCAPS9::PixelShaderVersion");
+_Static_assert(__builtin_offsetof(D9Caps9C, DevCaps2) == 212, "D3DCAPS9::DevCaps2");
+_Static_assert(__builtin_offsetof(D9Caps9C, NumSimultaneousRTs) == 240, "D3DCAPS9::NumSimultaneousRTs");
+_Static_assert(__builtin_offsetof(D9Caps9C, VS20Caps) == 248, "D3DCAPS9::VS20Caps");
+_Static_assert(__builtin_offsetof(D9Caps9C, PS20Caps) == 264, "D3DCAPS9::PS20Caps");
+_Static_assert(__builtin_offsetof(D9Caps9C, VertexTextureFilterCaps) == 284, "D3DCAPS9::VertexTextureFilterCaps");
+_Static_assert(__builtin_offsetof(D9Caps9C, MaxPixelShader30InstructionSlots) == 300,
+               "D3DCAPS9::MaxPixelShader30InstructionSlots");
+
+/* GetDeviceCaps — slot 7. Fill D3DCAPS9 (304 bytes) with v0
  * pixel-shader-2.0 / vertex-shader-2.0 caps. Real GPUs report
  * a richer cap set; v0 reports the minimum that most games
  * accept as "fixed-function + PS2". */
+#define D9_DEVTYPE_HAL 1u
+#define D9_DEVTYPE_REF 2u
+#define D9_DEVTYPE_SW 3u
+
+static HRESULT d9_fill_caps(void* caps, DWORD dev_type)
+{
+    if (!caps || (dev_type != D9_DEVTYPE_HAL && dev_type != D9_DEVTYPE_REF && dev_type != D9_DEVTYPE_SW))
+        return D9_D3DERR_INVALIDCALL;
+    D9Caps9C* c = (D9Caps9C*)caps;
+    dx_memzero(c, sizeof(*c));
+    c->DeviceType = dev_type;
+    c->AdapterOrdinal = 0;
+    c->MaxTextureWidth = 8192;
+    c->MaxTextureHeight = 8192;
+    c->MaxStreams = 16;
+    c->MaxPrimitiveCount = 0xFFFFF;
+    c->MaxVertexIndex = 0xFFFFF;
+    c->MaxStreamStride = 255;
+    c->MaxSimultaneousTextures = 8;
+    c->MaxTextureBlendStages = 8;
+    c->NumSimultaneousRTs = 1;
+    c->NumberOfAdaptersInGroup = 1;
+    c->PixelShader1xMaxValue = 1.0f;
+    c->VertexShaderVersion = 0xFFFE0200u; /* D3DVS_VERSION(2, 0) */
+    c->MaxVertexShaderConst = 256;
+    c->PixelShaderVersion = 0xFFFF0200u; /* D3DPS_VERSION(2, 0) */
+    /* Shader 2.0 minimum limits that go with the versions above. */
+    c->VS20Caps.NumTemps = 12;
+    c->VS20Caps.StaticFlowControlDepth = 1;
+    c->PS20Caps.NumTemps = 12;
+    c->PS20Caps.StaticFlowControlDepth = 1;
+    c->PS20Caps.NumInstructionSlots = 96;
+    return DX_S_OK;
+}
+
 static HRESULT d9d_GetDeviceCaps(D9DeviceImpl* self, void* caps)
 {
     (void)self;
-    if (!caps)
-        return DX_E_POINTER;
-    dx_memzero(caps, 496);
-    BYTE* c = (BYTE*)caps;
-    *(DWORD*)(c + 0) = 1;        /* DeviceType = D3DDEVTYPE_HAL */
-    *(DWORD*)(c + 4) = 0;        /* AdapterOrdinal */
-    *(DWORD*)(c + 76) = 8192;    /* MaxTextureWidth */
-    *(DWORD*)(c + 80) = 8192;    /* MaxTextureHeight */
-    *(DWORD*)(c + 392) = 0x0200; /* VertexShaderVersion = vs_2_0 */
-    *(DWORD*)(c + 396) = 256;    /* MaxVertexShaderConst */
-    *(DWORD*)(c + 400) = 0x0200; /* PixelShaderVersion = ps_2_0 */
-    return DX_S_OK;
+    return d9_fill_caps(caps, D9_DEVTYPE_HAL);
+}
+
+/* IDirect3D9::GetDeviceCaps(adapter, devType, D3DCAPS9*) — slot 14. */
+static HRESULT d9_GetDeviceCaps(void* self, UINT adapter, DWORD dev_type, void* caps)
+{
+    (void)self;
+    if (adapter != 0)
+        return D9_D3DERR_INVALIDCALL;
+    return d9_fill_caps(caps, dev_type);
 }
 
 /* GetDisplayMode — slot 8. Fill D3DDISPLAYMODE (16 bytes):
@@ -1014,7 +1200,10 @@ static HRESULT d9_QueryInterface(D9Impl* self, REFIID riid, void** out)
 {
     if (!out)
         return DX_E_POINTER;
-    if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_IDirect3D9) || dx_guid_eq(riid, &kIID_IDirect3D9Ex))
+    /* IDirect3D9Ex is not claimed: this object carries the 17-slot
+     * IDirect3D9 vtable, and an Ex caller would call slots 17..21
+     * (GetAdapterModeCountEx .. GetAdapterLUID) past its end. */
+    if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_IDirect3D9))
     {
         self->refcount++;
         *out = self;
@@ -1114,6 +1303,7 @@ static void d9_init_vtbl_once(void)
     g_d9_vtbl[1] = (void*)d9_AddRef;
     g_d9_vtbl[2] = (void*)d9_Release;
     g_d9_vtbl[4] = (void*)d9_GetAdapterCount;
+    g_d9_vtbl[14] = (void*)d9_GetDeviceCaps;
     g_d9_vtbl[16] = (void*)d9_CreateDevice;
 }
 
@@ -1138,19 +1328,18 @@ __declspec(dllexport) void* Direct3DCreate9(UINT sdk_version)
     return d9_alloc();
 }
 
+/* Direct3DCreate9Ex — D3DERR_NOTAVAILABLE, the documented "D3D9Ex is not
+ * supported here" result that sends titles to their Direct3DCreate9 path.
+ * Handing out the plain IDirect3D9 object as IDirect3D9Ex would let the
+ * caller call CreateDeviceEx (slot 20) past the end of its vtable. */
+// STUB: no IDirect3D9Ex / IDirect3DDevice9Ex — revisit when the Ex vtables (5 + 15 methods) are implemented.
 __declspec(dllexport) HRESULT Direct3DCreate9Ex(UINT sdk_version, void** out)
 {
     (void)sdk_version;
     if (!out)
         return DX_E_POINTER;
-    D9Impl* p = d9_alloc();
-    if (!p)
-    {
-        *out = NULL;
-        return DX_E_OUTOFMEMORY;
-    }
-    *out = p;
-    return DX_S_OK;
+    *out = NULL;
+    return D9_D3DERR_NOTAVAILABLE;
 }
 
 /* Non-Win32 introspection helper for the dx_demo / smoke-test

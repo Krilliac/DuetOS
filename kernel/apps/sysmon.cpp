@@ -13,6 +13,7 @@
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
 #include "drivers/video/theme.h"
+#include "drivers/video/widget.h"
 #include "mm/kheap.h"
 #include "sched/sched.h"
 #include "time/tick.h"
@@ -796,9 +797,14 @@ WindowHandle SysmonWindow()
 
 void SysmonTick()
 {
-    if (!g_state.initted)
-        return;
-    PushNewSample();
+    // The UI ticker calls this outside the compositor lock, while the
+    // sysmon render and its key / mouse handlers run under it. Take the
+    // lock so the ring push never races a render's RingAt walk or a
+    // RingClear from the keyboard (B42).
+    duetos::drivers::video::CompositorLock();
+    if (g_state.initted)
+        PushNewSample();
+    duetos::drivers::video::CompositorUnlock();
 }
 
 void SysmonOnWheel(duetos::i32 dz, duetos::u8 modifiers)

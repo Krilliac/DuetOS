@@ -59,7 +59,10 @@ inline constexpr u32 kInitialRtoMs = 1000;
 inline constexpr u32 kMinRtoMs = 200;
 inline constexpr u32 kMaxRtoMs = 60'000;
 inline constexpr u32 kTimeWaitMs = 4000; ///< 2 * MSL, MSL = 2 s for v0.
-inline constexpr u32 kDelackMs = 200;    ///< Delayed ACK timeout.
+/// An orphaned (released, refs == 0) FIN_WAIT_2 TCB is reset after this
+/// long without the peer's FIN (same default as Linux tcp_fin_timeout).
+inline constexpr u32 kFinWait2OrphanTimeoutMs = 60'000;
+inline constexpr u32 kDelackMs = 200; ///< Delayed ACK timeout.
 
 // MSL — Maximum Segment Lifetime. RFC-793 §3.3 suggests 2 minutes;
 // we use 2 s in v0 because the lab + CI workloads churn TIME_WAIT
@@ -150,14 +153,19 @@ void Init();
 /// line for CI grep.
 void SelfTest();
 
-/// Allocate a listening TCB. `local_ip = 0.0.0.0` binds the wildcard.
-/// `backlog` is clamped to [1, kListenBacklogMax]. Returns
-/// kInvalidTcbId on table-full / port-in-use.
+/// Allocate a listening TCB. `local_ip = 0.0.0.0` binds the wildcard;
+/// a specific `local_ip` only accepts SYNs when it equals the interface
+/// address (a listener bound to any other address, e.g. 127/8, never
+/// matches wire traffic). `backlog` is clamped to [1, kListenBacklogMax].
+/// Returns kInvalidTcbId on table-full / port-in-use.
 TcbId Listen(u32 iface_index, Ipv4Address local_ip, u16 local_port, u32 backlog);
 
 /// Non-blocking accept. Returns kInvalidTcbId when the backlog is
-/// empty. On success, the returned TCB is in ESTABLISHED state and
-/// the caller owns one reference (release with Release).
+/// empty. On success, the returned TCB is in ESTABLISHED state, or
+/// CLOSE_WAIT if the peer half-closed before accept() (its queued data
+/// then EOF are still readable), and the caller owns one reference
+/// (release with Release). Queued children in any other live state are
+/// reset and dropped, never leaked.
 TcbId AcceptNonblocking(TcbId listener, Ipv4Address* out_peer_ip, u16* out_peer_port);
 
 /// Wait queue the listener wakes when a SYN+ACK completes into
@@ -183,7 +191,10 @@ i32 Send(TcbId id, const u8* data, u32 len);
 /// blocks on RecvWaitQueue and retries).
 i32 RecvNonblocking(TcbId id, u8* out, u32 cap);
 
-/// Initiate active close. Sends FIN. Idempotent.
+/// Initiate active close. Idempotent. The FIN is queued behind every
+/// byte already accepted by Send (RFC 9293 3.10.4): it goes out once the
+/// send buffer has fully drained, which may be on a later ACK or window
+/// update, and the TCB stays ESTABLISHED / CLOSE_WAIT until then.
 void Close(TcbId id);
 
 /// Hard reset. Sends RST + drops the TCB.
@@ -198,8 +209,8 @@ bool Alive(TcbId id);
 /// State accessor (diagnostics + readiness probes at the socket layer).
 State GetState(TcbId id);
 
-/// Number of live ESTABLISHED children currently queued in a listening
-/// TCB's accept backlog ring. Returns 0 on invalid/non-listener TCBs.
+/// Number of live accept()able (ESTABLISHED or CLOSE_WAIT) children
+/// currently queued in a listening TCB's accept backlog ring. Returns 0 on invalid/non-listener TCBs.
 u32 BacklogCount(TcbId listener);
 
 /// Number of in-order bytes currently buffered in the TCB's receive ring

@@ -1152,9 +1152,11 @@ i64 LinuxSchedYield()
     sched::SchedYield();
     return 0;
 }
+// Current-task exit (see syscall.h): the NT translator's NtTerminateThread
+// lands here, so this must not take the whole thread group down.
 i64 LinuxExit(u64 status)
 {
-    return DoExitGroup(status);
+    return DoExit(status);
 }
 i64 LinuxGetPid()
 {
@@ -1395,20 +1397,11 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         break;
     }
     case kSysMunmap:
-        // DoMunmap re-checks seals inside its VM transaction (authoritative).
-        // This early check is NOT redundant: IoUringUnmapRange below tears
-        // down io_uring ring mappings outside that transaction, so a sealed
-        // ring must be refused before it runs.
-        if (const auto* cp = core::CurrentProcess();
-            cp != nullptr && LinuxIsRangeSealed(cp->pid, frame->rdi, frame->rsi))
-        {
-            rv = kEPERM;
-        }
-        else
-        {
-            (void)fs::IoUringUnmapRange(core::CurrentProcess(), frame->rdi, frame->rsi);
-            rv = DoMunmap(frame->rdi, frame->rsi);
-        }
+        // DoMunmap does the mseal check, the io_uring ring teardown and the
+        // page release inside one VM transaction. Do not hoist any of them
+        // out here: a check outside the transaction is a TOCTOU against a
+        // sibling thread's mseal(2).
+        rv = DoMunmap(frame->rdi, frame->rsi);
         break;
     case kSysArchPrctl:
         rv = DoArchPrctl(frame->rdi, frame->rsi);
@@ -2438,35 +2431,20 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
     // Thread/process exit hooks placed post-switch so `case kSysExit` /
     // `case kSysExitGroup` keep their exact cooperative-unwind shape:
     //   1. Clear *clear_child_tid and futex-wake 1 waiter (pthread_join).
-    //   2. Raise SIGCHLD (17) on the parent process when the process exits
-    //      (unless parent set SIGCHLD to SIG_IGN).
+    //   2. The sole remaining task detaches io_uring early.
+    // SIGCHLD is not raised here: the kernel's final reap
+    // (core::ProcessCompleteExitFromReaper) raises it once every thread of
+    // the group is gone, for voluntary exits and signal kills alike.
     if (nr == kSysExit || nr == kSysExitGroup)
     {
         LinuxOnThreadExitClearTid();
         LinuxSchedOnTaskExit(sched::CurrentTaskId());
-        if (proc != nullptr && (nr == kSysExitGroup || sched::SchedProcessReadyForExec(proc)))
-        {
+        // Only the sole remaining task may tear down process-wide state
+        // early. exit_group's siblings are flagged but may still be running
+        // (or inside io_uring_enter); the kernel's last-task process destroy
+        // detaches io_uring for them.
+        if (proc != nullptr && sched::SchedProcessReadyForExec(proc))
             fs::IoUringDetachProcess(proc->pid);
-            core::Process* parent = proc->linux_parent;
-            if (parent != nullptr)
-            {
-                constexpr u32 kSigChld = 17;
-                constexpr u64 kSigIgn = 1;
-                core::ScopedProcessRuntimeAccess parent_runtime(parent);
-                if (parent_runtime && LinuxSignalGetHandlerVa(parent, kSigChld) != kSigIgn)
-                {
-                    // Voluntary exit: CLD_EXITED with the low 8 bits of the
-                    // exit code (rdi is still the exit/exit_group argument).
-                    core::LinuxSigInfo info{};
-                    info.signo = kSigChld;
-                    info.code = core::kLinuxCldExitedCode;
-                    info.pid = static_cast<i32>(proc->pid);
-                    info.uid = 0;
-                    info.status = static_cast<i32>(frame->rdi & 0xFFu);
-                    (void)LinuxSignalDeliverInfo(parent, info, 0, true);
-                }
-            }
-        }
     }
 
     // POSIX SIGPIPE (13): deliver to self whenever a pipe/socket write or

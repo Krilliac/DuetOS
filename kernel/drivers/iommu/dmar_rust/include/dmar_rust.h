@@ -25,7 +25,30 @@ inline constexpr u8 kDmarHeaderFlagDmaCtrlPlatformOptIn = 1u << 2;
 
 inline constexpr u32 kDmarMaxDrhds = 16;
 inline constexpr u32 kDmarMaxRmrrs = 16;
+inline constexpr u32 kDmarMaxScopes = 8;
+inline constexpr u32 kDmarMaxScopePath = 4;
 
+// Device Scope types (VT-d spec 8.3.1).
+inline constexpr u8 kDmarScopePciEndpoint = 1;
+inline constexpr u8 kDmarScopePciSubHierarchy = 2;
+inline constexpr u8 kDmarScopeIoapic = 3;
+inline constexpr u8 kDmarScopeHpet = 4;
+inline constexpr u8 kDmarScopeAcpiNamespace = 5;
+
+/// One decoded device scope: `path_len` (device, function) hops from
+/// `start_bus`, stored as path[2*i], path[2*i + 1].
+struct DuetosDmarScope
+{
+    u8 scope_type;
+    u8 enumeration_id;
+    u8 start_bus;
+    u8 path_len;
+    u8 path[2 * kDmarMaxScopePath];
+};
+
+/// `scope_incomplete` != 0: a scope was malformed or did not fit the fixed
+/// arrays, so `scopes[0..n_scopes)` is NOT the whole list and must not be
+/// used to narrow the entry (an RMRR then applies segment-wide).
 struct DuetosDmarDrhd
 {
     u8 flags;
@@ -33,6 +56,10 @@ struct DuetosDmarDrhd
     u16 segment;
     u32 _pad1;
     u64 register_base;
+    u8 n_scopes;
+    u8 scope_incomplete;
+    u8 _pad2[6];
+    DuetosDmarScope scopes[kDmarMaxScopes];
 };
 
 struct DuetosDmarRmrr
@@ -41,7 +68,15 @@ struct DuetosDmarRmrr
     u8 _pad[6];
     u64 base_address;
     u64 limit_address;
+    u8 n_scopes;
+    u8 scope_incomplete;
+    u8 _pad2[6];
+    DuetosDmarScope scopes[kDmarMaxScopes];
 };
+
+static_assert(sizeof(DuetosDmarScope) == 12, "must match lib.rs DuetosDmarScope");
+static_assert(sizeof(DuetosDmarDrhd) == 120, "must match lib.rs DuetosDmarDrhd");
+static_assert(sizeof(DuetosDmarRmrr) == 128, "must match lib.rs DuetosDmarRmrr");
 
 struct DuetosDmar
 {

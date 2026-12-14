@@ -67,6 +67,15 @@ struct SxsSource
     /// longer than this makes the source invalid rather than
     /// silently searching the wrong directory.
     char dir[40];
+    /// Exploit Guard identity of the process a runtime LoadLibrary is
+    /// loading into: `Process::exploit_guard_host` (borrowed), recorded at
+    /// spawn from the same host name PeLoad checked, never `Process::name`
+    /// (the display label). When set, every DLL this source maps is also
+    /// checked against that host's Exploit Guard rule (A-S13); an empty
+    /// identity fails closed while any rule is installed. Spawn-time loads
+    /// leave it null: PeLoad checks the whole pre-mapped DLL set against
+    /// the host rule instead.
+    const char* host_image = nullptr;
 };
 
 /// The mutable DLL-resolution set `SpawnPeFile` builds before

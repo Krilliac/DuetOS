@@ -31,17 +31,37 @@ hardware) from a single image. `boot/grub/grub.cfg` selects the kernel with
 "UEFI boot" in the VM and release documentation describes the firmware profile;
 it does not mean the kernel was loaded by DuetOS's direct UEFI loader.
 
+### GRUB heap headroom (`duetos_heap_headroom`)
+
+Every menu entry calls `duetos_heap_headroom` between `multiboot2` and
+`boot`, and every grub.cfg a `tools/` script generates inlines the same
+line. It builds and frees a 1 MiB string. The reason is a GRUB 2.12
+x86_64-efi defect: the multiboot2 `boot` path calls `ExitBootServices`
+(OVMF then clears `SystemTable->BootServices`) and afterwards allocates the
+relocator's two ~33 KiB scan arrays. If no free heap block is that large,
+GRUB grows its heap through the NULL `BootServices` pointer, the CPU runs
+zero bytes from physical 0, and OVMF prints `#UD` at RIP ~0x2129 with no
+kernel banner. The free block GRUB has left depends on the kernel ELF's
+layout. A release-asserts kernel 2 MiB larger than `main` failed 10 of 10
+local boots (`main`: 10 of 10 booted). The 1 MiB free block made after the
+loader has placed every chunk covers those allocations.
+`tools/test/test-grub-heap-headroom-contract.py` (ctest + CI) fails when an
+entry or generator drops the line. `tools/qemu/firmware-boot-rate.sh`
+measures the pass rate of a kernel ELF across fresh smoke ISOs.
+
 The native `boot/uefi/BOOTX64.EFI` is an **experimental** path that exists
-today through Phase B.1.
+today through Phase B.3.
 Phase A locked the toolchain (the firmware accepts the image and
-`efi_main` prints a banner via `ConOut` + COM1); **Phase B.1** then
-added the file-system probe and ELF header validation — it walks
-`LoadedImage → SimpleFileSystem → \duetos-kernel.elf`, reads and
-validates the `Elf64_Ehdr` (magic / class / `EM_X86_64` / `e_phnum`),
-logs `e_entry`, and halts. It does **not** yet load the `PT_LOAD` segments,
-call `ExitBootServices`, construct a versioned `BootInfo`, or hand off to the
-kernel. Until all four steps and their required CI gate land, GRUB +
-Multiboot2 remains the supported release contract. See
+`efi_main` prints a banner via `ConOut` + COM1); **Phase B.1** added the
+file-system probe and ELF header validation (`LoadedImage →
+SimpleFileSystem → \duetos-kernel.elf`, `Elf64_Ehdr` checks); **Phase
+B.2** loads the `PT_LOAD` segments at a random 2 MiB-aligned KASLR slide
+and builds a versioned `DuetosBootInfo` plus a synthesized Multiboot2
+snapshot; **Phase B.3** runs a retry-safe `ExitBootServices`, switches CR3
+and jumps to `entry_uefi` in `boot.S`. `tools/test/uefi-smoke.sh` checks
+every phase marker and the kernel's handoff marker under OVMF, but that
+smoke is optional (`SKIP` without qemu/OVMF) and not a required CI gate,
+so GRUB + Multiboot2 remains the supported release contract. See
 [`UEFI-Loader.md`](UEFI-Loader.md) for the full phase breakdown.
 
 ## Kernel execution order at boot
@@ -104,15 +124,17 @@ kernel into the inactive slot (byte-for-byte read-back validation),
 flips `pending` via `BeginInstall`, and persists both files through
 the shared `installer::PersistSlotState` bridge. The running kernel
 learns its slot from the `slot=` cmdline arg
-(`kernel/core/boot_bringup.cpp`), calls
-`boot_slot::MarkHealthyNow()` from the first heartbeat tick
-(`kernel/diag/heartbeat.cpp`) — proving the boot path reached
-steady state — and re-persists, which regenerates the cfg so
-`set default` follows the promotion. If the kernel never reaches
-that point, the cfg keeps its previous default/fallback shape and a
-missing/corrupt slot image degrades through the fallback chain;
-GRUB itself does not decrement `tries_remaining` (see
-[Boot Slots](../filesystem/Boot-Slots.md) for the limits).
+(`kernel/core/boot_bringup.cpp`). When the heartbeat thread starts
+(`kernel/diag/heartbeat.cpp`) it loads the persisted record and
+charges this boot one attempt against a pending install
+(`updater::UpdaterBeginBootAttempt`); after the first heartbeat delay
+— the boot path reached steady state — it confirms the running slot
+healthy against the reloaded record (`UpdaterConfirmBootHealthy`) and
+re-persists, which regenerates the cfg so `set default` follows the
+promotion. A pending kernel that hangs before confirming spends its
+`tries_remaining`; at 0 the cfg defaults to the active slot and that
+boot rolls the install back. GRUB itself never decrements anything
+(see [Boot Slots](../filesystem/Boot-Slots.md) for the limits).
 
 ### Inspecting + administering slots
 
@@ -133,7 +155,8 @@ The kernel shell exposes:
 | File | Purpose |
 |---|---|
 | `kernel/fs/boot_slot.{h,cpp}` | State machine, serialise / parse, `LoadVia` / `SaveVia` callback ABI, `GrubCfgGenerate`, self-test. |
-| `kernel/diag/heartbeat.cpp`   | `PersistBootSlotState()` persists the post-`MarkHealthyNow` state (shared FAT32 bridge). |
+| `kernel/diag/heartbeat.cpp`   | `BootSlotStep()` drives the boot-path accounting (attempt charge, health confirm) under the FAT32 best-effort lock. |
+| `kernel/fs/updater.cpp`       | `UpdaterBeginBootAttempt` / `UpdaterConfirmBootHealthy`: load the ESP record, reconcile with the running slot, persist. |
 | `kernel/shell/shell_bootslot.cpp` | `slotinfo` + `bootslot` shell commands. |
 | `kernel/fs/installer.cpp`     | Stages the inactive-slot kernel, `FindBootSlotVolume` + `PersistSlotState` (state file + generated `grub.cfg`). |
 | `boot/grub/grub.cfg`          | Dev-build (ISO) grub.cfg — appended static slot-a / slot-b entries for QEMU exercises. |

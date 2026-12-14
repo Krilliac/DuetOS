@@ -53,12 +53,25 @@ struct VirtioGpuLayout
 };
 
 /// Probe a virtio-gpu device given its PCI bus/device/function.
-/// Walks capabilities, maps regions, logs. Safe to call multiple
-/// times per PCI device — non-destructive.
+/// Walks capabilities, maps regions (a re-probe reuses identical
+/// mappings), resets the device and logs. Destructive: the reset wipes
+/// any controlq / resource / scanout state an earlier bring-up made, and
+/// the driver drops its own copy of that state with it, so a re-probe
+/// must be followed by VirtioGpuBringUp + VirtioGpuSetupScanout again.
+/// The driver drives one function: a probe of a different function while
+/// the bound one holds a live or poisoned controlq resets the new function
+/// but leaves the driver state and VirtioGpuLastLayout on the bound one;
+/// otherwise the probed function becomes the bound one. A re-probe of the
+/// bound function that finds no usable common_cfg resets nothing and
+/// changes nothing. Capability windows shorter than their structure
+/// (common_cfg < 0x38, notify < 2) are ignored; the first usable instance
+/// of each wins.
 VirtioGpuLayout VirtioGpuProbe(u8 bus, u8 device, u8 function);
 
-/// Last probe result (for the shell `gpu` command to surface).
-/// `present == false` before VirtioGpuProbe runs.
+/// Layout of the function the driver is bound to (the last adopted
+/// probe, see VirtioGpuProbe), for the shell `gpu` command to surface.
+/// `present == false` before VirtioGpuProbe runs and after a completed
+/// VirtioGpuShutdown.
 VirtioGpuLayout VirtioGpuLastLayout();
 
 // virtio-gpu v1: controlq + GET_DISPLAY_INFO
@@ -201,5 +214,69 @@ bool VirtioGpuFlushScanout(u32 x, u32 y, u32 w, u32 h);
 /// transitions; virtio-gpu has only one "scanout off" state so all
 /// three low-power DPMS targets map to the same disable command.
 bool VirtioGpuSetScanoutEnabled(bool enable);
+
+/// Driver-domain teardown (called by GpuShutdown). Resets the device and,
+/// once the reset completes, drops the controlq and scanout state: the
+/// controlq pages are kept for the next VirtioGpuBringUp to reuse and the
+/// resource-accountant handles are released. A scanout backing the CPU
+/// framebuffer still maps is preserved, untouched, for
+/// `VirtioGpuRestoreScanout`; one it does not map is retired (freed on a
+/// later scanout call). True when no device was probed or the reset
+/// completed; false when the device never reported the reset done, in
+/// which case nothing the device may still own is freed and the controlq
+/// is poisoned. Process context; callers serialise it with GpuInit. It is
+/// not serialised against a compositor flush or a modeset on another CPU:
+/// see the GAP at HandleDeviceReset in virtio_gpu.cpp for what that race
+/// can do.
+bool VirtioGpuShutdown();
+
+enum class VirtioGpuRestoreResult : u8
+{
+    kNothingPreserved, // no completed reset preserved a framebuffer-mapped backing
+    kRestored,         // scanout 0 re-created on the preserved backing
+    kFailed,           // a backing is preserved but the scanout could not be re-created
+};
+
+/// Driver-domain restart, after VirtioGpuBringUp: re-create scanout 0 on
+/// the backing a completed device reset preserved because the CPU
+/// framebuffer maps it, at that backing's geometry and keeping its pixels.
+/// The framebuffer then needs no rebind and its compose shadow stays sized
+/// right; nothing is allocated or freed. On kRestored the backing belongs
+/// to the scanout again (VirtioGpuScanoutInfo). On kFailed it stays
+/// preserved and allocated (the framebuffer keeps drawing into it) and the
+/// caller must not set up a scanout at any other geometry. Process
+/// context, same serialisation as VirtioGpuSetupScanout.
+VirtioGpuRestoreResult VirtioGpuRestoreScanout();
+
+#if defined(DUETOS_HOST_TEST)
+/// Host-test seam only (never built into the kernel). A synchronous fake
+/// controlq device: called at every notify with the request bytes, it
+/// writes the response and returns its length, or returns 0 to model a
+/// device that never completes (the submit then times out and faults the
+/// queue, exactly as on hardware).
+using VirtioGpuTestResponder = u32 (*)(const u8* req, u32 req_len, u8* resp, u32 resp_cap);
+
+/// Reset every scanout/controlq global to its boot state (without freeing
+/// anything) and arm a controlq whose rings come from the frame-allocator
+/// stubs, as if VirtioGpuBringUp had succeeded. Returns false if a ring
+/// page could not be allocated.
+bool VirtioGpuInstallTestControlq(VirtioGpuTestResponder responder);
+
+/// Reset the same globals, leave the controlq DOWN, and install
+/// `common_cfg` / `notify` (host memory standing in for the BAR windows)
+/// as the probed layout, so VirtioGpuBringUp runs its real feature
+/// negotiation and queue setup against them. Commands issued after a
+/// successful bring-up complete through `responder`.
+void VirtioGpuInstallTestDevice(volatile u8* common_cfg, volatile u8* notify, u32 notify_len,
+                                VirtioGpuTestResponder responder);
+
+/// The controlq ring size the driver wraps its avail/used indices at.
+u16 VirtioGpuTestControlqSize();
+
+/// Model a device that never completes a reset: after the driver writes 0
+/// to device_status it reads back `status` (0 = the reset completes).
+/// Cleared by both install seams.
+void VirtioGpuTestSetResetStuck(u8 status);
+#endif
 
 } // namespace duetos::drivers::gpu

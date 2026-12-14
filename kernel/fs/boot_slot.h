@@ -31,9 +31,15 @@
  *   - active           — slot the next boot will try first.
  *   - pending          — slot just installed; if it boots
  *                        healthy, becomes active.
- *   - tries_remaining  — boot loader decrements on each
- *                        attempt; when it reaches 0 without
- *                        a healthy mark, falls back to
+ *   - tries_remaining  — boot attempts left for `pending`.
+ *                        GRUB spends one from its mirror in
+ *                        /boot/grub/grubenv before booting
+ *                        `pending`; the running kernel charges
+ *                        the record once storage mounts and
+ *                        folds GRUB's lower count back in
+ *                        (`BeginBootAttemptWithLoaderTries`).
+ *                        At 0 GRUB stops selecting `pending`
+ *                        and the next boot rolls back to
  *                        `last_healthy`.
  *   - last_healthy     — most recent slot that completed a
  *                        boot and called `BootSlotMarkHealthy`.
@@ -112,6 +118,29 @@ State MarkHealthy(const State& cur, Slot running);
 /// for `pending`. Roll back to `last_healthy` and clear pending.
 State Rollback(const State& cur);
 
+/// State transition: a kernel booted from `running` and is about to
+/// run its boot path (called once per boot, BEFORE `MarkHealthy`).
+/// Charges one attempt against an in-flight install:
+///   - `running == pending`, tries > 0: tries_remaining - 1. At 0
+///     GrubCfgGenerate stops selecting `pending`, so a pending kernel
+///     that hangs before confirming itself cannot boot forever.
+///   - `running != pending` (GRUB fallback after a load failure, an
+///     exhausted budget, or a manual pick): the pending image did not
+///     come up this boot. tries <= 1 -> `Rollback`, else tries - 1.
+///   - no pending install, or `running` invalid: unchanged.
+State BeginBootAttempt(const State& cur, Slot running);
+
+/// `BeginBootAttempt` with GRUB's own try counter folded in.
+/// `loader_tries` is `duetos_tries` from /boot/grub/grubenv (GRUB spends
+/// one in the pending entry before it boots it, so it also counts the
+/// attempts that died before storage mounted); negative = no usable
+/// grubenv. The record stays the authority: the result's tries are
+/// min(BeginBootAttempt's, loader_tries), so one attempt is never charged
+/// twice and the unauthenticated grubenv can only lower the budget. A
+/// loader count of 0 seen by a kernel running the other known slot rolls
+/// the install back (GRUB already stopped selecting it).
+State BeginBootAttemptWithLoaderTries(const State& cur, Slot running, i32 loader_tries);
+
 /// Boot-time self-test. Drives a Default → BeginInstall(B) →
 /// MarkHealthy(B) → BeginInstall(A) → Rollback → loops through
 /// Serialise/Parse round-trip. Panics on any invariant violation.
@@ -119,15 +148,16 @@ State Rollback(const State& cur);
 void SelfTest();
 
 // ---------------------------------------------------------------
-// In-RAM "current state" — single source of truth for "which slot
-// is this kernel running from?". Initialised to Default() at
-// kernel start; the bootloader hand-off (cmdline param `slot=`
-// or a multiboot2 module carrying the on-disk state file) will
-// `SetCurrentState` before any consumer reads it.
+// In-RAM "current state". Initialised to Default() at kernel
+// start; the cmdline hand-off (`slot=`) overrides `active` early in
+// boot, and the heartbeat's boot-slot accounting
+// (updater::UpdaterBeginBootAttempt / UpdaterConfirmBootHealthy)
+// replaces it with the persisted ESP record reconciled against the
+// running slot. The ESP record, not this copy, is authoritative:
+// never persist this state without loading the record first.
 //
-// Consumers: `slotinfo` shell command, the future watchdog that
-// calls `MarkHealthyNow()` once the boot path completes, the
-// installer's "is it safe to flip the active slot?" check.
+// Consumers: `slotinfo` shell command, the updater's fallback when
+// the ESP has no state file, the installer.
 // ---------------------------------------------------------------
 
 /// Snapshot of the current boot-slot state. Cheap (struct copy).
@@ -139,12 +169,17 @@ State CurrentState();
 /// state file. Idempotent on the same value.
 void SetCurrentState(const State& state);
 
-/// Convenience: apply `MarkHealthy` against the in-RAM state with
-/// `CurrentState().active` as the running slot. Returns the new
-/// state. The watchdog hook calls this once the boot path
-/// completes — pending → active promotion + tries_remaining
-/// refill all happen here.
-State MarkHealthyNow();
+/// The slot the bootloader says it booted (`slot=a|b` on the kernel
+/// cmdline), latched once by the boot path before the heartbeat, the
+/// shell or the updater run; `kInvalid` when the cmdline names none
+/// (legacy entry, dev boot). Kept apart from `CurrentState().active`,
+/// which is the record's next-boot choice: the running slot and the
+/// saved active slot differ while an install is pending. Lock-free
+/// (one atomic byte); safe from any context.
+Slot BootRunningSlot();
+
+/// Latch the running slot from the cmdline hand-off. Boot thread only.
+void SetBootRunningSlot(Slot running);
 
 /// Canonical on-disk paths the installer + bootloader integrate
 /// against. The kernel does NOT consume them directly — they
@@ -155,13 +190,28 @@ inline constexpr const char* kSlotStateFilePath = "/boot/duetos-slot.cfg";
 /// ESP-relative path of the generated GRUB configuration.
 inline constexpr const char* kGrubCfgPath = "/boot/grub/grub.cfg";
 
+/// ESP-relative path of the GRUB environment block that carries the
+/// loader-side try budget (`duetos_tries`) for a pending slot.
+inline constexpr const char* kGrubEnvPath = "/boot/grub/grubenv";
+
+/// A GRUB environment block is a fixed-size file: GRUB's save_env edits it
+/// in place and never changes its size; grub-editenv creates it at 1024 B.
+inline constexpr u64 kGrubEnvBytes = 1024;
+
+/// Largest loader-side budget the generated grub.cfg counts down from
+/// (GRUB script has no arithmetic, so each value is one `if`). Equal to the
+/// install default; a larger hand-edited record is clamped to it.
+inline constexpr u8 kGrubEnvTriesMax = 3;
+
 /// `GrubCfgGenerate` never needs more than this many bytes of
-/// output buffer (three static menuentries + header comments).
-inline constexpr u64 kGrubCfgCapacity = 1024;
+/// output buffer (three static menuentries, header comments and the
+/// grubenv try-budget script).
+inline constexpr u64 kGrubCfgCapacity = 2048;
 
 /// `GrubCfgGenerateWithRoot` never needs more than this many bytes of
-/// output buffer (three menuentries with `search --no-floppy` + UUIDs/hints).
-inline constexpr u64 kGrubCfgWithRootCapacity = 2048;
+/// output buffer (three menuentries with `search --no-floppy` + UUIDs/hints
+/// and the grubenv try-budget script).
+inline constexpr u64 kGrubCfgWithRootCapacity = 3072;
 
 /// Optional GRUB root-device / UUID search configuration for
 /// `GrubCfgGenerateWithRoot`. Eliminates the hardcoded `(hd0,gptN)`
@@ -201,6 +251,18 @@ u64 GrubCfgGenerate(const State& state, u8* buf, u64 buf_cap);
 /// or UUIDs fail-closed (returns 0). Passing `root_cfg == nullptr`
 /// produces the exact same output as `GrubCfgGenerate`.
 u64 GrubCfgGenerateWithRoot(const State& state, const GrubRootConfig* root_cfg, u8* buf, u64 buf_cap);
+
+/// Generate /boot/grub/grubenv for `state`: exactly `kGrubEnvBytes` bytes
+/// in GRUB's environment-block format (the "# GRUB Environment Block"
+/// header line, `name=value` lines, '#' padding). While an install is
+/// pending it carries `duetos_tries=<min(tries_remaining,
+/// kGrubEnvTriesMax)>`; otherwise no variable (counter cleared). Returns
+/// `kGrubEnvBytes`, or 0 when `buf_cap` is too small.
+u64 GrubEnvGenerate(const State& state, u8* buf, u64 buf_cap);
+
+/// `duetos_tries` from a GRUB environment block (0..255), or -1 when the
+/// block has no valid header or no well-formed `duetos_tries` line.
+i32 GrubEnvLoaderTries(const u8* buf, u64 buf_len);
 
 // ---------------------------------------------------------------
 // Callback-based persistence. The state-file lives on the ESP

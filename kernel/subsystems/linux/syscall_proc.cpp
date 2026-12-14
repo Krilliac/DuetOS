@@ -5,12 +5,11 @@
  * gettid / sched_yield / tgkill / kill / getppid / getpgid /
  * getsid / setpgid / getpgrp / setsid.
  *
- * v0 has no fork / no signals / no session model. exit_group is
- * the canonical teardown path (single-thread-per-process means
- * SYS_exit and SYS_exit_group share the same scheduler call);
- * tgkill / kill targeting self exits, anything else returns
- * -ESRCH; everything else is either getpid or a flat-namespace
- * no-op returning 0 (or 1 for getppid, init-like).
+ * exit ends the calling thread only; exit_group ends the whole
+ * thread group (every CLONE_THREAD sibling) through the kernel's
+ * process-wide kill (sched::SchedKillByProcess, the same path native
+ * NtTerminateProcess(self) uses). Process teardown itself stays
+ * kernel-owned: it runs when the last task is reaped.
  */
 
 #include "subsystems/linux/syscall_internal.h"
@@ -41,29 +40,37 @@ i64 DoExitGroup(u64 status)
     // Linux encodes the 8-bit status in bits 8..15 of wstatus when
     // WIFEXITED is true; we keep the raw status here and let
     // wait4 do the encoding.
-    if (core::Process* p = core::CurrentProcess(); p != nullptr)
-    {
-        p->linux_exit_code = static_cast<u32>(status & 0xFF);
-        p->linux_was_signaled = false;
-        p->linux_exit_signal = 0;
-    }
+    // Group termination: the first one (this, a racing exit_group or a fatal
+    // signal) fixes the process status; later ones cannot overwrite it.
+    (void)core::ProcessLinuxPublishGroupExit(core::CurrentProcess(), false, 0, static_cast<u32>(status & 0xFF));
     // Prompt pidfd pollers before publishing the deferred exit request. The
     // reaper issues the authoritative second wake after publishing Exited, so
     // an SMP poller that rechecks early cannot remain asleep.
     LinuxPidfdExitWake();
     sched::SchedRequestCurrentExit(sched::KillReason::ExplicitExit, static_cast<u32>(status & 0xFF));
+    // exit_group ends the whole thread group: flag every CLONE_THREAD
+    // sibling through the kernel's process-wide kill, which also closes the
+    // Process to new task publication. The caller's own request is already
+    // published above, so it keeps reason ExplicitExit and its exact status;
+    // the walk skips tasks with a pending request. Siblings unwind at their
+    // own cancellation boundaries; the last one reaped runs process teardown.
+    if (core::Process* p = core::CurrentProcess(); p != nullptr)
+        (void)sched::SchedKillByProcess(p, static_cast<u32>(status & 0xFF));
     // Return through the Linux dispatcher so handler-local and dispatcher
     // guards unwind before the outer cancellation boundary terminates us.
     return 0;
 }
 
-// Linux exit(status) has process-wide semantics for a single-thread
-// process, which is exactly all we support in v0. Route it through
-// exit_group so both numbers share the same teardown path.
+// Linux exit(status) ends only the calling thread and never touches the
+// group status. Its status is recorded as the fallback the final reap
+// publishes when no group termination did (the last thread to exit wins).
 i64 DoExit(u64 status)
 {
     KLOG_INFO_V("linux/proc", "DoExit: status", status);
-    return DoExitGroup(status);
+    core::ProcessLinuxRecordThreadExit(core::CurrentProcess(), static_cast<u32>(status & 0xFF));
+    LinuxPidfdExitWake();
+    sched::SchedRequestCurrentExit(sched::KillReason::ExplicitExit, static_cast<u32>(status & 0xFF));
+    return 0;
 }
 
 // Linux getpid() returns the TGID — in our v0 single-thread-per-

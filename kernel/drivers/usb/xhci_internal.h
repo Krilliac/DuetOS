@@ -132,6 +132,9 @@ inline constexpr u32 kTrbTypeCmdCompletion = 33;
 // Setup Stage TRB control bits.
 inline constexpr u32 kTrbCtlIdt = 1u << 6; // Immediate Data (setup packet is inline)
 inline constexpr u32 kTrbCtlIoc = 1u << 5; // Interrupt On Completion
+// Interrupt on Short Packet (Normal / Data Stage TRBs, §6.4.1.1): a short
+// IN transfer posts a Short Packet Transfer Event carrying the residual.
+inline constexpr u32 kTrbCtlIsp = 1u << 2;
 // "Transfer Type" field in Setup/Status Stage control bits 17:16.
 [[maybe_unused]] inline constexpr u32 kTransferTypeNoData = 0;
 [[maybe_unused]] inline constexpr u32 kTransferTypeReservedBulk = 1; // invalid for control
@@ -191,6 +194,8 @@ inline constexpr u32 kPortScRw1cMask = (1u << 1) | (0x7Fu << 17);
 // Command Completion event: status bits 31:24 carry a completion
 // code; 1 = success.
 inline constexpr u32 kCompletionCodeSuccess = 1;
+// Transfer Event completion code 13: Short Packet (§6.4.5).
+inline constexpr u32 kCompletionCodeShortPacket = 13;
 
 // USB-standard request for SET_CONFIGURATION (§9.4.7).
 inline constexpr u8 kUsbReqSetConfiguration = 0x09;
@@ -502,6 +507,11 @@ struct DeviceState
     // monotonic generations + locks without zeroing them mid-flight.
     volatile u32 ep0_in_use;
     volatile u32 int_out_busy;
+    // Held by the HID poll task while HidRouteCompletion reads a report
+    // buffer and re-queues a TRB on a HID ring (HidConsumerClaim), and by
+    // ResetDeviceState while it wipes the record. Teardown drains it
+    // before any HID ring / buffer page goes back to the allocator.
+    volatile u32 hid_busy;
     volatile u32 device_gen;
     XhciSpinLock bulk_in_lock;
     XhciSpinLock bulk_out_lock;
@@ -576,21 +586,57 @@ void AdvanceEventRing(Runtime& rt);
 // Event-ring waiters + side cache (xhci_event.cpp)
 // =====================================================================
 
-// Drain events until one whose TRB pointer equals `expect_phys` and
-// whose type matches `expect_type` lands in the consumer slot.
-// Irrelevant events are consumed + dropped (port-status changes,
-// etc.). `out` captures the matching TRB by value. Returns false on
-// timeout.
+// Outcome of one EventRingPopRouted call.
+enum class EventRouteResult : u8
+{
+    Empty,   // no event under the current consumer cycle
+    Claimed, // `claim` accepted the event; it was copied to *out
+    Cached,  // Transfer / Command Completion event parked in the side cache
+    Dropped, // event type with no waiter (Port Status Change, ...)
+};
+
+// Ownership test run under evt_lock for each popped event. Must not
+// block or take evt_lock.
+using EventClaimFn = bool (*)(const Trb& event, void* ctx);
+
+// The single event-ring pop primitive. Under Runtime::evt_lock: pop one
+// event; if `claim` accepts it, hand it to the caller; otherwise stash
+// Transfer and Command Completion events in the side cache before the
+// lock drops, so an event earlier in ring order is always parked before
+// any consumer can observe a later one. Thread-safe; any context that
+// may spin on a spinlock.
+EventRouteResult EventRingPopRouted(Runtime& rt, EventClaimFn claim, void* ctx, Trb* out);
+
+// Wait for the event whose TRB pointer equals `expect_phys` and whose
+// type is `expect_type` (Transfer Event or Command Completion), either
+// popped here or already parked in the side cache by another consumer.
+// Other events are routed through EventRingPopRouted. `out` captures
+// the matching TRB by value. Returns false on timeout / controller gone.
 bool WaitEvent(Runtime& rt, u64 expect_phys, u32 expect_type, Trb* out, u64 iters);
 
 // WaitEvent specialised for command-completion events. 4M iter cap.
 bool WaitCmdCompletion(Runtime& rt, u64 expect_phys, u32* out_status, u8* out_slot_id);
 
-// Side cache for Transfer Events that arrive on the ring but aren't
-// for HID endpoints. HidPollEntry routes non-HID transfer completions
-// here so bulk/control waiters can claim them by TRB pointer.
+// Disable Slot with its completion checked. Zeroes DCBAA[slot_id] only
+// when the controller reports Success; on timeout or failure the slot's
+// context pointer is left in place (the controller may still own it)
+// and false is returned.
+bool XhciDisableSlot(Runtime& rt, u8 slot_id);
+
+// Side cache for Transfer Events popped by a consumer that does not own
+// them (keyed by TRB pointer). Command Completions share the same array
+// internally. Capacity is global across controllers; when full the
+// oldest entry is evicted.
+inline constexpr u32 kTrbEventCacheSlots = 32;
 void TrbEventCacheStash(u64 trb_phys, u32 completion_code, u32 residual, u32 trb_len);
 bool TrbEventCacheTake(u64 trb_phys, u32* completion_code, u32* residual, u32* trb_len);
+
+// Drop any cached Command Completion for `cmd_phys`. SubmitCmd calls it
+// under cmd_lock before ringing DB[0]: command TRB slots are reused once
+// the ring wraps, and a late completion of a timed-out command parked
+// at the same address must not satisfy the new command's waiter.
+// Lock order: cmd_lock, then the cache lock.
+void CmdCompletionCacheDiscard(u64 cmd_phys);
 
 // =====================================================================
 // USB descriptor parsing (xhci_descparse.cpp)
@@ -636,11 +682,17 @@ void BuildConfigureEndpointInputContext(void* input_ctx_virt, u32 ctx_bytes, u8 
 // Control transfers on EP0 (xhci_control.cpp)
 // =====================================================================
 
-// USB control-IN transfer on EP0. Builds Setup/Data/Status TRBs,
-// rings DB[slot_id]/target=1, waits for the Status Stage transfer
-// event. On success the device has written `wLength` bytes into
-// `dev->scratch_virt`. `diag` is a short tag for failure-path log
-// lines.
+// USB control-IN transfer on EP0. Builds Setup/Data/Status TRBs (the
+// Data Stage carries ISP so a short reply posts its residual), rings
+// DB[slot_id]/target=1, waits for the Status Stage transfer event. On
+// success the device has written `*out_actual` (<= wLength) bytes into
+// `dev->scratch_virt`; `out_actual` may be null. `diag` is a short tag
+// for failure-path log lines.
+bool DoControlInActual(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex,
+                       u16 wLength, const char* diag, u16* out_actual);
+
+// DoControlInActual for callers that validate the reply's own length
+// fields (descriptor bLength / wTotalLength).
 bool DoControlIn(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, u16 wLength,
                  const char* diag);
 
@@ -714,6 +766,27 @@ void ZeroBytes(void* p, u64 n);
 // lock so concurrent submitters never observe zeroed locks or torn state.
 void ResetDeviceState(DeviceState& dev, bool keep_gone);
 
+// HID consumer quiesce (pairs with ResetDeviceState's hid_busy drain).
+// The poll task calls HidConsumerClaim before it touches a HID endpoint's
+// ring or report buffer; it succeeds only when it took hid_busy and the
+// record is still the live, non-gone incarnation `expected_gen` (read when
+// the completion was claimed). A false return means a teardown or reset
+// owns the record: drop the completion without touching the endpoint.
+// After a true return the caller must HidConsumerRelease. Never blocks.
+bool HidConsumerClaim(DeviceState& dev, u32 expected_gen);
+void HidConsumerRelease(DeviceState& dev);
+
+// Retire a device record: ResetDeviceState(dev, keep_gone), then return
+// every DMA page it owned to the frame allocator when `dma_released` (the
+// slot was never enabled, its Disable Slot completed, or the controller
+// halted) and quarantine them (counted, WARN) otherwise. Task context.
+void TeardownDeviceState(DeviceState& dev, bool dma_released, bool keep_gone = false);
+
+// Disable Slot for `slot_id` after a failed AddressDeviceWithTopology and
+// retire the record that call parked (in_use + gone, pages intact) with
+// the Disable Slot's result. Returns whether the Disable Slot completed.
+bool DisableSlotAndRetireParked(Runtime& rt, u8 slot_id);
+
 // Allocate the next free entry in g_devices, mark it in_use, bump
 // g_device_count if we landed beyond the current high-water mark.
 DeviceState* AllocDeviceSlot();
@@ -729,7 +802,9 @@ void PatchInputSlotContextTopology(void* input_ctx_virt, u32 ctx_bytes, const Xh
                                    u8 ctx_entries);
 
 // Issue Address Device for a root-attached or hub-downstream device using
-// explicit xHCI slot topology metadata.
+// explicit xHCI slot topology metadata. When the command times out or is
+// refused, the record is parked (in_use + gone, pages intact) for the
+// caller's Disable Slot: XhciPortDetach or DisableSlotAndRetireParked.
 bool AddressDeviceWithTopology(Runtime& rt, PortRecord& port, const XhciSlotTopology& topo);
 
 // Issue Enable Slot + Address Device for a freshly reset root port.

@@ -81,6 +81,10 @@ struct BtusbStats
     u64 acl_short_drops;
     u64 hci_cmds_sent;
     u64 acl_packets_tx; // host->controller ACL (ATT confirmations)
+    u16 vendor_id;      // device descriptor idVendor / idProduct of the bound adapter
+    u16 product_id;
+    bool fw_required; // the vendor table says this silicon wants a patch download
+    bool fw_staged;   // a patch blob for it loaded and passed envelope validation
 };
 
 /// Probe + bring up a USB Bluetooth controller and start the ACL
@@ -91,6 +95,14 @@ bool BtusbProbe();
 
 /// Snapshot of driver state for the `bt` shell command.
 BtusbStats BtusbStatsRead();
+
+/// Detach callback, run by XhciPortDetach for every device it retires.
+/// When btusb is bound to `device_token` it closes its gate, waits for
+/// the event / ACL RX pumps and any HCI / ACL sender to leave the xHCI
+/// calls, unhooks the HID ACL sink, and frees (dma_released) or
+/// quarantines its DMA buffers. Returns true iff it was bound there.
+/// Task context.
+bool BtusbDetachDevice(u64 device_token, bool dma_released);
 
 // ---- Upper-stack ACL-out, LE command, & L2CAP ingress helpers ----
 

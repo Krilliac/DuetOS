@@ -23,13 +23,15 @@
  * Modes:
  *   Off        guard disabled; Gate() always returns Allow.
  *   Advisory   scan every image, log findings, always allow.
- *              DEFAULT at boot.
+ *              Operator choice only: `guard=advisory` on the kernel
+ *              cmdline, shell `guard advisory`, or the Lab profile.
  *   Enforce    scan every image, prompt on Warn/Deny, default-deny
- *              on timeout or closed prompt channel.
+ *              on timeout or closed prompt channel. DEFAULT at boot.
  *
- * Advisory is the default so a new heuristic that over-flags
- * cannot brick the boot path — operators flip to Enforce via the
- * `guard enforce` shell command once the boot-log is clean.
+ * Enforce is the boot default (deep-pass A-S8): under the old
+ * Advisory default a Deny verdict was logged and the image loaded
+ * anyway. A Warn on bytes compiled into the kernel's read-only image
+ * is allowed without a prompt; see security/guard_boot_policy.h.
  *
  * Context: kernel. Gate() may block for user input (serial prompt
  * today, GUI modal in the next slice). Do NOT call from IRQ /
@@ -109,9 +111,9 @@ Report Inspect(const ImageDescriptor& desc);
 /// on Warn/Deny) prompts the user. Returns true to let the caller
 /// proceed, false to block.
 ///
-/// In Advisory mode, always returns true even on Deny — findings
-/// are logged at Warn level so operators can see what the guard
-/// would have done.
+/// In Advisory mode (an explicit operator choice), always returns
+/// true even on Deny — findings are logged so operators can see
+/// what the guard would have done.
 bool Gate(const ImageDescriptor& desc);
 
 /// Mode control. `SetGuardMode` logs the transition.
@@ -197,7 +199,8 @@ void GuardLoadDiskExceptions();
 
 /// Boot-time init: zero counters, seed the allow/deny tables,
 /// load the stored exception list, apply `guard-allow=` cmdline
-/// seeds, drop into Advisory mode. Safe to call twice; second call
+/// seeds, resolve the boot mode (Enforce unless the cmdline carries
+/// `guard=advisory`). Safe to call twice; second call
 /// is a no-op with a Warn log.
 void GuardInit();
 
@@ -259,6 +262,28 @@ ExploitGuardQueryResult GuardValidateIndirectCallTarget(const char* image_name, 
 ExploitGuardQueryResult GuardCheckStackPivot(const char* image_name, const u8* image_sha256, u64 current_rsp,
                                              const ThreadStackBounds& bounds,
                                              const ShadowStackCheckState* shadow_state = nullptr);
+
+/// Load-time Exploit Guard check for a process's main PE image (A-S13).
+/// `host_name` is the spawn's Exploit Guard host name
+/// (`ExploitGuardHostName`: the image's origin path when it has one, else
+/// the spawner's label); the rule is looked up by its leaf after the last
+/// '/', '\\' or ':' (see `ExploitGuardHostIdentity`). Evaluates strict W^X and
+/// the rule's static mitigations and applies the live guard mode (Off and
+/// Advisory allow, Enforce refuses). With any rule installed, a host whose
+/// leaf cannot be normalized is refused. Returns false when the load must
+/// be refused.
+/// Context: task context (takes g_exploit_lock, a spinlock; may log).
+bool GuardAdmitHostImage(const char* host_name, const u8* bytes, u64 size);
+
+/// Load-time Exploit Guard check for one DLL about to join the process whose
+/// main image is `host_name` (same naming rule as `GuardAdmitHostImage`; a
+/// runtime LoadLibrary passes `Process::exploit_guard_host`, the identity
+/// the spawner recorded from that same host name):
+/// unsigned-DLL block (only kernel-embedded bytes count as signed), strict
+/// W^X, static mitigations. `dll_name` only labels log lines. Same mode
+/// handling and context as `GuardAdmitHostImage`. Returns false when the
+/// load must be refused.
+bool GuardAdmitDllImage(const char* host_name, const char* dll_name, const u8* bytes, u64 size);
 
 /// Boot-time self-test: synthesise a few fake images (clean ELF,
 /// packed-PE-mimic, suspect-name) and verify the Inspect verdicts.

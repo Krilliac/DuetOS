@@ -54,9 +54,16 @@ DUETOS_TIMEOUT=30 tools/test/ctest-boot-smoke.sh build/x86_64-debug
   default fires once every subsystem including the compositor has
   composed, well before the post-bringup PE smoke spawns settle.
 - `DUETOS_GRUB_ENTRY=N` — `screenshot.sh` navigates the GRUB
-  menu to entry N before booting. Use the `(autologin)` entries
-  (5/6 for Classic/Slate10, 10/11 for Amber/Duet) to skip the
-  login gate and capture the composed desktop.
+  menu to entry N before booting (Home, then N down-arrows: GRUB
+  opens the menu on the default entry, so N is absolute only after
+  Home). Use the `(autologin)` entries (5/6 for Classic/Slate10,
+  10/11 for Amber/Duet) to skip the login gate and capture the
+  composed desktop.
+- `DUETOS_AUTOLOGIN=1` — `run.sh` boots a sidecar ISO with
+  `boot=desktop autologin=1` and no other arguments. Plain `run.sh`
+  boots the canonical ISO's default entry, entry 9, which is the
+  login-gated Duet desktop (the default never carries `autologin=1`;
+  `tools/test/test-grub-default-entry-contract.py`).
 
 - `DUETOS_QMP=0` — disable the QMP control socket (default on). When
   on, `run.sh` exposes `build/<preset>/qmp.sock`; query it without
@@ -244,6 +251,12 @@ under `tests/`. These do not require QEMU.
 `tools/qemu/screenshot.sh` and `tools/qemu/screenshot-theme.sh` boot
 DuetOS, wait `DUETOS_SETTLE` seconds, snapshot the framebuffer to
 PNG. Used to capture `docs/screenshots/`.
+
+A plain `screenshot.sh` (no `DUETOS_GRUB_ENTRY`, `DUETOS_DEMO` or
+`DUETOS_EXTRA_CMDLINE`) boots the ISO's default entry, which is
+login-gated, so the PNG shows the **login panel**, not a composed
+desktop. Pass `DUETOS_GRUB_ENTRY=11` (Duet, autologin) or another
+`(autologin)` entry to capture the desktop.
 
 The screenshot monitor socket lives under `XDG_RUNTIME_DIR` (or `/tmp`) rather
 than the build tree, so capture works when the checkout is on WSL drvfs/v9fs or

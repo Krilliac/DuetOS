@@ -193,7 +193,6 @@ bool KernelLps0DsmHook(const Lps0DsmCall& call, void*)
 
 S0ixIdleWakeResult KernelDeepIdleHook(const MwaitPlan& plan, u32 armed_wake_mask, u32 /*retry_idx*/, void*)
 {
-    S0ixIdleWakeResult out{};
     const u64 t0 = time::MonotonicNs();
     if (plan.supported)
     {
@@ -205,23 +204,18 @@ S0ixIdleWakeResult KernelDeepIdleHook(const MwaitPlan& plan, u32 armed_wake_mask
         asm volatile("sti; hlt" : : : "memory");
     }
     const u64 t1 = time::MonotonicNs();
-    out.elapsed_ns = (t1 >= t0) ? (t1 - t0) : 0ULL;
-    out.pc10_delta_ns = (plan.supported && plan.target_cstate >= kMwaitCstateC10) ? out.elapsed_ns : 0ULL;
-    // Drain any EC `_Qxx` wake cause first so lid/hotkey/AC/battery/thermal
-    // wake sources are attributed accurately; otherwise attribute the wake to
-    // the armed RTC/timer interrupt that brought the CPU out of MWAIT/HLT.
-    const u32 ec_wake = acpi::AcpiPowerDrainEcWakeSources(16u, &out.ec_query_code);
-    if (ec_wake != kS0ixWakeNone)
-    {
-        out.wake_sources = ec_wake;
-    }
-    else
-    {
-        out.wake_sources =
-            ((armed_wake_mask & kS0ixWakeRtc) != 0u) ? kS0ixWakeRtc : S0ixSanitizeWakeMask(armed_wake_mask);
-    }
-    out.hardware_error = false;
-    return out;
+    // The only wake cause this hook can decode is an EC `_Qxx` event
+    // (lid, hotkey, AC, battery, thermal). Anything else that ended
+    // MWAIT/HLT is reported as no cause, i.e. a spurious wake.
+    // GAP: no PM1 fixed-event attribution. PWRBTN_STS is consumed by the
+    // SCI handler and env-monitor treats it as a shutdown request, and
+    // the kernel programs no RTC alarm, so kS0ixWakeRtc / PowerButton are
+    // never reported here; the LAPIC tick still ends each idle period, so
+    // an S0ix cycle with only those armed ends SpuriousWakeExhausted.
+    // Revisit with a tickless S0ix idle and an RTC alarm driver.
+    u8 ec_code = 0u;
+    const u32 ec_wake = acpi::AcpiPowerDrainEcWakeSources(16u, &ec_code);
+    return S0ixCompleteIdleWake(plan, armed_wake_mask, (t1 >= t0) ? (t1 - t0) : 0ULL, ec_wake, ec_code);
 }
 
 u32 KernelPollWakeCauseHook(u8* out_ec_query_code, void*)
@@ -368,6 +362,18 @@ bool S0ixProbeCpuMwait(MwaitPlan* out_plan, bool prefer_pc10)
 #endif
 }
 
+S0ixIdleWakeResult S0ixCompleteIdleWake(const MwaitPlan& plan, u32 armed_wake_mask, u64 elapsed_ns, u32 ec_wake_sources,
+                                        u8 ec_query_code)
+{
+    S0ixIdleWakeResult out{};
+    out.elapsed_ns = elapsed_ns;
+    out.pc10_delta_ns = (plan.supported && plan.target_cstate >= kMwaitCstateC10) ? elapsed_ns : 0ULL;
+    out.wake_sources = S0ixSanitizeWakeMask(ec_wake_sources) & S0ixSanitizeWakeMask(armed_wake_mask);
+    out.ec_query_code = ec_query_code;
+    out.hardware_error = false;
+    return out;
+}
+
 const S0ixPlatformHooks& S0ixDefaultKernelHooks()
 {
     return g_default_kernel_hooks;
@@ -433,7 +439,18 @@ void S0ixSelfTest()
         PanicWithValue("power/s0ix", "selftest: veto rollback failed", static_cast<u64>(o2));
     }
 
-    arch::SerialWrite("[s0ix-selftest] PASS (lps0-dsm, mwait-pc10, state-machine, veto-rollback)\n");
+    // 5. Deep-idle wake attribution: an interrupt with no decoded cause is
+    //    spurious even when RTC is armed; an EC cause counts only if armed.
+    const u32 armed_lid_rtc = kS0ixWakeLid | kS0ixWakeRtc;
+    const u32 no_cause = S0ixCompleteIdleWake(mwait, armed_lid_rtc, 1000ULL, kS0ixWakeNone, 0u).wake_sources;
+    if (no_cause != kS0ixWakeNone ||
+        S0ixCompleteIdleWake(mwait, armed_lid_rtc, 1000ULL, kS0ixWakeLid, 0x40u).wake_sources != kS0ixWakeLid ||
+        S0ixCompleteIdleWake(mwait, kS0ixWakeRtc, 1000ULL, kS0ixWakeLid, 0x40u).wake_sources != kS0ixWakeNone)
+    {
+        PanicWithValue("power/s0ix", "selftest: deep-idle wake attribution reported an unobserved cause", no_cause);
+    }
+
+    arch::SerialWrite("[s0ix-selftest] PASS (lps0-dsm, mwait-pc10, state-machine, veto-rollback, wake-attribution)\n");
 }
 
 } // namespace duetos::power

@@ -29,14 +29,34 @@ constexpr const char* kRaidNames[kRaidMaxArrays] = {
     "md3",
 };
 
-constexpr u32 kRaidMaxBlockCookies = 32u;
 constexpr u32 kRaidRebuildBatchSectors = 8u;
 
+// The block-layer cookie of an array IS its (array_id, epoch) pair, encoded in
+// the pointer value: never dereferenced, so it needs no storage and is never
+// reclaimed or reused (C-B41: the old per-create cookie table was never freed
+// and ran out after 32 creates). BlockDeviceUnregister does not drain ops
+// already in flight, so an op on a destroyed array's handle must still find
+// its epoch stale: an immutable value guarantees that even when the slot is
+// re-created, where a recycled cookie slot would be rewritten under the op.
+// Bit 0 is always set so the cookie is never null.
 struct RaidBlockCookie
 {
     u32 array_id;
     u32 epoch;
 };
+static_assert(sizeof(uptr) == 8u, "RAID cookie encoding needs a 64-bit pointer");
+
+void* RaidEncodeCookie(u32 array_id, u32 epoch)
+{
+    const uptr token = (static_cast<uptr>(epoch) << 32u) | (static_cast<uptr>(array_id) << 1u) | 1u;
+    return reinterpret_cast<void*>(token);
+}
+
+RaidBlockCookie RaidDecodeCookie(const void* cookie)
+{
+    const uptr token = reinterpret_cast<uptr>(cookie);
+    return RaidBlockCookie{static_cast<u32>((token >> 1u) & 0x7FFFFFFFu), static_cast<u32>(token >> 32u)};
+}
 
 struct RaidArray
 {
@@ -54,6 +74,10 @@ struct RaidArray
     u64 member_data_sectors[kRaidMaxMembers];
     u64 member_superblock_lba[kRaidMaxMembers];
     RaidMemberHealth member_health[kRaidMaxMembers];
+    // Rebuilt but never flushed durable (member reported kBlockFlushUnsupported):
+    // the mirror / parity copy is complete but not known to be on media.
+    // Cleared by the member's first successful flush.
+    bool member_not_durable[kRaidMaxMembers];
     u8 array_uuid[16];
     u32 next_read_rr;
     u64 failover_count;
@@ -62,8 +86,6 @@ struct RaidArray
 };
 
 constinit RaidArray g_arrays[kRaidMaxArrays] = {};
-constinit RaidBlockCookie g_cookies[kRaidMaxBlockCookies] = {};
-constinit u32 g_cookie_count = 0u;
 constinit u32 g_uuid_seq = 1u;
 constinit sched::Mutex g_table_lock = {};
 
@@ -506,14 +528,14 @@ i32 RaidBlockRead(void* cookie, u64 lba, u32 count, void* buf)
     {
         return -1;
     }
-    const auto* c = static_cast<const RaidBlockCookie*>(cookie);
-    if (c->array_id >= kRaidMaxArrays)
+    const RaidBlockCookie c = RaidDecodeCookie(cookie);
+    if (c.array_id >= kRaidMaxArrays)
     {
         return -1;
     }
-    RaidArray& arr = g_arrays[c->array_id];
+    RaidArray& arr = g_arrays[c.array_id];
     RaidLockScope guard(arr.lock);
-    if (!arr.active || arr.epoch != c->epoch)
+    if (!arr.active || arr.epoch != c.epoch)
     {
         return -1;
     }
@@ -560,14 +582,14 @@ i32 RaidBlockWrite(void* cookie, u64 lba, u32 count, const void* buf)
     {
         return -1;
     }
-    const auto* c = static_cast<const RaidBlockCookie*>(cookie);
-    if (c->array_id >= kRaidMaxArrays)
+    const RaidBlockCookie c = RaidDecodeCookie(cookie);
+    if (c.array_id >= kRaidMaxArrays)
     {
         return -1;
     }
-    RaidArray& arr = g_arrays[c->array_id];
+    RaidArray& arr = g_arrays[c.array_id];
     RaidLockScope guard(arr.lock);
-    if (!arr.active || arr.epoch != c->epoch)
+    if (!arr.active || arr.epoch != c.epoch)
     {
         return -1;
     }
@@ -617,18 +639,22 @@ i32 RaidBlockFlush(void* cookie)
     {
         return -1;
     }
-    const auto* c = static_cast<const RaidBlockCookie*>(cookie);
-    if (c->array_id >= kRaidMaxArrays)
+    const RaidBlockCookie c = RaidDecodeCookie(cookie);
+    if (c.array_id >= kRaidMaxArrays)
     {
         return -1;
     }
-    RaidArray& arr = g_arrays[c->array_id];
+    RaidArray& arr = g_arrays[c.array_id];
     RaidLockScope guard(arr.lock);
-    if (!arr.active || arr.epoch != c->epoch)
+    if (!arr.active || arr.epoch != c.epoch)
     {
         return -1;
     }
 
+    // A member answering kBlockFlushUnsupported flushed nothing but failed
+    // nothing either: it stays Online and the array reports Unsupported
+    // (no barrier for the whole array). Any array-level error wins over it.
+    bool any_unsupported = false;
     if (arr.level == RaidLevel::Raid5)
     {
         u32 flushed = 0u;
@@ -639,9 +665,13 @@ i32 RaidBlockFlush(void* cookie)
             {
                 continue;
             }
-            if (BlockDeviceFlush(arr.member_handles[m]) == 0)
+            const i32 rc = BlockDeviceFlush(arr.member_handles[m]);
+            if (rc == 0)
+                arr.member_not_durable[m] = false;
+            if (rc >= 0)
             {
                 ++flushed;
+                any_unsupported = any_unsupported || rc == kBlockFlushUnsupported;
             }
             else
             {
@@ -649,18 +679,24 @@ i32 RaidBlockFlush(void* cookie)
                 ++arr.failover_count;
             }
         }
-        return (flushed >= arr.member_count - 1u) ? 0 : -1;
+        if (flushed < arr.member_count - 1u)
+            return -1;
+        return any_unsupported ? kBlockFlushUnsupported : 0;
     }
     if (arr.level != RaidLevel::Raid1)
     {
         for (u32 m = 0u; m < arr.member_count; ++m)
         {
-            if (BlockDeviceFlush(arr.member_handles[m]) != 0)
+            const i32 rc = BlockDeviceFlush(arr.member_handles[m]);
+            if (rc < 0)
             {
                 return -1;
             }
+            if (rc == 0)
+                arr.member_not_durable[m] = false;
+            any_unsupported = any_unsupported || rc == kBlockFlushUnsupported;
         }
-        return 0;
+        return any_unsupported ? kBlockFlushUnsupported : 0;
     }
 
     RaidIoSegment segs[kRaidMaxMembers] = {};
@@ -674,9 +710,13 @@ i32 RaidBlockFlush(void* cookie)
     for (u32 i = 0u; i < seg_count; ++i)
     {
         const u32 m = segs[i].member_idx;
-        if (BlockDeviceFlush(arr.member_handles[m]) == 0)
+        const i32 rc = BlockDeviceFlush(arr.member_handles[m]);
+        if (rc == 0)
+            arr.member_not_durable[m] = false;
+        if (rc >= 0)
         {
             ++succeeded;
+            any_unsupported = any_unsupported || rc == kBlockFlushUnsupported;
         }
         else
         {
@@ -684,7 +724,9 @@ i32 RaidBlockFlush(void* cookie)
             ++arr.failover_count;
         }
     }
-    return (succeeded > 0u) ? 0 : -1;
+    if (succeeded == 0u)
+        return -1;
+    return any_unsupported ? kBlockFlushUnsupported : 0;
 }
 
 i32 RaidBlockDiscard(void* cookie, u64 lba, u32 count)
@@ -693,14 +735,14 @@ i32 RaidBlockDiscard(void* cookie, u64 lba, u32 count)
     {
         return -1;
     }
-    const auto* c = static_cast<const RaidBlockCookie*>(cookie);
-    if (c->array_id >= kRaidMaxArrays)
+    const RaidBlockCookie c = RaidDecodeCookie(cookie);
+    if (c.array_id >= kRaidMaxArrays)
     {
         return -1;
     }
-    RaidArray& arr = g_arrays[c->array_id];
+    RaidArray& arr = g_arrays[c.array_id];
     RaidLockScope guard(arr.lock);
-    if (!arr.active || arr.epoch != c->epoch)
+    if (!arr.active || arr.epoch != c.epoch)
     {
         return -1;
     }
@@ -833,16 +875,12 @@ u32 RaidCreateArray(const RaidArrayConfig& cfg)
         return kRaidInvalidArray;
     }
 
-    // Reserve an inactive array slot + cookie under g_table_lock.
+    // Reserve an inactive array slot under g_table_lock.
     u32 slot = kRaidInvalidArray;
-    u32 cookie_idx = kRaidMaxBlockCookies;
+    u32 epoch = 0u;
     u32 uuid_seq = 0u;
     {
         RaidLockScope table_guard(g_table_lock);
-        if (g_cookie_count >= kRaidMaxBlockCookies)
-        {
-            return kRaidInvalidArray;
-        }
         for (u32 i = 0u; i < kRaidMaxArrays; ++i)
         {
             if (!g_arrays[i].active)
@@ -855,8 +893,6 @@ u32 RaidCreateArray(const RaidArrayConfig& cfg)
         {
             return kRaidInvalidArray;
         }
-        cookie_idx = g_cookie_count;
-        ++g_cookie_count;
         uuid_seq = g_uuid_seq;
         ++g_uuid_seq;
 
@@ -884,6 +920,7 @@ u32 RaidCreateArray(const RaidArrayConfig& cfg)
                 arr.member_data_sectors[i] = data_sectors[i];
                 arr.member_superblock_lba[i] = sb_lbas[i];
                 arr.member_health[i] = RaidMemberHealth::Online;
+                arr.member_not_durable[i] = false;
             }
             else
             {
@@ -891,6 +928,7 @@ u32 RaidCreateArray(const RaidArrayConfig& cfg)
                 arr.member_data_sectors[i] = 0u;
                 arr.member_superblock_lba[i] = 0u;
                 arr.member_health[i] = RaidMemberHealth::Faulted;
+                arr.member_not_durable[i] = false;
             }
         }
         if (IsZeroUuid(cfg.array_uuid))
@@ -904,13 +942,13 @@ u32 RaidCreateArray(const RaidArrayConfig& cfg)
                 arr.array_uuid[i] = cfg.array_uuid[i];
             }
         }
-        g_cookies[cookie_idx] = RaidBlockCookie{slot, arr.epoch};
+        epoch = arr.epoch;
     }
 
     RaidArray& arr = g_arrays[slot];
     {
         RaidLockScope arr_guard(arr.lock);
-        if (!arr.active || arr.epoch != g_cookies[cookie_idx].epoch)
+        if (!arr.active || arr.epoch != epoch)
         {
             return kRaidInvalidArray;
         }
@@ -929,7 +967,7 @@ u32 RaidCreateArray(const RaidArrayConfig& cfg)
         BlockDesc desc{};
         desc.name = kRaidNames[slot];
         desc.ops = all_writable ? &kRaidBlockOps : &kRaidBlockOpsRO;
-        desc.cookie = &g_cookies[cookie_idx];
+        desc.cookie = RaidEncodeCookie(slot, epoch);
         desc.sector_size = arr.sector_size;
         desc.sector_count = arr.array_sectors;
         desc.is_ram_backed = all_ram_backed;
@@ -964,8 +1002,16 @@ bool RaidDestroyArray(u32 array_id)
     {
         return false;
     }
+    // Retire the block handle (and any partition views on it) so no new I/O
+    // reaches this array and a later create gets a fresh handle. An op that
+    // snapshotted the handle earlier still carries the old epoch and fails.
+    const u32 handle = arr.block_handle;
     arr.active = false;
     ++arr.epoch;
+    if (handle != kRaidInvalidBlockHandle)
+    {
+        (void)BlockDeviceUnregister(handle);
+    }
     arr.block_handle = kRaidInvalidBlockHandle;
     arr.member_count = 0u;
     arr.array_sectors = 0u;
@@ -975,6 +1021,7 @@ bool RaidDestroyArray(u32 array_id)
         arr.member_data_sectors[i] = 0u;
         arr.member_superblock_lba[i] = 0u;
         arr.member_health[i] = RaidMemberHealth::Faulted;
+        arr.member_not_durable[i] = false;
     }
     return true;
 }
@@ -1013,6 +1060,7 @@ bool RaidArrayInfo(u32 array_id, RaidArrayInfoDesc* out)
         out->member_data_sectors[i] = arr.member_data_sectors[i];
         out->member_superblock_lba[i] = arr.member_superblock_lba[i];
         out->member_health[i] = arr.member_health[i];
+        out->member_not_durable[i] = arr.member_not_durable[i];
     }
     for (u32 i = 0u; i < 16u; ++i)
     {
@@ -1229,11 +1277,18 @@ bool RaidRebuildMember(u32 array_id, u32 member_idx)
         return false;
     }
 
-    if (BlockDeviceFlush(dst_handle) != 0)
+    const i32 flush_rc = BlockDeviceFlush(dst_handle);
+    if (flush_rc < 0)
     {
         arr.member_health[member_idx] = RaidMemberHealth::Faulted;
         return false;
     }
+    // Unsupported is no barrier, not a fault: the copy is complete and the
+    // member serves I/O again, but nothing proves it reached media, so the
+    // member is recorded as not durable until a flush of it succeeds.
+    arr.member_not_durable[member_idx] = (flush_rc == kBlockFlushUnsupported);
+    if (flush_rc == kBlockFlushUnsupported)
+        KLOG_WARN_V("drivers/raid", "rebuild complete, not durable: member has no flush support", member_idx);
 
     arr.member_health[member_idx] = RaidMemberHealth::Online;
     ++arr.generation;
@@ -1645,7 +1700,7 @@ void RaidSelfTest()
             tx_buf[s * kSectorSize + b] = static_cast<u8>(0xA0u ^ ((s * 19u + b) & 0xFFu));
         }
     }
-    if (BlockDeviceWrite(r1_handle, 0u, 4u, tx_buf) != 0 || BlockDeviceFlush(r1_handle) != 0)
+    if (BlockDeviceWrite(r1_handle, 0u, 4u, tx_buf) != 0 || BlockDeviceFlush(r1_handle) < 0)
     {
         cleanup(kRaidInvalidArray, r1_id);
         SerialWrite("[raid-selftest] FAIL: RAID-1 initial write/flush failed\n");

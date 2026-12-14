@@ -24,6 +24,7 @@
 #include "debug/probes.h"
 #include "diag/fma/ereport.h"
 #include "diag/kdbg.h"
+#include "drivers/iommu/iommu.h"
 #include "drivers/pci/pci.h"
 #include "drivers/storage/block.h"
 #include "fs/gpt.h"
@@ -116,6 +117,8 @@ constexpr u32 kAtaIdentifyBytes = 512u;  // IDENTIFY payload is always 512 B
 constexpr u32 kAtaDsmSectorBytes = 512u; // DSM TRIM range block is always 512 B
 constexpr u32 kMaxSectorsPerXfer = 8u;   // 4 KiB at 512 B, 32 KiB at 4Kn
 constexpr u32 kPrdtMaxBytes = 0x400000u; // 4 MiB AHCI PRDT single-entry limit
+// Every command AhciTransferChunked issues fits one PRDT entry.
+static_assert(kMaxSectorsPerXfer * kAhciMaxSectorBytes <= kPrdtMaxBytes, "AHCI chunk exceeds one PRDT entry");
 constexpr u32 kPrdtIocBit = 1u << 31;
 
 constexpr u64 kCmdListOffset = 0;     // bytes 0..1023   (1 KiB)
@@ -231,6 +234,13 @@ struct CachedCtrl
     u8 msi_vector;
     bool msi_64bit;
     bool active;
+    // DP-20: the HBA's DMA identity (mm::DmaDeviceAttach before bus
+    // mastering). Every address the driver programs into PxCLB, PxFB, a
+    // command-table base or a PRD entry must lie in a range registered here
+    // (AhciDmaReachable). Non-owning; detached by AhciTeardown.
+    mm::DmaDevice* dma;
+    // g_panic_bounce is registered (read-only) in `dma`.
+    bool panic_bounce_mapped;
 };
 
 Port g_ports[kMaxPorts];
@@ -241,6 +251,16 @@ constinit bool g_ahci_no_disk_write = false;
 constinit bool g_ahci_panic_write_active = false;
 constinit u32 g_ahci_in_flight = 0;
 constinit CachedCtrl g_ctrls[kMaxControllers] = {};
+
+// Panic-write bounce page. The payload is copied in (exactly the bytes the
+// caller owns, zero-filled up to the sector boundary) so the HBA never reads
+// past the caller's object, and every PRDT entry describes one page-aligned,
+// physically contiguous page whatever the payload's own layout. Static BSS:
+// the panic path must not allocate, and VirtToPhys covers the kernel image.
+// DP-20: registered read-only in every bound HBA's DMA domain at bring-up.
+constexpr u32 kPanicBounceBytes = 4096u;
+static_assert(kPanicBounceBytes == mm::kPageSize, "panic bounce buffer is one page");
+alignas(4096) constinit u8 g_panic_bounce[kPanicBounceBytes] = {};
 
 struct AhciIoFlightScope
 {
@@ -327,6 +347,18 @@ constexpr u32 kMmioGone = 0xFFFFFFFFu;
 bool ControllerSupports64BitDma(u32 ctrl_idx)
 {
     return ctrl_idx < kMaxControllers && g_ctrls[ctrl_idx].supports_64bit_dma;
+}
+
+// DP-20: true iff the port's HBA may reach every byte of [phys, phys+bytes)
+// through its DMA domain. Checked wherever the driver writes an address into
+// PxCLB/PxFB or a PRD entry. An unbound HBA (no DmaDevice) reaches nothing.
+// Lock-free (mm::DmaRangeIsMapped), so the panic writer may call it.
+bool AhciDmaReachable(const Port& p, mm::PhysAddr phys, u64 bytes)
+{
+    if (p.ctrl_idx >= kMaxControllers)
+        return false;
+    const mm::DmaDevice* dev = g_ctrls[p.ctrl_idx].dma;
+    return dev != nullptr && mm::DmaRangeIsMapped(*dev, phys, bytes);
 }
 
 bool ControllerUsesMsi(u32 ctrl_idx)
@@ -840,7 +872,10 @@ void TryBindControllerMsi(CachedCtrl& cc, u32 ctrl_idx)
     arch::IrqInstall(vector, kAhciIrqHandlers[ctrl_idx]);
     if (!ProgramControllerMsi(cc, vector))
     {
-        arch::IrqInstall(vector, nullptr);
+        // ProgramControllerMsi fails only before it writes the MSI
+        // address/data, so the HBA cannot signal `vector`: return it to the
+        // pool (clears the handler) rather than leak it.
+        arch::IrqFreeVector(vector);
         cc.msi_cap_offset = 0u;
         return;
     }
@@ -1193,6 +1228,38 @@ const char* SignatureName(u32 sig)
     }
 }
 
+// Issue a validated transfer as kMaxSectorsPerXfer-sector READ/WRITE DMA EXT
+// commands on slot 0 (C-B18): the per-command cap is a driver limit the
+// block layer does not know, so a 32-sector GPT entries write (or a RAID-1
+// member write) must not fail on it. `buf_phys` covers count * sector_size
+// contiguous bytes (direct map, already range-checked by the caller). Stops
+// at the first failed command; a failed write may have written the earlier
+// chunks, as any failed multi-sector write may. Caller holds p.lock.
+i32 AhciTransferChunked(Port& p, bool write, u64 lba, u32 count, mm::PhysAddr buf_phys)
+{
+    const u8 ata_cmd = write ? kAtaCmdWriteDmaExt : kAtaCmdReadDmaExt;
+    const bool ioc = ControllerUsesMsi(p.ctrl_idx);
+    u32 done = 0u;
+    while (done < count)
+    {
+        const u32 chunk = (count - done < kMaxSectorsPerXfer) ? (count - done) : kMaxSectorsPerXfer;
+        const u64 offset = static_cast<u64>(done) * p.sector_size;
+        const u32 chunk_bytes = chunk * p.sector_size;
+        BuildCmd(p, ata_cmd, lba + done, static_cast<u16>(chunk), buf_phys + offset, chunk_bytes, write, ioc);
+        if (!IssueSlot0(p, /*allow_irq=*/true))
+        {
+            if (AhciPortVanished(p.regs))
+                AhciMarkGone(p, write ? "write" : "read");
+            else
+                core::LogWithValue(core::LogLevel::Error, "drivers/ahci",
+                                   write ? "write: slot0 failed lba=" : "read: slot0 failed lba=", lba + done);
+            return -1;
+        }
+        done += chunk;
+    }
+    return 0;
+}
+
 i32 AhciBlockRead(void* cookie, u64 lba, u32 count, void* buf)
 {
     KDBG_2V(Storage, "drivers/ahci", "AhciBlockRead", "lba", lba, "count", count);
@@ -1201,33 +1268,36 @@ i32 AhciBlockRead(void* cookie, u64 lba, u32 count, void* buf)
     PortLockScope guard(p->lock);
     if (!__atomic_load_n(&p->online, __ATOMIC_SEQ_CST))
         return -1;
-    if (count == 0u || count > kMaxSectorsPerXfer || p->sector_size == 0u || buf == nullptr)
+    if (count == 0u || p->sector_size == 0u || buf == nullptr)
         return -1;
     if (lba > p->sector_count || count > p->sector_count - lba)
         return -1;
 
     const u64 total_bytes_64 = static_cast<u64>(count) * static_cast<u64>(p->sector_size);
-    if (total_bytes_64 == 0u || total_bytes_64 > kPrdtMaxBytes)
+    if (total_bytes_64 == 0u)
         return -1;
 
-    const mm::PhysAddr buf_phys = mm::VirtToPhys(buf);
+    // The block layer bounces non-direct-map buffers (block.h contract);
+    // refuse rather than panic if a caller ever bypasses it.
+    mm::PhysAddr buf_phys = 0;
+    if (!BlockBufferIsDmaDirect(buf, total_bytes_64) || !mm::TryVirtToPhys(reinterpret_cast<uptr>(buf), &buf_phys))
+    {
+        core::Log(core::LogLevel::Error, "drivers/ahci", "read: buffer outside the kernel direct map");
+        return -1;
+    }
     if (!AhciDmaAddrSupported(buf_phys, total_bytes_64, ControllerSupports64BitDma(p->ctrl_idx)))
     {
         core::Log(core::LogLevel::Error, "drivers/ahci", "read: DMA buffer address invalid or above 32-bit HBA limit");
         return -1;
     }
-    const bool ioc = ControllerUsesMsi(p->ctrl_idx);
-    BuildCmd(*p, kAtaCmdReadDmaExt, lba, static_cast<u16>(count), buf_phys, static_cast<u32>(total_bytes_64),
-             /*dir_write=*/false, ioc);
-    if (!IssueSlot0(*p, /*allow_irq=*/true))
+    // DP-20: the block layer bounces buffers outside the HBA's domain
+    // (BlockDesc::dma_device); refuse one that still is not reachable.
+    if (!AhciDmaReachable(*p, buf_phys, total_bytes_64))
     {
-        if (AhciPortVanished(p->regs))
-            AhciMarkGone(*p, "read");
-        else
-            core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "read: slot0 failed lba=", lba);
+        core::Log(core::LogLevel::Error, "drivers/ahci", "read: buffer not registered in the HBA's DMA domain");
         return -1;
     }
-    return 0;
+    return AhciTransferChunked(*p, /*write=*/false, lba, count, buf_phys);
 }
 
 i32 AhciBlockWrite(void* cookie, u64 lba, u32 count, const void* buf)
@@ -1242,33 +1312,34 @@ i32 AhciBlockWrite(void* cookie, u64 lba, u32 count, const void* buf)
     PortLockScope guard(p->lock);
     if (!__atomic_load_n(&p->online, __ATOMIC_SEQ_CST))
         return -1;
-    if (count == 0u || count > kMaxSectorsPerXfer || p->sector_size == 0u || buf == nullptr)
+    if (count == 0u || p->sector_size == 0u || buf == nullptr)
         return -1;
     if (lba > p->sector_count || count > p->sector_count - lba)
         return -1;
 
     const u64 total_bytes_64 = static_cast<u64>(count) * static_cast<u64>(p->sector_size);
-    if (total_bytes_64 == 0u || total_bytes_64 > kPrdtMaxBytes)
+    if (total_bytes_64 == 0u)
         return -1;
 
-    const mm::PhysAddr buf_phys = mm::VirtToPhys(const_cast<void*>(buf));
+    mm::PhysAddr buf_phys = 0;
+    if (!BlockBufferIsDmaDirect(buf, total_bytes_64) || !mm::TryVirtToPhys(reinterpret_cast<uptr>(buf), &buf_phys))
+    {
+        core::Log(core::LogLevel::Error, "drivers/ahci", "write: buffer outside the kernel direct map");
+        return -1;
+    }
     if (!AhciDmaAddrSupported(buf_phys, total_bytes_64, ControllerSupports64BitDma(p->ctrl_idx)))
     {
         core::Log(core::LogLevel::Error, "drivers/ahci", "write: DMA buffer address invalid or above 32-bit HBA limit");
         return -1;
     }
-    const bool ioc = ControllerUsesMsi(p->ctrl_idx);
-    BuildCmd(*p, kAtaCmdWriteDmaExt, lba, static_cast<u16>(count), buf_phys, static_cast<u32>(total_bytes_64),
-             /*dir_write=*/true, ioc);
-    if (!IssueSlot0(*p, /*allow_irq=*/true))
+    // DP-20: the block layer bounces buffers outside the HBA's domain
+    // (BlockDesc::dma_device); refuse one that still is not reachable.
+    if (!AhciDmaReachable(*p, buf_phys, total_bytes_64))
     {
-        if (AhciPortVanished(p->regs))
-            AhciMarkGone(*p, "write");
-        else
-            core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "write: slot0 failed lba=", lba);
+        core::Log(core::LogLevel::Error, "drivers/ahci", "write: buffer not registered in the HBA's DMA domain");
         return -1;
     }
-    return 0;
+    return AhciTransferChunked(*p, /*write=*/true, lba, count, buf_phys);
 }
 
 void BuildNonDataCmd(Port& p, u8 ata_cmd)
@@ -1473,7 +1544,16 @@ bool BringUpPort(volatile u8* hba_base, u32 port_idx, u32 ctrl_idx)
     NamePort(p, g_port_count);
 
     {
-        auto r = mm::AllocDmaCoherent(mm::kPageSize, mm::Zone::Dma32);
+        // DP-20: the scratch page (command list, received FIS, command table,
+        // IDENTIFY/TRIM payload) is allocated mapped in the HBA's domain.
+        mm::DmaDevice* dma = g_ctrls[ctrl_idx].dma;
+        if (dma == nullptr)
+        {
+            core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "port skipped: HBA has no DMA domain; idx",
+                               port_idx);
+            return false;
+        }
+        auto r = mm::AllocDmaCoherent(*dma, mm::kPageSize, mm::Zone::Dma32);
         if (!r.has_value())
         {
             core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "port OOM: AllocDmaCoherent failed",
@@ -1483,6 +1563,14 @@ bool BringUpPort(volatile u8* hba_base, u32 port_idx, u32 ctrl_idx)
         p.scratch_dma = r.value();
         p.scratch_phys = p.scratch_dma.phys;
         p.scratch_virt = static_cast<u8*>(p.scratch_dma.virt);
+    }
+    if (!AhciDmaReachable(p, p.scratch_phys, mm::kPageSize))
+    {
+        core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "scratch page not in the HBA's DMA domain; idx",
+                           port_idx);
+        mm::FreeDmaCoherent(p.scratch_dma);
+        p.scratch_dma = {};
+        return false;
     }
 
     PortStop(port_regs);
@@ -1532,6 +1620,8 @@ bool BringUpPort(volatile u8* hba_base, u32 port_idx, u32 ctrl_idx)
     desc.cookie = &p;
     desc.sector_size = p.sector_size;
     desc.sector_count = p.sector_count;
+    desc.requires_direct_map_buffer = true;  // single PRD from VirtToPhys(buf)
+    desc.dma_device = g_ctrls[ctrl_idx].dma; // bounce buffers outside the HBA's domain
     p.block_handle = BlockDeviceRegister(desc);
     if (p.block_handle == kBlockHandleInvalid)
     {
@@ -1569,6 +1659,46 @@ void EnableMmioAndBusMaster(pci::DeviceAddress addr)
     }
 }
 
+// DP-20: claim the HBA's DMA identity before bus mastering is enabled and
+// register the static panic bounce page in it (read-only: the HBA only reads
+// it for WRITE DMA). A failed attach means the driver must not bind this HBA.
+// A failed bounce map only disables panic dumps to this HBA. Process context.
+bool AhciDmaAttach(CachedCtrl& cc, pci::DeviceAddress addr)
+{
+    auto r = mm::DmaDeviceAttach(0, addr.bus, addr.device, addr.function, "ahci");
+    if (!r.has_value())
+    {
+        KLOG_WARN_V("drivers/ahci", "DMA domain attach failed; HBA not bound, error", static_cast<u64>(r.error()));
+        cc.dma = nullptr;
+        cc.panic_bounce_mapped = false;
+        return false;
+    }
+    cc.dma = r.value();
+    cc.panic_bounce_mapped =
+        mm::DmaMapRange(*cc.dma, mm::VirtToPhys(g_panic_bounce), kPanicBounceBytes, /*write=*/false).has_value();
+    if (!cc.panic_bounce_mapped)
+        KLOG_WARN("drivers/ahci", "panic bounce page not mapped in the HBA's DMA domain; panic dumps refused");
+    return true;
+}
+
+// Release the HBA's DMA identity once every port's scratch page was freed (or
+// deliberately leaked). Detach unmaps whatever is still registered and
+// destroys the domain fail-closed.
+void AhciDmaDetach(CachedCtrl& cc)
+{
+    if (cc.dma == nullptr)
+        return;
+    if (cc.panic_bounce_mapped)
+    {
+        auto r = mm::DmaUnmapRange(*cc.dma, mm::VirtToPhys(g_panic_bounce), kPanicBounceBytes);
+        if (!r.has_value())
+            KLOG_WARN("drivers/ahci", "panic bounce unmap failed; DmaDeviceDetach destroys the domain anyway");
+        cc.panic_bounce_mapped = false;
+    }
+    mm::DmaDeviceDetach(cc.dma);
+    cc.dma = nullptr;
+}
+
 void BringUpController(const pci::Device& dev, u32 ctrl_idx)
 {
     if (ctrl_idx >= kMaxControllers)
@@ -1581,9 +1711,13 @@ void BringUpController(const pci::Device& dev, u32 ctrl_idx)
         core::Log(core::LogLevel::Error, "drivers/ahci", "BAR5 missing or I/O");
         return;
     }
+    CachedCtrl& cc = g_ctrls[ctrl_idx];
+    if (!AhciDmaAttach(cc, dev.addr))
+    {
+        return;
+    }
     EnableMmioAndBusMaster(dev.addr);
 
-    CachedCtrl& cc = g_ctrls[ctrl_idx];
     volatile u8* hba = nullptr;
     if (cc.mmio != nullptr && cc.addr.bus == dev.addr.bus && cc.addr.device == dev.addr.device &&
         cc.addr.function == dev.addr.function && cc.bar5_phys == bar5.address && cc.bar5_size == bar5.size)
@@ -1596,6 +1730,7 @@ void BringUpController(const pci::Device& dev, u32 ctrl_idx)
         if (mapped == nullptr)
         {
             core::DebugPanicOrWarn("drivers/ahci", "MapMmio failed for HBA window");
+            AhciDmaDetach(cc);
             return;
         }
         hba = static_cast<volatile u8*>(mapped);
@@ -1723,6 +1858,136 @@ void BringUpController(const pci::Device& dev, u32 ctrl_idx)
     TryBindControllerMsi(cc, ctrl_idx);
 }
 
+void SerialWriteProbeBdf(u16 bdf)
+{
+    constexpr char kHex[] = "0123456789abcdef";
+    const u8 bus = static_cast<u8>(bdf >> 8u);
+    const u8 dev = static_cast<u8>((bdf >> 3u) & 0x1Fu);
+    const char buf[8] = {kHex[bus >> 4u],
+                         kHex[bus & 0xFu],
+                         ':',
+                         kHex[dev >> 4u],
+                         kHex[dev & 0xFu],
+                         '.',
+                         static_cast<char>('0' + (bdf & 0x7u)),
+                         '\0'};
+    arch::SerialWrite(buf);
+}
+
+// Out-of-domain DMA proof for the QEMU IOMMU smoke (`iommu-fault-probe=1`,
+// never on a production command line). Issues one IDENTIFY on the first online
+// port whose PRD points at a freshly allocated, pattern-filled frame that is NOT
+// registered in the HBA's DMA domain, then a normal IDENTIFY into the scratch
+// page. Verdicts (one `[dma-fault-probe]` line, a CI sentinel):
+//   PASS    isolated domain AND the IOMMU recorded a fault from this BDF at the
+//           frame AND the frame is unchanged AND the follow-up IDENTIFY worked.
+//   BLOCKED isolated domain, the IDENTIFY completed, the frame is unchanged
+//           and the follow-up worked, but no fault was recorded: the write was
+//           stopped, the fault report is missing. QEMU's amd-iommu before
+//           v10.2.0 logs no event for an all-zero PTE (hw/i386/amd_iommu.c
+//           amdvi_page_walk returns before amdvi_page_fault), so the smoke
+//           accepts this verdict only there; everywhere else it is a failure.
+//   NOFAULT no isolated domain (iommu=passthrough/off), no fault recorded and
+//           the frame WAS written: the negative control proving both the
+//           fault leg and the unchanged leg can fail.
+//   SKIP    no IOMMU in the firmware tables, or no online SATA port.
+//   FAIL    anything else (the flags say which leg tripped).
+// Process context (takes the port mutex, allocates a frame, may sleep).
+constexpr u32 kDmaFaultProbePollAttempts = 20u;
+
+void AhciDmaFaultProbe()
+{
+    Port* p = nullptr;
+    for (u32 i = 0; i < g_port_count; ++i)
+    {
+        if (g_ports[i].online && g_ports[i].scratch_virt != nullptr && g_ports[i].ctrl_idx < kMaxControllers &&
+            g_ctrls[g_ports[i].ctrl_idx].dma != nullptr)
+        {
+            p = &g_ports[i];
+            break;
+        }
+    }
+    const bool no_iommu = iommu::IommuDetectedVendor() == iommu::IommuVendor::None;
+    if (no_iommu || p == nullptr)
+    {
+        // No IOMMU is the more fundamental reason: report it first.
+        arch::SerialWrite(no_iommu ? "[dma-fault-probe] SKIP reason=no-iommu\n"
+                                   : "[dma-fault-probe] SKIP reason=no-online-sata-port\n");
+        return;
+    }
+    const CachedCtrl& cc = g_ctrls[p->ctrl_idx];
+    const u16 bdf = static_cast<u16>((static_cast<u16>(cc.addr.bus) << 8u) |
+                                     static_cast<u16>((cc.addr.device & 0x1Fu) << 3u) | (cc.addr.function & 0x7u));
+    const bool isolated = mm::DmaDeviceIsolated(*cc.dma);
+
+    auto frame_r = mm::AllocateFrame(); // deliberately NOT mapped in the domain
+    if (!frame_r)
+    {
+        arch::SerialWrite("[dma-fault-probe] FAIL reason=oom\n");
+        return;
+    }
+    const mm::PhysAddr frame = frame_r.value();
+    auto* bytes = static_cast<u8*>(mm::PhysToVirt(frame));
+    for (u64 i = 0; i < mm::kPageSize; ++i)
+        bytes[i] = static_cast<u8>(0xA5u ^ (i & 0xFFu));
+
+    bool issued = false;
+    bool followup = false;
+    bool engine_stuck = false;
+    iommu::IommuFaultInfo info{};
+    bool faulted = false;
+    {
+        PortLockScope guard(p->lock);
+        BuildCmd(*p, kAtaCmdIdentify, 0, 1, frame, kAtaIdentifyBytes, /*dir_write=*/false, /*ioc=*/false);
+        issued = IssueSlot0(*p, /*allow_irq=*/false);
+        engine_stuck = p->hba_owns_slot0;
+    }
+    // Drain the fault ring with the port lock dropped: IommuFaultPoll may
+    // wait for a fault-suppression flush. It is single-consumer, so when the
+    // heartbeat holds it this call returns 0 and the heartbeat records the
+    // fault instead; retry briefly until the per-source record shows up.
+    for (u32 attempt = 0; attempt < kDmaFaultProbePollAttempts && !faulted; ++attempt)
+    {
+        if (attempt != 0)
+            sched::SchedSleepTicks(1);
+        (void)iommu::IommuFaultPoll();
+        faulted = iommu::IommuLastFaultFor(bdf, &info) && (info.addr & ~(mm::kPageSize - 1u)) == frame;
+    }
+    if (!engine_stuck)
+    {
+        PortLockScope guard(p->lock);
+        followup = IdentifyDevice(*p);
+    }
+    bool unchanged = true;
+    for (u64 i = 0; i < kAtaIdentifyBytes; ++i)
+        unchanged = unchanged && bytes[i] == static_cast<u8>(0xA5u ^ (i & 0xFFu));
+    // A stuck engine may still write the frame later: leak it, never recycle.
+    if (!engine_stuck)
+        mm::FreeFrame(frame);
+
+    const bool pass = isolated && faulted && unchanged && followup;
+    const bool blocked = isolated && !faulted && issued && unchanged && followup;
+    const bool nofault = !isolated && !faulted && !unchanged && followup;
+    const char* verdict = "[dma-fault-probe] FAIL bdf=";
+    if (pass)
+        verdict = "[dma-fault-probe] PASS bdf=";
+    else if (blocked)
+        verdict = "[dma-fault-probe] BLOCKED bdf=";
+    else if (nofault)
+        verdict = "[dma-fault-probe] NOFAULT bdf=";
+    arch::SerialWrite(verdict);
+    SerialWriteProbeBdf(bdf);
+    arch::SerialWrite(" addr=");
+    arch::SerialWriteHex(faulted ? info.addr : frame);
+    arch::SerialWrite(isolated ? " isolated=1" : " isolated=0");
+    arch::SerialWrite(faulted ? " fault=1" : " fault=0");
+    arch::SerialWrite(unchanged ? " unchanged=1" : " unchanged=0");
+    arch::SerialWrite(issued ? " issued=1" : " issued=0");
+    arch::SerialWrite(followup ? " followup=1\n" : " followup=0\n");
+    if (!pass && !blocked && !nofault)
+        KLOG_WARN_V("drivers/ahci", "DMA fault probe FAIL; frame", frame);
+}
+
 } // namespace
 
 void AhciSetNoDiskWrite(bool enable)
@@ -1764,10 +2029,16 @@ void AhciInit()
     if (found == 0)
     {
         core::Log(core::LogLevel::Warn, "drivers/ahci", "no AHCI controller on any PCI bus");
+        if (core::BootIommuFaultProbeRequested())
+            arch::SerialWrite("[dma-fault-probe] SKIP reason=no-ahci-controller\n");
         return;
     }
     core::LogWith2Values(core::LogLevel::Info, "drivers/ahci", "summary", "controllers", found, "sata_ports_online",
                          g_port_count);
+    if (core::BootIommuFaultProbeRequested())
+    {
+        AhciDmaFaultProbe();
+    }
 }
 
 void AhciTeardown()
@@ -1821,6 +2092,9 @@ void AhciTeardown()
                 pci::PciConfigWrite32(g_ctrls[c].addr, 0x04, static_cast<u32>(new_cmd));
             }
         }
+        // Pass 1 disabled MSI, so the HBA can no longer signal the vector.
+        if (g_ctrls[c].msi_vector != 0u)
+            arch::IrqFreeVector(g_ctrls[c].msi_vector);
         g_ctrls[c].msi_vector = 0u;
         g_ctrls[c].msi_cap_offset = 0u;
         g_ctrls[c].active = false;
@@ -1849,6 +2123,12 @@ void AhciTeardown()
         p.detached = false;
         p.irq_seq = 0;
         p.irq_status_latched = 0;
+    }
+    // Pass 5: every scratch page is unmapped (or leaked); release each HBA's
+    // DMA identity (domain destroyed fail-closed).
+    for (u32 c = 0; c < kMaxControllers; ++c)
+    {
+        AhciDmaDetach(g_ctrls[c]);
     }
     g_port_count = 0;
     g_init_done = false;
@@ -2109,9 +2389,12 @@ bool ReattachPortLocked(Port& p)
     if (!AhciSstsLinkUp(ssts) || !AhciSigIsSata(sig))
         return false;
 
+    mm::DmaDevice* const dma = (p.ctrl_idx < kMaxControllers) ? g_ctrls[p.ctrl_idx].dma : nullptr;
+    if (dma == nullptr)
+        return false; // HBA lost its DMA identity (teardown): never re-program the port
     if (p.scratch_virt == nullptr || p.scratch_phys == 0)
     {
-        auto r = mm::AllocDmaCoherent(mm::kPageSize, mm::Zone::Dma32);
+        auto r = mm::AllocDmaCoherent(*dma, mm::kPageSize, mm::Zone::Dma32);
         if (!r.has_value())
         {
             core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "reattach OOM: AllocDmaCoherent failed",
@@ -2132,6 +2415,12 @@ bool ReattachPortLocked(Port& p)
         return false;
     }
     p.hba_owns_slot0 = false;
+    if (!AhciDmaReachable(p, p.scratch_phys, mm::kPageSize))
+    {
+        core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "reattach: scratch page not in the DMA domain idx",
+                           port_idx);
+        return false;
+    }
     VolatileZero(p.scratch_virt, mm::kPageSize);
 
     const bool s64a = ControllerSupports64BitDma(p.ctrl_idx);
@@ -2163,6 +2452,8 @@ bool ReattachPortLocked(Port& p)
     desc.cookie = &p;
     desc.sector_size = p.sector_size;
     desc.sector_count = p.sector_count;
+    desc.requires_direct_map_buffer = true; // single PRD from VirtToPhys(buf)
+    desc.dma_device = dma;                  // bounce buffers outside the HBA's domain
     const u32 h = BlockDeviceReattach(p.last_block_handle, desc);
     if (h == kBlockHandleInvalid)
     {
@@ -2366,15 +2657,6 @@ Port* PanicPrimaryPort()
     return nullptr;
 }
 
-// Panic-write bounce page. The payload is copied in (exactly the bytes the
-// caller owns, zero-filled up to the sector boundary) so the HBA never reads
-// past the caller's object, and every PRDT entry describes one page-aligned,
-// physically contiguous page whatever the payload's own layout. Static BSS:
-// the panic path must not allocate, and VirtToPhys covers the kernel image.
-constexpr u32 kPanicBounceBytes = 4096u;
-static_assert(kPanicBounceBytes == mm::kPageSize, "panic bounce buffer is one page");
-alignas(4096) constinit u8 g_panic_bounce[kPanicBounceBytes] = {};
-
 u64 PanicWriteChunked(Port& p, u64 base_lba, const u8* bytes, u64 len, u64 reserved_first, u64 reserved_last)
 {
     AhciPanicWriteScope panic_scope;
@@ -2415,7 +2697,8 @@ u64 PanicWriteChunked(Port& p, u64 base_lba, const u8* bytes, u64 len, u64 reser
     }
     const u32 max_chunk_bytes = sectors_per_cmd * ss;
     const mm::PhysAddr bounce_phys = mm::VirtToPhys(g_panic_bounce);
-    if (!AhciDmaAddrSupported(bounce_phys, kPanicBounceBytes, ControllerSupports64BitDma(p.ctrl_idx)))
+    if (!AhciDmaAddrSupported(bounce_phys, kPanicBounceBytes, ControllerSupports64BitDma(p.ctrl_idx)) ||
+        !AhciDmaReachable(p, bounce_phys, kPanicBounceBytes))
     {
         return 0;
     }

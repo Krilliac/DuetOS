@@ -477,10 +477,10 @@ void DumpLbr()
 // every probe that has fired at least once since boot. Each
 // surviving line reads
 //     name : count [armed|disarmed]
-// where `armed` covers both ArmedLog and ArmedSuspend (a probe
-// can only have a non-zero fire_count if it was armed at the
-// moment of fire, but the operator may have disarmed it
-// afterwards). A clean run with every count at zero prints a
+// where `armed` means ArmedLog, the only armed state ProbeSetArm
+// accepts (a probe can only have a non-zero fire_count if it was
+// armed at the moment of fire, but the operator may have disarmed
+// it afterwards). A clean run with every count at zero prints a
 // single "(no probes have fired)" line so the section stays
 // short on a healthy boot.
 //

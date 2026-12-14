@@ -5051,9 +5051,10 @@ doc helps future readers audit the trail.
   username doesn't match `locked_user`, displaying a
   "LOCKED — USE THE SAME USER OR LOG OUT TO SWITCH" status
   and emitting a serial diagnostic. Successful unlock
-  clears both fields; `LoginReopen` (the path the existing
-  `logout` shell command takes) also clears them so a
-  fresh login is unconstrained. If `LoginLock` fires with
+  clears both fields; `LoginReopenGate` (the gate re-open the
+  `logout` shell command takes after it has ended the
+  session it checked; it replaced the removed `LoginReopen`)
+  also clears them so a fresh login is unconstrained. If `LoginLock` fires with
   no active session (programmer error — locking an empty
   desktop), the lock policy is not engaged so the box
   doesn't become unreachable.
@@ -5073,8 +5074,9 @@ doc helps future readers audit the trail.
   the gate, mirroring an early-Windows-NT discipline).
 - **Revisit when:** A workload demands automatic lock
   after N minutes of input idle, or an on-screen
-  affordance that does what `LoginReopen` does without
-  the locker having to type the `logout` command first.
+  affordance that does what shell `logout` does (end the
+  owned session, then `LoginReopenGate`) without the
+  locker having to type the `logout` command first.
 - **Related tracks:** Track 12 (Security — auth gate).
 
 ---
@@ -15449,3 +15451,1466 @@ _2026-08-13_
 - **Why:** Prevents silent MMIO corruption on RDNA 3/4 silicon (Node1 RX 9060 XT), prevents >4 GiB BAR0/GOP IOMMU faults on modern UEFI hardware, provides non-destructive field diagnostics (`[hw-probe]` + `duetos-baremetal-recon.sh`), and keeps every C/userland invariant airtight.
 - **Rules out:** Writing `mmCP_RB0_*` on `Gfx11`/`Gfx12`/`Unknown` GPUs, mapping multi-gigabyte VRAM BAR0 windows wholesale into the MMIO arena, emitting block writes from NVMe/AHCI/klog_persist/screenshot when `no-disk-write=1` is active, adding mutable `static` state in `userland/shell/shell.c`, or claiming real-silicon functional validation before physical hardware boot.
 - **Revisit when:** First physical Node1 (`Ryzen 7 255` + `RX 9060 XT` + `RTL8125`) and Main (`Ryzen 9 9900X3D` + `RTX 5070 Ti`) USB boots produce `[hw-probe]` recon logs to calibrate GFX12/RDNA4 PSP/MEC bring-up, real Intel `igc`/`igb`/`i219` rings, and physical NVMe/xHCI/HDA/BT hardware behavior.
+
+### SMB2/SMB3 client: mandatory signing, negotiate validation, no unsigned fallback (2026-12-12)
+
+- **Scope & commit:** `kernel/net/smb2{,_sign}.{h,cpp}`, `kernel/crypto/aes_cmac.{h,cpp}`,
+  deep-pass finding D-S2 (3820d94d + follow-up). Page: [`SMB2 Client`](../networking/SMB2-Client.md).
+- **Decision:** After SESSION_SETUP the client signs every request and rejects any response that is
+  unsigned or fails verification, on every dialect. It does this even when the server only offers signing
+  without requiring it. The client advertises SIGNING_REQUIRED so the server enforces it too.
+  Pre-3.1.1 connections run a signed FSCTL_VALIDATE_NEGOTIATE_INFO after the first tree connect. Guest /
+  anonymous and encryption-required sessions are refused with a specific `Smb2Error`.
+- **Why:** The VFS `/smb` mount carries file contents. Without signing, an on-path attacker can rewrite
+  reads and writes. Without validate-negotiate, NEGOTIATE can be silently downgraded.
+- **Rules out:** An unsigned fallback when the server does not require signing. Accepting guest sessions,
+  whose unsigned IS_GUEST flag could be forged to turn signing off. Advertising
+  SMB2_GLOBAL_CAP_ENCRYPTION before transform headers exist. Treating an unsigned
+  STATUS_PENDING interim as a final response.
+- **Revisit when:** SMB3 encryption lands (needs AES-CCM for 3.0, the encryption negotiate context for
+  3.1.1), Kerberos auth is added, or signing-capabilities negotiation (AES-GMAC) is wanted.
+
+### Loopback-bound TCP listeners never get a wire TCB; 127/8 and ::1 are martians on a NIC (2026-12-12)
+
+- **Scope & commit:** deep-pass findings D-BS1 and follow-up (a40278e9 + follow-up). Files:
+  `kernel/net/{socket,tcp_segment,stack}.cpp`. Page:
+  [`TCP-State-Machine`](../networking/TCP-State-Machine.md#loopback-listeners-and-martians).
+- **Decision:**
+  1. `SocketListen` on a socket bound to 127/8 (or `::ffff:127/8` on a dual-stack socket) only marks it
+     listening. It never calls `tcp::Listen`; the in-kernel loopback short-circuit in `SocketConnect` is
+     the only way in.
+  2. The segment path matches a listener only when its address is the wildcard or the interface address,
+     so a TCB bound to any other address never sees a wire SYN (the SYN gets a RST like a closed port).
+  3. `Ipv4HandleIncoming` drops any packet whose source or destination is 127/8, and the ethertype
+     dispatch drops IPv6 packets with `::1` or `::ffff:127/8` in either address, before the firewall or a
+     transport sees them (RFC 1122 3.2.1.3(g), RFC 4291 2.5.3). Once-WARN plus DEBUG detail.
+- **Why:** 127/8 has no interface of its own. Registering the listener on the active NIC (the old fallback)
+  let a LAN peer reach a service that asked for loopback-only exposure, and tied the loopback listener's
+  life to that NIC's.
+- **Rules out:** Putting a loopback listener on "some" interface as a fallback, matching listeners by
+  interface + port alone, and accepting spoofed loopback addresses from the wire.
+- **Revisit when:** A real loopback network interface lands (then loopback TCP goes through it, and the
+  martian rule stays for physical NICs only).
+
+### No well-known default credential; image guard boots in Enforce; `block_unsigned` fails closed (2026-12-12)
+
+- **Scope & commit:** deep-pass findings A-S3, A-S8, A-S9 (ab028464 + follow-up). Files:
+  `kernel/security/{auth,login,guard,guard_boot_policy.h,guard_mitigations.h}`, `kernel/apps/taskman.cpp`.
+  Pages: [`Auth-and-Login`](../security/Auth-and-Login.md#first-boot-credentials),
+  [`Security-Exceptions`](../security/Security-Exceptions.md#image-guard-boot-mode).
+- **Decision:**
+  1. A fresh account store gets an admin with a random per-boot one-time password. It is printed to COM1
+     only and shown on the login screen until it is changed. It cannot open a session: the login gate and
+     the shell `login` force a change first. Guest gets an unknown random password, so it is disabled; so
+     does a passwordless guest in a restored store. Debug boot self-tests use a self-test credential. Boot
+     bringup rotates it right after the last auth self-test, before any input, network or login surface,
+     closing the window atomically and ending any session from inside it. Without hardware entropy the
+     password is still drawn, but it is flagged weak. Tools read the one-time password from serial;
+     in-kernel probes use an internal API.
+  2. The image guard boots in Enforce. `guard=advisory` is an operator choice, logged as a warning. Unknown
+     `guard=` values fall back to Enforce, and there is no cmdline `guard=off`. A Warn verdict on bytes in
+     kernel `.rodata` is allowed without a prompt; a Deny verdict there still prompts.
+  3. `block_unsigned` treats every PE as unsigned until an Authenticode verifier exists. A certificate
+     table being present is not a signature.
+  4. Task Manager's End task requires an admin session. The guard prompt answers only to an
+     authenticated admin with the login gate down, and only on the console that owns the session (COM1
+     for a COM1 gate login, the keyboard otherwise). Allow needs a 1 s quiet period with no key, then a
+     lone `y`/`a`, then Enter; typed-ahead input is flushed. The Control Center guard toggle needs an
+     admin session.
+  6. The one-time state is sealed in the account record (`MustChange` and `WeakSecret` flags). A
+     flagged password passes only `AuthVerifyOneTimePassword` (the forced-change paths), never
+     `AuthVerify` or `AuthLogin`. `AuthInit` replaces a restored, still-flagged admin password with a
+     fresh one-time password. Shell password arguments echo as `*`, per verb grammar in any word
+     position (pipes, wrappers, aliases). Snapshot format v2; a v1 store forces a change on every
+     admin. An unreadable store is kept and the boot runs RAM-only until an admin replaces it.
+  5. The default mitigation policy stays `Permissive`, so `block_unsigned` applies only through
+     per-image rules until an Authenticode verifier exists.
+- **Why:** `admin / admin` and a passwordless guest give anyone at the console, or on serial, a session.
+  An Advisory default means the guard never blocks anything on an unattended boot. Counting "has a
+  certificate directory" as signed lets any PE pass by adding an empty or forged one.
+- **Rules out:** Any hard-coded or documented default password, including in tests and harnesses.
+  A session opened with the one-time password. Closing the self-test window lazily (at the login gate or
+  idle-lock start). Writing the one-time password into the framebuffer console. A guard prompt that a
+  non-admin, the login screen or a buffered keystroke can answer.
+  Re-enabling a passwordless guest. Advisory or Off as the boot default. A cmdline token that turns the guard
+  off. Trusting `IMAGE_DIRECTORY_ENTRY_SECURITY` presence as a signature. Keeping the must-change state
+  only in memory, or skipping persistence while a one-time password is in force (that loses every other
+  account change made before the first admin login). A settle-time-only prompt sequence (`...ay<Enter>`
+  in normal typing approves). Accepting guard answers from a channel that does not own the session.
+  Overwriting a store that failed to parse with fresh defaults (one flipped byte or a downgrade would
+  wipe every account). Masking only the first word of a line (`time login ...` and pipes leak).
+- **Revisit when:** The first-boot installer replaces the one-time password, or a real Authenticode verifier (cert chain + trust anchors) lands, which is when
+  `authenticode_verified` can start being set.
+
+### DP-23: a separate DORMANT readiness state; READY means serving (2026-12-12)
+
+- **Decision:** A managed service's readiness is three-way, `NotReady` / `Dormant` / `Ready`, carried with
+  a reason code on every lifecycle row (`kernel/core/service_readiness.h`). A service that is registered
+  and healthy but intentionally not serving (no device, on demand, unmet optional dependency, or the
+  ingress it serves through does not exist) declares `MARK_DORMANT`; `MARK_READY` is reserved for a
+  service that accepts and serves requests. A manifest `dependencies` edge is a **start-order** edge:
+  it is satisfied once the dependency has started and settled healthy, `Dormant` or `Ready`
+  (`ServiceReadinessSatisfiesStartOrder`), and not by `NotReady`, failed, or blocked dependencies.
+  Clients need `Ready` (`ServiceReadinessAdmitsClients`): directory Connect, the service-control
+  `ready` flag, the boot report's `ready` count, and health checks. The boot report, `svc list`, and
+  the service-control result show Dormant separately from Ready. `serviced`, `execd`, and `displayd`
+  now declare Dormant (`ingress-unavailable`) instead of Ready. A compatibility-manager launch of a
+  name the manifest governs (`netd`) never exceeds that row on any field: caps and grant ceiling,
+  frame and tick budgets, Section ceilings, namespace root (by resource profile, as the runtime maps
+  it), and the image must hash to the row (`kernel/core/service_compat_caps.h`). When the runtime is
+  unbound, the manifest compiled into the image decides membership: a manifest service is refused
+  with a WARN, while a legacy-only program (no row) keeps its existing policy with a WARN, because it
+  never had a manifest to widen past. Only an unreadable manifest refuses everything.
+- **Why:** Before this, services that parked without an endpoint called `MARK_READY`, so dependency
+  admission, the boot report, and readiness probes all reported "ready" for processes that served
+  nothing. A bool cannot say "healthy but not serving", so every consumer conflated the two. Start
+  order and serving are different questions: the edge says "start after", and a Dormant dependency
+  has started. Making Dormant unmet left `execd` and everything behind it unstarted, which pushed
+  `netd` onto the compatibility manager, and that manager spawned it with the trusted cap set (a
+  widening that predates DP-23: it happened whenever the runtime had not started `netd`).
+- **Rules out:** Treating Dormant as Ready for clients (Connect, `ready` counts, health); treating
+  Dormant as unmet for start order; reinterpreting `dependencies` as "requires serving" (that would
+  be a separate manifest field, a non-goal today); any service path that spawns with more caps,
+  budget, Section quota or a different root than its manifest row grants; refusing legacy-only
+  programs when the runtime is unbound (they have no row, so refusing them protects nothing);
+  dropping autostart for unfinished services (it hides them instead of reporting them);
+  a `Ready -> Dormant` edge (Connect admission was already granted and the directory has no un-ready
+  transition); a `default:` arm in any switch over the readiness enums (a new state must be a compile
+  error until every consumer handles it).
+- **Consequence:** With the current manifest (`execd` depends on `serviced`; `displayd`, `registryd`, and
+  `netd` depend on `execd`) the authenticated runtime starts all five with their manifest caps:
+  `serviced`, `execd`, and `displayd` report `dormant`, `netd` `ready`, `registryd` `exited`; the
+  compatibility manager skips `netd`.
+- **Revisit when:** The endpoint ingress lands and `serviced` / `execd` can serve (they then earn
+  `MARK_READY`), or the manifest gains optional dependencies (a service whose optional dependency is
+  Dormant would itself declare Dormant with `optional-dependency-unmet`).
+
+### One global DuetFS metadata lock, not per-volume locks or a shared mounted Fs (2026-12-12)
+
+- **Decision:** Every DuetFS FFI call that takes a `Device` holds a single global sleeping mutex for the
+  whole call (`kernel/fs/duetfs/src/meta_lock.rs` -> `duetos_duetfs_meta_lock` in
+  `kernel/fs/duetfs_block_dev.cpp`). The lock lives in the device value `make_dev` returns, so no FFI entry
+  can forget it. Lock order: metadata lock, then the block-I/O bounce-buffer mutex.
+- **Why:** Each FFI call opens its own `Fs` and scans the node table and bitmap privately; two concurrent
+  creates picked the same free inode and published over each other. Every block transfer already goes
+  through one global 4 KiB DMA bounce buffer behind one mutex, so DuetFS I/O across all volumes is
+  serialized anyway: per-volume metadata locks would add a lock table and keying by device cookie for no
+  parallelism. A shared, long-lived mounted `Fs` per volume would remove the re-open cost but needs a
+  mount-lifetime owner, invalidation on unmount and a transaction lock anyway; that is a larger redesign
+  than the race needed.
+- **Rules out:** Per-call locking at C++ call sites (over 100 call sites; one missed site reopens the race),
+  spin locks around FFI calls (calls sleep in block I/O), per-volume locks while the bounce buffer is
+  global, and running a call unlocked when the lock cannot be taken: a caller inside a critical section is
+  refused (the call fails with `kStatusInvalid`), never let through.
+- **Revisit when:** Block I/O stops sharing one bounce buffer (per-device DMA buffers), or DuetFS moves to a
+  shared mounted `Fs` with its own transaction lock; then per-volume locking buys real parallelism.
+
+
+### Privileged browser origins come from a signed policy, not code (DP-22, 2026-12-12)
+
+- **Decision:** The origins that may arm `window.duetos.*`, their per-origin binding classes (`fs.read`,
+  `fs.write`, `proc.spawn`, `kernel.read`, `net`) and their SPKI pins live in a signed policy file
+  embedded **read-only in the kernel image** (CMake `DUETOS_PRIV_ORIGIN_POLICY`; no file-system path).
+  The file is a `DUETFWPK` envelope (`short_name = "duetos-priv-origins"`) whose `FWSG` RSA trailer must
+  verify AND name the single privileged-origin root of the build: the dev key in Debug, the production
+  root from `DUETOS_FW_TRUST_ROOT_HEADER` in Release, or no root (no privileged origin) in a Release
+  build without that header. It is parsed once on first browser use and every failure leaves no
+  privileged origin (KLOG_WARN + probe). The compiled-in `claude.ai` / `/code` rule and the unsigned
+  runtime pin setters (`SpkiPinConfigure*`) are deleted in **every** build flavour; the browser arms with
+  `DefaultArmScope() & entry.bindings`, and the confirm dialog names that entry's exact
+  `https://host:port` origin and bindings. Format and threat notes: `wiki/kernel/Privileged-Origin.md`.
+- **Why:** The pinned origin was a security policy baked into the kernel ABI, and its pin set was always
+  empty in production (nothing called `SpkiPinConfigure`), so the compiled list granted nothing and only
+  invited an unsigned "configure a pin" path. Reusing the firmware envelope adds no crypto primitive, no
+  key format and no second key-rotation story, and `tools/build/fw-sign.py` signs it.
+- **Review amendment (dp22b, 2026-12-12):** the first version (FAIL in security review) trusted the whole
+  firmware set, whose only root was the dev key with its private half committed, and read the policy
+  from `/boot/duetos/privorig.pol` on `Fat32Volume(0)`, which Linux syscalls, shell `wget` and the Files
+  app can write: any process with FS-write could sign a policy for its own origin with every binding and
+  get it after one reboot and one confirm. Fixed by the single-root rule (static_asserts fail a release
+  build that would trust the dev key by id or modulus), the image-only source, and binding the trailer
+  `pubkey_id` to that root (ids are unique; the id is not signed because the FWSG format signs only
+  header + payload, and changing that would break firmware). Second review: firmware got the same
+  split - the dev root is a firmware root only in Debug, `DUETOS_FW_REQUIRE_SIGNATURE` (CMake, default ON
+  outside Debug) refuses unsigned packages, and production roots must be RSA-2048..4096 with an odd
+  exponent >= 65537; an embedded policy signed by the wrong key fails the build. Third pass: the CMake
+  default re-derives when the flavour changes unless set explicitly (and warns when OFF outside Debug); a
+  TU without the define requires signatures; production moduli must be exactly 2048/3072/4096 bits and
+  odd; the package parser no longer logs (a self-test refusal had consumed the one-per-boot WARN), the
+  loader WARNs on every refused package; raw blobs are trusted-by-image - the loader refuses mutable
+  ramfs nodes - chosen over a name allow-list, which would duplicate the image staging list.
+- **Rules out:** A debug-build compiled-in default (the debug kernel is what every smoke boots, so it
+  would make the security policy flavour-dependent and keep a code path no release build exercises);
+  any unsigned way to install or extend the policy at runtime (the self-tests parse the dev-signed fixture
+  through the real verifier instead); loading the policy from any guest-writable store (any FAT32 /
+  exFAT / ramfs-scratch path, even under `/boot`: the privileged binding refuses `/boot`, but other
+  writers do not); trusting the dev key for privileged origins in a release build; HMAC-keyed policies
+  (the `duet-pkg` index MAC is symmetric, so the verifying kernel would hold the signing secret);
+  accepting the firmware trailer's unauthenticated reserved field or any byte outside
+  header+payload+trailer (the parser pins one byte encoding); overlapping path prefixes on one origin
+  (which bindings apply would depend on file order); a persistent anti-rollback counter (the policy is
+  part of the boot image, so replay is a different-image problem for measured boot / sealing).
+- **Consequence:** A default image has no privileged origin; a Debug image trusts any dev-signed policy
+  and must never be deployed; a Release image needs both the production root header and an embedded
+  policy signed by it. Changing the policy means rebuilding the image. Rollback is bounded in-kernel only
+  by the compiled-in `kPolicyMinVersion`.
+- **Revisit when:** Measured boot is enforced rather than a tripwire (then image rollback is refused at
+  boot), a boot-module / initrd loader exists (the policy could move there if it is measured with the
+  image), or a second client (headless agent) needs its own origin/identity table.
+
+### FAT32 / exFAT order metadata durably with flushes, not issue order (w2f2, 2026-12-12)
+
+A write cache may persist any subset of the writes between two flushes, so
+"write the record before freeing the chain" proves nothing on real disks.
+The FAT drivers enforce I1 (publish only clusters whose FAT marks are
+durable) and I2 (free only after the last reference's removal is durable)
+with explicit flushes per operation (delete 2-3, shrink 3-4, rename 2,
+create/append +1). Ruled out: a journal (too large a format change for an
+interop filesystem), relying on issue order (failed review three times), and
+treating a failed flush as success (it latches frees-inhibited for the mount
+instead: leaks, never aliasing). A device with no flush support proceeds in
+issue order with a WARN rather than inhibiting frees. Torn renames are
+settled at mount by a scan gated on the FAT[1] clean-shutdown bit; only an
+exact twin (equal first cluster, size, attributes) is retired, any other
+shared chain is frozen and never freed. The scan is exact and allocation-free
+(2^20-cluster windows over a static bitmap, candidates resolved in batches of
+64); ruled out: a hashed first-cluster set (aliases past 1 Mi clusters and
+wedged large volumes into permanent leak mode) and a heap bitmap sized to the
+volume (can fail). A failed write's status is unknown (a timeout may still
+land), so a failed publishing write leaks its chain instead of freeing it.
+The scan never certifies a volume found dirty (it sees first clusters only):
+the clean bit stays clear until an external fsck; ruled out: marking a
+volume clean after a "complete" first-cluster scan, which hid shared tails.
+The scan runs under a per-mount I/O budget so crafted media cannot hold the
+mount guard. See wiki/filesystem/FAT32.md "Crash consistency".
+
+### KPTI per-CPU entry area below the GS base; 8 KiB root pair with CR3 bit 12 (dp21, 2026-12-12)
+
+KPTI (wiki/security/KPTI.md) reverses the earlier "settled, not implemented"
+position: it switches on automatically when `arch::CpuMeltdownAffected`, with
+`kpti=on|off` as debug overrides. The `SYSCALL` entry has no free register,
+so it needs per-CPU memory mapped in the user root before the CR3 switch.
+Chosen: an 8 KiB entry area directly below each CPU's `PerCpu`, reached with
+negative GS offsets (the Linux `cpu_entry_area` pattern). It also holds the
+trampoline stack (`TSS.rsp0`) and the real RSP0. Only that area is exposed to
+Meltdown, and LSTAR stays one value per ABI. Ruled out: (A) per-CPU LSTAR
+trampolines with RIP-relative scratch, because the runtime checker's LSTAR
+baseline would flag them as a rootkit hook and "heal" LSTAR back to the raw
+entry, which crashes under the user root, and every LSTAR writer would need
+per-CPU awareness; (B) page-isolating the whole `PerCpu` and mapping it,
+because that exposes runqueue, task and lock pointers to a Meltdown reader.
+Each address space owns an 8 KiB-aligned PML4 pair (user root = kernel root +
+4 KiB), so the entry stubs derive either CR3 with one `and`/`or` and the
+paranoid path (CPL0 with a user root live) tests bit 12. That is why the boot
+PML4 is 8 KiB aligned. Kernel PCID 0 keeps every existing CR3 write valid;
+the user PCID 0x800 is flushed through a per-CPU flush-pending slot rather
+than INVPCID. Revisit when per-address-space PCIDs (TLB retention across
+switches) or kernel CET shadow stacks (their SSP pages must join the entry
+set) land.
+
+### sched::CurrentTask() masks IRQs across its per-CPU read (2026-12-12)
+
+- **Decision:** `sched::CurrentTask()` (and so `CurrentTaskId()`) saves RFLAGS, clears IF, resolves the
+  per-CPU block and loads `current_task`, then restores IF. The returned identity is the caller's own
+  for the rest of its life, wherever it later migrates.
+- **Why:** `cpu::CurrentCpu()` reads GSBASE with RDMSR and the caller dereferences the block in a later
+  instruction. With IF=1 a timer preemption plus a work-steal between the two returned the old CPU's
+  current task. `AdaptiveMutexUnlock` then treated the real owner as a non-owner, the scheduler mutex
+  was released while the published owner stayed set, and the next acquirer panicked
+  (`published owner already set after scheduler acquire`, `pe-winapi:4`).
+- **Rules out:** A lock-free two-step `CurrentCpu()->current_task` read in any accessor whose result
+  outlives the call; a single `mov %gs:offset` load as the "cheap" fix (GSBASE can still hold a user
+  value in the swapgs window, which `CurrentCpu()` validates and recovers from; a raw GS-relative load
+  would fault or read user memory instead); papering over the symptom in `AdaptiveMutex` by trusting
+  the scheduler's owner over the published id (the identity is used by every caller of
+  `CurrentTask()`, not only the mutex facade).
+- **Revisit when:** The kernel gates on CPUID FSGSBASE and guarantees a kernel GSBASE at every C entry,
+  at which point a single GS-relative load is both migration-safe and cheaper than the IF round-trip.
+
+### Boot slots: an unknown running slot charges and promotes nothing; old headerless hives are discarded (w2k, 2026-12-12)
+
+**A/B accounting trusts only a `slot=` the record expects.**
+`UpdaterBeginBootAttempt` and `UpdaterConfirmBootHealthy` (`kernel/fs/updater.cpp`)
+accept the cmdline `slot=` only when it names the record's `active` or `pending`
+slot. A missing `slot=` (the legacy menu entry, a hand-edited entry) or an
+unexpected one yields `UpdateStatus::RunningSlotUnknown`: no try is charged,
+nothing is confirmed healthy, and no pending install is promoted.
+Ruled out:
+- (A) Treating a slot-less boot as the record's `active` slot, the earlier
+  behaviour. It charged the pending install's budget on a legacy boot that
+  never ran either slot kernel.
+- (B) Trusting any `slot=`. That let a boot of slot A that claimed `slot=b`
+  promote B without B ever running.
+
+The kernel cannot measure which image it is:
+- no multiboot2 tag names the loaded file;
+- both slot kernels sit on the same ESP partition, so the bootdev tag is
+  identical for both;
+- the image carries no per-build identity marker.
+
+A `slot=` edited at the GRUB prompt to name the pending slot is therefore
+still believed. That is a `// GAP:` in `ResolveRunningSlot`. Revisit when a
+per-image identity marker is linked into the kernel and recorded per slot
+at stage time.
+
+**Registry hives without the CRC header are not migrated.**
+`REGISTRY.HIV` / `REGISTRY.TMP` now start with a 16-byte header: magic,
+version, payload length and CRC-32 (`kernel/subsystems/win32/registry_hive.cpp`).
+A file without it fails verification like a torn file. Such a file is kept
+on disk and never applied, and the next save supersedes it.
+No migration path exists, for three reasons:
+- a headerless file cannot be told apart from a torn one, so accepting it
+  would reopen the bug the header closes (a torn `REGISTRY.HIV` was applied,
+  and the verified `REGISTRY.TMP` beside it deleted);
+- the hive is only a cache of runtime `SetValueKey` writes over the static
+  key tree;
+- there are no deployed installs: the tree is greenfield and dev images
+  start from a fresh volume.
+
+The one-time cost is that an existing dev hive's values are not reloaded.
+
+### System-reserved paths: one predicate enforced inside the FAT32 mutators, opened only by a kernel write scope (w2r, 2026-12-12)
+
+A process with `kCapFsWrite` could rewrite `GUARD.DAT`, `TPMBASE.DAT`,
+`/boot/grub/grub.cfg` and `/boot/duetos-slot.cfg` on the system volume. The
+Linux fallback to `Fat32Volume(0)` and the native / Win32 `/disk/<idx>/`
+route both reached the FAT32 mutators after checking only read-only,
+`CanaryCheck` and `PersistenceCheck`. The fix is one predicate
+(`fs::IsSystemReservedPath`, `kernel/fs/system_reserved.h`), enforced inside
+every FAT32 mutator, including the identity-addressed writes of open fds.
+Only a `fs::SystemFileWriteScope`, taken by the kernel's own system-file
+writers, gets past it.
+
+Ruled out:
+- **Per-call-site checks in the syscall layers.** There are at least four
+  front-ends: Linux `syscall_fs_mut` / `syscall_io` / mmap writeback /
+  `copy_file_range`, `file_route`, the kernel shell, and in-kernel apps.
+  The next one would forget the check. That is the whitelist-incompleteness
+  shape.
+- **A caller-class parameter on every mutator.** It touches about 100 call
+  sites. Any caller could pass "kernel" as easily as it can take a scope,
+  so it buys no extra safety.
+- **Trust by calling context** (kernel task = trusted). The kernel shell
+  and `file_route` run on kernel tasks for console commands. A
+  console-typed `rm /disk/0/GUARD.DAT` would pass, and so would any kernel
+  worker acting for a user process.
+- **A per-task scope flag.** It would need a `sched::Task` field and a
+  scheduler dependency in every FAT32 host test. The scope instead holds the
+  volume's own exclusive lock, so the mark is visible only to the holder's
+  task by construction.
+
+Consequences:
+- The scope lives in a kernel-only header. A host test scans
+  `kernel/subsystems/`, `kernel/syscall/` and `fs/file_route` and fails if
+  any of them mentions it.
+- The system volume has one selection function, `Fat32SystemVolume()`
+  (first DuetOS-owned volume), republished on every registry change, so
+  slice 2 can swap in install-GUID selection in one place.
+- exFAT needs no gate: it never holds the system volume.
+- `Fat32Format` stamps every volume DuetOS-owned, so an installed ESP can be
+  the system volume. The installer's ESP writers and the boot-slot persist
+  (`StageBootArtifacts`, `PersistSlotStateWithRoot`, `StageFileVerified`,
+  `WriteSystemSentinel`, updater `EnsureEspDirectory`) each take the scope
+  at their entry point rather than in each caller.
+
+### Shell secrets after expansion, per-chain pipe files, locked flat tmpfs (w2s, 2026-12-12)
+
+The `shell::command` crash-trace record holds only the hash of a known
+command name (0 for any other word, such as a password typed at the prompt)
+and argc. Ruled out: hashing argv[1] (or any argument), because it put
+`passwd <old>` and every other secret argument into the trace ring as an
+FNV-1a hash that is cheap to brute-force, and nothing consumed it.
+Echo masking, history exclusion and whole-line echoes (`!` recall, history
+Up / Down, `assert`, script errors) all derive from `kShellSecretVerbs`
+(`kernel/shell/shell_secret_line.h`) and judge the line as it will expand:
+`$NAME` words count as their env value, and alias expansions are followed
+into the aliases / `$NAME`s they name, a bounded number of levels and
+lookups. A word that still expands when the depth or the lookup budget
+runs out masks (fails closed): `time` re-dispatches through alias
+expansion with no limit of its own, so `a1=time a2` ... `a5=login` would
+otherwise leak. A direct self-reference (`alias ls=ls -la`) is skipped so
+it is not over-masked. Ruled out: a second per-path verb list, judging
+only the typed text, and treating an unfollowed chain as not secret.
+The builtin pipe stage (`kernel/shell/shell_pipe.{h,cpp}`) captures into a
+per-call buffer and publishes a PRIVATE flat-tmpfs file: names under the
+`__pipe` prefix exist only via `TmpFsWritePrivate`, owned by the caller key
+the shell registers (`ShellChainKey`, the task), and every other key's
+read, list, write, unlink and rename miss them; the public API refuses the
+prefix. Ruled out: one static buffer plus one `/tmp/__pipe__` (crossed
+concurrent chains' output), world-readable per-chain names (predictable,
+so any session could read or squat another's pipe), and an in-kernel
+per-chain buffer with no file (every pipe consumer reads a path). The flat
+tmpfs slot table got an irqsave leaf spinlock (the klog boot.log sink
+appends from any context) taken by try-then-acquire, so a same-CPU
+re-entry (an NMI that logs) fails the operation instead of
+self-deadlocking, a copy-out read `TmpFsReadCopy`, and an unlink that
+zeroes the slot. Shell wrappers that re-dispatch are capped by a per-chain
+Dispatch nesting limit (16, sized from measured -fstack-usage frames; 24
+overflowed the worst case) rather than a counter per wrapper, which would
+miss a wrapper added later. A line with more than `kMaxArgs` (8) tokens is
+refused (`Tokenize` reports the leftover), and a pipe stage whose first
+command has no room for the path is refused before anything runs. Ruled
+out: dropping the extra tokens, which silently cut the appended pipe path
+and ran a different command.
+The env and alias tables stay unlocked, marked GAP. They are one shell-wide
+configuration, their strings stay NUL-bounded at every instant (no
+out-of-bounds read), and a lock would need every pointer-returning
+`EnvFind` / `AliasFind` reader (about 15) converted to copy-out. Revisit
+with per-session shell state, which would also make `$?` per session
+(today it is a relaxed atomic holding the most recent command's exit code
+on any task).
+
+### Boot slots: GRUB counts attempts in grubenv, the kernel charges right after storage mounts, the record wins (w2k, 2026-12-12)
+
+Two counters see a pending slot's boots.
+- GRUB keeps `duetos_tries` in `/boot/grub/grubenv`, a 1024-byte GRUB
+  environment block. The generated pending menuentry decrements it and
+  `save_env`s it before `multiboot2`. The top level boots the pending slot
+  only while the value is 1..budget; the static default is the active
+  slot, so a missing counter (a crash between the grub.cfg and grubenv
+  writes of a persist) cannot loop on the pending slot. While an install
+  is pending the static `fallback` is the legacy entry alone; only the
+  branch that grants a try puts the pending slot first (then active, then
+  legacy). So a failing active entry never reaches the pending slot
+  uncharged, and the pending slot boots at most budget times. `load_env`
+  and `save_env` name one file, `(${root})/boot/grub/grubenv` captured at
+  the top level (GRUB sets `root` without parentheses; the grubenv smoke
+  proves it), so an entry's `set root` cannot split them.
+- The kernel charges the record (`/boot/duetos-slot.cfg`) once storage
+  mounts. `BootBringupDevices` calls `core::BootSlotChargeEarly()` right
+  after `Fat32ProbeAllBlockDevices`, which runs before the security state,
+  the registry and the desktop. The heartbeat only finishes a charge the
+  boot thread could not complete (a busy volume, or a persist retry that
+  re-persists the charged record).
+
+The record is the single source of truth. grubenv is a mirror:
+`installer::PersistSlotStateWithRoot` rewrites it, under the same
+`SystemFileWriteScope`, on every persist. It is set to the budget on
+install, cleared on confirm or rollback, and re-synced after each charge.
+The charge folds GRUB's count in with min()
+(`BeginBootAttemptWithLoaderTries`). A boot both counters saw is therefore
+charged once, and deaths before storage mounts, which only GRUB counted,
+reach the record at the next boot that gets to storage. A GRUB count of 0
+seen by the other slot rolls the install back. grubenv cannot carry the
+kernel MAC planned for `grub.cfg`, because GRUB rewrites it. Its only
+authority is the try budget: it chooses only between the record's two
+slots, and the fold only lowers.
+
+With no ESP selected but a slot record on some FAT32 volume (selection
+ambiguous or no match), the heartbeat leaves the attempt uncharged and the
+record untouched (WARN + `fs.boot_slot_esp_unselected` probe) instead of
+treating the boot as a dev boot. A selected but read-only ESP is "done"
+(one WARN, state in RAM), not retried.
+
+The installer stages GRUB, not `boot/uefi/BOOTX64.EFI`, as the ESP's
+`/EFI/BOOT/BOOTX64.EFI`: the kernel build runs `grub-mkimage -O
+x86_64-efi -p /boot/grub` with the modules the generated cfg needs built in
+and embeds the result. The experimental loader loads `\boot\duetos-kernel.elf` straight from the ESP
+(before 2026-12-05 it only validated the ELF header and halted) and never reads
+grub.cfg or grubenv, so before this a UEFI-installed disk never reached GRUB or
+honoured the slot selection.
+
+Ruled out:
+- (A) Charging when the heartbeat starts, the original behaviour. Every
+  failure before the end of boot looped forever.
+- (B) Moving storage init earlier. PCI, net, GPU, USB and audio run before
+  NVMe/AHCI, and reordering drivers to serve the boot counter risks the
+  ordering assumptions those drivers already make.
+- (C) Making grubenv authoritative, or stopping the kernel's charge when
+  GRUB counted. Either one gives an unauthenticated, GRUB-written file
+  power over the budget. GRUB without a usable grubenv would also count
+  nothing.
+- (D) GRUB arithmetic. GRUB script has none, so the generator emits one
+  `if` per value and clamps the budget to `kGrubEnvTriesMax` (3, the
+  install default).
+- (E) Ordering the persist writes instead (grubenv before grub.cfg while
+  pending). It fixes one window and leaves the next writer to get the
+  order right; the fail-safe default covers both orders.
+- (F) Reusing the ISO's GRUB (grub-mkrescue builds its EFI image inside
+  the ISO, not as a build artifact) or `grub-mkstandalone` (embeds a
+  memdisk the ESP layout does not need).
+
+Tests:
+- `tests/host/test_w2k_boot_slot_accounting.cpp`: runs the generated
+  `grub.cfg` through a GRUB-subset interpreter that models devices (only
+  the one grub.cfg came from holds files), checks the grubenv bytes, and
+  drives every persist crash window and the unselected-ESP case.
+- `tools/test/test-bootslot-grubenv-contract.py` and
+  `tools/test/test-bootslot-early-charge-contract.py`: the call order the
+  design depends on.
+- Runtime: `tools/test/bootslot-early-charge-smoke.sh` (a panic right after
+  the charge), `tools/test/bootslot-grubenv-smoke.sh` (the real GRUB
+  falls back after three pre-storage panics, booting the build's GRUB
+  image) and `tools/test/installer-uefi-boot-smoke.sh` (install to a blank
+  disk under OVMF, remove the ISO, boot the disk; blocked by the issues in
+  Boot-Slots "Known Limits").
+
+### System-reserved gate: every writable volume, /EFI included, cached identity verdicts (w2r review fixes, 2026-12-12)
+
+The first cut (467f7e0f) gated only `Fat32SystemVolume()`, the first
+DuetOS-owned volume, and reserved `/boot` but not `/EFI`. The review found
+two holes. `/EFI/BOOT/BOOTX64.EFI`, the loader the firmware runs, was
+writable through `/disk/<idx>/`. And the boot-slot writers pick the ESP by a
+different rule (`FindBootSlotVolume`, first volume with
+`/boot/duetos-slot.cfg`), so whenever an owned volume probed below the ESP,
+the ESP's `/boot` was ungated.
+
+Decision: the gate applies to every writable FAT32 volume and has no
+volume-selection input. `/EFI` joins `/boot` as a reserved top directory.
+
+Ruled out:
+- **Gate the selected system volume plus the ESP.** Selection reads
+  forgeable on-disk markers, so any gate tied to it inherits the forgery and
+  the probe-order cases. Reserving `/boot` and `/EFI` on a data volume costs
+  nothing a user needs.
+- **Key the gate on the `Volume*` registry pointer.** A copy outside the
+  registry would bypass it. With no volume input, there is nothing to key.
+- **No identity cache.** Every fd write, append, truncate and mmap
+  writeback would walk the root chain and BFS the reserved trees. Verdicts
+  are cached per (slot, lba, off). Every path-addressed mutation that
+  proceeds (the only operations that move records or grow directories) and
+  every registry change retire the cache. Fail-closed answers are never
+  cached.
+
+Consequence: system-volume selection (sealing slice 2) decides only where
+the kernel's writers read and write. It never decides what the gate
+protects.
+
+### TPM NV counters: auth-value counters in the Owner range, adopted only on an exact Name match (w2t, 2026-12-12)
+
+Sealing slice 6 needs a monotonic counter for the auth-store rollback
+epoch. The primitives (`kernel/drivers/tpm/tpm_nv.{h,cpp}`, kernel API
+`TpmNvCounterEnsure` / `Read` / `Increment` in `tpm.h`) settle these
+choices; the store wiring is a later slice.
+
+- **Owner-range indices only, gated at the transport.** DuetOS uses
+  `0x018D0E00` (rollback epoch) and `0x018D0E01` (boot self-test), inside
+  `01 80 00 00`..`01 BF FF FF`, the Owner range of the TCG *Registry of
+  Reserved TPM 2.0 Handles and Localities* v1.1 rev 1.00, Table 2.
+  Ruled out: an index in `01 00..` (TPM manufacturer) or `01 40..`
+  (platform), which other owners' software must not take either. Both
+  transports call `wire::CommandBytesAllowed`, which refuses any NV
+  command whose Index is outside that range. Ruled out: opcode-only
+  allow-listing for NV. It would let a builder read the EK certificate
+  at `01 C0 00 02`, which reopens the identity half.
+- **AUTHWRITE | AUTHREAD with an empty authValue, NO_DA, not ORDERLY.**
+  Ruled out: OWNERWRITE. With DuetOS's empty owner auth it adds no
+  protection, and it breaks increments once another OS sets an owner
+  password. An empty-auth counter lets anyone with TPM access increment
+  it. That is a denial of service that ends in a RAM-only boot, per the
+  owner decision; nobody can decrement. NO_DA keeps a DA lockout caused
+  by other software from blocking increments. ORDERLY is ruled out
+  because a disorderly reset advances orderly counters, so every crash
+  would read as rollback.
+- **Adopt an existing Index only on an exact public-area and Name
+  match; never repair or redefine it.** Ruled out: adopting by handle
+  alone, or undefining a mismatched Index. A foreign Index is someone
+  else's data. A mismatch returns `IndexMismatch`, and the store
+  consumer treats it as "rollback protection unavailable". Undefining
+  and redefining an identical Index cannot roll it back: deleted
+  counters fold into a TPM-wide maxCount and a new counter starts at
+  maxCount + 1 (TPM 2.0 Part 1 §37.2.6.3; reference implementation). It
+  shows as a forward jump, not a Name difference, so no delete policy is
+  needed. `NV_UndefineSpace` is not on the allow-list.
+- **The boot self-test uses its own Index.** Ruled out: exercising the
+  rollback Index. The self-test's per-boot increment would move it out
+  of step with the store epoch. It runs only with `tpm_nv_selftest=1`:
+  a default boot sends no NV commands (no owner-NV use or wear on a
+  shared TPM).
+
+### System volume from an install-recorded GPT GUID; gate narrowed to marker plus selected volumes (w2r slice 2, 2026-12-12)
+
+`Fat32SystemVolume()` was the first writable volume carrying the DuetOS
+ownership marker, so a marker-carrying stick that probed first supplied
+`GUARD.DAT`, `TPMBASE.DAT` and the auth seal. Selection now comes from
+`SYSVOL.DAT`, a 64-byte record (`fs/system_volume.h`) that the installer
+writes on the system volume and on the ESP.
+
+- **The identity is the GPT partition unique GUID.** It is resolved through
+  the partition view's parent handle and first LBA (`BlockDevicePartitionOf`)
+  in the GPT table that the kernel itself parsed. Ruled out: the FAT volume
+  serial (it is the fixed marker `0xCAFEBABE` on every DuetOS volume),
+  removable-vs-fixed (DuetOS may run from USB), and probe order.
+- **The record must name the volume it sits on.** A copied record does not
+  match its new partition's GUID, so it is ignored. Two self-consistent
+  system records, which a forged stick would need, select nothing. That boot
+  keeps its system files RAM-only, so the attack yields denial rather than
+  takeover. Ruled out: preferring fixed disks or the first match. Either rule
+  lets a planted stick win on some machine.
+- **Records present but none matching means no selection and no
+  migration**, so moving a disk's partitions cannot re-trigger trust on
+  first use.
+- **Legacy installs (no record anywhere) migrate once by trust on first
+  use.** The first writable owned volume is adopted, plus the first owned
+  volume holding `/boot/duetos-slot.cfg` as the ESP. Both get records with
+  one random install id, and the migration WARNs. Sealing slice 4 binds the
+  identity into the sealed key blob; until then the record is trusted on its
+  own.
+- **Non-GPT media use the kind `NoPartitionTable` and are spoofable.** No
+  MBR parser exists, so the install id is the only distinguishing value, and
+  copying the file forges it. The result is ambiguity and no selection. When
+  an MBR parser lands, the identifier becomes disk signature plus start LBA.
+- **The selection latches once per registry generation and never moves.**
+  Forgetting the selected volume leaves no selection, and a volume
+  hot-plugged later is never selected. Ruled out: re-running selection on
+  every probe, which would let a later probe change where the trust state
+  lives mid-boot.
+- **The gate covers {every ownership-marker volume, the selected system
+  volume, the selected ESP}**, the selected ones by block handle. An ordinary
+  FAT32 stick with an `/EFI` folder therefore stays writable by apps, because
+  making a boot stick is a legitimate task. Gating every marker volume, not
+  only the selected ones, closes the window before selection and keeps any
+  DuetOS boot chain protected whatever the probe order. Ruled out: keeping
+  "every writable volume". That was the interim rule from the review fixes,
+  in place only until selection existed. `test_system_volume_w2r` proves
+  that a foreign volume's `/EFI` is writable while the system ESP's, and a
+  marker-stripped copy of it, are refused.
+
+### Unreadable-store replacement needs the owning console and a password re-entry (w2r slice 3, 2026-12-12)
+
+`unlock --auth-store` overwrites a sealed auth store that the kernel kept
+byte for byte because it could not read it. That is the one way to destroy
+the kept accounts, and it was gated only by "an admin session exists".
+
+- **The request must come from the console that owns the session**
+  (`g_session.on_serial == from_serial`). This is checked in the same
+  `g_auth_lock` block as the admin and blocked checks. It is the
+  `GuardPromptAcceptsChannel` rule, so a COM1 line (IPMI SOL, a BMC) cannot
+  act for a local admin, nor the reverse. Ruled out: checking the channel in
+  the shell before the call, which leaves a window in which the session can
+  change.
+- **The session's admin re-enters the password** (`VerifyImpl`, so a wrong
+  one counts toward lockout). The session is re-checked unchanged (same
+  name, role and console) after the slow hash and before the save. Ruled
+  out: trusting an unattended logged-in console for a destructive one-shot
+  action.
+- **The shell derives the channel from the submitting task.** The COM1 pump
+  runs `ShellSubmit` on the `serial-input` kernel task. Ruled out: a global
+  "last key came from serial" flag, which the other console could race.
+
+### Per-CPU accesses: one IRQ-off pin, not preempt-disable; one ring-3 RFLAGS allow-list (w2p, 2026-12-12)
+
+f1754438 fixed `sched::CurrentTask()`, which resolved the per-CPU block and
+loaded `current_task` as two steps with IF=1. The same shape was in
+`sched::Current()` (about 55 readers), `mm::AddressSpaceCurrent()`, the
+need-resched flag, the per-CPU task counters and the ring-3 entry preamble.
+
+- **`cpu::CurrentCpuPinned` masks IRQs; it does not use
+  `cpu::CriticalEnter`.** Ruled out: preempt-disable. `CriticalEnter` itself
+  resolves `CurrentCpu()` and bumps `critnest` (it masks IRQs internally for
+  exactly this reason), so it costs more than the access it would guard, and
+  its exit can run `Schedule()`. A pin covers a few loads and stores, so a cli
+  window of that length is cheaper and needs no deferred-preempt drain.
+- **Fix the accessor, not the call sites.** `sched::Current()` became a
+  pinned value read, and the slot reference is a separate
+  `CurrentSlotIrqOff()` with two writers under `g_sched_lock`. Ruled out:
+  classifying each of the ~55 readers as "lock held" or "IRQs off" and
+  patching the rest. That proof decays with every edit, and an IF=0 caller
+  pays only one `pushfq` and a `cli`.
+- **The ring-3 entry pins only the read and the two stores, not "until
+  iretq".** `SchedPublishCurrentKernelStackTop()` holds one pin across the task
+  read, `TssSetRsp0` and the `kernel_rsp` store. Ruled out: keeping IRQs off
+  through to `iretq`. `EnterUserMode*` first calls
+  `SchedUserBootstrapComplete`, which can finalize a pending cancellation and
+  must not run with IRQs forced off. It is also unnecessary: every switch-in
+  republishes both slots for the incoming task, so a migration after the pin
+  drops leaves both CPUs correct.
+- **One RFLAGS allow-list for every user-supplied ring-3 frame**
+  (`arch/x86_64/user_rflags.h`: keep `0x0CD5 | RF`, force `0x0202`).
+  `SYS_THREAD_SET_CONTEXT` and the debugger register write now use the same
+  helper as rt_sigreturn. Ruled out: the clear-list they had (IF on; IOPL, NT,
+  TF off), which let VM, AC and ID through. Dropping AC is policy (kernel
+  entry runs clac anyway). RF is kept, as Linux's FIX_EFLAGS keeps it: it
+  only skips an instruction breakpoint once, and the debugger's register
+  write also carries the stopped frame's RF so an execute breakpoint does not
+  re-fire on resume after an operator edit. Ruled out: clearing RF, which
+  made exactly that happen.
+- **`AddressSpaceActivate` runs entirely under one pin, and so does the
+  release-path "is this AS loaded here?" check that precedes it.** CR3,
+  `current_as` and the `active_cpu_mask` bit describe one CPU; split across a
+  migration they cleared a running CPU's bit and a later shootdown skipped
+  it. The local `invlpg`-if-current sites pin their check too.
+- **A refused AP is a degraded mode, not a debug panic.** When
+  `AllocateApGdt` fails (OOM, or KPTI cannot map the CPU's entry area), every
+  build now logs a WARN and fires `kSmpApRefused`, and the AP stays offline.
+
+### System-volume selection as a revocable state machine; channel enum for store replacement (w2r review fixes, 2026-12-12)
+
+The Mythos review of slices 2-3 failed them, and these are the fixes. They
+amend the two w2r sections above.
+
+- **A recorded volume next to an unrecorded legacy install selects
+  nothing.** "Legacy install" means a volume holding
+  `/boot/duetos-slot.cfg`, `/boot/.duetos-installed`, `GUARD.DAT` or
+  `TPMBASE.DAT` without a record. Ruled out: letting the unique
+  self-consistent record win. A marker stick that carries its own record
+  would then supply GUARD.DAT / TPMBASE.DAT on every boot of a machine
+  whose real install predates records, in any probe order.
+- **Selection is re-run on every adoption until it resolves, and a
+  selection can only be revoked, never moved.** The states are Unresolved,
+  Selected, Provisional (legacy) and Revoked. Ruled out: latching the
+  first pass, which never selects a USB or hot-plugged system volume and
+  can latch a wrong legacy volume. Also ruled out: re-selecting freely,
+  which would let a later device steal the selection. A contradiction
+  (another matching record, legacy evidence) or a vanished selected volume
+  revokes the selection for the rest of the boot.
+- **Legacy adoption runs only from a probe-all pass, and only when the
+  evidence sits on one disk.** Ruled out: adopting from a single `Fat32Probe`
+  (the boot wait loops probe one handle at a time). Also ruled out: a timed
+  "storage settled" point, which no kernel signal provides today. The
+  remaining window is a crafted volume adopted before the real disk
+  enumerates. It lasts until that disk appears, which revokes the
+  selection. Sealing slice 4 closes it.
+- **The selection word carries the block device generation**
+  (`gen << 32 | slot << 16 | handle`). `BlockDeviceUnregister` / `Reattach`
+  bump the generation, and the FAT32 volume is not forgotten on unregister.
+  Without the generation, a device replaced behind the same handle would
+  still resolve as the system volume. The gate's handle list is not
+  generation-qualified, which errs towards gating more, never less.
+- **RAM disks are never candidates.** Self-test scratch disks are formatted
+  with the marker.
+- **The foreign-volume exemption from the gate is defensive.** Foreign FAT32
+  volumes are only mounted read-only today (`Fat32MountForeignReadOnly`),
+  so no production path yields a writable foreign volume. The host test
+  exercises the gate on a writable copy of a real foreign mount.
+- **Reserved names match with trailing dots and spaces** (`/EFI.`, `/boot `).
+  Windows and UEFI resolve those to the same entry. Ruled out: rejecting such
+  names in the FAT32 name validator for every volume, which would change
+  interop behaviour beyond the gated set.
+- **`AuthChannel` {Local, Serial, Remote} replaces the on-serial bool.**
+  The channel is set where the login happens: the COM1 gate, shell
+  `login` / `su` with the line's own channel, and drsh, which binds its
+  session task Remote around each line. Store replacement requires an exact
+  match and refuses Remote either way. Ruled out: inferring the channel from
+  the task name alone. drsh ran as "local", and a COM1 `login` opened a
+  Local session. The serial-input pump now binds Serial explicitly too, so
+  the binding is the shell's only source.
+- **The replacement's final session check runs inside the save, under the
+  persist mutex.** The account table that gets written does not depend on
+  the session, so a change after that point cannot alter what the admin
+  authorised.
+
+### System-volume legacy adoption: remaining trust-on-first-use window, accepted as a GAP (w2r, 2026-12-12)
+
+- **The window.** The machine's install has no `SYSVOL.DAT` anywhere, and
+  its real disk enumerates only after the first FAT32 probe-all pass (a
+  late-attaching AHCI, NVMe or SD device). An attacker with physical access
+  plugs in a FAT32 stick that carries the public DuetOS marker and a crafted
+  `GUARD.DAT` / `TPMBASE.DAT`.
+- **What the attacker gains.** The stick is adopted as Provisional. Until
+  the real disk appears and revokes the selection, guard reads the
+  attacker's exception allowlist and the TPM baseline comes from the stick.
+  The stick also gains a record, so later boots with both present select
+  nothing (denial). If the real disk is present at that pass, evidence on
+  two disks selects nothing. If it never appears, GRUB loaded the kernel
+  from the stick, so the attacker controlled the boot anyway.
+- **Ruled out: a general "storage settled" signal, or matching the volume
+  GRUB booted from.** The kernel learns nothing that names its boot volume.
+  GRUB finds it by fs-uuid or by a sentinel file, and every DuetOS volume
+  shares both. The Multiboot2 boot-device tag is BIOS-only.
+- **The close.** The installer passes the ESP partition GUID on the kernel
+  cmdline (installer/boot_slot work), or sealing slice 4 binds the identity
+  into the sealed key blob. Marked `// GAP:` in
+  `kernel/fs/system_volume.cpp`.
+
+### System-volume selection: full-pass rule for records, distinct "unavailable", mixed-line trust (w2r, 2026-12-12)
+
+- **A record selection is made only at the end of a probe-all pass, like
+  legacy adoption.** Before this, a self-consistent stick that probed alone
+  was Selected at once, and boot stopped probing once any FAT32 volume
+  existed, so a real disk that registered later never contradicted it.
+  Ruled out: selecting on each single probe and relying on a later
+  contradiction to revoke. A late single probe can now only revoke, fill in
+  a missing ESP or defer. Boot runs a late storage pass (new devices only,
+  then a full selection pass) at the end of device bring-up. The
+  `sysvol-settle` task then repeats it for a bounded window (see the next
+  section). There is no hot-plug notification to hook (GAP in
+  `fs/system_volume.h`).
+- **A selected ESP is held like the system volume.** It vanishing revokes
+  the selection. Ruled out: refilling the ESP slot from a later volume,
+  which would re-point the selection.
+- **"No trustworthy system volume" is not "no store".** When the selection
+  is Ambiguous, NoMatch or revoked, the TPM baseline store loads as an I/O
+  error (Error, integrity CHANGED, plus a WARN and a
+  `baseline=UNAVAILABLE ... possible-tampering` line), never as absent
+  (NoStore, UNPINNED). Ruled out: treating these like a machine with no
+  baseline. That would let a crafted stick turn a detection into a silent
+  first boot. A dedicated outcome and integrity value would need
+  `tpm_measure.h`, which this slice does not own. The I/O-error mapping
+  already fails closed, with or without `tpm.baseline=require`.
+- **A line any COM1 byte edited runs as Serial.** The keyboard and COM1
+  share one line buffer. Ruled out: deciding the channel by the task that
+  pressed Enter, which let a COM1-typed line run as Local after a local
+  Enter.
+- **Channel bindings are released by the scheduler's reaper** through the
+  abandonable-ownership ledger. Ruled out: reaping by enumerating live
+  tasks. `SchedEnumerate` misses Blocked tasks and tasks running on other
+  CPUs, so a live binding could be dropped. That would turn a Serial or
+  Remote line into Local.
+
+### System-volume selection: bounded settle window, one storage-pass mutex, revoke re-publish (w2r, 2026-12-12)
+
+- **Late storage keeps being checked for a bounded window.** The
+  `sysvol-settle` task runs a late storage pass every 0.5 s until 30 s
+  after the last non-RAM block registration (5 minutes at most). Ruled out:
+  claiming the deferred `peexec=` / `elfexec=` waits do this. They exit as
+  soon as volume 0 exists. Also ruled out: the heartbeat, which another
+  lane owns and which would make storage probing a heartbeat duty.
+- **One storage-pass mutex covers every boot-time probe-all.** `GptProbe`
+  scans with static scratch, and the first probe, the settle task and the
+  deferred waits run in different tasks. Ruled out: a single owner task,
+  because the deferred waits must still probe while they wait. The
+  installer's own `GptProbe` is still outside the mutex (GAP).
+- **A revoke re-publishes what consumers already read.** Revoke hooks
+  (`SystemVolumeOnRevoke`) set the TPM verdict to CHANGED and withdraw
+  GUARD.DAT exceptions. Ruled out: a WARN alone, which left a verdict or an
+  allowlist taken from the revoked volume in force.
+- **A recalled history entry keeps the channel that typed it.** Ruled out:
+  running a recall as the recalling task's channel, which let a local
+  `!!` re-run a COM1 line as Local.
+
+### System-volume selection: vanished devices noticed by the settle pass (w2r, 2026-12-12)
+
+- **The FAT32 side detects a vanished selected device.** Block unregister
+  and reattach tell the FS nothing. Each settle pass therefore checks
+  whether the selected system volume or ESP still resolves, and revokes if
+  it does not. Ruled out: a block-layer callback into FAT32, which would
+  couple the block layer to one filesystem. After the settle window a
+  vanish is noticed only at the next probe (GAP, same as hot-plug).
+- **The boot-integrity state is a single atomic byte.** The revoke hook can
+  publish it from another task. Match is a compare-exchange that never
+  overwrites Changed. Ruled out: check-then-store, which could let a
+  late Verified hide a revoke.
+
+### Installer boot-sector writes use a scoped install grant (w2u)
+
+- **A kernel-owned, RAII `BlockInstallGrant` replaces `policy set lab` for the
+  installer.** `installer::Install` re-checks the CALLING session (admin, not
+  Remote, the line's console equals the session's) and takes a grant bound to
+  the target handle, the slot generation it validated and the acquiring task,
+  across `GptInitDisk` only; another task's write to the same sectors during
+  the window is not waived and leaves no mark. While held, only that disk's LBA 0/1 guard rules are
+  waived (never a rule elsewhere, a discard, or another device). Ruled out:
+  lowering the policy profile, a bypass flag, a grant any syscall or
+  Win32/Linux path can construct, and a grant that spans format and staging.
+- **The health checker accepts the installer's write by content, not by
+  token.** A successful grant write records the FNV-1a hash of the sector it
+  left at LBA 0/1 (set only after the write succeeds); the checker
+  re-baselines only when the on-disk hash equals it, in a narrow re-check of
+  the target's LBA 0/1 under the checker's boot-sector lock (also on a failed
+  or partial `GptInitDisk`, for the sectors that were written), and release
+  clears the records. Ruled out: running the full, unserialized scan inside
+  the grant scope (it raced the heartbeat scan on shared scratch). Ruled out: a bare
+  "authorized" bit (it survived a reinstall that wrote an identical PMBR and
+  absorbed the next tamper).
+- **FAT32 FAT size follows fatgen103 including `TmpVal2 / 2`.** The formatter
+  sized the FAT at half the needed length (508 sectors for a 64 MiB ESP that
+  needs 1008); `fat32::ComputeFat32SizeSectors` is the single formula.
+- **The ESP is 512 MiB.** Two debug-build slot kernels (~80 MiB each) plus GRUB
+  fit with room to grow (common distro default); the system floor is 34 MiB
+  because a smaller FAT32 volume at 1 sector per cluster has fewer than 65525
+  clusters.
+- **The frame bitmap never homes on the installer kernel blob.** With a
+  KASAN/UBSAN `.bss` above 32 MiB the embedded kernel blob starts at
+  `_kernel_end_phys`, where `FindBitmapHome` placed the bitmap on the Multiboot
+  path; the staged kernel image was corrupt. One `SlidBlobRange` definition
+  (linked blob + KASLR slide when the loader leaves the blob fields empty)
+  serves both `FindBitmapHome` and the allocator's reservation. Ruled out: moving
+  `_kernel_end_phys` past the blob (it would swallow the DMA zone reservation
+  of release builds).
+
+### Sealed auth store: TPM-anchored key file, strict tri-state root lookup, operator re-provision (sealing slice 4, 2026-12-12)
+
+The account table moves from the public-key RamVol store to `AUTH.DUE` on
+the install-recorded system volume, sealed under a key derived from a
+per-install root key (`SEALKEY.DAT`, TPM PolicyPCR or boot passphrase). See
+[Sealing](../security/Sealing.md).
+
+- **The rollback anchor is the TPM's NV state, not the key file.** Once the
+  DuetOS rollback counter exists on the TPM, an unbound key file is refused
+  before any unseal or prompt (`Downgraded`), an unreadable counter fails
+  closed (`AnchorUnknown`), and a missing key file is `CounterExists`
+  (RAM-only). Ruled out: trusting a `counter_bound` flag inside the key
+  file (its MAC key comes from the IRK the same file delivers, so a
+  disk writer can mint a self-consistent unbound file).
+- **Seal file reads use a strict root walk, never `WalkDirChain`.**
+  `fs::SystemVolumeLookupRootFile` returns Absent only after a 0x00
+  end-of-directory slot or an on-disk end-of-chain marker; a failed FAT or
+  cluster read, a free / bad / out-of-range link and a chain past 64
+  clusters are Error. Ruled out: `Fat32LookupPath` (false for a miss and a
+  failed walk alike) and `WalkDirChain` (its `ReadFatEntry` returns
+  end-of-chain on a failed FAT read, and it stops silently at its cap), both
+  of which turned an I/O error into "no key file" / "no store" and so into
+  provisioning or migration over the real files. The FAT32 write paths keep
+  the old walk until the FAT32 write-path fix lands (GAP in Sealing.md).
+- **A flush-less device (`NoBarrier`) counts as flushed, with one WARN per
+  boot (owner decision, 2026-12-12).** Ruled out: refusing, which leaves
+  such machines with no durable accounts at all. The cost is fail-closed
+  only (a lost unflushed staging file after the increment reads
+  RolledBack).
+- **Starting over takes `sealkey=reprovision` plus typing REPROVISION on
+  the machine's own keyboard, and discards the old store first (owner
+  decision, 2026-12-12).** It applies to a lost key file (`CounterExists`)
+  and to a `Downgraded` one. `AUTH.DUE.tmp`, `AUTH.DUE` and any
+  `SEALKEY.DAT` are removed before the new key is provisioned, so a crash
+  leaves `CounterExists`, never a new key beside an unopenable store, and
+  any failure is RAM-only (`AuthSealedStoreUnavailable`). Only the Local
+  channel confirms: a line with any byte from COM1, or from a remote
+  console, is refused with a WARN, so a BMC / serial-over-LAN console
+  cannot start a store. Ruled out: silent re-provisioning (a deleted key
+  file would become a fresh default store), keeping the old `AUTH.DUE` (the
+  boot ended Blocked), accepting the serial console (remote reach through a
+  BMC), and requiring an existing admin's credentials (impossible when the
+  key is lost). Neither factor is authenticated: disk write plus physical
+  keyboard access can start a store of one's own. The owner accepts that
+  as the recovery path.
+- **The destructive path is proven by execution, not by source matching.**
+  `tests/host/test_seal_boot_s4.cpp` compiles `seal_boot.cpp` over a fake
+  TPM and a fake system volume and fails under each of twelve
+  single-decision mutations (confirmation, channel, each removal, the
+  error-as-absent lookup, both `anchored` latches, the Downgraded gate, the
+  provision flag, the flush result, the NoBarrier WARN). Ruled out: relying
+  on `test-seal-boot-contract.py` text checks alone for code that deletes
+  user data.
+
+### FAT32 chain links: a read error is never end-of-chain (2026-12, lane b2f)
+Every FAT32 chain walk reads links through `internal::ReadFatLink`, which returns Next, End or Error. Error covers a failed FAT sector read, a source cluster that is not a data cluster, and a link that is free (0), reserved (1, 0x0FFFFFF0..6), bad (0x0FFFFFF7) or past the volume. A walker that may write anything derived from the walk aborts with an I/O error on Error. That covers a link, data, a size, a freed entry, a "name absent" verdict and a "directory empty" verdict. Directory growth requires a real end-of-chain mark (FreeRun::IoError is distinct from Full). Name probes before a create return DirFind::IoError, never Absent. Rmdir's emptiness test fails closed. Releases leak instead of freeing past an unreadable link. Ruled out: folding errors into 0x0FFFFFFF ("the walker terminates cleanly"). With that, create in a full directory could rewrite a mid-chain link once the FAT read recovered inside WriteFatEntry, orphaning every entry behind it, and append, rmdir and truncate had the same fault. Also ruled out: treating a free or bad link as the tail. The raw `ReadFatEntry` (error reads as 0x0FFFFFFF) remains only for Fat32Trim, where "not free" is the safe answer. Name probes on write paths use WalkDirOnDisk (whole chain, 2 MiB bound), not WalkDirChain (64-cluster cap).
+
+### Storage: virtio-blk re-initialises in place after a quiesce; the NVMe resume lock bypass is per CPU and ends before `online` (DP-19b, DP-10)
+
+**virtio-blk (DP-19b).** A request that hits the hard budget quiesces the device: bus mastering is cleared and the function is reset. The device is not left down until reboot, and it is not torn down and re-probed through detach/attach. Once every slot is released and a 1 s cool-down has passed, the next request runs `VirtioBlkTryReinit`. It re-probes the same function, renegotiates the saved feature set, re-programs the existing ring pages, re-routes MSI-X, and requires DRIVER_OK latched with FAILED and NEEDS_RESET clear.
+
+Rejected alternatives:
+- A full detach and re-probe. It would unregister the block handle that the FS layer holds.
+- Rewriting `dev->layout` on re-init. Other tasks read it without `vq_lock`, so the re-probe must land on the same cached register mappings, or the device stays down.
+- Letting an OK completion clear an unconfirmed reset. `reset_unconfirmed` is a sticky latch, set when the quiesce park or a failed re-init's park is not confirmed. Only a fresh `VirtioBlkProbe` clears it, because zeroing rings that a device may still own is a DMA hazard.
+
+A slot owned when the reprogram runs aborts the re-init; its ownership is never cleared. Give-up comes after 3 consecutive attempts.
+
+**NVMe (DP-10).** The queue-lock bypass that `ResumeController` needs is keyed on the resuming CPU's LAPIC id, not a global flag, so other CPUs still serialise among themselves during a suspend rollback. The bypass scope must end before `online` is published, because `online` is what admits I/O. Every entry point, admin SMART reads included, enters `NvmeIoFlightScope` before it samples `online`. Rejected: a global bypass, and publishing `online` while the bypass is still live. `suspended` stays set until `ResumeController` returns, so hotplug/health polls and detach cannot act on a half-resumed controller.
+
+### JS engine: per-call arena scopes instead of a collector (DP-13, 2026-12-12)
+
+The JS engine allocates from one bump arena with no garbage collector, so before DP-13 every closure call's Env, arguments and temporaries stayed allocated until the eval ended. About 3,000 calls exhausted a 256 KiB tab arena. Each closure call on the iterative `Call` frame path now runs in an arena scope (`kernel/web/js/arena.h`). The scope is rewound on return only when the arena can show that no pointer into it survives:
+- **Write barrier:** `Arena::NoteMutation` in the `object.cpp` container primitives and the few direct writers. A store into a container older than the scope keeps the scope.
+- **Host code:** `Arena::Poison` at host callbacks and host property hooks keeps this scope and every enclosing one.
+- **Pinned allocations:** `Arena::Pin` on the frame stack, the argument stack and the RegExp scratch. A release never rewinds below the pin watermark.
+- **Results:** a returned object, function or symbol anywhere in the scope's range `[mark, Used())` keeps the scope, even below the pin watermark. A pin taken partway through a call can leave a result below the pin while the property tables and strings written into it afterwards sit above it. A first review cycle caught exactly that use-after-free in a check that only looked at the releasable range. A returned string is moved down to the new top. An abrupt exit keeps the scope.
+
+When the arena cannot show a scope is safe, it keeps it, which leaks memory rather than freeing it. The guarantee is "audited plus poison-tested", not safe by construction. Any new code that writes JS containers directly must call `NoteMutation` itself.
+
+Rejected alternatives:
+- A tracing or refcounting collector: it would need root enumeration across the interpreter, frame stacks and DOM host state, which is a much larger change to the kernel attack surface.
+- Copying results out and always rewinding: object graphs are not relocatable without a collector.
+- Scoping loop iterations: deferred, and recorded as a GAP.
+
+### msvcp140: real C++ throw path, C threads over futex, deliberate divergences from the STL
+
+- **`msvcp140.def` exports the C++ ABI names; `_Throw_Cpp_error` / `_Throw_C_error` are exported alongside `_Xlength_error` and friends.** The DLL is freestanding C (no kernel headers); every effect goes through syscalls or the `vcruntime140` / `ntdll` exports, so Win32 stays a facade.
+- **`_Throw_Cpp_error` takes MSVC's own code numbering and the `thread0.cpp` message table; `_Throw_C_error` remaps `_Thrd_*` results the way `thread0.cpp` does.** The DLL throws `std::runtime_error` where the STL throws `std::system_error`: there are no `error_category` objects yet, and `what()` is the bare message where `_System_error::_Makestr` appends `": "` plus the category message. A PE's `catch (std::system_error&)` therefore does not match; this is a declared GAP, not parity.
+- **`_Mtx_*` is a three-state futex word (0 free, 1 locked, 2 contended).** A waiter that wakes and leaves without acquiring (`_Mtx_timedlock` timeout) must first re-mark the word contended, so a fast-path locker cannot unlock without waking the remaining sleepers.
+- **Mutex hand-off is proven on the host against a strict single-wake futex, not on DuetOS.** `SYS_WAKE_BY_ADDRESS` wakes every waiter in the bucket, which the Win32 contract permits but which hides a lost wakeup, so no boot smoke can catch one. `test_b1m_msvcp140_mtx_timedlock` builds `msvcp140.c` with `DUETOS_MSVCP140_HOST_FUTEX` over a FIFO futex that wakes exactly one waiter and a test-driven clock. Ruled out: a timing-based in-guest regression test, which passes vacuously under wake-all.
+- **Streambuf vtable slots the DLL calls through typed pointers hold functions of exactly that type.** Generic `(void)` stubs in those slots are undefined behaviour (UBSan `-fsanitize=function`) and answered `'\0'` / a null `fpos*` where the base class answers eof / `pos_type(-1)`.
+
+(The "Not chosen: patching vcruntime140 from this lane" bullet is dropped, per the review nit.)
+
+### KernelTlbReclaimBarrier flushes its own CPU (2026-12-13)
+
+The kernel TLB reclamation barrier invalidates the range locally on the CPU it pins to, as well as sending a confirmed IPI to every ready peer. Ruled out: requiring every caller to hold a CriticalGuard across its UnmapPage loop and the barrier. The reaper's FreeKernelStack is preemptible and moved between CPUs between those two steps; the barrier skipped `self` as 'already flushed by UnmapPage' and left stale translations to freed, 0xDE-poisoned stack frames, which caused the intermittent `sched/reaper: stack canary corrupted` 0xdededededededede panic. A primitive that is correct only when every caller pins it is fragile, and the local flush costs len/4K invlpg on a non-hot path. Regression: the `tlb-migrate` probe in `[sched-reaper-race-selftest]`.
+
+### Sealing console: COM1 presence judged per read (2026-12-13)
+
+COM1 presence is judged on every read (an LSR of 0xFF, the floating bus, is never data) instead of a once-per-boot presence flag; the boot prompts read one byte from COM1 and one from the i8042 ring per pass. Ruled out: polling PS/2 only while COM1 is idle (a missing UART starved the keyboard).
+
+### FAT32 system-reserved gate decides only from bounded-failing walks (2026-12-13)
+
+The FAT32 system-reserved gate (fat32_reserved.cpp) decides only from WalkDirOnDisk walks (whole chain, 2 MiB FAT32 bound, fails past it or on any read or link error), never from WalkDirChain. WalkDirChain stops after 64 clusters and reports the walk complete, so a gate built on it misses /boot or /EFI records, or their subdirectories, past cluster 64 and allows writes into a reserved tree. Rejected: raising WalkDirChain's cap in place. Lookups, listings and the mount-time root snapshot rely on its fixed-cost behaviour, and none of them decides whether a write may proceed. The general rule: any check that lets a write through must use a walk that fails, rather than stops quietly, at its bound.
+
+### Linux dynamic runtime: musl staged from the host package, on the FAT32 root
+
+- **musl's loader and libc ship as the host package binary, not a vendored
+  source build.** `tools/build/build-linux-dyn-test.sh` stages the `musl`
+  package's `libc.so` as `/lib/ld-musl-x86_64.so.1` (plus
+  `/etc/ld-musl-x86_64.path` and the MIT notice under
+  `/usr/share/doc/musl/`); version and licence are recorded in
+  `third_party/musl/README.md`. Ruled out: committing musl sources or a
+  prebuilt binary (a second copy to keep patched and licensed) and
+  downloading from arbitrary URLs.
+- **The tree is staged onto the FAT32 root through `DUETOS_STAGE_DIRS`, on
+  demand.** The image does not carry musl by default; a DuetFS root layout
+  for `/lib` and `/usr` is still a GAP (Linux-ABI.md). Ruled out for this
+  slice: reshaping the DuetFS root before any consumer needs it.
+- **`clone` accepts any non-null canonical user `child_stack`, not only a
+  16-byte aligned one.** musl's `pthread_create` hands `__clone` a stack
+  whose entry-point argument slot leaves it 8 mod 16 at the call, so the
+  old alignment check refused every thread. This is safe: the value is only
+  copied into the child's saved `rsp` and never dereferenced by the
+  kernel, and signal delivery re-validates and re-aligns from whatever
+  `rsp` the guest holds. Ruled out: rounding the pointer in the kernel,
+  which would silently move the guest's TLS-adjacent stack top.
+- **Boot-time `elfexec=` / `peexec=` wait for the end of the boot mount
+  loop, not for a mount.** The boot-time exec tasks wait on a release/acquire
+  flag published after BootBringupDevices' one-shot /disk/N mount loop, then
+  check /disk/0 once and WARN and go ahead on a mismatch. Ruled out: polling
+  for the /disk/0 mount itself, which never appears for a volume that
+  registers after the loop and so stalls the whole bound.
+- **The dynamic-ELF smoke is a standalone script
+  (`tools/test/linux-dyn-smoke.sh`), not a `profile-boot-smoke.sh`
+  profile.** It needs a host musl package and a full-disk `elfexec=` boot,
+  which the CI runners do not carry. It joins CI when a runner stages musl.
+
+### Auth: admin authority and shell elevation are per line, from one session snapshot (lane as, 2026-12-13)
+There is one session slot, but authority belongs to the line a request arrived on. `AuthCurrentSession()` returns role, console and a session generation from a single `g_auth_lock` hold. It is the only way to read the session's console: `AuthSessionChannel()` / `AuthSessionOnSerial()` were removed so the two-read pattern cannot come back. `AuthSnapshotOwnedByLine(snapshot, line)` (an active session opened on this line's console) is the ownership rule. `AuthSnapshotAdminOnLine` is that rule plus the Admin role.
+- **Shell admin gates** (`RequireAdmin`, the admin bypass of `RequireCap`, account commands, checkpoint/livepatch, mutating pkg/rdp) and the installer grant check pass only when `AuthSnapshotAdminOnLine(snapshot, line)` holds. The installer and the kept-auth-store replacement also refuse every Remote session.
+- **Desktop gates** (debugger app and its launchers, Task Manager End task, Device Manager eject, Control Center guard toggle) use `AuthLocalConsoleIsAdmin()`, because their input is the local keyboard and mouse.
+- **`elevate` serves only the session owner.**
+  - It takes one snapshot and refuses any line that does not own the session, whatever the argument, `off` included. The refusal comes before it can drop a lease or raise a prompt.
+  - It refuses drsh even for a drsh session, because the broker prompt reads only the local keyboard.
+  - On the owning line it validates the cap or role, takes the one-at-a-time slot, then claims: it drops leases stamped for another line or an older generation, and stamps (line, captured generation) before the broker publishes.
+  - It re-checks the generation when the broker returns and drops the elevation if the session changed during the prompt.
+  - The broker prompt names the console that asked (`BrokerRequest::origin`).
+  - `RequireCap` honours a lease only for its stamp (`ShellElevationOwnedByLine`). Its hint is shown only on a line `elevate` would serve.
+- **`logout` follows `elevate`'s owner rule.** It takes one snapshot and refuses a line that does not own the session (`LOGOUT: DENIED`), so a COM1 or drsh line typed while a keyboard session is open cannot end that session or drop its leases and owner stamp. With no session open there is nothing to end.
+- **The guard prompt** reads one snapshot, gives a Remote session no prompt, and at decision time requires an unchanged generation.
+
+Rejected:
+- Reading the role and the console in two calls: a logout/login between them pairs one session's role with another's console.
+- The console-global role (`AuthIsAdmin()`) as a gate, shell or GUI. A COM1 or drsh line typed while a keyboard admin is logged in passed every admin gate (`mkfs <target> ERASE`), and a COM1 or drsh admin session gave the local desktop admin rights.
+- One shell elevation shared by all consoles: a keyboard `elevate` let COM1 and drsh lines pass `RequireCap`.
+- Letting any line run `elevate`, with the lease merely stamped for that line. The broker authorises against the console-global session and prompts on the local keyboard, so a COM1 or drsh line could raise a password prompt that the keyboard user answers, taking a lease for itself. It could also drop the owner's leases with no password (`elevate anything`, `elevate off`).
+- Letting any line run `logout`: a COM1 or drsh line could end the keyboard owner's session and leases with no password.
+
+`AuthIsAdmin()` remains only for display and pentest banners.
+
+### Boot security prompts and the serial-input pump share one COM1 read that treats LSR 0xFF as no UART; prompt flushes drain the PS/2 ring until it is empty (2026-12-13, lane gp)
+The image guard prompt, the sealing console and the serial-input pump all read COM1 through `arch::SerialReadByteNonblocking`, whose `SerialLsrRxReady` (`kernel/arch/x86_64/serial.h`) treats an LSR of 0xFF (no UART decodes 0x3F8, the floating ISA bus) as no byte, so the receive register is not read. The COM2 reads the GDB stub uses (`SerialCom2ReadByteBlocking`, `SerialCom2ReadByteNonblocking`) apply the same `SerialLsrRxReady` test, so a machine without COM2 never hands the stub 0xFF junk bytes; no bare data-ready test is left in `serial.cpp`. Each prompt pass takes one byte from COM1 and one from the PS/2 ring. Pre-prompt flushes run while `Ps2KeyboardRawPending()` is true. This keeps the per-read rule of the sealing console entry above, now in one read shared by every caller instead of a private copy in `seal_console.cpp`.
+
+Rejected:
+- A per-caller `LSR & 1` check, which reads a phantom 0xFF byte on every poll on machines without COM1: it fed a COM1-owned guard session's key machine, marked seal lines Serial, and left the pump's drain loop spinning without ever sleeping.
+- "COM1 first, PS/2 only if no serial byte", which lets a busy line starve the keyboard.
+- A flush that stops at the first 0 from `Ps2KeyboardTryReadChar`, because a key release also returns 0, so keys typed after it stay queued: a stray 'n' denies the guard prompt, and pre-typed text leaks into a passphrase.
+
+### Auth: `logout` ends only the session it checked (lane lg, 2026-12-13)
+Amends the lane-as entry above ("`logout` follows `elevate`'s owner rule").
+- **`logout` ends only the session it checked.** After the owner check it calls `AuthLogoutIfGeneration(snapshot.generation, ...)`. That call ends the session in one `g_auth_lock` hold only while the generation is unchanged, and the gate is raised (`LoginReopenGate`) only when it ended one. A login on another console between the check and the logout survives (`LOGOUT: SESSION CHANGED SINCE THE CHECK; NOTHING ENDED`). `AuthDeleteUser` ends the deleted user's session inside the deletion's own lock hold.
+
+Rejected:
+- Checking ownership on a snapshot and then calling plain `AuthLogout()` (through the since-removed `LoginReopen`): a login that landed in between was ended by a line that never owned it.
+
+### The NT translator's NtTerminateThread / NtTerminateProcess serve only the caller; handle-based termination stays native (2026-12-13, lane w3b-j)
+NtTerminateThread(NULL | NtCurrentThread()) and NtTerminateProcess(NtCurrentProcess()) end the caller through SYS_NT_INVOKE. Any other handle returns STATUS_NOT_IMPLEMENTED without touching the caller. Real handle-based termination is native SYS_THREAD_TERMINATE / SYS_PROCESS_TERMINATE, which own the handle table and the kCapDebug gate for foreign targets.
+
+Rejected:
+- Falling through to the caller's own exit for an unrecognised handle (the B47 bug: "terminate that thread" killed the caller).
+- Copying the native handle lookup and cap gate into translate.cpp: two copies of one gate drift apart.
+
+NtQuerySystemTime and absolute NtDelayExecution deadlines use time::RealtimeFiletime(), the SYS_GETTIME_FT source, so the NT and Win32 wall clocks cannot disagree. Rejected: uptime as the epoch (B48), and the Linux RealtimeNs(), which adds the settimeofday offset that SYS_GETTIME_FT does not.
+
+### Non-blocking pipe I/O is decided under the pool lock (2026-12-13, triage B26)
+O_NONBLOCK pipe callers (Linux read/write/sendfile, splice/tee/vmsplice with SPLICE_F_NONBLOCK, non-blocking loopback stream sockets) call the `PipeTry*` entry points in `kernel/ipc/pipe_pool.h`. These return `kPipeErrWouldBlock` (-EAGAIN) under `g_pipe_lock`, at exactly the point where the blocking twin would park. Ruled out: checking `PipeReadReady`/`PipeWriteReady` and then calling the blocking op. That is a TOCTOU: a competitor can drain or fill the ring in the gap and park an O_NONBLOCK caller. The readiness probes are advisory snapshots for poll/select/epoll only. Also ruled out: a bare wake-one per transfer. Every transfer now wakes the next reader while bytes remain and the next writer while space remains (B6).
+
+### Win32 registry handles are generation-checked, not refcounted; the hive records app-created keys (2026-12-13, lane w3b-g)
+Each dynamic key slot carries a generation that is bumped when it is freed, and every registry handle records the generation it was opened at. A handle that outlives its key's deletion gets STATUS_KEY_DELETED, as on Windows, and mutators re-check under the lock that applies the change. The hive records app-created keys as `k|` lines ahead of the values, so empty keys persist.
+
+Rejected:
+- Deferred reclaim / per-key refcounts, which would pin slots in the 64-key pool for as long as any process kept a stale handle.
+- Deriving keys from value paths in the hive, which loses empty keys.
+
+### Directory snapshots grow and re-read; ext4 block-map errors are not holes (2026-12-13, lane w3b-i)
+- Snapshot fills are capacity-bounded and re-run with doubled capacity while they fill the buffer (`DirSnapshotCollect`, `kernel/fs/dir_snapshot_core.h`), up to `kDirSnapshotEntryMax` = 4096; a larger directory fails the open with a WARN. This rules out cutting a listing short at what looks like a normal end-of-directory, and splicing two partial passes (each listing is one backend pass). A cursor-based refill is the follow-up if 4096 proves too small.
+- The snapshot dispatcher (`FillNode`) is an exhaustive `switch` over `VfsBackend` with no `default`, so a new backend fails the build (`-Wswitch`). This rules out per-backend if-chains that silently miss a new backend (the U10 ext4/exFAT/SMB2/NFSv3 gap).
+- ext4 block mapping returns `MapResult` {Mapped, Hole, Error}. An Error fails reads with `IoError` and makes the write paths roll back. This rules out reading an unreadable or corrupt map (including a cyclic extent tree) as zero-filled data.
+
+### TLS 1.2 handshake reads whole records; inbound buffers are sized to the RFC record limit (2026-12-13, deep-pass H3)
+The TLS 1.2 handshake in `TlsSocketHandshake` reads each server record with `ReadOneRecord` (header first, then exactly the payload) and never takes a raw transport read. A raw read returns whatever the TCP segment held: it can end mid-record (BS5) or run past the server Finished into application data that the handshake would then drop. `ConnectionFeed` still accepts a partial trailing record (it reports Incomplete and waits) so that re-feeding callers such as `wget` work, and only a length over 2^14 + 2048 is fatal. Inbound record buffers are always the RFC maximum (`kTls12RecordMax` / `kTls13RecordMax`) on the heap, and plaintext that doesn't fit the caller's buffer is parked in `conn.hs_reasm` in both versions. Ruled out: a fixed 8 KiB inbound buffer, and decrypting straight into the caller's buffer, which turned "caller buffer too small" into bad_record_mac. TLS 1.3 post-handshake messages are reassembled across records in `TlsSocketState::post_hs`; any non-handshake record arriving mid-message is fatal (RFC 8446 §5.1).
+
+### io_uring: NODROP by admission plus a bounded deferred-CQE backlog, parked links, identity-checked fixed files (2026-12-13, lane w3b-e)
+- IORING_FEAT_NODROP: an SQE is admitted only while the CQ has a free slot and the deferred-CQE backlog is empty; otherwise submission stops (-EBUSY when nothing was consumed, a short count otherwise) and the SQE stays offered for later enters. Armed POLL_ADD/TIMEOUT requests and parked link successors reserve no CQ slot. Their CQEs, and the CQE of the one synchronous SQE whose slot they took, wait in a per-ring FIFO backlog of kIoUringMaxPendingPolls + kIoUringMaxPendingTimeouts + kIoUringMaxParkedSqes + 1 = 41 CQEs (656 B), flushed in order as the CQ drains, with IORING_SQ_CQ_OVERFLOW set while it is non-empty. The bound holds because each armed/parked request yields exactly one CQE and nothing is armed, parked or started while the backlog is non-empty.
+- Rejected: reserving one CQ slot per armed request. Armed requests alone could then exhaust the credit with an empty CQ, which returned -EBUSY on the POLL_REMOVE that would cancel them, and a reap-and-retry loop spun with nothing to reap. Also rejected: an unbounded, allocating overflow list (Linux's shape), and a backlog sized to the CQ (up to 8 KiB per ring, which the request bound makes unnecessary).
+- IO_LINK/HARDLINK successors of a deferred request are copied into a bounded 16-entry park; IO_DRAIN is held unconsumed in the SQ ring. Rejected: holding link successors in the SQ ring, because that serialises every later SQE behind a pending poll and blocks the POLL_REMOVE that cancels it.
+- Fixed files store a descriptor-identity token (slot generation) and fail with -EBADF on mismatch. Rejected: retaining the OFD per slot, because Linux I/O is still issued by fd number, so a retained OFD could not be used after close anyway.
+- GETEVENTS waits drop exclusive-enter ownership while sleeping, and wake waiters only on CQE/SQE progress.
+- io_uring_enter argument decoding is a freestanding header (kernel/subsystems/linux/io_uring_enter_args.h) behind a copy callback, so its validation is host-tested; fs/ never parses Linux ABI arguments.
+
+### A DPMS transition a live display backend refused is vetoed, not committed (2026-12-13, lane w3c-6)
+`display_power.cpp`'s hook classifies each backend (Bochs VBE, virtio-gpu) as Absent / Applied / Failed. Any Failed vetoes the transition (`DpmsSetState` returns false, `DpmsGet()` unchanged) and every backend that already switched is rolled back to the `from` state; all-Absent still commits so a headless boot records the request.
+
+Rejected:
+- Committing regardless (the previous behaviour): a failed virtio-gpu `SET_SCANOUT` left `DpmsGet()` reporting Off with the screen on, and the settings panel and screensaver acted on that.
+- Treating an absent backend as a veto: a headless boot could never record a DPMS request.
+
+### virtio-gpu `ready` means the host is scanning the resource out (2026-12-13, lane w3c-6)
+A mode reset whose detach was ACKed but whose `RESOURCE_UNREF` failed re-binds the old resource (`SET_SCANOUT(rebind)`) and keeps `ready` only if that succeeds; otherwise (or after a controlq timeout) the scanout is marked down, the UNREF is queued for the next setup, and the old backing stays allocated.
+
+Rejected:
+- Keeping `ready` true after the failed UNREF: modeset rebound the framebuffer and reported "recovered" while the host scanout was detached.
+- Freeing the old backing when the UNREF fails: the host resource may still reference it and the CPU framebuffer still maps it.
+
+### Web layout: fixed/sticky boxes are scroll-anchored display items, not re-laid out per scroll (lane w3d-h8, 2026-12-13)
+Layout places every DisplayItem at its scrollY = 0 position. `position: fixed` and `position: sticky` subtrees carry a `ScrollAnchor` (`display_list.h`): Fixed cancels the scroll, Sticky adds `clamp(scrollY + bias, minDy, maxDy)` rebased to 0 at scrollY 0. The painter and every browser hit-test (link rects, `BrowserHitTestNode`, focus ring) apply `ScrollAnchorDy` per item. `ShiftItemRange` moves a sticky item's bias with the subtree, so flex/grid placement shifts turn a local threshold into a page one. An `overflow` clip over a sticky item turns it back into a normal in-flow item, because its scroll box is that ancestor. `LayoutDocument` takes the viewport height; the browser passes its live body band and lays the page out again from `BrowserTick` when the window size changes.
+
+Rejected:
+- Laying the page out again on every scroll step: layout of a full page under CompositorLock per wheel tick, and the scroll position would leak into layout (page height, link table).
+- Baking the sticky offset at layout time against scrollY 0 (the old behaviour): fixed headers scroll away, sticky boxes never stick.
+- A paint-only special case that skips the scroll offset for fixed items: hit-testing and link rects would disagree with what is drawn.
+- A hard-wired 600 px viewport: `position: fixed; bottom: 0` and bottom-sticky boxes landed at the wrong edge on any other window size.
+
+### ACPI DSDT that fails its checksum is ignored (2026-12-13, lane w3a-h7)
+The FADT-referenced DSDT passes the same signature + checksum gate as every SSDT (`DsdtTableValid` in kernel/acpi/acpi.cpp); one that fails is ignored with a WARN, so the AML namespace is built only from verified bytes. Ruled out: loading a bad-checksum DSDT with only a warning (ACPICA-lenient). Revisit only for a named board whose shipped DSDT checksum is wrong, via an explicit quirk, never by relaxing the gate.
+
+### MADT entry shorter than its type is skipped, not parsed (2026-12-13, lane w3a-h7)
+`ParseMadt` checks each entry against a per-type minimum length (`MadtEntryMinLength`) before casting its body; a short entry is skipped with a WARN, while an entry running past the table end still panics. Ruled out: casting on the 2-byte header alone, and panicking on a short entry that still fits the table.
+
+### GPE re-arm keeps edge status, clears level status (2026-12-13, lane w3a-h7)
+`AcpiSciReenableGpes` clears status before unmasking only for `_Lxx` (level) GPEs; edge GPEs (`_Exx`, the EC GPE) keep any status latched while masked, so that event fires the SCI again (`AcpiSciGpeBlockReenable`, ACPI 6.5 5.6.4). Ruled out: clearing every re-armed bit's status, which dropped an edge that arrived while masked.
+
+### S0ix deep-idle wake is attributed only to observed causes (2026-12-13, lane w3a-h7)
+`S0ixCompleteIdleWake` reports only observed, armed causes; an interrupt with no decoded cause (a scheduler tick) is a spurious wake. Ruled out: falling back to RTC or to the armed mask, which let a timer tick satisfy a lid-only request.
+
+### IOMMU status shows the enable outcome, not eligibility (2026-12-13, lane w3a-h7)
+UI and telemetry read `IommuTranslationActive()` (set only after the vendor enable returned Ok). `IommuEnableEffective()` remains the boot-time eligibility gate only.
+
+### EC transaction and `_Qxx` router locking (2026-12-13, lane w3a-h7)
+Two task-context AdaptiveMutexes in kernel/acpi/ec.cpp, router -> transaction order, neither held across `_Qxx` AML; router handlers must not re-enter the AcpiEc* router API. Ruled out: a spinlock or CriticalGuard, because an EC handshake busy-polls for up to 100 ms per phase.
+
+### NT virtual-memory free/protect share the Win32 vmap region tracker (2026-12-13, lane w3a-h10)
+NtFreeVirtualMemory (SYS_VM_FREE) and NtProtectVirtualMemory (SYS_VM_PROTECT) on a base inside a VirtualAlloc region run the same tracker functions as VirtualFree and VirtualProtect (Win32VmapFreeTracked / Win32VmapProtectTracked, which require the caller to hold the process VM lock). Two parallel implementations had drifted: a fabricated OldProtect, no size-0 MEM_RELEASE, and a protect path that skipped the tracker's exec/JIT policy. The PE32 ntdll_32 NT VM family routes through SYS_VIRTUAL_ALLOC/FREE/PROTECT. SYS_VM_ALLOCATE refuses any range overlapping a tracked region (STATUS_CONFLICTING_ADDRESSES), so untracked allocations never land in a reservation's uncommitted pages. Ruled out: keeping separate NT-side bookkeeping. Open: x64 SYS_VM_ALLOCATE is still an untracked allocator, so its ranges cannot be released with size 0; folding it onto the tracker is the follow-up decision.
+
+### Runtime DLL static TLS: publish last, all-or-nothing (2026-12-13, lanes w3a-h10, fu-vm)
+PeSetupRuntimeDllTls commits the main-thread block, maps the calling thread's block and backfills every live thread, and only then publishes the slot; nothing after the publish can fail. A failure before it unwinds the never-published slot through UnwindRuntimeTlsSlotBlocks (the same teardown PeRollbackRuntimeDllTls uses) and fails the load. Ruled out: publishing first and rolling back on a later failure, because DoThreadCreate snapshots tls_modules without dll_load_lock, so a thread created in that window keeps a descriptor for a module the caller then DllUnloads (TLS callbacks run in an unmapped image) and a stale block a later module inherits. Ruled out: a best-effort backfill that skips a thread it cannot map, because that thread later faults on its TLS slot. Also ruled out as the fix for the creating-thread race: holding dll_load_lock in DoThreadCreate across SchedCreateUserPrepared, because CreateUserTask takes vm_transaction_lock, which the runtime-load path holds outside dll_load_lock (ABBA). Open: the callers' own rollbacks after a successful setup (SxS bind failure, image-table full, FALSE DllMain batch) still run after publish. Open, and widened by publishing last: a thread that snapshots tls_modules before the publish and is not yet live at the backfill scan never gets a block for the module (including a thread created during the backfill of an ordinary successful load) and faults on its first access to that DLL's TLS; under publish-first, a thread whose snapshot ran after the early publish got the slot.
+
+### xHCI event ring: every consumer parks foreign events under evt_lock; submitters purge reused TRB addresses; the event task runs on every controller (2026-12-13, lane w3c-4)
+Interrupter 0's ring is drained concurrently by the per-controller event task (`HidPollEntry`) and by any thread in `WaitEvent`. All of them pop through `EventRingPopRouted` (`kernel/drivers/usb/xhci_event.cpp`). Under `evt_lock` it either hands the event to the caller's claim or stashes Transfer **and Command Completion** events in the shared side cache before the lock drops. So an event earlier in ring order is always parked before any consumer can see a later one. `DoControlInActual` relies on this to read the Data Stage's short-packet residual after the Status Stage. The side cache evicts its oldest entry when full.
+
+Ring slots are reused after a wrap, so every submitter drops any cached completion for the TRB address it is about to hand the controller before ringing the doorbell: `SubmitCmd` under `cmd_lock` via `CmdCompletionCacheDiscard`, the EP0 control paths, bulk and interrupt submits, and `HidEnqueueNormalTrb`. Rings complete in order, so a slot's old completion is already cached when the slot comes round again. The event task starts for every initialised controller.
+
+Rejected:
+- Pausing the poll task around class-driver transfers (`XhciPauseEventConsumer`): it was a no-op, and a pause gate cannot cover runtime commands issued from syscall threads.
+- Dropping non-Transfer events in the poll task: runtime Configure Endpoint / Disable Slot lost their completions, and callers freed rings the controller had accepted.
+- Stashing outside `evt_lock`: a waiter could see the Status Stage event while the Data Stage event was still held, unstashed, by another consumer.
+- Keeping unclaimed completions with no purge on reuse: a late completion of a timed-out command satisfied the command that reused its slot 255 commands later.
+- Starting the event task only when HID was bound at boot: USB-Ethernet-only controllers saw bulk completions only while some control transfer happened to drain the ring.
+- Evicting a fixed slot when the cache is full: it could drop the newest live completion.
+
+### A reconfigured built-in VMM RAM slot keeps its guest RAM (2026-12-13, lane w3a-h14)
+`VmmManager::SetUserMemoryRegion` on an active built-in slot (new perms, GPA or size) moves the first min(old, new) bytes to the new allocation (overlap-safe, since the old pages are free for reuse) and zeroes only a grown tail. This is DuetOS's own semantics; KVM does not allow resizing an existing memslot at all. Delete-then-create still yields a zeroed slot.
+
+Rejected:
+- Treating every reconfigure as a fresh zeroed slot, which silently wiped guest code and data on a permission-only change.
+
+### Static probes refuse `ArmedSuspend` instead of half-implementing it (2026-12-13, lane w3a-h14)
+`ProbeSetArm` accepts only Disarmed / ArmedLog; the enum value 2 stays reserved. A probe is a plain call site with no TrapFrame*, so it cannot park the task the way a breakpoint does; stop-on-hit is `b duetos::debug::ProbeFire` in GDB.
+
+Rejected:
+- Accepting the state and logging 'not implemented' on every fire, which told the operator a suspend was armed when it never was.
+
+### Desktop logouts end only the observed Local session and raise the GUI gate (2026-12-13, lane gl)
+A desktop (GUI) logout ends only a session opened at the local console, and only the session it checked. `LoginDesktopLogout(LoginMode gate_mode)` (`kernel/security/login.cpp`) takes one `AuthCurrentSession` snapshot, refuses unless `AuthSnapshotOwnedByLine(session, AuthChannel::Local)` holds, ends it through `AuthLogoutIfGeneration`, and then raises the gate in the caller's mode. A COM1 or drsh session stays open, and so does a login that lands on another console after the check; the caller shows the refusal text. Settings Log Out, Start menu action 43 and the Aero Start entry pass `LoginMode::Gui`: the stored `g_login.mode` is zero-initialised to Tty and stays Tty after an `autologin=1` boot, and only the GUI gate holds back desktop mouse input. `LoginSwitchUser` (Ctrl+Alt+S) passes the stored mode, because its only caller runs while the gate is up and locked, where `LoginStart` has just stored the mode of the gate on screen. `LoginLock` and shell `logout` (`LoginReopenGate`) take their mode from the display (`GetDisplayMode`), never from the stored mode. Ctrl+Alt+K stays an unconditional `AuthLogout` on an unlocked desktop: it is the secure attention sequence that lets a person at the keyboard reclaim the desktop from any session. `LoginReopen` (unconditional logout plus gate) was removed; older entries above that name it describe the code before this lane.
+
+Known limit: input events carry no source, and the drsh desktop channel injects keys and mouse packets into the local queues, so a connected drsh desktop client counts as Local for this rule (a `// GAP:` in `LoginDesktopLogout`).
+
+Rejected:
+- A desktop logout that ends whatever session is open: a click on the local desktop ended a COM1 or drsh operator's session.
+- Re-opening the gate in the stored mode: after an autologin boot it raised the TTY gate on the desktop, and the windows behind it kept taking mouse clicks.
+- Forcing GUI mode for switch-user: on a `boot=tty` machine it would paint the GUI panel over the TTY console.
+- Applying the desktop rule to Ctrl+Alt+K as well: it would remove the only keyboard path that reclaims an unlocked desktop from a remote session.
+
+### DP-20 per-device DMA domains: identity IOVA and a unity-only default domain in IOMMU Strict (2026-12-13, lane dp20-core)
+In Strict mode with translation active, the IOVA equals the physical address. `DmaBuffer::phys` stays the device-visible address and there is no IOVA allocator. Isolation comes from which pages are mapped into each per-device domain (`mm::DmaDeviceAttach`, `AllocDmaCoherent(dev, ...)`, `DmaMapRange` / `DmaUnmapRange`, reaching the IOMMU through the `DmaSetIommuOps` table installed in `boot_bringup.cpp`). The shared default domain (DID 1) maps only RMRR/IVMD/critical unity regions. Unconverted PCI classes (USB 0C/03, display 03/xx, Wi-Fi 02/80) get the legacy 512 GiB identity domain (DID 2) from one predicate in `iommu.h` (`IommuLegacyIdentityCandidate`), each with a WARN line. Map and unmap happen only when buffers are allocated or freed, never per I/O. A buffer whose unmap or flush fails is leaked, never freed. An RMRR reaches only the devices its DMAR device scope lists; an RMRR with no scope or an unresolvable scope stays segment-wide.
+- Storage (dp20-storage): virtio-blk quiesce parks the function but keeps its DMA identity (`ParkKeepingDmaDomain`), because `VirtioPciParkUnclaimed`'s detach would unmap the rings, header page and bounce buffer `VirtioBlkTryReinit` reuses; only `VirtioBlkDetach` releases it. AHCI maps `g_panic_bounce` read-only in every HBA domain, so the panic path never calls into the IOMMU.
+- Network (dp20-network): NIC drivers attach inside their DMA-staging function (attach, allocate and descriptor fill as one unit, bus mastering still off), so attach failure, partial allocation and rollback share one tested path. The virtio-net transport fingerprint covers only the capability types the driver maps (common/notify/ISR/device).
+
+Rejected:
+- A separate IOVA allocator, which `dma.h` anticipated before DP-20. It risks collisions with pinned unity ranges, changes every driver's address handling, and isolates no better.
+- Mapping per I/O, which puts an IOTLB flush on the I/O path and requires IRQ-safe page-table allocation.
+- Keeping the 512 GiB identity in the default domain, which leaves driverless or hot-plugged devices able to reach all memory.
+- Giving every isolated domain every RMRR in the segment, which weakens isolation.
+
+### DP-20 per-device DMA domains: failure rules (2026-12-13, lanes dp20-fix and dp20-fix2)
+Amends the dp20-core DP-20 entry above.
+- A failed IOTLB flush is the caller's error on map, unmap and assign, on both vendors. Nothing that reached a domain is freed until a flush has completed.
+- If a map fails after its page-table write may have landed, the code unmaps and flushes. If that also fails, the range stays registered as Stuck and its frames are leaked; they are never freed.
+- `DmaUnmapRange` answers `Busy`, never `NotFound`, for a range another thread is mapping or unmapping. `DmaDeviceAttach` answers `Busy` while a detach of the same BDF is in flight. `DmaRangeIsMapped` is bounded and fails closed.
+- Under Strict, a virtio device that does not offer `VIRTIO_F_ACCESS_PLATFORM` is refused, not bound with a warning.
+- AMD-Vi turns on CmdBufEn, EventLogEn and IommuEn in one control write.
+- The DMA fault probe has a BLOCKED verdict (isolated, frame unchanged, no fault event). `iommu-smoke.sh` accepts it only for AMD on QEMU < 10.2.0, because those versions return from `amdvi_page_walk` on an all-zero PTE without `amdvi_page_fault` (hw/i386/amd_iommu.c; v10.2.0's `fetch_pte` walk logs the event). NOFAULT (the passthrough control) requires that the frame was written.
+- A Strict boot whose default domain is not confirmed unity-only refuses strict isolation (`IommuStrictIsolationActive()` false, no per-device domains) instead of running as Strict.
+- `DmaUnmapRange` / `DmaDeviceDetach` on an isolated device with no ops table fail closed (Stuck / quarantine).
+
+Rejected:
+- Treating a map error as "nothing reached the domain": the PTEs can already be live.
+- Binding a non-ACCESS_PLATFORM virtio device under Strict: its DMA bypasses the IOMMU, so the domain enforces nothing.
+- Enabling the AMD command buffer before IommuEn: QEMU's amd-iommu does not process commands then, so the first invalidation times out and translation stays off.
+- Loosening the AMD smoke to ignore the probe: the unchanged check still has to pass.
+- Skipping the AMD smoke entirely.
+
+### Registry key paths are canonical; the dynamic key pool has a per-process share (fu-reg, 2026-12-13)
+Every dynamic key path is stored in one canonical spelling: no leading or trailing backslash and no empty component. ConcatRegPath collapses stray separators on create / open / delete, and CreateDynKeyLocked refuses any other spelling, including hive `k|`/`v|` records. Rejected alternative: tolerating non-canonical paths and teaching IsDirectChild / CountSubkeysLocked to normalise on every comparison. That keeps two spellings of one key alive and re-opens the B42 orphan case. The 64-slot pool gives each process at most kDynKeysPerProcess = 16 slots, auto-created parents included. Restored keys have no owner. Rejected for now: a durable per-user owner, which needs a hive-format change (owner field in `k|`). A create that cannot hand out its handle rolls back the keys it claimed, but keeps any another thread built on in the window. Rejected alternative: reserving the handle slot before the create, which needs a reservation token to survive a racing Close.
+
+### Syscall matrix status is derived from the dispatcher arm and handler body, not from HandlerState (fu-misc, 2026-12-13)
+gen-syscall-matrix.py reads each DispatchSyscall case and the i64 handler it reaches in any kernel/subsystems/linux/*.cpp to set owner and implemented/refused/unimplemented; the kernel HandlerState stays a source-shape heuristic (Do<Name> in syscall*.cpp) because widening it would change syscall_scan coverage, the boot coverage counts and check-syscall-ownership. CI enforces freshness with tools/test/test-syscall-matrix-fresh.py.
+
+### Win32 media DLLs: DXGI back-buffer lifetime, no fake D3D9Ex, synchronous XAudio2 (2026-12-13, lane w3e-g4)
+- DXGI/D3D11 ResizeBuffers returns DXGI_ERROR_INVALID_CALL while any back-buffer reference is alive: a DXGI GetBuffer bridge, a D3D11 view on one, or a caller reference to the D3D11 chain's cached texture. D3D11 views on a bridge AddRef the bridge, which pins the chain. GetBuffer for any IID other than ID3D11Texture2D, ID3D11Resource or IUnknown is E_NOINTERFACE.
+- Direct3DCreate9Ex returns D3DERR_NOTAVAILABLE and QueryInterface refuses IDirect3D9Ex until real Ex vtables exist (5 + 15 methods).
+- XAudio2 source voices consume their buffer queue synchronously inside Start and SubmitSourceBuffer. There is no engine thread; the kernel audio ring paces playback. A Submit or Stop from a callback joins the pass that is already running.
+- The D2D1 render target and IDWriteTextFormat use the exact SDK slot order. The v0 aliases at d2d1 slots 26/28/29/32/38/57 and dwrite slot 18 are removed, not kept beside the SDK slots.
+
+Rejected:
+- A refcounted DxBackBuffer shared by chain, bridges and textures that survives a resize. DXGI already requires callers to release first, and it would keep a stale-size buffer drawable after the resize.
+- Handing out the 17-slot IDirect3D9 object as IDirect3D9Ex, which lets CreateDeviceEx (slot 20) call past the end of the table.
+- Keeping the v0 smoke-compatibility vtable aliases. They put a different method with a different signature on an SDK slot.
+
+### TLS receive: only an authenticated close_notify is EOF (2026-12-13, fu-net)
+`TlsSocketRecv` returns 0 only for an authenticated `close_notify`. A transport EOF without one, even at a record boundary, returns <0 and retires the connection (state Failed, keys wiped), as does a transport error or a truncated or oversized record. Ruled out: treating a TCP FIN at a record boundary as an orderly EOF. A network attacker can inject that FIN to truncate the stream (RFC 8446 §6.1, RFC 5246 §7.2.1), and a caller reading a body to EOF cannot tell it from an orderly close. Callers that need the bytes before a bare FIN should use framing (Content-Length or chunked), as http.cpp ReadFixedBody does for those bodies; a close-delimited HTTPS body (no Content-Length, no chunking) from a server that omits close_notify now fails with HttpError::TransportRead.
+
+### Foreign JIT re-protection needs the caller's kCapJitCode; NT VM calls walk at most 1 GiB (2026-12-13, lane fu-vm)
+SYS_VM_PROTECT on another process (kCapDebug) reaches that process's JIT regions only if the caller itself holds kCapJitCode; Win32VmapProtectTracked takes the caller and refuses the whole call otherwise, in both directions. Ruled out: deciding exec/JIT from the target's jit=1 + kCapJitCode alone, because that lends the target's authority to any debugger. kCapDebug alone keeps re-protect/decommit/release over non-JIT regions, matching foreign unmap. SYS_VM_ALLOCATE, the untracked SYS_VM_FREE and the untracked SYS_VM_PROTECT share kNtVmMaxRangeBytes (1 GiB) as the most pages one call walks under vm_transaction_lock. Ruled out: bounding by the user-half limit alone, which let an unprivileged PE spin the kernel through ~2^35 unmaps. Untracked free/protect cover every page holding a byte of [base, base+size), as on Windows.
+
+### Trap-to-task diag records go through a per-slot sequence-lock mailbox (2026-12-13, lane w3e-g3)
+Trap/NMI producers that park a record for a later task-context drain (fix_journal trap records, fault_react pending faults, fma/ereport ring slots) use `TrapMailbox` (`kernel/diag/trap_mailbox.h`): an even/odd per-slot sequence word claimed with one CAS, a payload of relaxed-atomic u64 words, publication by a release store, and a drain that accepts only a copy whose sequence did not move, claiming it with a CAS on `consumed`. A post never waits; a colliding post is dropped and counted. Ruled out: plain stores plus a `valid` flag (tears under SMP, and a drain clears a record that landed after its reads); a spinlock (a trap or NMI could deadlock against the lock holder on the same CPU); a head bump published before the payload (the B44 ereport bug).
+
+### A software-breakpoint reinsert step is owned by the stepping context and checked at #DB time (2026-12-13, lane w3e-g3)
+A SW breakpoint hit restores the original byte, sets RFLAGS.TF and takes one of eight reinsert slots owned by the context that takes the step (task id; CPU id only before the scheduler has a current task). The following #DB consumes only its owner's newest slot, re-patches 0xCC only while `FindSwByAddr` still finds a breakpoint there (under `g_lock`), clears TF and frees the slot (`kernel/debug/breakpoints.cpp`). It claims the #DB only when the step was the BP subsystem's own: the GDB stop loop reports its resume decision through `BpNoteDebuggerResume` (bounded try-lock), and a debugger step (GDB's step-over `z0`, `vCont;s`, stop, `Z0`, `c`) is left unclaimed so `gdb::HandleDebugException` sends the T05. The GDB `c` keeps the reinsert TF (B55). A hit inside the BP handler path (per-CPU depth) or with every slot busy removes that breakpoint and resumes on the original instruction. Ruled out: cancelling the pending reinsert in `BpRemove` (TF is already in a trap frame, so the next #DB would arrive unclaimed with TF set); a per-CPU slot (`iretq` with TF+IF can take an IRQ and be preempted before the stepped instruction runs, so a different task's #DB would consume it); a global "GDB step armed" flag (it would mis-route an unrelated #DB from another context).
+
+### A failed IOMMU unmap is never "NotFound" (2026-12-13, lane cl-sec)
+`DmaUnmapRange` answers `NotFound` only for its own registry answer "no such range". Callers (`FreeDmaCoherent`, the `AllocDmaCoherent(dev)` map rollback, NVMe/AHCI) read that as "safe to free". A failed hardware unmap keeps the range stuck and is reported as the backend's error, except that a backend `NotFound` becomes `IoError`. Ruled out: passing the backend error through unchanged (a backend `NotFound` freed reachable frames), and teaching every caller backend-specific codes.
+
+### DUETOS_IOMMU_REQUIRE fails closed on a refused Strict (2026-12-13, lane cl-sec)
+A Strict boot whose default domain is not confirmed unity-only refuses strict isolation. Under `DUETOS_IOMMU_REQUIRE` that refusal is a failed `IommuEnableAtBoot` (`IommuApplyStrictDefaultDomainVerdict` returns `BadState`, boot panics). Without it, the boot continues non-strict as before. Ruled out: returning success with only a log line, which let the deployment gate pass a boot with no per-device isolation.
+
+### Registry key quota is charged to the spawn-tree ResourceDomain (2026-12-13, lane cl-sec)
+The 16-of-64 dynamic-key share belongs to the creator's `ResourceDomain`, which every child inherits, with a pid fallback for processes that have no valid domain. Ruled out: a per-pid share (a process reset it by spawning children) and a per-image share (a writer with kCapFsWrite can copy its image under a new name). Consequence: children of one launcher share its 16 keys, while processes the kernel starts each get their own domain. Still open: the share is per boot, because keys restored from the hive carry no owner.
+
+### Syscall matrix: any -ENOSYS path makes a fixed-errno syscall `unimplemented` (2026-12-13, lane cl-misc)
+`tools/build/gen-syscall-matrix.py` labels a Linux syscall whose every path returns a fixed errno `unimplemented` when any of those errnos is -ENOSYS, and `refused` only when none is. `ptrace` (-EPERM without `kCapDebug`, -ENOSYS with it) is therefore `unimplemented`: the engine is missing, and the cap gate in front of it does not make it a deliberate refusal.
+
+Rejected:
+- Labelling mixed errno sets `refused`: it contradicted the matrix legend and hid a missing engine behind its cap gate.
+- A third `gated` status: nothing consumes it; the fallback column already lists both errnos.
+
+### User-copy prewalk is an IRQ-masked read-side section, not a locked or refcounted walk (2026-12-13, lane w3s-a2)
+- **Context:** CopyFromUser/CopyToUser/ProbeUserWriteRange walk the active page tables with no lock. AddressSpace unmap paths prune and free empty PT/PD/PDPT frames after a confirmed IPI shootdown to `active_cpu_mask`.
+- **Decision:** `uwalk::UserRangeAccessible` (`kernel/mm/user_pte_walk.h`) reads CR3 and all four entries of each page inside one pushfq/cli window, with a single relaxed atomic load per entry. A PS entry fails closed. The reclaimer issues a SEQ_CST fence between the entry clears and the mask sample. Because a confirmed shootdown can only be acked when the walker's IRQs are on, the shootdown is the grace period.
+- **Ruled out:** (1) asserting IF=0 at every caller: kernel threads and blocking syscalls legitimately copy with IF=1, so the walk now enforces the rule itself; (2) a per-AS reader count or seqcount that reclaim waits on: it adds an atomic RMW to every user copy, and its writer-side wait duplicates the existing shootdown; (3) deferring table frees to a separate RCU grace period: the confirmed shootdown already is one; (4) one mask across the whole range: IRQ latency would grow with copy length, so the mask is taken per page.
+
+### Linux munmap: the mseal check and io_uring teardown live inside DoMunmap's VM transaction (2026-12-13, lane w3s-a3)
+The Linux dispatcher must not pre-check mseal(2) or tear down io_uring ring mappings before DoMunmap. Both run in DoMunmap under ScopedProcessRuntimeAccess, the same vm_transaction_lock DoMseal records under, with the seal check first. An unlocked pre-check is a TOCTOU: a sibling mseal could land between the check and the teardown and leave the ring unmapped behind -EPERM. Lock order: vm_transaction_lock -> g_io_uring_lock; IoUringUnmapRange never takes vm_transaction_lock. Enforced by tools/test/test-linux-mmap-vm-receipt-contract.py and tests/host/test_linux_munmap_uring_seal_w3s.cpp.
+
+### memfd_create refuses the flags it cannot honour (2026-12-13, lane w3s-b3)
+`memfd_create` returns `-EINVAL` for `MFD_HUGETLB`, `MFD_NOEXEC_SEAL` and `MFD_EXEC` instead of accepting and ignoring them. Accepting `MFD_NOEXEC_SEAL` would promise an exec seal nothing enforces, the same false promise B-S21 removed from `F_ADD_SEALS`. `-EINVAL` is what a kernel without the feature returns (pre-6.3 for the exec flags, no hugetlbfs for `MFD_HUGETLB`), and every caller already retries without the flag. `MFD_ALLOW_SEALING` is still accepted because callers such as Wayland shm treat a later `F_ADD_SEALS` failure as non-fatal. Rejecting it would push them to tmpfile fallbacks instead. Revisit all three when memfd seals (F_SEAL_WRITE/SHRINK/GROW/EXEC enforced in write, ftruncate and mmap) land.
+
+### USB class drivers bind to an xHCI device token, and DMA is freed only after the controller drops the slot (2026-12-13, lane w3s-c2)
+A USB class driver (CDC-ECM, RNDIS, btusb) binds to one device incarnation, `xhci::XhciDeviceToken(slot)` = (g_devices index + 1) << 32 | device_gen. It does not bind to a bare slot id, which the next Enable Slot can hand to a different device. Every transfer goes through `UsbClassGateEnter` (usb_class_gate.h), which fails once the gate is closed or the token changes. XhciPortDetach and XhciShutdown call each driver's `*DetachDevice(token, dma_released)` before the record is reset. The detach drain is bounded (`kUsbClassGateDrainTicks`). If it times out, the driver's buffers are quarantined, and no probe rebinds until the gate goes idle. Device pages and class buffers go back to the frame allocator only in three cases: the slot was never enabled, its Disable Slot completed, or (on shutdown) its controller latched HCH. Every other case quarantines them: they are leaked on purpose and counted. A timed-out or refused Address Device parks the record until the caller's Disable Slot. The HID poll task is quiesced through `HidConsumerClaim` (hid_busy plus a generation re-check), which ResetDeviceState drains before any HID page is freed. Ruled out: (a) freeing on detach regardless of the Disable Slot result (a recycled frame takes a late DMA); (b) checking the token only before each transfer with no drain (a worker preempted between the check and the submit reaches the new device); (c) class drivers keeping a bare slot id and relying on the gone flag (ResetDeviceState clears gone when the entry is re-allocated); (d) an unbounded drain (one stuck upper-stack callback stalls hotplug forever); (e) freeing HID pages without quiescing the poll task (write-after-free into a recycled frame).
+
+### USB class binding has one owner: xHCI enumeration (2026-12-13, lane w3s-c3)
+`kernel/drivers/usb/usb.cpp` used to hold a `UsbClassDriver` table of
+log-only probes that nothing dispatched. It was deleted instead of
+wired: `xhci_enum.cpp` already binds classes from the configuration
+descriptor, and dispatching the table would have double-registered
+Bluetooth adapters (btusb registers its own) and reported audio as
+claimed without an attach. New class drivers hook into xHCI enumeration
+(or an on-demand probe). Do not reintroduce a parallel registry in
+`usb.cpp`.
+
+### Inspector locators validate untrusted images instead of moving the spawn latch (2026-12-13, lane w3s-a9)
+`inspect arm` fires `InspectOnSpawn` before `ElfLoad` / `PeLoad` validates the image. The alternative was to move the latch after loader validation in spawn.cpp. That was rejected: the latch exists to scan "before it goes live", including images the loader would refuse. Instead, `InspectFindPeText` / `InspectFindElfText` treat their input as untrusted. Every header offset and size is checked with the subtraction-form `RangeInFile(off, n, len)` in u64, and e_phentsize must be >= sizeof(Elf64_Phdr). A future locator or header walker in kernel/debug must follow the same rule and never form `off + n` from file-controlled values.
+
+### DOM native string arguments are full-length JS strings; listener tombstones compact only outside a dispatch (2026-12-13, lane w3s-d1)
+DOM native string arguments go through JS ToString (ToJsStringResult, via ArgStr) at full length, never a fixed stack buffer. A cut selector, id, attribute name, classList token or event type silently matches or aliases a different one. Listener tombstones (removed or fired-once slots) are compacted by CompactListeners, keeping registration order, at three points: when the outermost FireNodePhase loop starts (before its snapshot), when it ends (DispatchDepthGuard), and when a top-level addEventListener finds the 128-slot table full. They are never compacted while DomCtx::dispatchDepth != 0, because FireNodePhase walks slots by index against a snapshot count. Ruled out: (a) reusing a dead slot in place, because a listener added during a dispatch would land below the snapshot and fire in that same dispatch; (b) compacting only on a top-level add, because registrations made from inside listeners then see a table full of dead slots forever. Remaining limit (GAP): more than 128 live listeners, or live listeners plus the tombstones made within one dispatch filling the table, drops the registration.
+
+### Cookie public-suffix data is the generated Mozilla PSL, and Domain= is checked by registrable domain (2026-12-13, lane w3s-d3)
+`CookieIsPublicSuffix` and the registrable-domain (eTLD+1) computation use the full Public Suffix List (ICANN + PRIVATE, wildcard and exception rules), generated by `tools/build/gen-psl.py` into the committed `kernel/net/psl_data.inc` (MPL-2.0 header kept), not a hand-picked suffix list.
+- A curated list missed private shared-hosting suffixes (blogspot.com), many ccTLD registries (co.za, com.ar) and every wildcard or exception rule. It also wrongly blocked amazonaws.com.
+- The Set-Cookie Domain= guard compares registrable domains (eTLD+1 of Domain= must equal eTLD+1 of the host); 'Domain= is not itself a public suffix' is ruled out. That weaker test let a tenant scope a cookie to a non-rule parent of a nested suffix (amazonaws.com over s3.amazonaws.com; kobe.jp and compute.amazonaws.com, which exist only as the parents of '*.' rules) and reach every other tenant.
+- CookieBuildHeader repeats the registrable-domain check at send time, because the jar loader has no setter host to check against.
+- Under an exception rule, the public suffix is the rule minus its leftmost label, so the exception name is the registrable domain ('!city.kobe.jp' gives city.kobe.jp). A 'longest suffix that is a public suffix' walk gets this wrong.
+- The tables are one string literal per rule, binary-searched; a single blob literal fails -Woverlength-strings under -Wpedantic. The build never fetches the list, so a refresh is a regenerate-and-commit step.
+
+### X.509 IP-literal hosts match iPAddress SANs only (2026-12-13, lane w3s-d8 S23)
+An IP-literal host (any host containing ':' or bracketed, or made only of digits and dots) is matched only against iPAddress SANs, byte for byte (4 bytes for IPv4, 16 for IPv6). It never matches a dNSName that spells the address and never falls back to the CN, even when the certificate has no SAN (RFC 6125 §6.2.1, RFC 2818 §3.1). A host that looks like an IP literal but does not parse strictly (leading-zero octet, 5 parts, %zone, second '::') matches nothing; it is not retried as a DNS name. Ruled out: CN fallback for IPs, and treating ::ffff:a.b.c.d as equal to a 4-byte SAN.
+
+### AES uses a constant-time bitsliced S-box; AES-NI waits for kernel SIMD save/restore (2026-12-13, lane w3s-d8 S5)
+kernel/crypto/aes.cpp computes SubBytes and InvSubBytes with the Boyar-Peralta circuit (InvS = A^-1(S(A^-1(x)))) instead of indexing a 256-byte table with secret bytes. A full-table scan was ruled out because it costs about 4x more per byte. AES-NI was ruled out for now because the kernel builds with -mno-sse and has no way to save and restore SIMD registers inside the kernel; add that path once such a facility exists.
+
+### X.509 RSA SPKI INTEGERs are strict DER, never clamped (2026-12-13, lane w3s-d8 S17)
+Both the modulus and the exponent must be non-negative, minimally encoded, and no longer than their buffer (512 bytes and 16 bytes). Ruled out: asn1::IntegerToBytesBE's clamp for any key material.
+
+### The ISO's default GRUB entry never carries `autologin=1` (2026-12-13, lane w3s-a5 A-S6)
+An unattended boot of any staged ISO, release media included, must land on the login gate. `boot/grub/grub.cfg` defaults to entry 9 (the Duet desktop, login-gated) instead of entry 11 (the Duet autologin desktop). Harnesses that need a composed desktop select an autologin boot explicitly: run.sh sidecars (`DUETOS_SMOKE_PROFILE`, `DUETOS_EXTRA_CMDLINE`, `DUETOS_AUTOLOGIN=1`), screenshot-theme.sh's own `set default=`, and screenshot.sh's `DUETOS_GRUB_ENTRY` (Home, then N down-arrows). Rules out making an autologin entry the default for screenshot convenience. Enforced by `tools/test/test-grub-default-entry-contract.py` (ctest `grub_default_entry_contract`, CI host structural contracts). Still open: the kernel honours `autologin=1` in every build flavour.
+
+### Desktop authority follows the shell; per-user desktop state is bound to an auth session, not an account name (2026-12-13, lane w3s-e3)
+Settings REBOOT/SHUTDOWN, the RTC and NTP controls, and every Files FAT32 mutation require `AuthLocalConsoleIsAdmin`, the same rule as the shell's reboot/shutdown and FAT mutators. A COM1 or drsh admin session grants the desktop nothing. The timezone stays open to every user, because it is a display offset (as in Windows). Rejected alternative: a power right for any local user. The per-user desktop state belongs to the session-slot generation it was bound to. It is cleared at gate admission (except a same-session unlock) and by `LoginDesktopFollowSession` on desktop use when a shell `su` / `login` replaced the session. Rejected alternatives: comparing the admitted account name with the last owner, which lets an `su` in between leak both ways; and hooks inside AuthLoginOn / AuthLogout, which run with and without the compositor lock. Notes documents are per user, named by FNV-1a 32 of the account name, because a name may contain '/', '\\' or ':'.
+
+### netd multiplexes clients by polling, with an idle timeout and a half-close send budget (2026-12-13, lane w3s-e6)
+netd multiplexes clients by polling SYS_SOCKET_OP POLL_EVENTS (14). It parks in a blocking accept when it has no client, polls every 10 ms otherwise, closes a client after 30 s idle and caps clients at 4. It does not add a native per-socket recv-timeout op, because native socket op numbers are permanent ABI; a real blocking multi-socket wait should replace the poll instead (GAP in netd.c). Because the kernel's poll hides FD_WRITE once a wire-TCP peer's FIN arrives, netd sends to a half-closed peer only while bytes already pushed plus bytes owed are at most 8192. That is below the 32768-byte TCB send buffer (kernel/net/tcp.h kSndBufBytes), so the blocking native send cannot park; past it the echo is dropped (GAP in netd_serve_policy.h). The cleaner fix, out of lane, is for SocketPollEvents to report FD_WRITE independently of FD_CLOSE.
+
+### FwBlob::verified means provenance, enforced once in PrepareFirmwareBlob (2026-12-13, lane w3s-a8 S4)
+The firmware loader sets `FwBlob::verified` only when a DUETFWPK package's FWSG trailer verified against a built-in trust root. A matching SHA-256 digest alone never sets it, because anyone can compute that digest. Unsigned packages that a `DUETOS_FW_REQUIRE_SIGNATURE=0` build lets load, and raw image-baked blobs, report `verified = false`. Policy is enforced once, in PrepareFirmwareBlob. Drivers do not re-gate on the flag, since raw blobs are trusted by the image (e25b6603). Ruled out: having each device-firmware consumer require `verified` when the option is on (the triage's first suggestion).
+
+### Sealed baseline rollback anchor: dedicated NV counter, read-only checks (2026-12-13, lane w3s-cg S14)
+TPMBASE.DAT's MAC-covered `policy_epoch` is the value of TPM NV counter `nv::kNvIndexBaselineCounter` (0x018D0E02) right after the provisioning boot (`tpm.baseline=seal`) advanced it; every check reads it (no NV write) and verifies with it as the epoch floor. A defined counter with no store is StoreMissing even without `tpm.baseline=require`; an undefined counter next to a store is Mismatch (`anchor_missing`, also what a store sealed before the anchor existed looks like; recovery is delete + seal). The counter is advanced before the store is written, so a failed save leaves StoreMissing rather than an unprotected store. Ruled out: sharing `kNvIndexRollbackCounter` (auth-store saves would move the baseline floor and vice versa); falling back to floor 0 when the counter is missing (an owner undefine would re-open rollback); provisioning without an anchor when the counter cannot advance (fail closed: Error, nothing written); writing the store before advancing (a crash in between would leave a store the counter does not protect). The counter narrows rollback, it does not close it: `seal` after deleting the store re-provisions whatever image boots until re-provisioning requires owner authorisation.
+
+### ath9k_htc download protocol follows Linux hif_usb.c: shared base, per-chip entry from the VID/PID match (2026-12-13, lane w3s-cg S18)
+Every FIRMWARE_DOWNLOAD chunk goes to `kAthHtcDownloadBase` (0x501000, Linux AR9271_FIRMWARE) + offset for both AR9271 and AR7010; only FIRMWARE_DOWNLOAD_COMP differs, carrying the chip's text/entry address >> 8 (AR9271_FIRMWARE_TEXT 0x903000 -> 0x9030, AR7010_FIRMWARE_TEXT 0x906000 -> 0x9060). The chip, and so the entry address, comes from the USB VID/PID match (`AthHtcFirmwareParse(blob, size, expected, out)`); the size is only checked against that chip's band. Ruled out: per-chip download addresses (AR7010 does not download to 0x903000); finalizing at the download base (AR9271 needs 0x9030, not 0x5010); size-first chip classification (the AR9271 [24,96] KiB and AR7010 [56,160] KiB bands overlap).
+
+### Diag rings: per-slot ticket sequence lock, writers drop instead of wait (2026-12-13, lane w3s-e4 S22)
+The event-trace and PMU-sample rings publish each slot through a sequence word keyed by the writer's ticket (odd while being written, 2*ticket+2 published), and readers accept a slot only when it names the expected ticket before and after the copy. Ruled out:
+(1) A `kind` / `rip` written-last flag. It cannot tell a slot claimed-but-unwritten (still holding the previous lap's record) from a fresh one, and it cannot detect a rewrite mid-copy.
+(2) A per-ring spinlock. Writers run in NMI context, where a lock can deadlock against the CPU it interrupted.
+A writer whose slot is mid-write by another writer a lap away, or already holds a newer ticket, drops its own record (it still counts in the ring total) instead of waiting. trap_mailbox.h stays the primitive for single-slot trap-to-task hand-offs, where a collision must be counted. The rings need ticket order and an MSVC host build, so they use their own helpers.
+
+### D2D syscall targets: per-owner half-pool quota (2026-12-13, lane w3s-b1 B-S24)
+The ring-3 D2D bridge (SYS_D2D_CALL = 237) keeps its render targets in a static global pool (16 slots and a slab of four 256x256 targets). Each PID may hold at most half the slots (kMaxD2dTargetsPerOwner) and half the slab (kMaxD2dPixelsPerOwner). Past either limit CreateTarget returns the existing kD2dSyscallErrNoSpace, not a new error code, so the d2d1/dwrite ABI does not change. Rejected alternative: per-target heap allocation charged to the process; it would break the bridge's rule of zero kernel heap allocation. Known limit (GAP in d2d_syscall.cpp): several processes together can still fill the pool.
+
+### Audio capture: one read cursor per recording process, no eviction, open playback (2026-12-13, lane w3s-b2 B-S4)
+The HDA capture ring has a single DMA writer and one read cursor per recording process (`audio_capture_readers.h`, 8 slots). A new recorder starts at the write head (no backlog from before it asked). A full table refuses the new recorder (0 frames) rather than evicting a live one, because an authorized recording must not drop out when another process starts. The cursor is released at process exit and the input stream stops with the last recorder. Ruled out: a shared single cursor (recorders split and drain each other's audio), and LRU eviction (the playback mixer's policy, which is wrong for capture). Playback (`SYS_AUDIO_WRITE`) stays capability-free: it is an output, isolated per producer cursor and controllable through per-process mute. A dedicated capture cap separate from `kCapInput` is deferred because it is a cap-ABI and role-policy decision.
+
+### NT access-check facades evaluate the shared userland token; they never grant by default (2026-12-13, lane w3s-e1 E-S17)
+ntdll NtAccessCheck / NtCheckTokenMembership / NtPrivilegeCheck evaluate against userland/libs/common/duet_security_acl.h with the same default token advapi32 uses. They do not return an unconditional grant. Ruled out: a grant-all facade 'so callers don't loop on denied'. Any PE that authorises its own clients with these calls would accept everyone. Token-lowering writes (NtSetInformationToken, NtAdjustGroupsToken) fail with STATUS_NOT_IMPLEMENTED rather than claim a reduction that did not happen. The kernel CapSet remains the only real gate. A live-CapSet token view needs a side-effect-free token-query syscall, which is an ABI decision.
+
+### Accessibility boot self-tests run before the first WindowRegister and never wipe live state (2026-12-13, lane w3s-e5 E-S20 E-S21)
+The i18n / IME / a11y self-tests (I18nImeA11ySelfTest, I18nA11yBridgeSelfTest, ImeA11yLiveHooksSelfTest) reset the global a11y tree, compositor bindings, IME bridge and locale state. They therefore run in BootBringupDesktop before the first WindowRegister. ImeA11yLiveHooksSelfTest refuses to run (FAIL live-state-present) over any live binding or node, and it restores the boot defaults (screen reader on, en-US) on exit. Rejected: running these tests after the desktop exists and re-registering windows afterwards, because that unbound every window from the screen reader on debug boots (S20). A separate boot self-test, UiA11yWindowCoverageSelfTest, then checks that every live window has an a11y root. It checks binding only, because apps may bind localized root names (Terminal, DeviceMgr, Notes). The a11y compositor window table is static_asserted equal to drivers::video::kMaxWindows (S21).
+
+### S3 resume rebases the timekeeper; it does not restore the hardware counters (2026-12-13, lane w3u-a5 U15)
+On S3 wake, `arch::HpetResume` re-zeroes the HPET main counter and then calls `time::TimekeeperResume`, which rebases the HPET and TSC clocksources. The new start point is the highest of: the `MonotonicNs()` high-water mark plus one step, the demotion floor, and the watchdog's last sample. It also re-primes the runtime HPET watchdog. Rejected: writing a saved value back into the HPET main counter (needs an HPET-specific suspend hook and does nothing for the TSC, which S3 also restarts), and clamping reads to the high-water mark (freezes the clock until the hardware catches up with the whole pre-sleep uptime). CLOCK_MONOTONIC therefore excludes time spent asleep, matching Linux; `BoottimeNs()` stays an alias (GAP) until an RTC-measured sleep delta is added for a CLOCK_BOOTTIME caller. The rebase lives in the timekeeper, not in suspend.cpp: HpetResume calls it so it runs before anything in ResumePlatform reads the clock, and so the host tests that stub HpetResume need no new symbol.
+
+### IPI-call waits: IpiCallEach is cancellable, IpiCallOne is not (2026-12-13, lane w3u-a6 B4)
+IpiCallEach admits only `online` peers and withdraws a still-unclaimed call from a peer that went offline after admission (ticketed Armed->Cancelled CAS against the consumer's Armed->Free claim). IpiCallOne(wait=true) never abandons a queued call: its TLB-shootdown callers must not reclaim frames before the peer has flushed, and they pick targets by `tlb_ipi_ready`. Ruled out: a plain timeout that returns while the slot is still armed (the target would later write a dead stack completion word and run a stale fn), and gating IpiCallOne on `online` (the S3 park request is deliberately posted to an AP just marked offline). Known consequence: a broadcast made while an AP is parked for S3 (`online` cleared) skips it, and if the park rolls back the AP has missed that broadcast.
+
+### PCI rescans log cached BAR sets; BARs are sized once per function per boot (2026-12-13, lane w3u-c3 C-B16)
+`PciEnumerate` sizes a type-0 function's BARs only the first time this boot that its identity (address + vendor/device ID) is seen, and caches the six slots (`EnumerationBars`, 128 functions). Device Manager Rescan and the "pci" fault-domain restart log the cached set. Ruled out: re-sizing on every enumeration. BAR sizing turns memory/IO decode off, and the config lock does not stop a bound driver's MMIO on another CPU, which then reads all-ones or loses doorbell writes. Also ruled out: dropping the BAR tags on rescans, because the debug self-test's pre-ACPI walk would then steal the boot enumeration's tags. The cache is valid only while this layer never relocates BARs; BAR assignment for hot-plug must invalidate the matching entry. The cache is unlocked like the device table (two concurrent PciEnumerate callers are unsupported).
+
+### RAID block cookies are value-encoded, never table-backed (2026-12-13, lane w3u-c1 C-B41)
+`BlockDeviceUnregister` does not drain ops that are already in flight. A destroyed array's block cookie must therefore stay valid and stale forever. raid.cpp encodes `(array_id, epoch)` into the pointer value (bit 0 set, never dereferenced) instead of handing out recyclable cookie slots. A recycled slot could be rewritten under a stale op, which would then match the re-created array's epoch. A table that is never reclaimed runs out (it failed on the 33rd create). Ruled out: cookie tables with reuse or reference counting, unless the block layer gains an in-flight drain on unregister.
+
+### GPT disk records are keyed by block generation (2026-12-13, lane w3u-c1 C-U11)
+`gpt::Disk::block_generation` decides whether a record is live, and `GptDisk` hides stale records. Ruled out: handle-keyed "already probed" bits. They stop a re-attached disk on the same handle from ever being re-probed.
+
+### Page-cache fills detect concurrent writes with per-page pending-fill records (2026-12-13, lane w3u-a2 A-B7)
+A page-cache miss reads the backend with no cache lock held. Each in-progress fill links a stack-resident `PendingFill {index, stale}` record into its file under the cache mutex; `PageCacheNoteFileWrite` / `PageCacheNoteFileTruncate` mark the records for the pages they touch stale, and a stale fill re-reads (at most 8 attempts; an exhausted fill is never cached). Rejected: holding the cache mutex across backend I/O (serialises every fault and risks lock-order inversions with backend locks that call the notes), and a per-file write generation (any write to the file, such as an append to a log being read through a mapping, would force re-reads of unrelated pages and make the attempt bound reachable). A synchronous flush likewise waits for other in-flight writebacks of the file (bounded, EIO past it) instead of returning success while they can still fail (A-B23).
+
+### Linux metadata mutators take effect or fail (2026-12-13, lane w3u-bd B45)
+chmod / fchmod / fchmodat2 store permission bits on RamVol only (`RamNode::mode`; mode bits are stored, never enforced, since access is capability-gated). On a backend without permission storage a request for exactly the mode `stat` reports succeeds and any other is `EPERM`, following Linux vfat without `quiet` (approximately: Linux also allows clearing write bits and ignores fmask-masked bits). chown accepts only uid/gid 0 or -1. utimensat and its siblings validate their arguments and then succeed, because Linux stat reports no timestamps to contradict. Rejected: (a) silently succeeding, the vfat `quiet` behaviour this replaces, because stat contradicted the call; (b) `EOPNOTSUPP` or `EPERM` for every change including RamVol, because it breaks `chmod +x` on /tmp, the main writable tier. Open owner decision: `chmod 755` / `+x` on DuetFS and FAT32 now returns `EPERM` (those backends report 0644), which `install -m755`, `cp -p` and pip script installs treat as a hard error. Revisit timestamps through `fs::file_times` once Linux stat reads it.
+
+### Boot slots: an operator commit promotes only the running slot; one boot-attempt policy (2026-12-13, lane w3u-bf B41)
+`update commit` (`UpdaterConfirmHealthy`) takes the bootloader's `slot=` (latched once as `boot_slot::BootRunningSlot()`, kept apart from the record's `active`). It promotes `pending` only when that is the running slot; on the old slot it fails `PendingNotRunning` and writes nothing. Rejected: committing whatever is pending (B41: it promoted a never-booted image and advanced the anti-rollback epoch to it). The test-only `UpdaterCommitOrRollbackFromTries` was deleted, because it ran a second tries policy beside the boot-path one (`UpdaterBeginBootAttempt` / `UpdaterConfirmBootHealthy`). Any new caller must use those two functions, not another policy of its own.
+
+### Linux cgroup pids.max counts threads through a tid-keyed ledger (2026-12-13, lane w3u-a12 U13)
+`pids.current` counts tasks. Each `CLONE_THREAD` charge is a row in a fixed ledger in `cgroup_linux.cpp` (Pending, then Bound to the tid inside a `SchedCreateUserPrepared` initializer while the Task is still private, then released by the per-task exit hook). The cgroup table keeps a per-process `extra_tasks` count, so detach and migration move the whole thread group. Ruled out: binding the tid after `SchedCreateUser` returns (the thread can run and exit first and leak its charge), and deriving thread charges from the process's live task count (that would also count tasks created through non-Linux paths and could release charges that were never taken). A Task-resident flag would remove the ledger's capacity limit but needs a new sched.h API.
+
+### Linux append-mode writes serialise in the ABI layer (2026-12-13, lane w3u-bc B19)
+O_APPEND and pwritev2 RWF_APPEND writes probe the live end of file, write and commit the size under one Linux-subsystem mutex (`g_linux_append_mutex`, `kernel/subsystems/linux/linux_append_section.h`), not through a per-backend atomic append. RamVolAppend reports neither the offset nor the node id (the page-cache write note and the file position need both), and DuetFS has no append FFI, so the mutex fixes RamVol, FAT32, DuetFS and memfd at once for Linux writers. This rules out per-OFD locking for appends, because separate open() calls share no OFD. Cost: the mutex is global, so concurrent appenders on unrelated files and volumes queue behind each other's backend latency. Revisit when RamVol and DuetFS gain atomic appends that report the offset; the mutex can then go, and Win32 and native appenders get covered too.
+
+### Linux fsync flushes only for callers holding kCapFsWrite (2026-12-13, lane w3u-bc U3)
+fsync / fdatasync / sync_file_range / RWF_[D]SYNC issue a device flush (Fat32SyncStatus or BlockDeviceFlush) only when the caller holds kCapFsWrite, and never for ext4 / NTFS / exFAT fds (read-only through the Linux ABI). Without the cap the call returns 0. Every Linux file write is gated on kCapFsWrite, so such a caller has nothing of its own in the device cache, and no native or Win32 path lets an unprivileged process issue device flushes. This rules out gating on the fd's access mode, because fsync(dirfd) for a durable rename is issued on an O_RDONLY directory fd. A directory fd flushes the FAT32 / DuetFS volume its path maps to in the caller's namespace (it records no volume of its own).
+
+### HTTP cookies are rebuilt per redirect hop (2026-12-13, lane w3u-d5)
+A redirect-following HttpRequest takes its Cookie header from `HttpCookieProvider`, called before each same-origin hop, not from a header precomputed by the caller. A precomputed header left out cookies the previous hop set and was matched against the first hop's path. The provider's host/path also re-key Set-Cookie to the hop, and the browser's provider applies the E-S7 session-generation check. Rejected: precomputing per request in the caller. Cross-origin hops still carry no cookies until there is a SameSite-aware redirect-chain context.
+
+### The on-disk cookie jar mirrors memory; an empty jar is no file (2026-12-13, lane w3u-d5)
+`CookieJarSave` treats the in-memory jar as authoritative: it drops a leftover COOKIES.TMP before the staged replace, and saves an empty jar by deleting both names. Rejected: writing an empty file through the staged replace. A failed write (full disk, no buffer) would then leave the previous user's jar on disk after the logout scrub. A failed write of a non-empty jar keeps the old COOKIES.TXT.
+
+### HTTP response cache does not store Vary responses (2026-12-13, lane w3u-d5)
+`HttpResponseCache` keeps no request headers, so a response with Vary is not cacheable (RFC 9111 allows not storing). Redirected final responses are not stored under the requested URL, and If-None-Match is never forwarded to a redirect target.
+
+### Exploit Guard rules are keyed by the host image and enforced at PE load and runtime LoadLibrary (deep-pass A-S13, 2026-12-13, lane w3s-a4)
+The per-image Exploit Guard table is consulted when a PE is loaded, not only by self-tests. A rule names the host process's main image by basename.
+- **One host name per process.** SpawnPeCommon derives one host name per process (`ExploitGuardHostName`: the image's origin path when it was read from disk, otherwise the spawner's label) and hands it to PeLoad. The guard keys the rule on the leaf after the last '/', '\' or ':'.
+- **Runtime uses the same key.** SpawnPeCommon records the normalized leaf of that same name on the Process (`Process::exploit_guard_host`). Runtime LoadLibrary (the SYS_DLL_LOAD_FROM_PATH side-by-side and /lib branches) keys on that record, so spawn time and run time always resolve the same rule.
+- **Fail closed.** While any rule is installed, a host whose leaf cannot be normalized is refused, at spawn and at run time alike.
+- **Signed means kernel-embedded.** Only bytes inside the kernel's .rodata count as signed, for block_unsigned_dll and for the static block_unsigned flag alike. With no Authenticode verifier, `signed-dlls` refuses every disk DLL and `strict` refuses every disk image. That is intended.
+- **Rules come only from the kernel command line** (`guard-exploit=<image>:<permissive|signed-dlls|hardened|strict>`). No guest syscall can add or relax one.
+- **Locking.** Each check resolves and evaluates the rule under one lock take.
+
+Rejected alternatives:
+(a) Keying the runtime check on Process::name. It is the spawner's display label, cut to 63 bytes, so it differs from the image for Start-menu and Files-app launches and fails open.
+(b) Keying the rule by each DLL's own name. That duplicates the static block_unsigned flag and cannot express 'this process loads only signed DLLs'.
+(c) Treating a certificate table as a signature. That is the A-S9 fail-open.
+(d) Digest-keyed load-time rules for now. A streamed PE has only its header prefix in memory, so a digest rule would silently miss those loads. Name rules are defeated by renaming or copying the exe, and that limit is documented.
+(e) Running the self-test's Exploit Guard legs on the live table. `guard test` re-runs them at runtime.
+
+CFG target validation and stack-pivot checks stay unwired. The loader publishes no CFG bitmap, and a stack-pivot check needs a per-task current-stack record and a syscall-entry hook.
+
+### Linux signals, syslog, seccomp and sync answer like Linux (w3u-bh, 2026-12-13)
+Default actions are Linux's: every signal terminates except the ignore set (CHLD, URG, WINCH), CONT and the stop set (STOP, TSTP, TTIN, TTOU). The predicate is written as "1..64 minus that set", so no terminate-by-default signal can fall out of an allow-list. A fatal-default signal is applied at send time only when the target does not block it; a blocked one stays pending and the return path applies its default action when it is unblocked (Linux complete_signal / dequeue). Sending must never kill a process that blocked the signal to take it with sigwait or signalfd. The return path and interruptible waits classify pending signals with one function (LinuxClassifyUnblockedSignal). The return path, signalfd and rt_sigtimedwait share one claim primitive (LinuxClaimSignal); a fourth consumer must use it, not copy it. rt_sigtimedwait with a zero timeout never sleeps and never returns -EINTR. syslog(2) is -EPERM for every action (kernel.dmesg_restrict = 1 model: the klog ring carries kernel addresses). seccomp(GET_ACTION_AVAIL) reports -EOPNOTSUPP (the capability set is the sandbox; there is no filter engine). sync()/syncfs() reach devices only through filesystem-layer flush entry points (Fat32SyncStatus, fsync's per-volume flush), never by enumerating block devices from a subsystem, and pin each FAT32 volume with its lock against Fat32ForgetVolume. clock_nanosleep error codes follow the upstream raw syscall (THREAD_CPUTIME_ID is -EOPNOTSUPP), not glibc's wrapper.
+
+
+### Linux socket fds carry no authority; the data path checks kCapNet on every call (2026-12-13, lane w3s-b4)
+`read` / `write` on a Linux socket fd (plus `readv` / `writev` and io_uring `READ` / `WRITE`, which use the same arms) check the caller's live `kCapNet` (`LinuxSocketFdIoAllowed`, `kernel/subsystems/linux/syscall_io.cpp`). This matches native `SYS_SOCKET_OP`, whose send and recv ops are gated per call, and the Linux dispatcher's gate on every socket-family syscall number. Ruled out: treating the fd as the authority (checking the cap only when the socket is created). Under that rule a socket opened under a broker lease, or received over `SCM_RIGHTS` by a capless process, kept moving data after the cap was gone, which a native process in the same sandbox cannot do. File fds keep their existing split: writes recheck `kCapFsWrite` on every call, reads rely on the fd (like native `SYS_FILE_READ`).
+
+### DuetFS multi-transaction operations use crash-safe commit ordering, not a larger journal (2026-12-13, lane w3u-ba)
+
+`link` and cross-directory `rename` change blocks in two directories (or a directory and a separate inode). That is more than one 7-block journal transaction can carry. Rather than change the on-disk journal format, each operation commits its pieces so that every node's `link_count` stays >= the number of dirents naming it at every commit point: the count is raised before a second name appears and lowered only after the old name is gone, and a replaced inode is freed last. On an error path the raise is undone, or a rename's new name taken back, only when a re-read of the name gives a final answer (`settled_dirent_target`): the count drops only when the new name is known not to name the node, and a rename takes its new name back only when the old name is known to still name the source. An unknown answer (a committed txn still pending, or a failed read) keeps every name and the raised count. A dirent update can fail after its transaction committed, so the error alone proves nothing. A crash or an I/O error therefore leaks at worst (an over-count or an unnamed node; fsck repair corrects an over-count on a named node), and never leaves a name whose unlink frees an inode another name still uses, or a file with no name. Rejected: removing the old name first (a crash loses the file); trusting the error code of a failed dirent update; treating an unknown answer as "undo" (a rename that happened gets undone and the file loses both names); a bigger journal or an intent record (a format change, which would need its own versioned slice).
+
+### Read-only DuetFS mounts overlay a committed journal txn instead of refusing (2026-12-13, lane w3u-ba)
+
+A read-only device cannot replay the journal. Every FFI call except `duetfs_probe` (which reads only the superblock) wraps its device in `journal::ReplayView`, which serves the targets of a committed transaction from their journal slots (validated exactly as replay validates them), and `Fs::open` refuses a read-only mount only when a committed transaction is not visible at its targets. Rejected: always refusing such a mount (write-protected media that lost power mid-apply would never be readable), and the old behaviour of reading whatever is on disk (a half-applied volume).
+
+### DuetFS journal::apply refuses to start while a committed txn is pending (2026-12-13, lane w3u-ba)
+
+If an apply fails after its COMMITTED descriptor is written and the caller's replay attempt also fails, the journal slots are the only copy of that transaction's unwritten targets. `journal::apply` therefore reads the descriptor first and returns Io while a COMMITTED transaction is pending; the next mount replays it. Rejected: staging over it (the old behaviour: it destroys the pending txn and leaves the volume half-applied for good); replaying inline inside apply (the caller built its ops from an in-memory bitmap and CRC table that may predate the pending txn, so the new txn would overwrite the replayed blocks with stale contents). Cost: one descriptor read per transaction.
+
+### A DuetFS Fs whose post-failure re-sync fails refuses all further metadata writes (2026-12-13, lane w3u-ba)
+
+After a failed commit (`write_node` included) the `Fs` replays a committed txn and reloads its in-memory CRC table (and bitmap) from disk, because those copies may hold CRCs or frees staged for a txn that never committed. If that replay or reload fails, `Fs::meta_stale` is set and every metadata write (node writes, commits, block allocation and frees, data block writes, `sync`) returns Io until the next mount; each FFI call opens a fresh `Fs`, so this lasts one call. Rejected: ignoring the reload error (the old behaviour: the next flush wrote a CRC for a block that never changed and the directory read as Corrupt); clearing only the dirty mask (CRC-table blocks are flushed whole, so a stale entry would still go out with the next unrelated update).
+
+### Socket UDP demux checks destination and peer; stream sockets own at most one TCB set (2026-12-13, lane w3u-d2)
+`NetUdpDispatchTo` drops UDP datagrams not addressed to this host before any socket or kernel binding sees them; `NetUdpDispatch` is a thin wrapper that supplies the interface's own address. Socket lookup (`FindUdpReceiverFor{Ipv4,Ipv6}Locked`) matches a specifically bound socket only to its own destination address, and a connected socket only to its peer. Local senders refuse oversized datagrams with -EMSGSIZE instead of queueing them truncated. A dual-stack `[::]` TCP listener keeps its IPv4 TCB in `Socket::tcb` and its IPv6 TCB in `Socket::tcb6`; a pure IPv6 listener or connection keeps its IPv6 TCB in `tcb`. A stream socket that listens, is connected or holds a TCB refuses a further connect()/listen() (`StreamSocketBusyLocked`, checked before the TCP call and again under the pool lock before commit), and when either half of a dual-stack listener retires, the whole listener stops and the surviving TCB is released. With an interface up, a refused wire TCB fails listen() (EINVAL; the bool result cannot carry EADDRINUSE). Ruled out: a family-agnostic listener TCB (tcp.cpp demux is split by family: LookupListener vs LookupListenerV6); keeping a dual-stack listener half-alive after one interface retires (it would silently serve one family, and re-listen would collide with its own orphan); delivering foreign-destination or broadcast datagrams to specifically bound sockets (lets a LAN host reach a service bound to another address); filtering connected-socket peers in recv() (the datagram would already occupy a ring slot an off-path sender could fill). DRSH uses the non-blocking stream send; a send timeout on the blocking call was ruled out because it changes write() semantics for every Linux/native caller.
+
+### virtio-gpu: a device reset drops driver state but preserves the framebuffer's backing; GpuInit never resizes a live framebuffer (2026-12-13, lane w3s-cc, C-S17)
+Every reset of the bound virtio-gpu device goes through HandleDeviceReset. That covers VirtioGpuProbe's own reset and VirtioGpuShutdown, which GpuShutdown calls on a driver-domain restart.
+
+When the status reads back 0, the driver drops its controlq flags, the pending UNREF record and the scanout state. It keeps:
+- the five controlq pages, which the next BringUp re-zeroes;
+- queue_size and notify_reg, because `up == false` already gates submissions.
+
+The scanout backing that the CPU framebuffer maps at the scanout's geometry is preserved, and VirtioGpuRestoreScanout re-creates the scanout on it, at the same geometry and with the same pixels. A backing the framebuffer does not map is retired.
+
+GpuInit creates a fresh scanout at the live framebuffer's geometry. The device's GET_DISPLAY_INFO size, capped at 1024x768, is used only when no framebuffer is live. The rebind refuses a geometry change.
+
+Why:
+- GpuInit runs without CompositorLock: the boot desktop composes before it, and a restart may come from a shell that holds the lock or from the heartbeat FaultDomainTick.
+- The compose shadow is sized at the first compose and dropped only by DisplaySetMode under that lock.
+- FramebufferFillRect clips to the framebuffer's width and height but writes at the shadow's pitch. A restart that rebound at a larger size after a modeset wrote past the shadow.
+- Freeing the old run after an unlocked rebind could free memory that a compose blit was still copying into.
+
+Rejected alternatives:
+- Rebinding and then calling FramebufferDropComposeBuffers from GpuInit: it frees the shadow under an in-flight compose.
+- Taking CompositorLock in GpuInit: the shell restart may already hold it.
+- Freeing the rings in VirtioGpuShutdown: a use-after-free under a racing flush.
+- Zeroing queue_size or nulling notify_reg: a #DE or #PF in a submit that has already passed the gate.
+
+What the restart race can still do: no crash path is known for a racing flush, but the race is not proven memory-safe until the restart is serialised.
+- The racing command and the restart's commands share the descriptor and request/response pages, so the device can run a garbled command. That faults the new queue or fails the restart's scanout setup, and the CPU framebuffer is the fallback.
+- A modeset racing a restart that does not hold CompositorLock (the heartbeat path) can leave the old backing owned twice, because VirtioGpuResetScanout holds it by value across its teardown. Closing that needs a driver lock taken by every entry point.
+
+When the reset does not complete, nothing is freed, the queue is poisoned and the teardown fails (Timeout).
+
+The driver drives one PCI function. A probe of another function, while the bound one's controlq is live or poisoned, resets only that function. A re-probe of the bound function that finds no usable common_cfg resets nothing.
+
+The probe rejects windows shorter than their structure (common_cfg < 0x38, notify < 2).
+
+No tests/host/CMakeLists.txt change was needed: all new tests are in existing targets.
+
+### virtio: parking proves quiescence, and protocol units stay 512 bytes (2026-12-13, lane w3u-c2)
+`VirtioPciParkUnclaimed` returns true only when Bus Master Enable reads back clear and the device acknowledged its reset within 100 ms (`kResetAckTimeoutNs`, a `time::SpinDeadline`). On false, every caller keeps its rings, buffers and MSI-X vector allocated (bounded leak; the vector is quarantined, its handler stays bound) and releases only the DMA identity, fail-closed; non-DMA state (vsock streams/CID) is still reset. virtio-blk latches the result (`reset_unconfirmed`); detach waits for any quiesce already in flight before reading that latch, and a detach that retained DMA leaves the queue set up, so virtio-blk does not re-attach until reboot. Ruled out: freeing on "reset written", freeing for a function that reads as gone, reading the latch without waiting for an in-flight quiesce, and fixed pause-count reset polls. A probe whose initial reset never reads back 0 fails. virtio-blk registers blk_size as its logical block size but converts every LBA, count and capacity to 512-byte protocol sectors at the driver boundary (virtio 1.2 §5.2.4/§5.2.6). Ruled out: treating capacity or header sectors as blk_size units. `VirtioModuleGeneration` is a whole-module exit signal only: a single-function eject never bumps it, and per-function workers retire through their own `DriverWorkerLease`.
+
+### PCI ECAM windows are mapped once per boot; only segment group 0 is planned (2026-12-13)
+MCFG apertures are firmware-fixed and the MMIO arena is a bump allocator, so `PciEnumerate` maps the ECAM windows the first time it finds MCFG and `PciTeardown` keeps them. Rescan and the "pci" fault-domain restart reuse them and cost no arena. Ruled out: remapping per rescan (leaked up to 64 MiB per cycle) and UnmapMmio on teardown (it does not recycle the virtual range). `detail::PlanEcamWindow` refuses segment groups other than 0 until `DeviceAddress` carries a segment and IOMMU source-id lookups are keyed by segment; mapping those apertures early only spent the shared budget and could starve segment 0. The per-device boot-log dump prints only when the (device count, ECAM window count) pair changes, so re-walks stay quiet. Device Manager Rescan requires a local-console admin, like Eject; tools/test/test-auth-channel-binding-contract.py ties each gate to its toolbar entry point (RSCN -> ClickRescan, EJECT -> ClickEject) and counts every identifier use of the ungated re-walk.
+
+### FAT32 / exFAT chmod and chown are a silent no-op (2026-12-13, lane fu-chmod; supersedes part of w3u-bd B45)
+Owner decision: Linux chmod / fchmod / fchmodat(2) and the chown family on FAT32 and exFAT succeed and change nothing, as Linux vfat / exfat mounted with `quiet` do (fat_setattr turns a refused mode or owner change into 0). Without it, `install -m755`, `cp -p`, pip script installs and tar run as root fail hard on the FAT32 data volume. stat keeps reporting 0644 / 0755 and owner 0:0. A read-only volume or mount answers EROFS first, because Linux checks the mount before the filesystem. The Linux ABI maps every exFAT target read-only, so exFAT answers EROFS until that view becomes writable. The quiet rule applies only when the stat answer itself came from FAT32 / exFAT (`StatIsFat32Node` checks st_dev / st_ino against the mapped or legacy /disk/0 entry). The virtual /dev, /proc, /dev/pts and cgroup objects, /proc/self/fd/N links and ramfs nodes keep the B45 rule even where volume 0 holds a file of the same name. RamVol still stores modes. DuetFS, ext4, NTFS, ramfs and the virtual objects keep the B45 rule: only the reported mode succeeds, anything else is EPERM; chown accepts only 0 / -1. The utime family is unchanged. Rejected: (a) keeping EPERM on FAT32 (the B45 "never contradict stat" rule), because the owner chose working tools over an observable mode on a filesystem that cannot store one; (b) deciding FAT-ness from the path mapping alone, because the legacy /disk/0 fallback then claimed every virtual path stat answers before mount lookup. Still open: whether DuetFS, the native filesystem, should store modes or go quiet as well.
+
+### Linux readlink: the cap gates reading a link, not asking whether a path is one (2026-12-13, lane fu-readlink)
+`readlink` / `readlinkat` of a path that is not a symlink (a regular file, a directory, `/dev/null`, a `/proc` pseudo file, a virtual directory) returns `-EINVAL` whatever the caller's caps (owner decision 2026-12-13), so glibc `realpath` works for capless processes: it probes every component with readlink and treats only `EINVAL` as "not a link". Without `kCapFsRead`, `-EACCES` (counted as a sandbox denial) is returned only for a RamVol / DuetFS symlink, and a missing path is also `-EINVAL`, on every backend arm (RamVol, DuetFS, and the stat-probe fallthrough for ext4 / unmapped paths). `-ENOENT` reaches only a caller that holds `kCapFsRead` and so could `stat` the path; RamVolStat, the stat probe and `duetfs_readlink` are never run for a capless caller (`LinuxResolveReadlink`, `kernel/subsystems/linux/syscall_file.cpp`; pinned by `test_linux_path_policy_deep` probe counters). Virtual `/dev` and `/proc` nodes are matched before the VFS mount lookup, as `stat` does, so a pivoted RamVol root cannot turn `/dev/null` into `-ENOENT`. The kernel-private `/run/guard-allowed` stays a wall: `-EACCES`, uncounted, for every caller before any probe. Ruled out: (a) a blanket `kCapFsRead` gate before any lookup (w3s-b4 S26, commit 65937c4b), which made a capless readlink of `/dev/null` `-EACCES` and broke `realpath`; the note in 65937c4b's message ("capless readlink of /dev/null, /proc etc. is now -EACCES") is obsolete; (b) answering a capless caller `-ENOENT` for a missing path, which makes readlink an existence oracle that `stat` refuses. Accepted residual: a capless caller learns whether a path is a RamVol/DuetFS symlink (`-EACCES` vs `-EINVAL`), never its target.
+
+### Sealed baseline: a missing store is StoreMissing only when the NV anchor is proven; unproven anchor + no store is NoStore (2026-12-13, owner decision, lane fu-tpm-nostore)
+A boot with no TPMBASE.DAT gives StoreMissing when the baseline NV counter `nv::kNvIndexBaselineCounter` is proven to exist. Proven means either its value was read, or NV_ReadPublic matched the exact DuetOS counter template and Name with TPMA_NV_WRITTEN set and only the NV_Read after it failed (`nv::NvCounterReadAnchored`, report field `anchor_proven`; proof from any NvBusy retry attempt counts). The same boot gives NoStore (boot integrity stays UNPINNED, with a WARN naming the `TpmNvError`) when the counter is undefined, never incremented, a foreign index that DuetOS provisioning would refuse, or when NV_ReadPublic itself fails so existence is unknown. A store next to a value that cannot be read is Error, including NotDefined or Uninitialized from an NV_Read that contradicts a matching ReadPublic. Ruled out: (a) Error for every non-NotDefined read failure (commit 87960852), because it made never-provisioned machines read as tampered; (b) NoStore for every read failure (fu-tpm-nostore round 1), because it hid a deleted store next to a counter the TPM had just proven. Accepted consequence (fail-open, awaiting the owner's confirmation): a provisioned machine whose store is deleted while NV_ReadPublic fails reads as NoStore, so provisioned machines should boot with `tpm.baseline=require`.
+
+### GRUB menu entries reserve heap headroom before `boot`; the GRUB defect is not worked around in the kernel image (2026-12-14, W2 ra-ud)
+GRUB 2.12 x86_64-efi allocates the relocator's scan arrays after `ExitBootServices`, and a heap that is too fragmented for them makes GRUB call `AllocatePages` through the NULL `BootServices` pointer (OVMF `#UD` at RIP ~0x2129, before the kernel runs). Every menu entry, in `boot/grub/grub.cfg` and in each grub.cfg generated under `tools/`, builds and frees a 1 MiB string between `multiboot2` and `boot`. `tools/test/test-grub-heap-headroom-contract.py` enforces it.
+
+Rejected:
+- Shrinking the boot ELF instead (stripping `.symtab`/`.strtab`, merging small `PT_LOAD` segments). Stripping made the same kernel boot 12/12, but GRUB's largest free block depends on the image layout in ways the build does not control: adding a 3 MB non-alloc section to a passing kernel did not make it fail. Any later growth could bring the failure back.
+- Asking GRUB to keep boot services (Multiboot2 EFI boot-services tag). The kernel would then own `ExitBootServices` while firmware drivers still run DMA, which is a boot-protocol change in its own right.

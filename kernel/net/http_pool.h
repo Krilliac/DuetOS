@@ -181,6 +181,7 @@ struct HttpCacheEntry
     bool must_revalidate = false;
     bool has_max_age = false;
     u32 max_age_secs = 0u;
+    u64 initial_age_secs = 0u; // Age header the response was stored with (RFC 9111 §5.1)
     u64 stored_at_sec = 0u;
     u64 last_accessed_seq = 0u;
 };

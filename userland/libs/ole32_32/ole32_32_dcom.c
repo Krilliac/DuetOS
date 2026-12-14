@@ -76,21 +76,27 @@ static void dcom_guid_to_uuid(const Ole32Guid* g, RpcUuid* u)
         u->Data4[i] = g->Data4[i];
 }
 
-static void dcom_new_cid(RpcUuid* cid)
+#ifndef DUETOS_OLE32_32_DCOM_HOST_TEST
+/* 16 bytes from the kernel CSPRNG (SYS_RANDOM_BYTES returns the count
+ * written); 1 only on a full fill. Host tests
+ * (DUETOS_OLE32_32_DCOM_HOST_TEST) supply their own definition. */
+static int dcom_random16(unsigned char b[16])
+{
+    return duet_syscall2(DCOM_SYS_RANDOM_BYTES, (unsigned)(unsigned long)b, 16u) == 16;
+}
+#endif
+
+/* Causality IDs come only from the kernel CSPRNG; there is no
+ * tick-seeded fallback. Returns 0 when the kernel cannot fill them. */
+static int dcom_new_cid(RpcUuid* cid)
 {
     unsigned char b[16];
-    if (duet_syscall2(DCOM_SYS_RANDOM_BYTES, (unsigned)(unsigned long)b, 16u) != 16)
-    {
-        unsigned s = (unsigned)duet_syscall0(RPC32_SYS_PERF_COUNTER) ^ (unsigned)(unsigned long)cid;
-        for (unsigned i = 0; i < 16; ++i)
-        {
-            s = s * 1664525u + 1013904223u;
-            b[i] = (unsigned char)(s >> 24);
-        }
-    }
+    if (!dcom_random16(b))
+        return 0;
     b[7] = (unsigned char)((b[7] & 0x0Fu) | 0x40u); /* RFC 4122 v4, little-endian Data3 */
     b[8] = (unsigned char)((b[8] & 0x3Fu) | 0x80u);
     RpcUuidFromBytes(cid, b);
+    return 1;
 }
 
 static int dcom_iid_proxyable(const RpcUuid* iid)
@@ -288,7 +294,8 @@ static void dcom_rem_release(DcomExporter* e, const DcomRemRef* refs, unsigned n
     if (n == 0)
         return;
     RpcUuid cid;
-    dcom_new_cid(&cid);
+    if (!dcom_new_cid(&cid))
+        return;
     RpcNdrWriter w;
     RpcNdrWInit(&w, 0, 0);
     DcomEncodeRemRefs(&w, &cid, refs, n);
@@ -613,7 +620,8 @@ static HRESULT dcom_query(DcomObject* o, const RpcUuid* iid, void** ppv)
         return DCOM_HR(DCOM_E_UNEXPECTED);
 
     RpcUuid cid;
-    dcom_new_cid(&cid);
+    if (!dcom_new_cid(&cid))
+        return DCOM_HR(DCOM_E_UNEXPECTED);
     RpcNdrWriter w;
     RpcNdrWInit(&w, 0, 0);
     DcomEncodeRemQueryInterface(&w, &cid, &via_ipid, DCOM_REFS_PER_QI, iid, 1);
@@ -795,7 +803,8 @@ static HRESULT __stdcall dcom_GetTypeInfoCount(void* This, unsigned* pctinfo)
         return DCOM_HR(DCOM_E_INVALIDARG);
     *pctinfo = 0;
     RpcUuid cid;
-    dcom_new_cid(&cid);
+    if (!dcom_new_cid(&cid))
+        return DCOM_HR(DCOM_E_UNEXPECTED);
     unsigned char req[40];
     RpcNdrWriter w;
     RpcNdrWInit(&w, req, (unsigned)sizeof(req));
@@ -859,7 +868,8 @@ static HRESULT __stdcall dcom_GetIDsOfNames(void* This, const Ole32Guid* riid, u
         chars[i] = n;
     }
     RpcUuid cid;
-    dcom_new_cid(&cid);
+    if (!dcom_new_cid(&cid))
+        return DCOM_HR(DCOM_E_UNEXPECTED);
     RpcNdrWriter w;
     RpcNdrWInit(&w, 0, 0);
     DcomEncodeGetIDsOfNames(&w, &cid, names, chars, cNames, lcid);
@@ -943,7 +953,8 @@ static HRESULT __stdcall dcom_Invoke(void* This, int dispIdMember, const Ole32Gu
         flags |= DCOM_DISPATCH_ZERO_ARGERR;
 
     RpcUuid cid;
-    dcom_new_cid(&cid);
+    if (!dcom_new_cid(&cid))
+        return DCOM_HR(DCOM_E_UNEXPECTED);
     RpcNdrWriter w;
     RpcNdrWInit(&w, 0, 0);
     DcomEncodeInvoke(&w, &cid, (unsigned)dispIdMember, lcid, flags, args, n_args, named, n_named);
@@ -1008,7 +1019,8 @@ static HRESULT __stdcall dcom_CreateInstance(void* This, void* pUnkOuter, const 
     if (!dcom_iid_proxyable(&iid))
         return DCOM_HR(DCOM_E_NOINTERFACE);
     RpcUuid cid;
-    dcom_new_cid(&cid);
+    if (!dcom_new_cid(&cid))
+        return DCOM_HR(DCOM_E_UNEXPECTED);
     unsigned char req[56];
     RpcNdrWriter w;
     RpcNdrWInit(&w, req, (unsigned)sizeof(req));
@@ -1038,7 +1050,8 @@ static HRESULT __stdcall dcom_CreateInstance(void* This, void* pUnkOuter, const 
 static HRESULT __stdcall dcom_LockServer(void* This, int fLock)
 {
     RpcUuid cid;
-    dcom_new_cid(&cid);
+    if (!dcom_new_cid(&cid))
+        return DCOM_HR(DCOM_E_UNEXPECTED);
     unsigned char req[40];
     RpcNdrWriter w;
     RpcNdrWInit(&w, req, (unsigned)sizeof(req));
@@ -1184,7 +1197,8 @@ static HRESULT dcom_activate(const Ole32Guid* clsid, const void* server_info, un
 
     RpcUuid cid;
     RpcUuid cls;
-    dcom_new_cid(&cid);
+    if (!dcom_new_cid(&cid))
+        return DCOM_HR(DCOM_E_UNEXPECTED);
     dcom_guid_to_uuid(clsid, &cls);
     RpcNdrWriter w;
     RpcNdrWInit(&w, 0, 0);

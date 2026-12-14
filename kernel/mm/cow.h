@@ -110,6 +110,12 @@ constexpr u64 CowParentPteAfterFork(u64 pte, CowForkKind kind)
 /// child page with. `parent_after` is the value CowParentPteAfterFork
 /// returned. The accessed and dirty bits start clear in the child: a shared
 /// file page the child never wrote must not be written back on its behalf.
+///
+/// WipeZero: the child's fresh zero frame is exclusive, so a logically
+/// writable parent page (W set, or W clear + Cow after an earlier fork) maps
+/// it W, never Cow. Dropping only Cow from a W=0+Cow parent used to leave the
+/// child a read-only, non-COW page whose first write faulted fatally
+/// (deep-pass B21). A read-only parent page stays read-only.
 constexpr u64 CowChildFlagsForFork(u64 parent_after, CowForkKind kind)
 {
     const u64 flags = parent_after & ~kCowPteAddrMask & ~(kCowPteAccessed | kCowPteDirty);
@@ -120,6 +126,8 @@ constexpr u64 CowChildFlagsForFork(u64 parent_after, CowForkKind kind)
             return (flags & ~kCowPteJit) | kCowPteNoExecute | kCowPteEverWritable;
         return flags;
     case CowForkKind::WipeZero:
+        if (UserPteLogicallyWritable(flags))
+            return (flags & ~kPageUserCow) | kCowPteWritable | kCowPteEverWritable;
         return flags & ~kPageUserCow;
     case CowForkKind::ShareCow:
     case CowForkKind::ShareRo:
@@ -198,6 +206,13 @@ constexpr bool CowPteNeedsDirtyNote(u64 pte)
 static_assert(CowClassifyForFork(kCowPtePresent | kCowPteUser | kCowPteWritable, false) == CowForkKind::ShareCow);
 static_assert(CowDecideWriteFault(kCowPtePresent | kCowPteUser | kPageUserCow, 0) == CowFaultAction::ReuseInPlace);
 static_assert(CowDecideWriteFault(kCowPtePresent | kCowPteUser | kPageUserCow, 1) == CowFaultAction::Copy);
+// B21: a WIPEONFORK page that an earlier fork already made W=0+Cow gives the
+// child a writable, non-COW zero page; a read-only one stays read-only.
+static_assert((CowChildFlagsForFork(kCowPtePresent | kCowPteUser | kPageUserCow | kPageUserWipeOnFork,
+                                    CowForkKind::WipeZero) &
+               (kCowPteWritable | kPageUserCow)) == kCowPteWritable);
+static_assert((CowChildFlagsForFork(kCowPtePresent | kCowPteUser | kPageUserWipeOnFork, CowForkKind::WipeZero) &
+               (kCowPteWritable | kPageUserCow)) == 0);
 static_assert((CowReusePte(kCowPtePresent | kPageUserCow) & kPageUserCow) == 0);
 
 } // namespace duetos::mm

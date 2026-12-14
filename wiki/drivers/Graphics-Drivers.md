@@ -35,14 +35,64 @@ primitives). See [Compositor and Window Manager](../subsystems/Compositor.md).
 
 ## virtio-gpu v0
 
-`kernel/drivers/gpu/virtio-gpu/` (referenced from
+`kernel/drivers/gpu/virtio_gpu.{h,cpp}` (referenced from
 `kernel/drivers/video/`).
 
 - Establishes the virtio device, maps the framebuffer scanout
-  resource.
+  resource. Bring-up (`VirtioGpuBringUp`) requires and accepts
+  `VIRTIO_F_VERSION_1` (feature bit 32, mandatory on the modern PCI
+  transport, like every other DuetOS virtio driver) and accepts no
+  device-specific feature (no VIRGL/EDID). The controlq size is the
+  largest power of two <= min(device cap, 32); a device whose cap is
+  below 2 is refused, because every command is a desc 0 -> desc 1
+  chain, and the driver wraps its ring indices at the size it
+  programmed (it used to wrap at 32 even when the device capped the
+  ring lower).
 - 2D scanout cycle: write pixels, request a `RESOURCE_FLUSH`, present.
-- Used as the default GPU for QEMU smoke tests
-  (`-vga virtio` / `-display sdl,gl=on`).
+- The probe ignores a capability window shorter than its structure
+  (common_cfg below 0x38 bytes, notify below the 2-byte doorbell), the
+  same floor the generic virtio transport applies, and uses the first
+  usable instance of each type. A re-probe reuses identical MMIO
+  windows instead of growing the non-reclaiming MMIO arena.
+- **Driver-domain restart** (`domain restart drivers/gpu`): `GpuShutdown`
+  calls `VirtioGpuShutdown`, which resets the device and, once the
+  reset reads back complete, drops the controlq and scanout state (the
+  five controlq pages are kept and re-zeroed by the next bring-up). The
+  scanout backing the CPU framebuffer maps at the scanout's geometry is
+  preserved, and the restarted `GpuInit` re-creates the scanout on it
+  (`VirtioGpuRestoreScanout`): same geometry, same pixels, nothing
+  allocated or freed, and the framebuffer is not rebound, so its
+  compose shadow stays sized right and no compose blit can be copying
+  into freed memory. A backing the framebuffer does not map is retired
+  and freed on a later scanout call. A fresh scanout is refused while a
+  preserved backing awaits its restore, and a failed restore leaves the
+  framebuffer drawing into it. The probe's own
+  reset does the same, so a re-probe can never leave `BringUp` or
+  `SetupScanout` reporting a configuration the device forgot. A restart
+  also recovers a faulted controlq. A device that never completes its
+  reset fails the teardown (`Timeout`, domain stays Stopped) and keeps
+  every buffer it may still own. Intel / AMD / NVIDIA ring state stays
+  live across a restart (their Bringup is once per boot).
+- **`GpuInit` never resizes a live framebuffer.** The boot desktop
+  composes before `GpuInit` runs, and the compose shadow
+  (`framebuffer.cpp`) is sized at the first compose and dropped only by
+  `DisplaySetMode` under `CompositorLock`. A fresh virtio-gpu scanout is
+  therefore created at the live framebuffer's geometry (the device's
+  `GET_DISPLAY_INFO` size, capped at 1024x768, is used only when no
+  framebuffer is live), and the rebind refuses a geometry change.
+  Before this a restart after a modeset to 800x600 rebound the
+  framebuffer at the device's size and the compositor wrote past the
+  shadow.
+- **One device per driver.** `GpuInit` probes every virtio-gpu
+  function, but the driver state describes one. A probe of a second
+  function while the bound one has a live or poisoned controlq resets
+  only the new function and leaves the driver, its layout and the
+  display on the bound one; a function whose controlq never came up is
+  taken over. A re-probe of the bound function that finds no usable
+  common_cfg resets nothing and changes nothing.
+- Not the default smoke GPU: `tools/qemu/run.sh` boots QEMU's standard
+  VGA (Bochs VBE). Exercise this driver with
+  `tools/qemu/run.sh <iso> -vga none -device virtio-vga`.
 
 The compositor presents through this scanout: `WindowCompose`
 collects per-window dirty rectangles, paints them into the
@@ -58,11 +108,21 @@ landed 2026-06-08 (F-029) — see below.
 `VirtioGpuResetScanout(w, h)` (`kernel/drivers/gpu/virtio_gpu.cpp`)
 changes resolution at runtime by tearing the live scanout down and
 rebuilding it: `SET_SCANOUT(resource=0)` (detach) → `RESOURCE_UNREF`
-→ `FreeContiguousFrames` (old backing) → the canonical
-`RESOURCE_CREATE_2D` / `ATTACH_BACKING` / `SET_SCANOUT` sequence at
-the new size. It feasibility-probes the new contiguous backing
-**before** touching the live resource, so an allocation failure
-leaves the old mode on screen.
+→ the canonical `RESOURCE_CREATE_2D` / `ATTACH_BACKING` /
+`SET_SCANOUT` sequence at the new size. The old backing is retired,
+not freed: it is released only once `FramebufferGet()` has moved off
+it. It feasibility-probes the new contiguous backing **before**
+touching the live resource, so an allocation failure leaves the old
+mode on screen.
+
+A failed teardown command never leaves `ready` set over a dark
+scanout. A refused detach leaves the old mode bound. If the detach
+was ACKed but `RESOURCE_UNREF` was refused, the old resource is
+re-bound (`SET_SCANOUT(rebind)`) and the old mode stays live. If that
+re-bind also fails, or either command times out (controlq faulted),
+the scanout is marked down: `ready = false`, the resource's UNREF is
+queued for the next setup, and the old backing stays allocated
+because the CPU framebuffer still maps it.
 
 The user-facing coordinator is `DisplaySetMode(w, h)`
 (`kernel/drivers/gpu/modeset.{h,cpp}`): reset-scanout →
@@ -172,7 +232,13 @@ Each tier-1 vendor now has a dedicated driver TU under
   scaffold/`Unsupported` for the same reason — the smallest
   meaningful bring-up step is the GSP firmware push + RPC
   channel, and that is multi-month work whose RPC schema has no
-  public documentation. `NvidiaGspSelfTest` hooked to
+  public documentation. `gpu.cpp` calls `Bringup` after `Probe`
+  when the BAR0 decode is live and safe mode is off (the same gate
+  as Intel/AMD), so a real NVIDIA boot logs the firmware validation,
+  the WPR layout against the probed VRAM/BAR1 and the RPC ring
+  allocation before it returns `Unsupported`. NVIDIA is therefore
+  discovery + GSP staging only: no GPU register is written.
+  `NvidiaGspSelfTest` hooked to
   `DUETOS_BOOT_SELFTEST` emits the structural sentinel CI greps
   for — `selftest PASS (device present, GSP RPC gated)`,
   `selftest FAIL (BAR0 decode failed)`, or `no NVIDIA device —
@@ -193,9 +259,10 @@ Each driver exposes:
     above). The CP itself stays inert until microcode is pushed;
     submission-style verification needs the MEC/PFP/ME firmware
     loader, which is the next gate.
-  * **NVIDIA** still logs the would-be ring program, frees the
-    buffer, and returns `Unsupported` — Turing+ GSP push is a
-    multi-week effort that has not started.
+  * **NVIDIA** validates the staged GSP firmware, lays out the WPR,
+    allocates and frees the RPC rings, and returns `Unsupported`
+    without writing a GPU register (`// STUB:` at its phase-4 stop):
+    the GSP boot needs a signed SEC2/FWSEC booter.
 - `IsBroughtUp()` — diagnostic accessor.
 
 `gpu.cpp` no longer hosts vendor-specific register pokes; it
@@ -671,6 +738,16 @@ today:
   detached so the compositor doesn't pump round-trips at a host
   that isn't displaying.
 
+Each backend reports Absent / Applied / Failed. With no live
+backend (headless) the hook still commits, so `DpmsGet()` tracks the
+operator's request. A live backend that refuses or times out the
+toggle **vetoes** the transition: `DpmsSetState` returns false,
+`DpmsGet()` keeps the state the screen is really in, and any other
+backend that already switched is rolled back to the `from` state
+(best effort). It used to commit regardless, so a failed virtio-gpu
+detach left `DpmsGet()` reporting Off with the screen on
+(`test_display_power_veto`).
+
 The hook collapses Standby / Suspend / Off to "scanout off"
 because neither emulated backend models the spec's separate
 H-sync / V-sync power levels. A future real-hardware driver
@@ -706,6 +783,31 @@ recompose. Four themes ship:
 
 ## Known Limits / GAPs
 
+- **GPU driver-domain restart is not quiesced against the compositor.**
+  `GpuShutdown` / `GpuInit` do not take `CompositorLock` (the shell can
+  run `domain restart` from a desktop terminal that already holds it,
+  and the heartbeat thread restarts a faulted domain on its own), so a
+  virtio-gpu flush or modeset already in flight on another CPU can race
+  the restart. No crash path is known for a racing flush, but the race is
+  not proven memory-safe until the restart is serialised. The controlq
+  pages are kept, the ring size and doorbell pointer are never cleared
+  (no divide by zero, no null doorbell), the pending `RESOURCE_UNREF`
+  record is claimed atomically so its backing is freed once, and the
+  framebuffer-mapped backing is re-adopted rather than freed. The racing
+  command and the restart's commands still share the descriptor and
+  request/response pages and the scanout fields are rewritten under the
+  reader, so the device can run a garbled command, which faults the new
+  queue or fails the restart's scanout setup (CPU framebuffer fallback
+  until the next restart). A modeset racing a restart that does not hold
+  `CompositorLock` (the heartbeat path) can end with the old backing owned twice, a double free or a scanout on
+  freed frames, because `VirtioGpuResetScanout` holds it by value across
+  its teardown; closing that needs a driver lock taken by every entry
+  point. After a restart the
+  DPMS state is not re-applied: the scanout comes back enabled even if
+  `dpms` reports a low-power state. Each `GpuInit` also re-maps BAR0
+  from the MMIO bump arena, which never reclaims virtual ranges. No
+  QEMU smoke drives the restart yet (it needs an admin shell); host tests
+  (`virtio_gpu_scanout_lifetime`, `gpu_safety_wave23`) cover it.
 - **Intel RCS executes `MI_NOOP` + `MI_STORE_DWORD_IMM`.** The
   Render Command Streamer ring is programmed, alive (head catches
   tail after a 64-NOOP batch), AND verified to actually execute

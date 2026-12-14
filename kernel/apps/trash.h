@@ -20,9 +20,10 @@
  *     trash item — the user must restore or empty first. Real
  *     filesystems would suffix a timestamp; v0 is intentionally
  *     simple so collisions are visible rather than silent.
- *   - No sidecar metadata, no original-path table — every
- *     trashed item came from the FAT32 root in v0, since that's
- *     the only directory the Files app exposes for delete.
+ *   - No sidecar metadata, no original-path table. Items may be
+ *     trashed from any directory (TrashMove takes the full
+ *     volume-relative path; the trash name is its leaf), but a
+ *     restore lands in the volume root.
  *
  * Why streaming, not Fat32RenameAtPath:
  *   `Fat32RenameAtPath` caps at 64 KiB (kRenameBounceMax) — a
@@ -33,6 +34,13 @@
  *   trash.
  *
  * Safety:
+ *   - The streamed copy goes through a private bounce buffer (the
+ *     stream's own scratch is reused by the FAT32 writes) and is
+ *     verified (identity, size, FNV-1a digest of the destination
+ *     re-read) BEFORE the source is deleted. Any failure keeps the
+ *     source; cleanup deletes only a destination this operation
+ *     created (identity-checked under the volume guard), never a
+ *     file that merely has the destination name.
  *   - Move is non-atomic: a power loss between create+append
  *     and delete leaves both copies live. v0 has no journaling;
  *     this matches the existing `// GAP:` discipline elsewhere.
@@ -57,19 +65,26 @@ inline constexpr const char kTrashDir[] = "TRASH";
 /// directory lookup when the dir already exists.
 bool TrashEnsureDir(const fs::fat32::Volume* v);
 
-/// Move `<root>/<name>` into the trash by streaming the bytes
-/// to `<root>/TRASH/<name>`, then deleting the source. Returns
-/// `Result::Ok` on success. On collision (a trash entry with
-/// the same name already exists) returns `Collision`. Other
-/// failures (I/O, allocation, no FAT32, source missing) collapse
-/// to `Failed`.
+/// Move the regular file at volume-relative `src_path` (e.g.
+/// "A.TXT" or "SUB/A.TXT") into the trash as `TRASH/<leaf>`,
+/// then delete the source once the copy verified. Returns
+/// `Ok` on success. On collision (a trash entry with the same
+/// leaf name already exists) returns `Collision`. Other failures
+/// (I/O, allocation, no FAT32, source missing, path too long)
+/// collapse to `Failed`, and the source is left in place.
+///
+/// `expect` (optional): the directory entry the caller listed. When
+/// given (with a slot identity), the file `src_path` resolves to must
+/// be that same incarnation (`slot_pos` / `slot_gen`), otherwise the
+/// move is refused with `Failed` and nothing is touched; this stops a
+/// stale or wrongly built path from trashing a different file.
 enum class MoveResult : u8
 {
     Ok = 0,
     Collision = 1,
     Failed = 2,
 };
-MoveResult TrashMove(const fs::fat32::Volume* v, const char* name);
+MoveResult TrashMove(const fs::fat32::Volume* v, const char* src_path, const fs::fat32::DirEntry* expect = nullptr);
 
 /// Restore `<root>/TRASH/<name>` back to `<root>/<name>`. Same
 /// streaming pattern as TrashMove. Refuses if a file with the

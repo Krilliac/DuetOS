@@ -2,12 +2,30 @@
 
 #include "arch/x86_64/traps.h"
 #include "drivers/audio/audio.h"
+#include "log/klog.h"
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "subsystems/audio/audio_backend.h"
 
 namespace duetos::core
 {
+
+namespace
+{
+
+// Microphone capture policy, shared by SYS_AUDIO_READ and the capture half
+// of SYS_AUDIO_DEVICE_INFO. Capture is an eavesdropping surface like global
+// key/cursor polling, so it needs kCapInput.
+// GAP: microphone shares kCapInput; a dedicated capture cap is pending -
+// revisit when the capability model gains one (roles that hold kCapInput
+// for input polling, e.g. auditor/developer in rbac.cpp, can also record).
+bool CallerMayCapture()
+{
+    const Process* proc = CurrentProcess();
+    return proc != nullptr && ProcessHasCap(proc, kCapInput);
+}
+
+} // namespace
 
 void DoAudioDeviceInfo(arch::TrapFrame* frame)
 {
@@ -26,7 +44,13 @@ void DoAudioDeviceInfo(arch::TrapFrame* frame)
         if (::duetos::drivers::audio::AudioController(i).kind == ::duetos::drivers::audio::AudioKind::Hda)
             ++hda_count;
     }
-    const bool cap_active = ab::CaptureIsActive();
+    // Capture presence, format and position (ops 4..7, 9) are reported only
+    // to callers that may record (CallerMayCapture). A capless caller sees
+    // the same "no capture device" shape it gets from SYS_AUDIO_READ, so a
+    // well-behaved app (winmm waveInOpen, WASAPI capture) never starts a
+    // read loop it will be refused on.
+    const bool may_capture = CallerMayCapture();
+    const bool cap_active = may_capture && ab::CaptureIsActive();
     switch (frame->rdi)
     {
     case 0:
@@ -57,7 +81,7 @@ void DoAudioDeviceInfo(arch::TrapFrame* frame)
         frame->rax = static_cast<u64>(ab::StreamPos());
         return;
     case 9:
-        frame->rax = static_cast<u64>(ab::CaptureStreamPos());
+        frame->rax = may_capture ? static_cast<u64>(ab::CaptureStreamPos()) : 0ULL;
         return;
     default:
         frame->rax = 0;
@@ -117,9 +141,24 @@ void DoAudioWrite(arch::TrapFrame* frame)
     frame->rax = frames_accepted; // frames accepted
 }
 
+// SYS_AUDIO_READ is a Dynamic syscall (no generated gate row), so this
+// handler is the policy point: capture requires kCapInput (CallerMayCapture),
+// checked before CaptureStart so a capless caller never switches the
+// microphone on or reads the capture ring. The refusal returns 0
+// frames, the same "no capture device" shape SYS_AUDIO_DEVICE_INFO ops 4..7
+// report to that caller. It is deliberately NOT counted with
+// RecordSandboxDenial (and the row is not a static SyscallGate row, which
+// would count every call): capture APIs poll, so a per-call count would let
+// the 100-denial threshold kill an ordinary capless app within seconds.
 void DoAudioRead(arch::TrapFrame* frame)
 {
     namespace ab = ::duetos::subsystems::audio;
+    if (!CallerMayCapture())
+    {
+        KLOG_ONCE_WARN("syscall/audio", "SYS_AUDIO_READ refused: caller lacks kCapInput (reported as no device)");
+        frame->rax = 0;
+        return;
+    }
     const auto user_dst = reinterpret_cast<void*>(frame->rdi);
     u64 len = frame->rsi;
     if (user_dst == nullptr || len < ab::kBytesPerFrame || !ab::CaptureIsActive())
@@ -132,6 +171,10 @@ void DoAudioRead(arch::TrapFrame* frame)
         len = cap;
     len -= len % ab::kBytesPerFrame; // whole frames only
 
+    // Capture is read through this process's own cursor; the cursor (and,
+    // with the last recorder, the microphone) is released at process exit
+    // (ReleaseProducersForOwner -> ReleaseCaptureReaderForOwner).
+    const u64 owner_pid = CurrentProcess()->pid;
     (void)ab::CaptureStart();
 
     alignas(2) unsigned char bounce[2048];
@@ -144,7 +187,7 @@ void DoAudioRead(arch::TrapFrame* frame)
         if (step > sizeof(bounce))
             step = sizeof(bounce);
         const u32 want_frames = static_cast<u32>(step / ab::kBytesPerFrame);
-        const u32 got_frames = ab::ReadCapturePcmS16Stereo(reinterpret_cast<i16*>(bounce), want_frames);
+        const u32 got_frames = ab::ReadCapturePcmS16Stereo(owner_pid, reinterpret_cast<i16*>(bounce), want_frames);
         if (got_frames == 0)
             break;
         const u64 got_bytes = static_cast<u64>(got_frames) * ab::kBytesPerFrame;

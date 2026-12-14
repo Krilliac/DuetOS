@@ -416,6 +416,10 @@ __declspec(dllexport) NTSTATUS ZwAdjustPrivilegesToken(HANDLE TokenHandle, BOOL 
                                    ReturnLength);
 }
 
+/* NtFlushKey — the kernel saves REGISTRY.HIV on every key/value
+ * mutation; the flush op validates the handle (open key or predefined
+ * root), retries a save that failed, and returns
+ * STATUS_REGISTRY_IO_FAILED when the disk copy still does not match. */
 __declspec(dllexport) NTSTATUS NtFlushKey(HANDLE KeyHandle)
 {
     long long status;

@@ -487,9 +487,12 @@ void TelemetrySelfTest()
     }
 
     // --- graphics / board ---
+    // No ordering check between frames_presented and frames_composed: a
+    // present is not always a compose. syscall_vk OpPresent and
+    // VkQueuePresentKHR call FramebufferPresent with no compose pass, so
+    // presents can lead composes; the old `presented <= composed +
+    // presented` check was a tautology that could never fail (U35).
     const TelemetryGraphics gfx = TelemetryGraphicsSample();
-    // Every present is a compose, so presents can never lead composes.
-    ok = ok && (gfx.frames_presented <= gfx.frames_composed + gfx.frames_presented);
     const TelemetryBoard board = TelemetryBoardSample();
     ok = ok && (board.chassis_name != nullptr);
     ok = ok && (board.bios_vendor != nullptr);

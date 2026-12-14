@@ -1048,9 +1048,10 @@ ServiceDirectoryStatus ServiceDirectoryPublishRegistration(ServiceDirectory* dir
 }
 
 ServiceDirectoryStatus ServiceDirectoryCommitJointReady(ServiceDirectory* directory, ServiceKey service,
-                                                        ServiceInstanceToken owner, bool* lifecycle_ready)
+                                                        ServiceInstanceToken owner,
+                                                        ServiceReadinessState* lifecycle_readiness)
 {
-    if (!ServiceKeyIsValid(service) || !ServiceInstanceTokenIsValid(owner) || lifecycle_ready == nullptr)
+    if (!ServiceKeyIsValid(service) || !ServiceInstanceTokenIsValid(owner) || lifecycle_readiness == nullptr)
         return ServiceDirectoryStatus::InvalidArgument;
     const ServiceDirectoryStatus ready = ReadyStatus(directory);
     if (ready != ServiceDirectoryStatus::Ok)
@@ -1073,7 +1074,7 @@ ServiceDirectoryStatus ServiceDirectoryCommitJointReady(ServiceDirectory* direct
     // higher-ranked broker lock and this directory lock are held. These are the
     // only writes, in externally visible admission order, and neither can fail.
     row->ready = true;
-    *lifecycle_ready = true;
+    *lifecycle_readiness = kServiceReadinessServing;
     return ServiceDirectoryStatus::Ok;
 }
 

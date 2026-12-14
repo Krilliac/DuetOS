@@ -54,7 +54,7 @@ const char* CompletionCodeName(u32)
 {
     return "stub";
 }
-bool DoControlIn(Runtime&, DeviceState*, u8, u8, u16, u16, u16, const char*)
+bool DoControlInActual(Runtime&, DeviceState*, u8, u8, u16, u16, u16, const char*, u16*)
 {
     return false;
 }

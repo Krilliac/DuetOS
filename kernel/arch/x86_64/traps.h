@@ -125,12 +125,18 @@ using IrqHandler = void (*)();
 /// message.
 void IrqInstall(u8 vector, IrqHandler handler);
 
-/// Allocate the next unused MSI-X vector from the pool [48, 239].
-/// Returns 0 when the pool is exhausted — caller must check. The
-/// allocator is monotonic (no reclaim in v0); real hardware fans
-/// out fewer than a hundred MSI-X lines so the pool is wide enough
-/// for the lifetime of a boot.
+/// Allocate an unused MSI/MSI-X vector from the pool [48, 239], never
+/// returning a reserved fixed vector (syscall gate 0x80, VT-d fault
+/// IRQ; policy in irq_vector_pool.h). Returns 0 when the pool is
+/// exhausted; the caller must check. Safe from any context (lock-free).
 u8 IrqAllocVector();
+
+/// Return a vector obtained from `IrqAllocVector` to the pool and clear
+/// its handler slot. Call on every failed bind and on teardown, AFTER the
+/// device can no longer signal the vector (MSI/MSI-X entry disabled or
+/// never programmed). A reserved, out-of-pool or already-free vector is
+/// logged and ignored.
+void IrqFreeVector(u8 vector);
 
 /// Deliberately trigger int3 to verify the IDT path is wired up correctly.
 /// Used only during early bring-up; remove from the boot sequence once

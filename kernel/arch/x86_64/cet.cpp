@@ -11,6 +11,7 @@
 #include "arch/x86_64/cet.h"
 
 #include "arch/x86_64/cpu.h"
+#include "arch/x86_64/kpti.h"
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
 #include "util/string.h"
@@ -123,7 +124,18 @@ void CetEnable(u64 kernel_ssp_top)
         CetProbe();
     }
 
-    const CetStatus probed = g_cet;
+    CetStatus probed = g_cet;
+    // KPTI and supervisor shadow stacks are mutually exclusive (the PL0 SSP
+    // and interrupt-SSP pages are not in the KPTI entry set). KptiInitBsp
+    // stays off when SS is already enabled; this is the other order: KPTI
+    // already live, so SS is refused. Together the exclusion holds whichever
+    // of CetEnable / PerCpuInitBsp runs first.
+    // GAP: no CET-SS under KPTI - revisit when kernel CET-SS ships.
+    if (probed.ss_supported && KptiActive())
+    {
+        SerialWrite("[cpu] cet: supervisor shadow stacks refused - KPTI is active\n");
+        probed.ss_supported = false;
+    }
 #if defined(DUETOS_KERNEL_HAS_ENDBR)
     constexpr bool kKernelHasEndbr = true;
 #else

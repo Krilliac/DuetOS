@@ -105,6 +105,11 @@ struct EvalFrame
     Env* env2;                  // Class: instance-member scope / loop: per-iteration env
     Env* env3;                  // Class: static-member scope
     const AstNode* savedTarget; // Try: I.flowTarget saved with pendingFlow
+    // JsCall: per-call arena scope (DP-13, see arena.h). `scoped` is false for
+    // frames built by CallFunction.
+    bool scoped;
+    u64 scopeMark;
+    u64 scopeSaved;
 };
 
 namespace
@@ -187,6 +192,7 @@ Result<EvalFrame*> AllocFrame(Interp& I)
         I.frameChunkCount = 0;
         I.frameArenaBase = I.arena.Base();
         I.frameArenaStamp = I.arena.Used();
+        I.arena.Pin(); // DP-13: the stack chunks outlive every call scope
     }
     const u32 chunkIdx = I.frameTop >> kFrameChunkShift;
     const u32 slotIdx = I.frameTop & (kFrameChunkSize - 1u);
@@ -198,6 +204,7 @@ Result<EvalFrame*> AllocFrame(Interp& I)
         I.frameChunks[I.frameChunkCount++] = chunk;
         I.frameArenaBase = I.arena.Base();
         I.frameArenaStamp = I.arena.Used();
+        I.arena.Pin(); // DP-13: the stack chunks outlive every call scope
     }
     EvalFrame* f = &I.frameChunks[chunkIdx][slotIdx];
     *f = EvalFrame{};
@@ -227,6 +234,7 @@ Result<void> PushArg(Interp& I, const JsValue& v)
         I.argChunkCount = 0;
         I.argArenaBase = I.arena.Base();
         I.argArenaStamp = I.arena.Used();
+        I.arena.Pin(); // DP-13: the stack chunks outlive every call scope
     }
     const u32 chunkIdx = I.argTop >> kArgChunkShift;
     const u32 slotIdx = I.argTop & (kArgChunkSize - 1u);
@@ -238,6 +246,7 @@ Result<void> PushArg(Interp& I, const JsValue& v)
         I.argChunks[I.argChunkCount++] = chunk;
         I.argArenaBase = I.arena.Base();
         I.argArenaStamp = I.arena.Used();
+        I.arena.Pin(); // DP-13: the stack chunks outlive every call scope
     }
     I.argChunks[chunkIdx][slotIdx] = v;
     I.argTop++;
@@ -276,6 +285,67 @@ Result<void> SpreadIntoArgs(Interp& I, const JsValue& v)
         JS_TRY(PushArg(I, x));
     }
     return {};
+}
+
+// Close a call's arena scope (DP-13). Releases the call's temporaries when the
+// arena proves nothing outside the scope points into them; a returned string
+// that lives in the scope is moved down so it survives. A result that is an
+// object / function / symbol living in the scope keeps the whole scope.
+JsValue EndCallScope(Interp& I, u64 mark, u64 saved, JsValue ret)
+{
+    Arena& a = I.arena;
+    switch (ret.type)
+    {
+    case JsType::Object:
+    case JsType::Function:
+    case JsType::Symbol:
+    {
+        const void* p = ret.type == JsType::Object     ? static_cast<const void*>(ret.as.obj)
+                        : ret.type == JsType::Function ? static_cast<const void*>(ret.as.fn)
+                                                       : static_cast<const void*>(ret.as.sym);
+        // InScope, not InReleasable: a Pin() taken mid-call can leave the
+        // result below the release floor while its property chunk / strings
+        // sit above it; ScopeEnd would then free them under a live result.
+        if (p && a.InScope(p, mark))
+        {
+            a.ScopeAbandon(saved);
+            return ret;
+        }
+        break;
+    }
+    case JsType::String:
+    {
+        const JsString* s = ret.as.str;
+        if (!s || (!a.InReleasable(s, mark) && !a.InReleasable(s->data, mark)))
+            break;
+        const u64 need = sizeof(JsString) + static_cast<u64>(s->len) + 1;
+        if (!a.CanRelease(mark) || a.Capacity() - a.Used() < need + 16)
+        {
+            a.ScopeAbandon(saved);
+            return ret;
+        }
+        u8* blob = static_cast<u8*>(a.Alloc(need, 16));
+        JsString* copy = reinterpret_cast<JsString*>(blob);
+        *copy = *s;
+        char* data = reinterpret_cast<char*>(blob + sizeof(JsString));
+        for (u32 i = 0; i < s->len; ++i)
+            data[i] = s->data[i];
+        data[s->len] = '\0';
+        // Invariant: CanRelease and the capacity check above guarantee
+        // ScopeEndKeeping succeeds, so `moved` is non-null (and `blob` too:
+        // Alloc had need + 16 bytes of headroom).
+        u8* moved = a.ScopeEndKeeping(mark, saved, blob, need, 16);
+        JsString* ns = reinterpret_cast<JsString*>(moved);
+        ns->data = reinterpret_cast<const char*>(moved + sizeof(JsString));
+        I.returnValue = JsValue::Undefined();
+        return JsValue::Str(ns);
+    }
+    default:
+        break;
+    }
+    if (a.ScopeEnd(mark, saved))
+        I.returnValue = JsValue::Undefined();
+    return ret;
 }
 
 // Bind a closure's parameters (rest-aware) and `this` into a fresh call
@@ -743,6 +813,7 @@ Result<JsValue> WriteMember(Interp& I, const JsValue& obj, const char* key, u32 
     // `__proto__` accessor (Object.prototype.__proto__ setter).
     if (IsNameEq(key, keyLen, "__proto__") && obj.type == JsType::Object && !ObjFindOwn(o, key, keyLen))
     {
+        I.arena.NoteMutation(o); // DP-13: [[Prototype]] link is a stored pointer
         if (val.type == JsType::Null)
         {
             o->proto = nullptr;
@@ -781,6 +852,7 @@ Result<JsValue> WriteMember(Interp& I, const JsValue& obj, const char* key, u32 
         return val;
     if (o->hostSet)
     {
+        I.arena.Poison(); // DP-13: host hook may retain JsValues in C++ state
         JS_TRY_ASSIGN(bool handled, o->hostSet(I, o, key, keyLen, val));
         if (handled)
             return val;
@@ -880,7 +952,10 @@ Result<JsValue> InvokeNativeFromArgStack(Interp& I, JsFunction* fn, const JsValu
         localArgs[i] = ArgAt(I, argBase + i);
     I.argTop = argBase;
     if (fn->nativeId == kNativeCallback && fn->nativeCall)
+    {
+        I.arena.Poison(); // DP-13: host callback may retain JsValues in C++ state
         return fn->nativeCall(I, recv, localArgs, n, fn->nativeCtx);
+    }
     return CallNative(I, fn->nativeId, recv, localArgs, n);
 }
 
@@ -1113,7 +1188,7 @@ Result<void> PushExpr(Interp& I, const AstNode* n, Env* env, bool& immediate, Js
             JS_TRY_ASSIGN(JsValue oldNum, ToNumber(I, cur));
             const JsValue one = JsValue::Int(1);
             const JsValue res = (n->op == Op::Sub) ? NumSub(oldNum, one) : NumAdd(oldNum, one);
-            if (!EnvAssign(env, n->a->str, n->a->strLen, res))
+            if (!EnvAssign(env, I.arena, n->a->str, n->a->strLen, res))
             {
                 if (!EnvDefine(I.global, I.arena, n->a->str, n->a->strLen, res))
                     return Err{ErrorCode::OutOfMemory};
@@ -1412,6 +1487,8 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 if (f.kind == FrameKind::JsCall)
                 {
                     I.depth--;
+                    if (f.scoped)
+                        I.arena.ScopeAbandon(f.scopeSaved);
                     I.flow = f.savedFlow;
                     I.frameTop--;
                     continue;
@@ -2085,7 +2162,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     }
                     res = cr.value();
                 }
-                if (!EnvAssign(env, target->str, target->strLen, res))
+                if (!EnvAssign(env, I.arena, target->str, target->strLen, res))
                 {
                     if (!EnvDefine(I.global, I.arena, target->str, target->strLen, res))
                     {
@@ -2481,6 +2558,10 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     recv = JsValue::Obj(inst);
                 }
                 const u32 argBase = f.argBase;
+                // GAP: only closure calls get an arena scope; loop iterations, top-level
+                // temporaries, SuperCall frames and CallFunction frames still accumulate
+                // until the eval ends — revisit with per-iteration scopes (DP-13).
+                const u64 scopeMark = I.arena.Mark();
                 Result<Env*> ce2 = BindCallEnv(I, fn, argc, [&](u32 k) { return ArgAt(I, argBase + k); }, recv);
                 I.argTop = f.argBase;
                 if (!ce2)
@@ -2497,6 +2578,9 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 f.env = callEnv;
                 f.flag = isConstruct;
                 f.valA = recv;
+                f.scoped = true;
+                f.scopeMark = scopeMark;
+                f.scopeSaved = I.arena.ScopeBegin();
                 f.savedFlow = I.flow;
                 I.flow = Flow::Normal;
                 f.phase = 1;
@@ -2548,6 +2632,8 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 ret = f.valA;
             I.flow = f.savedFlow;
             I.depth--;
+            if (f.scoped)
+                ret = EndCallScope(I, f.scopeMark, f.scopeSaved, ret);
             completeWith(ret);
             break;
         }
@@ -3027,7 +3113,8 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     break;
                 }
             }
-            else if (!EnvAssign(env, n->str, n->strLen, v) && !EnvDefine(I.global, I.arena, n->str, n->strLen, v))
+            else if (!EnvAssign(env, I.arena, n->str, n->strLen, v) &&
+                     !EnvDefine(I.global, I.arena, n->str, n->strLen, v))
             {
                 failWith(ErrorCode::OutOfMemory);
                 break;
@@ -3640,7 +3727,10 @@ Result<JsValue> CallFunction(Interp& I, JsFunction* fn, const JsValue* args, u32
     NativeDepthGuard nativeGuard(I);
 
     if (fn->nativeId == kNativeCallback && fn->nativeCall)
+    {
+        I.arena.Poison(); // DP-13: host callback may retain JsValues in C++ state
         return fn->nativeCall(I, thisVal, args, argc, fn->nativeCtx);
+    }
     if (fn->nativeId != 0)
         return CallNative(I, fn->nativeId, thisVal, args, argc);
     if (!fn->node)
@@ -3652,6 +3742,8 @@ Result<JsValue> CallFunction(Interp& I, JsFunction* fn, const JsValue* args, u32
         return ThrowTypeError(I, "Class constructor cannot be invoked without 'new'");
 
     const AstNode* node = fn->node;
+    // GAP: this re-entrant call path (builtin callbacks such as map/forEach) is not
+    // arena-scoped; its temporaries live until the eval ends — revisit (DP-13).
     JS_TRY_ASSIGN(Env * callEnv, BindCallEnv(I, fn, argc, [&](u32 k) { return args[k]; }, thisVal));
 
     const u32 entryBase = I.frameTop;

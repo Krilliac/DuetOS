@@ -66,11 +66,165 @@ The pieces:
    LoginLock() → blank screen, re-prompt
 ```
 
-Logging out (`logout`) tears the session down and re-prompts.
+Logging out (`logout`) tears the session down and re-prompts. Only the
+line that owns the session may do it (a COM1 or drsh line under a keyboard
+session gets `LOGOUT: DENIED (THIS CONSOLE DOES NOT OWN THE SESSION)`), and
+the logout ends only the session that check saw: `AuthLogoutIfGeneration`
+ends it in one `g_auth_lock` hold only while the session generation still
+equals the snapshot's. A login on another console that lands between the
+check and the logout survives; the line gets `LOGOUT: SESSION CHANGED SINCE
+THE CHECK; NOTHING ENDED` and the gate stays down. Deleting the logged-in
+user ends its session inside the deletion's own lock hold for the same
+reason.
+
+Desktop logouts follow the same rule with the desktop as a Local line
+(`LoginDesktopLogout`, `kernel/security/login.cpp`): Settings "Log out",
+the menu LOG OUT (action 43), the Aero Start lock entry and the locked
+gate's switch-user chord (Ctrl+Alt+S) take one `AuthCurrentSession`
+snapshot and end the session only if it was opened at the local console,
+through `AuthLogoutIfGeneration` on that snapshot's generation, then raise
+the gate in the mode the caller names. The desktop callers name the GUI
+gate: the stored gate mode is zero-initialised to TTY and stays TTY after
+an `autologin=1` boot, and a TTY gate on the desktop does not hold back
+mouse input. Switch-user re-opens in the mode of the locked gate it was
+pressed on. A COM1 or drsh session is refused: the desktop shows `log out
+refused: session was opened on COM1 or the network` (the locked gate shows
+its own status line), the refusal logs at DEBUG and nothing changes. A
+login landing after the snapshot survives the same way (`log out refused:
+session changed; nothing ended`). With no session open the gate goes up
+(GUI) and nothing is ended. `LoginLock` (quick-launch lock, menu LOCK,
+idle auto-lock) raises the gate in the mode of the display (GUI on the
+desktop, TTY on the full-screen console) for the same reason, and so
+does shell `logout` (`LoginReopenGate`).
+
+**Desktop state follows the session (E-S7).** The per-user desktop state
+(Notes document, undo ring and find query; the browser cookie jar)
+belongs to one auth session: the session-slot generation it was bound
+to. Each gate admission (`SubmitAndHandOver` -> `HandDesktopTo`, GUI and
+TTY) clears it (`CookieJarClear` + `CookieJarSave`,
+`NotesResetForLogout`) and binds it to the new session. The one
+exception is the screen lock: when the gate was raised by `LoginLock` on
+the very session that owns the state and the same account unlocks, the
+state is kept. A logout followed by a login, even by the same account,
+starts empty. Shell `su` / `login` in the desktop Terminal replace the
+Local session without the gate, so desktop use (Notes input, save and
+load; a browser navigation) calls `LoginDesktopFollowSession`, which
+clears and rebinds when the slot was written since binding. A Notes save
+after such a change is refused. A Set-Cookie from a fetch that started
+under the previous session is dropped (`OnSetCookie` compares the
+session generation). The first use after an autologin=1 boot binds
+without clearing. GAP: browser tabs, history, bookmarks and the
+clipboard still pass to the next session. The one shared cookie file
+means cookies last one session. A failed `CookieJarSave` is not
+reported.
+
+Known limit: the kernel input queues do not record where an event came
+from. The desktop's keyboard and mouse queues are fed by PS/2, USB and
+Bluetooth HID, the hypervisor's virtio-input and the drsh desktop
+channel's key and mouse injection, so "desktop input is local" holds only
+while no drsh desktop client is connected.
+
+Two paths keep a plain `AuthLogout` on purpose. The secure attention
+sequence **Ctrl+Alt+K** ends any session, COM1 and drsh included, so a
+person at the keyboard can reclaim an unlocked desktop. It is read from
+the same keyboard queue (so the drsh desktop channel and virtio-input can
+send it too; COM1 text and virtio-console cannot form the chord), and it
+is not reached while the gate is up: keys go to the gate first. With a
+COM1 or drsh session open and the gate locked to that user, a person at
+the keyboard cannot reclaim the console (Ctrl+Alt+S is refused for a
+non-local session) without that user's password or a reboot. The broker
+boot self-test ends the synthetic admin session it opened itself inside
+the boot self-test window, before any login surface exists. Host test:
+`tests/host/test_auth_gui_logout_gl.cpp`; contract:
+`tools/test/test-auth-channel-binding-contract.py`.
+
+### Skipping the gate: `autologin=1`
+
+`autologin=1` on the kernel cmdline skips `LoginStart`
+(`BootBringupDesktop`, `kernel/core/boot_bringup.cpp`): the desktop or
+shell comes up with no session open, so `AuthIsAdmin()`-gated actions
+stay refused, but nothing holds back input. It exists for unattended
+harness boots (smoke profiles, screenshot and fuzz runs). The ISO's
+default GRUB entry (`boot/grub/grub.cfg`, entry 9, the Duet desktop) has
+no `autologin=1`, so a timed-out menu lands on the login gate; until
+2026-12 the default was entry 11, the autologin Duet desktop. Harnesses
+select an autologin boot explicitly: run.sh sidecars
+(`DUETOS_SMOKE_PROFILE`, `DUETOS_EXTRA_CMDLINE`, `DUETOS_AUTOLOGIN=1`),
+screenshot-theme.sh's own `set default=`, and screenshot.sh's
+`DUETOS_GRUB_ENTRY`. Contract:
+`tools/test/test-grub-default-entry-contract.py`.
+
+Known limit: the kernel honours `autologin=1` in every build flavour, and
+the menu still lists the autologin entries (GRUB has no password, so the
+cmdline is editable anyway). Restricting it to lab builds needs a build
+policy decision: release-flavour CI smoke and `wsl-gui-fuzz.sh` boot
+release kernels with `autologin=1`.
 
 Switching users (`su <name>`) requires the target account's password
 and replaces the current session. The grace cache (below) is dropped
 on `su` — elevations belong to the previous session.
+
+## First-boot credentials
+
+There is **no well-known default credential** (deep-pass A-S3,
+2026-12-12). The old `admin / admin` seed and the passwordless `guest`
+are gone:
+
+- **admin** — on a fresh store `AuthInit` installs a random 16-character
+  one-time password (32-symbol alphabet, about 80 bits), seals it into
+  the store, and prints it to COM1 only (never klog, never the
+  framebuffer console grid that the Terminal app later renders):
+
+  ```
+  [auth] first-boot admin one-time password: <16 chars>
+  ```
+
+  The TTY banner and the GUI login caption show `FIRST BOOT: admin /
+  <password>` until it is changed. **It cannot open a session:**
+  `AuthLogin` refuses it while `AuthPasswordChangeRequired("admin")` is
+  true. The login gate (TTY and GUI) verifies it, then asks for a new
+  password (8+ characters, different from the one-time one), calls
+  `AuthChangePassword`, and only then logs in. The shell form is
+  `login admin <one-time> <new>`. The change retires and wipes the
+  one-time password, and the TTY gate clears the console grid and its
+  scrollback once the session opens.
+  If the kernel RNG has no hardware backing (no RDRAND/RDSEED), the
+  password is drawn anyway (no other entropy source exists at that
+  point), a `[W]` line says so, and the login screen marks it
+  `WEAK RNG`. The forced change replaces it at first login.
+- **guest** — still exists (RBAC binds it to the `guest` role), but is
+  seeded with a random 48-character password nobody is told, so it is
+  disabled. `guest` with an empty password is refused.
+- **Boot self-test window** — debug builds (`DUETOS_BOOT_SELFTESTS`) seed
+  admin with `kAuthBootSelfTestPassword` so the boot self-tests
+  (`AuthSelfTest`, `BrokerSelfTest`, `AuthBruteForceProbe`) can log in.
+  Boot bringup calls `AuthEndBootSelfTestWindow()` right after
+  `BrokerSelfTest`, before the autologin branch, kbd-reader, network,
+  pentest/fuzz harnesses or any login surface start. It replaces admin's
+  password unconditionally, marks the window closed in the same critical
+  section that installs the new record, and ends any session opened
+  inside the window. While the KDF runs, `AuthLogin` refuses everything,
+  and a login that verified against the window credential is refused
+  once the window has closed. `LoginStart` and `IdleLockTaskStart` call
+  it again as no-op backstops. A restored store that still verifies
+  against the self-test credential is rotated outside the window. Inside
+  the window, a restored store holding an operator password closes the
+  window, and the self-tests print `SKIP` instead of failing. Release
+  builds never install the credential. Pinned by
+  `tests/host/test_w2g_auth_window.cpp`.
+- **Restored stores** — a passwordless `guest` from an older build is given
+  a random password on adoption (disabled), with a `[W]` line.
+- **Tooling** — host harnesses (`tools/security/attack_from_gui.py`,
+  `tools/test/live-os-ux-and-security-suite.py --run-purple`) read the
+  `[auth] first-boot admin one-time password:` line from the serial log.
+  Both complete the forced change with a fresh random password. In-kernel
+  probes never use a literal password: `pentest=gui` uses
+  `AuthFirstBootAdminPassword` and completes the forced change,
+  `guifuzz` re-logs in as its own random-password non-admin account, and
+  the brute-force probe and broker self-test use
+  `AuthSelfTestAdminPassword` (they skip when it is unknown). The GUI
+  pentest asserts that `guest` with an empty password is refused and that
+  its non-admin probes run in a real non-admin session.
 
 ## Input-path gate invariant
 
@@ -138,7 +292,191 @@ Per-entry fields:
 - Role bundle name (resolved through `rbac.h`)
 - Fail counter + lockout timestamp
 - Last-success timestamp
-- Per-account flags (must-change-password-on-login, disabled)
+- Per-account flags (record byte +34): `MustChange` (the account holds a
+  one-time password) and `WeakSecret` (that password was drawn without
+  hardware entropy). Unknown flag bits fail the import closed.
+
+A `MustChange` password never opens a session and never passes
+`AuthVerify` (broker prompts, login). It verifies only through
+`AuthVerifyOneTimePassword`, which the forced-change paths use (the TTY
+and GUI gates, shell `login <user> <old> <new>`); any password change
+clears the flag. When `AuthInit` restores a store whose admin is still
+flagged, the sealed one-time password (shown only on an earlier boot) is
+retired and a fresh one is issued, announced on COM1 and shown at the
+local gate, so a COM1 capture from that earlier boot is worthless.
+
+The account snapshot is format v2 (the flags byte). A v1 store has no
+"changed since install" marker, so loading one flags every admin with a
+password `MustChange`: `admin` gets a fresh one-time password, other
+admins change theirs once at the next login. A store that exists but
+cannot be read (empty, a directory, oversized, a short read, wrong key,
+tampered, unknown flag bits, a newer format) is kept byte for byte,
+never reset; only a store that is definitely absent gets fresh defaults: that boot runs on RAM-only default
+accounts with a fresh one-time password, logs `auth store unreadable;
+changes will not be saved`, shows it at the login gate and in `users`,
+and saves nothing until an admin runs `unlock --auth-store <password>`,
+which overwrites the bad store with the current accounts (persistence
+resumes only once that write succeeded; it publishes a
+`PersistenceModeChanged` event). Because that destroys the kept store,
+`AuthReplaceUnreadableStore` checks the request in the same auth-lock block
+as the admin-session check:
+
+- A session opened from or for a remote shell (drsh) is refused.
+- So is any request that comes from one.
+- The request's console must match the session's console exactly
+  (`AuthChannel` Local / Serial / Remote). This is the
+  `GuardPromptAcceptsChannel` rule: a COM1 line can never act for a local
+  admin, nor the reverse.
+
+The session's admin must then re-enter the password, and a wrong one counts
+toward lockout. Under the persist mutex, the same locked step that commits
+to the write re-checks that the session is unchanged, and that one
+`g_auth_lock` hold also takes the account-table snapshot that is written,
+so no account change slips in between the authority check and the export.
+
+Each session records the console it was opened on, set at the point of
+login:
+
+- The COM1 login gate marks the session Serial.
+- Shell `login` / `su` pass the channel of the line they were typed on to
+  `AuthLoginOn`.
+- The `serial-input` pump binds its task as Serial around every line it
+  submits, and drsh binds its session task as Remote
+  (`AuthTaskChannelBind`). A feeder that cannot bind refuses the line.
+- The keyboard and COM1 share one line buffer. Every COM1 edit (character,
+  backspace, tab, history recall) is bracketed by `ShellSerialEditScope`.
+  The line is marked before the edit and again after it, and the edit is
+  counted while it runs. `ShellSubmit` snapshots and resets the buffer
+  before it reads the origin, so the mark cannot be missed. It runs a
+  marked line bound as Serial even when a local Enter submits it: a mixed
+  line takes the lower trust. The mark is parked with its console session
+  on a session switch and cleared when the line is submitted or discarded
+  (Ctrl+C).
+- History entries keep their origin (`g_history_serial`, one bit per
+  slot, parked per session). Recalling a COM1-typed entry with the arrows,
+  `!!` or `!N` runs it as Serial again. That holds in `ShellSubmit` and for
+  a recall nested in `Dispatch`.
+- An unbound, unmarked line (keyboard, desktop) is Local. The shell reads
+  only the binding (`tools/test/test-auth-channel-binding-contract.py`).
+- A binding sits on the bound task's abandonable-ownership ledger
+  (`sched.h` `AbandonableOwnershipNode`), so a task killed mid-line has
+  its slot of the 16 released by the reaper. Only a task can bind itself.
+  Claim plus ledger registration, and untrack plus free, each run under a
+  `ScopedTaskCancellationDeferral`, so a slot is never claimed while off
+  the ledger.
+
+### Admin authority is per line
+
+There is one session slot, but admin authority belongs to the line a
+command was typed on, not to "whoever is logged in somewhere". Every
+admin-only shell gate (`RequireAdmin`, the admin bypass of `RequireCap`,
+`useradd` / `userdel` / `unlock` / `passwd --force`, `checkpoint` /
+`livepatch`, mutating `pkg` / `rdp`) asks `ShellLineIsAdmin`:
+
+- `AuthCurrentSession()` returns role, console and a session generation
+  from one `g_auth_lock` hold, so a logout / login racing the gate cannot
+  pair one session's role with another session's console.
+- `AuthSnapshotAdminOnLine(snapshot, line)` passes only for an active
+  Admin session whose console equals the line's channel (its task
+  binding, above).
+- So a COM1 line never acts for a keyboard admin and a keyboard line never
+  acts for a COM1 admin. A drsh line passes only for a session opened by
+  `login` on drsh itself: the password was re-entered over the
+  authenticated drsh channel, so that session is Remote and its own drsh
+  lines are admin. A keyboard or COM1 admin session never makes a drsh
+  line admin.
+- The disk installer's grant check (`CallerMaySpendInstallGrant`) uses the
+  same snapshot and also refuses every Remote session, as does destroying
+  the kept auth store.
+
+The same rule covers the other places that act on admin authority:
+
+- **Shell elevation leases.** `elevate` acts on the session's own
+  authority (it may prompt for the session user's password), so it serves
+  only the line that owns the session: one snapshot, then
+  `AuthSnapshotOwnedByLine(snapshot, line)` (an active session opened on
+  this line's console). A COM1 or drsh line typed while a keyboard session
+  is open gets `ELEVATE: DENIED (THIS CONSOLE DOES NOT OWN THE SESSION)`
+  for every argument, `off` included, and touches nothing: no prompt on
+  the owner's keyboard, no lease dropped. A drsh session's own line is
+  refused too, because the broker's prompt reads only the local keyboard;
+  `elevate off` still works there. On the owning line the cap or role is
+  parsed first, then the one-at-a-time slot is taken, then the lease is
+  claimed: `elevate` grants to one shell pseudo-process shared by every
+  console, so the lease is stamped with the line's channel and the
+  generation captured in that snapshot, and held leases stamped for another
+  line or an older session state are dropped first (the broker cannot hand
+  them over without a password). `RequireCap` honours a lease only for that
+  line in that session state (`ShellElevationOwnedByLine`). The generation
+  is checked again when the broker returns; if the session changed during
+  the prompt the elevation is dropped. A logout, a new login, the COM1
+  re-mark or a role change retires the lease even where no shell-side clear
+  runs (GUI logout, `AuthSetRole`). The broker prompt names the console
+  that asked (`FROM: COM1 SERIAL CONSOLE` or `LOCAL KEYBOARD`), so whoever
+  answers at the keyboard knows which console the lease is for. The
+  `RequireCap` denial hint ("run `elevate ...`") is shown only on a line
+  `elevate` would serve.
+- **Desktop gates.** The debugger app and its launchers, Task Manager's
+  End task, Device Manager eject and rescan, and the Control Center guard
+  toggle are driven by the local keyboard and mouse, so they require a
+  Local admin session (`AuthLocalConsoleIsAdmin`). A COM1 or drsh admin
+  session gives nobody admin rights at the local desktop.
+  `tools/test/test-auth-channel-binding-contract.py` ties each Device
+  Manager gate to its toolbar entry point (RSCN, EJECT).
+- **Guard prompt.** It reads one snapshot. It answers only on the session's
+  own console (PS/2 for Local, COM1 for Serial), shows no prompt for a drsh
+  session (default-deny: the prompt cannot read the network), and at
+  decision time requires an unchanged session generation.
+
+`AuthIsAdmin()` (the role on whichever console) remains only for display
+and the GUI pentest's precondition banners; there is no separate session
+channel getter to pair with it.
+
+The generation changes on every write to the session slot (login,
+logout, a forced end, the COM1 gate re-marking the console, a live role
+change), so two snapshots with equal generations describe the same
+session in the same state. Pinned by `tests/host/test_auth_snapshot_as.cpp`
+(the real `auth.cpp`, the real gate and lease-owner bodies, and the real
+`CmdElevate` + `RequireCap` against a recording broker stand-in) and
+`tools/test/test-auth-channel-binding-contract.py`.
+
+Known limit: text a COM1 line leaves behind for a keyboard admin to run
+later (an alias body, a script file) has no origin, so it runs with the
+keyboard line's authority when the keyboard admin runs it. Recalled
+history is different: a COM1-typed entry recalled with the arrows, `!!` or
+`!N` runs as Serial again (above). For aliases and scripts, the local
+admin choosing to run the text is the authorisation.
+
+`AuthChangePassword` enforces its own rules for every caller: the new
+password must differ from the old one, and a wrong old password counts
+toward the lockout (a locked account refuses even the right one).
+
+Shell commands that take a password or key echo it as `*`
+(`kernel/shell/shell_secret_line.h`, table `kShellSecretVerbs`, checked
+against the dispatcher's command list by the shell self-test):
+`login <user> <pw> [<new>]`, `su <user> <pw>`, `passwd <old> <new>` and
+`passwd <user> <new> --force` (everything after `passwd` is masked, since
+the form is not known while typing), `useradd <name> <pw> [role]`,
+`drshd passwd <key>`, `wifi connect <ssid> [psk]`,
+`bt passkey <handle> <n>`. The verb is matched
+as any word of the line, so pipe stages, `time` / `repeat` / `watch` /
+`script` wrappers and aliases that expand to a secret verb are masked
+too, and such lines never enter history. The check runs on the line as it
+will expand: a `$NAME` word counts as its env value and an alias
+expansion is searched again for the aliases and `$NAME`s it names, a few
+levels deep within a lookup budget (an exhausted budget masks), so
+`set X login` + `time $X alice pw` or `alias t=time a` + `alias a=login`
+are masked and kept out of history like the literal line
+(`ShellSecretLookup`, `kernel/shell/shell_state.cpp`). Every redraw of the
+line being edited (log-line redraw, tab completion, history Up / Down)
+and every whole-line echo (`!` recall, the `assert` verdict, script
+header errors) goes through the same mask (`ShellWriteMaskedLine`). The
+crash-trace ring records a command as the hash of its name (0 for a word
+that is no command, such as a password typed at the prompt) plus argc,
+never any argument. The local line editor's buffer (`g_input`) is wiped
+after every command, and the drsh remote shell wipes its line, frame and
+captured-output buffers after each line and on every exit from the
+session (`drsh_shell.cpp`).
 
 The persistence envelope's key is derived via Argon2id from a
 device-bound secret — see the Persistence page for the KEK derivation
@@ -263,7 +601,8 @@ A failure fires `kBootSelftestFail`.
 
 - **Single-tier model.** No `sudo`-without-su; broker is the elevation
   primitive.
-- **No guest account / no fast-user-switching.** v0.
+- **Guest is disabled / no fast-user-switching.** The `guest` row exists
+  with an unknown random password; there is no anonymous login. v0.
 - **No PAM-style plugin chain.** Auth is hard-coded to local password.
 - **No 2FA.** TOTP / WebAuthn / FIDO2 — Roadmap.
 - **No Kerberos / domain login.** Local accounts only.
@@ -271,6 +610,9 @@ A failure fires `kBootSelftestFail`.
   granularity not modelled.
 - **Lockout duration is fixed.** Adaptive (exponential) backoff is a
   Roadmap entry.
+- **`autologin=1` is honoured in every build.** The default GRUB entry
+  requires login, but picking an autologin entry or editing the cmdline
+  skips the gate on release kernels too (see "Skipping the gate" above).
 
 ## Related Pages
 

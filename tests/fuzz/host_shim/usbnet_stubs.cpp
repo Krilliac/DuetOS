@@ -79,9 +79,21 @@ void* PhysToVirt(PhysAddr phys)
 namespace duetos::net
 {
 void NetStackInjectRx(u32, const void*, u64) {}
-bool NetStackBindInterface(u32, MacAddress, Ipv4Address, NetTxFn)
+void NetStackInjectRx(NetInterfaceBinding, const void*, u64) {}
+bool InterfaceIsBound(u32)
 {
+    return false;
+}
+bool NetStackBindInterfaceOwned(u32 iface_index, MacAddress, Ipv4Address, NetTxContextFn, void*,
+                                NetInterfaceBinding* out_binding)
+{
+    if (out_binding != nullptr)
+        *out_binding = NetInterfaceBinding{iface_index, 1};
     return true;
+}
+NetInterfaceUnbindResult NetStackUnbindInterface(NetInterfaceBinding, u64)
+{
+    return NetInterfaceUnbindResult::Unbound;
 }
 bool DhcpStart(u32)
 {
@@ -100,12 +112,24 @@ TaskCreateResult SchedCreate(TaskEntry, void*, const char*, TaskPriority)
     return TaskCreateResult{false, 0};
 }
 void SchedSleepTicks(u64) {}
+// The TX path (reachable only through the bound TxTrampoline, which the
+// harness never calls) serialises on a sleeping mutex.
+void MutexLock(Mutex*) {}
+void MutexUnlock(Mutex*) {}
 } // namespace duetos::sched
 
 // --- xhci: serve the fuzz input as the device's control responses -
 namespace duetos::drivers::usb::xhci
 {
-bool XhciControlIn(u8, u8 /*bmRequestType*/, u8 /*bRequest*/, u16 /*wValue*/, u16 /*wIndex*/, void* buf, u16 len)
+// BringUp binds to the slot's device token before it parses anything;
+// every enumerated slot names one live device on the harness, so the
+// token must be non-zero or the parsers under test would never run.
+u64 XhciDeviceToken(u8 slot_id)
+{
+    return slot_id != 0 ? XhciMakeDeviceToken(0, 1) : 0;
+}
+bool XhciControlInActual(u8, u8 /*bmRequestType*/, u8 /*bRequest*/, u16 /*wValue*/, u16 /*wIndex*/, void* buf, u16 len,
+                         u16* out_actual)
 {
     auto* out = static_cast<u8*>(buf);
     u32 n = (g_cursor < g_in_len) ? (g_in_len - g_cursor) : 0;
@@ -114,9 +138,15 @@ bool XhciControlIn(u8, u8 /*bmRequestType*/, u8 /*bRequest*/, u16 /*wValue*/, u1
     for (u32 i = 0; i < n; ++i)
         out[i] = g_in[g_cursor + i];
     for (u32 i = n; i < len; ++i)
-        out[i] = 0; // short device reply -> zero-pad (a valid fuzz case)
+        out[i] = 0; // short device reply -> zero-pad, as the real xHCI path does
     g_cursor += n;
+    if (out_actual != nullptr)
+        *out_actual = static_cast<u16>(n); // a short reply reports its real length
     return true;
+}
+bool XhciControlIn(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, void* buf, u16 len)
+{
+    return XhciControlInActual(slot_id, bmRequestType, bRequest, wValue, wIndex, buf, len, nullptr);
 }
 bool XhciControlOut(u8, u8, u8, u16, u16, const void*, u16)
 {

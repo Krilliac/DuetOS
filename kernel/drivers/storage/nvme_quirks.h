@@ -20,14 +20,15 @@ inline constexpr u32 kMaxNvmeControllers = 4u;
 // --- FL-04 Timeout Budget & Post-Deadline Recheck Helpers --------------------
 
 inline constexpr u64 kNvmeTimeoutCushionMs = 500u;
-inline constexpr u64 kNvmeEmulatorMinTimeoutMs = 15000u;
+inline constexpr u64 kNvmeEmulatorMinTimeoutMs = 30000u;
 
 /// Compute the wall-clock command / CSTS.RDY timeout budget in milliseconds.
 /// On bare metal (`is_emulator == false`), honors silicon `CAP.TO * 500 ms`
 /// plus a 500 ms tick-boundary cushion (`cap_to_ms + 500`, saturating).
 /// Under an emulator / hypervisor (`is_emulator == true`, e.g. QEMU TCG under
 /// heavy host scheduling jitter), raises the floor to `kNvmeEmulatorMinTimeoutMs`
-/// (15000 ms) while preserving any larger `CAP.TO + 500` budget.
+/// (30000 ms, Linux's default NVMe I/O timeout; a host-side Flush stall of
+/// 20-23 s was measured under load) while preserving any larger `CAP.TO + 500` budget.
 constexpr u64 NvmeEvaluateTimeoutBudget(u64 cap_to_ms, bool is_emulator)
 {
     const u64 base_ms = (cap_to_ms > (~0ULL - kNvmeTimeoutCushionMs)) ? ~0ULL : (cap_to_ms + kNvmeTimeoutCushionMs);

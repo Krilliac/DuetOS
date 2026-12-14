@@ -5,9 +5,13 @@
 #include "drivers/iommu/ivrs.h"
 #include "drivers/iommu/vtd.h"
 #include "drivers/iommu/vtd_paging.h"
+#include "mm/dma.h"
 #if !defined(DUETOS_HOST_TEST)
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "debug/probes.h"
+#include "drivers/pci/pci.h"
+#include "log/klog.h"
 #include "sync/spinlock.h"
 #else
 #include <atomic>
@@ -48,12 +52,27 @@ constinit VtdIntrRemapTable* g_vtd_ir_table = nullptr;
 constinit AmdViIntrRemapTable* g_amd_ir_tables[kMaxAttachedAmdIrTables]{};
 constinit bool g_ir_requested = false;
 constinit bool g_ir_active = false;
+// True only after IommuEnableAtBoot's vendor enable path returned Ok,
+// i.e. DMA translation is verified on. Eligibility (policy + build flag
+// + firmware tables) is IommuEnableEffective; this is the outcome. Read
+// and written under g_ir_lock.
+constinit bool g_translation_active = false;
+// Set once by IommuEnableAtBoot when policy is Strict but the default domain
+// is not unity-only (it still identity-maps RAM): per-device domains would
+// then isolate nothing for any device left on the default domain, so the
+// boot is reported and run as non-strict. Written before drivers probe, read
+// with acquire by IommuStrictIsolationActive.
+constinit bool g_strict_default_domain_unsafe = false;
 
 #if defined(DUETOS_HOST_TEST)
 std::mutex g_unity_lock;
 std::mutex g_domain_registry_lock;
 std::mutex g_host_backend_lock;
 std::mutex g_ir_lock;
+// Host stand-in for the vendor ProgramAndEnable outcome, so a test can
+// drive IommuEnableAtBoot through a failing or succeeding enable.
+bool g_host_enable_ok = false;
+bool g_host_enable_set = false;
 std::atomic<u64> g_host_backend_destroy_calls{0ULL};
 bool g_host_ir_wait_hw_ready = false;
 
@@ -78,11 +97,13 @@ struct HostAmdBackend
     UnityRange extra_unity[kMaxMergeUnityInputs]{};
     u32 extra_unity_count = 0u;
     AmdViIommuInfo* flush_iommu = nullptr;
+    AmdViDidAllocator did_alloc{};
 };
 
 IommuVendor g_host_vendor_override = IommuVendor::None;
 HostVtdBackend g_host_vtd{};
 HostAmdBackend g_host_amd{};
+void ResetFaultStateForHostTest(); // defined with the fault ring below
 #else
 constinit sync::SpinLock g_unity_lock{};
 constinit sync::SpinLock g_domain_registry_lock{};
@@ -314,6 +335,16 @@ void SerialWriteDec(u32 v)
     arch::SerialWrite(buf);
 }
 #endif
+
+void SetTranslationActive(bool active)
+{
+#if defined(DUETOS_HOST_TEST)
+    std::lock_guard<std::mutex> guard(g_ir_lock);
+#else
+    sync::SpinLockGuard guard(g_ir_lock);
+#endif
+    g_translation_active = active;
+}
 
 } // namespace
 
@@ -584,6 +615,28 @@ bool IommuRequireEffective()
 #endif
 }
 
+::duetos::core::Result<void> IommuApplyStrictDefaultDomainVerdict(bool unity_only, bool require)
+{
+    if (unity_only)
+        return {};
+    // Unclaimed devices would keep the full identity map while the boot read
+    // as Strict: refuse strict isolation instead (IommuDmaOps then returns
+    // nullptr and mm/dma stays bookkeeping, as in passthrough).
+    __atomic_store_n(&g_strict_default_domain_unsafe, true, __ATOMIC_RELEASE);
+#if !defined(DUETOS_HOST_TEST)
+    arch::SerialWrite("[iommu] strict: default domain NOT unity-only (paging state mismatch) -- "
+                      "strict isolation REFUSED, devices stay on the default domain (non-strict)\n");
+    KLOG_WARN("iommu", "strict policy refused: default domain is not unity-only");
+#endif
+    if (require)
+    {
+        // DUETOS_IOMMU_REQUIRE promises a boot that never runs without the
+        // protection it asked for: a refused Strict is a failed enable.
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    }
+    return {};
+}
+
 ::duetos::core::Result<void> IommuEnableAtBoot()
 {
     const IommuPolicyMode policy = IommuGetPolicyMode();
@@ -627,6 +680,38 @@ bool IommuRequireEffective()
 
     if (!enable_r.has_value())
         return enable_r;
+    SetTranslationActive(true);
+    IommuInstallFaultSinks();
+
+    if (policy == IommuPolicyMode::Strict)
+    {
+        bool unity_only = true;
+        if (v == IommuVendor::Intel || v == IommuVendor::Both)
+        {
+            auto st = vtd_paging::VtdPagingGet();
+            unity_only = unity_only && st.has_value() && st.value().default_unity_only;
+        }
+        if (v == IommuVendor::Amd || v == IommuVendor::Both)
+        {
+            auto st = AmdViPagingGet();
+            unity_only = unity_only && st.has_value() && st.value().default_unity_only;
+        }
+        auto verdict = IommuApplyStrictDefaultDomainVerdict(unity_only, IommuRequireEffective());
+        if (!verdict.has_value())
+            return verdict;
+        if (unity_only)
+        {
+            arch::SerialWrite("[iommu] strict: default domain unity-only\n");
+            // Assign first, then print the summary: the assignment prints one
+            // `[iommu] legacy-identity bdf=` line per device, and printing the
+            // summary prefix first glued the first device line onto it, hiding
+            // that device from iommu-smoke.sh's line-anchored class gate.
+            const u32 legacy_devices = IommuAssignLegacyIdentityDevices();
+            arch::SerialWrite("[iommu] legacy-identity devices=");
+            SerialWriteDec(legacy_devices);
+            arch::SerialWrite("\n");
+        }
+    }
 
     // Activate live Interrupt Remapping ONLY when explicitly opted-in via
     // `iommu=intremap` AND IOMMU translation succeeded above. Default boots
@@ -642,8 +727,30 @@ bool IommuRequireEffective()
 
     return {};
 #else
-    return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    if (IommuDetectedVendor() == IommuVendor::None)
+        return {};
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> guard(g_ir_lock);
+        if (!g_host_enable_set)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+        ok = g_host_enable_ok;
+    }
+    if (!ok)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::IoError};
+    SetTranslationActive(true);
+    return {};
 #endif
+}
+
+bool IommuTranslationActive()
+{
+#if defined(DUETOS_HOST_TEST)
+    std::lock_guard<std::mutex> guard(g_ir_lock);
+#else
+    sync::SpinLockGuard guard(g_ir_lock);
+#endif
+    return g_translation_active;
 }
 
 void IommuSetIntrRemapRequested(bool requested)
@@ -843,9 +950,11 @@ bool IommuIntrRemapActive()
 #if defined(DUETOS_HOST_TEST)
 void IommuResetForHostTest()
 {
+    VtdIoapicHookResetForHostTest();
     {
         std::lock_guard<std::mutex> guard(g_unity_lock);
         g_policy_mode = IommuPolicyMode::Strict;
+        __atomic_store_n(&g_strict_default_domain_unsafe, false, __ATOMIC_RELEASE);
         for (u32 i = 0u; i < kMaxCriticalUnityRegions; ++i)
             g_critical_unity[i] = IommuUnityRegion{};
         g_critical_unity_count = 0u;
@@ -871,13 +980,30 @@ void IommuResetForHostTest()
         g_ir_requested = false;
         g_ir_active = false;
         g_host_ir_wait_hw_ready = false;
+        g_translation_active = false;
+        g_host_enable_ok = false;
+        g_host_enable_set = false;
     }
+    ResetFaultStateForHostTest();
+}
+
+void IommuSetEnableResultForHostTest(bool ok)
+{
+    std::lock_guard<std::mutex> guard(g_ir_lock);
+    g_host_enable_ok = ok;
+    g_host_enable_set = true;
 }
 
 void IommuSetDetectedVendorForHostTest(IommuVendor vendor)
 {
     std::lock_guard<std::mutex> guard(g_host_backend_lock);
     g_host_vendor_override = vendor;
+}
+
+void IommuSetNextUnifiedDomainIdForHostTest(u16 next)
+{
+    std::lock_guard<std::mutex> guard(g_domain_registry_lock);
+    g_next_unified_domain_id = next;
 }
 
 void IommuSetIntrRemapWaitHwForHostTest(bool wait_hw_ready)
@@ -1070,7 +1196,7 @@ void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dt
             const u32 all_unity_count = CollectHostAmdUnity(all_unity, kMaxMergeUnityInputs);
             backend_r = AmdViAssignDeviceDomainWithOps(g_host_amd.ops, g_host_amd.dte_table, g_host_amd.dte_entries,
                                                        g_host_amd.domains, kAmdViMaxIsolatedDomains, pci_segment, bdf,
-                                                       all_unity, all_unity_count);
+                                                       all_unity, all_unity_count, &g_host_amd.did_alloc);
             if (backend_r.has_value() && g_host_amd.flush_iommu != nullptr)
             {
                 (void)AmdViCompletePaging(*g_host_amd.flush_iommu, bdf, backend_r.value(), 0ULL,
@@ -1267,9 +1393,14 @@ void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dt
         auto r = AmdViMapDevicePagesWithOps(g_host_amd.ops, *dom, iova, phys, page_count, read, write);
         if ((r.has_value() || r.error() == ::duetos::core::ErrorCode::OutOfMemory) && g_host_amd.flush_iommu != nullptr)
         {
-            (void)AmdViCompletePaging(*g_host_amd.flush_iommu, slot.bdf, slot.backend_domain_id, iova,
-                                      /*invalidate_devtab=*/false, /*all_pages=*/(!r.has_value() || page_count > 1u),
-                                      /*wait_hw_ready=*/false);
+            // Mirrors AmdViMapDeviceDomainPages: a failed flush after a
+            // successful page-table write is reported.
+            auto flush_r = AmdViCompletePaging(*g_host_amd.flush_iommu, slot.bdf, slot.backend_domain_id, iova,
+                                               /*invalidate_devtab=*/false,
+                                               /*all_pages=*/(!r.has_value() || page_count > 1u),
+                                               /*wait_hw_ready=*/false);
+            if (r.has_value() && !flush_r.has_value())
+                return flush_r;
         }
         return r;
 #endif
@@ -1355,9 +1486,12 @@ void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dt
         auto r = AmdViUnmapDevicePagesWithOps(g_host_amd.ops, *dom, iova, page_count);
         if (r.has_value() && g_host_amd.flush_iommu != nullptr)
         {
-            (void)AmdViCompletePaging(*g_host_amd.flush_iommu, slot.bdf, slot.backend_domain_id, iova,
-                                      /*invalidate_devtab=*/false, /*all_pages=*/(page_count > 1u),
-                                      /*wait_hw_ready=*/false);
+            // Mirrors AmdViUnmapDeviceDomainPages: until the invalidation
+            // completes the device may still reach the old pages, so a failed
+            // flush is the caller's error (it must not free them).
+            return AmdViCompletePaging(*g_host_amd.flush_iommu, slot.bdf, slot.backend_domain_id, iova,
+                                       /*invalidate_devtab=*/false, /*all_pages=*/(page_count > 1u),
+                                       /*wait_hw_ready=*/false);
         }
         return r;
 #endif
@@ -1432,7 +1566,12 @@ void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dt
                 auto flush_r =
                     VtdFlushAllIommusDomain(slot.backend_domain_id, /*inv_context=*/true, /*wait_hw_ready=*/false);
                 if (!flush_r.has_value())
-                    destroy_r = flush_r; // quarantine: hardware may still cache the detached tree
+                {
+                    // Quarantine: hardware may still cache the detached tree and
+                    // translations tagged with this DID, so neither is reused.
+                    destroy_r = flush_r;
+                    (void)vtd_paging::VtdQuarantineDomainId(*g_host_vtd.state, slot.backend_domain_id);
+                }
                 else if (detached_root != 0ULL)
                     vtd_paging::VtdFreeSlptTreeWithOps(g_host_vtd.ops, detached_root, detached_agaw);
             }
@@ -1461,12 +1600,20 @@ void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dt
                 kAmdViMaxIsolatedDomains, slot.backend_domain_id, detach_mode, &detached_devid, &detached_pml4);
             if (destroy_r.has_value())
             {
+                bool flushed = true;
                 if (g_host_amd.flush_iommu != nullptr)
                 {
-                    (void)AmdViCompletePaging(*g_host_amd.flush_iommu, detached_devid, slot.backend_domain_id, 0ULL,
-                                              /*invalidate_devtab=*/true, /*all_pages=*/true, /*wait_hw_ready=*/false);
+                    auto flush_r = AmdViCompletePaging(*g_host_amd.flush_iommu, detached_devid, slot.backend_domain_id,
+                                                       0ULL, /*invalidate_devtab=*/true, /*all_pages=*/true,
+                                                       /*wait_hw_ready=*/false);
+                    if (!flush_r.has_value())
+                    {
+                        flushed = false;
+                        destroy_r = flush_r;
+                        (void)AmdViQuarantineDomainId(g_host_amd.did_alloc, slot.backend_domain_id);
+                    }
                 }
-                if (detached_pml4 != 0ULL)
+                if (flushed && detached_pml4 != 0ULL)
                     AmdViFreeIoPtTreeWithOps(g_host_amd.ops, detached_pml4);
             }
         }
@@ -1912,6 +2059,649 @@ bool IommuDetachAmdViIntrRemapTable(u16 device_id)
     }
 
     return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+}
+
+// ---------------------------------------------------------------------------
+// VT-d IOAPIC redirection-entry remapping (queue i, DP-20). One IRTE per
+// routed (IOAPIC, pin); the source-id comes from the IOAPIC's DRHD scope.
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+struct VtdIoapicPin
+{
+    bool used;
+    u8 ioapic_id;
+    u32 pin;
+    IommuIntrRemapHandle entry;
+};
+
+// Guarded by g_vtd_ioapic_lock (taken before g_ir_lock, never after).
+constinit VtdIoapicPin g_vtd_ioapic_pins[kVtdMaxRemappedIoapicPins]{};
+#if defined(DUETOS_HOST_TEST)
+std::mutex g_vtd_ioapic_lock;
+using VtdIoapicLockGuard = std::lock_guard<std::mutex>;
+#else
+constinit sync::SpinLock g_vtd_ioapic_lock{};
+using VtdIoapicLockGuard = sync::SpinLockGuard;
+#endif
+
+IommuIntrDeliveryMode CompatRteDeliveryMode(u64 rte)
+{
+    switch ((rte >> 8) & 0x7ULL)
+    {
+    case 1ULL:
+        return IommuIntrDeliveryMode::LowestPriority;
+    case 2ULL:
+        return IommuIntrDeliveryMode::Smi;
+    case 4ULL:
+        return IommuIntrDeliveryMode::Nmi;
+    case 5ULL:
+        return IommuIntrDeliveryMode::Init;
+    case 7ULL:
+        return IommuIntrDeliveryMode::ExtInt;
+    default:
+        return IommuIntrDeliveryMode::Fixed;
+    }
+}
+
+} // namespace
+
+bool VtdIoapicRteRemapHook(u8 ioapic_id, u32 pin, u64 compat_rte, u64* out_rte)
+{
+    if (out_rte == nullptr)
+        return false;
+    u16 sid = 0u;
+    if (!DmarIoapicSourceId(ioapic_id, &sid))
+        return false; // no DRHD scope: no trustworthy source-id to verify
+
+    IommuIntrRemapRequest req{};
+    req.pci_segment = 0u;
+    req.source_id = sid;
+    req.vector = static_cast<u8>(compat_rte & 0xFFULL);
+    req.dest_apic_id = static_cast<u32>((compat_rte >> 56) & 0xFFULL);
+    req.delivery_mode = CompatRteDeliveryMode(compat_rte);
+    req.logical_dest = ((compat_rte >> 11) & 1ULL) != 0ULL;
+    req.active_low = ((compat_rte >> 13) & 1ULL) != 0ULL;
+    req.level_trigger = ((compat_rte >> 15) & 1ULL) != 0ULL;
+    req.masked = ((compat_rte >> 16) & 1ULL) != 0ULL;
+    req.is_ioapic = true;
+    req.source_qualifier = 0u; // verify all 16 bits of the source-id
+
+    VtdIoapicLockGuard guard(g_vtd_ioapic_lock);
+    VtdIoapicPin* slot = nullptr;
+    VtdIoapicPin* free_slot = nullptr;
+    for (u32 i = 0u; i < kVtdMaxRemappedIoapicPins; ++i)
+    {
+        VtdIoapicPin& p = g_vtd_ioapic_pins[i];
+        if (p.used && p.ioapic_id == ioapic_id && p.pin == pin)
+        {
+            slot = &p;
+            break;
+        }
+        if (!p.used && free_slot == nullptr)
+            free_slot = &p;
+    }
+    if (slot == nullptr && free_slot == nullptr)
+        return false;
+
+    // IommuAllocIntrRemapEntry programs the IRTE and waits for its IEC
+    // invalidation before returning, so the entry is live before the caller
+    // writes the remappable RTE and restores the mask bit.
+    auto alloc_r = IommuAllocIntrRemapEntry(req);
+    if (!alloc_r.has_value() || alloc_r.value().vendor != IommuVendor::Intel)
+    {
+        if (alloc_r.has_value())
+            (void)IommuFreeIntrRemapEntry(alloc_r.value());
+        return false;
+    }
+    if (slot != nullptr)
+    {
+        // The pin is masked and about to point at the new IRTE; the old one
+        // is no longer referenced.
+        (void)IommuFreeIntrRemapEntry(slot->entry);
+    }
+    else
+    {
+        slot = free_slot;
+        slot->used = true;
+        slot->ioapic_id = ioapic_id;
+        slot->pin = pin;
+    }
+    slot->entry = alloc_r.value();
+    *out_rte = alloc_r.value().ioapic_rte;
+    return true;
+}
+
+bool VtdIoapicPinHandle(u8 ioapic_id, u32 pin, u16* handle_out)
+{
+    VtdIoapicLockGuard guard(g_vtd_ioapic_lock);
+    for (u32 i = 0u; i < kVtdMaxRemappedIoapicPins; ++i)
+    {
+        const VtdIoapicPin& p = g_vtd_ioapic_pins[i];
+        if (p.used && p.ioapic_id == ioapic_id && p.pin == pin)
+        {
+            if (handle_out != nullptr)
+                *handle_out = p.entry.handle;
+            return true;
+        }
+    }
+    return false;
+}
+
+#if defined(DUETOS_HOST_TEST)
+void VtdIoapicHookResetForHostTest()
+{
+    VtdIoapicLockGuard guard(g_vtd_ioapic_lock);
+    for (u32 i = 0u; i < kVtdMaxRemappedIoapicPins; ++i)
+        g_vtd_ioapic_pins[i] = VtdIoapicPin{};
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// DP-20: mm/dma seam, legacy identity for unconverted classes, fault reporting.
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+#if !defined(DUETOS_HOST_TEST)
+void SerialWriteBdf(u16 bdf)
+{
+    constexpr char kHex[] = "0123456789abcdef";
+    const u8 bus = static_cast<u8>(bdf >> 8u);
+    const u8 dev = static_cast<u8>((bdf >> 3u) & 0x1Fu);
+    const u8 func = static_cast<u8>(bdf & 0x7u);
+    char buf[8] = {kHex[bus >> 4u],
+                   kHex[bus & 0xFu],
+                   ':',
+                   kHex[dev >> 4u],
+                   kHex[dev & 0xFu],
+                   '.',
+                   static_cast<char>('0' + func),
+                   '\0'};
+    arch::SerialWrite(buf);
+}
+
+void SerialWriteHex8(u8 v)
+{
+    constexpr char kHex[] = "0123456789abcdef";
+    char buf[3] = {kHex[v >> 4u], kHex[v & 0xFu], '\0'};
+    arch::SerialWrite(buf);
+}
+#endif
+
+::duetos::core::Result<u16> DmaOpsAttach(u16 segment, u8 bus, u8 dev, u8 func, const char* tag)
+{
+    u16 domain_id = 0u;
+    // GAP: no requester-id aliasing — a device behind a PCIe-to-PCI bridge
+    // emits the bridge's id, which stays in the unity-only default domain, so
+    // its DMA is blocked rather than isolated — revisit with a bridge-alias walk.
+    auto r = IommuCreateDeviceDomain(segment, bus, dev, func, &domain_id);
+#if !defined(DUETOS_HOST_TEST)
+    const u16 bdf = EncodeBdf(bus, dev, func);
+    if (!r.has_value())
+    {
+        arch::SerialWrite("[iommu] domain create FAILED bdf=");
+        SerialWriteBdf(bdf);
+        arch::SerialWrite(" driver=");
+        arch::SerialWrite(tag != nullptr ? tag : "?");
+        arch::SerialWrite(" -- driver must not bind\n");
+        return ::duetos::core::Err{r.error()};
+    }
+    arch::SerialWrite("[iommu] domain bdf=");
+    SerialWriteBdf(bdf);
+    arch::SerialWrite(" driver=");
+    arch::SerialWrite(tag != nullptr ? tag : "?");
+    arch::SerialWrite(" id=");
+    SerialWriteDec(domain_id);
+    arch::SerialWrite("\n");
+#else
+    (void)tag;
+    if (!r.has_value())
+        return ::duetos::core::Err{r.error()};
+#endif
+    return domain_id;
+}
+
+::duetos::core::Result<void> DmaOpsMap(u16 domain, u64 phys, u64 bytes, bool write)
+{
+    // Identity IOVA: the device-visible address is the physical address.
+    return IommuMapDeviceRange(domain, phys, phys, bytes, write ? kIommuPermReadWrite : kIommuPermRead);
+}
+
+::duetos::core::Result<void> DmaOpsUnmap(u16 domain, u64 phys, u64 bytes)
+{
+    return IommuUnmapDeviceRange(domain, phys, bytes);
+}
+
+::duetos::core::Result<void> DmaOpsDetach(u16 domain)
+{
+    return IommuDestroyDeviceDomain(domain, IommuDetachMode::FailClosed);
+}
+
+constexpr ::duetos::mm::DmaIommuOps kDmaIommuOps{&DmaOpsAttach, &DmaOpsMap, &DmaOpsUnmap, &DmaOpsDetach};
+
+// ---- Fault ring --------------------------------------------------------------
+//
+// Multi-producer (fault IRQ on any CPU, the AMD drain in process context),
+// single consumer (IommuFaultPoll, process context; the heartbeat and the
+// AHCI fault probe both call it, so the consumer side is a try-lock,
+// g_fault_consumer_busy: a second caller returns 0 and the holder drains
+// everything). A producer takes a
+// ticket with one atomic add, clears the slot's sequence, writes the payload
+// and publishes sequence = ticket + 1. The consumer accepts a slot only when
+// its sequence equals ticket + 1 before AND after reading the payload; a
+// lapped slot (sequence moved past) is counted as dropped.
+
+constexpr u32 kFaultRingSlots = 64u;
+constexpr u32 kFaultLogBurst = 4u;     // per-source WARN lines before rate limiting
+constexpr u32 kFaultSourceSlots = 32u; // per-source state (last fault, count)
+// Fault lines per IommuFaultPoll call across ALL sources. Bounds the serial
+// flood from faults spread over more requester ids than the source table
+// holds (each evicted-and-recreated source would otherwise re-earn its burst).
+constexpr u32 kFaultLogPollBudget = 8u;
+
+struct FaultSlot
+{
+    u64 seq;
+    u64 addr;
+    u32 sid_seg; // (segment << 16) | sid
+    u8 vendor;
+    u8 reason;
+    u8 write;
+};
+
+struct FaultSource
+{
+    bool valid;
+    bool suppressed;
+    u64 last_use; ///< g_fault_source_clock at the last fault (LRU eviction)
+    IommuFaultInfo last;
+};
+
+constinit FaultSlot g_fault_ring[kFaultRingSlots]{};
+constinit u64 g_fault_head = 0ULL; // next ticket (producers)
+constinit u64 g_fault_tail = 0ULL; // next ticket to consume (consumer only)
+constinit u64 g_fault_drops = 0ULL;
+constinit IommuFaultTagResolver g_fault_resolver = nullptr;
+// Per-source table: written by the consumer, read by IommuLastFaultFor.
+constinit FaultSource g_fault_sources[kFaultSourceSlots]{};
+constinit u64 g_fault_source_clock = 0ULL; // bumped per consumed fault, under g_fault_lock
+constinit bool g_fault_consumer_busy = false;
+#if defined(DUETOS_HOST_TEST)
+std::mutex g_fault_lock;
+#else
+constinit sync::SpinLock g_fault_lock{};
+#endif
+
+#if defined(DUETOS_HOST_TEST)
+void ResetFaultStateForHostTest()
+{
+#if defined(DUETOS_HOST_TEST)
+    std::lock_guard<std::mutex> fault_guard_(g_fault_lock);
+#else
+    sync::SpinLockGuard fault_guard_(g_fault_lock);
+#endif
+    for (u32 i = 0u; i < kFaultRingSlots; ++i)
+        g_fault_ring[i] = FaultSlot{};
+    for (u32 i = 0u; i < kFaultSourceSlots; ++i)
+        g_fault_sources[i] = FaultSource{};
+    g_fault_source_clock = 0ULL;
+    __atomic_store_n(&g_fault_consumer_busy, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_fault_head, 0ULL, __ATOMIC_RELAXED);
+    g_fault_tail = 0ULL;
+    __atomic_store_n(&g_fault_drops, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_fault_resolver, static_cast<IommuFaultTagResolver>(nullptr), __ATOMIC_RELAXED);
+}
+#endif
+
+void VtdSinkThunk(u16 sid, u64 addr, u8 reason, bool write)
+{
+    // GAP: segment 0 only (pci::DeviceAddress carries no segment) — revisit
+    // with multi-segment DRHD support.
+    IommuFaultRecord(IommuVendor::Intel, 0u, sid, addr, reason, write);
+}
+
+void AmdSinkThunk(u16 device_id, u16 segment, u64 addr, u16 flags, bool write)
+{
+    IommuFaultRecord(IommuVendor::Amd, segment, device_id, addr, static_cast<u8>(flags & 0xFFu), write);
+}
+
+FaultSource* FaultSourceForLocked(u16 segment, u16 sid, bool create)
+{
+    for (u32 i = 0u; i < kFaultSourceSlots; ++i)
+    {
+        if (g_fault_sources[i].valid && g_fault_sources[i].last.sid == sid &&
+            g_fault_sources[i].last.segment == segment)
+            return &g_fault_sources[i];
+    }
+    if (!create)
+        return nullptr;
+    // Replacement once full: an empty slot, else the least recently faulting
+    // source that is NOT suppressed. Suppressed sources are pinned so a device
+    // already switched off cannot be evicted and re-earn its log burst and a
+    // second suppression; only when every slot is suppressed does the oldest
+    // of them go (its hardware suppression stays in force regardless).
+    FaultSource* slot = nullptr;
+    FaultSource* oldest_suppressed = nullptr;
+    for (u32 i = 0u; i < kFaultSourceSlots; ++i)
+    {
+        FaultSource& c = g_fault_sources[i];
+        if (!c.valid)
+        {
+            slot = &c;
+            break;
+        }
+        if (c.suppressed)
+        {
+            if (oldest_suppressed == nullptr || c.last_use < oldest_suppressed->last_use)
+                oldest_suppressed = &c;
+        }
+        else if (slot == nullptr || c.last_use < slot->last_use)
+        {
+            slot = &c;
+        }
+    }
+    if (slot == nullptr)
+        slot = oldest_suppressed;
+    *slot = FaultSource{};
+    slot->valid = true;
+    slot->last.segment = segment;
+    slot->last.sid = sid;
+    return slot;
+}
+
+// Switch fault reporting off for one source (the device stays blocked).
+::duetos::core::Result<void> SuppressSourceFaults(IommuVendor vendor, u16 sid)
+{
+    const u8 bus = static_cast<u8>(sid >> 8u);
+    const u8 dev = static_cast<u8>((sid >> 3u) & 0x1Fu);
+    const u8 func = static_cast<u8>(sid & 0x7u);
+#if !defined(DUETOS_HOST_TEST)
+    if (vendor == IommuVendor::Intel)
+        return vtd_paging::VtdSuppressDeviceFaults(bus, dev, func);
+    if (vendor == IommuVendor::Amd)
+        return AmdViSuppressDeviceFaults(sid);
+#else
+    std::lock_guard<std::mutex> bguard(g_host_backend_lock);
+    if (vendor == IommuVendor::Intel && g_host_vtd.attached && g_host_vtd.state != nullptr)
+    {
+        VtdContextChange change{};
+        auto r = vtd_paging::VtdSetContextFpdWithOps(g_host_vtd.ops, *g_host_vtd.state, bus, dev, func, &change);
+        if (!r.has_value())
+            return r;
+        return VtdFlushContextChangeAllIommus(change, /*wait_hw_ready=*/false);
+    }
+    if (vendor == IommuVendor::Amd && g_host_amd.attached && g_host_amd.dte_table != nullptr)
+    {
+        auto r = AmdViSetDteSuppressFaultWithOps(g_host_amd.dte_table, g_host_amd.dte_entries, sid);
+        if (!r.has_value())
+            return r;
+        if (g_host_amd.flush_iommu != nullptr)
+        {
+            const u16 did = static_cast<u16>(g_host_amd.dte_table[sid].qword[1] & amdvi::kDteQ1DomainIdMask);
+            return AmdViCompletePaging(*g_host_amd.flush_iommu, sid, did, 0ULL, /*invalidate_devtab=*/true,
+                                       /*all_pages=*/false, /*wait_hw_ready=*/false);
+        }
+        return {};
+    }
+    (void)bus;
+    (void)dev;
+    (void)func;
+#endif
+    return ::duetos::core::Err{::duetos::core::ErrorCode::NoDevice};
+}
+
+void ReportFault(const IommuFaultInfo& f, const char* tag, bool log_line, bool storm)
+{
+#if !defined(DUETOS_HOST_TEST)
+    if (log_line)
+    {
+        arch::SerialWrite("[iommu] DMA fault vendor=");
+        arch::SerialWrite(f.vendor == IommuVendor::Amd ? "amd" : "intel");
+        arch::SerialWrite(" sid=");
+        SerialWriteBdf(f.sid);
+        arch::SerialWrite(" driver=");
+        arch::SerialWrite(tag != nullptr ? tag : "none");
+        arch::SerialWrite(" addr=");
+        SerialWriteHex64(f.addr);
+        arch::SerialWrite(" reason=");
+        SerialWriteHex8(f.reason);
+        arch::SerialWrite(f.write ? " rw=w\n" : " rw=r\n");
+        KLOG_WARN_2V("iommu", "DMA fault blocked", "sid", f.sid, "addr", f.addr);
+    }
+    KLOG_DEBUG_V("iommu", "DMA fault reason", f.reason);
+    KLOG_DEBUG_V("iommu", "DMA fault count for source", f.count);
+    KBP_PROBE_V(::duetos::debug::ProbeId::kIommuDmaFault,
+                (static_cast<u64>(f.sid) << 48u) | (f.addr & 0xFFFFFFFFFFFFULL));
+    if (storm)
+    {
+        arch::SerialWrite("[iommu] DMA fault storm sid=");
+        SerialWriteBdf(f.sid);
+        arch::SerialWrite(" driver=");
+        arch::SerialWrite(tag != nullptr ? tag : "none");
+        arch::SerialWrite(" -- fault reporting suppressed, device stays blocked\n");
+    }
+#else
+    (void)f;
+    (void)tag;
+    (void)log_line;
+    (void)storm;
+#endif
+}
+
+} // namespace
+
+const ::duetos::mm::DmaIommuOps* IommuDmaOps()
+{
+    return IommuStrictIsolationActive() ? &kDmaIommuOps : nullptr;
+}
+
+bool IommuStrictIsolationActive()
+{
+    return IommuGetPolicyMode() == IommuPolicyMode::Strict && IommuTranslationActive() &&
+           !__atomic_load_n(&g_strict_default_domain_unsafe, __ATOMIC_ACQUIRE);
+}
+
+u32 IommuAssignLegacyIdentityDevices()
+{
+#if !defined(DUETOS_HOST_TEST)
+    if (!IommuStrictIsolationActive())
+        return 0u;
+    const IommuVendor v = IommuDetectedVendor();
+    const bool use_vtd = (v == IommuVendor::Intel) || (v == IommuVendor::Both && VtdAvailable());
+    u32 assigned = 0u;
+    for (u32 bus = 0u; bus < 256u; ++bus)
+    {
+        for (u8 dev = 0u; dev < 32u; ++dev)
+        {
+            const pci::DeviceAddress f0{static_cast<u8>(bus), dev, 0u, 0u};
+            if ((pci::PciConfigRead32(f0, 0x00u) & 0xFFFFu) == 0xFFFFu)
+                continue;
+            const bool multi = (pci::PciConfigRead8(f0, 0x0Eu) & 0x80u) != 0u;
+            for (u8 func = 0u; func < (multi ? 8u : 1u); ++func)
+            {
+                const pci::DeviceAddress a{static_cast<u8>(bus), dev, func, 0u};
+                if ((pci::PciConfigRead32(a, 0x00u) & 0xFFFFu) == 0xFFFFu)
+                    continue;
+                const u16 vendor_id = static_cast<u16>(pci::PciConfigRead32(a, 0x00u) & 0xFFFFu);
+                const u32 cls = pci::PciConfigRead32(a, 0x08u);
+                const u8 class_code = static_cast<u8>(cls >> 24u);
+                const u8 subclass = static_cast<u8>(cls >> 16u);
+                const u8 prog_if = static_cast<u8>(cls >> 8u);
+                if (!IommuLegacyIdentityCandidate(vendor_id, class_code, subclass, prog_if))
+                    continue;
+                const u16 bdf = EncodeBdf(static_cast<u8>(bus), dev, func);
+                auto r = use_vtd ? vtd_paging::VtdAssignLegacyIdentity(static_cast<u8>(bus), dev, func)
+                                 : AmdViAssignLegacyIdentity(bdf);
+                arch::SerialWrite(r.has_value() ? "[iommu] legacy-identity bdf="
+                                                : "[iommu] legacy-identity FAILED bdf=");
+                SerialWriteBdf(bdf);
+                arch::SerialWrite(" class=");
+                SerialWriteHex8(class_code);
+                arch::SerialWrite("/");
+                SerialWriteHex8(subclass);
+                arch::SerialWrite("/");
+                SerialWriteHex8(prog_if);
+                arch::SerialWrite(r.has_value() ? " (driver not converted to a per-device domain)\n"
+                                                : " -- device stays in the unity-only default domain\n");
+                if (r.has_value())
+                {
+                    KLOG_WARN_V("iommu", "legacy identity domain for unconverted driver, bdf", bdf);
+                    ++assigned;
+                }
+            }
+        }
+    }
+    return assigned;
+#else
+    return 0u;
+#endif
+}
+
+void IommuFaultRecord(IommuVendor vendor, u16 segment, u16 sid, u64 addr, u8 reason, bool write)
+{
+    const u64 ticket = __atomic_fetch_add(&g_fault_head, 1ULL, __ATOMIC_RELAXED);
+    FaultSlot& slot = g_fault_ring[ticket % kFaultRingSlots];
+    __atomic_store_n(&slot.seq, 0ULL, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&slot.addr, addr, __ATOMIC_RELAXED);
+    __atomic_store_n(&slot.sid_seg, (static_cast<u32>(segment) << 16u) | sid, __ATOMIC_RELAXED);
+    __atomic_store_n(&slot.vendor, static_cast<u8>(vendor), __ATOMIC_RELAXED);
+    __atomic_store_n(&slot.reason, reason, __ATOMIC_RELAXED);
+    __atomic_store_n(&slot.write, static_cast<u8>(write ? 1u : 0u), __ATOMIC_RELAXED);
+    __atomic_store_n(&slot.seq, ticket + 1ULL, __ATOMIC_RELEASE);
+}
+
+void IommuInstallFaultSinks()
+{
+    VtdSetFaultSink(&VtdSinkThunk);
+    AmdViSetFaultSink(&AmdSinkThunk);
+}
+
+void IommuSetFaultTagResolver(IommuFaultTagResolver resolver)
+{
+    __atomic_store_n(&g_fault_resolver, resolver, __ATOMIC_RELEASE);
+}
+
+u32 IommuFaultPoll()
+{
+    // Single consumer: g_fault_tail and the hardware drains below are not
+    // safe to run twice at once. A caller that loses the race returns 0; the
+    // holder consumes everything published, including the loser's records.
+    if (__atomic_exchange_n(&g_fault_consumer_busy, true, __ATOMIC_ACQUIRE))
+        return 0u;
+
+    // Pull pending hardware records into the ring (the VT-d IRQ already
+    // pushes as it drains; this catches anything left and the AMD log,
+    // whose event interrupt is not wired).
+    // GAP: AMD-Vi event-log interrupt not wired; AMD faults surface at
+    // heartbeat cadence — revisit with AMD MSI routing.
+    VtdFaultPoll();
+    (void)AmdViPollEvents();
+
+    u32 consumed = 0u;
+    u32 lines = 0u;
+    u32 lines_dropped = 0u;
+    const u64 head = __atomic_load_n(&g_fault_head, __ATOMIC_ACQUIRE);
+    while (g_fault_tail < head)
+    {
+        const u64 ticket = g_fault_tail;
+        FaultSlot& slot = g_fault_ring[ticket % kFaultRingSlots];
+        const u64 s1 = __atomic_load_n(&slot.seq, __ATOMIC_ACQUIRE);
+        if (s1 < ticket + 1ULL)
+            break; // producer has the ticket but has not published yet
+        if (head - ticket > kFaultRingSlots || s1 != ticket + 1ULL)
+        {
+            ++g_fault_tail; // lapped by a newer producer: this record is gone
+            __atomic_add_fetch(&g_fault_drops, 1ULL, __ATOMIC_RELAXED);
+            continue;
+        }
+        IommuFaultInfo f{};
+        f.addr = __atomic_load_n(&slot.addr, __ATOMIC_RELAXED);
+        const u32 sid_seg = __atomic_load_n(&slot.sid_seg, __ATOMIC_RELAXED);
+        f.vendor = static_cast<IommuVendor>(__atomic_load_n(&slot.vendor, __ATOMIC_RELAXED));
+        f.reason = __atomic_load_n(&slot.reason, __ATOMIC_RELAXED);
+        f.write = __atomic_load_n(&slot.write, __ATOMIC_RELAXED) != 0u;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        const u64 s2 = __atomic_load_n(&slot.seq, __ATOMIC_RELAXED);
+        ++g_fault_tail;
+        if (s2 != s1)
+        {
+            __atomic_add_fetch(&g_fault_drops, 1ULL, __ATOMIC_RELAXED);
+            continue;
+        }
+        f.sid = static_cast<u16>(sid_seg & 0xFFFFu);
+        f.segment = static_cast<u16>(sid_seg >> 16u);
+
+        u64 dev_count = 0ULL;
+        const IommuFaultTagResolver resolver = __atomic_load_n(&g_fault_resolver, __ATOMIC_ACQUIRE);
+        const char* tag = (resolver != nullptr) ? resolver(f.segment, f.sid, &dev_count) : nullptr;
+
+        bool storm = false;
+        {
+#if defined(DUETOS_HOST_TEST)
+            std::lock_guard<std::mutex> fault_guard_(g_fault_lock);
+#else
+            sync::SpinLockGuard fault_guard_(g_fault_lock);
+#endif
+            FaultSource* src = FaultSourceForLocked(f.segment, f.sid, /*create=*/true);
+            f.count = src->last.count + 1ULL;
+            src->last = f;
+            src->last_use = ++g_fault_source_clock;
+            // An attached device's registry count survives source-table
+            // eviction, so it decides the storm too.
+            const u64 storm_count = (dev_count > f.count) ? dev_count : f.count;
+            if (!src->suppressed && storm_count >= ::duetos::mm::kDmaFaultStormThreshold)
+            {
+                src->suppressed = true;
+                storm = true;
+            }
+        }
+        if (storm)
+            (void)SuppressSourceFaults(f.vendor, f.sid);
+        bool log_line = f.count <= kFaultLogBurst;
+        if (log_line && lines >= kFaultLogPollBudget)
+        {
+            log_line = false;
+            ++lines_dropped;
+        }
+        if (log_line)
+            ++lines;
+        ReportFault(f, tag, log_line, storm);
+        ++consumed;
+    }
+#if !defined(DUETOS_HOST_TEST)
+    if (lines_dropped != 0u)
+        KLOG_WARN_V("iommu", "DMA fault lines rate-limited this poll (faults spread over many sources)", lines_dropped);
+#else
+    (void)lines_dropped;
+#endif
+    __atomic_store_n(&g_fault_consumer_busy, false, __ATOMIC_RELEASE);
+    return consumed;
+}
+
+bool IommuLastFaultFor(u16 bdf, IommuFaultInfo* out)
+{
+    if (out == nullptr)
+        return false;
+#if defined(DUETOS_HOST_TEST)
+    std::lock_guard<std::mutex> fault_guard_(g_fault_lock);
+#else
+    sync::SpinLockGuard fault_guard_(g_fault_lock);
+#endif
+    const FaultSource* src = FaultSourceForLocked(0u, bdf, /*create=*/false);
+    if (src == nullptr)
+        return false;
+    *out = src->last;
+    return true;
+}
+
+u64 IommuFaultDropCount()
+{
+    return __atomic_load_n(&g_fault_drops, __ATOMIC_RELAXED);
 }
 
 } // namespace duetos::drivers::iommu

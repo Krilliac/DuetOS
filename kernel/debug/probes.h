@@ -385,6 +385,48 @@ enum class ProbeId : u8
     // red.
     kElfUnwindSmpNoise,
 
+    // Fired from time::TimekeeperInit when the bounded TSC calibration
+    // (time/tsc_calibrate.h) against the HPET or the ACPI PM timer ends
+    // without a rate: the reference stalled, went backwards, jumped, or a
+    // hard bound tripped. ArmedLog: a healthy box never trips it. Caller
+    // passes (reference << 8) | TscCalibrationStatus as `value`
+    // (reference 1 = HPET, 2 = ACPI PM timer, 3 = runtime clocksource
+    // watchdog: the active HPET stalled or ran backwards after boot, status
+    // ReferenceStalled / ReferenceBackwards, and was demoted to the tick
+    // clocksource).
+    kTscCalibrationFailed,
+
+    // Fired from arch::IrqFreeVector when another CPU was still inside the
+    // vector's handler after the bounded drain wait. The vector is then
+    // quarantined (left allocated, handler cleared) instead of returned to
+    // the pool. ArmedLog: a healthy box never trips it. value = vector.
+    kIrqDrainTimeout,
+
+    // A kernel-half user GS base was refused (sched::SchedSetUserGsOverride,
+    // the context restore of IA32_KERNEL_GS_BASE, or an EnterUserMode* stub):
+    // loading it would let isr_common's CPL0 swapgs gate mistake the user GS
+    // base for the kernel's. Always a kernel bug. ArmedLog; value = GS base.
+    kUserGsBaseRefused,
+
+    // SmpStartAps could not build an AP's GDT/TSS/IST bundle: heap or frame
+    // exhaustion, or KPTI refused the CPU (its entry area could not be mapped
+    // into the trampoline tree). A degraded mode, not a bug: the AP stays
+    // offline and the boot continues on the CPUs that came up. ArmedLog;
+    // value = the refused cpu_id.
+    kSmpApRefused,
+
+    // A boot-slot record exists on some FAT32 volume but the system-volume
+    // selection picked no ESP (ambiguous, no match, or a legacy ESP without
+    // the record at migration). The attempt is left uncharged and the record
+    // untouched (diag/heartbeat.cpp BootSlotNoVolumeHandled). ArmedLog;
+    // value = 1.
+    kBootSlotEspUnselected,
+
+    // The IOMMU recorded a DMA fault: a device touched an address outside
+    // its domain (drivers/iommu/iommu.cpp IommuFaultPoll). ArmedLog;
+    // value = (source-id << 48) | faulting page address.
+    kIommuDmaFault,
+
     kCount, // sentinel
 };
 
@@ -392,8 +434,8 @@ enum class ProbeArm : u8
 {
     Disarmed = 0,    // macro-site expands to near-nothing; no log
     ArmedLog = 1,    // log a `[probe] tag rip=...` line on fire
-    ArmedSuspend = 2 // log + suspend current task (user-mode only,
-                     // same safety rail as breakpoints)
+    ArmedSuspend = 2 // reserved: suspend-on-hit is not supported for
+                     // static probes, so ProbeSetArm refuses it (see there)
 };
 
 struct ProbeInfo
@@ -412,8 +454,10 @@ struct ProbeInfo
 /// each site decides) or 0 if none.
 void ProbeFire(ProbeId id, u64 caller_rip, u64 value);
 
-/// Set a probe's arm state. Returns false if `id` is out of
-/// range. Safe from any context. Named `ProbeSetArm` (rather
+/// Set a probe's arm state. Returns false (and changes nothing) if
+/// `id` is out of range or `arm` is not Disarmed / ArmedLog:
+/// ArmedSuspend is refused because a static probe has no trap
+/// frame to park the task from. Safe from any context. Named `ProbeSetArm` (rather
 /// than the shorter `ProbeArm`) to avoid a name clash with the
 /// `ProbeArm` enum class in the same namespace.
 bool ProbeSetArm(ProbeId id, ProbeArm arm);

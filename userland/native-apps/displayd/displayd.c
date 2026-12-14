@@ -70,7 +70,14 @@ int main(void)
     if (engine == (DisplaydEngine*)0 || !InitializeDormantEngine(engine))
         return 72;
 
-    (void)duet_service_mark_ready();
+    /*
+     * DP-23: the engine initialized and is healthy, but the DisplayMaster
+     * lease and ServiceEndpoint ingress displayd needs does not exist yet, so
+     * this process serves nothing. Declare DORMANT, never READY:
+     * dependents may start (start order), but Connect is refused until a
+     * real endpoint can serve and MARK_READY is earned.
+     */
+    (void)duet_service_mark_dormant(DUET_SERVICE_READINESS_REASON_DORMANT_INGRESS_UNAVAILABLE);
 
     ParkWithoutEndpoint();
     return 0;

@@ -61,6 +61,11 @@ typedef struct IDXGISwapChainImpl
     const IDXGISwapChainVtbl* lpVtbl;
     ULONG refcount;
     DxBackBuffer* bb;
+    /* Live DxTex2DBridge objects GetBuffer handed out. Each one borrows
+     * `bb` (and pins this chain); ResizeBuffers refuses while any is alive,
+     * the DXGI contract, so `bb` is never freed under a bridge or under a
+     * D3D11 view that wraps it. */
+    UINT live_buffers;
 } IDXGISwapChainImpl;
 
 struct IDXGISwapChainVtbl
@@ -187,7 +192,12 @@ static ULONG bridge_Release(DxTex2DBridge* self)
     if (--self->refcount == 0)
     {
         if (self->owner_sc)
-            sc_Release((IDXGISwapChainImpl*)self->owner_sc);
+        {
+            IDXGISwapChainImpl* sc = (IDXGISwapChainImpl*)self->owner_sc;
+            if (sc->live_buffers > 0)
+                sc->live_buffers--;
+            sc_Release(sc);
+        }
         self->magic = 0;
         dx_heap_free(self);
         return 0;
@@ -255,7 +265,8 @@ static HRESULT sc_GetBuffer(IDXGISwapChainImpl* self, UINT idx, REFIID riid, voi
         *out = NULL;
         return DX_E_INVALIDARG;
     }
-    if (riid && (dx_guid_eq(riid, &kIID_ID3D11Texture2D) || dx_guid_eq(riid, &kIID_ID3D11Resource)))
+    if (riid && (dx_guid_eq(riid, &kIID_ID3D11Texture2D) || dx_guid_eq(riid, &kIID_ID3D11Resource) ||
+                 dx_guid_eq(riid, &kIID_IUnknown)))
     {
         DxTex2DBridge* b = (DxTex2DBridge*)dx_heap_alloc(sizeof(*b));
         if (!b)
@@ -271,31 +282,73 @@ static HRESULT sc_GetBuffer(IDXGISwapChainImpl* self, UINT idx, REFIID riid, voi
         b->bb = self->bb;
         b->owner_sc = self;
         sc_AddRef(self);
+        self->live_buffers++;
         *out = b;
         return DX_S_OK;
     }
-    /* Raw DXGI back buffer handle for non-D3D11 callers. */
-    *out = self->bb;
-    self->refcount++;
-    return DX_S_OK;
+    /* The bridge is the only COM object behind a back buffer; any other
+     * interface (IDXGISurface, ID3D12Resource, ...) is not implemented. */
+    // GAP: no IDXGISurface / ID3D12Resource view of the back buffer — revisit with the D3D12-on-DXGI swap chain.
+    *out = NULL;
+    return DX_E_NOINTERFACE;
 }
+
+/* Win SDK layouts (dxgi.h / dxgitype.h), x64 (the only ABI this DLL is built
+ * for). DXGI_SWAP_CHAIN_DESC is 72 bytes: BufferDesc(28) SampleDesc@28
+ * BufferUsage@36 BufferCount@40 OutputWindow@48 Windowed@56 SwapEffect@60
+ * Flags@64. DXGI_SWAP_CHAIN_FULLSCREEN_DESC is 20 bytes (Windowed@16). */
+typedef struct DxgiSwapChainDescC
+{
+    UINT Width;
+    UINT Height;
+    UINT RefreshNumerator;
+    UINT RefreshDenominator;
+    UINT Format;
+    UINT ScanlineOrdering;
+    UINT Scaling;
+    UINT SampleCount;
+    UINT SampleQuality;
+    UINT BufferUsage;
+    UINT BufferCount;
+    HWND OutputWindow;
+    BOOL Windowed;
+    UINT SwapEffect;
+    UINT Flags;
+} DxgiSwapChainDescC;
+typedef struct DxgiFullscreenDescC
+{
+    UINT RefreshNumerator;
+    UINT RefreshDenominator;
+    UINT ScanlineOrdering;
+    UINT Scaling;
+    BOOL Windowed;
+} DxgiFullscreenDescC;
+_Static_assert(sizeof(void*) == 8, "x64-only DLL");
+_Static_assert(sizeof(DxgiSwapChainDescC) == 72, "DXGI_SWAP_CHAIN_DESC size");
+_Static_assert(__builtin_offsetof(DxgiSwapChainDescC, SampleCount) == 28, "SampleDesc offset");
+_Static_assert(__builtin_offsetof(DxgiSwapChainDescC, BufferUsage) == 36, "BufferUsage offset");
+_Static_assert(__builtin_offsetof(DxgiSwapChainDescC, BufferCount) == 40, "BufferCount offset");
+_Static_assert(__builtin_offsetof(DxgiSwapChainDescC, OutputWindow) == 48, "OutputWindow offset");
+_Static_assert(__builtin_offsetof(DxgiSwapChainDescC, Windowed) == 56, "Windowed offset");
+_Static_assert(__builtin_offsetof(DxgiSwapChainDescC, Flags) == 64, "Flags offset");
+_Static_assert(sizeof(DxgiFullscreenDescC) == 20, "DXGI_SWAP_CHAIN_FULLSCREEN_DESC size");
 
 static HRESULT sc_GetDesc(IDXGISwapChainImpl* self, void* desc)
 {
     if (desc)
     {
-        BYTE* d = (BYTE*)desc;
-        dx_memzero(d, 120);
+        DxgiSwapChainDescC* d = (DxgiSwapChainDescC*)desc;
+        dx_memzero(d, sizeof(*d));
         if (self && self->bb)
         {
-            *(UINT*)(d + 0) = self->bb->width;
-            *(UINT*)(d + 4) = self->bb->height;
-            *(UINT*)(d + 16) = 87; /* B8G8R8A8_UNORM */
-            *(UINT*)(d + 28) = 1;  /* SampleCount */
-            *(UINT*)(d + 36) = 0x20;
-            *(UINT*)(d + 40) = 2;
-            *(HWND*)(d + 48) = self->bb->hwnd;
-            *(BOOL*)(d + 56) = 1;
+            d->Width = self->bb->width;
+            d->Height = self->bb->height;
+            d->Format = 87; /* B8G8R8A8_UNORM */
+            d->SampleCount = 1;
+            d->BufferUsage = 0x20; /* DXGI_USAGE_RENDER_TARGET_OUTPUT */
+            d->BufferCount = 2;
+            d->OutputWindow = self->bb->hwnd;
+            d->Windowed = 1;
         }
     }
     return DX_S_OK;
@@ -310,6 +363,10 @@ static HRESULT sc_ResizeBuffers(IDXGISwapChainImpl* self, UINT bufs, UINT w, UIN
         return DX_E_POINTER;
     if (!self->bb)
         return DX_E_INVALIDARG;
+    /* DXGI contract: every reference to a back buffer (GetBuffer results and
+     * the views built on them) must be released before ResizeBuffers. */
+    if (self->live_buffers != 0)
+        return DXGI_ERROR_INVALID_CALL;
     HWND hwnd = self->bb->hwnd;
     if (w == 0 || h == 0)
     {
@@ -363,12 +420,12 @@ static HRESULT sc_GetFullscreenDesc(IDXGISwapChainImpl* self, void* desc)
     (void)self;
     if (!desc)
         return DX_E_POINTER;
-    /* DXGI_SWAP_CHAIN_FULLSCREEN_DESC (24 bytes): Windowed at +20. */
-    BYTE* d = (BYTE*)desc;
-    dx_memzero(d, 24);
-    *(UINT*)(d + 0) = 60;
-    *(UINT*)(d + 4) = 1;
-    *(BOOL*)(d + 20) = 1;
+    /* DXGI_SWAP_CHAIN_FULLSCREEN_DESC (20 bytes): Windowed at +16. */
+    DxgiFullscreenDescC* d = (DxgiFullscreenDescC*)desc;
+    dx_memzero(d, sizeof(*d));
+    d->RefreshNumerator = 60;
+    d->RefreshDenominator = 1;
+    d->Windowed = 1;
     return DX_S_OK;
 }
 
@@ -759,13 +816,18 @@ static HRESULT ad_GetDesc(IDXGIAdapterImpl* self, void* desc)
     return DX_S_OK;
 }
 
+/* DXGI_ADAPTER_DESC1::Flags: 0 = hardware adapter (the GPU path); apps often skip SOFTWARE adapters. */
+#define DXGI_ADAPTER_FLAG_NONE_C 0u
+
 static HRESULT ad_GetDesc1(IDXGIAdapterImpl* self, void* desc)
 {
     /* DXGI_ADAPTER_DESC1 = DXGI_ADAPTER_DESC (304 B) + UINT Flags (4 B, padded to 312 B). */
     if (!desc)
         return DX_E_POINTER;
     dx_memzero(desc, 312);
-    return ad_GetDesc(self, desc);
+    HRESULT hr = ad_GetDesc(self, desc);
+    *(UINT*)((BYTE*)desc + 304) = DXGI_ADAPTER_FLAG_NONE_C;
+    return hr;
 }
 
 static HRESULT ad_GetDesc2(IDXGIAdapterImpl* self, void* desc)
@@ -774,7 +836,9 @@ static HRESULT ad_GetDesc2(IDXGIAdapterImpl* self, void* desc)
     if (!desc)
         return DX_E_POINTER;
     dx_memzero(desc, 320);
-    return ad_GetDesc(self, desc);
+    HRESULT hr = ad_GetDesc(self, desc);
+    *(UINT*)((BYTE*)desc + 304) = DXGI_ADAPTER_FLAG_NONE_C;
+    return hr;
 }
 
 static HRESULT ad_QueryVideoMemoryInfo(IDXGIAdapterImpl* self, UINT node_idx, UINT seg_group, void* info)

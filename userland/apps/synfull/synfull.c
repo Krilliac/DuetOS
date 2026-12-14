@@ -198,6 +198,72 @@ static int is_skipped(int nr)
     return 0;
 }
 
+// exit_group must end every thread of the group (B-B18), not only the
+// caller. A forked child starts one CLONE_THREAD sibling that spins in user
+// mode forever (it never enters the kernel), then calls exit_group(0x2a).
+// wait4 only reports the child after the kernel has reaped every one of its
+// tasks, so a sibling that survives exit_group hangs the parent here and the
+// PASS line never appears. Runs before the zero-arg matrix so the process
+// state is pristine. Needs kCapSpawnThread (fork + clone), which synfull has.
+static i64 clone_user_spinner(void)
+{
+    // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD.
+    const u64 flags = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000;
+    i64 r;
+    register u64 r10 __asm__("r10") = 0; // ctid
+    register u64 r8 __asm__("r8") = 0;   // tls
+    // The new thread resumes right after `syscall` with rax == 0 and spins
+    // without touching memory, so the stack value only has to be non-zero.
+    __asm__ volatile("syscall\n\t"
+                     "test %%rax, %%rax\n\t"
+                     "jnz 1f\n\t"
+                     "2: pause\n\t"
+                     "jmp 2b\n\t"
+                     "1:\n\t"
+                     : "=a"(r)
+                     : "a"(56L /*clone*/), "D"(flags), "S"((u64)0x1000), "d"(0ULL), "r"(r10), "r"(r8)
+                     : "rcx", "r11", "memory");
+    return r;
+}
+
+// Also checks that SIGCHLD reaches the parent once the child's last thread
+// is reaped. SIGCHLD is blocked so it stays pending (its default action is
+// ignore) and rt_sigpending can see it after wait4 returns.
+static void exit_group_threads_probe(void)
+{
+    const u64 sigchld_bit = 1ull << (17 - 1);
+    u64 set = sigchld_bit;
+    sc6(14 /*rt_sigprocmask*/, 0 /*SIG_BLOCK*/, (u64)&set, 0, 8, 0, 0);
+    const i64 pid = sc1(57 /*fork*/, 0);
+    if (pid == 0)
+    {
+        if (clone_user_spinner() <= 0)
+            sc1(231 /*exit_group*/, 0x7f);
+        sc1(231 /*exit_group*/, 0x2a);
+        DUET_USER_TRAP_UNREACHABLE();
+    }
+    if (pid < 0)
+    {
+        puts_raw("[full] exit_group-threads: FAIL (fork)\n");
+        return;
+    }
+    int wstatus = 0;
+    const i64 w = sc6(61 /*wait4*/, (u64)pid, (u64)&wstatus, 0, 0, 0, 0);
+    if (w == pid && ((wstatus >> 8) & 0xff) == 0x2a)
+        puts_raw("[full] exit_group-threads: PASS\n");
+    else if (w == pid && ((wstatus >> 8) & 0xff) == 0x7f)
+        puts_raw("[full] exit_group-threads: FAIL (clone)\n");
+    else
+        puts_raw("[full] exit_group-threads: FAIL (wait4)\n");
+    u64 pending = 0;
+    if (w == pid && sc6(127 /*rt_sigpending*/, (u64)&pending, 8, 0, 0, 0, 0) == 0 && (pending & sigchld_bit) != 0)
+        puts_raw("[full] sigchld-after-reap: PASS\n");
+    else
+        puts_raw("[full] sigchld-after-reap: FAIL\n");
+    set = sigchld_bit;
+    sc6(14 /*rt_sigprocmask*/, 1 /*SIG_UNBLOCK*/, (u64)&set, 0, 8, 0, 0);
+}
+
 // Synfull's design choice: pass all-zero args. We tried "valid
 // args" once (a pre-opened fd + real buffer) but that's
 // destructive — close(2)/dup(2)/dup2(2) clobber the fd table,
@@ -213,6 +279,7 @@ static int is_skipped(int nr)
 void _start(void)
 {
     puts_raw("[full] start\n");
+    exit_group_threads_probe();
     // Walk the entire 0..462 spec range. Most numbers ARE valid
     // syscalls; gaps in the CSV (deprecated/never-used) get
     // -ENOSYS via the kSysEnosys_* dispatch case. Either way,

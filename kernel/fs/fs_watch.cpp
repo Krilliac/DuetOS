@@ -22,6 +22,8 @@ constinit sync::SpinLock g_fs_watch_lock = {
 
 FsWatchSinkFn g_fs_watch_sinks[kFsWatchMaxSinks] = {};
 u32 g_fs_watch_count = 0;
+FsWatchVolumeSinkFn g_fs_watch_volume_sinks[kFsWatchMaxSinks] = {};
+u32 g_fs_watch_volume_count = 0;
 
 } // namespace
 
@@ -41,36 +43,68 @@ bool FsWatchRegisterSink(FsWatchSinkFn fn)
     return true;
 }
 
+bool FsWatchRegisterVolumeSink(FsWatchVolumeSinkFn fn)
+{
+    if (fn == nullptr)
+        return false;
+    sync::SpinLockGuard guard(g_fs_watch_lock);
+    for (u32 i = 0; i < g_fs_watch_volume_count; ++i)
+    {
+        if (g_fs_watch_volume_sinks[i] == fn)
+            return true;
+    }
+    if (g_fs_watch_volume_count >= kFsWatchMaxSinks)
+        return false;
+    g_fs_watch_volume_sinks[g_fs_watch_volume_count++] = fn;
+    return true;
+}
+
 u32 FsWatchSinkCount()
 {
     sync::SpinLockGuard guard(g_fs_watch_lock);
-    return g_fs_watch_count;
+    return g_fs_watch_count + g_fs_watch_volume_count;
 }
 
-void FsWatchPublish(const char* path, u32 mask)
+void FsWatchPublishOnVolume(FsWatchVolume volume, const char* path, u32 mask)
 {
     if (path == nullptr || path[0] == '\0' || mask == 0)
         return;
 
     FsWatchSinkFn snapshot[kFsWatchMaxSinks] = {};
+    FsWatchVolumeSinkFn volume_snapshot[kFsWatchMaxSinks] = {};
     u32 count = 0;
+    u32 volume_count = 0;
     {
         sync::SpinLockGuard guard(g_fs_watch_lock);
         count = g_fs_watch_count;
         for (u32 i = 0; i < count; ++i)
             snapshot[i] = g_fs_watch_sinks[i];
+        volume_count = g_fs_watch_volume_count;
+        for (u32 i = 0; i < volume_count; ++i)
+            volume_snapshot[i] = g_fs_watch_volume_sinks[i];
     }
 
     for (u32 i = 0; i < count; ++i)
         snapshot[i](path, mask);
+    for (u32 i = 0; i < volume_count; ++i)
+        volume_snapshot[i](volume, path, mask);
+}
+
+void FsWatchPublish(const char* path, u32 mask)
+{
+    FsWatchPublishOnVolume(FsWatchVolume{kFsWatchBackendUnknown, 0}, path, mask);
 }
 
 void FsWatchResetForTest()
 {
     sync::SpinLockGuard guard(g_fs_watch_lock);
     for (u32 i = 0; i < kFsWatchMaxSinks; ++i)
+    {
         g_fs_watch_sinks[i] = nullptr;
+        g_fs_watch_volume_sinks[i] = nullptr;
+    }
     g_fs_watch_count = 0;
+    g_fs_watch_volume_count = 0;
 }
 
 } // namespace duetos::fs

@@ -62,8 +62,27 @@ the dispatcher (`RequireAdmin`).
   polled by `seq`, `sort`, `grep`, `sleep`, `pause`, `yes`, …).
 - `cmd >  /tmp/out` and `cmd >> /tmp/out` redirect to a tmpfs file.
 - `a | b` pipes the captured stdout of `a` as a trailing path arg to
-  `b`. Multi-stage pipes recurse.
-- `$VAR` substitutes a whole token from the env table.
+  `b`; in `a | b | c` the path goes to `b`, whose own stage then hands
+  `b`'s output to `c`. The capture buffer is per call and the temp file
+  (`/tmp/__pipeNN__`, `kernel/shell/shell_pipe.{h,cpp}`) is a private
+  tmpfs file of the calling task's chain: no other session, script or
+  user path can read, list, overwrite, delete or pre-create it, and no
+  public file can be made under the `__pipe` prefix. A pipe whose capture
+  cannot start, whose file cannot be written, or whose line cannot hold
+  the appended path is refused (`$?` = 1), in the external-process
+  pipeline (`linuxexec` / `peexec` stages) as well. So is a stage whose
+  first command already has 8 arguments (the path would be the 9th;
+  `$?` = 2).
+- A command takes at most 8 tokens (`kMaxArgs`, command word included).
+  A longer line is refused with `SHELL: TOO MANY ARGUMENTS (MAX 8)` and
+  `$?` = 2, never run with the extra tokens dropped.
+- Commands that re-dispatch (`time`, `repeat`, `watch`, `assert`, aliases
+  of them) nest at most `kMaxDispatchNesting` (16) Dispatch frames per
+  chain; `alias t=time t` stops with `SHELL: COMMAND NESTING TOO DEEP`.
+- `$VAR` substitutes a whole token from the env table. The env and alias
+  tables and `$?` are one shell-wide state shared by every session (`$?`
+  is the most recent command on any task; see the GAP notes in
+  `kernel/shell/shell_state.cpp`).
 - `!N` recalls history entry N; `!!` repeats the last command.
 - `alias name = expansion` registers a one-level alias (no recursion).
 
@@ -188,7 +207,7 @@ All write-side FAT operations are admin-gated.
 | `alias [name [cmd...]]` | List / show / set alias | One level expansion |
 | `unalias <name>` | Remove alias | |
 | `history` | Recent commands; `!N` recalls, `!!` repeats | |
-| `clearhist` | Wipe the history ring | |
+| `clearhist` | Wipe the history ring | Zeroes the ring's bytes, not just its counters |
 | `source <path>`, `.` | Run each line of PATH as a command | |
 | `repeat <N> <cmd...>` | Run CMD N times (^C aborts) | |
 | `pause` | Block until Ctrl+C | |
@@ -221,6 +240,7 @@ All write-side FAT operations are admin-gated.
 | `linuxexec <path>` | Load ELF as a Linux-ABI process (admin) | |
 | `peexec <path>` | Load Windows PE/COFF `.exe` from FAT32 as a Win32 process (admin) | |
 | `live-update [args...]` | Kernel live-update / hot-patch status and staging (admin) | |
+| `checkpoint list\|save\|verify\|remove` | Process checkpoint sessions (admin, every subcommand but `help`) | `list` names every session's pid, path and CRCs and `verify` runs as the session's pid with service-control authority, so neither is open to a non-admin |
 | `translate` | ABI translation-unit hit table | |
 
 ## Hardware introspection
@@ -354,8 +374,8 @@ All write-side FAT operations are admin-gated.
 | `passwd <user> <new> --force` | Admin force-reset | |
 | `su <user> <pw>` | Switch session to another user | |
 | `login <u> <p>` | Log in non-interactively | |
-| `logout` | End session + reopen login gate | |
-| `unlock <user>` | Clear failed-login lockout on an account (admin) | |
+| `logout` | End session + reopen login gate | A successful logout zeroes the command history of every console session (`ShellHistorySecureWipe`), so the next user's `history` / `!N` / arrow-up cannot recall it |
+| `unlock <user>` / `unlock --auth-store <password>` | Clear failed-login lockout on an account (admin); `--auth-store` replaces an unreadable durable auth store after re-entering the caller's password on the console the session logged in on | The `--auth-store` password is masked in echo and kept out of history; wrong passwords count toward lockout |
 | `idlelock [secs\|off]` | Configure or inspect idle session auto-lock timeout | |
 | `roles`, `roleadd`, `roledel` | Inspect or modify RBAC role definitions (admin for mutations) | |
 | `elevate <cap>` | Request temporary capability elevation through the elevation broker | |

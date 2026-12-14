@@ -383,6 +383,12 @@ enum class Slot0Recovery : u8
 #include "asr_slot0_failed.inc"
 #include "asr_issue_slot0.inc"
 #include "asr_build_cmd.inc"
+// DP-20: production PanicWriteChunked refuses a bounce page the HBA's DMA
+// domain does not map. This fixture models no IOMMU: every page is reachable.
+bool AhciDmaReachable(const Port&, mm::PhysAddr, u64)
+{
+    return true;
+}
 #include "asr_panic_write_chunked.inc"
 } // namespace
 

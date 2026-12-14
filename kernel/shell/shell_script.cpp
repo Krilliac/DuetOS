@@ -298,7 +298,7 @@ u32 ExecuteIfBlock(char (*lines)[kScriptLineMax], u32 n, u32 idx)
         {
             ShellSetExit(2);
             ConsoleWrite("SCRIPT: BAD HEADER (missing '; then'): ");
-            ConsoleWriteln(header);
+            ShellWriteMaskedLine(header);
             return fi + 1;
         }
         ExecuteOneCommand(cond);

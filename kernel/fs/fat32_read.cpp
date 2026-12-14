@@ -77,7 +77,16 @@ i64 Fat32ReadFile(const Volume* v, const DirEntry* e, void* out, u64 max)
             written += take;
             if (take < cluster_bytes)
                 break;
-            cluster = ReadFatEntry(*v, cluster);
+            // A link read error fails the read (never a short file).
+            u32 next = 0;
+            const FatLink link = ReadFatLink(*v, cluster, &next);
+            if (link == FatLink::Error)
+            {
+                failed_lba = 0;
+                io_failed = true;
+                break;
+            }
+            cluster = (link == FatLink::Next) ? next : 0x0FFFFFFFu;
         }
     }
 
@@ -276,7 +285,15 @@ i64 Fat32ReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 l
                 fail_val = static_cast<u64>(cluster);
                 break;
             }
-            cluster = ReadFatEntry(*v, cluster);
+            u32 next = 0;
+            const FatLink link = ReadFatLink(*v, cluster, &next);
+            if (link == FatLink::Error)
+            {
+                fail = ReadAtFail::IoError;
+                fail_val = 0;
+                break;
+            }
+            cluster = (link == FatLink::Next) ? next : 0x0FFFFFFFu;
             ++cur_idx;
         }
 
@@ -313,7 +330,15 @@ i64 Fat32ReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 l
                 in_cluster_off = 0;
                 if (written < want)
                 {
-                    cluster = ReadFatEntry(*v, cluster);
+                    u32 next = 0;
+                    const FatLink link = ReadFatLink(*v, cluster, &next);
+                    if (link == FatLink::Error)
+                    {
+                        fail = ReadAtFail::IoError;
+                        fail_val = 0;
+                        break;
+                    }
+                    cluster = (link == FatLink::Next) ? next : 0x0FFFFFFFu;
                     ++cur_idx;
                 }
             }
@@ -388,7 +413,15 @@ bool Fat32ReadFileStream(const Volume* v, const DirEntry* e, ReadChunkCb cb, voi
             remaining -= chunk;
             if (remaining == 0)
                 break;
-            cluster = ReadFatEntry(*v, cluster);
+            u32 next = 0;
+            const FatLink link = ReadFatLink(*v, cluster, &next);
+            if (link == FatLink::Error)
+            {
+                failed_lba = 0;
+                io_failed = true;
+                break;
+            }
+            cluster = (link == FatLink::Next) ? next : 0x0FFFFFFFu;
         }
     }
 

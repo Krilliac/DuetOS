@@ -111,8 +111,10 @@ inline i32 ResolvePercentPx(i32 pct, i32 basis)
     return ClampLayoutPx((static_cast<i64>(basis) * static_cast<i64>(pct)) / 100);
 }
 
-// Default viewport height when LayoutDocument is invoked with only viewportW.
-// Used as the initial containing block height for `position: fixed` / `sticky`.
+// Viewport height LayoutDocument falls back to when the caller passes no
+// height (the width-only overload, or viewportH == 0). The browser always
+// passes its live body-band height; this default serves headless callers
+// (self-tests, host tests) that have no window.
 constexpr i32 kDefaultViewportH = 600;
 
 // Maximum active floats tracked in a document walk (arena-allocated).
@@ -338,7 +340,10 @@ inline bool PushItem(LayoutCtx& ctx, DisplayItem it)
 
 /// Apply an `overflow: hidden|clip|scroll|auto` clip rectangle to all descendant
 /// DisplayItems in `[startIdx, endIdx)`, intersecting with any inner clip already
-/// attached.
+/// attached. A `position: sticky` descendant sticks to its nearest clipping
+/// ancestor's scrollport, not the viewport, and nested scrollports never
+/// scroll here, so its items drop back to ScrollPin::Document at their
+/// scrollY = 0 placement (which the rect already holds).
 inline void ApplyClipToRange(LayoutCtx& ctx, u32 startIdx, u32 endIdx, const Rect& clip)
 {
     if (ctx.out == nullptr || ctx.out->items == nullptr)
@@ -349,6 +354,10 @@ inline void ApplyClipToRange(LayoutCtx& ctx, u32 startIdx, u32 endIdx, const Rec
     for (u32 i = startIdx; i < lim; ++i)
     {
         DisplayItem& it = ctx.out->items[i];
+        if (it.scroll.pin == ScrollPin::Sticky)
+        {
+            it.scroll = ScrollAnchor{};
+        }
         if (!it.hasClip)
         {
             it.hasClip = true;
@@ -362,7 +371,11 @@ inline void ApplyClipToRange(LayoutCtx& ctx, u32 startIdx, u32 endIdx, const Rec
 }
 
 /// Translate DisplayItems in `[startIdx, endIdx)` by `(dx, dy)`, also shifting
-/// any inner clip rectangles already stamped within that subtree.
+/// any inner clip rectangles already stamped within that subtree. A sticky
+/// item moved down by `dy` reaches its sticky inset `dy` px of scroll later,
+/// so its anchor bias drops by `dy`; its travel limits move with the subtree.
+/// (Flex / grid items are laid out at a local origin and placed by this
+/// shift, so the bias is what turns a local sticky threshold into a page one.)
 inline void ShiftItemRange(LayoutCtx& ctx, u32 startIdx, u32 endIdx, i32 dx, i32 dy)
 {
     if ((dx == 0 && dy == 0) || ctx.out == nullptr || ctx.out->items == nullptr)
@@ -380,6 +393,34 @@ inline void ShiftItemRange(LayoutCtx& ctx, u32 startIdx, u32 endIdx, i32 dx, i32
             it.clipRect.x = SatAdd(it.clipRect.x, dx);
             it.clipRect.y = SatAdd(it.clipRect.y, dy);
         }
+        if (it.scroll.pin == ScrollPin::Sticky)
+        {
+            it.scroll.bias = SatSub(it.scroll.bias, dy);
+        }
+    }
+}
+
+/// Stamp scroll anchor `anchor` on every DisplayItem in `[startIdx, endIdx)`.
+/// Pinning a `position: fixed` subtree overrides any sticky anchor inside it
+/// (a sticky box in a fixed box never moves against the viewport). A sticky
+/// anchor overrides an inner sticky one too.
+// GAP: nested sticky boxes follow only the outermost sticky ancestor; the
+// inner box's own threshold is dropped — revisit if a real page nests them.
+inline void PinItemRange(LayoutCtx& ctx, u32 startIdx, u32 endIdx, const ScrollAnchor& anchor)
+{
+    if (ctx.out == nullptr || ctx.out->items == nullptr)
+    {
+        return;
+    }
+    const u32 lim = (endIdx <= ctx.out->count) ? endIdx : ctx.out->count;
+    for (u32 i = startIdx; i < lim; ++i)
+    {
+        DisplayItem& it = ctx.out->items[i];
+        if (it.scroll.pin == ScrollPin::Fixed)
+        {
+            continue; // a fixed subtree inside this range keeps its own pin
+        }
+        it.scroll = anchor;
     }
 }
 

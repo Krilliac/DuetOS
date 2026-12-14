@@ -38,6 +38,7 @@
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "debug/probes.h"
 #include "diag/log_names.h"
 #include "log/klog.h"
 #include "mm/paging.h"
@@ -94,6 +95,32 @@ constinit u32 g_ecam_window_count = 0;
 // reset it. Init returns early if already enumerated; teardown
 // clears it so a subsequent enumerate runs the bus walk again.
 constinit bool g_pci_enumerated = false;
+// What the last per-device boot-log dump covered. A re-walk (Device
+// Manager Rescan, the "pci" fault-domain restart, PciRescanSelfTest)
+// that finds the same device count through the same ECAM windows logs
+// only its count line, so a clean boot prints the device table once.
+constinit bool g_device_table_logged = false;
+constinit u64 g_logged_device_count = 0;
+constinit u32 g_logged_ecam_windows = 0;
+
+// BAR sets the enumeration log has already sized this boot, keyed by
+// function identity (address + vendor/device ID). BAR sizing disables
+// memory/I/O decode for the probe window; the config lock serialises config
+// cycles but not a live driver's MMIO on another CPU, which would read
+// all-ones or lose doorbell writes mid-probe. So a rescan (Device Manager,
+// "pci" fault-domain restart) logs the cached set of a function it has seen
+// before and sizes only functions new to this boot (nothing bound yet).
+// Cached values stay valid because this layer never relocates BARs.
+// Survives PciTeardown by design. 128 * 152 B = 19 KiB of BSS. Same thread
+// affinity as the device table: touched only inside PciEnumerate.
+struct EnumerationBarSet
+{
+    u64 key;
+    Bar bars[6]; // upper half of a 64-bit pair stays Bar{}
+};
+constexpr u32 kMaxEnumerationBarSets = static_cast<u32>(kMaxDevices);
+constinit EnumerationBarSet g_enum_bar_sets[kMaxEnumerationBarSets] = {};
+constinit u32 g_enum_bar_set_count = 0;
 
 inline u32 MakeAddress(DeviceAddress addr, u8 offset)
 {
@@ -533,13 +560,22 @@ void PciMsixFunctionUnmask(DeviceAddress addr)
     if (handler == nullptr)
         return Err{ErrorCode::InvalidArgument};
 
+    // Destination = this CPU's APIC ID, mode-normalised: x2APIC's ID register
+    // is the full 32-bit value, so an open-coded `LapicRead(0x20) >> 24`
+    // would target APIC 0 from every CPU. A compatibility-format MSI address
+    // carries only 8 destination bits (19:12); an ID above 0xFF is not
+    // addressable and truncating it would interrupt a different CPU.
+    // GAP: IDs above 0xFF need a remappable-format route through the IOMMU
+    // interrupt-remapping table (IommuAllocIntrRemapEntry) — revisit when MSI-X
+    // binds allocate IRTEs.
+    const u32 apic_id = ::duetos::arch::LapicCurrentId();
+    if (apic_id > 0xFFu)
+        return Err{ErrorCode::Unsupported};
+    const u8 lapic_id = static_cast<u8>(apic_id);
+
     const u8 vector = ::duetos::arch::IrqAllocVector();
     if (vector == 0)
         return Err{ErrorCode::OutOfMemory};
-
-    // BSP LAPIC ID = LAPIC register 0x20 bits 24..31 (APIC-ID field).
-    const u32 apic_id_reg = ::duetos::arch::LapicRead(0x20);
-    const u8 lapic_id = static_cast<u8>((apic_id_reg >> 24) & 0xFF);
 
     // Register the C handler BEFORE enabling the MSI-X entry so a
     // fast-arriving interrupt finds a real callback instead of the
@@ -549,7 +585,10 @@ void PciMsixFunctionUnmask(DeviceAddress addr)
     auto r = PciMsixRouteSimple(addr, entry_index, lapic_id, vector);
     if (!r.has_value())
     {
-        ::duetos::arch::IrqInstall(vector, nullptr);
+        // Every PciMsixRouteSimple failure returns before the MSI-X entry
+        // is programmed, so the device cannot signal `vector`: hand it back
+        // to the pool (clears the handler too) instead of leaking it.
+        ::duetos::arch::IrqFreeVector(vector);
         return Err{r.error()};
     }
     if (out_route != nullptr)
@@ -909,6 +948,38 @@ const char* PciSubclassDetail(u8 class_code, u8 subclass, u8 prog_if)
 namespace
 {
 
+// The six BAR slots of type-0 function `d` for the enumeration log. The first
+// enumeration this boot that sees `d`'s identity sizes them (PciReadBar) and
+// caches the set; later enumerations get the cached set without touching the
+// device, since a driver may own it by then. nullptr when the cache is full
+// and `d` is new: refusing is the safe answer, the BAR log tags are
+// diagnostic and a decode-off window under a live driver is not.
+const Bar* EnumerationBars(const Device& d)
+{
+    const u64 key = (static_cast<u64>(d.addr.bus) << 48u) | (static_cast<u64>(d.addr.device) << 40u) |
+                    (static_cast<u64>(d.addr.function) << 32u) | (static_cast<u64>(d.vendor_id) << 16u) |
+                    static_cast<u64>(d.device_id);
+    for (u32 i = 0u; i < g_enum_bar_set_count; ++i)
+    {
+        if (g_enum_bar_sets[i].key == key)
+        {
+            return g_enum_bar_sets[i].bars;
+        }
+    }
+    if (g_enum_bar_set_count >= kMaxEnumerationBarSets)
+    {
+        return nullptr;
+    }
+    EnumerationBarSet& set = g_enum_bar_sets[g_enum_bar_set_count++];
+    set.key = key;
+    for (u8 slot = 0u; slot < 6u;)
+    {
+        set.bars[slot] = PciReadBar(d.addr, slot);
+        slot = static_cast<u8>(slot + (set.bars[slot].is_64bit ? 2u : 1u));
+    }
+    return set.bars;
+}
+
 void CacheDevice(DeviceAddress addr, u32 vendor_device, u32 class_reg, u32 header_reg, u32 subsystem_reg,
                  bool subsystem_register_read)
 {
@@ -1037,6 +1108,131 @@ void EnumerateBus(u8 bus, u8& highest_bus_seen, u8 visited[32], u32 depth)
     }
 }
 
+void MapMcfgRecord(const ::duetos::acpi::McfgRecord& rec, u64& remaining_budget)
+{
+    const detail::EcamWindowPlan plan = detail::PlanEcamWindow(rec.base_address, rec.segment_group, rec.start_bus,
+                                                               rec.end_bus, remaining_budget, kMaxEcamBytesPerEntry);
+    if (!plan.valid)
+    {
+        if (rec.segment_group != 0u)
+        {
+            // GAP: PCI segment groups other than 0 are not enumerated —
+            // DeviceAddress carries no segment and the IOMMU source-id
+            // lookups are segment-0 only. Revisit when DeviceAddress grows
+            // a segment and VT-d/AMD-Vi units are keyed by segment.
+            KLOG_WARN_V("drivers/pci", "MCFG segment group not enumerated (devices on it are invisible)",
+                        static_cast<u64>(rec.segment_group));
+        }
+        return;
+    }
+    if (g_ecam_window_count >= kMaxEcamWindows)
+    {
+        return;
+    }
+
+    // Graceful fallback if the MMIO arena is tight: halve the requested
+    // bus window down to a 16 MiB floor before giving up.
+    u64 try_bytes = plan.map_bytes;
+    void* virt = mm::MapMmio(plan.phys_base, try_bytes);
+    while (virt == nullptr && try_bytes > (16ULL << 20u))
+    {
+        try_bytes >>= 1u;
+        virt = mm::MapMmio(plan.phys_base, try_bytes);
+    }
+    if (virt == nullptr)
+    {
+        KLOG_WARN_V("drivers/pci", "MCFG present but MapMmio failed — falling back to port-IO (base)", plan.phys_base);
+        return;
+    }
+
+    const u64 mapped_buses = try_bytes >> 20u;
+    const u8 end_bus = static_cast<u8>(static_cast<u64>(plan.start_bus) + mapped_buses - 1ULL);
+    {
+        // FindEcamWindow reads the table under g_pci_config_lock: store the
+        // window before publishing the count that makes it visible.
+        sync::SpinLockGuard guard(g_pci_config_lock);
+        g_ecam_windows[g_ecam_window_count] = EcamWindow{
+            .phys = plan.phys_base,
+            .virt = static_cast<volatile u8*>(virt),
+            .segment = plan.segment_group,
+            .start_bus = plan.start_bus,
+            .end_bus = end_bus,
+        };
+        ++g_ecam_window_count;
+    }
+    remaining_budget = (remaining_budget >= try_bytes) ? (remaining_budget - try_bytes) : 0ULL;
+
+    arch::SerialWrite("[pci] ECAM online seg=");
+    arch::SerialWriteHex(plan.segment_group);
+    arch::SerialWrite(" base=");
+    arch::SerialWriteHex(plan.phys_base);
+    arch::SerialWrite(" buses=");
+    arch::SerialWriteHex(u32(plan.start_bus));
+    arch::SerialWrite("..");
+    arch::SerialWriteHex(u32(end_bus));
+    arch::SerialWrite(" virt=");
+    arch::SerialWriteHex(reinterpret_cast<u64>(virt));
+    arch::SerialWrite("\n");
+}
+
+// Map the ACPI MCFG ECAM apertures into the kernel MMIO arena within a
+// bounded 64 MiB total budget (up to 64 buses per segment entry) so real
+// desktop/laptop PCIe hierarchies beyond bus 15 are reachable without
+// exhausting the 512 MiB MMIO arena.
+//
+// Maps at most once per boot. MCFG is a static firmware table (the
+// apertures never move) and the MMIO arena is a bump allocator that never
+// recycles virtual space, so re-mapping on every Teardown/Enumerate cycle
+// (Device Manager Rescan, the "pci" fault-domain restart) leaked up to
+// 64 MiB of arena per cycle until MapMmio failed for every later driver.
+// The windows survive PciTeardown and every later PciEnumerate reuses them.
+// While no window is mapped yet the pass is retried: an enumeration that
+// ran before the ACPI tables were parsed saw no MCFG, and a failed MapMmio
+// consumes no arena.
+void MapEcamWindows()
+{
+    if (g_ecam_window_count != 0u)
+    {
+        return;
+    }
+
+    u64 ecam_budget = kMaxEcamTotalBytes;
+    const u32 mcfg_count = ::duetos::acpi::McfgEntryCount();
+    if (mcfg_count > 0u)
+    {
+        for (u32 i = 0u; i < mcfg_count; ++i)
+        {
+            MapMcfgRecord(::duetos::acpi::McfgEntry(i), ecam_budget);
+        }
+    }
+    else
+    {
+        const u64 mcfg_base = ::duetos::acpi::McfgAddress();
+        const u8 mcfg_start = ::duetos::acpi::McfgStartBus();
+        const u8 mcfg_end = ::duetos::acpi::McfgEndBus();
+        if (mcfg_base != 0ULL && mcfg_end >= mcfg_start)
+        {
+            const ::duetos::acpi::McfgRecord fallback_rec{
+                .base_address = mcfg_base,
+                .segment_group = 0u,
+                .start_bus = mcfg_start,
+                .end_bus = mcfg_end,
+            };
+            MapMcfgRecord(fallback_rec, ecam_budget);
+        }
+    }
+
+    if (g_ecam_window_count == 0u)
+    {
+        // No MCFG at all — typical on QEMU TCG or very old firmware.
+        // Not an error; logged at info so a regression that hides a
+        // real MCFG behind an enumerator bug is still spottable, but
+        // a clean boot doesn't get a warn-tagged line. Once per boot: the
+        // pass is retried on every enumeration while no window is mapped.
+        KLOG_ONCE_INFO("drivers/pci", "no MCFG — using legacy port-IO (bus 0 only)");
+    }
+}
+
 } // namespace
 
 void PciEnumerate()
@@ -1053,98 +1249,7 @@ void PciEnumerate()
     }
     g_pci_enumerated = true;
 
-    // Map ACPI MCFG ECAM apertures into the kernel MMIO arena within a
-    // bounded 64 MiB total budget (up to 64 buses per segment entry) so
-    // real desktop/laptop PCIe hierarchies beyond bus 15 are reachable
-    // without exhausting the 512 MiB MMIO arena.
-    auto map_mcfg_record = [](const ::duetos::acpi::McfgRecord& rec, u64& remaining_budget)
-    {
-        if (g_ecam_window_count >= kMaxEcamWindows)
-        {
-            return;
-        }
-        const detail::EcamWindowPlan plan = detail::PlanEcamWindow(
-            rec.base_address, rec.segment_group, rec.start_bus, rec.end_bus, remaining_budget, kMaxEcamBytesPerEntry);
-        if (!plan.valid)
-        {
-            return;
-        }
-
-        // Graceful fallback if the MMIO arena is tight: halve the requested
-        // bus window down to a 16 MiB floor before giving up.
-        u64 try_bytes = plan.map_bytes;
-        void* virt = mm::MapMmio(plan.phys_base, try_bytes);
-        while (virt == nullptr && try_bytes > (16ULL << 20u))
-        {
-            try_bytes >>= 1u;
-            virt = mm::MapMmio(plan.phys_base, try_bytes);
-        }
-        if (virt != nullptr)
-        {
-            const u64 mapped_buses = try_bytes >> 20u;
-            const u8 end_bus = static_cast<u8>(static_cast<u64>(plan.start_bus) + mapped_buses - 1ULL);
-            g_ecam_windows[g_ecam_window_count++] = EcamWindow{
-                .phys = plan.phys_base,
-                .virt = static_cast<volatile u8*>(virt),
-                .segment = plan.segment_group,
-                .start_bus = plan.start_bus,
-                .end_bus = end_bus,
-            };
-            remaining_budget = (remaining_budget >= try_bytes) ? (remaining_budget - try_bytes) : 0ULL;
-
-            arch::SerialWrite("[pci] ECAM online seg=");
-            arch::SerialWriteHex(plan.segment_group);
-            arch::SerialWrite(" base=");
-            arch::SerialWriteHex(plan.phys_base);
-            arch::SerialWrite(" buses=");
-            arch::SerialWriteHex(u32(plan.start_bus));
-            arch::SerialWrite("..");
-            arch::SerialWriteHex(u32(end_bus));
-            arch::SerialWrite(" virt=");
-            arch::SerialWriteHex(reinterpret_cast<u64>(virt));
-            arch::SerialWrite("\n");
-        }
-        else
-        {
-            KLOG_WARN_V("drivers/pci", "MCFG present but MapMmio failed — falling back to port-IO (base)",
-                        plan.phys_base);
-        }
-    };
-
-    u64 ecam_budget = kMaxEcamTotalBytes;
-    const u32 mcfg_count = ::duetos::acpi::McfgEntryCount();
-    if (mcfg_count > 0u)
-    {
-        for (u32 i = 0u; i < mcfg_count; ++i)
-        {
-            map_mcfg_record(::duetos::acpi::McfgEntry(i), ecam_budget);
-        }
-    }
-    else
-    {
-        const u64 mcfg_base = ::duetos::acpi::McfgAddress();
-        const u8 mcfg_start = ::duetos::acpi::McfgStartBus();
-        const u8 mcfg_end = ::duetos::acpi::McfgEndBus();
-        if (mcfg_base != 0ULL && mcfg_end >= mcfg_start)
-        {
-            const ::duetos::acpi::McfgRecord fallback_rec{
-                .base_address = mcfg_base,
-                .segment_group = 0u,
-                .start_bus = mcfg_start,
-                .end_bus = mcfg_end,
-            };
-            map_mcfg_record(fallback_rec, ecam_budget);
-        }
-    }
-
-    if (g_ecam_window_count == 0u)
-    {
-        // No MCFG at all — typical on QEMU TCG or very old firmware.
-        // Not an error; logged at info so a regression that hides a
-        // real MCFG behind an enumerator bug is still spottable, but
-        // a clean boot doesn't get a warn-tagged line.
-        KLOG_INFO("drivers/pci", "no MCFG — using legacy port-IO (bus 0 only)");
-    }
+    MapEcamWindows();
 
     // Walk bus 0 first; recursive bridge descent picks up the rest
     // of the tree. When ECAM is online we also sweep every mapped
@@ -1174,6 +1279,14 @@ void PciEnumerate()
     }
 
     core::LogWithValue(core::LogLevel::Info, "drivers/pci", "enumerated devices", g_device_count);
+    if (g_device_table_logged && g_device_count == g_logged_device_count &&
+        g_ecam_window_count == g_logged_ecam_windows)
+    {
+        return;
+    }
+    g_device_table_logged = true;
+    g_logged_device_count = g_device_count;
+    g_logged_ecam_windows = g_ecam_window_count;
     for (u64 i = 0; i < g_device_count; ++i)
     {
         const Device& d = g_devices[i];
@@ -1212,12 +1325,19 @@ void PciEnumerate()
         // Type-0 endpoints expose up to 6 BAR slots (64-bit BARs consume two
         // adjacent slots). Inspect every slot so >4 GiB 64-bit GPU/ReBAR/NVMe
         // apertures on BAR1/BAR2+ surface cleanly in the boot log while
-        // preserving the exact `bar0=` tag format.
+        // preserving the exact `bar0=` tag format. A rescan logs the set
+        // sized by the first enumeration that saw the function instead of
+        // re-sizing BARs under a live driver (EnumerationBars).
         if ((d.header_type & 0x7F) == 0x00)
         {
-            for (u8 slot = 0u; slot < 6u;)
+            const Bar* bars = EnumerationBars(d);
+            if (bars == nullptr)
             {
-                const Bar bar = PciReadBar(d.addr, slot);
+                arch::SerialWrite(" bars=unsized");
+            }
+            for (u8 slot = 0u; bars != nullptr && slot < 6u;)
+            {
+                const Bar bar = bars[slot];
                 if (bar.size != 0ULL)
                 {
                     arch::SerialWrite(" bar");
@@ -1278,17 +1398,75 @@ void PciTeardown()
         g_devices[i] = Device{};
     }
     g_device_count = 0;
-    // Forget every ECAM aperture. The MMIO mapping leaks because
-    // the kernel arena is a bump allocator (same caveat the
-    // framebuffer teardown documents). A future slice that
-    // adds a real MMIO unmap path can wire it in here.
-    for (u32 i = 0u; i < kMaxEcamWindows; ++i)
-    {
-        g_ecam_windows[i] = EcamWindow{};
-    }
-    g_ecam_window_count = 0u;
+    // The ECAM windows are deliberately kept: the apertures are fixed by
+    // firmware, and the bump MMIO arena could not reclaim them anyway, so
+    // the next PciEnumerate reuses them instead of re-mapping (see
+    // MapEcamWindows).
     g_pci_enumerated = false;
-    KLOG_INFO("drivers/pci", "teardown — bus enumeration cleared");
+    KLOG_DEBUG("drivers/pci", "teardown — bus enumeration cleared");
+}
+
+void PciRescanSelfTest()
+{
+    // Snapshot the boot enumeration, then run the Rescan / "pci"
+    // fault-domain cycle. The cycle must reuse the ECAM windows (same
+    // count, same virtual bases), consume no MMIO arena, and find the
+    // same devices. A regression that re-maps the MCFG apertures shows
+    // up as new window bases and >= 16 MiB of arena per cycle; the arena
+    // bound tolerates an unrelated small MapMmio on another CPU.
+    constexpr u32 kCycles = 2u;
+    const u64 devices_before = g_device_count;
+    const u32 windows_before = g_ecam_window_count;
+    volatile u8* bases_before[kMaxEcamWindows] = {};
+    for (u32 i = 0u; i < windows_before; ++i)
+    {
+        bases_before[i] = g_ecam_windows[i].virt;
+    }
+    const u64 arena_before = mm::PagingStatsRead().mmio_arena_used_bytes;
+
+    for (u32 cycle = 0u; cycle < kCycles; ++cycle)
+    {
+        PciTeardown();
+        PciEnumerate();
+    }
+
+    u64 fail_mask = 0;
+    if (g_ecam_window_count != windows_before)
+    {
+        fail_mask |= 1u;
+    }
+    for (u32 i = 0u; i < windows_before && i < g_ecam_window_count; ++i)
+    {
+        if (g_ecam_windows[i].virt != bases_before[i])
+        {
+            fail_mask |= 2u;
+        }
+    }
+    const u64 arena_growth = mm::PagingStatsRead().mmio_arena_used_bytes - arena_before;
+    if (arena_growth >= (16ULL << 20u))
+    {
+        fail_mask |= 4u;
+    }
+    if (g_device_count != devices_before)
+    {
+        fail_mask |= 8u;
+    }
+
+    if (fail_mask != 0u)
+    {
+        KLOG_WARN_V("drivers/pci", "rescan selftest FAIL (1=window count 2=window base 4=arena 8=devices)", fail_mask);
+        KLOG_DEBUG_V("drivers/pci", "rescan selftest arena growth (bytes)", arena_growth);
+        KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x50430000u /* 'PC' */ | fail_mask);
+        arch::SerialWrite("[pci-rescan-selftest] FAIL\n");
+        return;
+    }
+    arch::SerialWrite("[pci-rescan-selftest] PASS (cycles=");
+    arch::SerialWriteHex(kCycles);
+    arch::SerialWrite(" ecam_windows=");
+    arch::SerialWriteHex(windows_before);
+    arch::SerialWrite(" devices=");
+    arch::SerialWriteHex(devices_before);
+    arch::SerialWrite(")\n");
 }
 
 } // namespace duetos::drivers::pci

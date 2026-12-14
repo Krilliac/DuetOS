@@ -2,6 +2,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "log/klog.h"
 #include "sched/sched.h"
 #include "sync/lockdep.h"
 
@@ -19,10 +20,12 @@ namespace
 void PublishOwner(AdaptiveMutex& m, u64 owner_id)
 {
     bool inconsistent = false;
+    u64 stale_owner_id = 0;
     const IrqFlags flags = SpinLockAcquire(m.m_publication_lock);
     if (m.m_published_held)
     {
         inconsistent = true;
+        stale_owner_id = m.m_published_owner_id;
     }
     else
     {
@@ -33,6 +36,13 @@ void PublishOwner(AdaptiveMutex& m, u64 owner_id)
 
     if (inconsistent)
     {
+        // The scheduler mutex says this task owns the lock, so every earlier
+        // holder released it, yet one release left its publication behind.
+        // Name both identities: the stale id is the task whose Unlock skipped
+        // the clear (see the identity-mismatch WARN in AdaptiveMutexUnlock).
+        // core::Panic fires ProbeId::kPanicEnter for an attached debugger.
+        KLOG_WARN_V("sync/adaptive-mutex", "scheduler acquire found a stale published owner, stale id", stale_owner_id);
+        KLOG_DEBUG_V("sync/adaptive-mutex", "acquiring task id", owner_id);
         PanicAdaptive("published owner already set after scheduler acquire");
     }
 }
@@ -59,11 +69,23 @@ void AdaptiveMutexUnlock(AdaptiveMutex& m)
         return;
     }
 
+    // CurrentTaskId must be migration-safe here (sched::CurrentTask masks
+    // IRQs across its per-CPU read). A stale identity would route the real
+    // owner through the non-owner branch below, where sched::MutexUnlock's
+    // own IRQ-off owner test still releases the lock, stranding the
+    // publication for the next acquirer's PublishOwner panic.
     const u64 current_id = sched::CurrentTaskId();
     const IrqFlags flags = SpinLockAcquire(m.m_publication_lock);
     if (!m.m_published_held || m.m_published_owner_id != current_id)
     {
+        const u64 published_owner_id = m.m_published_held ? m.m_published_owner_id : ~u64{0};
         SpinLockRelease(m.m_publication_lock, flags);
+        // Always a caller or identity bug. Logged before the scheduler's own
+        // non-owner diagnostic, which stays silent when the scheduler mutex
+        // really is ours and only the published identity disagrees.
+        KLOG_WARN_V("sync/adaptive-mutex", "unlock by a task that is not the published owner, published id",
+                    published_owner_id);
+        KLOG_DEBUG_V("sync/adaptive-mutex", "unlocking task id", current_id);
         // Preserve sched::Mutex's non-owner diagnostic without corrupting the
         // published state that belongs to the real holder.
         sched::MutexUnlock(&m.m_mutex);

@@ -16,6 +16,152 @@ the firewall drops on its default policy. There is no permissive mode,
 no "allow on timeout" switch, and no blanket allow-everything token.
 Every widening of the gate is per-item, explicit, and logged.
 
+## Image guard boot mode
+
+The guard boots in **Enforce** (deep-pass A-S8, 2026-12-12). A Warn or
+Deny verdict opens the prompt above, which default-denies after 10 s. The
+mode comes from `GuardResolveBootMode` in
+`kernel/security/guard_boot_policy.h`:
+
+| Cmdline | Mode | Boot log |
+|---|---|---|
+| (none) | Enforce | `[guard] init (mode=enforce, source=default)` |
+| `guard=enforce` | Enforce | `source=operator cmdline` |
+| `guard=advisory` | Advisory (operator choice) | `source=operator cmdline` plus a `[W]` line; a Deny verdict is logged as `would DENY ... operator choice` and the image loads |
+| any other `guard=` value | Enforce | `source=default; unrecognised guard= value ignored` plus a `[W]` line |
+
+There is no cmdline route to `Off`. The last `guard=` token wins. The
+runtime switches need the same authority: the shell `guard
+advisory|enforce|off` needs `kCapDebug`, and the Control Center guard
+toggle needs an admin session (`AuthIsAdmin`).
+`[guard-default-mode-selftest] PASS` proves a Deny verdict is enforced in
+the default mode (it prints SKIP on an operator `guard=advisory` boot).
+
+**Kernel-embedded images.** A **Warn** verdict on image bytes that lie
+inside the kernel's read-only `[_rodata_start, _rodata_end)` range (for
+example the embedded `ring3-hello-pe` smoke binary) is allowed without a
+prompt and logged as `allowed without prompt (kernel provenance)`. Those
+bytes are covered by the kernel image's own integrity. A **Deny** verdict
+on them still prompts. Bytes loaded from any filesystem never take this
+path.
+
+**`block_unsigned` fails closed.** DuetOS has no Authenticode verifier,
+so a PE with a certificate table is not treated as signed:
+`PeMitigationInfo::has_cert_table` records only that the directory is
+present, `authenticode_verified` is never set, and a rule with
+`block_unsigned` flags every PE as `kViolationUnsigned`. The **default**
+mitigation policy is still `Permissive`, which does not set
+`block_unsigned`. Unsigned images therefore still load under Enforce
+unless a per-image rule (keyed by image name) sets it. Making the default
+block them would refuse every PE in the tree, all of which are unsigned,
+until an Authenticode verifier exists (`// GAP:` in
+`guard_mitigations.h`). The decision
+table and the boot-mode parser are pinned by
+`tests/host/test_w2g_guard_policy.cpp`.
+
+## Per-process Exploit Guard rules at load time
+
+The per-image Exploit Guard table (`ExploitGuardTable`, keyed by the
+**host** process's main image, by case-insensitive basename) is enforced
+when a PE is loaded (deep-pass A-S13, 2026-12-13). Before this it was
+consulted only by self-tests, so a rule changed nothing.
+
+- **Source.** `guard-exploit=<image>:<profile>` on the kernel command
+  line, one rule per token. Profiles:
+  - `permissive`: nothing enforced.
+  - `signed-dlls`: the unsigned-DLL block alone. Only kernel-embedded
+    DLLs may join the process; the host image itself is not judged.
+  - `hardened`: strict W^X plus the Baseline static flags (NX, ASLR,
+    no W+X section).
+  - `strict`: everything, including the static `block_unsigned` flag.
+    With no Authenticode verifier that refuses **every disk image**
+    (a disk .exe as well as every disk DLL). A kernel-embedded image
+    passes the signature part and must still carry NX, ASLR, high
+    entropy VA, CFG and CET.
+  `GuardInit` seeds the rules after the stored exceptions. Malformed
+  tokens are counted and reported with a `[W]` line. With no token,
+  every process gets the `Permissive` default and nothing is refused.
+  `*` as the image sets the default rule for **every** process, so
+  `guard-exploit=*:strict` refuses every PE read from disk.
+- **Which name a rule matches.** `SpawnPeCommon` picks one host name
+  per process (`ExploitGuardHostName`): the image's origin path when the
+  spawner read it from disk (Start-menu shortcuts, Files-app FAT32
+  launches, `SpawnPeFromFat32`), otherwise the spawner's label. A menu
+  display label or a Files-app tag cut to 39 characters therefore never
+  decides the rule when a path exists.
+  The guard takes the leaf after the last `/`, `\` or `:`, so
+  `fat32-launch:GAME.EXE`, `ramfs-launch:game.exe`, `C:\Games\game.exe`
+  and `/APPS/GAME.EXE` all match `guard-exploit=game.exe:strict`. A
+  rule name containing `:` is rejected, because no host leaf can
+  contain one. Embedded images launched from the desktop menu or the
+  smoke harness carry no file name; their rule must name the spawn
+  label (for example `ring3-hello-pe`).
+- **Fail closed on unmatchable names.** While any rule is installed (or
+  the default rule enforces anything), a host whose leaf cannot be
+  normalized (empty, whitespace inside, 64 bytes or longer) is refused
+  under Enforce with violation bit `kEgViolationUnidentifiedHost`.
+- **Rename defeats a rule.** Rules are keyed by name only. Copying or
+  renaming the .exe escapes its rule. The table also accepts SHA-256
+  keys, but no load path hashes the host image (a streamed PE has only
+  its header prefix in memory, and a runtime `LoadLibrary` knows the
+  host only by the name recorded at spawn), so a digest rule never
+  matches a load. `// GAP:` at `GuardAdmitHostImage`.
+- **Spawn.** `PeLoad` / `PeLoadStream` call
+  `ExploitGuardAdmitsLoadSet` right after `Gate`. The main image is
+  checked against its own rule (strict W^X: no writable+executable
+  section, and a section table the walk could not finish counts as
+  W+X; the rule's static mitigation flags). Every DLL the spawner
+  already mapped (the kernel-embedded set, `/LIB`, side-by-side
+  imports) is checked against the same host rule, which adds the
+  unsigned-DLL block. One refusal fails the whole spawn.
+- **Runtime `LoadLibrary`.** After `PeLoad` succeeds, `SpawnPeCommon`
+  records the normalized leaf of that same host name in
+  `Process::exploit_guard_host` (`RecordExploitGuardHostIdentity`;
+  empty when it cannot be normalized). `SYS_DLL_LOAD_FROM_PATH` keys
+  the host rule on that record, never on `Process::name` (the display
+  label): the side-by-side branch sets `SxsSource::host_image` to it,
+  so `SxsLoadNamed` (through `SxsExploitGuardAdmits`) checks every DLL
+  it maps, transitive imports included; the ramfs `/lib` branch passes
+  its bytes to `GuardAdmitDllImage` and fails with last error 577
+  (`ERROR_INVALID_IMAGE_HASH`) on refusal. Spawn time and run time
+  therefore resolve the same rule, and an unidentified host fails
+  closed at run time exactly as it did at spawn.
+  `tools/test/test-runtime-dll-load-contract.py` pins those call
+  sites.
+- **Signed.** Only bytes inside the kernel's `.rodata` count as signed,
+  for the unsigned-DLL block and for the static `block_unsigned` flag
+  alike. With no Authenticode verifier, a `block_unsigned_dll` rule
+  (`signed-dlls`, `strict`) refuses every disk DLL.
+- **Mode.** The live guard mode applies: Enforce refuses (`[W]
+  exploit-guard DENY ...` plus an `ImageRejected` event), Advisory logs
+  `would DENY` and allows, Off allows. Each check takes the table lock
+  once, so the rule that decides which flags to evaluate is the rule
+  that judges them. A host with no enforcing rule is not parsed; with
+  one, the bounded PE header walk runs under the lock.
+- **Proof.** The `[guard-mitigation-selftest] PASS` line now ends with
+  `load-time unsigned-DLL block enforced`, covering a launcher-tagged
+  host name too. Its failure leg fires `kBootSelftestFail` with value
+  15. The Exploit Guard self-test legs run on a private table under
+  their own lock, because `guard test` re-runs them from the shell at
+  runtime: they never add rules to, or count hits in, the live table.
+  `tests/host/test_w3sa4_exploit_guard_load.cpp` runs the shared
+  decision (`EvaluateExploitLoad`) and compiles the real
+  `ExploitGuardAdmitsLoadSet` out of `pe_loader.cpp` and
+  `SxsExploitGuardAdmits` out of `sxs_dll.cpp`.
+
+Not wired yet, and marked `// GAP:` in `guard.cpp`:
+`GuardValidateIndirectCallTarget` (CFG) has no caller because the loader
+does not publish a CFG target bitmap from `GuardCFFunctionTable` (and
+the 4096-target bitmap is too small for real images).
+`GuardCheckStackPivot` has no caller because its hook point is the
+native/NT syscall dispatcher in `kernel/syscall/`. Stack bounds are
+recorded for the PE main thread (`Process::stack`, `user_stack_va`)
+and for Win32 threads (`user_stack_va`, `stack_slot_lo`). Linux
+`clone()` threads run on stacks the caller supplies, with no recorded
+range, and Win32 fibers legitimately move RSP onto heap stacks. A check
+therefore needs a per-task record of the current stack that fiber
+switches update.
+
 ## Image guard exceptions
 
 ### Identity
@@ -31,14 +177,49 @@ cost this accepts (an updated binary must be re-approved).
 
 | Route | Who can use it | When |
 |---|---|---|
-| Answer `a` at the prompt | anyone at the console/serial | Enforce mode, Warn or Deny verdict |
+| Answer `a` + Enter at the prompt | an authenticated **admin** session, login gate / lock screen down | Enforce mode, Warn or Deny verdict |
 | `guard except add <sha256>` | `kCapDebug` | any time |
 | `guard-allow=<sha256>[,...]` boot token | whoever sets the cmdline | boot, unattended |
 
-The prompt offers three keys, not two:
+The prompt reads raw PS/2 and COM1, so who may answer it is checked first
+(`GuardPromptAuthorized` in `kernel/security/guard_boot_policy.h`). With
+no session, a non-admin session, or the login gate or lock screen up,
+the guard logs `prompt suppressed ... no admin session at the console -
+default-deny` and refuses without prompting. Only the console that owns
+the admin session may answer (`GuardPromptAcceptsChannel`): a session
+opened at the COM1 login gate answers on COM1 only, any other console
+session on the local keyboard only, so a serial line (IPMI SOL, a BMC)
+cannot approve for a local admin. A drsh (network) admin session gets no
+prompt and a default-deny, since neither console belongs to it. A gate login counts as a COM1 session only if
+every key typed into the gate since it came up came from COM1; mixed
+input is a local session. The owning console is checked again at the
+moment of decision. Known limit: the prompt reads the raw PS/2 ring, so a
+USB (HID) keyboard cannot answer and the prompt times out to deny on
+USB-only machines (`// GAP:` in `guard.cpp`). Input buffered before the prompt is flushed.
+Allow needs a sequence ordinary typing cannot produce: at least 1 s with
+no key at all (from the prompt appearing, and from every key since),
+then a lone `y` or `a`, then Enter with no key in between. Any other key
+disarms and restarts the quiet second. `n` denies at once. Authority is
+checked again at the moment of decision. All of this is pinned by
+`tests/host/test_w2g_guard_policy.cpp`, including typed streams such as
+`ls -la`, `today`, `say` and `a` early and late.
+
+COM1 is read through `arch::SerialReadByteNonblocking`, the same read the
+serial-input pump and the sealing console use: a line status of 0xFF
+means no UART decodes 0x3F8 (the floating bus; `SerialLsrRxReady` in
+`kernel/arch/x86_64/serial.h`), so it reports no byte and the receive
+register is never read. A machine without COM1 therefore never feeds the
+prompt a phantom serial byte, and the pump's drain loop still reaches its
+sleep there. Every pass takes one byte from COM1 and one from the PS/2
+ring, so a busy serial line never starves the keyboard, and the console
+that does not own the session is drained and ignored. The pre-prompt
+flush runs until the PS/2 ring is empty (`Ps2KeyboardRawPending`), so a
+key release in the queue does not end it early. The real `PromptUser`
+and `FlushPromptInput`, compiled over faked ports, are pinned by
+`tests/host/test_guard_prompt_gp.cpp`.
 
 ```
-[guard]  Allow once [y] / Always — add exception [a] / Deny [n] — 10s default-deny. >
+[guard]  Wait 1s, then: Allow once [y, Enter] / Always - add exception [a, Enter] / Deny [n] - 10s default-deny. >
 ```
 
 `y` lets this one load through and stores nothing. `a` also records a

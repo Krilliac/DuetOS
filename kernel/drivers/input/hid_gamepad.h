@@ -49,6 +49,24 @@ inline constexpr u16 kGamepadCapsFfbSupported = 0x0001;
 // buffer the xHCI layer stages reports through.
 inline constexpr u32 kGamepadRumbleReportMax = 64;
 
+// HID descriptor limits. These two are separate literals from the Rust
+// usbhid parser's MAX_REPORT_COUNT / MAX_INPUT_REPORT_BITS
+// (kernel/drivers/usb/hid_rust/src/lib.rs): nothing shared crosses the
+// FFI boundary, so the values are kept equal by hand and
+// tools/test/test-hid-report-limits-contract.py fails if they drift.
+
+// Cap on a declared HID Report Count. GamepadExtractLayout clamps every
+// Report Count item to it so a descriptor declaring 0xFFFFFFFF fields
+// cannot stall enumeration in a per-field loop.
+inline constexpr u32 kGamepadHidMaxReportCount = 4096;
+
+// Largest Input payload (all Input items summed, in bits) a gamepad
+// layout may describe. Far past any interrupt-IN report the xHCI layer
+// can deliver (at most 3 KiB per service interval); a descriptor whose
+// Input items add up to more is rejected rather than producing field
+// offsets that wrap u32.
+inline constexpr u32 kGamepadMaxInputReportBits = 4096u * 8u;
+
 // Byte length of the generic XInput-style rumble report
 // { 0x00, 0x08, 0x00, left, right, 0x00, 0x00, 0x00 }.
 inline constexpr u32 kGamepadXInputRumbleReportBytes = 8;

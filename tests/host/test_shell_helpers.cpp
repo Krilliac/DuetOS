@@ -6,11 +6,46 @@
 #include <cstdio>
 
 #define DUETOS_HOST_TEST 1
+#include "shell/shell.h"
 #include "shell/shell_internal.h"
 
 namespace duetos::drivers::video
 {
 void ConsoleWriteChar(char) {}
+
+// Minimal console-mux fake for the ShellMuxResolveActive / ShellMuxSwitchLive
+// inlines. `g_fake_close_after_check` closes that session right after the
+// next open-check returns, i.e. a close from another task landing between
+// that check and whatever the caller does next.
+ConsoleMuxSession g_fake_sessions[kMaxMuxSessions];
+ConsoleSessionId g_fake_active = kConsoleSessionDefault;
+ConsoleSessionId g_fake_close_after_check = kConsoleSessionInvalid;
+
+bool ConsoleMuxIsSessionOpen(ConsoleSessionId sid)
+{
+    if (sid >= kMaxMuxSessions)
+        return false;
+    const bool open = g_fake_sessions[sid].open;
+    if (sid == g_fake_close_after_check)
+    {
+        g_fake_sessions[sid].open = false;
+        g_fake_close_after_check = kConsoleSessionInvalid;
+    }
+    return open;
+}
+
+bool ConsoleMuxSetActiveSession(ConsoleSessionId sid)
+{
+    if (sid >= kMaxMuxSessions || !g_fake_sessions[sid].open)
+        return false;
+    g_fake_active = sid;
+    return true;
+}
+
+ConsoleMuxSession* ConsoleMuxGetSession(ConsoleSessionId sid)
+{
+    return (sid < kMaxMuxSessions && g_fake_sessions[sid].open) ? &g_fake_sessions[sid] : nullptr;
+}
 } // namespace duetos::drivers::video
 
 namespace
@@ -96,12 +131,123 @@ void TestShellState()
     Check(ShellLastExit() == 0, "ShellSetExit-0");
 }
 
+// w2r: each history entry remembers whether COM1 typed it, so a recall
+// (arrows, `!!`, `!N`) runs as Serial input again.
+void TestHistoryOrigin()
+{
+    HistoryPush("whoami", /*from_serial=*/true);
+    HistoryPush("uptime");
+    Check(HistoryEntryFromSerial(HistoryAt(2)), "history-origin-serial-kept");
+    Check(!HistoryEntryFromSerial(HistoryAt(1)), "history-origin-local");
+    Check(!HistoryEntryFromSerial("whoami"), "history-origin-foreign-pointer");
+    char out[64];
+    bool serial = true;
+    Check(HistoryRecallInto("!!", out, sizeof(out), &serial) == HistoryRecallResult::Expanded && !serial,
+          "history-recall-local");
+    const u32 whoami_index = g_history_count - 1u; // display index, oldest first
+    char ref[8] = {'!', static_cast<char>('0' + whoami_index), '\0'};
+    Check(HistoryRecallInto(ref, out, sizeof(out), &serial) == HistoryRecallResult::Expanded && StrEq(out, "whoami") &&
+              serial,
+          "history-recall-serial");
+    Check(HistoryRecallInto("!99", out, sizeof(out), &serial) == HistoryRecallResult::NoSuchEntry && !serial,
+          "history-recall-miss-clears");
+    // A duplicate of the newest entry keeps the lower trust of the two.
+    HistoryPush("uptime", /*from_serial=*/true);
+    Check(HistoryEntryFromSerial(HistoryAt(1)), "history-origin-duplicate-serial");
+    // A slot reused by a local line drops the old serial mark.
+    for (u32 i = 0; i < kHistoryCap; ++i)
+    {
+        char cmd[8] = {'c', 'm', 'd', static_cast<char>('0' + i), '\0'};
+        HistoryPush(cmd);
+    }
+    bool any_serial = false;
+    for (u32 n = 1; n <= g_history_count; ++n)
+        any_serial = any_serial || HistoryEntryFromSerial(HistoryAt(n));
+    Check(!any_serial, "history-origin-slot-reuse");
+
+    // Marks follow their console session (the mux swaps the rings; here
+    // only the bits move). Session 0 has no serial entries.
+    g_history_serial = 0;
+    Check(!HistoryOriginSwitch(0, 1, /*outgoing_line=*/true), "origin-switch-to-1");
+    HistoryPush("id", /*from_serial=*/true); // typed on COM1 in session 1
+    Check(g_history_serial != 0, "origin-session1-serial");
+    Check(HistoryOriginSwitch(1, 0, false) && g_history_serial == 0, "origin-back-to-0-line-mark");
+    Check(!HistoryOriginSwitch(0, 1, false) && g_history_serial != 0, "origin-session1-parked");
+    // Session 1 closes externally: the fallback reloads session 0's ring,
+    // so session 0's bits come back and session 1's are dropped, never
+    // parked as session 0's at the next switch.
+    Check(!HistoryOriginFallback() && g_history_serial == 0, "origin-fallback-loads-session0");
+    (void)HistoryOriginSwitch(0, 2, false);
+    (void)HistoryOriginSwitch(2, 0, false);
+    Check(g_history_serial == 0, "origin-fallback-no-leak-into-session0");
+    // An unknown session id is treated as all-serial (fails safe).
+    Check(HistoryOriginSwitch(0, 99, false) && g_history_serial == 0xFF, "origin-unknown-session");
+    (void)HistoryOriginSwitch(99, 0, false);
+}
+
+// A session closed from another task between an open-check and the mux
+// fallback: the fallback must be reported by the resolve's own check, so the
+// origin bits are reloaded with session 0's ring (the original I1 race).
+void TestFallbackObservedOnce()
+{
+    using namespace duetos::drivers::video;
+    using duetos::core::ShellMuxResolveActive;
+    using duetos::core::ShellMuxSwitchLive;
+    using duetos::core::ShellSessionLiveView;
+    for (u32 i = 0; i < kMaxMuxSessions; ++i)
+        g_fake_sessions[i] = ConsoleMuxSession{};
+    for (u32 i = 0; i < 3; ++i)
+        g_fake_sessions[i].open = true;
+    g_fake_sessions[0].history_count = 1;
+    g_fake_sessions[0].history[0][0] = 'z';
+
+    char input[kMuxLineEditCap] = {};
+    u32 len = 0;
+    char history[kMuxHistoryDepth][kMuxLineEditCap] = {};
+    u32 head = 0, count = 0, cursor = 0;
+    ConsoleSessionId active = 1;
+    bool redraw = true;
+    const ShellSessionLiveView view{input, &len, history, &head, &count, &cursor, &active, &redraw};
+
+    // Origin bits: session 0 has none parked; session 1's are live.
+    g_history_serial = 0;
+    (void)HistoryOriginSwitch(0, 1, false);
+    g_history_serial = 0x01;
+
+    // A separate pre-check sees session 1 open; the close lands right after.
+    g_fake_close_after_check = 1;
+    const bool sampled_open = ConsoleMuxIsSessionOpen(active);
+    bool fell_back = false;
+    const ConsoleSessionId sid = ShellMuxResolveActive(view, &fell_back);
+    Check(sampled_open, "fallback-race-presample-saw-open");
+    Check(fell_back && sid == kConsoleSessionDefault && count == 1 && history[0][0] == 'z',
+          "fallback-race-resolve-reports-own-check");
+    if (fell_back)
+        (void)HistoryOriginFallback();
+    Check(g_history_serial == 0, "fallback-race-origin-follows-ring");
+
+    // The same close between ShellActiveSession and the switch: the switch
+    // reports its own fallback, so session 0 is the outgoing session.
+    (void)HistoryOriginSwitch(0, 1, false);
+    g_history_serial = 0x01;
+    g_fake_sessions[1].open = true;
+    active = 1;
+    g_fake_close_after_check = 1;
+    (void)ConsoleMuxIsSessionOpen(active); // ShellActiveSession's resolve: open
+    Check(ShellMuxSwitchLive(2, view, &fell_back) && fell_back && active == 2, "fallback-race-switch-reports");
+    fell_back = true;
+    Check(!ShellMuxSwitchLive(1, view, &fell_back) && !fell_back, "fallback-switch-to-closed-not-fallback");
+    (void)HistoryOriginFallback();
+}
+
 } // namespace
 
 int main()
 {
     TestPathAndParseHelpers();
     TestShellState();
+    TestHistoryOrigin();
+    TestFallbackObservedOnce();
     if (g_failures != 0)
     {
         std::fprintf(stderr, "[test_shell_helpers] FAILED (%d failure(s))\n", g_failures);

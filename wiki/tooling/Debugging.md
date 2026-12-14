@@ -36,7 +36,10 @@ panic dumps interactively.
 - `inspect opcodes <path>` — first-byte opcode histogram +
   instruction-class counters over a file's executable sections.
 - `inspect arm` — latch the next spawn so we scan whatever gets
-  loaded next.
+  loaded next. The latch fires before the loader validates the image,
+  so the PE / ELF section locators treat the bytes as untrusted: every
+  header offset and size is checked in wrap-free u64 arithmetic
+  (`tests/host/test_inspect_bounds_w3s_a9.cpp`).
 
 The kernel shell also exposes ~15 `inspect *` subcommands that read
 cheap counter accessors across every subsystem (sched / mm / fs /
@@ -147,7 +150,14 @@ translate `BpError → distinct GDB E1n codes` (E12 = NoHwSlot for the
 5th-watchpoint case).
 
 Three transports: TCP (default), QEMU pty (software null-modem),
-real `/dev/ttyUSB*` (USB-UART cable to iron). Async Ctrl-C stop, SMP
+real `/dev/ttyUSB*` (USB-UART cable to iron). The stub has no
+authentication and its `m`/`M` packets read and write any kernel
+address, so `tools/qemu/run.sh` binds the TCP transport to
+`127.0.0.1:${DUETOS_GDB_PORT}` (default 1234). Exposing it on another
+interface takes an explicit `DUETOS_GDB_BIND=<IPv4 literal>`, which
+prints a warning; a non-IPv4 value is refused because it is spliced
+into QEMU's comma-separated chardev spec
+(`tools/test/test-qemu-run-gdb-bind.py` checks the QEMU argv). Async Ctrl-C stop, SMP
 NMI rendezvous, multi-thread visibility (peers as GDB threads with
 read+write registers via `Hg`+`G`+commit-on-release), and `vCont`
 resume verb all landed.

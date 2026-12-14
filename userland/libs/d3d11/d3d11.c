@@ -310,6 +310,12 @@ typedef struct ID3D11Texture2DImpl
     UINT format;  /* DXGI_FORMAT_B8G8R8A8_UNORM = 87 by default */
     BYTE* stencil;
     UINT stencil_count;
+    /* COM object that owns a borrowed `bb` (owns_bb == 0): the dxgi.dll
+     * DxTex2DBridge a view was created on. AddRef'd by tex_wrap_bridge and
+     * Released by the dtor, so the bridge -- and through it the swap chain,
+     * which refuses ResizeBuffers while a bridge lives -- outlasts every
+     * view that draws into `bb`. NULL for textures that own `bb`. */
+    void* keepalive;
 } ID3D11Texture2DImpl;
 
 struct ID3D11Texture2DVtbl
@@ -353,6 +359,11 @@ static ULONG tx_Release(ID3D11Texture2DImpl* self)
             dx_heap_free(self->stencil);
         if (self->owns_bb && self->bb)
             d3d11_bb_destroy(self->bb);
+        if (self->keepalive)
+        {
+            typedef ULONG (*PFN_Unk)(void*);
+            ((PFN_Unk)(*(void* const* const*)self->keepalive)[2])(self->keepalive);
+        }
         dx_heap_free(self);
         return 0;
     }
@@ -447,6 +458,22 @@ static ID3D11Texture2DImpl* tex_wrap(DxBackBuffer* bb, BOOL owns)
     t->bb = bb;
     t->owns_bb = owns;
     t->format = 87; /* DXGI_FORMAT_B8G8R8A8_UNORM */
+    return t;
+}
+
+/* Wrap a dxgi.dll back-buffer bridge for a view: borrows br->bb and holds a
+ * COM reference on the bridge (IUnknown::AddRef, slot 1) for the wrapper's
+ * lifetime. */
+static ID3D11Texture2DImpl* tex_wrap_bridge(DxTex2DBridge* br)
+{
+    ID3D11Texture2DImpl* t = tex_wrap(br->bb, /*owns_bb=*/0);
+    if (!t)
+        return NULL;
+    if (br->format != 0)
+        t->format = br->format;
+    typedef ULONG (*PFN_Unk)(void*);
+    ((PFN_Unk)((void* const*)br->lpVtbl)[1])(br);
+    t->keepalive = br;
     return t;
 }
 
@@ -825,9 +852,15 @@ static HRESULT d3d11sc_Present(D3D11SwapChainImpl* self, UINT sync, UINT flags)
 static D11_COLD HRESULT d3d11sc_GetBuffer(D3D11SwapChainImpl* self, UINT idx, REFIID riid, void** out)
 {
     (void)idx;
-    (void)riid;
     if (!out)
         return DX_E_POINTER;
+    if (!riid || !(dx_guid_eq(riid, &kIID_ID3D11Texture2D) || dx_guid_eq(riid, &kIID_ID3D11Resource) ||
+                   dx_guid_eq(riid, &kIID_IUnknown)))
+    {
+        /* Only the texture interface exists behind the back buffer. */
+        *out = NULL;
+        return DX_E_NOINTERFACE;
+    }
     if (!self->back)
     {
         self->back = tex_wrap(self->bb, /*owns_bb=*/1);
@@ -841,22 +874,62 @@ static D11_COLD HRESULT d3d11sc_GetBuffer(D3D11SwapChainImpl* self, UINT idx, RE
     *out = self->back;
     return DX_S_OK;
 }
+/* Win SDK layouts (dxgi.h / dxgitype.h), x64 (the only ABI this DLL is built
+ * for). DXGI_SWAP_CHAIN_DESC is 72 bytes: BufferDesc(28) SampleDesc@28
+ * BufferUsage@36 BufferCount@40 OutputWindow@48 Windowed@56 SwapEffect@60
+ * Flags@64. DXGI_SWAP_CHAIN_FULLSCREEN_DESC is 20 bytes (Windowed@16). */
+typedef struct DxgiSwapChainDescC
+{
+    UINT Width;
+    UINT Height;
+    UINT RefreshNumerator;
+    UINT RefreshDenominator;
+    UINT Format;
+    UINT ScanlineOrdering;
+    UINT Scaling;
+    UINT SampleCount;
+    UINT SampleQuality;
+    UINT BufferUsage;
+    UINT BufferCount;
+    HWND OutputWindow;
+    BOOL Windowed;
+    UINT SwapEffect;
+    UINT Flags;
+} DxgiSwapChainDescC;
+typedef struct DxgiFullscreenDescC
+{
+    UINT RefreshNumerator;
+    UINT RefreshDenominator;
+    UINT ScanlineOrdering;
+    UINT Scaling;
+    BOOL Windowed;
+} DxgiFullscreenDescC;
+_Static_assert(sizeof(void*) == 8, "x64-only DLL");
+_Static_assert(sizeof(DxgiSwapChainDescC) == 72, "DXGI_SWAP_CHAIN_DESC size");
+_Static_assert(__builtin_offsetof(DxgiSwapChainDescC, SampleCount) == 28, "SampleDesc offset");
+_Static_assert(__builtin_offsetof(DxgiSwapChainDescC, BufferUsage) == 36, "BufferUsage offset");
+_Static_assert(__builtin_offsetof(DxgiSwapChainDescC, BufferCount) == 40, "BufferCount offset");
+_Static_assert(__builtin_offsetof(DxgiSwapChainDescC, OutputWindow) == 48, "OutputWindow offset");
+_Static_assert(__builtin_offsetof(DxgiSwapChainDescC, Windowed) == 56, "Windowed offset");
+_Static_assert(__builtin_offsetof(DxgiSwapChainDescC, Flags) == 64, "Flags offset");
+_Static_assert(sizeof(DxgiFullscreenDescC) == 20, "DXGI_SWAP_CHAIN_FULLSCREEN_DESC size");
+
 static D11_COLD HRESULT d3d11sc_GetDesc(D3D11SwapChainImpl* self, void* desc)
 {
     if (desc)
     {
-        BYTE* d = (BYTE*)desc;
-        dx_memzero(d, 120);
+        DxgiSwapChainDescC* d = (DxgiSwapChainDescC*)desc;
+        dx_memzero(d, sizeof(*d));
         if (self && self->bb)
         {
-            *(UINT*)(d + 0) = self->bb->width;
-            *(UINT*)(d + 4) = self->bb->height;
-            *(UINT*)(d + 16) = 87; /* B8G8R8A8_UNORM */
-            *(UINT*)(d + 28) = 1;  /* SampleCount */
-            *(UINT*)(d + 36) = 0x20;
-            *(UINT*)(d + 40) = 2;
-            *(HWND*)(d + 48) = self->bb->hwnd;
-            *(BOOL*)(d + 56) = 1;
+            d->Width = self->bb->width;
+            d->Height = self->bb->height;
+            d->Format = 87; /* B8G8R8A8_UNORM */
+            d->SampleCount = 1;
+            d->BufferUsage = 0x20; /* DXGI_USAGE_RENDER_TARGET_OUTPUT */
+            d->BufferCount = 2;
+            d->OutputWindow = self->bb->hwnd;
+            d->Windowed = 1;
         }
     }
     return DX_S_OK;
@@ -888,16 +961,26 @@ static D11_COLD HRESULT d3d11sc_ResizeBuffers(D3D11SwapChainImpl* self, UINT buf
         if (h == 0)
             h = self->bb->height;
     }
-    /* If a back-buffer texture has been handed out, the caller may
-     * still hold refs; tell them to release first. */
-    if (self->back)
+    /* DXGI contract: every caller reference to the back buffer (GetBuffer
+     * results and views on them, which AddRef it) must be gone. The chain's
+     * own cached reference is the one left at refcount 1. */
+    if (self->back && self->back->refcount > 1)
         return DXGI_ERROR_INVALID_CALL;
     if (w == self->bb->width && h == self->bb->height)
         return DX_S_OK;
     DxBackBuffer* new_bb = d3d11_bb_create(hwnd, w, h);
     if (!new_bb)
         return DX_E_OUTOFMEMORY;
-    d3d11_bb_destroy(self->bb);
+    if (self->back)
+    {
+        /* The cached texture owns the old bb; dropping it frees it. */
+        tx_Release(self->back);
+        self->back = NULL;
+    }
+    else
+    {
+        d3d11_bb_destroy(self->bb);
+    }
     self->bb = new_bb;
     d3d11_vk_try_attach(self->bb); /* re-attach at the new extent */
     return DX_S_OK;
@@ -925,11 +1008,11 @@ static D11_COLD HRESULT d3d11sc_GetFullscreenDesc(D3D11SwapChainImpl* self, void
     (void)self;
     if (!desc)
         return DX_E_POINTER;
-    BYTE* d = (BYTE*)desc;
-    dx_memzero(d, 24);
-    *(UINT*)(d + 0) = 60;
-    *(UINT*)(d + 4) = 1;
-    *(BOOL*)(d + 20) = 1;
+    DxgiFullscreenDescC* d = (DxgiFullscreenDescC*)desc;
+    dx_memzero(d, sizeof(*d));
+    d->RefreshNumerator = 60;
+    d->RefreshDenominator = 1;
+    d->Windowed = 1;
     return DX_S_OK;
 }
 static HRESULT d3d11sc_GetHwnd(D3D11SwapChainImpl* self, HWND* out_hwnd)
@@ -4432,12 +4515,27 @@ static HRESULT d11_dxgi_ad_GetDesc(D11DxgiObj* self, void* desc)
     *(UINT*)(d + 296) = 0xD0E50001;
     return DX_S_OK;
 }
+/* DXGI_ADAPTER_DESC1::Flags: 0 = hardware adapter (the GPU path); apps often skip SOFTWARE adapters. */
+#define DXGI_ADAPTER_FLAG_NONE_C 0u
+
+/* DXGI_ADAPTER_DESC1 = DXGI_ADAPTER_DESC (304 B) + UINT Flags @304 = 312 B. */
+static HRESULT d11_dxgi_ad_GetDesc1(D11DxgiObj* self, void* desc)
+{
+    if (!desc)
+        return DX_E_POINTER;
+    dx_memzero(desc, 312);
+    d11_dxgi_ad_GetDesc(self, desc);
+    *(UINT*)((BYTE*)desc + 304) = DXGI_ADAPTER_FLAG_NONE_C;
+    return DX_S_OK;
+}
 static HRESULT d11_dxgi_ad_GetDesc2(D11DxgiObj* self, void* desc)
 {
     if (!desc)
         return DX_E_POINTER;
     dx_memzero(desc, 320);
-    return d11_dxgi_ad_GetDesc(self, desc);
+    HRESULT hr = d11_dxgi_ad_GetDesc(self, desc);
+    *(UINT*)((BYTE*)desc + 304) = DXGI_ADAPTER_FLAG_NONE_C;
+    return hr;
 }
 static HRESULT d11_dxgi_ad_QueryVideoMemoryInfo(D11DxgiObj* self, UINT node_idx, UINT seg_group, void* info)
 {
@@ -4568,7 +4666,7 @@ static D11_COLD void d11_dxgi_init_vtbls_once(void)
     g_d11_dxgi_ad_vtbl[2] = (void*)d11_dxgi_Release;
     g_d11_dxgi_ad_vtbl[6] = (void*)d11_dxgi_ad_GetParent;
     g_d11_dxgi_ad_vtbl[8] = (void*)d11_dxgi_ad_GetDesc;
-    g_d11_dxgi_ad_vtbl[10] = (void*)d11_dxgi_ad_GetDesc;
+    g_d11_dxgi_ad_vtbl[10] = (void*)d11_dxgi_ad_GetDesc1;
     g_d11_dxgi_ad_vtbl[11] = (void*)d11_dxgi_ad_GetDesc2;
     g_d11_dxgi_ad_vtbl[13] = DX_VSTUB;
     g_d11_dxgi_ad_vtbl[14] = (void*)d11_dxgi_ad_QueryVideoMemoryInfo;
@@ -4968,11 +5066,9 @@ static D11_COLD HRESULT dev_CreateRenderTargetView(ID3D11DeviceImpl* self, void*
     DxTex2DBridge* br = (DxTex2DBridge*)resource;
     if (br->magic == DX_TEX2D_BRIDGE_MAGIC && br->bb && br->bb->magic == DX_BB_MAGIC)
     {
-        ID3D11Texture2DImpl* wrapped = tex_wrap(br->bb, /*owns_bb=*/0);
+        ID3D11Texture2DImpl* wrapped = tex_wrap_bridge(br);
         if (!wrapped)
             return DX_E_OUTOFMEMORY;
-        if (br->format != 0)
-            wrapped->format = br->format;
         ID3D11RTVImpl* r = rtv_alloc(wrapped);
         tx_Release(wrapped); /* rtv_alloc AddRef'd wrapped */
         if (!r)
@@ -5150,11 +5246,9 @@ static D11_COLD HRESULT dev_CreateShaderResourceView(ID3D11DeviceImpl* self, voi
     DxTex2DBridge* br = (DxTex2DBridge*)resource;
     if (br->magic == DX_TEX2D_BRIDGE_MAGIC && br->bb && br->bb->magic == DX_BB_MAGIC)
     {
-        ID3D11Texture2DImpl* wrapped = tex_wrap(br->bb, /*owns_bb=*/0);
+        ID3D11Texture2DImpl* wrapped = tex_wrap_bridge(br);
         if (!wrapped)
             return DX_E_OUTOFMEMORY;
-        if (br->format != 0)
-            wrapped->format = br->format;
         ID3D11SRVImpl* v = srv_alloc(wrapped);
         tx_Release(wrapped);
         if (!v)

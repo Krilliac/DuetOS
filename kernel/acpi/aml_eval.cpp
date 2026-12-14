@@ -1457,15 +1457,17 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
             const u64 max_d = (ext == 0x21) ? (~0ULL / 1000ULL) : (~0ULL / 1000000ULL);
             const u64 ns = (d > max_d) ? ~0ULL : (ext == 0x21 ? d * 1000ULL : d * 1000000ULL);
             const u64 capped_ns = ns > 5'000'000'000ULL ? 5'000'000'000ULL : ns;
-            const u64 deadline = time::MonotonicNs() + capped_ns;
-            while (static_cast<i64>(time::MonotonicNs() - deadline) < 0)
-            {
 #if !defined(DUETOS_HOST_TEST)
+            // SpinDeadline, not `while (MonotonicNs() < deadline)`: a
+            // frozen or absent clocksource must not hang the AML method.
+            const time::SpinDeadline deadline = time::SpinDeadlineAfterNs(capped_ns);
+            while (!time::SpinDeadlineExpired(deadline))
+            {
                 arch::Inb(0x80); // ~1us I/O delay
-#else
-                break;
-#endif
             }
+#else
+            (void)capped_ns;
+#endif
             out = AmlValue::Int(0);
             return true;
         }

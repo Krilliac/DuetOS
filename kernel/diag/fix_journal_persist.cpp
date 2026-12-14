@@ -5,6 +5,7 @@
 #include "drivers/storage/nvme.h"
 #include "fs/fat32.h"
 #include "log/klog.h"
+#include "sched/sched.h"
 
 /*
  * fix journal persistence — FAT32 sink implementation.
@@ -37,9 +38,38 @@ constinit bool g_installed = false;
 constinit bool g_periodic_enabled = false;
 
 // Snapshot scratch — kFixJournalCapacity * sizeof(FixRecord) = 128 KiB,
-// way too large for a kernel stack. Static .bss is fine: the flush
-// path is heartbeat-single-threaded, so there is no contention.
+// way too large for a kernel stack, so it lives in .bss. The flush path
+// is NOT single-threaded: the 1 Hz housekeeping tick, the shell's
+// `dfix flush`, the persist self-test and install all rewrite KERNEL.FIX
+// through it. g_flush_mutex serialises every user of this scratch,
+// g_file_scratch and the failure back-off counters (B48).
 FixRecord g_snapshot_scratch[kFixJournalCapacity] = {};
+
+// Sleeping mutex: the holder does FAT32 I/O. Task context only. The
+// panic writer (FixJournalPanicWriteToNvme) uses its own scratch and
+// never takes it.
+constinit sched::Mutex g_flush_mutex{};
+
+// Holds g_flush_mutex for one scope. Before the scheduler has a current
+// task nothing can race, so the caller proceeds unlocked.
+struct FlushLockScope
+{
+    bool held = false;
+    FlushLockScope()
+    {
+        if (sched::CurrentTask() == nullptr)
+            return;
+        sched::MutexLock(&g_flush_mutex);
+        held = true;
+    }
+    ~FlushLockScope()
+    {
+        if (held)
+            sched::MutexUnlock(&g_flush_mutex);
+    }
+    FlushLockScope(const FlushLockScope&) = delete;
+    FlushLockScope& operator=(const FlushLockScope&) = delete;
+};
 
 // Persistent-failure back-off. Without this, an underlying FAT32
 // volume that's structurally damaged (e.g. corrupt FAT chain from
@@ -210,6 +240,7 @@ bool FixJournalPersistInstall()
     // Age the prior session's file into KERNEL.F0 (and shift the
     // existing archive chain back one slot each). Then write a
     // fresh KERNEL.FIX from the current ring.
+    FlushLockScope lock;
     RotateChain(v);
 
     if (!WriteRingSnapshot(v))
@@ -238,13 +269,25 @@ void FixJournalPersistFlush()
         KLOG_WARN("diag/fix-journal-persist", "FAT32 volume gone — sink offline");
         return;
     }
-    (void)WriteRingSnapshot(v);
+    FlushLockScope lock;
+    if (WriteRingSnapshot(v))
+    {
+        // An explicit flush that lands re-arms the periodic sink after a
+        // back-off (the contract FixJournalPersistPeriodicTick documents).
+        g_consecutive_failures = 0;
+        g_back_off_logged = false;
+    }
 }
 
 void FixJournalPersistPeriodicTick()
 {
+    // Promote trap-context records into the ring every tick, before any
+    // of the sink gates below: the drain must run whether or not the
+    // KERNEL.FIX sink is online (U19 — it previously had no caller).
+    FixJournalDrainTrapPending();
     if (!g_periodic_enabled)
         return;
+    FlushLockScope lock;
     // Back-off: after kMaxConsecutiveFailures the volume is
     // structurally damaged (or its FAT chain is corrupted from a
     // prior boot). Stop the autonomic flush rather than fill the

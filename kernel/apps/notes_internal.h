@@ -40,10 +40,29 @@ extern duetos::i32 g_sel_anchor;
 // closing" prompt know whether the buffer needs persisting.
 extern bool g_dirty;
 
-// Filename used by NotesSave / NotesLoad on the FAT32 root
-// volume. 8.3 form so v0 doesn't need LFN emission. Defined
-// in notes.cpp.
+// Display name of the Notes document in the status footer. The
+// bytes live in the desktop user's own file (UserNotesPath), not
+// in a file of this name. Defined in notes.cpp.
 extern const char kSaveFile[];
+
+// Per-user Notes documents: "NOTES/<8 hex>.TXT" on the FAT32 root
+// volume, the hex being FNV-1a 32 of the account name. 8.3 form so
+// v0 doesn't need LFN emission. `temp` selects the ".TMP" sibling the
+// atomic save writes first. False (and nothing written) for an empty
+// name or a buffer under kUserNotesPathCap.
+inline constexpr char kUserNotesDir[] = "NOTES";
+constexpr duetos::u32 kUserNotesPathCap = 24;
+bool UserNotesPath(const char* user, bool temp, char* out, duetos::u32 cap);
+
+// Copy the user name of the session the desktop acts for into `out`:
+// a session opened at the local console (a COM1 / drsh session is not
+// the desktop's). False when there is none, or the session changed
+// during the copy. Any task context.
+bool DesktopSessionUser(char* out, duetos::u32 cap);
+
+// Write g_buf[0..g_len) to `dst_path` via `tmp_path` + rename; clears
+// g_dirty on success. Caller holds the compositor lock.
+bool SaveAtomic(const char* tmp_path, const char* dst_path);
 
 // Insert one character at the cursor, shifting the tail
 // right by one. No byte-class filtering — callers vet input.

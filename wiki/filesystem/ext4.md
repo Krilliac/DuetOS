@@ -63,8 +63,18 @@ directories. `Ext4FindInDir` descends htree (`EXT4_INDEX_FL`) `dx_root` /
 `dx_node` trees (Legacy, Half-MD4, and TEA hashes, signed and unsigned
 variants, up to `indirect_levels <= 2`) with a bounded linear fallback, and
 `Ext4FindInRoot` falls back to `Ext4FindInDir` past the 32-entry probe
-snapshot. `Ext4ReadSymlink` reads inline fast symlinks (`<= 60` bytes) and
-block-backed slow symlinks strictly read-only.
+snapshot. `Ext4ListDir` enumerates every live entry of any directory
+(linear or htree; "." and ".." skipped) for the directory-snapshot service
+(`opendir` / `getdents` / `FindFirstFile`), with type and size taken from
+each child inode. `Ext4ReadSymlink` reads inline fast symlinks (`<= 60`
+bytes) and block-backed slow symlinks strictly read-only.
+
+Block mapping is three-way (`MapResult`: Mapped / Hole / Error). A hole
+(no covering extent or pointer, or an unwritten extent) reads as zeroes; a
+block map that cannot be read — a failed extent-index-node or indirect-block
+read, a malformed node, an out-of-range block — fails `Ext4ReadFile`,
+`Ext4FindInDir` and `Ext4ListDir` with `IoError` and makes the write paths
+roll back, instead of being zero-filled as if it were a hole.
 
 ## Known Limits / Out of Scope
 
@@ -80,6 +90,10 @@ block-backed slow symlinks strictly read-only.
 - **No journal replay.** A power-cycled ext4 partition with an unclean
   journal will read the pre-replay state — fine for clean/unmounted
   images, not for dirty crash-recovery replay.
+- **Directory names of 128+ bytes are not listed.** `Ext4DirEntry::name`
+  holds 127 bytes, so `Ext4ListDir` skips longer names (`// GAP:` in
+  `ext4.h`). The listing walk is bounded at 4096 directory blocks and
+  reports `Overflow` past it.
 - **No VFS-level symlink traversal.** `Ext4ReadSymlink` decodes symlink
   targets safely; automatic multi-hop VFS symlink following remains
   unwired.

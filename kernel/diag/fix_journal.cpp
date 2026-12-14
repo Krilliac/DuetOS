@@ -1,6 +1,8 @@
 #include "diag/fix_journal.h"
 
+#include "cpu/percpu.h"
 #include "debug/probes.h"
+#include "diag/trap_mailbox.h"
 #include "log/klog.h"
 #include "sync/spinlock.h"
 #include "time/timekeeper.h"
@@ -34,10 +36,13 @@
  *     is generous enough that wrap should be a regression signal.
  *
  * Trap path:
- *   - g_trap_pending: single per-CPU slot (single-CPU at v0 — when
- *     SMP lands this becomes a small per-CPU array). Trap context
- *     can write the slot non-atomically; the heartbeat-side drain
- *     reads, clears, and routes through the normal recorder.
+ *   - g_trap_slots: one TrapMailbox per CPU (indexed cpu_id mod
+ *     kTrapSlots). Trap / NMI context posts lock-free; a nested post
+ *     on the same CPU (NMI over a trap) or an untaken value being
+ *     replaced counts in trap_dropped. FixJournalDrainTrapPending
+ *     takes each pending slot and routes it through the normal
+ *     recorder. It runs from the 1 Hz housekeeping tick
+ *     (FixJournalPersistPeriodicTick) and before every snapshot.
  *
  * Threading note: this module does NOT depend on time::MonotonicNs
  * being live. If MonotonicNs is called pre-init it returns 0 (per
@@ -59,18 +64,33 @@ u32 g_next_seq = 1; // 0 reserved for "unassigned" in test asserts
 FixJournalStats g_stats = {};
 bool g_inited = false;
 
-// Trap-deferred slot. Writes are non-atomic from trap context; the
-// drain reads then clears. v0 carries one slot total — extend to
-// per-CPU when SMP lands.
+// Trap-deferred records. One mailbox per CPU so two CPUs trapping at
+// once never share a slot; the mailbox protocol (diag/trap_mailbox.h)
+// keeps a drain on another CPU from reading a half-written record or
+// clearing one that landed after its reads.
 struct TrapPending
 {
-    u8 valid;       // 0/1; only writer is the trap site, only reader is drain
-    u8 detector;    // FixDetector cast
+    u64 detector;   // FixDetector cast
     u64 ctx_a;      // detector-specific (TrapCapture: (vector<<32) | err_code)
     u64 ctx_b;      // detector-specific (TrapCapture: faulting addr / CR2)
     u64 caller_rip; // for the eventual record
 };
-TrapPending g_trap_pending = {};
+// GAP: more than kTrapSlots CPUs share slots (cpu_id mod kTrapSlots);
+// a collision drops one record into trap_dropped — revisit if a target
+// box exceeds 16 CPUs and trap records go missing.
+constexpr u32 kTrapSlots = 16;
+constinit TrapMailbox<TrapPending> g_trap_slots[kTrapSlots] = {};
+
+void PostTrapPending(FixDetector detector, u64 ctx_a, u64 ctx_b, u64 caller_rip)
+{
+    const TrapPending rec{static_cast<u64>(detector), ctx_a, ctx_b, caller_rip};
+    const u32 slot = ::duetos::cpu::CurrentCpuIdOrBsp() % kTrapSlots;
+    __atomic_fetch_add(&g_stats.trap_deferred, 1u, __ATOMIC_RELAXED);
+    if (TrapMailboxPost(g_trap_slots[slot], rec) != TrapPostResult::Posted)
+    {
+        __atomic_fetch_add(&g_stats.trap_dropped, 1u, __ATOMIC_RELAXED);
+    }
+}
 
 // Format an unsigned hex value into `dst` starting at `cursor`,
 // without leading zeros, capped at `cap`. Returns the new cursor.
@@ -342,7 +362,9 @@ void FixJournalInit()
         g_used = 0;
         g_next_seq = 1;
         g_stats = {};
-        g_trap_pending = {};
+        // g_trap_slots are not reset: they are .bss-zero at boot, and a
+        // trap record posted before Init is still promoted by the first
+        // drain.
         g_inited = true;
     }
     KLOG_INFO_V("diag/fix_journal", "online ring", static_cast<u64>(kFixJournalCapacity));
@@ -383,15 +405,10 @@ void FixJournalInit()
 void FixJournalRecordFromTrap(FixDetector detector, u64 ctx_a, u64 caller_rip)
 {
     // Trap-context: cannot take the SpinLock (would re-disable IRQs
-    // we've already disabled) and must not log. Single-slot pending;
-    // overrun overwrites — first-fault-after-drain wins and the rest
-    // contribute to trap_deferred only via the count.
-    g_trap_pending.detector = static_cast<u8>(detector);
-    g_trap_pending.ctx_a = ctx_a;
-    g_trap_pending.ctx_b = 0;
-    g_trap_pending.caller_rip = caller_rip;
-    g_trap_pending.valid = 1;
-    ++g_stats.trap_deferred;
+    // we've already disabled) and must not log. One mailbox per CPU;
+    // a value not yet drained is replaced (latest fault wins) and the
+    // loss counts in trap_dropped.
+    PostTrapPending(detector, ctx_a, 0, caller_rip);
 }
 
 void FixJournalRecordFromTrap2(FixDetector detector, u64 ctx_a, u64 ctx_b, u64 caller_rip)
@@ -400,23 +417,18 @@ void FixJournalRecordFromTrap2(FixDetector detector, u64 ctx_a, u64 ctx_b, u64 c
     // constraints as the single-ctx form (no allocation, no klog, no
     // SpinLock acquisition). Used by TrapCapture to carry the
     // faulting-address (CR2) alongside the (vector, error_code) pack.
-    g_trap_pending.detector = static_cast<u8>(detector);
-    g_trap_pending.ctx_a = ctx_a;
-    g_trap_pending.ctx_b = ctx_b;
-    g_trap_pending.caller_rip = caller_rip;
-    g_trap_pending.valid = 1;
-    ++g_stats.trap_deferred;
+    PostTrapPending(detector, ctx_a, ctx_b, caller_rip);
 }
 
-void FixJournalDrainTrapPending()
+namespace
 {
-    if (g_trap_pending.valid == 0)
-        return;
-    const FixDetector det = static_cast<FixDetector>(g_trap_pending.detector);
-    const u64 ctx_a = g_trap_pending.ctx_a;
-    const u64 ctx_b = g_trap_pending.ctx_b;
-    const u64 rip = g_trap_pending.caller_rip;
-    g_trap_pending.valid = 0;
+
+void PromoteTrapPending(const TrapPending& rec)
+{
+    const FixDetector det = static_cast<FixDetector>(rec.detector);
+    const u64 ctx_a = rec.ctx_a;
+    const u64 ctx_b = rec.ctx_b;
+    const u64 rip = rec.caller_rip;
 
     // Detector-aware source pin and hint. Trap-deferred records are
     // by definition synthesized from a single u64 of context, so
@@ -494,10 +506,27 @@ void FixJournalDrainTrapPending()
     (void)RecordCommon(det, pin, hint, ctx_a, ctx_b, 0, rip);
 }
 
+} // namespace
+
+void FixJournalDrainTrapPending()
+{
+    for (u32 slot = 0; slot < kTrapSlots; ++slot)
+    {
+        TrapPending rec{};
+        if (TrapMailboxTake(g_trap_slots[slot], &rec))
+        {
+            PromoteTrapPending(rec);
+        }
+    }
+}
+
 u64 FixJournalSnapshot(FixRecord* out, u64 cap)
 {
     if (out == nullptr || cap == 0)
         return 0;
+    // Promote trap-deferred records first so every reader (dfix list,
+    // KERNEL.FIX, /proc) sees them without waiting for the next tick.
+    FixJournalDrainTrapPending();
     ::duetos::sync::SpinLockGuard guard(g_lock);
     const u64 lim = (cap < g_used) ? cap : g_used;
     // Most-recent-first: walk g_used-1 down to g_used-lim.
@@ -514,6 +543,10 @@ u64 FixJournalSnapshotPanicSafe(FixRecord* out, u64 cap)
         return 0;
     // No lock acquire — a hard crash that trapped while the
     // recorder held g_lock would otherwise deadlock here.
+    // GAP: trap records still pending in g_trap_slots (posted since the
+    // last 1 Hz drain) are not in this snapshot — promoting one takes
+    // g_lock and a symbol lookup, neither panic-safe; revisit with a
+    // lock-free raw-record tail in the panic dump format.
     // Read the count word with a single load; treat as best
     // effort. Cap to capacity in case g_used was torn mid-write.
     u64 used = g_used;
@@ -543,11 +576,20 @@ u64 FixJournalSnapshotPanicSafe(FixRecord* out, u64 cap)
 
 FixJournalStats FixJournalGetStats()
 {
-    // Non-locking read — counters are u64 word-aligned, single-CPU
-    // for now; SMP slop of one missed increment is acceptable for a
-    // diagnostic counter. Take a copy so the caller can use it
-    // without holding any lock.
-    return g_stats;
+    // Non-locking read: every counter is an aligned u64 loaded with a
+    // relaxed atomic, so a reader never tears one. The four ring counters
+    // are written under g_lock and may lag each other by one update; that
+    // slop is fine for a diagnostic snapshot. The trap counters are bumped
+    // atomically from trap context on any CPU. The copy lets the caller
+    // use it without holding any lock.
+    FixJournalStats out = {};
+    out.records_recorded = __atomic_load_n(&g_stats.records_recorded, __ATOMIC_RELAXED);
+    out.records_unique = __atomic_load_n(&g_stats.records_unique, __ATOMIC_RELAXED);
+    out.records_dropped = __atomic_load_n(&g_stats.records_dropped, __ATOMIC_RELAXED);
+    out.dedup_hits = __atomic_load_n(&g_stats.dedup_hits, __ATOMIC_RELAXED);
+    out.trap_deferred = __atomic_load_n(&g_stats.trap_deferred, __ATOMIC_RELAXED);
+    out.trap_dropped = __atomic_load_n(&g_stats.trap_dropped, __ATOMIC_RELAXED);
+    return out;
 }
 
 void FixJournalEmitBootSummary()
@@ -603,6 +645,13 @@ void FixJournalSelfTest()
         FixJournalInit();
     }
 
+    // The exact counter checks below assume nothing else records or drains
+    // while the self-test runs. That holds by boot order: it runs from
+    // BootBringupMemPaging on the BSP, before main creates the ui-ticker
+    // (whose 1 Hz FixJournalPersistPeriodicTick drains trap records) and
+    // before SmpStartAps brings up any other CPU. Drain once first so a trap posted earlier in boot is promoted
+    // here, not by the FixJournalSnapshot calls mid-test.
+    FixJournalDrainTrapPending();
     const FixJournalStats before = FixJournalGetStats();
 
     // Inject one record per detector kind. Use distinct source_pins
@@ -759,6 +808,26 @@ void FixJournalSelfTest()
     // If auto_result.has_value() is false, BuildAutoPin couldn't
     // resolve — that's a SKIP, not a FAIL (e.g. the symbol table
     // is the stage-1 stub that maps no addresses).
+
+    // Trap path round-trip: a trap-context post must reach the ring on
+    // the next drain and leave no slot pending (U19: the drain had no
+    // caller, so trap records never became journal entries).
+    const u64 recorded_before_trap = FixJournalGetStats().records_recorded;
+    FixJournalRecordFromTrap(FixDetector::SoftFaultRecov, 0x5E1F7E57u,
+                             reinterpret_cast<u64>(__builtin_return_address(0)));
+    FixJournalDrainTrapPending();
+    bool trap_left_pending = false;
+    for (u32 slot = 0; slot < kTrapSlots; ++slot)
+    {
+        trap_left_pending = trap_left_pending || TrapMailboxPending(g_trap_slots[slot]);
+    }
+    if (FixJournalGetStats().records_recorded <= recorded_before_trap || trap_left_pending)
+    {
+        KLOG_ERROR("diag/fix_journal", "selftest: trap-deferred record was not promoted by the drain");
+        ::duetos::debug::ProbeFire(::duetos::debug::ProbeId::kBootSelftestFail,
+                                   reinterpret_cast<u64>(__builtin_return_address(0)), 8);
+        return;
+    }
 
     KLOG_INFO_V("smoke", "fix_journal=ok records", FixJournalGetStats().records_unique);
 }

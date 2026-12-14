@@ -57,6 +57,7 @@
 #include "drivers/video/console.h"
 #include "drivers/video/widget.h"
 #include "sched/sched.h"
+#include "security/auth.h"
 #include "security/login.h"
 #include "shell/shell.h"
 
@@ -119,7 +120,7 @@ void HandleByte(u8 byte, EscState& esc)
             return;
         }
         drivers::video::CompositorLock();
-        LoginFeedKey(code);
+        LoginFeedKeyFromSerial(code);
         drivers::video::CompositorUnlock();
         return;
     }
@@ -141,10 +142,12 @@ void HandleByte(u8 byte, EscState& esc)
     case EscState::AfterCsi:
         if (byte == 'A')
         {
+            ShellSerialEditScope serial_edit;
             ShellHistoryPrev();
         }
         else if (byte == 'B')
         {
+            ShellSerialEditScope serial_edit;
             ShellHistoryNext();
         }
         // 'C' (right) and 'D' (left) — swallowed; v0 shell has
@@ -162,18 +165,32 @@ void HandleByte(u8 byte, EscState& esc)
 
     if (byte == '\r' || byte == '\n')
     {
+        // The line runs on this task, bound as Serial input for as long
+        // as it runs, so channel-sensitive commands (login / su open a
+        // Serial session; unlock --auth-store needs a Serial session) see
+        // where it was typed (security/auth.h AuthTaskChannelBind). No free
+        // binding: refuse rather than run it as local input.
+        const u64 task_id = sched::CurrentTaskId();
+        if (!AuthTaskChannelBind(task_id, AuthChannel::Serial))
+        {
+            arch::SerialWrite("\nserial-input: input channel table full, line not run\n");
+            return;
+        }
         ShellSubmit();
+        AuthTaskChannelUnbind(task_id);
         return;
     }
 
     if (byte == 0x7F || byte == 0x08)
     {
+        ShellSerialEditScope serial_edit;
         ShellBackspace();
         return;
     }
 
     if (byte == 0x09)
     {
+        ShellSerialEditScope serial_edit;
         ShellTabComplete();
         return;
     }
@@ -186,6 +203,10 @@ void HandleByte(u8 byte, EscState& esc)
 
     if (byte >= 0x20 && byte <= 0x7E)
     {
+        // The keyboard shares this line buffer: every COM1 edit is
+        // bracketed (marked before and after, counted while open), so a
+        // local Enter still runs the line as Serial (shell.h).
+        ShellSerialEditScope serial_edit;
         ShellFeedChar(static_cast<char>(byte));
         return;
     }

@@ -568,7 +568,13 @@ bool GdbMonitorDispatch(const char* cmd, u32 cmd_len, MonitorWriter& out, const 
     }
     else if (Eq(sub, "reg"))
     {
-        mon_internal::CmdReg(RestAfter(cmd, 2), out);
+        // RegistryQuery -> LookupKey takes the registry sidecar spinlock;
+        // a frozen peer can hold it forever, so the stop loop would spin
+        // (B23).
+        if (stop_context != nullptr)
+            StopUnavailable(sub, "registry lookup takes a spinlock with no try API", stop_context, out);
+        else
+            mon_internal::CmdReg(RestAfter(cmd, 2), out);
     }
     else if (Eq(sub, "probe"))
     {

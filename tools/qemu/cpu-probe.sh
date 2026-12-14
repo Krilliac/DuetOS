@@ -41,7 +41,9 @@ CSV="${DUETOS_CPU_CSV:-/tmp/cpu_samples.csv}"
 echo "wall_s,cpu_pct,guest_t" > "$CSV"
 
 cd "$REPO_ROOT" || exit 1
-DUETOS_TIMEOUT="$TIMEOUT_SECS" DUETOS_DISPLAY=none tools/qemu/run.sh > "$LOG" 2>&1 &
+# DUETOS_AUTOLOGIN=1: the canonical ISO's default entry stops at the login
+# gate, so ask run.sh for the autologin desktop sidecar explicitly.
+DUETOS_TIMEOUT="$TIMEOUT_SECS" DUETOS_DISPLAY=none DUETOS_AUTOLOGIN=1 tools/qemu/run.sh > "$LOG" 2>&1 &
 RUN_PID=$!
 
 # Linux truncates /proc/<pid>/comm to 15 chars, so pgrep by name

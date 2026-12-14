@@ -77,6 +77,15 @@ SECTIONS
     _text_start = .;
     .text : AT(ADDR(.text) - KERNEL_VIRTUAL_BASE) ALIGN(4K)
     {
+        /* KPTI entry set, text half: every kernel entry/exit stub. Whole
+         * pages, mapped (RO + X) into each user page-table root, so
+         * nothing else may share them. Inside [_text_start, _text_end) so
+         * the isr_common kernel-return RIP gate accepts it. */
+        . = ALIGN(4K);
+        _entry_text_start = .;
+        *(.entry.text)
+        . = ALIGN(4K);
+        _entry_text_end = .;
         *(.text .text.*)
     }
     . = ALIGN(4K);
@@ -138,6 +147,15 @@ SECTIONS
     _data_start = .;
     .data : AT(ADDR(.data) - KERNEL_VIRTUAL_BASE) ALIGN(4K)
     {
+        /* KPTI entry set, data half (DUETOS_KPTI_ENTRY_DATA): IDT, BSP
+         * GDT/TSS/IST stacks, KPTI flags. Whole pages, mapped (RW + NX)
+         * into each user root — readable by a Meltdown attacker, so only
+         * entry-critical objects go here. */
+        . = ALIGN(4K);
+        _kpti_entry_data_start = .;
+        *(.kpti_entry_data)
+        . = ALIGN(4K);
+        _kpti_entry_data_end = .;
         *(.data .data.*)
     }
 

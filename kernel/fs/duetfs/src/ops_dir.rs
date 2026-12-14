@@ -29,7 +29,7 @@ use crate::crc32::crc32;
 use crate::format::{
     is_valid_dirent_name, DirentBlock, Extent, IndirectExtentBlock, Node, BLOCK_SIZE, DIRENT_SLOTS_PER_BLOCK,
     DIRENT_SLOT_BYTES, DIR_MAX_CHILDREN, LEGACY_DIR_MAX_CHILDREN, MAX_INLINE_EXTENTS, MAX_TOTAL_EXTENTS, NAME_MAX,
-    NODE_KIND_DIR, NODE_KIND_UNUSED,
+    NODE_KIND_DIR, NODE_KIND_SYMLINK, NODE_KIND_UNUSED, SYMLINK_TARGET_MAX,
 };
 use crate::fs::{Fs, FsError, FsResult};
 use crate::ops::{
@@ -1070,8 +1070,10 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             }
             if crc_ok {
                 self.crc_table.mark_clean();
-            } else {
-                let _ = self.crc_table.reload_from_disk(self.dev);
+            } else if self.crc_table.reload_from_disk(self.dev).is_err() {
+                // The table may still hold the rolled-back CRCs: stop
+                // every later metadata write (see `Fs::meta_stale`).
+                self.meta_stale = true;
             }
             return Err(e);
         }
@@ -1108,11 +1110,34 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         self.commit_node_and_bitmap(dir_id, &new_dir)
     }
 
-    pub(crate) fn create_child(&mut self, parent_id: u32, name: &[u8], kind: u32) -> FsResult<u32> {
+    /// Create a node of `kind` named `name` in `parent_id`. `symlink_target`
+    /// (symlinks only, already length-checked by the caller) is written into
+    /// the node's first block and its size set BEFORE the node and the dirent
+    /// are committed, so a failure at any step never leaves a published,
+    /// empty symlink. Publish order: data block, node, dirent: a crash
+    /// between steps leaves at worst an unreferenced node (leak), never a
+    /// name pointing at an unfinished node.
+    pub(crate) fn create_child(
+        &mut self,
+        parent_id: u32,
+        name: &[u8],
+        kind: u32,
+        symlink_target: &[u8],
+    ) -> FsResult<u32> {
         if self.dev.is_read_only() {
             return Err(FsError::ReadOnly);
         }
         self.validate_name(name)?;
+        // A symlink needs a target that fits its one block; any other kind
+        // takes none (a non-empty target there is a caller bug).
+        let target_ok = if kind == NODE_KIND_SYMLINK {
+            !symlink_target.is_empty() && symlink_target.len() <= SYMLINK_TARGET_MAX as usize
+        } else {
+            symlink_target.is_empty()
+        };
+        if !target_ok {
+            return Err(FsError::Invalid);
+        }
         let parent = self.read_node(parent_id)?;
         if parent.kind != NODE_KIND_DIR {
             return Err(FsError::NotADir);
@@ -1132,10 +1157,23 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         // dirs (initialized as an empty DDIR block, grows across extents),
         // symlinks (target stored in this block).
         let lba = self.alloc_run(1)?;
-        if kind == NODE_KIND_DIR {
-            let mut dir_blk = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
-            DirentBlock::init_empty(&mut dir_blk);
-            if let Err(e) = self.write_data_block(lba, &*dir_blk) {
+        let initial_block = if kind == NODE_KIND_DIR || kind == NODE_KIND_SYMLINK {
+            let Ok(mut blk) = BlockBuf::new_zeroed() else {
+                let _ = self.free_run(lba, 1);
+                return Err(FsError::Io);
+            };
+            if kind == NODE_KIND_DIR {
+                DirentBlock::init_empty(&mut blk);
+            } else {
+                blk[..symlink_target.len()].copy_from_slice(symlink_target);
+                node.size_bytes = symlink_target.len() as u32;
+            }
+            Some(blk)
+        } else {
+            None
+        };
+        if let Some(blk) = initial_block {
+            if let Err(e) = self.write_data_block(lba, &*blk) {
                 let _ = self.free_run(lba, 1);
                 return Err(e);
             }
@@ -1143,12 +1181,32 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         node.extents[0] = Extent { block: lba, blocks: 1 };
         node.extent_count = 1;
         if let Err(e) = self.write_node(new_id, &node) {
-            let _ = self.free_run(lba, 1);
+            // `write_node` can fail after its txn committed, and it does not
+            // replay: the node may still land (now or on the next mount's
+            // replay) owning `lba`. Free the block only when the journal is
+            // settled and the node is known unused; otherwise keep it (an
+            // orphan node or a leaked block at worst, never a node owning a
+            // free block that a later allocation hands out again).
+            let node_unused = !self.journal_txn_may_be_pending()
+                && matches!(self.read_node_raw(new_id), Ok(n) if n.kind == NODE_KIND_UNUSED);
+            if node_unused {
+                let _ = self.free_run(lba, 1);
+            }
             return Err(e);
         }
         if let Err(e) = self.dir_add_child(parent_id, new_id, name) {
-            let _ = self.free_run(lba, 1);
-            let _ = self.write_node(new_id, &Node::unused());
+            // Roll back only when the name is known absent: the dirent txn
+            // can fail after it committed (see `settled_dirent_target`),
+            // and freeing the node under a name that exists (or appears on
+            // replay) would publish a dangling dirent. Unknown keeps the
+            // node and its block (a leak at worst). The node is cleared
+            // first and its block freed only once that write succeeded: a
+            // failed clear may still land later, so the node keeps its block.
+            if self.settled_dirent_target(parent_id, name) == Some(None)
+                && self.write_node(new_id, &Node::unused()).is_ok()
+            {
+                let _ = self.free_run(lba, 1);
+            }
             return Err(e);
         }
         Ok(new_id)

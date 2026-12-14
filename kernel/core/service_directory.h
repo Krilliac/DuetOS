@@ -22,6 +22,7 @@
 
 #include "core/service_endpoint.h"
 #include "core/service_manifest.h"
+#include "core/service_readiness.h"
 #include "core/service_transition.h"
 #include "ipc/handle_table.h"
 #include "util/types.h"
@@ -435,15 +436,16 @@ ServiceDirectoryStatus ServiceDirectoryPublishRegistration(ServiceDirectory* dir
 // ServiceLifecycleBrokerMarkReady; it is not independent directory authority
 // and no other production caller may invoke it. The caller holds the higher-
 // ranked lifecycle-broker lock continuously and supplies its prevalidated
-// exact row's borrowed ready bit. This operation takes the directory lock,
+// exact row's borrowed readiness cell. This operation takes the directory lock,
 // prevalidates the exact Active row and owner, then writes directory readiness
-// followed by lifecycle readiness before releasing either lock. No fallible
-// operation remains after the first write, and exact replay is idempotent. No
-// endpoint, HandleTable, allocation, callback, destructor, logging, scheduler
-// call, or wait occurs here.
+// followed by lifecycle readiness {Ready, Serving} before releasing either
+// lock. No fallible operation remains after the first write, and exact replay
+// is idempotent. No endpoint, HandleTable, allocation, callback, destructor,
+// logging, scheduler call, or wait occurs here.
 // [lifecycle-broker lock held; nonblocking]
 ServiceDirectoryStatus ServiceDirectoryCommitJointReady(ServiceDirectory* directory, ServiceKey service,
-                                                        ServiceInstanceToken owner, bool* lifecycle_ready);
+                                                        ServiceInstanceToken owner,
+                                                        ServiceReadinessState* lifecycle_readiness);
 ServiceDirectoryStatus ServiceDirectoryAbortRegistration(ServiceDirectory* directory,
                                                          ServiceRegistrationReservation* reservation,
                                                          ServiceInstanceToken owner);

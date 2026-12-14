@@ -25,9 +25,10 @@
  * Security model:
  *   - Read-only commands (`pkg list`, `pkg info`, `pkg verify`, `rdp status`)
  *     never mutate state.
- *   - Mutating `pkg` commands fail closed unless BOTH `AuthIsAdmin()` AND the
- *     active kernel session holds `kCapPkgInstall`.
- *   - Mutating `rdp` commands fail closed unless `AuthIsAdmin()` holds, and
+ *   - Mutating `pkg` commands fail closed unless BOTH `ShellLineIsAdmin()`
+ *     (an admin session on the calling line's own console) AND the active
+ *     kernel session holds `kCapPkgInstall`.
+ *   - Mutating `rdp` commands fail closed unless `ShellLineIsAdmin()` holds, and
  *     `rdp init` / `rdp bind` enforce unlocked `Active` session state and
  *     `kCapRemoteDesktop` via `RdpServerSession` + `SessionManager`.
  */
@@ -53,7 +54,7 @@ void CmdRdp(const char* args);
 void CmdRdp(u32 argc, char** argv);
 
 #if defined(DUETOS_HOST_TEST)
-/// Host-test hooks replacing kernel `AuthIsAdmin()`, console output, and
+/// Host-test hooks replacing kernel `ShellLineIsAdmin()`, console output, and
 /// `ShellSetExit()` so `CmdPkg` and `CmdRdp` can be tested deterministically
 /// under CTest without linking framebuffer/auth globals.
 void SetShellPkgRdpHostHooks(bool (*is_admin_fn)(), void (*out_fn)(const char* text, void* ctx), void* out_ctx,

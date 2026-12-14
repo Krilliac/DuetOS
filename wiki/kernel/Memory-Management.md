@@ -83,14 +83,22 @@ other PS users.
 
 ## Kernel Heap
 
-First-fit + coalescing freelist over a 2 MiB pool.
+First-fit + coalescing freelist over a 128 MiB pool (`kKernelHeapBytes`).
 
-- `ChunkHeader` is 16 bytes (`size + next`), `alignas(16)`. Payload
-  alignment is 16 bytes.
-- For an allocated chunk, `next` overlaps the first 8 bytes of the user
-  payload (deliberate — we never read `next` until the chunk is freed).
+- `ChunkHeader` is 32 bytes (`size`, `magic`, `next`, `caller_rip`),
+  `alignas(16)`. Payload alignment is 16 bytes; a 16-byte trailer canary
+  follows every payload.
+- A live chunk keeps `next == nullptr` (KFree's slab-route discriminator
+  reads it; see `kernel/mm/kmalloc_route.h`).
 - Free + coalesce: insert in address order, merge with both neighbours
   if physically adjacent.
+- Size-class bins: freed chunks of the 12 smallest sizes (payloads
+  16–192 B) park in exact-size LIFO bins (depth 8) outside the
+  freelist. KMalloc tries the matching bin first and drains every bin
+  back into the freelist once before declaring the pool exhausted. An
+  empty freelist is therefore not an exhausted heap: only `bytes == 0`
+  or an uninitialised pool (`g_pool_bytes == 0`) bail early (deep-pass
+  A-B24; host test `test_mm_kheap_bins_w3ua2`).
 - `KFree` panics on pointer outside the pool, or chunk header with size
   below minimum / above pool — catches double-free and wild-pointer
   corruption immediately.
@@ -163,6 +171,41 @@ mid-loop allocation failure it also **unwinds the pages already mapped**
 frames nor leaves the cursor poised to re-panic. (Security audit
 SEC-003, CWE-617/459, 2026-06-07.)
 
+## File Page Cache
+
+`kernel/mm/page_cache.{h,cpp}` (index in `page_cache_core.h`) caches the
+pages of file-backed user mappings: one frame per (file, page), shared by
+every mapping of the file, written back by msync / munmap / the last
+release. Backends (Linux mmap: FAT32, RamVol, DuetFS) supply read / write /
+destroy callbacks; write(2) and truncate paths call
+`PageCacheNoteFileWrite` / `PageCacheNoteFileTruncate` after the backend
+change so cached pages stay coherent.
+
+- **Fill vs write (A-B7).** A miss reads the page with no lock held. The
+  fill registers a `PendingFill` record (on its stack, linked into the
+  file under the cache lock) for the read; a write or truncate note that
+  touches that page marks it stale, and the fill drops its possibly-old
+  copy and reads again (at most `kFillAttempts` = 8). Writes to other
+  pages never force a re-read. A fill that keeps losing is never cached:
+  a MAP_PRIVATE fault gets a private copy, a MAP_SHARED fault fails
+  (SIGBUS).
+- **Synchronous flush (A-B23).** A flush that meets another writeback of
+  the same file in flight waits for it (one tick per round, at most
+  `kInFlightWaitRounds` = 10 s) and collects again; pages the other
+  writeback failed are dirty again and get written by this flush, so
+  msync never reports success for data still in flight. Past the bound
+  it reports EIO.
+- **Failed final writeback** keeps the data (retained files, bounded
+  retries and backlog; A-B9) — see the header comment in
+  `page_cache.cpp`.
+- **Truncate.** Pages past the new end are zeroed and cleaned; idle ones
+  are dropped. A store a still-mapped page past EOF receives later is
+  discarded at writeback instead of failing the flush (A-B22). See Known
+  Limits for the missing SIGBUS.
+
+Host tests: `test_mm_page_cache_w3ua2`, `test_mm_page_cache_retain_w2h`,
+`test_mm_page_cache_coherence_wave26`.
+
 ## Kernel Stack Guard Pages
 
 Every task has an unmapped low-edge guard page on its kernel stack.
@@ -207,7 +250,34 @@ Each slot owns its own `core::UserStackRange` attached to the scheduler
 using `CurrentProcess()->user_is_pe32` (when `cpu::BspInstalled()` is
 true, preserving `PagingSelfTest` before BSP per-CPU init):
 
-- **64-bit native processes:** Low canonical limit `0x00007FFFFFFFFFFF`.
+- **64-bit native processes:** User ceiling `mm::kUserVaMax` =
+  `0x00007FFFFFFFEFFF` (exclusive top `kUserVaTopExclusive` =
+  `0x00007FFFFFFFF000`, Linux `TASK_SIZE_MAX`). The last canonical page
+  `0x7FFFFFFFF000..0x7FFFFFFFFFFF` is never mappable: an instruction
+  ending at 2^47 (`syscall` at `0x7FFFFFFFFFFE`, `int 0x80`, `int3`, a
+  single-step trap) would leave a non-canonical return RIP, and `iretq`
+  would raise #GP at CPL0 after `swapgs`. `AddressSpaceMapUserPage`
+  (the single user-mapping chokepoint) refuses that page, Linux `mmap`
+  `MAP_FIXED` there returns `-ENOMEM`, and the boot self-test
+  `[mm/as] user-va-ceiling self-test OK` pins both. The hardware
+  boundary `kUserCanonicalTopExclusive` (2^47) is kept only for
+  "is this in the user half at all" sanity checks;
+  `tools/test/test-user-va-ceiling-contract.py` rejects a re-introduced
+  literal copy of either limit.
+- **Ring-3 return gate (defence in depth):** every trap-frame return to
+  ring 3 (Linux `syscall_entry.S`, native `native_syscall_entry.S`, NT
+  `nt_syscall_entry.S`, `isr_common`) checks `frame->rip` bits 63..47
+  before `swapgs` (`mm::IsCanonicalUserReturnRip`). A bad RIP goes to
+  `UserReturnNonCanonicalRip` (`arch/x86_64/traps.cpp`): SIGSEGV with
+  `SI_KERNEL` for a Linux process when its handler lands at a canonical
+  RIP, otherwise the task is cancelled; `iretq` never sees the bad RIP.
+  No unprivileged frame writer can reach it today (sigaction handlers,
+  sigreturn, `SYS_THREAD_SET_CONTEXT`, fiber switch and exec entry all
+  validate first), so the slow path has no runtime test (see Known
+  Limits). The first-entry paths in `usermode.S` (`EnterUserMode*`)
+  have no RIP gate; their callers pass loader- or syscall-validated
+  entry points (`SYS_THREAD_CREATE` checks `IsUserAddressRangeForMode`,
+  the ELF/PE loaders bound images by `kUserVaTopExclusive`).
 - **PE32 compat processes (`CS=0x3B`):** Strict 32-bit limit
   `0x00000000FFFFFFFF` (`mm::kPe32UserMax`) with overflow-safe
   `addr + (len - 1)` checking.
@@ -217,6 +287,39 @@ true, preserving `PagingSelfTest` before BSP per-CPU init):
   `SYS_THREAD_SET_CONTEXT` preserves `CS=0x3B`/`SS=0x43`, validates
   `Rip`/`Rsp` against the target's mode limit, and zero-extends compat
   GPRs, matching `exceptions.S` 32-bit trap-entry register scrubbing.
+
+## User-Copy Prewalk vs Page-Table Reclaim
+
+After the bounds check, `CopyFromUser`, `CopyToUser` and
+`ProbeUserWriteRange` walk the active page tables for every 4 KiB page
+of the range (`uwalk::UserRangeAccessible`, `kernel/mm/user_pte_walk.h`,
+kernel platform `ActiveUserTables` in `paging.cpp`). The walk takes no
+lock, while the AddressSpace unmap paths prune empty PT/PD/PDPT frames
+and free them. Freeing is safe because of a read-side rule:
+
+- **Reclaimer:** a pruned table frame is freed only after a confirmed
+  shootdown (`ConfirmedUserTlbShootdown` / `ConfirmedUserTlbFlushAll`)
+  has IPI'd every CPU in `as->active_cpu_mask` and waited for each ack.
+  A full fence sits between the entry clears and the mask sample, so a
+  CPU that activates the AS concurrently is either IPI'd or already sees
+  the cleared entries.
+- **Walker:** CR3 and all four entries of one page are read inside a
+  single IRQ-masked window (pushfq/cli ... sti only if IF was set), so
+  the IPI, and the free behind it, cannot land mid-walk on any CPU, and
+  no preemption can interleave a reclaimer on the walker's own CPU. Each
+  entry is read once with a relaxed atomic load. The mask is per page,
+  so IRQ latency is one walk, not one copy. A page reclaimed between two
+  pages reads as unmapped on the next page's walk.
+- **Fail closed:** a PS (huge) entry under a user VA returns "not
+  accessible" instead of panicking (user address spaces map only 4 KiB
+  leaves; the boot direct map is the only huge mapping in the low half).
+
+Before 2026-12-13 the walk ran at the caller's IF level, so any copy
+issued with IF=1 (a blocking syscall after it re-enabled interrupts, or
+a kernel thread copying into a user AS) could dereference a freed and
+reused table frame through the direct map and panic. Host regression:
+`test_w3sa2_user_pte_walk` (a modelled IPI delivered at the first
+IRQ-enabled point; removing the mask makes it walk a freed frame).
 
 ## Leak Detection
 
@@ -291,6 +394,19 @@ slices land.
   KASAN work.
 - **No reclaim or compaction.** `FreeFrame` is the only path frames
   re-enter the pool.
+- **Truncate does not unmap pages past the new EOF.** A mapping that
+  still holds such a page keeps it present (zeroed): a store succeeds
+  instead of raising SIGBUS, and writeback discards it. Unmapping needs
+  a frame → PTE reverse map the kernel does not have; revisit with that
+  reverse map (`// GAP:` in `PageCacheNoteFileTruncate`, deep-pass
+  A-B22).
+- **Ring-3 return-gate slow path is not runtime-tested.** The canonical
+  RIP check in every return stub is exercised on every return (its fast
+  path), but `UserReturnNonCanonicalRip` runs only when a frame writer
+  produces a non-canonical RIP, and none can today. Covered statically by
+  `tools/test/test-user-va-ceiling-contract.py` and the predicate host
+  test `test_uaccess_pe32_bounds`. Revisit with a boot probe in the
+  style of `kpti_bad_iret_probe.cpp` when a new RIP writer lands.
 
 ## Related Pages
 

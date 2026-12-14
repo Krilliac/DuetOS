@@ -70,10 +70,56 @@ The split ring layout (`virtio_queue.cpp`) lays out descriptor / avail /
 used rings, computes notify offsets, and exposes `QueueSubmit()` /
 `QueueDrain()` helpers each device class reuses.
 
+**DMA isolation (DP-20).** `VirtioPciProbe` gives every virtio function
+except virtio-gpu (still on the legacy display identity) its own IOMMU DMA
+identity (`mm::DmaDeviceAttach`, tagged with the class) before Bus Master
+Enable is set; the split rings and each class's buffers (blk bounce, net RX/TX,
+console, input event, rng, balloon PFN, vsock, scsi) are allocated against
+`layout.dma_device`. `VIRTIO_F_ACCESS_PLATFORM` is accepted whenever offered,
+and under strict isolation a device that does not offer it is refused and
+parked, since it would bypass the IOMMU (QEMU needs `iommu_platform=on`).
+Parking (`VirtioPciParkUnclaimed`) and driver teardown destroy the domain only
+after the rings are freed. Details and the smoke:
+[IOMMU](IOMMU.md#dp-20-per-device-dma-domains-in-strict).
+
 Feature negotiation follows the standard handshake:
 `ACKNOWLEDGE → DRIVER → FEATURES_OK → DRIVER_OK`. A device that doesn't
 support the features the driver demands ends in `FAILED` state and the
-device is skipped (with a `KLOG_WARN` for the operator).
+device is skipped (with a `KLOG_WARN` for the operator). The probe's
+initial reset must read back 0 (`ResetDevice`) within 100 ms
+(`kResetAckTimeoutNs`, a `time::SpinDeadline`, so it ends even without a
+clocksource): a device that never acknowledges it may still own rings from
+before the probe, so it is parked and the probe fails, with the stuck
+status kept in `device_status_after_reset`. The park's own reset-ack poll
+uses the same deadline.
+
+**Parking and quiescence.** `VirtioPciParkUnclaimed` returns true only when
+Bus Master Enable reads back clear after the write *and* the reset is
+acknowledged. On false (BME write dropped, no reset ack, function reads as
+gone) the device may still DMA or act on buffers it fetched, so every caller
+keeps its rings, buffers and MSI-X vector allocated (bounded leak, one WARN;
+a kept vector is quarantined: its field is cleared, its handler stays bound):
+virtio-blk (quiesce, detach, failed probe), console, input (quiesce and the
+probe's poll-worker failure path), scsi, vsock and balloon. vsock still
+resets its stream table, guest CID and TX flag on that path. The DMA identity
+is still released fail-closed, so an isolating IOMMU blocks whatever the
+device attempts. virtio-blk latches the result in `reset_unconfirmed` (set by
+a failed request's quiesce, a failed re-init or detach's own park). Detach
+waits for a quiesce already in flight before it reads the latch; on an
+unconfirmed park it then unregisters the block handle and drops the DMA
+identity but frees no vector, ring or scratch page. The kept ring stays set
+up, so `VirtioQueueSetup` refuses every later virtio-blk probe and the disk
+cannot re-attach until reboot (fail-safe; `GAP` marker in `VirtioBlkDetach`;
+vsock behaves the same way). A failed request
+still returns its caller's buffer after an unconfirmed quiesce (GAP marker
+in `VirtioBlkSubmitAndWait`). virtio-rng's quiesce does not yet act on the
+result.
+
+**Device config window.** Every class driver reads a `device_cfg` field only
+when `VirtioDeviceCfgCovers(device_cfg_length, offset, bytes)` holds; a
+shorter window falls back to the field's default (virtio-blk capacity /
+blk_size, virtio-input `ID_NAME`, virtio-balloon `num_pages` / `actual`) or
+fails activation (virtio-net MAC / status).
 
 ## Device Class Catalogue
 
@@ -92,9 +138,31 @@ device is skipped (with a `KLOG_WARN` for the operator).
   (1 B, device-write). Flush drops the middle descriptor; discard's
   middle descriptor is the 16-byte range payload in the slot region.
 - **Features negotiated**: `SEG_MAX`, `GEOMETRY`, `RO`, `BLK_SIZE`,
-  `DISCARD`.
+  `FLUSH`, `DISCARD`.
+- **Units**: `capacity`, the request header's `sector` and a discard
+  range count 512-byte sectors whatever `blk_size` says (virtio 1.2
+  §5.2.4 / §5.2.6). `blk_size` (512..4096, power of two) only picks the
+  logical block size registered with the block layer; LBAs, block counts,
+  the probe capacity and the resize ISR's re-read all convert at the
+  boundary (`VirtioBlkLbaToSector`, `VirtioBlkCapacityToBlocks`,
+  `VirtioBlkDiscardSectors`). Checked live with QEMU
+  `logical_block_size=4096`: vblk0 registers 4096 blocks of 4 KiB and the
+  self-test passes (the old driver registered 8x the capacity and its FAT
+  probe read failed with `IOERR`).
 - **Read/write/flush/discard**: all wired through the `BlockOps`
   vtable, all funnelled through one `VirtioBlkSubmitAndWait` helper.
+  A `VIRTIO_BLK_F_RO` device registers `kBlkOpsRO` (no write op), so
+  `BlockDeviceIsWritable` reports it read-only and filesystems mount it
+  RO.
+- **Detach / failed probe**: `VirtioBlkDetach` unregisters the block
+  handle (and every partition view on it) before releasing the DMA
+  identity, so an old handle can never reach a re-probed disk; the next
+  successful probe registers a fresh handle. After a detach that kept the
+  DMA (a slot still owned by an unwinding request, or an unconfirmed park)
+  `g_blk.q` stays set up and every re-probe fails at `VirtioQueueSetup`, so
+  virtio-blk stays detached until reboot. A probe that fails after queue setup
+  (`UnwindFailedProbe`) parks the function first, then frees the MSI-X
+  vectors, the rings and the scratch page.
 - **Completion**: IRQ-driven when the probe binds MSI-X table entry 0
   (`VirtioBindQueuesMsix` → `pci::PciMsixBindSimple` +
   `VirtioQueueMsixVectorSet`, both before `DRIVER_OK`); the handler
@@ -109,9 +177,32 @@ device is skipped (with a `KLOG_WARN` for the operator).
   claim/release, the avail-ring publish and used-ring pops;
   descriptor/header fills run outside it (the claimed slot is
   exclusively owned). The old per-device `sched::Mutex` (`req_lock`)
-  survives only as the poll-mode serialiser. A timed-out request
-  quarantines its slot until the late completion lands, so a stalled
-  device degrades capacity instead of corrupting a successor.
+  survives only as the poll-mode serialiser. A request that passes the
+  hard budget (30 s bare metal, 60 s emulator) fails only after
+  `QuiesceDevice` has cleared bus mastering and reset the function, so a
+  late completion cannot DMA into the caller's reused buffer. A quiesced
+  device is not down for good: once every slot is released and a 1 s
+  cool-down has passed, the next request runs `VirtioBlkTryReinit`
+  (re-probe, renegotiate the saved features, re-program the existing
+  queue rings, re-route the MSI-X vectors, `DRIVER_OK`). It gives up after
+  three re-inits in a row without an OK completion, or when the reset was
+  never confirmed (`VirtioBlkDecideReinit`; the give-up logs one WARN). The
+  unconfirmed-reset latch (`reset_unconfirmed`) is sticky: an OK completion
+  cannot clear it, only a fresh `VirtioBlkProbe` does. A failed re-init
+  whose park is not confirmed sets it too. The re-init never rewrites
+  `dev->layout` (other tasks read it without `vq_lock`): the re-probe must
+  land on the same cached register mappings, or the device stays down.
+  Slot admission and the queue reprogram are guarded under `vq_lock`:
+  `ClaimSlot` refuses while the device is down or quiesced
+  (`VirtioBlkMayClaimSlot`), and the re-init re-counts owned slots in the
+  same section as the reprogram and aborts, never clearing ownership
+  (`VirtioBlkMayReprogramQueue`). Success needs `DRIVER_OK` latched with
+  `FAILED` and `NEEDS_RESET` clear. Detach and re-init exclude each other
+  through `reinit_busy`; a request that finds a re-init running fails
+  rather than waits. Polling mode yields for the first 500 us of wall time
+  (4096 polls if the clocksource is not running) and then sleeps one tick
+  between polls (`VirtioBlkPollStepFor`) instead of spinning, inside the
+  same hard budget.
 - **Boot self-test**: `VirtioBlkSelfTest` (after `GptSelfTest`)
   spawns 3 worker lanes doing interleaved patterned write/read
   rounds against `vblk0`, verifies contents and that completions
@@ -119,9 +210,11 @@ device is skipped (with a `KLOG_WARN` for the operator).
   partition signature; emits
   `[virtio-blk-selftest] PASS (irq-completion, N requests)`.
 
-GAP: config-change interrupts are not consumed (the MSI-X config
-vector stays parked at `NO_VECTOR`) — a runtime capacity resize
-goes unnoticed. Revisit if a hot-resize workload appears.
+Config-change interrupts are consumed when the queue MSI-X bind succeeds:
+MSI-X entry 1 routes to `VirtioBlkConfigIrqHandler`, which re-reads
+`capacity` and publishes a grow/shrink (in blocks) through
+`BlockDeviceUpdateCapacity`. GAP: polling mode and single-entry MSI-X tables
+still miss a runtime resize — revisit if a hot-resize workload appears.
 
 ### virtio-net — Network Interface
 
@@ -148,7 +241,10 @@ goes unnoticed. Revisit if a hot-resize workload appears.
   the transport with BME off; `VirtioNetRestart` validates the exact
   BDF + capability fingerprint and activates queues; `VirtioNetQuiesce`
   closes admission, joins the worker, unbinds the stack receipt, resets
-  the device, verifies BME off, and frees DMA pages.
+  the device, verifies BME off, and frees DMA pages. S3 resume
+  (`VirtioNetSuspendResume`) re-routes the RX queue's MSI-X entry before
+  `DRIVER_OK`, since the reset dropped it; a refused route leaves RX on the
+  worker's timed poll.
 
 GAP: checksum / TSO / GSO offload negotiation; multi-queue queue-pair
 selection.
@@ -168,8 +264,16 @@ PCI class 3 (Console).
   `virtio_irq_contract::TranslateConsoleRxByte`, and injects `KeyEvent`s
   into `KeyboardInjectEvent`.
 
-GAP: only port 0 wired; multi-port (`VIRTIO_CONSOLE_F_MULTIPORT`) is
-deferred.
+With `VIRTIO_CONSOLE_F_MULTIPORT` the driver also binds the control queues
+(2 / 3) and per-port queue pairs for up to 8 ports, handling DEVICE_READY,
+PORT_ADD / PORT_REMOVE, PORT_READY, CONSOLE_PORT, PORT_OPEN and PORT_NAME
+(`VirtioConsoleWritePort`, `VirtioConsolePollBytePort`,
+`VirtioConsolePortCount`, `VirtioConsolePortOpen`); port 0 keeps the
+single-port defaults above.
+
+GAP: no in-kernel consumer of the TX side (`VirtioConsoleWrite` has no
+caller outside the driver; RX feeds the keyboard). Routing klog or a
+`ConsoleMux` session to it is an open design choice.
 
 ### virtio-balloon — Memory Pressure
 
@@ -237,7 +341,9 @@ PCI class 18 (Input).
   polling fallback when MSI-X is absent). `VirtioInputSetLeds` fans LED
   updates out to every attached slot with an active `statusq`.
 - **Boot sentinel**: each device's `ID_NAME` config string is read
-  and logged (`attached (keyboard/pointer, eventq+statusq) name="…"`).
+  and logged (`attached (keyboard/pointer, eventq+statusq) name="…"`),
+  bounded by the 63-byte buffer, the size the device reports and the
+  config window (`device_cfg_length - 8`).
 
 ### virtio-gpu — Display
 
@@ -247,11 +353,20 @@ state (scanouts, 2D resources, command rings) that it earns its own
 home. It does negotiate features through the same `VirtioPciLayout`,
 though. See [Graphics Drivers](Graphics-Drivers.md).
 
-### virtio-scsi / -socket — Parked cleanly
+### virtio-scsi / -vsock — Minimal class drivers
 
-The fabric recognises the device IDs, logs them at boot, and calls
-`VirtioPciParkUnclaimed` to set `kStatusFailed` and clear PCI Bus
-Master Enable so unclaimed functions never sit with bus mastering live.
+`virtio_scsi.cpp` attaches a virtio-scsi host adapter (control, event and
+request queues) and exposes one synchronous command path,
+`VirtioScsiExecute(target, lun, cdb, ...)`; its boot self-test checks the
+wire encoding and issues a live INQUIRY when a device is attached,
+printing `[virtio-scsi-selftest] FAIL (live INQUIRY)` (plus a
+`kBootSelftestFail` probe) when that command fails.
+`virtio_vsock.cpp` attaches a virtio-vsock device (RX, TX and event queues),
+reads the guest CID and exposes `VirtioVsockSendPacket` /
+`VirtioVsockPollRx`; its self-test covers headers, credit math and the stream
+state machine. Neither is wired into the block layer or a socket family yet.
+A function whose probe fails is parked with `VirtioPciParkUnclaimed`
+(`kStatusFailed`, Bus Master Enable cleared).
 
 ## Probe Lifecycle
 
@@ -292,21 +407,29 @@ gate (`kCapFsRead` on `read()` against a virtio-blk-backed file,
 
 ## Known Limits / GAPs
 
-- **Config-change interrupts not consumed.** `msix_config` stays parked
-  at `VIRTIO_MSI_NO_VECTOR` (`0xFFFF`); runtime capacity/target changes
-  are read via explicit poll/reconcile calls.
+- **Config-change interrupts.** Only virtio-blk routes `msix_config`
+  (entry 1, capacity resize); every other class leaves it at
+  `VIRTIO_MSI_NO_VECTOR` (`0xFFFF`) and reads runtime changes via explicit
+  poll/reconcile calls.
 - **Driver domain (`"drivers/virtio"`).** Registered via
   `KERNEL_INITCALL(Drivers, "drivers/virtio.module", ...)` in
   `virtio.cpp`. `VirtioShutdown` bumps `VirtioModuleGeneration()` first
-  so `virtio-input` and `virtio-console` workers retire cleanly, parks
+  so `virtio-input` and `virtio-console` workers retire cleanly. A
+  single-function eject (`VirtioPciDetachDevice`) does not bump it: the
+  generation is the whole-module exit signal, and each class Detach retires
+  only the matched function's worker through its `DriverWorkerLease`.
+  Shutdown parks
   and releases queues/frames for `input`, `console`, `balloon`, and
   `rng`, and reuses cached BAR capability MMIO mappings on re-init while
   leaving live `vblk0` mounts and `"drivers/net"`-owned `virtio-net`
   undisturbed.
-- **virtio-console single-port.** Multi-port (`VIRTIO_CONSOLE_F_MULTIPORT`)
-  support pending.
-- **scsi / socket** detected and parked with `FAILED` + BME off; no
-  class driver yet.
+- **scsi / vsock** have class drivers with a synchronous command / packet
+  API only: no block-layer registration for virtio-scsi LUNs and no
+  `AF_VSOCK` socket family on top of virtio-vsock. A virtio-scsi block
+  adapter first needs `VirtioScsiExecute` to serialise callers and own its
+  in-flight request across a timeout (today every call reuses descriptor
+  chain 0 and the single bounce page, which is safe only for the one boot
+  self-test caller), plus a QEMU `virtio-scsi-pci` smoke device.
 
 ## Related Pages
 

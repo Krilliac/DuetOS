@@ -14,13 +14,11 @@
 
 #include "proc/spawn.h"
 
-#include "arch/x86_64/gdt.h"
 #include "arch/x86_64/hypervisor.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/usermode.h"
 #include "core/init.h"
 #include "core/panic.h"
-#include "cpu/percpu.h"
 #include "debug/inspect.h"
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
@@ -50,6 +48,7 @@
 #include "mm/vdso_vvar.h"
 #include "proc/process.h"
 #include "sched/sched.h"
+#include "security/guard_exploit_load.h"
 #include "subsystems/win32/heap.h"
 #include "subsystems/win32/thunk_retirement_policy.h"
 #include "test/smoke_profile.h"
@@ -177,16 +176,14 @@ namespace duetos::core
     using arch::SerialWrite;
     using arch::SerialWriteHex;
 
-    const u64 kstack_top = sched::SchedCurrentKernelStackTop();
+    // TSS.RSP0 + the per-CPU slot the Linux-ABI syscall entry stub reads,
+    // published with IRQs masked across the read and both stores (this
+    // runs with IF=1 after the trampoline's sti). See sched.h.
+    const u64 kstack_top = sched::SchedPublishCurrentKernelStackTop();
     if (kstack_top == 0)
     {
-        Panic("core/ring3", "SchedCurrentKernelStackTop returned 0");
+        Panic("core/ring3", "SchedPublishCurrentKernelStackTop returned 0");
     }
-    arch::TssSetRsp0(kstack_top);
-    // Mirror into the per-CPU slot used by the Linux-ABI syscall
-    // entry stub. See kernel/cpu/percpu.h for the field; same
-    // pattern as the scheduler's context-switch path.
-    cpu::CurrentCpu()->kernel_rsp = kstack_top;
 
     Process* proc = CurrentProcess();
     if (proc == nullptr)
@@ -589,6 +586,8 @@ bool LoadLinuxInterpElf(const fs::RamfsNode* root, const char* interp_path, u8**
         return true;
 
     // Multiarch fallback locations for Debian/Ubuntu/Alpine sysroots hosted on disk.
+    // GAP: kMuslLdFallbacks / kGlibcLdFallbacks are not pinned by a host test (function-local to this
+    // TU) - lift them into a header when spawn.cpp gains a host-test seam.
     if (StrEndsWith(interp_path, "/ld-linux-x86-64.so.2"))
     {
         static constexpr const char* kGlibcLdFallbacks[] = {
@@ -1971,10 +1970,15 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
 
     const DllImage* dll_array = preloaded_count > 0 ? preloaded_dlls : nullptr;
     spawn_trace("dll-preloaded");
+    // One Exploit Guard host name per process: origin_path (null for
+    // embedded blobs) keys the rule on the real file name rather than the
+    // launcher's display label. PeLoad checks the image set against it and
+    // the Process records its identity below for runtime LoadLibrary.
+    const char* const eg_host = ::duetos::security::ExploitGuardHostName(origin_path, name);
     const PeLoadResult r =
-        streaming
-            ? PeLoadStream(*stream_src, pe_bytes, pe_len, as, name, aslr_delta, dll_array, preloaded_count, cmdline)
-            : PeLoad(pe_bytes, pe_len, as, name, aslr_delta, dll_array, preloaded_count, cmdline);
+        streaming ? PeLoadStream(*stream_src, pe_bytes, pe_len, as, name, aslr_delta, dll_array, preloaded_count,
+                                 cmdline, eg_host)
+                  : PeLoad(pe_bytes, pe_len, as, name, aslr_delta, dll_array, preloaded_count, cmdline, eg_host);
     spawn_trace("pe-loaded");
     if (!r.ok)
     {
@@ -2029,6 +2033,10 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
             proc->sxs_dir[i] = sxs_src.dir[i];
         proc->sxs_dir[i] = '\0';
     }
+    // The Exploit Guard identity of the host name PeLoad just checked, so a
+    // runtime LoadLibrary resolves the same rule (Process::exploit_guard_host).
+    static_assert(sizeof(proc->exploit_guard_host) == ::duetos::security::kMaxImagePolicyNameLen);
+    (void)::duetos::security::RecordExploitGuardHostIdentity(eg_host, proc->exploit_guard_host);
     proc->user_rsp_init = r.stack_top - 0x48;
     proc->user_gs_base = r.teb_va;
     proc->user_is_pe32 = r.is_pe32;

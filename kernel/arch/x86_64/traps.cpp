@@ -34,6 +34,7 @@
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/fp_fault_decode.h"
 #include "arch/x86_64/hypervisor.h"
+#include "arch/x86_64/irq_vector_pool.h"
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/lbr.h"
 #include "arch/x86_64/machine_check.h"
@@ -77,6 +78,7 @@
 #include "subsystems/win32/vmap_syscall.h"
 #include "subsystems/win32/seh_dispatch.h"
 #include "arch/x86_64/smp.h"
+#include "time/timekeeper.h"
 
 // user_copy.S labels, exposed to the trap dispatcher for the
 // kernel-#PF fault-fixup path. Defined as non-const u8 arrays so
@@ -331,6 +333,14 @@ static inline bool ClaimVectorWarnSlot(u64 (&bitmap)[4], u8 vector)
 // footprint matters for the IPI/wake hot path).
 constinit u64 g_irq_counts_per_cpu[acpi::kMaxCpus][256] = {};
 
+// Per-CPU count of pool-vector (IrqAllocVector) handlers executing right now,
+// so IrqFreeVector can wait out a handler that loaded its slot before the
+// slot was cleared (IrqDrainVector). Only pool vectors are tracked: they are
+// the only ones freed and re-granted, and the timer / IPI vectors stay off
+// this path. Rows are per CPU so the hot-path RMW stays on a local line;
+// cpu_id < kMaxCpus always (smp.cpp brings up at most kMaxCpus - 1 APs).
+constinit u32 g_irq_inflight_per_cpu[acpi::kMaxCpus][kIrqPoolLast - kIrqPoolFirst + 1] = {};
+
 // Per-CPU live IRQ/trap nesting depth. Incremented at TrapDispatch
 // entry and decremented at every normal-return exit via the RAII
 // IrqNestScope below; saved/restored PER TASK across context
@@ -538,13 +548,27 @@ constexpr u8 kMsixVectorBase = 48;
 constexpr u8 kMsixVectorMax = 239; // leave 240..254 reserved for future (IPIs, debug)
 constexpr u8 kSpuriousVector = 0xFF;
 
-// Monotonic pool cursor for IrqAllocVector. No reclaim in v0 —
-// drivers never release vectors, and we have 192 of them.
-constinit u8 g_msix_next_vector = kMsixVectorBase;
+// Dynamic vector pool behind IrqAllocVector / IrqFreeVector. The reserved-set
+// policy (syscall gate, VT-d fault IRQ, everything outside [48, 239]) lives in
+// irq_vector_pool.h as one predicate; see that header for the contract.
+constinit IrqVectorPool g_irq_vector_pool = {};
 
 // Syscall gate vector is claimed by SyscallDispatch below, not by
 // the generic IRQ path — exclude it from the dispatch predicate.
 constexpr u8 kSyscallVector = 0x80;
+
+static_assert(kIrqPoolFirst == kMsixVectorBase && kIrqPoolLast == kMsixVectorMax,
+              "irq_vector_pool.h range must match the traps.cpp MSI-X band");
+static_assert(kIrqPoolSyscallVector == kSyscallVector, "pool must reserve the syscall gate");
+static_assert(kIrqPoolVtdFaultVector == ::duetos::drivers::iommu::kVtdFaultIrqVector,
+              "pool must reserve the VT-d fault vector");
+// Fixed vectors visible here sit outside the pool by construction. Fixed
+// numbers private to other TUs (PS/2 0x21/0x2C, IPI-call 0xFA) and computed
+// ones (SCI) are caught at run time by IrqInstall's pool-ownership check.
+static_assert(!IrqVectorIsPoolAllocatable(kTimerVector), "timer vector must stay outside the pool");
+static_assert(!IrqVectorIsPoolAllocatable(kReschedIpiVector) && !IrqVectorIsPoolAllocatable(kApTimerIpiVector) &&
+                  !IrqVectorIsPoolAllocatable(kTlbShootdownIpiVector),
+              "IPI vectors must stay outside the pool");
 
 inline bool IsDispatchedVector(u64 vector)
 {
@@ -1606,7 +1630,16 @@ extern "C" void TrapDispatch(TrapFrame* frame)
         {
             ++g_irq_counts_per_cpu[cpu_id][v];
         }
-        const IrqHandler h = g_irq_handlers[v];
+        // In-flight count BEFORE the slot load, both seq_cst: paired with
+        // IrqDrainVector's clear + seq_cst fence, either this load sees the
+        // cleared slot or the drain sees the count (Dekker). The load also
+        // acquires IrqInstall's release store of the handler.
+        u32* const inflight = (IrqVectorIsPoolAllocatable(v) && cpu_id < acpi::kMaxCpus)
+                                  ? &g_irq_inflight_per_cpu[cpu_id][v - kIrqPoolFirst]
+                                  : nullptr;
+        if (inflight != nullptr)
+            __atomic_fetch_add(inflight, 1u, __ATOMIC_SEQ_CST);
+        const IrqHandler h = __atomic_load_n(&g_irq_handlers[v], __ATOMIC_SEQ_CST);
         // Sanity-check `h` is in kernel .text before the indirect call.
         // A corrupted entry (concurrent IrqInstall scribble, table-
         // adjacent overflow, slab class collision) lands here. The
@@ -1642,9 +1675,13 @@ extern "C" void TrapDispatch(TrapFrame* frame)
                 ::duetos::core::PanicWithValue("arch/traps", "irq handler out of kernel text range", fn);
             }
         }
+        if (h == nullptr && inflight != nullptr)
+            __atomic_fetch_sub(inflight, 1u, __ATOMIC_RELEASE);
         if (h != nullptr)
         {
             h();
+            if (inflight != nullptr)
+                __atomic_fetch_sub(inflight, 1u, __ATOMIC_RELEASE);
             // Only EOI for vectors with a registered handler. Software-
             // triggered `int n` (boot self-test at vector 0x42, debug
             // probes, etc.) arrives with no LAPIC ISR bit set — EOIing
@@ -2842,32 +2879,139 @@ void IrqInstall(u8 vector, IrqHandler handler)
         // the per-CPU state.
         ::duetos::core::PanicWithValue("arch/traps", "IrqInstall: vector out of range", vector);
     }
-    // A null handler CLEARS the slot — the documented contract (see
-    // traps.h) and what the dispatcher already expects: g_irq_handlers
-    // defaults to nullptr meaning "no handler", and TrapDispatch
-    // sanity-checks the slot is in kernel .text before the indirect
-    // call (so a null slot logs+EOIs, never derefs). Callers rely on
-    // this to UNDO an install — e.g. PciMsixBindSimple's cleanup when
-    // MSI-X routing fails on a device that has no MSI-X (an e1000 /
-    // 82540EM under QEMU/VirtualBox). The previous PanicWithValue here
-    // violated that contract and crashed the boot the instant a NIC's
-    // MSI-X bind tried to fall back to polling — i.e. on every wired
-    // NIC the VM exposes.
-    g_irq_handlers[vector] = handler; // handler may be nullptr (clear)
+    // Pool vectors [48, 239] are owned through IrqAllocVector, so any
+    // computed or legacy vector (IOAPIC 0x20+gsi, a fixed driver number) that
+    // lands in that band without an allocation would silently steal an MSI/
+    // MSI-X owner's slot. Refuse it loudly instead, and refuse a second owner
+    // replacing a live handler. Vectors outside the pool (ISA band 32..47,
+    // IPIs, spurious, the reserved VT-d vector) keep their fixed owners.
+    if (IrqVectorIsPoolAllocatable(vector))
+    {
+        if (handler == nullptr)
+        {
+            // Clearing a pool vector IS releasing it: route to IrqFreeVector so
+            // a bare IrqInstall(v, nullptr) can never leak the vector again.
+            IrqFreeVector(vector);
+            return;
+        }
+        if (!g_irq_vector_pool.IsAllocated(vector))
+        {
+            ::duetos::core::PanicWithValue("arch/traps", "IrqInstall: pool vector not allocated via IrqAllocVector",
+                                           vector);
+        }
+        const IrqHandler current = __atomic_load_n(&g_irq_handlers[vector], __ATOMIC_ACQUIRE);
+        if (current != nullptr && current != handler)
+        {
+            ::duetos::core::PanicWithValue("arch/traps", "IrqInstall: vector already owned by another handler", vector);
+        }
+    }
+    // Outside the pool a null handler clears the slot; the dispatcher treats a
+    // null slot as "no handler" (logs + EOIs, never derefs).
+    __atomic_store_n(&g_irq_handlers[vector], handler, __ATOMIC_RELEASE);
 }
 
 u8 IrqAllocVector()
 {
-    while (g_msix_next_vector != 0 && g_msix_next_vector <= kMsixVectorMax)
+    // Bounded by the pool span: every iteration either returns or leaves one
+    // more vector claimed, so at most one pass over the pool runs.
+    for (u32 attempt = 0; attempt <= u32(kIrqPoolLast) - u32(kIrqPoolFirst); ++attempt)
     {
-        const u8 v = g_msix_next_vector++;
-        if (v == ::duetos::drivers::iommu::kVtdFaultIrqVector)
+        const u8 v = g_irq_vector_pool.Alloc();
+        if (v == 0)
+            return 0;
+        // IrqFreeVector clears the handler before it releases the pool bit, so
+        // a free vector always has a null slot. A non-null slot means someone
+        // wrote it without owning the vector: leave it claimed (quarantined)
+        // and keep looking rather than hand it to a second owner.
+        if (__atomic_load_n(&g_irq_handlers[v], __ATOMIC_ACQUIRE) != nullptr)
         {
-            continue; // reserved for VT-d FECTL DMA fault IRQ
+            KLOG_WARN_V("arch/traps", "IrqAllocVector: quarantining pool vector with a stale handler", v);
+            continue;
         }
         return v;
     }
     return 0;
+}
+
+namespace
+{
+
+// Wait until no other CPU is still running a handler it loaded for pool
+// vector `vector` before the caller cleared the slot. The seq_cst fence pairs
+// with the dispatcher's seq_cst count-then-load. Each CPU row is awaited on
+// its own (it drops to 0 between interrupts, so a busy vector cannot starve
+// the wait). This CPU's row is skipped: handlers run with IRQs off, so a
+// non-zero count there means the caller is that very handler, and waiting
+// would never end. Returns false if a handler was still running when the
+// bounded wait expired (a handler runs for microseconds; one still inside
+// after the bound is wedged, and the freeing CPU must not hang with it).
+bool IrqDrainVector(u8 vector)
+{
+    constexpr u64 kDrainTimeoutNs = 250'000'000ULL;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    const u32 idx = u32(vector) - kIrqPoolFirst;
+    const cpu::PerCpu* pc = cpu::CurrentCpu();
+    const u64 self = (pc != nullptr) ? pc->cpu_id : 0u;
+    bool armed = false;
+    time::SpinDeadline deadline{};
+    for (u64 row = 0; row < acpi::kMaxCpus; ++row)
+    {
+        if (row == self)
+            continue;
+        while (__atomic_load_n(&g_irq_inflight_per_cpu[row][idx], __ATOMIC_ACQUIRE) != 0u)
+        {
+            // Armed on first contention only: the common free reads no clock.
+            if (!armed)
+            {
+                deadline = time::SpinDeadlineAfterNs(kDrainTimeoutNs);
+                armed = true;
+            }
+            else if (time::SpinDeadlineExpired(deadline))
+            {
+                return false;
+            }
+            asm volatile("pause" ::: "memory");
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+void IrqFreeVector(u8 vector)
+{
+    if (!IrqVectorIsPoolAllocatable(vector) || !g_irq_vector_pool.IsAllocated(vector))
+    {
+        // Reserved / out-of-pool vector or a double free: a caller bug, but
+        // freeing nothing is the safe outcome, and a fixed-vector owner is
+        // never silently unhooked.
+        KLOG_WARN_V("arch/traps", "IrqFreeVector: vector not allocated from the pool", vector);
+        return;
+    }
+    // Clear the handler BEFORE releasing the pool bit. Once the bit is free a
+    // concurrent IrqAllocVector may re-grant the vector and its new owner may
+    // install a handler, which a late null store here would wipe.
+    // GAP: no owner token, so a double free racing a re-allocation of the same
+    // vector is undetectable (the second free releases the new owner's grant)
+    // -- revisit if IrqAllocVector ever returns a generation-tagged handle.
+    __atomic_store_n(&g_irq_handlers[vector], nullptr, __ATOMIC_RELEASE);
+    // Quiesce: a handler another CPU loaded before the clear may still be
+    // running against its driver's state; wait it out so the caller may tear
+    // that state down, and so the vector is never re-granted mid-handler.
+    if (!IrqDrainVector(vector))
+    {
+        // A handler may still be running on another CPU. Returning the vector
+        // to the pool now could hand it to a new owner while the old handler
+        // is mid-flight, so it is quarantined instead: the pool bit stays set
+        // (never re-granted, a deliberate leak) and the handler slot stays
+        // cleared, so no further message reaches the old handler.
+        KLOG_WARN_V("arch/traps", "IrqFreeVector: handler still running after drain timeout; vector quarantined",
+                    vector);
+        KBP_PROBE_V(::duetos::debug::ProbeId::kIrqDrainTimeout, vector);
+        return;
+    }
+    if (!g_irq_vector_pool.Free(vector))
+        KLOG_WARN_V("arch/traps", "IrqFreeVector: concurrent double free", vector);
 }
 
 

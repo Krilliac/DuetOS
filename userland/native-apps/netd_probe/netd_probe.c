@@ -15,10 +15,36 @@
  * through it — exercising connect() + the loopback accept pairing +
  * netd's accept/echo loop end to end.
  *
+ * Starvation check: before the round-trip client connects, the probe
+ * opens a second connection and leaves it silent. netd must serve the
+ * round-trip client anyway (it multiplexes clients and times idle ones
+ * out). The v0 daemon served one client at a time and blocked in recv()
+ * on the silent one forever; every wait below is a bounded readiness
+ * poll, so that regression prints a FAIL line instead of hanging.
+ *
+ * Further checks, in order:
+ *   - Half-close: the round-trip client sends a second token and then
+ *     shuts down its write side; the echo must still arrive before EOF.
+ *     (Loopback signals the FIN as FD_READ/EOF; the wire-TCP FD_CLOSE
+ *     variant of the same shape is pinned by the hosted policy test
+ *     tests/host/test_netd_serve_policy_w3s_e6.cpp.)
+ *   - Idle timeout: after the PASS line, the probe drains the silent
+ *     client's banner and waits for netd to close it (about 30 s after
+ *     connect). That verdict prints its own PASS/FAIL line later, so the
+ *     main PASS line is not delayed by the timeout.
+ *
+ * Not checked here: netd's fifth-connection rejection. Each loopback
+ * connection takes two kernel pipes charged to the connecting process,
+ * and the per-process pipe quota (kernel/ipc/pipe_pool.h
+ * kPipePoolPerOwnerCap = 8) stops one process at four concurrent
+ * loopback connections, so this probe cannot open a fifth. The slot-cap
+ * decision is pinned by tests/host/test_netd_serve_policy_w3s_e6.cpp.
+ *
  * Race handling: netd binds/listens asynchronously after the service
  * manager spawns it, so the first connect() may land before the
- * listener exists. We retry with a short sleep (duet_sleep_ms) up to a
- * bounded budget rather than racing the daemon's bring-up.
+ * listener exists, and a loopback connect is refused while an earlier
+ * one is still waiting to be accepted. We retry with a short sleep
+ * (duet_sleep_ms) up to a bounded budget rather than racing either.
  */
 
 #include "duet/socket.h"
@@ -30,6 +56,21 @@
 #define PROBE_TOKEN_LEN 10
 #define CONNECT_TRIES 50
 #define CONNECT_RETRY_MS 100
+#define READ_WAIT_TRIES 50
+#define READ_WAIT_MS 100
+#define PROBE_TOKEN2 "PROBE-HALF"
+#define PROBE_TOKEN2_LEN 10
+#define IDLE_CLOSE_TRIES 90 /* x IDLE_CLOSE_MS = 45 s, past netd's 30 s idle timeout */
+#define IDLE_CLOSE_MS 500
+
+/* SYS_SOCKET_OP readiness probe: kernel/syscall/syscall.h kSockOpPollEvents,
+ * FD_* bits from kernel/net/socket.cpp SocketPollEvents. */
+#ifndef DUET_SOCKOP_POLL_EVENTS
+#define DUET_SOCKOP_POLL_EVENTS 14
+#endif
+#define PROBE_FD_READ 0x01u
+#define PROBE_FD_CLOSE 0x20u
+#define PROBE_SHUT_WR 1 /* SYS_SOCKET_OP SHUTDOWN `how`: kernel SocketShutdown */
 
 /* Minimal fixed-length compare (no libc memcmp dependency). */
 static int bytes_equal(const char* a, const char* b, long n)
@@ -40,73 +81,120 @@ static int bytes_equal(const char* a, const char* b, long n)
     return 1;
 }
 
+/* Connect a fresh socket to netd, retrying within the budget. A connect
+ * that fails can leave the socket in a half-state, so each attempt uses a
+ * new one. Returns the socket, or -1 when the budget runs out. */
+static int connect_with_retry(const struct duet_sockaddr_in* dst)
+{
+    for (int i = 0; i < CONNECT_TRIES; ++i)
+    {
+        const int s = duet_socket(DUET_AF_INET, DUET_SOCK_STREAM);
+        if (s < 0)
+            return -1;
+        if (duet_connect(s, dst, (int)sizeof(*dst)) == 0)
+            return s;
+        duet_sock_close(s);
+        duet_sleep_ms(CONNECT_RETRY_MS);
+    }
+    return -1;
+}
+
+/* Wait until a recv() on `s` will not block (data or EOF pending), polling
+ * every `ms` for at most `tries` rounds. Returns 1 when ready, 0 when the
+ * budget runs out. */
+static int wait_readable_for(int s, int tries, unsigned long ms)
+{
+    for (int i = 0; i < tries; ++i)
+    {
+        const long ev = duet_socket_op(DUET_SOCKOP_POLL_EVENTS, s, 0, 0, 0, 0);
+        if (ev > 0 && ((unsigned long)ev & (PROBE_FD_READ | PROBE_FD_CLOSE)) != 0)
+            return 1;
+        duet_sleep_ms(ms);
+    }
+    return 0;
+}
+
+static int wait_readable(int s)
+{
+    return wait_readable_for(s, READ_WAIT_TRIES, READ_WAIT_MS);
+}
+
+/* Read until `len` bytes arrived or the peer stops sending. Returns the
+ * byte count. */
+static long read_exact(int s, char* buf, long len)
+{
+    long got = 0;
+    while (got < len)
+    {
+        if (!wait_readable(s))
+            break;
+        const long n = duet_recv(s, buf + got, len - got);
+        if (n <= 0)
+            break;
+        got += n;
+    }
+    return got;
+}
+
+static int fail(int idle, int s, const char* msg, int code)
+{
+    puts_str(msg);
+    if (s >= 0)
+        duet_sock_close(s);
+    if (idle >= 0)
+        duet_sock_close(idle);
+    return code;
+}
+
 int main(void)
 {
     struct duet_sockaddr_in dst;
     duet_sockaddr_in_loopback(&dst, PROBE_PORT);
 
-    /* Fresh socket per attempt: a connect that fails because netd isn't
-     * listening yet can leave the socket in a half-state, so don't reuse
-     * it for the retry. */
-    int s = -1;
-    int connected = 0;
-    for (int i = 0; i < CONNECT_TRIES; ++i)
-    {
-        s = duet_socket(DUET_AF_INET, DUET_SOCK_STREAM);
-        if (s < 0)
-        {
-            puts_str("[netd-probe] FAIL socket\n");
-            return 2;
-        }
-        if (duet_connect(s, &dst, (int)sizeof(dst)) == 0)
-        {
-            connected = 1;
-            break;
-        }
-        duet_sock_close(s);
-        s = -1;
-        duet_sleep_ms(CONNECT_RETRY_MS); /* netd not listening yet — back off */
-    }
-    if (!connected)
-    {
-        puts_str("[netd-probe] FAIL connect (netd never came up)\n");
-        return 3;
-    }
+    /* The silent client: connected first, never written to, and not read
+     * until the idle-timeout check at the end. */
+    const int idle = connect_with_retry(&dst);
+    if (idle < 0)
+        return fail(-1, -1, "[netd-probe] FAIL connect (netd never came up)\n", 3);
+
+    const int s = connect_with_retry(&dst);
+    if (s < 0)
+        return fail(idle, -1, "[netd-probe] FAIL connect (second client)\n", 3);
 
     /* netd sends a banner on accept; drain it first. */
     char buf[256];
+    if (!wait_readable(s))
+        return fail(idle, s, "[netd-probe] FAIL second client starved behind an idle client\n", 7);
     const long banner = duet_recv(s, buf, (long)sizeof(buf));
     if (banner <= 0)
-    {
-        puts_str("[netd-probe] FAIL no banner\n");
-        duet_sock_close(s);
-        return 4;
-    }
+        return fail(idle, s, "[netd-probe] FAIL no banner\n", 4);
 
     /* Send the token and read it back. */
     if (duet_send(s, PROBE_TOKEN, PROBE_TOKEN_LEN) != PROBE_TOKEN_LEN)
-    {
-        puts_str("[netd-probe] FAIL send\n");
-        duet_sock_close(s);
-        return 5;
-    }
+        return fail(idle, s, "[netd-probe] FAIL send\n", 5);
 
-    long got = 0;
-    while (got < PROBE_TOKEN_LEN)
-    {
-        const long n = duet_recv(s, buf + got, (long)sizeof(buf) - got);
-        if (n <= 0)
-            break;
-        got += n;
-    }
+    const long got = read_exact(s, buf, PROBE_TOKEN_LEN);
     if (got != PROBE_TOKEN_LEN || !bytes_equal(buf, PROBE_TOKEN, PROBE_TOKEN_LEN))
-    {
-        puts_str("[netd-probe] FAIL echo mismatch\n");
-        duet_sock_close(s);
-        return 6;
-    }
+        return fail(idle, s, "[netd-probe] FAIL echo mismatch\n", 6);
+
+    /* Half-close: the echo of data sent just before our FIN must arrive. */
+    if (duet_send(s, PROBE_TOKEN2, PROBE_TOKEN2_LEN) != PROBE_TOKEN2_LEN ||
+        duet_socket_op(DUET_SOCKOP_SHUTDOWN, s, PROBE_SHUT_WR, 0, 0, 0) != 0)
+        return fail(idle, s, "[netd-probe] FAIL send-then-shutdown\n", 9);
+    const long got2 = read_exact(s, buf, PROBE_TOKEN2_LEN);
+    if (got2 != PROBE_TOKEN2_LEN || !bytes_equal(buf, PROBE_TOKEN2, PROBE_TOKEN2_LEN))
+        return fail(idle, s, "[netd-probe] FAIL echo lost after half-close\n", 10);
 
     puts_str("[netd-probe] PASS (banner + echo round-trip)\n");
     duet_sock_close(s);
+
+    /* Idle timeout: drain the silent client's banner, then netd must close
+     * it on its own (recv returns EOF) within the budget. */
+    if (!wait_readable(idle) || duet_recv(idle, buf, (long)sizeof(buf)) <= 0)
+        return fail(idle, -1, "[netd-probe] FAIL silent client got no banner\n", 11);
+    if (!wait_readable_for(idle, IDLE_CLOSE_TRIES, IDLE_CLOSE_MS) || duet_recv(idle, buf, (long)sizeof(buf)) > 0)
+        return fail(idle, -1, "[netd-probe] FAIL silent client not closed by the idle timeout\n", 12);
+    puts_str("[netd-probe] PASS (idle client closed by timeout)\n");
+    duet_sock_close(idle);
     return 0;
 }

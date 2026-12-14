@@ -1,7 +1,10 @@
 #include "net/drsh/drsh_internal.h"
 
+#include "crypto/wipe.h"
 #include "drivers/video/console.h"
 #include "log/klog.h"
+#include "sched/sched.h"
+#include "security/auth.h"
 #include "shell/shell_internal.h"
 
 /*
@@ -33,7 +36,10 @@
  * capture is active, the local framebuffer console doesn't display
  * the output — that's intentional: we don't want a remote command
  * to spew on the operator's screen, and we don't want the remote
- * output to also tee through the local serial mirror.
+ * output to also tee through the local serial mirror. Capture is
+ * per task, so only output written by this drsh task is captured:
+ * a local command running at the same time stays on the local
+ * console and never reaches the remote client.
  */
 
 namespace duetos::net::drsh::internal
@@ -66,6 +72,8 @@ bool FlushCapturedOutput(DrshTransport& t, DrshSession& s, u8 channel_id, char* 
     if (*chunk_len == 0)
         return true;
     const bool ok = SendShellLine(t, s, channel_id, chunk_buf, *chunk_len);
+    // Sent (or the link is gone): the output has no further use here.
+    duetos::crypto::VolatileZero(chunk_buf, *chunk_len);
     *chunk_len = 0;
     return ok;
 }
@@ -85,6 +93,12 @@ bool ShellChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, volati
     char line_buf[kDrshMaxPayload + 1];
 
     u8 payload[kDrshMaxPayload];
+    // A line may carry a password (login / su / passwd / ...) and captured
+    // output may echo one (or any other secret a command prints): wipe all
+    // three buffers on every exit from the session loop.
+    duetos::crypto::ScopeWipe wipe_chunk{chunk_buf, sizeof(chunk_buf)};
+    duetos::crypto::ScopeWipe wipe_line{line_buf, sizeof(line_buf)};
+    duetos::crypto::ScopeWipe wipe_payload{payload, sizeof(payload)};
     u32 plen = 0;
     u8 type = 0;
     u8 chan = 0;
@@ -128,6 +142,7 @@ bool ShellChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, volati
             // Oversize line — refuse cleanly rather than silently
             // truncate. A truncated command would execute the
             // wrong thing.
+            duetos::crypto::VolatileZero(payload, sizeof(payload));
             const char msg[] = "drsh: line too long\n";
             if (!SendShellLine(t, s, channel_id, msg, sizeof(msg) - 1))
                 return false;
@@ -158,10 +173,34 @@ bool ShellChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, volati
         }
 
         // Run the line under output capture; flush to client.
+        // Capture is per task, so only this task's output reaches the
+        // remote client; a local command running meanwhile stays local.
+        // No free capture slot: refuse rather than run uncaptured.
+        // The line is bound to this task as Remote input for as long as it
+        // runs, so channel-sensitive commands (login / su open a Remote
+        // session; unlock --auth-store refuses) see where it was typed. No
+        // free binding: refuse rather than run it as local input.
         chunk_len = 0;
-        duetos::drivers::video::ConsoleBeginCapture(chunk_buf, kShellChunkBytes, &chunk_len);
-        duetos::core::shell::internal::Dispatch(line_buf);
-        duetos::drivers::video::ConsoleEndCapture();
+        const u64 task_id = duetos::sched::CurrentTaskId();
+        const bool bound = duetos::core::AuthTaskChannelBind(task_id, duetos::core::AuthChannel::Remote);
+        bool captured = false;
+        if (bound)
+        {
+            captured = duetos::drivers::video::ConsoleBeginCapture(chunk_buf, kShellChunkBytes, &chunk_len);
+            if (captured)
+                duetos::core::shell::internal::Dispatch(line_buf);
+            duetos::drivers::video::ConsoleEndCapture();
+            duetos::core::AuthTaskChannelUnbind(task_id);
+        }
+        // The line has run: drop it and the frame it came from now.
+        duetos::crypto::VolatileZero(line_buf, sizeof(line_buf));
+        duetos::crypto::VolatileZero(payload, sizeof(payload));
+        if (!captured)
+        {
+            const char busy[] = "drsh: console capture busy, command not run\n";
+            if (!SendShellLine(t, s, channel_id, busy, sizeof(busy) - 1))
+                return false;
+        }
         if (!FlushCapturedOutput(t, s, channel_id, chunk_buf, &chunk_len))
             return false;
         if (!SendShellPrompt(t, s, channel_id))

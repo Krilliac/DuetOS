@@ -1129,8 +1129,7 @@ constinit char g_footer_text[64] = {};
 constinit u32 g_dm_a11y_window_id = duetos::accessibility::kInvalidWindowId;
 
 // Forward decls for the toolbar click trampolines (defined below;
-// they live above the constinit g_devicemgr that captures them by
-// function-pointer value).
+// BindDevicemgrOnce installs them into the action buttons' on_click).
 void ClickRescan();
 void ClickEject();
 
@@ -1299,14 +1298,14 @@ void RefreshDevicemgrFooter()
 }
 
 // ----- Pass D click trampolines --------------------------------
-// AppButton::on_click is a plain `void (*)()` so the constinit
-// g_devicemgr above captures it by function-pointer value. RSCN
-// tears down the cached PCI device list + ECAM aperture, then
-// re-walks the bus so the in-window list reflects any hot-plug
-// state since boot. XHCI port records are refreshed on the next
-// XhciControllerAt() read so no explicit re-probe is needed.
+// AppButton::on_click is a plain `void (*)()`; BindDevicemgrOnce
+// installs these from its kClicks table. RSCN drops the cached PCI
+// device list (the ECAM windows are kept and reused), then re-walks
+// the bus so the in-window list reflects any hot-plug state since
+// boot. XHCI port records are refreshed on the
+// next XhciControllerAt() read so no explicit re-probe is needed.
 
-void ClickRescan()
+void RescanPciBus()
 {
     duetos::drivers::pci::PciTeardown();
     duetos::drivers::pci::PciEnumerate();
@@ -1318,6 +1317,22 @@ void ClickRescan()
     g_cursor = -1;
     g_pci_scroll = 0;
     g_hover_row_1 = 0;
+}
+
+// Rescan is an administrator action, like Eject: the re-walk rebuilds the
+// shared PCI device table under any concurrent reader (PciDevice hands out
+// references), and the enumeration log sizes the BARs of a function new
+// to the boot (EnumerationBars in pci.cpp).
+// tools/test/test-auth-channel-binding-contract.py pins this gate and the
+// RSCN -> ClickRescan binding.
+void ClickRescan()
+{
+    if (!duetos::core::AuthLocalConsoleIsAdmin())
+    {
+        SetStatusText("RESCAN: ADMINISTRATOR REQUIRED");
+        return;
+    }
+    RescanPciBus();
     SetStatusText("RESCANNED PCI/USB BUS");
     duetos::drivers::video::NotifyShow("devicemgr: rescanned");
 }
@@ -1391,7 +1406,7 @@ void ClickEject()
     target.class_code = d.class_code;
     target.subclass = d.subclass;
     target.prog_if = d.prog_if;
-    target.caller_is_admin = duetos::core::AuthIsAdmin();
+    target.caller_is_admin = duetos::core::AuthLocalConsoleIsAdmin();
     target.already_detached = IsDeviceDetached(d.addr);
     target.driver_supports_detach = detail::VirtioSupportsDetach(d.vendor_id, d.device_id, d.class_code, d.subclass);
 
@@ -1662,11 +1677,10 @@ void DeviceMgrSelfTest()
     }
 
     // Pass D: drive a synthetic click on the RSCN toolbar button
-    // via the WidgetGroup dispatch chain. ClickRescan calls
-    // PciTeardown + PciEnumerate; the test verifies the dispatch
-    // path is wired end-to-end. PCI re-enumeration is idempotent
-    // (same bus walk runs at boot), so the device count is stable
-    // across the synthetic click.
+    // via the WidgetGroup dispatch chain. ClickRescan checks the
+    // local-console admin gate and only then re-walks the bus
+    // (RescanPciBus); the test verifies the dispatch path is wired
+    // end-to-end and that the gate's outcome matches the session.
     BindDevicemgrOnce();
     // Anchor the toolbar at (0, 22, 460, 298) — same shape
     // boot_bringup.cpp registers the live Device Manager window
@@ -1684,13 +1698,27 @@ void DeviceMgrSelfTest()
         ok = false;
     if (g_devicemgr.DispatchEvent(n_up) != EventResult::Consumed)
         ok = false;
-    // ClickRescan ran PciTeardown + PciEnumerate; n_after may be
-    // 0 (no PCI hardware) or some positive number (QEMU's 12,
-    // a real box's actual count). We do NOT assert n_after == n
-    // because BootBringupDesktop runs BEFORE BootBringupDevices'
-    // PciEnumerate — the click is the path's FIRST enumeration
-    // trigger, so n is typically 0 here while n_after is >= 0.
-    // Empty-slot probe failure is still flagged below.
+    // RSCN is admin-gated: with no administrator on the local console
+    // the click must refuse and leave the device table untouched.
+    if (duetos::core::AuthLocalConsoleIsAdmin())
+    {
+        ok = ok && detail::StrEqLit(g_status_text, "RESCANNED PCI/USB BUS");
+    }
+    else
+    {
+        ok = ok && detail::StrEqLit(g_status_text, "RESCAN: ADMINISTRATOR REQUIRED");
+        ok = ok && duetos::drivers::pci::PciDeviceCount() == n;
+    }
+
+    // Drive the rescan body directly so the tree checks below see a
+    // populated table whatever the gate decided. n_after may be 0 (no
+    // PCI hardware) or some positive number (QEMU's 13, a real box's
+    // actual count). We do NOT compare it with n because
+    // BootBringupDesktop runs BEFORE BootBringupDevices' PciEnumerate —
+    // n is typically 0 here. Empty-slot probe failure is still flagged
+    // below. The arena/ECAM-reuse property of rescans is checked by
+    // PciRescanSelfTest after the boot enumeration, where MCFG is known.
+    RescanPciBus();
     const u64 n_after = duetos::drivers::pci::PciDeviceCount();
     for (u64 i = 0; i < n_after; ++i)
     {
@@ -1781,6 +1809,19 @@ void DeviceMgrSelfTest()
     RefreshDevicemgrFooter();
     if (g_footer_text[0] == '\0')
         ok = false;
+
+    // Leave the PCI table as this test found it. When the test ran before
+    // the boot's own PciEnumerate (n == 0: BootBringupDesktop precedes
+    // BootBringupDevices and the ACPI parse), the synthetic rescan above
+    // was a pre-ACPI walk with no MCFG. Keeping it would turn the boot
+    // enumeration into a no-op (PciEnumerate is idempotent), so ECAM and
+    // extended config space would never come online. Tearing an
+    // enumerated-but-empty table down is harmless: the next walk redoes it.
+    if (n == 0)
+    {
+        duetos::drivers::pci::PciTeardown();
+        RebuildTreeGroups();
+    }
 
     g_devicemgr_self_test_passed = ok;
 

@@ -56,6 +56,18 @@ void LoginStart(LoginMode mode);
 /// authenticated yet OR explicitly reactivated by `logout`).
 bool LoginIsActive();
 
+/// Per-user desktop state follows the Local session (E-S7). When the auth
+/// session slot was written since the desktop state (Notes document, undo
+/// ring, find query, browser cookie jar) was bound to a session (a shell
+/// `su` / `login` in the desktop Terminal, a logout, a role change), drop
+/// that state and bind it to the current session. Returns true when it
+/// dropped the state: the caller must not act on what it held. No-op
+/// (false) while the gate is up; the first call with no gate admission
+/// since boot (boot self-tests, an autologin=1 boot) binds without
+/// dropping. Must be called with the compositor lock held; may do FAT32
+/// I/O (the cookie jar rewrite).
+bool LoginDesktopFollowSession();
+
 /// Which UI flavour is currently active. Meaningless when
 /// !LoginIsActive().
 LoginMode LoginCurrentMode();
@@ -70,6 +82,11 @@ LoginMode LoginCurrentMode();
 /// performs its own framebuffer drawing for the updated field
 /// state.
 bool LoginFeedKey(u16 code);
+
+/// Same as LoginFeedKey, for input from the COM1 serial-input pump. When
+/// the keystroke opens a session, the session is marked as a COM1 session
+/// (AuthMarkSessionSerialConsole), so only COM1 may answer its guard prompts.
+bool LoginFeedKeyFromSerial(u16 code);
 
 /// Re-paint the login UI from scratch (call after any
 /// framebuffer state change that might have clobbered the
@@ -103,33 +120,88 @@ void LoginFocusUsername();
 /// No-op if the gate is not up in Gui mode.
 void LoginFocusPassword();
 
-/// External trigger for `logout` to re-open the gate. Clears
-/// the session, drops back to the mode last shown (or Gui if
-/// called before the first activation), re-paints.
-void LoginReopen();
+/// Re-open the gate for a caller that has already ended the session itself:
+/// clears the fields and the lock policy and raises the gate in the mode the
+/// display is in (Desktop: GUI gate; Tty: TTY banner), re-paints. Never the
+/// stored mode, which is the zero value Tty after an autologin=1 boot. Shell
+/// `logout` uses it (it ends the session with AuthLogoutIfGeneration and
+/// calls this only when that succeeded); desktop logouts name their mode
+/// (LoginDesktopLogout). Leaves the auth session untouched. Caller holds the
+/// compositor lock.
+void LoginReopenGate();
 
-/// Lock the screen: re-engage the gate WITHOUT clearing the
-/// auth session. Captures the active user at lock time and
-/// rejects unlock attempts with any other username — Windows-
-/// style "only the same user can unlock". A different user
-/// must use the "switch user" affordance (Ctrl+Alt+S on the
-/// locked GUI, or `LoginSwitchUser()`) to log the locker out
-/// and reach a fresh login. Differs from LoginReopen by
-/// skipping AuthLogout.
+/// Lock the screen: re-engage the gate WITHOUT clearing the auth session,
+/// in the mode the display is in (Desktop: the GUI gate, the only one that
+/// holds back desktop mouse input; Tty: the TTY banner), never the stored
+/// mode, which is stale after an autologin=1 boot. Captures the active user
+/// at lock time and rejects unlock attempts with any other username —
+/// Windows-style "only the same user can unlock". A different user must use
+/// the "switch user" affordance (Ctrl+Alt+S on the locked gate, or
+/// `LoginSwitchUser()`) to log the locker out and reach a fresh login.
+/// Unlike a logout, the session stays. Caller holds the compositor lock.
 void LoginLock();
 
 /// True iff the gate is up specifically because of LoginLock
-/// (vs. LoginReopen / LoginStart on a fresh boot). Used by
+/// (vs. LoginReopenGate / LoginStart on a fresh boot). Used by
 /// the kbd reader to recognise the locked state and intercept
 /// Ctrl+Alt+S before LoginFeedKey routes the keystroke into
 /// the form fields.
 bool LoginIsLocked();
 
-/// Switch user from a locked screen: clear the lock policy,
-/// log the captured user out, and re-open the login gate so
-/// any account can authenticate. Caller MUST hold the
-/// compositor lock — this calls LoginReopen which paints.
+/// Switch user from a locked screen: through LoginDesktopLogout, end the
+/// captured user's session if it was opened at the local console, clear the
+/// lock policy and re-open the login gate so any account can authenticate.
+/// The gate re-opens in the mode of the locked gate the chord was pressed on
+/// (it is up, so its stored mode is the one on screen). A COM1 / drsh
+/// session, or one that changed under the gate, is refused: the gate stays
+/// locked and its status line says why. Caller MUST hold the compositor
+/// lock — this paints.
 void LoginSwitchUser();
+
+/// What a desktop logout did (LoginDesktopLogout).
+enum class DesktopLogoutResult : u8
+{
+    Ended,          // the local-console session the UI saw ended; the gate is up
+    NoSession,      // no session was open: nothing ended; the gate is up
+    NotLocal,       // the session was opened on COM1 or drsh: refused, nothing changed
+    SessionChanged, // the session changed after the check: refused, nothing changed
+};
+
+/// Logout requested by the desktop (Settings "Log out", the menu LOG OUT,
+/// the Aero Start lock, the locked gate's switch-user chord). Desktop input
+/// is treated as the local console (the input queues carry no provenance;
+/// see the GAP in login.cpp), so it may end only a session
+/// that was opened at the local console, and only the session it checked:
+/// one AuthCurrentSession snapshot; a Serial / Remote session is refused
+/// (DEBUG log, nothing changes); a Local one is ended with
+/// AuthLogoutIfGeneration on that snapshot's generation, then the gate goes
+/// up in `gate_mode`. With no session open nothing ends and the gate goes
+/// up in `gate_mode`. A login landing after the snapshot moves the
+/// generation, so it survives and nothing changes. `gate_mode` is explicit
+/// because the stored mode can be stale: a desktop caller passes
+/// LoginMode::Gui (only the GUI gate holds back desktop mouse input);
+/// LoginSwitchUser passes the mode of the gate on screen. The secure
+/// attention chord (Ctrl+Alt+K) does NOT go through here: it ends any
+/// session. Caller holds the compositor lock (the gate paints); task
+/// context; no allocation.
+DesktopLogoutResult LoginDesktopLogout(LoginMode gate_mode);
+
+/// The user-visible reason a desktop logout changed nothing, or nullptr when
+/// it went through (Ended / NoSession). Callers show it as a notification.
+constexpr const char* DesktopLogoutRefusalText(DesktopLogoutResult result)
+{
+    switch (result)
+    {
+    case DesktopLogoutResult::NotLocal:
+        return "log out refused: session was opened on COM1 or the network";
+    case DesktopLogoutResult::SessionChanged:
+        return "log out refused: session changed; nothing ended";
+    case DesktopLogoutResult::Ended:
+    case DesktopLogoutResult::NoSession:
+        break;
+    }
+    return nullptr;
+}
 
 // ---------------------------------------------------------------
 // Idle-timeout auto-lock.

@@ -214,7 +214,10 @@ static Result<JsValue> CallCoercionMethod(Interp& I, const JsValue& callee, cons
     if (!fn)
         return ThrowTypeError(I, "Value is not a function");
     if (fn->nativeId == kNativeCallback && fn->nativeCall)
+    {
+        I.arena.Poison(); // DP-13: host callback may retain JsValues in C++ state
         return fn->nativeCall(I, recv, args, argc, fn->nativeCtx);
+    }
     if (fn->nativeId != 0)
         return CallNative(I, fn->nativeId, recv, args, argc);
     return CallFunction(I, fn, args, argc, recv);

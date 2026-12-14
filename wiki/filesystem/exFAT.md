@@ -101,6 +101,57 @@ buffer (`g_write_scratch`) serialised by `g_exfat_mutex` /
 `g_fat32_mutex` / `Fat32Guard` — since exFAT reads are now reachable
 from concurrent VFS callers.
 
+### Crash ordering
+
+Writes follow the same durable invariants as FAT32 (see
+[FAT32 crash consistency](FAT32.md#crash-consistency-durable-ordering)),
+with the allocation bitmap as the authority for "free":
+
+- **Grow** (`GrowChain`): the new run is built detached (bitmap bits, FAT
+  links, zeroed clusters), flushed, and only then linked from the tail of a
+  published chain; the call ends with a flush, so the caller's publishing
+  write (Stream-Extension size / first cluster, or a new dirent set) always
+  follows a flush covering the new clusters; a failed flush after the link
+  fails the operation before any size is published. Create also flushes the
+  payload before planting the dirent set; a just-materialized `NoFatChain`
+  chain is flushed before the Stream Extension drops the flag.
+- **Append / truncate-grow**: the appended bytes (or the zeroed slack of the
+  old last cluster) are written and flushed BEFORE the Stream Extension
+  publishes the new size, so a crash never shows stale bytes past the old end.
+- **Dirent set planting**: every slot of the set that holds the
+  end-of-directory marker first becomes an unused File entry (0x05), so an
+  in-use entry never sits behind a 0x00 terminator (which
+  `FindFreeSlotsInDir` refuses, blocking every later create in that
+  directory). A set within one sector is ordered by sector atomicity; a set
+  spanning sectors gets a flush after the stamps and another after the
+  secondaries, so the primary (which makes the set live) never lands before
+  them. In-use secondaries past their primary's SecondaryCount (orphans of a
+  torn create) are reclaimed as free slots.
+- **Rollback after a failed publishing write** (primary dirent slot, Stream
+  Extension): the write may still have reached the media, so the clusters are
+  leaked, never freed. Every leak, and every failed flush after a completed
+  operation, sets the boot sector's VolumeFlags.VolumeDirty bit (offset 106,
+  bit 1; outside the boot checksum) so Windows / fsck.exfat check the volume;
+  DuetOS never clears it.
+- GAP: VolumeDirty is set only after a leak or failed flush, not before the
+  first metadata change of every mutating operation (and cleared at a clean
+  unmount) - so a crash mid-operation leaves the bit clear.
+  exFAT has no clean-unmount hook yet (only `ExfatForgetVolume`, also used on
+  device loss); revisit when one lands.
+- **Shrink** (`TruncateLoc`): (flush if materialized) -> W Stream Extension
+  -> flush -> W FAT[last kept] = EOC -> flush -> free the tail (FAT + bitmap)
+  -> flush. A failed flush stops before any release (the tail leaks, WARN).
+- A device with no flush support (`kBlockFlushUnsupported`) proceeds in
+  issue order with one WARN per device.
+
+Host-tested with a volatile write-cache model (`test_exfat_multisector`:
+shrink, grow, append across clusters and inside the slack, create, mkdir),
+a failed post-link flush, and a landed-but-failed primary write. GAP: a Stream-Extension patch whose File
+and Stream entries straddle a sector can persist one of the two; our reader
+takes size and first cluster from the Stream entry alone (no SetChecksum
+check), so it sees the old or the new record, but a foreign checker would
+flag the SetChecksum until the set is rewritten.
+
 ## Directory Entry Shape
 
 ```
@@ -120,6 +171,11 @@ clear.
 
 ## Known Limits / GAPs
 
+- **No POSIX mode or owner.** Linux `chmod` / `chown` on an exFAT object
+  follow the FAT32 rule (silent no-op, see
+  [FAT32](FAT32.md#known-limits--gaps)), but the Linux ABI maps every exFAT
+  target read-only, so today they answer `EROFS`, as Linux does for a
+  read-only mount.
 - **Root-directory listing snapshot cap (`kMaxDirEntries = 32`).**
   Multi-cluster root directory walking, slot-granular RMW across sector
   and cluster boundaries (up to 255-char / 19-slot dirent sets), and

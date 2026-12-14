@@ -3,9 +3,13 @@
 #include "arch/x86_64/serial.h"
 #include "core/boot_safety_policy.h"
 #include "core/panic.h"
+#include "drivers/storage/install_grant.h"
 #include "drivers/storage/owned_write_registry.h"
 #include "log/klog.h"
+#include "mm/dma.h"
 #include "mm/kheap.h"
+#include "mm/page.h"
+#include "sched/sched.h"
 #include "sync/spinlock.h"
 #include "util/saturating.h"
 
@@ -45,6 +49,8 @@ bool SnapshotAliveDesc(u32 handle, BlockDesc* out)
 }
 
 void InvalidateGuardsForHandleLocked(u32 handle);
+// Frees `dev`'s per-device bounce buffer when no live handle names it (DP-20).
+void ReleaseDeviceBounceIfUnused(mm::DmaDevice* dev);
 
 // --- RAM-backed block device ------------------------------------------------
 
@@ -280,6 +286,7 @@ bool BlockDeviceUnregister(u32 handle)
         return false;
 
     const char* name = nullptr;
+    mm::DmaDevice* dma_device = nullptr;
     u32 gen = 0u;
     {
         sync::SpinLockGuard guard(g_slots_lock);
@@ -306,10 +313,13 @@ bool BlockDeviceUnregister(u32 handle)
         }
 
         name = g_slots.entries[handle].desc.name;
+        dma_device = g_slots.entries[handle].desc.dma_device;
         InvalidateGuardsForHandleLocked(handle);
         (void)g_slots.Unregister(handle);
         gen = g_slots.entries[handle].generation;
     }
+    if (dma_device != nullptr)
+        ReleaseDeviceBounceIfUnused(dma_device);
 
     arch::SerialWrite("[block] unregistered name=");
     arch::SerialWrite(name ? name : "(unnamed)");
@@ -434,6 +444,313 @@ bool BlockDeviceIsPartition(u32 handle)
     return d.ops == &kPartitionBlockOps || d.ops == &kPartitionBlockOpsRO;
 }
 
+bool BlockDevicePartitionOf(u32 handle, u32* parent_out, u64* first_lba_out)
+{
+    BlockDesc d{};
+    if (parent_out == nullptr || first_lba_out == nullptr || !SnapshotAliveDesc(handle, &d))
+        return false;
+    if (d.ops != &kPartitionBlockOps && d.ops != &kPartitionBlockOpsRO)
+        return false;
+    const auto* p = static_cast<const PartitionBlock*>(d.cookie);
+    if (p == nullptr)
+        return false;
+    *parent_out = p->parent_handle;
+    *first_lba_out = p->first_lba;
+    return true;
+}
+
+bool BlockDescNeedsDmaBounce(const BlockDesc& d, const void* buf, u32 count)
+{
+    // Only backends that DMA straight from the caller buffer opt in; everything
+    // else (staging drivers, RAM, partition views, arrays) takes any kernel VA.
+    if (!d.requires_direct_map_buffer)
+        return false;
+    const u64 bytes = u64(count) * d.sector_size;
+    if (!BlockBufferIsDmaDirect(buf, bytes))
+        return true;
+    if (d.dma_device == nullptr || !mm::DmaDeviceIsolated(*d.dma_device))
+        return false;
+    // Isolated device: it reaches only its registered ranges.
+    mm::PhysAddr phys = 0;
+    if (!mm::TryVirtToPhys(reinterpret_cast<uptr>(buf), &phys))
+        return true;
+    return !mm::DmaRangeIsMapped(*d.dma_device, phys, bytes);
+}
+
+bool BlockBufferIsDmaDirect(const void* buf, u64 bytes)
+{
+    if (buf == nullptr || bytes == 0 || bytes > mm::kDirectMapBytes)
+        return false;
+    const u64 start = reinterpret_cast<uptr>(buf);
+    if (start < mm::kKernelVirtualBase || start - mm::kKernelVirtualBase > mm::kDirectMapBytes - bytes)
+        return false;
+    // TryVirtToPhys adds the KASLR physical slide inside the kernel image
+    // window only, so phys must advance with virt at every page start.
+    mm::PhysAddr first_phys = 0;
+    if (!mm::TryVirtToPhys(start, &first_phys))
+        return false;
+    const u64 last = start + bytes - 1;
+    for (u64 page = (start & ~(mm::kPageSize - 1)) + mm::kPageSize; page <= last; page += mm::kPageSize)
+    {
+        mm::PhysAddr phys = 0;
+        if (!mm::TryVirtToPhys(page, &phys) || phys != first_phys + (page - start))
+            return false;
+    }
+    return true;
+}
+
+namespace
+{
+
+// DMA bounce for buffers a hardware backend cannot take directly (block.h
+// contract: backends see only `BlockBufferIsDmaDirect` buffers). AHCI and
+// virtio-blk hand `mm::VirtToPhys(buf)` straight to the device, so a kernel
+// stack buffer (0xFFFFFFFFE0000000 band, outside the direct map) used to
+// panic the box on the first GPT install write. KMalloc memory comes from the
+// direct-map heap pool, so a KMalloc chunk is always DMA-direct.
+//
+// Cost: one KMalloc + one CPU copy per chunk, only on the non-direct path;
+// direct-map callers (page cache, heap buffers) take no extra branch beyond
+// the range check. 64 KiB chunks bound the allocation; longer transfers loop.
+constexpr u64 kBounceChunkBytes = 64ULL * 1024ULL;
+
+// Per-device bounce buffers for IOMMU-isolated backends (block.h, DP-20).
+// One entry per mm::DmaDevice, created on first use, freed when the last
+// registered handle naming that device unregisters. Every field is read and
+// written only under g_bounce_lock (never held across I/O, an allocation or
+// an IOMMU call): `busy` is the per-slot try-lock taken in the same critical
+// section that finds the slot, so a lease never sees a slot being torn down.
+// A slot whose device went away while an I/O held it is marked `retiring`:
+// it is invisible to lookups (its buffer is mapped only in the old device's
+// domain, so it must never serve whatever device reuses that DmaDevice slot)
+// and the lease release frees it.
+struct DmaBounceSlot
+{
+    mm::DmaDevice* dev;
+    mm::DmaBuffer buf;
+    bool busy;
+    bool retiring;
+};
+constinit DmaBounceSlot g_dma_bounce[kBlockMaxDevices] = {};
+constinit sync::SpinLock g_bounce_lock = {};
+
+// Where a bounce chunk lives for one call: a per-device slot (try-locked), a
+// per-call domain buffer (contention fallback), or a KMalloc chunk.
+struct BounceLease
+{
+    u8* bytes = nullptr;
+    DmaBounceSlot* slot = nullptr;
+    mm::DmaBuffer owned{};
+    bool kmalloc = false;
+};
+
+enum class SlotTake : u8
+{
+    Taken,     // lease filled from the device's slot
+    Contended, // the device has a slot but another I/O holds it
+    Absent,    // the device has no slot yet
+};
+
+// Caller holds g_bounce_lock.
+SlotTake TakeSlotLocked(mm::DmaDevice* dev, BounceLease* lease)
+{
+    for (auto& s : g_dma_bounce)
+    {
+        if (s.dev != dev || s.retiring)
+            continue;
+        if (s.busy)
+            return SlotTake::Contended;
+        s.busy = true;
+        lease->slot = &s;
+        lease->bytes = static_cast<u8*>(s.buf.virt);
+        return SlotTake::Taken;
+    }
+    return SlotTake::Absent;
+}
+
+bool AcquireBounce(const BlockDesc& d, u64 chunk_bytes, BounceLease* lease)
+{
+    if (d.dma_device == nullptr || !mm::DmaDeviceIsolated(*d.dma_device))
+    {
+        lease->bytes = static_cast<u8*>(mm::KMalloc(chunk_bytes));
+        lease->kmalloc = true;
+        return lease->bytes != nullptr;
+    }
+    SlotTake take = SlotTake::Absent;
+    {
+        sync::SpinLockGuard guard(g_bounce_lock);
+        take = TakeSlotLocked(d.dma_device, lease);
+    }
+    if (take == SlotTake::Taken)
+        return true;
+
+    // Absent: allocate + map the device's persistent buffer outside the lock
+    // (process context; may wait for the IOMMU), then install it already
+    // leased. Contended: a per-call buffer inside the domain.
+    const u64 alloc_bytes = (take == SlotTake::Absent) ? kBounceChunkBytes : chunk_bytes;
+    auto r = mm::AllocDmaCoherent(*d.dma_device, alloc_bytes, mm::Zone::Normal);
+    if (!r.has_value())
+        return false;
+    if (take == SlotTake::Absent)
+    {
+        sync::SpinLockGuard guard(g_bounce_lock);
+        // A racing I/O may have installed one meanwhile; then ours is per-call.
+        if (TakeSlotLocked(d.dma_device, lease) == SlotTake::Absent)
+        {
+            for (auto& s : g_dma_bounce)
+            {
+                if (s.dev != nullptr)
+                    continue;
+                s.dev = d.dma_device;
+                s.buf = r.value();
+                s.busy = true;
+                s.retiring = false;
+                lease->slot = &s;
+                lease->bytes = static_cast<u8*>(s.buf.virt);
+                return true;
+            }
+        }
+    }
+    if (lease->slot != nullptr)
+    {
+        mm::FreeDmaCoherent(r.value()); // lost the install race to a free slot
+        return true;
+    }
+    lease->owned = r.value();
+    lease->bytes = static_cast<u8*>(lease->owned.virt);
+    return true;
+}
+
+void ReleaseDeviceBounceIfUnused(mm::DmaDevice* dev)
+{
+    {
+        sync::SpinLockGuard guard(g_slots_lock);
+        for (u32 i = 0u; i < g_slots.high_water; ++i)
+        {
+            if (g_slots.entries[i].alive && g_slots.entries[i].desc.dma_device == dev)
+                return; // another handle (e.g. a second AHCI port) still uses it
+        }
+    }
+    mm::DmaBuffer victim{};
+    {
+        sync::SpinLockGuard guard(g_bounce_lock);
+        for (auto& slot : g_dma_bounce)
+        {
+            if (slot.dev != dev || slot.retiring)
+                continue;
+            if (slot.busy)
+            {
+                // An I/O still holds the buffer: hide the slot now, the lease
+                // release frees it.
+                slot.retiring = true;
+                return;
+            }
+            victim = slot.buf;
+            slot = DmaBounceSlot{};
+            break;
+        }
+    }
+    mm::FreeDmaCoherent(victim); // no-op for an empty buffer
+}
+
+void ReleaseBounce(BounceLease* lease)
+{
+    if (lease->kmalloc)
+    {
+        mm::KFree(lease->bytes);
+    }
+    else if (lease->slot != nullptr)
+    {
+        mm::DmaBuffer victim{};
+        {
+            sync::SpinLockGuard guard(g_bounce_lock);
+            lease->slot->busy = false;
+            if (lease->slot->retiring)
+            {
+                victim = lease->slot->buf;
+                *lease->slot = DmaBounceSlot{};
+            }
+        }
+        mm::FreeDmaCoherent(victim); // no-op unless the slot was retiring
+    }
+    else if (lease->bytes != nullptr)
+    {
+        mm::FreeDmaCoherent(lease->owned);
+    }
+    *lease = BounceLease{};
+}
+
+// Sectors per bounce chunk: at least one, at most `count`.
+u32 BounceChunkSectors(const BlockDesc& d, u32 count)
+{
+    u64 per = kBounceChunkBytes / d.sector_size;
+    if (per == 0)
+        per = 1;
+    if (per > count)
+        per = count;
+    return static_cast<u32>(per);
+}
+
+i32 BouncedRead(const BlockDesc& d, u64 lba, u32 count, void* buf)
+{
+    const u32 per = BounceChunkSectors(d, count);
+    BounceLease lease{};
+    if (!AcquireBounce(d, u64(per) * d.sector_size, &lease))
+    {
+        core::Log(core::LogLevel::Warn, "block", "DMA bounce alloc failed; read refused");
+        return -1;
+    }
+    u8* bounce = lease.bytes;
+    auto* dst = static_cast<u8*>(buf);
+    i32 rc = 0;
+    for (u32 done = 0; done < count;)
+    {
+        const u32 n = (count - done < per) ? (count - done) : per;
+        rc = d.ops->read(d.cookie, lba + done, n, bounce);
+        if (rc < 0)
+            break;
+        // Copy out only after the device reported success, so a failed
+        // read never leaks stale heap bytes into the caller's buffer.
+        const u64 bytes = u64(n) * d.sector_size;
+        u8* out = dst + u64(done) * d.sector_size;
+        for (u64 i = 0; i < bytes; ++i)
+            out[i] = bounce[i];
+        done += n;
+    }
+    ReleaseBounce(&lease);
+    return rc < 0 ? rc : 0;
+}
+
+i32 BouncedWrite(const BlockDesc& d, u64 lba, u32 count, const void* buf)
+{
+    const u32 per = BounceChunkSectors(d, count);
+    BounceLease lease{};
+    if (!AcquireBounce(d, u64(per) * d.sector_size, &lease))
+    {
+        core::Log(core::LogLevel::Warn, "block", "DMA bounce alloc failed; write refused");
+        return -1;
+    }
+    u8* bounce = lease.bytes;
+    const auto* src = static_cast<const u8*>(buf);
+    i32 rc = 0;
+    for (u32 done = 0; done < count;)
+    {
+        const u32 n = (count - done < per) ? (count - done) : per;
+        const u64 bytes = u64(n) * d.sector_size;
+        const u8* in = src + u64(done) * d.sector_size;
+        for (u64 i = 0; i < bytes; ++i)
+            bounce[i] = in[i];
+        rc = d.ops->write(d.cookie, lba + done, n, bounce);
+        if (rc < 0)
+            break;
+        done += n;
+    }
+    ReleaseBounce(&lease);
+    return rc < 0 ? rc : 0;
+}
+
+} // namespace
+
 i32 BlockDeviceRead(u32 handle, u64 lba, u32 count, void* buf)
 {
     if (buf == nullptr || count == 0)
@@ -450,6 +767,8 @@ i32 BlockDeviceRead(u32 handle, u64 lba, u32 count, void* buf)
     // that trusts the layer above.
     if (lba >= d.sector_count || count > d.sector_count - lba)
         return -1;
+    if (BlockDescNeedsDmaBounce(d, buf, count))
+        return BouncedRead(d, lba, count, buf);
     return d.ops->read(d.cookie, lba, count, buf);
 }
 
@@ -477,6 +796,10 @@ constinit WriteGuardMode g_write_guard_mode = WriteGuardMode::Off;
 // writes from a misbehaving (or malicious) workload cannot wrap the
 // counter to zero and obscure the deny pattern in post-incident audit.
 constinit util::SatU64 g_write_guard_deny_count = 0;
+// Install grant (install_grant.h): the one scoped exemption from the
+// boot-sector write rules above. Guarded by g_slots_lock like the rules.
+static_assert(kInstallGrantMaxDevices == kBlockMaxDevices, "install grant table must cover every block handle");
+constinit InstallGrantState g_install_grant = {};
 
 // Returns the first rule that covers any byte of [lba, lba+count)
 // on the given device, or nullptr if none matches.
@@ -495,6 +818,26 @@ const WriteRule* FindMatchingRule(u32 handle, u64 lba, u32 count)
             return &r;
     }
     return nullptr;
+}
+
+// True iff at least one rule covers [lba, lba+count) on `handle` and EVERY
+// covering rule is a boot-sector rule (LBA 0 / 1 only). An install grant
+// exempts only such writes: a rule anywhere else is never waived.
+bool OnlyBootSectorRulesMatch(u32 handle, u64 lba, u32 count)
+{
+    bool any = false;
+    for (u64 i = 0; i < g_write_rule_count; ++i)
+    {
+        const WriteRule& r = g_write_rules[i];
+        if (!r.valid || (r.handle != kBlockHandleInvalid && r.handle != handle))
+            continue;
+        if (!BlockRangesOverlap(lba, static_cast<u64>(count), r.first_lba, r.count))
+            continue;
+        if (r.first_lba >= kInstallGrantGuardedLbas || r.count > kInstallGrantGuardedLbas - r.first_lba)
+            return false;
+        any = true;
+    }
+    return any;
 }
 
 } // namespace
@@ -555,6 +898,55 @@ u64 BlockWriteGuardDenyCount()
 {
     sync::SpinLockGuard guard(g_slots_lock);
     return g_write_guard_deny_count;
+}
+
+BlockInstallGrant::BlockInstallGrant(u32 handle, u32 expected_generation)
+{
+    // The grant is spendable only by the task constructing it (the installer
+    // running the operator's `install` line): BlockDeviceWrite compares the
+    // writer's task id, so a concurrent writer on the same disk is not waived.
+    const u64 owner = sched::CurrentTaskId();
+    bool is_view = false;
+    {
+        sync::SpinLockGuard guard(g_slots_lock);
+        if (handle < g_slots.high_water && g_slots.entries[handle].alive)
+        {
+            // Partition views have no boot-sector rules of their own; the
+            // grant is for the whole disk the installer repartitions.
+            is_view = g_slots.entries[handle].desc.ops == &kPartitionBlockOps ||
+                      g_slots.entries[handle].desc.ops == &kPartitionBlockOpsRO;
+            if (!is_view &&
+                g_install_grant.Acquire(handle, expected_generation, g_slots.entries[handle].generation, owner))
+            {
+                m_handle = handle;
+                m_generation = g_slots.entries[handle].generation;
+                m_owner_task = owner;
+                m_held = true;
+            }
+        }
+    }
+    if (m_held)
+        arch::SerialWrite("[blockguard] install grant acquired\n");
+    else
+        arch::SerialWrite("[blockguard] install grant refused\n");
+}
+
+BlockInstallGrant::~BlockInstallGrant()
+{
+    if (!m_held)
+        return;
+    {
+        sync::SpinLockGuard guard(g_slots_lock);
+        if (g_install_grant.Covers(m_handle, m_generation, m_owner_task))
+            g_install_grant.Release();
+    }
+    arch::SerialWrite("[blockguard] install grant released\n");
+}
+
+bool BlockInstallAuthorizedHashTake(u32 handle, u32 lba, u64* out_hash)
+{
+    sync::SpinLockGuard guard(g_slots_lock);
+    return g_install_grant.TakeMark(handle, lba, out_hash);
 }
 
 // ---- Owned-region write chokepoint (allow-list) ----
@@ -621,6 +1013,7 @@ void InvalidateGuardsForHandleLocked(u32 handle)
             g_write_rules[i].valid = false;
     }
     (void)g_owned_registry.InvalidateHandle(handle);
+    (void)g_install_grant.InvalidateHandle(handle);
 }
 } // namespace
 
@@ -752,6 +1145,11 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
     // regions; serial logging runs strictly outside the spinlock.
     bool matched_rule = false;
     bool wg_denied = false;
+    bool grant_authorized = false;
+    u32 grant_generation = 0;
+    // The writer's identity, sampled outside g_slots_lock: an install grant
+    // waives the boot-sector rules only for the task that holds it.
+    const u64 writer_task = sched::CurrentTaskId();
     const char* matched_tag = "(untagged)";
     OwnedWriteVerdict owned_verdict = OwnedWriteVerdict::Allowed;
     {
@@ -764,7 +1162,18 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
             {
                 matched_rule = true;
                 matched_tag = (r->tag != nullptr) ? r->tag : "(untagged)";
-                if (wg_mode == WriteGuardMode::Deny)
+                if (g_install_grant.Covers(handle, g_slots.entries[handle].generation, writer_task) &&
+                    d.sector_size == 512u && OnlyBootSectorRulesMatch(handle, lba, count))
+                {
+                    // The admin-authorized installer's own boot-sector / GPT
+                    // write to its one bound target, issued by the grant's
+                    // owner task. The hash of what lands is recorded below,
+                    // only once the write has succeeded. A non-512 sector
+                    // could not be marked, so it is not waived either.
+                    grant_authorized = true;
+                    grant_generation = g_slots.entries[handle].generation;
+                }
+                else if (wg_mode == WriteGuardMode::Deny)
                 {
                     ++g_write_guard_deny_count;
                     wg_denied = true;
@@ -779,7 +1188,8 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
 
     if (matched_rule)
     {
-        arch::SerialWrite("[blockguard] write to guarded LBA: dev=");
+        arch::SerialWrite(grant_authorized ? "[blockguard] install-grant write to guarded LBA: dev="
+                                           : "[blockguard] write to guarded LBA: dev=");
         arch::SerialWriteHex(handle);
         arch::SerialWrite(" lba=");
         arch::SerialWriteHex(lba);
@@ -787,7 +1197,7 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
         arch::SerialWriteHex(count);
         arch::SerialWrite(" rule=\"");
         arch::SerialWrite(matched_tag);
-        arch::SerialWrite(wg_denied ? "\" DENIED\n" : "\" (advisory)\n");
+        arch::SerialWrite(wg_denied ? "\" DENIED\n" : (grant_authorized ? "\" (authorized)\n" : "\" (advisory)\n"));
         if (wg_denied)
             return -1;
     }
@@ -805,8 +1215,49 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
             return -1;
     }
 
-    return d.ops->write(d.cookie, lba, count, buf);
+    const i32 rc = BlockDescNeedsDmaBounce(d, buf, count) ? BouncedWrite(d, lba, count, buf)
+                                                          : d.ops->write(d.cookie, lba, count, buf);
+    if (rc >= 0 && grant_authorized)
+    {
+        // Remember the exact sector now on disk at each guarded LBA this
+        // write covered, so the health checker can tell it from a later
+        // out-of-band change. A failed write leaves no mark. The hash is of
+        // the caller's buffer, not a read-back: a buffer mutated during the
+        // write yields a mismatch at the checker's read-back (reported, the
+        // fail-safe direction); GptInitDisk writes from a private buffer.
+        const u8* bytes = static_cast<const u8*>(buf);
+        for (u32 g = 0; g < kInstallGrantGuardedLbas; ++g)
+        {
+            if (lba > g || g - lba >= count)
+                continue;
+            const u64 sector_hash = InstallGrantHashSector(bytes + (g - lba) * 512u);
+            sync::SpinLockGuard guard(g_slots_lock);
+            g_install_grant.NoteAuthorizedHash(handle, grant_generation, writer_task, g, sector_hash);
+        }
+    }
+    return rc;
 }
+
+namespace
+{
+
+// One "no flush" WARN per device: the slot remembers the generation it warned
+// for (generation + 1, so 0 means "never"), and a re-attached device in the
+// same slot gets a fresh generation and warns again.
+constinit u64 g_flush_unsupported_warned_gen[kMaxDevices] = {};
+
+void WarnFlushUnsupportedOnce(u32 handle, const char* name)
+{
+    if (handle >= kMaxDevices)
+        return;
+    const u64 mark = u64(BlockDeviceGeneration(handle)) + 1u;
+    if (__atomic_exchange_n(&g_flush_unsupported_warned_gen[handle], mark, __ATOMIC_RELAXED) == mark)
+        return;
+    core::LogWithString(core::LogLevel::Warn, "block", "no flush support; crash ordering not guaranteed", "dev",
+                        (name != nullptr) ? name : "(unnamed)");
+}
+
+} // namespace
 
 i32 BlockDeviceFlush(u32 handle)
 {
@@ -830,7 +1281,11 @@ i32 BlockDeviceFlush(u32 handle)
     // only legitimate nullptr-flush backends today.
     if (d.ops->flush == nullptr)
         return 0;
-    return d.ops->flush(d.cookie);
+    const i32 rc = d.ops->flush(d.cookie);
+    // Partition views forward to their parent, which reports for itself.
+    if (rc == kBlockFlushUnsupported && d.ops != &kPartitionBlockOps && d.ops != &kPartitionBlockOpsRO)
+        WarnFlushUnsupportedOnce(handle, d.name);
+    return rc;
 }
 
 namespace

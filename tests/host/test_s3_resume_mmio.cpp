@@ -34,6 +34,20 @@ namespace duetos::power
 void PowerResumePlatformForHostTest();
 } // namespace duetos::power
 
+// HpetResume hands the timekeeper the resume point (deep-pass U15); count
+// the calls so the wiring is pinned with and without an HPET.
+namespace
+{
+unsigned g_timekeeper_resumes = 0;
+} // namespace
+namespace duetos::time
+{
+void TimekeeperResume()
+{
+    ++g_timekeeper_resumes;
+}
+} // namespace duetos::time
+
 namespace
 {
 
@@ -303,8 +317,10 @@ int main()
         g_hw.hpet_regs[0xF0 / 8] = 0x12345678ULL;
 
         const u32 maps_before = g_hw.map_mmio_calls;
+        const unsigned resumes_before = g_timekeeper_resumes;
         power::PowerResumePlatformForHostTest();
         EXPECT_EQ(g_hw.map_mmio_calls, maps_before);
+        EXPECT_EQ(g_timekeeper_resumes, resumes_before + 1u);
 
         EXPECT_EQ(g_hw.ia32_apic_base & (1ULL << 11), (1ULL << 11));
         EXPECT_EQ(g_hw.lapic_regs[arch::kLapicRegTpr / 4], 0u);
@@ -342,8 +358,10 @@ int main()
     g_hw.hpet_phys = 0;
     arch::HpetInit();
     EXPECT_EQ(g_hw.map_mmio_calls, 0u);
+    const unsigned resumes_no_hpet = g_timekeeper_resumes;
     arch::HpetResume();
     EXPECT_EQ(g_hw.map_mmio_calls, 0u);
+    EXPECT_EQ(g_timekeeper_resumes, resumes_no_hpet + 1u); // the TSC restarted too
 
     ResetFakeHardware();
     g_hw.fail_map_mmio = true;

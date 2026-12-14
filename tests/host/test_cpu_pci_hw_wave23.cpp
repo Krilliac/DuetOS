@@ -363,13 +363,18 @@ void TestMultiSegmentMcfgAndEcam()
     EXPECT_EQ(p0.start_bus, 0u);
     EXPECT_EQ(p0.mapped_end_bus, 63u);
 
-    // Multi-segment budget share: 32 MiB remaining for seg 1 (32 buses) fits completely.
+    // Segment 1 is parsed but never planned: the enumerator reaches segment 0 only.
     const pci::detail::EcamWindowPlan p1 =
         pci::detail::PlanEcamWindow(parsed[1].base_address, parsed[1].segment_group, parsed[1].start_bus,
                                     parsed[1].end_bus, 32ULL * 1024ULL * 1024ULL);
-    EXPECT_TRUE(p1.valid);
-    EXPECT_EQ(p1.map_bytes, 32ULL * 1024ULL * 1024ULL);
-    EXPECT_EQ(p1.mapped_end_bus, 31u);
+    EXPECT_FALSE(p1.valid);
+
+    // Budget share: 32 MiB remaining for a 32-bus segment-0 entry fits completely.
+    const pci::detail::EcamWindowPlan p1_seg0 = pci::detail::PlanEcamWindow(
+        parsed[1].base_address, 0u, parsed[1].start_bus, parsed[1].end_bus, 32ULL * 1024ULL * 1024ULL);
+    EXPECT_TRUE(p1_seg0.valid);
+    EXPECT_EQ(p1_seg0.map_bytes, 32ULL * 1024ULL * 1024ULL);
+    EXPECT_EQ(p1_seg0.mapped_end_bus, 31u);
 
     // ECAM byte offset math: bus 33 (rel 33), dev 5, fn 2, reg 0x200.
     const pci::DeviceAddress addr{.bus = 33u, .device = 5u, .function = 2u, ._pad = 0u};

@@ -44,7 +44,9 @@
  * defence is simply to never build the sender.
  *
  * HOW IT IS ENFORCED: `CommandAllowed()` below is an allow-list, and
- * `TpmTransactRaw` refuses any command code that fails it. A future
+ * both transports (`TpmTisTransact`, the CRB transacts) refuse any
+ * command that fails `CommandBytesAllowed()`, which applies that list
+ * plus an Owner-range check on every NV Index handle. A future
  * slice cannot quietly add quote signing by writing a builder — it
  * must also add the opcode to `kAllowedCommands`, in this file, under
  * this comment. That is the point: the decision has to be confronted,
@@ -96,6 +98,22 @@ inline constexpr u32 kRhOwner = 0x40000001;
 inline constexpr u32 kRhNull = 0x40000007;
 inline constexpr u32 kRsPw = 0x40000009; // password "session"
 
+// NV Index handles DuetOS may touch: the Owner range of the TCG
+// "Registry of Reserved TPM 2.0 Handles and Localities" v1.1 rev 1.00,
+// Table 2 (01 80 00 00 .. 01 BF FF FF, "OS or application specific
+// usages" per Table 3). The TPM-manufacturer (01 00..01 3F), platform
+// (01 40..01 7F) and every TCG-assigned range (01 C0.., which holds the
+// EK certificates) are outside it, so the NV commands below can never
+// be pointed at an endorsement certificate. `CommandBytesAllowed`
+// enforces this at the transport.
+inline constexpr u32 kNvIndexOwnerFirst = 0x01800000;
+inline constexpr u32 kNvIndexOwnerLast = 0x01BFFFFF;
+
+inline constexpr bool NvIndexInOwnerRange(u32 handle)
+{
+    return handle >= kNvIndexOwnerFirst && handle <= kNvIndexOwnerLast;
+}
+
 inline constexpr u8 kSeHmac = 0x00;
 inline constexpr u8 kSePolicy = 0x01;
 inline constexpr u8 kSeTrial = 0x03;
@@ -117,6 +135,43 @@ inline constexpr u32 kRcSuccess = 0x000;
 inline constexpr u32 kRcInitialize = 0x100; // TPM not started yet
 inline constexpr u32 kRcFailure = 0x101;    // self-test failed
 inline constexpr u32 kRcPolicyFail = 0x99D; // PCR policy did not match
+
+// NV-tier response codes (Part 2 TPM_RC, rev 1.59; values cross-checked
+// against tpm2-tss tss2_tpm2_types.h). Format-one codes
+// (bit 7 set) carry a handle/parameter/session number in bits 6 and
+// 8..11; `NormalizeResponseCode` strips it so these base values can be
+// compared directly. Format-zero codes (bit 7 clear) carry no number.
+inline constexpr u32 kRcFmt1 = 0x080;
+inline constexpr u32 kRcAttributes = kRcFmt1 + 0x002;
+inline constexpr u32 kRcHierarchy = kRcFmt1 + 0x005;
+inline constexpr u32 kRcHandle = kRcFmt1 + 0x00B;   // NV Index not defined
+inline constexpr u32 kRcAuthFail = kRcFmt1 + 0x00E; // HMAC/password failed, DA counter incremented
+inline constexpr u32 kRcSize = kRcFmt1 + 0x015;
+inline constexpr u32 kRcBadAuth = kRcFmt1 + 0x022; // auth failed, no DA implications
+inline constexpr u32 kRcNvRange = 0x146;
+inline constexpr u32 kRcNvSize = 0x147;
+inline constexpr u32 kRcNvLocked = 0x148;
+inline constexpr u32 kRcNvAuthorization = 0x149;
+inline constexpr u32 kRcNvUninitialized = 0x14A; // TPMA_NV_WRITTEN clear
+inline constexpr u32 kRcNvSpace = 0x14B;         // insufficient NV for the allocation
+inline constexpr u32 kRcNvDefined = 0x14C;       // Index already defined
+inline constexpr u32 kRcWarn = 0x900;
+inline constexpr u32 kRcYielded = kRcWarn + 0x008;
+inline constexpr u32 kRcTesting = kRcWarn + 0x00A;
+inline constexpr u32 kRcNvRate = kRcWarn + 0x020;  // NV wear-out rate limiting
+inline constexpr u32 kRcLockout = kRcWarn + 0x021; // dictionary-attack lockout
+inline constexpr u32 kRcRetry = kRcWarn + 0x022;
+inline constexpr u32 kRcNvUnavailable = kRcWarn + 0x023; // NV not currently writable
+
+/// Strip the handle/parameter/session number from a format-one response
+/// code (Part 2 TPM_RC format one: error number in bits 0..5, P in bit 6,
+/// number in bits 8..11). Format-zero codes are returned unchanged.
+inline constexpr u32 NormalizeResponseCode(u32 rc)
+{
+    if ((rc & kRcFmt1) != 0)
+        return kRcFmt1 | (rc & 0x3Fu);
+    return rc;
+}
 
 // ---------------------------------------------------------------------------
 // Sizes
@@ -198,6 +253,14 @@ inline constexpr u32 kCcPolicyPcr = 0x0000017F;
 inline constexpr u32 kCcPolicyGetDigest = 0x00000189;
 inline constexpr u32 kCcFlushContext = 0x00000165;
 
+// Monotonic-counter half of the NV tier (Part 3 §31.3, §31.6, §31.8,
+// §31.13). Reachable only for Owner-range NV indices: see
+// `CommandBytesAllowed`.
+inline constexpr u32 kCcNvDefineSpace = 0x0000012A;
+inline constexpr u32 kCcNvIncrement = 0x00000134;
+inline constexpr u32 kCcNvRead = 0x0000014E;
+inline constexpr u32 kCcNvReadPublic = 0x00000169;
+
 // --- Permanently refused: the identity half. Never add these to
 // --- kAllowedCommands. See the file header for why, and for the only
 // --- condition under which the rule would be revisited.
@@ -208,13 +271,14 @@ inline constexpr u32 kCcActivateCredential = 0x00000147;
 inline constexpr u32 kCcMakeCredential = 0x00000168;
 inline constexpr u32 kCcGetTime = 0x0000014C;
 inline constexpr u32 kCcGetSessionAuditDigest = 0x00000178;
+inline constexpr u32 kCcNvCertify = 0x00000184; // signed assertion over NV contents
 
 // The commands the transport will actually emit. Anything else is
 // refused before a single byte reaches the FIFO.
 inline constexpr u32 kAllowedCommands[] = {
-    kCcStartup,          kCcSelfTest,        kCcGetCapability, kCcGetRandom, kCcPcrRead,   kCcPcrExtend,
-    kCcCreate,           kCcCreatePrimary,   kCcLoad,          kCcUnseal,    kCcPolicyPcr, kCcFlushContext,
-    kCcStartAuthSession, kCcPolicyGetDigest,
+    kCcStartup,          kCcSelfTest,        kCcGetCapability, kCcGetRandom,   kCcPcrRead,   kCcPcrExtend,
+    kCcCreate,           kCcCreatePrimary,   kCcLoad,          kCcUnseal,      kCcPolicyPcr, kCcFlushContext,
+    kCcStartAuthSession, kCcPolicyGetDigest, kCcNvDefineSpace, kCcNvIncrement, kCcNvRead,    kCcNvReadPublic,
 };
 
 inline constexpr u32 kAllowedCommandCount = sizeof(kAllowedCommands) / sizeof(kAllowedCommands[0]);
@@ -425,6 +489,61 @@ class Reader
     u32 m_pos = 0;
     bool m_overflow = false;
 };
+
+// ---------------------------------------------------------------------------
+// Submission gate
+// ---------------------------------------------------------------------------
+
+/// The full gate both transports apply to every submitted command. The
+/// opcode must be on `kAllowedCommands`; an NV command must additionally
+/// name an Owner-range NV Index (`NvIndexInOwnerRange`), and the
+/// read/increment pair must be authorised by that Index itself or by
+/// the owner. An opcode-only check would let a future builder aim
+/// TPM2_NV_Read at an EK certificate Index (01 C0 00 02), which is the
+/// identity half this file refuses. `command_length` is the byte count
+/// actually being submitted, so a truncated command is refused too.
+inline constexpr bool CommandBytesAllowed(const u8* command, u32 command_length)
+{
+    if (command == nullptr || command_length < kCommandHeaderSize)
+        return false;
+
+    Reader r(command, command_length);
+    (void)r.U16(); // tag
+    (void)r.U32(); // commandSize
+    const u32 command_code = r.U32();
+    if (!CommandAllowed(command_code))
+        return false;
+
+    switch (command_code)
+    {
+    case kCcNvReadPublic:
+    {
+        const u32 nv_index = r.U32();
+        return !r.Overflowed() && NvIndexInOwnerRange(nv_index);
+    }
+    case kCcNvRead:
+    case kCcNvIncrement:
+    {
+        const u32 auth_handle = r.U32();
+        const u32 nv_index = r.U32();
+        return !r.Overflowed() && NvIndexInOwnerRange(nv_index) && (auth_handle == nv_index || auth_handle == kRhOwner);
+    }
+    case kCcNvDefineSpace:
+    {
+        const u32 auth_handle = r.U32();
+        const u32 auth_area_size = r.U32();
+        if (r.Overflowed() || auth_handle != kRhOwner || !r.Skip(auth_area_size))
+            return false;
+        if (!r.Skip2B()) // TPM2B_AUTH auth
+            return false;
+        (void)r.U16(); // TPM2B_NV_PUBLIC size
+        const u32 nv_index = r.U32();
+        return !r.Overflowed() && NvIndexInOwnerRange(nv_index);
+    }
+    default:
+        return true;
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Command framing

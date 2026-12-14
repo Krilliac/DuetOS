@@ -144,6 +144,22 @@ AliasSlot* AliasFind(const char* name);
 bool AliasSet(const char* name, const char* expansion);
 bool AliasUnset(const char* name);
 
+// Alias expansion of a whole command line into a caller-owned
+// buffer. `line` is never written. If the first whitespace-
+// delimited token names an alias, `out` receives the alias text
+// followed by the rest of `line` (one level, no recursion).
+// TooLong means the expanded line does not fit in `out_cap` bytes
+// (NUL included): nothing usable was written (`out[0] == '\0'`)
+// and the caller must reject the command rather than run a
+// truncated one. NoAlias leaves `out` untouched.
+enum class AliasExpandResult : u8
+{
+    NoAlias,
+    Expanded,
+    TooLong,
+};
+AliasExpandResult AliasExpandInto(const char* line, char* out, u32 out_cap);
+
 // ---------------------------------------------------------------
 // Command history. Ring buffer of the last `kHistoryCap` submitted
 // lines. g_history_count saturates at the cap; the newest entry
@@ -161,6 +177,10 @@ bool AliasUnset(const char* name);
 // through a public API.
 // ---------------------------------------------------------------
 inline constexpr u32 kInputMax = 256;
+// Most argv entries one command takes (command word included). Dispatch
+// refuses a line with more tokens instead of running it with the rest
+// dropped; pipe stages refuse to append a path that would not fit.
+inline constexpr u32 kMaxArgs = 8;
 inline constexpr u32 kHistoryCap = 8;
 
 // NOLINTBEGIN(bugprone-dynamic-static-initializers) — see g_env note above
@@ -168,11 +188,64 @@ extern constinit char g_history[kHistoryCap][kInputMax];
 extern constinit u32 g_history_head;
 extern constinit u32 g_history_count;
 extern constinit u32 g_history_cursor;
+// Origin of each history slot: bit i set = g_history[i] came from a line COM1
+// edited (security/auth.h AuthChannel::Serial). Recalling such an entry
+// (arrows, `!!`, `!N`) runs as Serial input. Slot-aligned, so a console
+// session switch parks it with the ring (shell.cpp ShellSwitchSession).
+extern constinit u8 g_history_serial;
 // NOLINTEND(bugprone-dynamic-static-initializers)
+static_assert(kHistoryCap <= 8, "g_history_serial holds one bit per history slot");
 
-void HistoryPush(const char* line);
+/// Record a submitted line. `from_serial`: COM1 edited it. A duplicate of the
+/// newest entry is not stored again but keeps the lower trust of the two.
+void HistoryPush(const char* line, bool from_serial = false);
 const char* HistoryAt(u32 n);
+/// True when `entry` (a pointer HistoryAt / HistoryExpand returned) came
+/// from a serial line. False for any other pointer.
+bool HistoryEntryFromSerial(const char* entry);
+
+/// Origin marks (the live line's serial mark, g_history_serial) parked per
+/// console session; session ids are mux slots < kOriginSessions.
+/// HistoryOriginSwitch parks `outgoing_line` and g_history_serial for
+/// `from_sid`, loads `to_sid`'s history bits and returns its line mark.
+/// HistoryOriginFallback: the active session was closed and session 0's
+/// line and ring were reloaded; loads session 0's history bits (dropping
+/// the closed session's) and returns its line mark. A slot a closed session
+/// left set only over-marks (fails safe). Same thread rules as g_history.
+inline constexpr u32 kOriginSessions = 8;
+bool HistoryOriginSwitch(u32 from_sid, u32 to_sid, bool outgoing_line);
+bool HistoryOriginFallback();
 const char* HistoryExpand(const char* line);
+
+// `!!` / `!N` recall into a caller-owned buffer. `line` is never
+// written. A recalled entry never starts with '!' (HistoryPush
+// refuses such lines and HistoryExpand refuses to return one), so
+// an expanded line can never expand again. NotReference: `line`
+// does not start with '!' and `out` is untouched. NoSuchEntry:
+// no valid recall. TooLong: the entry does not fit in `out_cap`
+// bytes (NUL included); `out[0] == '\0'`.
+enum class HistoryRecallResult : u8
+{
+    NotReference,
+    Expanded,
+    NoSuchEntry,
+    TooLong,
+};
+/// `from_serial` (optional): set to whether the recalled entry came from a
+/// serial line (HistoryEntryFromSerial); false unless Expanded.
+HistoryRecallResult HistoryRecallInto(const char* line, char* out, u32 out_cap, bool* from_serial = nullptr);
+
+// Secret masking after expansion (shell_secret_line.h). ShellSecretLookup
+// is the ShellAliasLookupFn every masking / history-exclusion call passes:
+// for a word naming an alias it returns the alias expansion, for a `$NAME`
+// word the env value Dispatch would substitute for it, else nullptr. So
+// `set X login` + `time $X alice pw` masks and drops from history like the
+// literal `time login alice pw`. Definitions live in shell_state.cpp.
+const char* ShellSecretLookup(const char* word, u32 len);
+// Console-write `line` and a newline with its secret arguments shown as
+// `*`. Every path that echoes a whole command line (history recall, the
+// `assert` verdict, script diagnostics) goes through this.
+void ShellWriteMaskedLine(const char* line);
 
 // ---------------------------------------------------------------
 // Live input edit buffer (g_input + g_len) and the latched
@@ -211,6 +284,11 @@ void ShellSetExit(i32 code);
 // $VAR token-substitution, then walks the if/else chain that
 // matches the canonical command list against argv[0].
 //
+// `line` may be any size (a 64-byte script line, kInputMax
+// g_input): Dispatch tokenises it in place but never writes past
+// its NUL. History recall and alias expansion build into buffers
+// owned by Dispatch and run from those.
+//
 // Definition lives in shell_dispatch.cpp; declared here so the
 // public ShellSubmit wrapper in shell.cpp can call it.
 // ---------------------------------------------------------------
@@ -222,6 +300,10 @@ void Dispatch(char* line);
 // tab-completer (shell_complete.cpp) can call it after dispatch
 // or after a multi-candidate completion list.
 void Prompt();
+// Re-echo the line being edited (g_input[0..g_len)) with password / key
+// arguments shown as `*` (shell_secret_line.h). Every redraw of g_input
+// goes through this, never a raw ConsoleWrite(g_input).
+void ShellEchoInputMasked();
 
 // Canonical built-in command list. Single source of truth used
 // by the dispatcher (`which` matches against it) and the
@@ -494,23 +576,40 @@ void CmdMetrics();
 void CmdFaultInject(u32 argc, char** argv);
 
 // ---------------------------------------------------------------
-// Admin gate. Returns true if the current user has the admin role,
-// otherwise prints a denial line, klogs a warning, and returns false.
-// Used by the dispatcher's gate switch + the small handful of
-// commands that do per-subcommand admin checks (e.g. `guard`).
-// Definition lives in shell.cpp.
+// Admin gate. Returns true if the running line may act as admin
+// (ShellLineIsAdmin), otherwise prints a denial line, klogs a
+// warning, and returns false. Used by the dispatcher's gate switch
+// + the small handful of commands that do per-subcommand admin
+// checks (e.g. `guard`). Definition lives in shell_security.cpp.
 // ---------------------------------------------------------------
 bool RequireAdmin(const char* cmd);
 
+/// Silent admin predicate for the running shell line: one auth
+/// snapshot (security/auth.h AuthCurrentSession) holds an Admin
+/// session AND the line's input channel (its task binding: Serial
+/// pump, drsh Remote, else Local) equals the session's console
+/// (AuthSnapshotAdminOnLine). A Serial or drsh line never borrows a
+/// keyboard admin's session. Kernel task context.
+bool ShellLineIsAdmin();
+
 /// Cap-aware gate. Passes when:
-///   (1) the active session is `AuthRole::Admin` (legacy admin
-///       semantics — admin holds every cap implicitly), OR
-///   (2) the shell's pseudo-process holds `cap` via a live grace-
-///       cache grant (i.e. the user ran `elevate <cap>` recently).
+///   (1) ShellLineIsAdmin() (admin holds every cap implicitly, on
+///       the session's own console only), OR
+///   (2) the shell's pseudo-process holds `cap` via a live broker
+///       lease (the user ran `elevate <cap>` recently) AND that
+///       lease was taken on this line under the current session
+///       state (ShellElevationOwnedByLine). A lease taken on the
+///       keyboard does not cover a COM1 or drsh line, nor survive a
+///       logout / new login / role change.
 /// On denial: prints DENIED + the missing cap name and, if the
 /// active user's roles would grant this cap, hints at the elevate
 /// command to use.
 bool RequireCap(::duetos::core::Cap cap, const char* cmd);
+
+/// True when the shell elevation leases were taken by an `elevate`
+/// on the running line's channel under the current session
+/// generation (one auth snapshot). Kernel task context.
+bool ShellElevationOwnedByLine();
 
 // ---------------------------------------------------------------
 // Executable + low-level read commands (shell_exec.cpp). Loaders
@@ -622,12 +721,6 @@ void CmdRoles(u32 argc, char** argv);
 void CmdRoleAdd(u32 argc, char** argv);
 void CmdRoleDel(u32 argc, char** argv);
 void CmdElevations();
-
-// True iff the kernel shell currently has a live broker-granted
-// elevation. Consulted by `RequireAdmin` so a non-admin who ran
-// `elevate <cap>` can pass admin-gated commands for the grace
-// window. Lazily expires the underlying broker grant.
-bool ShellIsElevatedNow();
 
 // ---------------------------------------------------------------
 // Storage / mount / device-list commands (shell_storage.cpp).

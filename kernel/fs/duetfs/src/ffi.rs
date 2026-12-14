@@ -19,7 +19,7 @@
 use core::ffi::{c_uchar, c_uint, c_void};
 use core::mem::{align_of, size_of};
 
-use crate::block_dev::{BlockDevice, ExternBlockDevice, ExternBlockDeviceOps};
+use crate::block_dev::{BlockDevice, BlockResult, ExternBlockDevice, ExternBlockDeviceOps};
 use crate::compress;
 use crate::crypto;
 use crate::format::{
@@ -28,7 +28,8 @@ use crate::format::{
     SYMLINK_TARGET_MAX, XATTR_NAME_MAX, XATTR_VALUE_MAX,
 };
 use crate::fs::{read_validated_superblock, Fs, FsError};
-use crate::journal;
+use crate::journal::{self, ReplayView};
+use crate::meta_lock::MetaLockGuard;
 use crate::mkfs;
 use crate::path::split_parent_and_name;
 use crate::snapshot;
@@ -53,16 +54,24 @@ const STATUS_CORRUPT: u32 = 13;
 const STATUS_NOT_A_SYMLINK: u32 = 14;
 const STATUS_XDEV_LINK: u32 = 15;
 const STATUS_SYMLINK_LOOP: u32 = 16;
+// duetfs_probe: 1 valid, 0 not DuetFS, PROBE_REFUSED could not look
+// (metadata lock refused inside a critical section). Mirrors kProbeRefused.
+const PROBE_REFUSED: c_uint = 2;
 
 // Keep native lengths from expanding into unbounded slice validity or
 // work requirements. Path resolution has a matching 4-KiB scratch cap.
-// FFI_MAX_IO_BYTES bounds a single read/write transfer (and the file
-// offset a write may reach) at 4 MiB — deliberately NOT the 128 MiB
-// MAX_TOTAL_BLOCKS image span, so one hostile call cannot pin a huge
-// slice or drive work proportional to the whole volume. Mirrored by
-// kMaxIoBytes = 1024 * kBlockSize in include/duetfs.h.
+// FFI_MAX_IO_BYTES bounds the bytes ONE read/write call moves at 4 MiB —
+// deliberately NOT the 128 MiB MAX_TOTAL_BLOCKS image span — so one hostile
+// call cannot pin a huge slice. Mirrored by kMaxIoBytes = 1024 * kBlockSize
+// in include/duetfs.h. It is a per-call work cap, not a file-size cap: a
+// file ends at the format limit FFI_MAX_FILE_BYTES (the u32
+// Node::size_bytes; kMaxFileBytes in duetfs.h), the same for a write's end
+// offset and a truncate's size (a u32 parameter, so always within it).
+// Before 2026-12-12 a write could not END past 4 MiB, so no DuetFS file
+// written through the FFI could exceed 4 MiB.
 const FFI_PATH_CSTRING_MAX: usize = 4096 + 1;
 const FFI_MAX_IO_BYTES: usize = (CRC_ENTRIES_PER_BLOCK as usize) * BLOCK_SIZE;
+const FFI_MAX_FILE_BYTES: usize = u32::MAX as usize;
 const _: () = assert!(FFI_MAX_IO_BYTES == 4 * 1024 * 1024);
 const _: () = assert!(FFI_MAX_IO_BYTES <= (MAX_TOTAL_BLOCKS as usize) * BLOCK_SIZE);
 
@@ -217,10 +226,37 @@ unsafe fn ffi_write_optional<T: Copy>(out: *mut T, value: T) -> bool {
 // reachable backing storage is stable and disjoint from all FFI ranges,
 // and that every callback operates correctly on its cookie for the
 // lifetime of this call. No retention across calls.
-unsafe fn make_dev(desc: *const DuetFsDevice) -> Option<ExternBlockDevice> {
-    ffi_range(desc, 1)?;
+//
+// The returned device holds the DuetFS metadata lock (meta_lock.rs) until
+// it is dropped at the end of the FFI call, so the whole call (Fs::open,
+// node / block allocation, directory update, journal commit) is atomic
+// with respect to every other FFI call. `Fs` values are declared after
+// the device, so they drop (and finish any write-back) before the lock.
+unsafe fn make_dev(desc: *const DuetFsDevice) -> Option<FfiDev> {
+    match unsafe { make_dev_or_refused(desc, true) } {
+        DevOpen::Ready(dev) => Some(dev),
+        DevOpen::BadDescriptor | DevOpen::LockRefused => None,
+    }
+}
+
+enum DevOpen {
+    Ready(FfiDev),
+    BadDescriptor,
+    /// Caller inside a critical section: the metadata lock cannot be taken.
+    LockRefused,
+}
+
+/// make_dev, telling a refused lock apart from a bad descriptor (probe
+/// must not report a real volume as "not DuetFS" just because it could
+/// not look). `replay_overlay` = wrap the device in `ReplayView::new` (on
+/// a read-only device it reads the journal and overlays a committed txn);
+/// false = `ReplayView::passthrough` (no journal reads, no allocation).
+unsafe fn make_dev_or_refused(desc: *const DuetFsDevice, replay_overlay: bool) -> DevOpen {
+    if ffi_range(desc, 1).is_none() {
+        return DevOpen::BadDescriptor;
+    }
     let d = unsafe { &*desc };
-    Some(ExternBlockDevice {
+    let dev = ExternBlockDevice {
         cookie: d.cookie,
         block_count: d.block_count,
         ops: ExternBlockDeviceOps {
@@ -228,7 +264,47 @@ unsafe fn make_dev(desc: *const DuetFsDevice) -> Option<ExternBlockDevice> {
             write: d.write,
         },
         read_only: d.read_only != 0,
-    })
+    };
+    // A refused lock (caller in a critical section) fails the call closed.
+    // The ReplayView is built under the lock: on a read-only device it
+    // reads the journal to overlay a committed-but-unapplied txn.
+    match MetaLockGuard::acquire() {
+        Some(meta) => DevOpen::Ready(FfiDev {
+            _meta: meta,
+            dev: if replay_overlay {
+                ReplayView::new(dev)
+            } else {
+                ReplayView::passthrough(dev)
+            },
+        }),
+        None => DevOpen::LockRefused,
+    }
+}
+
+/// Device of one FFI call plus its hold of the metadata lock. Owned by
+/// the FFI function's stack frame; never retained across calls. Field
+/// order matters: `dev` (and its overlay) drops before `_meta` releases.
+struct FfiDev {
+    dev: ReplayView<ExternBlockDevice>,
+    _meta: MetaLockGuard,
+}
+
+impl BlockDevice for FfiDev {
+    fn block_count(&self) -> u32 {
+        self.dev.block_count()
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.dev.is_read_only()
+    }
+
+    fn read_block(&self, lba: u32, dst: &mut [u8]) -> BlockResult<()> {
+        self.dev.read_block(lba, dst)
+    }
+
+    fn write_block(&mut self, lba: u32, src: &[u8]) -> BlockResult<()> {
+        self.dev.write_block(lba, src)
+    }
 }
 
 unsafe fn cstr_to_slice(p: *const c_uchar, max: usize, _scope: &()) -> Option<&[u8]> {
@@ -245,8 +321,13 @@ unsafe fn cstr_to_slice(p: *const c_uchar, max: usize, _scope: &()) -> Option<&[
 /// for the duration of the call; DuetFS never retains them after returning.
 #[no_mangle]
 pub unsafe extern "C" fn duetfs_probe(desc: *const DuetFsDevice) -> c_uint {
-    let Some(dev) = (unsafe { make_dev(desc) }) else {
-        return 0;
+    // No replay overlay: probe reads only the superblock, which no journal
+    // txn may target (is_valid_journal_target), so the overlay could never
+    // change its answer and would cost journal reads and heap blocks.
+    let dev = match unsafe { make_dev_or_refused(desc, false) } {
+        DevOpen::Ready(dev) => dev,
+        DevOpen::BadDescriptor => return 0,
+        DevOpen::LockRefused => return PROBE_REFUSED,
     };
     if dev.block_count() < MIN_TOTAL_BLOCKS {
         return 0;
@@ -514,10 +595,19 @@ pub unsafe extern "C" fn duetfs_write_at(
     src_max: usize,
     out_written: *mut usize,
 ) -> c_uint {
+    // Work bound: FFI_MAX_IO_BYTES caps the bytes copied, but a write past
+    // EOF also zero-fills the hole [old size, offset) with allocated CoW
+    // blocks (as truncate-grow does). POSIX requires that hole, and the
+    // extent format has no unallocated-extent form, so the fill is bounded
+    // only by the volume: at most MAX_TOTAL_BLOCKS (128 MiB) per call,
+    // under the metadata lock.
+    // GAP: no sparse holes — a write far past EOF fills up to the whole
+    // volume in one call — revisit with an unallocated-extent marker (holes
+    // read as zeros, allocated on first write), then cap fill per call.
     let Some(write_end) = (offset as usize).checked_add(src_max) else {
         return STATUS_INVALID;
     };
-    if (src.is_null() && src_max != 0) || src_max > FFI_MAX_IO_BYTES || write_end > FFI_MAX_IO_BYTES {
+    if (src.is_null() && src_max != 0) || src_max > FFI_MAX_IO_BYTES || write_end > FFI_MAX_FILE_BYTES {
         return STATUS_INVALID;
     }
     if !ffi_output_ranges_disjoint(&[ffi_range(desc, 1), ffi_optional_range(out_written, 1)])
@@ -923,6 +1013,36 @@ pub unsafe extern "C" fn duetfs_rename(
     new_path: *const c_uchar,
     new_max: usize,
 ) -> c_uint {
+    unsafe { rename_paths(desc, old_path, old_max, new_path, new_max, false) }
+}
+
+/// Linux `RENAME_NOREPLACE`: as `duetfs_rename`, but an existing
+/// `new_path` (even `old_path` itself) fails with `STATUS_NAME_EXISTS`
+/// and nothing changes. Check and move are one call under the metadata
+/// lock, so no other DuetFS call can create `new_path` in between.
+/// # Safety
+/// Raw pointer arguments must satisfy the C ABI contract in `include/duetfs.h`
+/// for the duration of the call; DuetFS never retains them after returning.
+#[no_mangle]
+pub unsafe extern "C" fn duetfs_rename_noreplace(
+    desc: *const DuetFsDevice,
+    old_path: *const c_uchar,
+    old_max: usize,
+    new_path: *const c_uchar,
+    new_max: usize,
+) -> c_uint {
+    unsafe { rename_paths(desc, old_path, old_max, new_path, new_max, true) }
+}
+
+// SAFETY: same contract as `duetfs_rename`.
+unsafe fn rename_paths(
+    desc: *const DuetFsDevice,
+    old_path: *const c_uchar,
+    old_max: usize,
+    new_path: *const c_uchar,
+    new_max: usize,
+    noreplace: bool,
+) -> c_uint {
     let Some(mut dev) = (unsafe { make_dev(desc) }) else {
         return STATUS_INVALID;
     };
@@ -952,7 +1072,12 @@ pub unsafe extern "C" fn duetfs_rename(
         Ok(r) => r,
         Err(e) => return err_to_status(e),
     };
-    match fs.rename(old_parent.node_id, old_name, new_parent.node_id, new_name) {
+    let res = if noreplace {
+        fs.rename_noreplace(old_parent.node_id, old_name, new_parent.node_id, new_name)
+    } else {
+        fs.rename(old_parent.node_id, old_name, new_parent.node_id, new_name)
+    };
+    match res {
         Ok(()) => STATUS_OK,
         Err(e) => err_to_status(e),
     }

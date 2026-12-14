@@ -571,9 +571,10 @@ i64 DoRtSigaction(u64 signum, u64 new_act, u64 old_act, u64 sigsetsize);
 
 // Deliver a Linux signal to `target`. Looks up the target's
 // sigaction[sig]; for SIG_DFL with a fatal default action, kills
-// every task in target via SchedKillByProcess and stamps
-// linux_was_signaled / linux_exit_signal on the process so the
-// parent's wait4 surfaces the right wstatus. SIG_IGN drops the
+// every task in target via SchedKillByProcess and publishes the
+// signal as the process's write-once group exit status
+// (ProcessLinuxPublishGroupExit) so the parent's wait4 surfaces the
+// right wstatus. SIG_IGN drops the
 // signal. User handlers are pushed onto linux_pending_signals;
 // LinuxSignalCheckAndDeliver (signal_deliver.cpp) later builds the
 // rt_sigframe and runs the handler on the syscall return path, and
@@ -594,12 +595,12 @@ i64 LinuxSignalDeliver(core::Process* target, u32 signum);
 i64 LinuxSignalDeliverInfo(core::Process* target, const core::LinuxSigInfo& info, u64 target_tid, bool override_rlimit,
                            bool* queued_out = nullptr);
 
-// True iff signum has a fatal default action (SIGTERM / SIGKILL /
-// SIGINT / SIGABRT / SIGSEGV / SIGFPE / SIGBUS / SIGHUP / SIGQUIT /
-// SIGPIPE / SIGUSR1 / SIGUSR2). Non-fatal signals (SIGCHLD /
-// SIGCONT / SIGURG / SIGWINCH / SIGSTOP) just sit in the pending
-// bitmap. SIGSTOP / SIGCONT have stop/continue semantics in
-// real Linux; v0 treats them as non-fatal queues only.
+// True iff signum (1..64) has a fatal default action: every signal
+// except the ignore set (SIGCHLD / SIGURG / SIGWINCH), SIGCONT and the
+// stop set (SIGSTOP / SIGTSTP / SIGTTIN / SIGTTOU), as on Linux --
+// including SIGALRM / SIGVTALRM / SIGPROF and the real-time signals.
+// Non-fatal signals just sit in the pending bitmap; stop / continue
+// semantics are not modelled (v0 treats them as non-fatal queues).
 bool LinuxSignalIsFatalDefault(u32 signum);
 i64 DoRtSigprocmask(u64 how, u64 user_set, u64 user_oldset, u64 sigsetsize);
 i64 DoSigaltstack(u64 ss, u64 old_ss, u64 current_rsp = 0);

@@ -6,7 +6,7 @@
 //   4. DockSurface live drag-snap preview rect, hysteresis, resize & viewport reflow
 //      (`apps/browser/dock_surface.{h,cpp}`)
 //   5. Structured `PrivExecArgv` validation/sanitization & forwarding (`web/priv_binding.h`)
-//   6. `origin_predicate` configured/rotation SHA-256 SPKI pins & fail-closed placeholder rejection
+//   6. `origin_predicate` per-rule/rotation SHA-256 SPKI pins & fail-closed placeholder rejection
 //      (`apps/browser/privileged/origin_predicate.{h,cpp}`)
 //   7. `RemoteLlm` sealed secret-store round-trip, HTTPS JSON builder, response parser & key wipe
 //      (`apps/browser/assistant_backend.h`, `apps/browser/assistant_remote.cpp`)
@@ -993,14 +993,13 @@ void TestPrivExecArgvValidation()
 }
 
 // =========================================================================
-// 6. origin_predicate configured SPKI pins & fail-closed placeholder rejection
+// 6. origin_predicate per-rule SPKI pins & fail-closed placeholder rejection
+//    (rules come from the signed DP-22 policy; nothing is compiled in)
 // =========================================================================
 
 void TestOriginPredicateSpkiPins()
 {
     using namespace duetos::apps::browser::priv;
-    SpkiPinClearAll();
-    EXPECT_EQ(SpkiPinCount(), 0u);
 
     SpkiPin zero{};
     SpkiPin legacyA5{};
@@ -1021,55 +1020,61 @@ void TestOriginPredicateSpkiPins()
     EXPECT_TRUE(SpkiPinIsPlaceholder(allFF));
     EXPECT_FALSE(SpkiPinIsPlaceholder(realPin));
 
-    // Unconfigured pin set MUST fail closed for any pin.
-    EXPECT_FALSE(IsPrivilegedOrigin(OriginCheck{"https", "claude.ai", "/code", false, &realPin}));
-    EXPECT_FALSE(IsPrivilegedOrigin(OriginCheck{"https", "claude.ai", "/code", false, &zero}));
-    EXPECT_FALSE(IsPrivilegedOrigin(OriginCheck{"https", "claude.ai", "/code", false, &legacyA5}));
+    // A rule with an empty pin set MUST fail closed for any pin.
+    const SpkiPinSet emptySet{};
+    const OriginRule noPins{"claude.ai", "/code", 443u, &emptySet};
+    EXPECT_FALSE(OriginMatchesRule(OriginCheck{"https", "claude.ai", "/code", false, &realPin}, noPins));
+    EXPECT_FALSE(OriginMatchesRule(OriginCheck{"https", "claude.ai", "/code", false, &zero}, noPins));
 
-    // Configuring placeholder pins MUST fail closed.
-    EXPECT_FALSE(SpkiPinConfigure(zero));
-    EXPECT_FALSE(SpkiPinConfigure(legacyA5));
-    EXPECT_FALSE(SpkiPinConfigure(allFF));
-    EXPECT_FALSE(SpkiPinConfigureHex("0000000000000000000000000000000000000000000000000000000000000000"));
-    EXPECT_FALSE(SpkiPinConfigureHex("not-valid-hex"));
-    EXPECT_EQ(SpkiPinCount(), 0u);
+    // A set holding only placeholder pins MUST fail closed, even for the same placeholder leaf.
+    SpkiPinSet placeholderSet{};
+    placeholderSet.pins[0] = legacyA5;
+    placeholderSet.pins[1] = zero;
+    placeholderSet.count = 2u;
+    EXPECT_FALSE(LeafPinMatchesSet(legacyA5, placeholderSet));
+    EXPECT_FALSE(LeafPinMatchesSet(zero, placeholderSet));
 
-    // Configure primary pin via struct and backup pin via hex string.
-    EXPECT_TRUE(SpkiPinConfigure(realPin));
-    EXPECT_TRUE(SpkiPinConfigureHex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
-    EXPECT_EQ(SpkiPinCount(), 2u);
+    // Primary + rotation pin.
+    SpkiPinSet pins{};
+    pins.pins[0] = realPin;
+    pins.pins[1] = rotPin;
+    pins.count = 2u;
+    const OriginRule rule{"claude.ai", "/code", 443u, &pins};
 
-    // Exact privileged origin with configured pin succeeds; spoofs/redirects/http fail closed.
-    EXPECT_TRUE(IsPrivilegedOrigin(OriginCheck{"https", "claude.ai", "/code", false, &realPin}));
-    EXPECT_TRUE(IsPrivilegedOrigin(OriginCheck{"https", "claude.ai", "/code/session?id=1", false, &realPin}));
-    EXPECT_FALSE(IsPrivilegedOrigin(OriginCheck{"https", "claude.ai", "/codegen", false, &realPin}));
-    EXPECT_FALSE(IsPrivilegedOrigin(OriginCheck{"http", "claude.ai", "/code", false, &realPin}));
-    EXPECT_FALSE(IsPrivilegedOrigin(OriginCheck{"https", "sub.claude.ai", "/code", false, &realPin}));
-    EXPECT_FALSE(IsPrivilegedOrigin(OriginCheck{"https", "claude.ai", "/code", true, &realPin}));
-    EXPECT_FALSE(IsPrivilegedOrigin(OriginCheck{"https", "claude.ai", "/code", false, &rotPin}));
-    EXPECT_FALSE(IsPrivilegedOrigin(OriginCheck{"https", "claude.ai", "/code", false, nullptr}));
+    // Exact origin with a listed pin succeeds; spoofs/redirects/http fail closed.
+    EXPECT_TRUE(OriginMatchesRule(OriginCheck{"https", "claude.ai", "/code", false, &realPin}, rule));
+    EXPECT_TRUE(OriginMatchesRule(OriginCheck{"https", "claude.ai", "/code/session?id=1", false, &rotPin}, rule));
+    EXPECT_FALSE(OriginMatchesRule(OriginCheck{"https", "claude.ai", "/codegen", false, &realPin}, rule));
+    EXPECT_FALSE(OriginMatchesRule(OriginCheck{"http", "claude.ai", "/code", false, &realPin}, rule));
+    EXPECT_FALSE(OriginMatchesRule(OriginCheck{"https", "sub.claude.ai", "/code", false, &realPin}, rule));
+    EXPECT_FALSE(OriginMatchesRule(OriginCheck{"https", "claude.ai", "/code", true, &realPin}, rule));
+    EXPECT_FALSE(OriginMatchesRule(OriginCheck{"https", "claude.ai", "/code", false, &allFF}, rule));
+    EXPECT_FALSE(OriginMatchesRule(OriginCheck{"https", "claude.ai", "/code", false, nullptr}, rule));
 
-    // S3-B1 regressions: non-443 port and dot-segment / encoded path escapes MUST fail closed.
-    EXPECT_FALSE(IsPrivilegedOrigin(OriginCheck{"https", "claude.ai", "/code", false, &realPin, 8443u}));
-    EXPECT_FALSE(IsPrivilegedOrigin(OriginCheck{"https", "claude.ai", "/code", false, &realPin, 0u}));
-    EXPECT_FALSE(IsPrivilegedOrigin(OriginCheck{"https", "claude.ai", "/code/../login", false, &realPin, 443u}));
-    EXPECT_FALSE(IsPrivilegedOrigin(OriginCheck{"https", "claude.ai", "/code/%2e%2e/login", false, &realPin, 443u}));
-    EXPECT_FALSE(IsPrivilegedOrigin(OriginCheck{"https", "claude.ai", "/code/%2E%2E/login", false, &realPin, 443u}));
-    EXPECT_FALSE(IsPrivilegedOrigin(OriginCheck{"https", "claude.ai", "/code/.", false, &realPin, 443u}));
-    EXPECT_FALSE(IsPrivilegedOrigin(OriginCheck{"https", "claude.ai", "/code/..", false, &realPin, 443u}));
-    EXPECT_FALSE(IsPrivilegedOrigin(OriginCheck{"https", "claude.ai", "/code\\..\\login", false, &realPin, 443u}));
+    // S3-B1 regressions: wrong port and dot-segment / encoded path escapes MUST fail closed.
+    EXPECT_FALSE(OriginMatchesRule(OriginCheck{"https", "claude.ai", "/code", false, &realPin, 8443u}, rule));
+    EXPECT_FALSE(OriginMatchesRule(OriginCheck{"https", "claude.ai", "/code", false, &realPin, 0u}, rule));
+    EXPECT_FALSE(OriginMatchesRule(OriginCheck{"https", "claude.ai", "/code/../login", false, &realPin, 443u}, rule));
+    EXPECT_FALSE(
+        OriginMatchesRule(OriginCheck{"https", "claude.ai", "/code/%2e%2e/login", false, &realPin, 443u}, rule));
+    EXPECT_FALSE(
+        OriginMatchesRule(OriginCheck{"https", "claude.ai", "/code/%2E%2E/login", false, &realPin, 443u}, rule));
+    EXPECT_FALSE(OriginMatchesRule(OriginCheck{"https", "claude.ai", "/code/.", false, &realPin, 443u}, rule));
+    EXPECT_FALSE(OriginMatchesRule(OriginCheck{"https", "claude.ai", "/code/..", false, &realPin, 443u}, rule));
+    EXPECT_FALSE(OriginMatchesRule(OriginCheck{"https", "claude.ai", "/code\\..\\login", false, &realPin, 443u}, rule));
 
-    // Explicit pin-set overload works independently and rejects placeholder entries.
-    SpkiPinSet explicitSet{};
-    explicitSet.pins[0] = rotPin;
-    explicitSet.count = 1u;
-    EXPECT_TRUE(IsPrivilegedOriginWithPins(OriginCheck{"https", "claude.ai", "/code", false, &rotPin}, explicitSet));
-    EXPECT_FALSE(IsPrivilegedOriginWithPins(OriginCheck{"https", "claude.ai", "/code", false, &realPin}, explicitSet));
+    // The lexical leg ignores pin + redirect but keeps every structural check.
+    EXPECT_TRUE(OriginMatchesRuleLexical(OriginCheck{"https", "claude.ai", "/code", true, nullptr}, rule));
+    EXPECT_FALSE(OriginMatchesRuleLexical(OriginCheck{"https", "claude.ai", "/code/..", false, nullptr}, rule));
 
-    SpkiPinClearAll();
-    EXPECT_EQ(SpkiPinCount(), 0u);
-    EXPECT_FALSE(IsPrivilegedOrigin(OriginCheck{"https", "claude.ai", "/code", false, &realPin}));
+    // A non-443 rule port is honoured exactly; the root prefix "/" covers every clean path.
+    const OriginRule altPort{"tools.duetos.test", "/", 8443u, &pins};
+    EXPECT_TRUE(OriginMatchesRule(OriginCheck{"https", "tools.duetos.test", "/x/y", false, &realPin, 8443u}, altPort));
+    EXPECT_FALSE(OriginMatchesRule(OriginCheck{"https", "tools.duetos.test", "/x/y", false, &realPin, 443u}, altPort));
+    EXPECT_FALSE(
+        OriginMatchesRule(OriginCheck{"https", "tools.duetos.test", "/x/..", false, &realPin, 8443u}, altPort));
 }
+
 
 // =========================================================================
 // 7. RemoteLlm sealed secret store, HTTPS JSON request/response & key wipe

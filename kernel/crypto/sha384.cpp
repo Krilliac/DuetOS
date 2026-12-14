@@ -1,6 +1,7 @@
 #include "crypto/sha384.h"
 
 #include "core/panic.h"
+#include "crypto/block_loop.h"
 #include "crypto/wipe.h"
 #include "util/compiler.h"
 
@@ -148,7 +149,7 @@ void Sha384Update(Sha384Ctx& ctx, const u8* data, u32 length)
             ctx.buffered_bytes = 0;
         }
     }
-    while (i + kSha384BlockBytes <= length)
+    while (HasFullBlock(i, length, kSha384BlockBytes))
     {
         Sha384ProcessBlock(ctx, data + i);
         i += kSha384BlockBytes;

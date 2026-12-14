@@ -15,17 +15,20 @@
  *      `kDuetCrashDumpTypeGuid` so the panic-time NVMe / AHCI dump
  *      path can find it via `GptFindCrashDumpRegion` instead of
  *      trusting the last 4 MiB of the namespace to be unused
- *   4. Stage BOOTX64.EFI (embedded blob) at the UEFI removable-
- *      media path, stage the embedded kernel ELF (when
+ *   4. Stage BOOTX64.EFI (an embedded GRUB x86_64-efi image) at the
+ *      UEFI removable-media path, stage the embedded kernel ELF (when
  *      DUETOS_INSTALLER_KERNEL_EMBED is ON) into the inactive A/B
  *      slot on the ESP with read-back validation, and persist the
  *      boot-slot state + generated grub.cfg (`PersistSlotState`)
  *   5. Mount ESP at /esp, system at /system
  *
- * This sequence does not install GRUB's BIOS/EFI boot images. The
- * embedded BOOTX64.EFI is the experimental direct loader and halts
- * after ELF-header validation. A supported bootable installation still
- * needs GRUB boot images plus the generated Multiboot2 configuration.
+ * The staged BOOTX64.EFI is GRUB, built to read the generated
+ * /boot/grub/grub.cfg (+ grubenv) and load the kernel via Multiboot2, so a
+ * completed install is meant to boot under UEFI. That is not proven yet:
+ * tools/test/installer-uefi-boot-smoke.sh does not complete an install
+ * (wiki/filesystem/Boot-Slots.md, Known Limits). The BIOS path is not
+ * installed: no i386-pc core image is written to the disk. A build without
+ * GRUB x86_64-efi tooling stages no boot loader (WARN).
  *
  * When the kernel-ELF embed is OFF, the slot staging is skipped
  * and the operator stages kernel bytes out-of-band (USB /
@@ -34,7 +37,7 @@
  *
  * Pre-conditions enforced by `Install`:
  *   - block handle is registered + writable
- *   - disk_sector_count >= kMinInstallSectors (~100 MiB at 512B —
+ *   - disk_sector_count >= kMinInstallSectors (~550 MiB at 512B —
  *     ESP + min-system + crash-dump + GPT overhead)
  *   - caller already passed the user-typed "INSTALL" confirmation
  *
@@ -65,13 +68,17 @@ struct State;
 namespace duetos::fs::installer
 {
 
-inline constexpr u64 kEspSectors = 131072;     // 64 MiB ESP (ample for kernel + grub.cfg + multiple kernels)
+// 512 MiB ESP: two debug-build kernel slots (2 x ~80 MiB) plus GRUB, grubenv and
+// growth, and the common distro default. Fat32Format gives it 8-sector clusters.
+inline constexpr u64 kEspSectors = 1048576;
 inline constexpr u64 kCrashDumpSectors = 8192; // 4 MiB crash-dump tail
 
-// Smallest system-partition span we accept. FAT32 spec floor is
-// 65525 clusters; Fat32Format itself rejects partitions under
-// 65536 sectors (32 MiB at 512B sectors).
-inline constexpr u64 kMinSystemSectors = 65536;
+// Smallest system-partition span we accept. FAT32 spec floor is 65525
+// clusters; at 1 sector per cluster (partitions up to 260 MiB) the volume
+// needs 65525 data sectors plus 32 reserved plus two ~540-sector FATs, so a
+// 65536-sector span would pass the planner and then fail Fat32Format.
+// 69632 sectors (34 MiB) leaves 68520 clusters.
+inline constexpr u64 kMinSystemSectors = 69632;
 
 // GPT overhead: 1 PMBR + 1 primary header + 32 primary entries +
 // 1 backup header + 32 backup entries = 67 reserved sectors.
@@ -122,6 +129,7 @@ enum class Status : u32
     EspMountFailed = 8,
     SystemMountFailed = 9,
     EspGrubCfgWriteFailed = 10,
+    SystemVolumeRecordFailed = 11, // SYSVOL.DAT install record write (fs/system_volume.h)
 };
 
 const char* StatusName(Status s);
@@ -208,16 +216,32 @@ void InstallerSelfTest();
 // FAT32-backed boot-slot persistence. boot_slot itself is FS-
 // agnostic (callback-based SaveVia/LoadVia); these two helpers are
 // the single FAT32 bridge every persist site shares — the
-// installer at install time, the heartbeat after MarkHealthyNow,
+// installer at install time, the heartbeat boot-slot accounting,
 // and the `bootslot` shell commands.
 // ---------------------------------------------------------------
 
-/// Locate the FAT32 volume that carries the boot-slot state file
-/// (the ESP the installer laid down). Falls back to volume 0 — the
-/// QEMU/dev scratch volume — when no registered volume has the
-/// file yet, so a dev boot still persists somewhere LoadVia-able.
-/// Returns nullptr when no FAT32 volume is registered at all.
+/// The FAT32 volume that carries the boot-slot state file: the ESP the
+/// system-volume selection latched from the install record
+/// (`fat32::Fat32EspVolume()`, fs/system_volume.h), so the boot-slot
+/// writers and the system-reserved gate agree on one ESP. Returns nullptr
+/// when no writable ESP was selected (boot-slot state stays in RAM).
 const fat32::Volume* FindBootSlotVolume();
+
+/// True when any registered FAT32 volume carries `/boot/duetos-slot.cfg`.
+/// Tells a dev / ISO boot (no boot-slot layout anywhere: nothing to charge)
+/// apart from an install whose ESP the system-volume selection did not pick
+/// (ambiguous, no match, or a legacy ESP without the record at migration):
+/// there the record exists but must not be touched. Caller holds the FAT32
+/// best-effort bound (it does I/O); task context.
+bool BootSlotLayoutPresent();
+
+/// True when `/boot/grub/grub.cfg` on `vol` is exactly what
+/// `PersistSlotState(vol, state)` would write (or the volume manages no
+/// grub.cfg), and -- when `state` has no live loader counter -- so is
+/// `/boot/grub/grubenv`. False means the record and the GRUB files disagree
+/// -- e.g. a crash between the state-file commit and the grub.cfg / grubenv
+/// writes -- and the caller should persist again to reconcile them.
+bool BootSlotGrubCfgCurrent(const fat32::Volume* vol, const boot_slot::State& state);
 
 /// Build the sibling staging path `<path>.tmp` into `out[0..out_cap)`.
 /// Rejects null/empty inputs, paths ending with `/`, and buffers too small
@@ -326,8 +350,10 @@ inline StageReplaceResult StageFirstAtomicReplace(const StageReplaceOps& ops, vo
 /// `.tmp`, verify read-back + size, flush, promote into place, clean up
 /// staging), then regenerate `/boot/grub/grub.cfg` from the same state
 /// — when the volume has a `/boot/grub` directory (i.e. it is an ESP) —
-/// so GRUB's `set default` always tracks the state machine. Flushes the
-/// volume on success. Returns false on any write failure.
+/// so GRUB's `set default` always tracks the state machine, then rewrites
+/// the 1024-byte `/boot/grub/grubenv` try-counter mirror
+/// (`boot_slot::GrubEnvGenerate`). Flushes the volume on success. Returns
+/// false on any write failure.
 bool PersistSlotState(const fat32::Volume* vol, const boot_slot::State& state);
 
 /// Like `PersistSlotState`, regenerating `/boot/grub/grub.cfg` with the

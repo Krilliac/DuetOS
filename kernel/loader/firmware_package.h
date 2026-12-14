@@ -26,7 +26,8 @@
  * bring-up labs a concrete, auditable route for source-built images
  * such as ath9k_htc/open-ath9k-htc-firmware.
  *
- * Threading: pure parser/validator. No heap, no global state.
+ * Threading: pure parser/validator. No heap, no global state, no logging
+ * (the firmware loader reports refusals).
  */
 
 namespace duetos::core
@@ -113,12 +114,13 @@ bool FwPackageHasFlag(const FwPackageParsed& parsed, FwPackageFlags flag);
 bool FwPackageLoadAllowed(const FwPackageParsed& parsed, bool allow_custom_lab_image);
 
 /// True when the kernel build requires every loaded firmware package
-/// to carry a valid trust-root signature. Defaults to false in dev
-/// builds (so unsigned in-tree fixtures still work) and true in
-/// release builds; controlled by the DUETOS_FW_REQUIRE_SIGNATURE
-/// CMake option. When true, FwPackageParse returns
-/// ErrorCode::PermissionDenied for any package that lacks a valid
-/// signature.
+/// to carry a valid trust-root signature. Controlled by the root CMake
+/// option DUETOS_FW_REQUIRE_SIGNATURE: default OFF in Debug builds (so
+/// unsigned in-tree fixtures still work) and ON in every other flavour. A
+/// TU compiled without the define fails closed (required).
+/// When true, FwPackageParse returns ErrorCode::PermissionDenied for any
+/// package that lacks a valid signature. Only DUETFWPK packages are gated
+/// here; raw (non-package) blobs are the firmware loader's decision.
 bool FwPackageSignatureRequired();
 
 /// Parse and verify a DuetOS firmware package. Returns Corrupt for

@@ -165,6 +165,15 @@ i64 PipeWriteKernel(u32, const u8*, u64)
 {
     return -1;
 }
+// Non-blocking loopback stream send/recv: an idle mock ring would block.
+i64 PipeTryReadKernel(u32, u8*, u64)
+{
+    return kPipeErrWouldBlock;
+}
+i64 PipeTryWriteKernel(u32, const u8*, u64)
+{
+    return kPipeErrWouldBlock;
+}
 void PipeReleaseRead(u32 idx)
 {
     if (idx >= kMockPipeCap || !g_mock_pipes[idx].in_use)
@@ -277,6 +286,19 @@ i64 Fat32CreateAtPath(const Volume* v, const char* path, const void* buf, u64 le
     g_mock_cookie_len = len;
     g_mock_cookie_exists = true;
     return static_cast<i64>(len);
+}
+// CookieJarSave's staged replace (w3u-d5 BS36): commits straight to the mock.
+Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume* v, const char* final_path, const char*,
+                                                   const void* buf, u64 len)
+{
+    if (v == nullptr || final_path == nullptr || std::strcmp(final_path, "COOKIES.TXT") != 0 ||
+        (buf == nullptr && len != 0) || len > sizeof(g_mock_cookie_file))
+        return Fat32ReplaceStatus::Invalid;
+    if (len != 0)
+        std::memcpy(g_mock_cookie_file, buf, static_cast<std::size_t>(len));
+    g_mock_cookie_len = len;
+    g_mock_cookie_exists = true;
+    return Fat32ReplaceStatus::Committed;
 }
 } // namespace duetos::fs::fat32
 

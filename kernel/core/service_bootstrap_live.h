@@ -11,11 +11,17 @@
  *
  * Initialize anchors the generated package and opens the runtime substrate.
  * ActivateAllV1 then creates Process/Task graphs in topological order and
- * each service binary's MARK_READY syscall commits endpoint readiness.
+ * each service binary declares readiness: MARK_READY when it serves, or
+ * MARK_DORMANT (DP-23) when it is healthy but intentionally not serving.
+ * Dependencies are start-order edges, satisfied by Dormant or Ready; client
+ * Connect still requires Ready.  The pass then emits one boot-report line
+ * per service.
  * The compatibility service manager is retained alongside the activated
  * services for any legacy launch paths not yet migrated.
  */
 
+#include "core/service_boot_report.h"
+#include "core/service_compat_caps.h"
 #include "core/service_bootstrap_stage.h"
 #include "core/service_runtime.h"
 #include "util/types.h"
@@ -114,7 +120,10 @@ struct ServiceBootstrapLiveSnapshotV1
     u8 published_endpoint_count;
     u8 banks_per_service;
     u8 active_bank_indices[kServiceBootstrapLiveServiceCapacityV1];
-    u8 reserved8[2];
+    // Running rows that declared Dormant: healthy, intentionally not serving.
+    // Never counted in published_endpoint_count.
+    u8 dormant_service_count;
+    u8 reserved8;
 };
 
 struct ServiceBootstrapLiveRestageResultV1
@@ -140,18 +149,34 @@ ServiceBootstrapLiveResultV1 ServiceBootstrapLiveInitializeV1();
 ServiceBootstrapLiveStatusV1 ServiceBootstrapLiveInspectV1(ServiceBootstrapLiveSnapshotV1* snapshot_out);
 
 // Activate all boot services in topological (manifest) order.  For each
-// service, polls until dependency readiness is satisfied, then calls
+// service, polls until every dependency is Dormant or Ready, then calls
 // ServiceBootstrapActivateV1 to create the Process/Task and publish it.
-// The service binaries are expected to call MARK_READY after initialization;
-// the loop polls for that readiness before activating dependents.
+// A dependency that failed or was itself not started blocks the dependent at
+// once (no timeout wait); the pass records the block reason and
+// continues with independent services.  It ends by emitting the boot report
+// (service_boot_report.h line format) through klog.
 // [boot task, scheduler online, called once from main]
 void ServiceBootstrapLiveActivateAllV1();
+
+// Boot-report row for manifest index `index` (identity-sorted): live phase and
+// readiness plus what the boot activation pass decided.  `name` borrows the
+// runtime-owned manifest bytes.  False when the activation pass has not
+// published its record, the runtime is not open, or the index is out of range.
+// [any task, after ActivateAllV1; read-only]
+bool ServiceBootstrapLiveReportRowAtV1(u32 index, ServiceBootReportRow* out);
 
 // Return true iff the named manifest service is currently Starting or Running
 // under the authority-bound kernel service runtime. Used by the compatibility
 // manager to avoid double-launching services (such as netd on :7777) that were
 // already activated by ServiceBootstrapLiveActivateAllV1.
 bool ServiceBootstrapLiveServiceActiveV1(const char* name);
+
+// Classify `name` for a compatibility launch (service_compat_caps.h): against
+// the bound runtime's manifest, or, when the runtime is not bound, against the
+// manifest compiled into the kernel image (decoded once by InitializeV1).
+// Governed rows borrow static-lifetime storage.  Unavailable when neither is
+// readable.  [any task, after InitializeV1; read-only]
+ServiceCompatManifestRow ServiceBootstrapLiveCompatibilityRowV1(const char* name);
 
 // [service-control owner, serialized internally]
 // Restage one exact terminal service into its inactive permanent bank.  A

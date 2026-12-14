@@ -104,6 +104,63 @@ checks. The dispatcher consults this table during dispatch (or via
 generated case statements per build choice). See
 [Syscalls](../kernel/Syscalls.md).
 
+### Handler-enforced caps: microphone capture, Linux tty output
+
+Some cap checks are argument- or call-pattern-dependent, so their
+syscalls stay **dynamic** rows in `abi/native_syscalls.json` (no
+`cap_table.def` row) and the handler enforces the cap:
+
+- **Microphone capture -> `kCapInput`.** `SYS_AUDIO_READ` and the
+  capture ops (4..7, 9) of `SYS_AUDIO_DEVICE_INFO`
+  (`kernel/syscall/audio_syscall.cpp`, `CallerMayCapture`) require
+  `kCapInput`, the cap that already gates global key/cursor polling.
+  The check runs before `CaptureStart`, so a capless caller never
+  switches the microphone on or drains the capture ring. A capless
+  caller sees a consistent "no capture device" (device info reports 0,
+  reads return 0 frames). The refusal is **not** counted toward the
+  100-denial sandbox kill threshold: capture APIs poll, and a counted
+  denial per poll killed ordinary capless apps within seconds. That is
+  also why the row is not a static `SyscallGate` row (the gate counts
+  every refusal). Playback is ungated. GAP: the microphone shares
+  `kCapInput`; a dedicated capture cap is pending, so every role that
+  holds input polling can also record.
+- **Linux tty / COM1 output -> `kCapSerialConsole`.** Linux writes that
+  reach COM1 (fd 1/2 on the reserved tty, `sendfile` to such an fd, and
+  `open("/dev/tty")` + `write`) share one gate,
+  `LinuxTtySerialWriteAllowed` (`kernel/subsystems/linux/linux_tty_gate.h`),
+  the same cap native `SYS_WRITE` to fd 1 needs. A denial returns
+  `-EACCES` and is counted. A redirected fd 1/2 (pipe, file) follows its
+  real target and is not gated. See
+  [Linux ABI](../subsystems/Linux-ABI.md).
+- **Linux socket fd data -> `kCapNet`.** The dispatcher gates every
+  socket-family syscall number on `kCapNet`; `read` / `write` on a socket
+  fd (and `readv` / `writev` / io_uring `READ` / `WRITE`, which run
+  through the same `DoRead` / `DoWrite` arms) check it too
+  (`LinuxSocketFdIoAllowed`, `syscall_io.cpp`), matching native
+  `SYS_SOCKET_OP`, whose send and recv ops are gated. A socket fd carries
+  no authority of its own: one created while the cap was held (a lease
+  that has since expired) or received over `SCM_RIGHTS` moves no data
+  without the live cap. A denial returns `-EACCES` and is counted.
+- **Linux readlink / chdir -> `kCapFsRead`.** `readlink` / `readlinkat`
+  of a real filesystem symlink needs `kCapFsRead`, as `open`, `stat` and
+  native `SYS_FILE_READLINK` do; the process's own virtual links
+  (`/proc/self`, `/proc/self/exe`, `/proc/self/fd/N`, `/dev/std*`) stay
+  readable. The cap gates reading a link, not asking whether a path is
+  one: a path that is not a symlink (a regular file, a directory,
+  `/dev/null`, a `/proc` pseudo file) is `-EINVAL` whatever the caller's
+  caps, so glibc `realpath` works for a capless process. Without the cap,
+  `-EACCES` (counted) means "this is a RamVol / DuetFS symlink", and a
+  missing path is also `-EINVAL`: `-ENOENT` reaches only a caller that
+  could `stat` the path, so readlink tells a capless caller nothing about
+  which non-links exist. One exception, which is a wall rather than a cap
+  gate: the kernel-private RamVol file `/run/guard-allowed` is `-EACCES`
+  (uncounted) for every caller, with or without the cap, before any probe,
+  so the answer does not depend on whether it exists or what it is.
+  Known gap: only RamVol and DuetFS links are read; an ext4 symlink
+  answers `-EINVAL` (`// GAP:` in `LinuxResolveReadlink`). `chdir` stats
+  its target through the same gate, so it is not an existence oracle
+  `stat` would refuse; `chdir("/")` needs no cap.
+
 ### A cap with no syscall: `kCapPowerTune`
 
 `kCapPowerTune` (added 2026-07-29) has **no row in `cap_table.def`, on

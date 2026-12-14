@@ -194,11 +194,89 @@ struct FsckReport {
 ```
 
 With `repair = 1`, fsck rewrites the bitmap to match the recomputed
-should-be bitmap and rewrites the SB with a fresh `free_blocks` count
+should-be bitmap, sets each named node's `link_count` to the number of
+dirents naming it (it lowers a count only when the dirent walk read every
+directory block and slot, with `bad_extents == 0`; otherwise it only
+raises), and rewrites the SB with a fresh `free_blocks` count
 and CRC. Orphan nodes and `parent_id` cycles are reported but not
 automatically recycled yet; until node clearing is journaled, repair
 keeps their extents pinned instead of risking reuse behind a live
 node-table entry.
+
+### Crash ordering and read-only mounts
+
+A journal transaction carries at most 7 blocks, so operations that touch
+two directories or a directory and a separate inode commit as several
+transactions. Their order keeps every commit boundary safe:
+
+- **`link_count` covers every name.** `link` raises the target's
+  `link_count` before adding the dirent; a cross-directory `rename`
+  raises the source's count, adds the new dirent, removes the old one,
+  then restores the count (with the `parent_id` update) and frees or
+  decrements a replaced inode last. A power loss at any point leaves at
+  worst an over-count or an unnamed node (a leak: fsck reports it, repair
+  fixes an over-count on a named node), never a second name the count
+  does not cover, whose unlink would free an inode the other name still
+  points at.
+- **Error paths lower a count only on a settled answer.** A dirent update
+  can return an error after its journal transaction committed, so on
+  failure `link`, `rename` and `create_*` re-read the name
+  (`settled_dirent_target`): a raised `link_count` drops back, or a new
+  node is rolled back, only when the journal is clear and the name is
+  known not to point at the node. An unknown answer keeps the over-count
+  or the node (a leak). If a `rename`'s old-name removal reports an error,
+  the old name is re-read the same way: gone means the move is finished,
+  still naming the source means the new name is taken back, and unknown
+  (a pending transaction or a failed read) keeps both names under the
+  raised count, so the source never ends up with no name.
+- **A node gives up its block only once it is known unused.** `write_node`
+  can fail after its transaction committed, so `create_*` frees the new
+  node's block after a failed node write only when the journal is clear
+  and the node re-reads as unused. A rollback clears the node first and
+  frees the block only after that write succeeded. Otherwise the node
+  keeps the block (a leak), and no node ever owns a block the bitmap
+  calls free.
+- **A failed re-sync stops metadata writes.** After a failed commit
+  (`write_node` included) the `Fs` replays a committed transaction and
+  reloads its in-memory CRC table (and bitmap) from disk. If that replay
+  or reload fails, the in-memory copies may still hold the failed
+  transaction's CRCs or frees, so `Fs::meta_stale` is set and every later
+  metadata write (node writes, commits, block allocation and frees, data
+  block writes, `sync`) refuses with `kStatusIo` until the next mount.
+  Each FFI call opens a fresh `Fs`, so this lasts one call.
+- **A pending committed transaction blocks new ones.** `journal::apply`
+  reads the descriptor first and refuses (`kStatusIo`) while a COMMITTED
+  transaction is still pending (an earlier apply failed after its commit
+  and the replay attempt failed too). Staging new payloads would destroy
+  the only copy of that transaction's unwritten targets; the next mount
+  replays it with fresh in-memory state.
+- **Nodes are complete before they are named.** `create_symlink` writes
+  the target block and size before the node and the dirent commit, so a
+  crash or I/O error never publishes an empty symlink.
+- **Read-only devices never read a half-applied transaction.** A
+  read-only device cannot replay the journal. Every FFI call wraps its
+  device in `journal::ReplayView`, which on a read-only device overlays a
+  committed-but-unapplied transaction (validated exactly as replay
+  validates it) so reads see the post-replay volume; the descriptor stays
+  COMMITTED for the next read-write mount. `Fs::open` on a read-only
+  device refuses the mount (`kStatusCorrupt`) when a committed
+  transaction is not visible at its targets, so a bare device or a view
+  that could not load its overlay fails closed. Like a read-write mount,
+  it also refuses (`kStatusCorrupt`) a COMMITTED descriptor that fails
+  its CRC or its target checks; before this change a read-only mount
+  ignored the descriptor. `duetfs_probe` reads only the superblock and
+  skips the overlay (no journal reads, no allocation).
+
+`src/crash_order_tests.rs` rebuilds the image at every crash point of
+`link`, three cross-directory `rename` shapes and `create_symlink`, runs
+`link`, `rename`, `create_file` and `create_symlink` under every transient
+write-fault window (up to 16 consecutive failed writes, dropped or
+landed) and under one failed write followed by read faults (one failed
+read, or every read, after skipping up to 24), checking that counts cover
+names, that every node named before the operation is still named, and
+that no node owns a free or shared block. It also covers the read-only
+cases, the fsck rule above, and the stale-metadata refusal; the boot self-test checks the read-only view
+of an injected committed transaction.
 
 **Known limits (v8):**
 
@@ -248,12 +326,71 @@ side reads `src/ffi.rs`.
 | `duetfs_create_symlink(dev, path, path_max, target, target_max, out_node_id)` | Create a symlink; target stored inline. |
 | `duetfs_readlink(dev, node_id, dst, dst_max, out_copied)` | Read a symlink's target. |
 | `duetfs_link(dev, existing, existing_max, new, new_max)` | Create a hard link (increments target's link_count). |
+| `duetfs_rename(dev, old, old_max, new, new_max)` | POSIX `rename`: move a name, replacing an existing target under the POSIX type rules. The kernel calls it through `DuetFsRenameTracked`, which retires a replaced node's generation. |
+| `duetfs_rename_noreplace(dev, old, old_max, new, new_max)` | Linux `RENAME_NOREPLACE`: as `duetfs_rename`, but any existing target (even `old` itself) fails with `kStatusNameExists` and nothing changes. Check and move are one call. |
 
 All ops take a `Device` descriptor with `cookie` + `read` + `write`
 callbacks. The crate constructs an internal `Fs` from the
 descriptor on each call, performs the op, and lets the `Fs` drop —
 no state retained across calls. Bitmap mutations auto-flush, so a
 successful return leaves the device consistent.
+
+**Metadata lock.** Every call that takes a `Device` holds one global
+DuetFS metadata lock for the whole call (`src/meta_lock.rs`, backed by a
+sleeping `sched::Mutex` in `kernel/fs/duetfs_block_dev.cpp`). Because each
+call opens its own `Fs` and scans the node table and bitmap privately, two
+unlocked creates used to pick the same free inode and publish over each
+other; only single 4 KiB transfers were serialized. With the lock, each
+call (open, allocate, directory update, journal commit) is atomic with
+respect to every other. Lock order: metadata lock, then the block-I/O
+bounce-buffer mutex. Calls may sleep. Two cases take no lock: early
+boot with no scheduler task (single-threaded) and a nested call by the
+lock's owner. A call from inside a critical section, which cannot sleep
+on the mutex, is **refused**: the lock reports `kMetaLockRefused`, the
+FFI call fails with `kStatusInvalid` (`duetfs_probe` returns
+`kProbeRefused`, never "not DuetFS") without touching the volume, and a
+once-WARN (`FFI call inside a critical section refused`) names the
+caller bug. It never runs unlocked. A 2026-12-12 scan of all 181 kernel
+call sites found none under a spin lock or IRQ-off section. Host proof:
+`ffi_concurrency_tests.rs` (four threads creating files on one shared
+device; every inode is distinct and fsck is clean; a refused lock fails
+the call) and `tests/host/test_w2j_duetfs_meta_lock.cpp`.
+
+**Size limits.** Two different limits:
+
+- **Per-call work cap:** `kMaxIoBytes` / `FFI_MAX_IO_BYTES` (4 MiB) bounds
+  the bytes one read or write call moves, so one hostile call cannot pin a
+  huge slice.
+- **File-size ceiling:** the format limit. The on-disk `Node::size_bytes` is
+  `u32`, so a file ends at `kMaxFileBytes` (4 GiB - 1; `FFI_MAX_FILE_BYTES`
+  in `ffi.rs`). A write's end offset (overflow-checked) and a truncate's
+  size share it; in practice free space binds first (images are at most
+  128 MiB).
+
+`tools/test/test-rust-ingress-hardening-contract.py` pins both checks.
+A write past EOF also zero-fills the hole up to its offset with allocated
+CoW blocks (as truncate-grow does): POSIX requires the hole and the extent
+format has no unallocated form, so that work is bounded only by the volume
+(at most `MAX_TOTAL_BLOCKS`, 128 MiB, per call, under the metadata lock).
+GAP marker at `duetfs_write_at`: sparse holes would let a per-call fill cap
+apply.
+Until 2026-12-12 the FFI refused any write *ending* past 4 MiB, so no file
+written through it could pass 4 MiB (truncate could still grow one).
+GAP marker on `duetfs_write_at`: files past 4 GiB - 1 need a node format
+with u64 sizes and u64 FFI offsets. Callers hold u64 positions and must
+range-check before narrowing. Linux: a write starting at 4 GiB - 1 or past
+it is `EFBIG`, one crossing it is shortened to end there
+(`LinuxRegularWriteClamp`); truncate past it is `EFBIG` and a negative
+length `EINVAL`; a size the file cannot hold is `EFBIG` (extent table full)
+or `ENOSPC` (volume full); reads past 4 GiB return end-of-file. The Win32
+router fails the call.
+`tools/test/test-w2j-duetfs-offset-width-contract.py` fails if any
+`static_cast<u32>` of an offset or size reaches these calls unguarded.
+
+**Linux `renameat2`.** `RENAME_NOREPLACE` goes through
+`duetfs_rename_noreplace` (atomic under the metadata lock).
+`RENAME_EXCHANGE` returns `ENOENT` if either name is missing, otherwise
+`EINVAL`, a GAP: DuetFS has no atomic two-name swap yet.
 
 ## VFS routing
 
@@ -344,8 +481,6 @@ support and automatic reclamation when shrinking `<= 8` extents).
 
 Remaining work tracked in [`Roadmap.md`](../reference/Roadmap.md):
 
-- Multi-block directories (raise the 1024-child cap).
-- Separate dirent table (decouples hard-link names from the inode's `name`; supports `new_path` ≠ target's name).
 - B-tree directory index (when first directory grows past ~1000 entries).
 - **Wire the journal / encryption / compression / snapshot crates into the live mount path** — the FFI exists and self-tests pass, but boot/auto-mount volumes are plain (unjournaled / unencrypted / uncompressed).
 - Re-enable on-disk auto-mount under an emulator (`duetfs.cpp:213` GAP).

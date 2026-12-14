@@ -215,6 +215,7 @@
 #include "fs/fat32.h"
 #include "fs/file_route.h"
 #include "fs/gpt.h"
+#include "fs/system_volume.h"
 #include "fs/installer.h"
 #include "fs/io_uring.h"
 #include "fs/ntfs.h"
@@ -457,6 +458,7 @@
 #include "security/canary.h"
 #include "security/event_ring.h"
 #include "security/guard.h"
+#include "security/seal_boot.h"
 #include "security/ir_runbook.h"
 #include "security/password_hash.h"
 #include "security/pentest_gui.h"
@@ -513,6 +515,13 @@ constinit bool g_uefi_read_vars = false;
 // `BootBringupEarly`: raw handoff pointer on GRUB/Multiboot2 boots, or
 // `DuetosBootInfo::mb_info_phys` on direct UEFI handoff.
 constinit duetos::uptr g_resolved_mb_info_phys = 0;
+
+// Set once, with a release store, right after BootBringupDevices' one-shot
+// /disk/N mount loop. The boot-time exec tasks (peexec / elfexec) load it with
+// acquire before they trust the mount table: every VfsMount the boot thread
+// issued before the store (/tmp in BootBringupKernelServices, /disk/N in the
+// loop) is then visible to their unlocked VfsMountResolve reads. Never cleared.
+constinit bool g_boot_disk_mounts_published = false;
 
 bool CmdlineEnablesExpensiveSelfTests(const char* cmdline)
 {
@@ -1752,6 +1761,16 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
             SerialWrite("[boot] IOMMU enable returned error — translation remains off\n");
         }
     }
+    // DP-20: fault lines name the driver that attached the faulting device,
+    // and only a Strict boot with translation on hands drivers isolated
+    // per-device domains (every other configuration keeps mm/dma pure
+    // bookkeeping, identical to the pre-IOMMU allocator).
+    duetos::drivers::iommu::IommuSetFaultTagResolver(&duetos::mm::DmaDeviceNoteFault);
+    if (const auto* dma_ops = duetos::drivers::iommu::IommuDmaOps(); dma_ops != nullptr)
+    {
+        duetos::mm::DmaSetIommuOps(dma_ops);
+        SerialWrite("[boot] DMA layer: per-device IOMMU domains active (strict)\n");
+    }
 
     SerialWrite("[boot] Disabling 8259 PIC.\n");
     PicDisable();
@@ -2240,10 +2259,10 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
                                                   return duetos::core::Result<void>{};
                                               });
         // PMU sample profiler (plan D3) — same shape as event_trace
-        // but for sampled RIPs. Sampling source (PMU NMI overflow)
-        // is NOT wired in this slice; the ring + dump are landed so
-        // a future D3-followup can hook PerfRecord into the NMI
-        // handler with a one-line call.
+        // but for sampled RIPs. The sampling source is the NMI
+        // watchdog's counter-0 overflow handler
+        // (arch/x86_64/nmi_watchdog.cpp), which calls PerfRecord
+        // with the interrupted RIP at the watchdog's period.
         duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Sched, "perf-profile-selftest",
                                               []()
                                               {
@@ -2466,6 +2485,7 @@ void BootBringupDevices(bool force_net_smoke)
 
     SerialWrite("[boot] Enumerating PCI bus.\n");
     duetos::drivers::pci::PciEnumerate();
+    DUETOS_BOOT_SELFTEST(duetos::drivers::pci::PciRescanSelfTest());
     duetos::drivers::pci::SmbusI2cProbe();
     DUETOS_BOOT_SELFTEST(duetos::drivers::pci::SmbusI2cSelfTest());
 
@@ -2601,7 +2621,8 @@ void BootBringupDevices(bool force_net_smoke)
     // Anchor the generated authority-bound service package in fixed kernel
     // storage. This stages sealed images and opens the runtime substrate;
     // ServiceBootstrapLiveActivateAllV1 (called later from main) creates
-    // the Process/Task graphs and each service calls MARK_READY.
+    // the Process/Task graphs; each service then calls MARK_READY when it
+    // serves, MARK_DORMANT when it is healthy but not serving (DP-23).
     const ServiceBootstrapLiveResultV1 service_bootstrap = ServiceBootstrapLiveInitializeV1();
     if (service_bootstrap.status == ServiceBootstrapLiveStatusV1::CompatibilityRequired)
     {
@@ -2907,8 +2928,14 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::fs::pkg::PkgRdpOpsSelfTest());
 
     SerialWrite("[boot] Probing GPT on block devices.\n");
-    duetos::fs::gpt::GptProbeAllBlockDevices();
-    DUETOS_BOOT_SELFTEST(duetos::fs::gpt::GptSelfTest());
+    {
+        // GptProbe scans with static scratch: hold the storage-pass mutex so
+        // a deferred peexec= / elfexec= volume wait (spawned by the desktop
+        // bring-up, which runs first) never probes at the same time.
+        duetos::fs::SystemVolumeStoragePassScope storage_pass;
+        duetos::fs::gpt::GptProbeAllBlockDevices();
+        DUETOS_BOOT_SELFTEST(duetos::fs::gpt::GptSelfTest());
+    }
 
     // virtio-blk IRQ-completion + multi-in-flight self-test. Runs
     // AFTER GptProbe so a partitioned virtio disk is recognisably
@@ -2935,8 +2962,18 @@ void BootBringupDevices(bool force_net_smoke)
         SerialWrite("[boot] no-disk-write=1 active — skipping minidump::DiskPersistSelfTest\n");
     }
 
+    duetos::core::BootSlotCrashHookBeforeStorage(); // A/B test hook; no-op without the cmdline flag
     SerialWrite("[boot] Probing FAT32 on block devices.\n");
-    duetos::fs::fat32::Fat32ProbeAllBlockDevices();
+    {
+        duetos::fs::SystemVolumeStoragePassScope storage_pass;
+        duetos::fs::fat32::Fat32ProbeAllBlockDevices();
+    }
+    // A/B: charge this boot's attempt now that the ESP is mounted, before
+    // the rest of boot (security state, registry, desktop, heartbeat) can
+    // hang or panic a bad update. A death earlier in boot (PCI, GPU, USB,
+    // audio, the storage drivers themselves) is counted by GRUB's grubenv
+    // counter instead, which this charge folds in; see BootSlotChargeEarly.
+    duetos::core::BootSlotChargeEarly();
     // POSIX open-file semantics for rename / unlink (fat32.h tracking).
     duetos::fs::RegisterFat32IdentityProbes();
     DUETOS_BOOT_SELFTEST(duetos::fs::fat32::Fat32SelfTest());
@@ -3020,6 +3057,12 @@ void BootBringupDevices(bool force_net_smoke)
     // "/disk/<idx>" routing prefix — the longest-prefix resolver
     // produces the same routing decision the legacy parser made,
     // but now gated on actual mount-table entries.
+    //
+    // This loop runs once. A FAT volume that registers later (the
+    // sysvol-settle task's late storage passes, or the exec tasks' own
+    // probes) gets no /disk/N mount, so the publish flag below marks
+    // "the loop is done", not "volume 0 is mounted". The exec tasks
+    // check /disk/0 themselves after acquiring it.
     {
         char mp[16] = "/disk/0";
         for (duetos::u32 i = 0; i < duetos::fs::fat32::Fat32VolumeCount() && i < 10; ++i)
@@ -3028,6 +3071,7 @@ void BootBringupDevices(bool force_net_smoke)
             mp[7] = '\0';
             (void)duetos::fs::VfsMount(mp, duetos::fs::FsType::Fat32, i);
         }
+        __atomic_store_n(&g_boot_disk_mounts_published, true, __ATOMIC_RELEASE);
     }
 
     // Now that FAT32 volumes are probed and mounted, load any guard
@@ -3037,6 +3081,14 @@ void BootBringupDevices(bool force_net_smoke)
     // pass that brings in the on-disk exceptions.
     SerialWrite("[boot] Loading guard disk exceptions.\n");
     duetos::security::GuardLoadDiskExceptions();
+
+    // Sealing slice 4: unlock (or provision) the install root key on the
+    // selected system volume and attach the durable auth store (AUTH.DUE).
+    // After the probe-all pass that selected the volume; before the serial
+    // pump and kbd-reader start, so a boot passphrase prompt owns COM1 and
+    // the PS/2 ring. Failure is RAM-only, never a refused boot.
+    SerialWrite("[boot] Attaching the sealed auth store.\n");
+    duetos::security::SealBootAttach();
 
     SerialWrite("[boot] Cross-mount VfsResolve self-test.\n");
     DUETOS_BOOT_SELFTEST(duetos::fs::VfsResolveCrossMountSelfTest());
@@ -3355,6 +3407,14 @@ void BootBringupDevices(bool force_net_smoke)
     // will actually grep for.
     duetos::diag::introspect::IntrospectComputeAndLog();
 
+    // Storage that registers after the FAT32 probe above (late controllers,
+    // a USB root disk once mass storage registers block devices) still
+    // reaches system-volume selection: one late pass now, then the
+    // "sysvol-settle" task repeats it every 0.5 s until 30 s after the last
+    // block registration (at most 5 min), so it can contradict or complete
+    // the selection (fs/system_volume.h).
+    duetos::fs::SystemVolumeSettleStart();
+
     // Sanity-check the tmpfs log sink — by now enough Info+ lines
     // have fired that /tmp/boot.log should be at its 512-byte cap.
     {
@@ -3403,26 +3463,80 @@ bool PrepareEnableJitWx(duetos::core::Process* child, void*)
     return true;
 }
 
-void PeexecDeferredTask(void*)
+// Bounded readiness wait shared by PeexecDeferredTask and ElfexecDeferredTask
+// (deferred-task context only: it sleeps). `tag` is the klog subsystem.
+// Returns Fat32Volume(0), which is null only when the bound ran out with no
+// FAT volume at all.
+//
+// Ready means all three of: BootBringupDevices has finished its one-shot
+// /disk/N mount loop (g_boot_disk_mounts_published, acquire load), FAT volume
+// 0 exists (late block devices are re-probed while it does not), and /tmp is
+// the RamVol mount. The spawned image resolves its paths through those
+// mounts. With the disk already probed this adds at most one poll period
+// after the mount loop.
+//
+// The mount loop never runs again, so a volume 0 that registers after it
+// (the sysvol-settle task's late passes, or the re-probe below) is never
+// mounted at /disk/0. Waiting for that mount would only stall, so /disk/0 is
+// checked once after the ready point: a mismatch WARNs and we go ahead. A
+// timeout of the bound itself also WARNs. Neither path is silent.
+//
+// Data race: VfsMountResolve reads the mount table without a lock, so it is
+// called only after the acquire load has seen the flag. That load makes every
+// VfsMount the boot thread issued before the release store (/tmp, /disk/N)
+// happen-before our reads, and nothing on the boot path rewrites those
+// entries afterwards. Slots that later boot-thread mounts fill (DuetFS,
+// /disk/exfatN) can still be written while we scan them. The table is static
+// storage, so there is no use-after-free, but that overlap stays a formal
+// race until the mount table itself takes a lock.
+const duetos::fs::fat32::Volume* WaitForBootExecMounts(const char* tag)
 {
     namespace fat = duetos::fs::fat32;
     const fat::Volume* v = nullptr;
-    for (duetos::u32 tries = 0; tries < 400; ++tries) // ~40 s @ 100 ms
+    const char* missing = "disk mount loop not finished";
+    for (duetos::u32 tries = 0; tries < 1800; ++tries) // ~180 s @ 100 ms
     {
         v = fat::Fat32Volume(0);
-        if (v != nullptr)
+        if (v == nullptr)
         {
-            break;
+            // Serialised with the boot probe and the settle task (GptProbe
+            // static scratch; fs/system_volume.h).
+            duetos::fs::SystemVolumeStorageProbeAll();
+            v = fat::Fat32Volume(0);
         }
-        duetos::fs::gpt::GptProbeAllBlockDevices();
-        fat::Fat32ProbeAllBlockDevices();
-        v = fat::Fat32Volume(0);
-        if (v != nullptr)
+        if (__atomic_load_n(&g_boot_disk_mounts_published, __ATOMIC_ACQUIRE))
         {
-            break;
+            const char* sub = nullptr;
+            const auto* m_tmp = duetos::fs::VfsMountResolve("/tmp", &sub);
+            if (m_tmp == nullptr || m_tmp->fs_type != duetos::fs::FsType::RamVol)
+            {
+                missing = "/tmp is not the RamVol mount";
+            }
+            else if (v == nullptr)
+            {
+                missing = "no FAT volume 0";
+            }
+            else
+            {
+                const auto* m_disk = duetos::fs::VfsMountResolve("/disk/0", &sub);
+                if (m_disk == nullptr || m_disk->fs_type != duetos::fs::FsType::Fat32 ||
+                    fat::Fat32Volume(m_disk->block_handle) != v)
+                {
+                    KLOG_WARN(tag, "/disk/0 is not FAT volume 0 (volume came after the mount loop); going ahead");
+                }
+                return v;
+            }
         }
         duetos::sched::SchedSleepTicks(10); // ~100 ms; yields so storage can come online
     }
+    KLOG_WARN_S(tag, "boot mount wait timed out after ~180 s; going ahead", "missing", missing);
+    return v;
+}
+
+void PeexecDeferredTask(void*)
+{
+    namespace fat = duetos::fs::fat32;
+    const fat::Volume* const v = WaitForBootExecMounts("peexec");
     if (v == nullptr)
     {
         SerialWrite("[peexec] FAIL: timed out waiting for a FAT volume\n");
@@ -3476,10 +3590,13 @@ void PeexecDeferredTask(void*)
         {
             // Re-probe (a late-mounting volume may succeed on the next pass)
             // and back off briefly.
-            const duetos::u32 bdc2 = duetos::drivers::storage::BlockDeviceCount();
-            for (duetos::u32 h = 0; h < bdc2; ++h)
             {
-                (void)fat::Fat32Probe(h, nullptr);
+                duetos::fs::SystemVolumeStoragePassScope storage_pass; // one storage pass at a time
+                const duetos::u32 bdc2 = duetos::drivers::storage::BlockDeviceCount();
+                for (duetos::u32 h = 0; h < bdc2; ++h)
+                {
+                    (void)fat::Fat32Probe(h, nullptr);
+                }
             }
             duetos::sched::SchedSleepTicks(10);
         }
@@ -3576,24 +3693,9 @@ duetos::u32 SplitElfexecArgs(char* mutable_args, const char* exec_path, const ch
 void ElfexecDeferredTask(void*)
 {
     namespace fat = duetos::fs::fat32;
-    const fat::Volume* v = nullptr;
-    for (duetos::u32 tries = 0; tries < 400; ++tries) // ~40 s @ 100 ms
-    {
-        v = fat::Fat32Volume(0);
-        if (v == nullptr)
-        {
-            duetos::fs::gpt::GptProbeAllBlockDevices();
-            fat::Fat32ProbeAllBlockDevices();
-            v = fat::Fat32Volume(0);
-        }
-        const char* sub = nullptr;
-        const auto* m_disk = duetos::fs::VfsMountResolve("/disk/0", &sub);
-        const auto* m_tmp = duetos::fs::VfsMountResolve("/tmp", &sub);
-        if (v != nullptr && m_disk != nullptr && m_disk->fs_type == duetos::fs::FsType::Fat32 && m_tmp != nullptr &&
-            m_tmp->fs_type == duetos::fs::FsType::RamVol)
-            break;
-        duetos::sched::SchedSleepTicks(10);
-    }
+    // Same bounded readiness wait as PeexecDeferredTask. The read loop below
+    // re-probes and reports its own failure, so a null volume 0 still goes on.
+    (void)WaitForBootExecMounts("elfexec");
 
     constexpr duetos::u64 kElfExecMaxBytes = 64u << 20; // 64 MiB
     duetos::u8* elfexec_buf = nullptr;
@@ -3672,9 +3774,12 @@ void ElfexecDeferredTask(void*)
                     }
                 }
             }
-            const duetos::u32 bdc2 = duetos::drivers::storage::BlockDeviceCount();
-            for (duetos::u32 h = 0; h < bdc2; ++h)
-                (void)fat::Fat32Probe(h, nullptr);
+            {
+                duetos::fs::SystemVolumeStoragePassScope storage_pass; // one storage pass at a time
+                const duetos::u32 bdc2 = duetos::drivers::storage::BlockDeviceCount();
+                for (duetos::u32 h = 0; h < bdc2; ++h)
+                    (void)fat::Fat32Probe(h, nullptr);
+            }
             duetos::sched::SchedSleepTicks(10);
         }
     }
@@ -3987,6 +4092,16 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::NotifySelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::MagnifierSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::time::TimezoneSelfTest());
+    // The i18n / IME / a11y self-tests reset the GLOBAL accessibility tree,
+    // compositor bindings, IME bridge and locale state, so they must run
+    // BEFORE the first WindowRegister below: run after it, they unbound
+    // every desktop window from the screen reader and left it disabled.
+    // ImeA11yLiveHooksSelfTest runs last of the three: it refuses to run
+    // over live bindings and restores the boot defaults (screen reader on,
+    // en-US) that the first two leave cleared.
+    DUETOS_BOOT_SELFTEST(duetos::accessibility::I18nImeA11ySelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::i18n::I18nA11yBridgeSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::i18n::ImeA11yLiveHooksSelfTest());
     const auto& theme0 = duetos::drivers::video::ThemeCurrent();
 
     // CALCULATOR — native DuetOS app. Window chrome first,
@@ -4772,6 +4887,16 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     DUETOS_BOOT_SELFTEST(duetos::security::RbacSnapshotSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::security::GraceCacheSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::security::BrokerSelfTest());
+    // BrokerSelfTest is the last user of the boot self-test credential.
+    // Close the window here (debug builds rotate admin to a fresh one-time
+    // password; release builds just latch it closed), before the autologin
+    // branch and any login surface can reach AuthLogin. "Before the
+    // kbd-reader, network and pentest/fuzz harnesses" holds only because of
+    // call order: kernel_main runs BootBringupDesktop (this function) before
+    // the phases that start those, so keep this call ahead of them if that
+    // order ever changes. LoginStart / IdleLockTaskStart repeat the call as
+    // no-op backstops.
+    duetos::core::AuthEndBootSelfTestWindow();
     DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::TokenAdjustSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::security::session::MultiuserPkgRdpSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::fs::pkg::MultiuserPkgRdpSrvSelfTest());
@@ -4788,9 +4913,9 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     DUETOS_BOOT_SELFTEST(duetos::subsystems::linux::DevPtsLinuxSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::core::ShellSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::OskSelfTest());
-    DUETOS_BOOT_SELFTEST(duetos::accessibility::I18nImeA11ySelfTest());
-    DUETOS_BOOT_SELFTEST(duetos::i18n::I18nA11yBridgeSelfTest());
-    DUETOS_BOOT_SELFTEST(duetos::i18n::ImeA11yLiveHooksSelfTest());
+    // Every boot desktop window must be visible to the screen reader: a
+    // live window without an a11y root (or with a stale name) fails here.
+    DUETOS_BOOT_SELFTEST(duetos::i18n::UiA11yWindowCoverageSelfTest());
 
     // Demo clickable button, owned by window A. x/y are offsets
     // (The CLICK ME demo button previously registered here has
@@ -4817,17 +4942,18 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // that can panic benefits from it.
     duetos::diag::PanicWaitInitFromCmdline(cmdline);
     // Pick up the A/B boot-slot hand-off from the bootloader. `slot=a`
-    // or `slot=b` overrides the default; absence is treated as
-    // slot=a (the boot_slot::Default fallback). Once SetCurrentState
-    // runs, the running kernel's `CurrentState()` reflects which slot
-    // it's executing from, which lets the future watchdog +
-    // installer + shell `slotinfo` all answer "which slot am I?"
-    // without re-deriving it.
+    // or `slot=b` is latched as the running slot (boot_slot::
+    // BootRunningSlot) -- the one identity the heartbeat's boot-attempt
+    // accounting and `update commit` check against the persisted record
+    // -- and seeds the in-RAM state's `active` for a boot whose ESP has
+    // no slot record (dev / ISO). Absence leaves the running slot
+    // unknown, which never charges, confirms or promotes anything.
     if (CmdlineMatches(cmdline, "slot", "b"))
     {
         auto st = duetos::fs::boot_slot::CurrentState();
         st.active = duetos::fs::boot_slot::Slot::kB;
         duetos::fs::boot_slot::SetCurrentState(st);
+        duetos::fs::boot_slot::SetBootRunningSlot(duetos::fs::boot_slot::Slot::kB);
         SerialWrite("[boot] boot-slot active=b (from cmdline)\n");
     }
     else if (CmdlineMatches(cmdline, "slot", "a"))
@@ -4835,6 +4961,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
         auto st = duetos::fs::boot_slot::CurrentState();
         st.active = duetos::fs::boot_slot::Slot::kA;
         duetos::fs::boot_slot::SetCurrentState(st);
+        duetos::fs::boot_slot::SetBootRunningSlot(duetos::fs::boot_slot::Slot::kA);
         SerialWrite("[boot] boot-slot active=a (from cmdline)\n");
     }
     // Pin the qemu-smoke profile early. Read once, cached. If the

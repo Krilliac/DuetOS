@@ -634,12 +634,7 @@ void ConnectionWipeSecrets(Connection* c)
 namespace
 {
 
-// Walk a buffer of consecutive TLS records and call `visit` for
-// each one. Stops at the first malformed record or when `visit`
-// returns false. Returns the number of bytes consumed.
-//
-// `visit` receives the record TYPE and a slice over the record
-// PAYLOAD (not including the 5-byte header).
+// Cursor over a buffer of consecutive TLS records.
 struct RecordIter
 {
     const u8* buf;
@@ -647,16 +642,29 @@ struct RecordIter
     u32 cursor;
 };
 
-bool RecordIterNext(RecordIter* it, RecordView* out)
+// Outcome of peeling one record off a RecordIter. A buffer filled from a
+// stream transport routinely ends mid-record (TCP segment boundaries are
+// independent of TLS record boundaries), so "not all here yet" must stay
+// distinct from "this record can never be valid".
+enum class RecordStep : u8
 {
-    if (it->cursor + 5 > it->len)
-        return false;
+    Ok,         // *out is a complete record; the cursor moved past it
+    Incomplete, // the header or payload has not fully arrived; cursor unchanged
+    Overflow,   // length field exceeds 2^14 + 2048 (record_overflow); cursor unchanged
+};
+
+RecordStep RecordIterNext(RecordIter* it, RecordView* out)
+{
+    if (it->cursor >= it->len || it->len - it->cursor < 5)
+        return RecordStep::Incomplete;
     if (!TlsPeekRecord(it->buf + it->cursor, it->len - it->cursor, out))
-        return false;
+        return RecordStep::Incomplete;
+    if (out->length > kTls12MaxCiphertext)
+        return RecordStep::Overflow;
     if (5u + out->length > it->len - it->cursor)
-        return false;
+        return RecordStep::Incomplete;
     it->cursor += 5u + out->length;
-    return true;
+    return RecordStep::Ok;
 }
 
 // RFC 8446 §4.1.3 downgrade sentinels in server_random[24..32):
@@ -1372,11 +1380,12 @@ u32 ConnectionFeed(Connection* c, const u8* server_bytes, u32 len, u8* out, u32 
         while (!c->server_flight_done)
         {
             RecordView rv{};
-            if (!RecordIterNext(&it, &rv))
+            const RecordStep step = RecordIterNext(&it, &rv);
+            if (step == RecordStep::Incomplete)
+                break; // partial trailing record (or nothing left): wait for more bytes
+            if (step == RecordStep::Overflow)
             {
-                if (it.cursor >= len)
-                    break; // incomplete trailing record — wait for more bytes
-                ConnectionFail(c, "malformed server record");
+                ConnectionFail(c, "server record exceeds 2^14+2048 (record_overflow)");
                 return 0;
             }
             if (rv.type != kContentHandshake)
@@ -1420,12 +1429,16 @@ u32 ConnectionFeed(Connection* c, const u8* server_bytes, u32 len, u8* out, u32 
     {
         // Expect server CCS + encrypted Finished.
         // CCS is one record; Finished is the next (encrypted).
+        // The caller re-feeds the whole second-flight buffer, so both
+        // records are re-peeled from offset 0 each call; either may still be
+        // partial.
         RecordView ccs_rv{};
-        if (!RecordIterNext(&it, &ccs_rv))
+        RecordStep step = RecordIterNext(&it, &ccs_rv);
+        if (step == RecordStep::Incomplete)
+            return 0; // wait for more
+        if (step == RecordStep::Overflow)
         {
-            if (it.cursor >= len)
-                return 0; // wait for more
-            ConnectionFail(c, "malformed record awaiting CCS");
+            ConnectionFail(c, "record_overflow awaiting CCS");
             return 0;
         }
         if (ccs_rv.type != kContentChangeCipherSpec || ccs_rv.length != 1 || ccs_rv.payload[0] != 0x01)
@@ -1435,11 +1448,12 @@ u32 ConnectionFeed(Connection* c, const u8* server_bytes, u32 len, u8* out, u32 
         }
         // Encrypted Finished
         RecordView fin_rv{};
-        if (!RecordIterNext(&it, &fin_rv))
+        step = RecordIterNext(&it, &fin_rv);
+        if (step == RecordStep::Incomplete)
+            return 0; // wait for more
+        if (step == RecordStep::Overflow)
         {
-            if (it.cursor >= len)
-                return 0;
-            ConnectionFail(c, "malformed record awaiting Finished");
+            ConnectionFail(c, "record_overflow awaiting Finished");
             return 0;
         }
         // TlsVerifyEncryptedServerFinished wants the FULL
@@ -1473,8 +1487,11 @@ u32 ConnectionEncryptApp(Connection* c, const u8* pt, u32 pt_len, u8* dst, u32 c
     return wire;
 }
 
-bool ConnectionDecryptApp(Connection* c, const u8* record_bytes, u32 record_len, u8* pt_out, u32 cap, u32* pt_len_out)
+bool ConnectionDecryptApp(Connection* c, const u8* record_bytes, u32 record_len, u8* pt_out, u32 cap, u32* pt_len_out,
+                          bool* peer_closed_out)
 {
+    if (peer_closed_out != nullptr)
+        *peer_closed_out = false;
     if (c == nullptr || c->state != State::Established)
         return false;
     u8 content_type = 0;
@@ -1488,12 +1505,24 @@ bool ConnectionDecryptApp(Connection* c, const u8* record_bytes, u32 record_len,
         return false;
     }
     c->server_seq++;
-    if (content_type != kContentApplicationData)
+    if (content_type == kContentApplicationData)
+        return true;
+    // RFC 5246 §7.2.1: an authenticated close_notify (level ignored, two-byte
+    // body) ends the stream in order. The record decrypted under the live
+    // keys, so it cannot be a truncation attack. Retire the connection the
+    // way the TLS 1.3 path does: no further reads or writes, secrets wiped.
+    if (content_type == kContentAlert && peer_closed_out != nullptr && *pt_len_out == 2 && pt_out[1] == 0)
     {
-        ConnectionFail(c, "unexpected record content type on established connection");
-        return false;
+        crypto::VolatileZero(pt_out, 2);
+        *pt_len_out = 0;
+        *peer_closed_out = true;
+        ConnectionFail(c, "peer sent close_notify");
+        return true;
     }
-    return true;
+    // GAP: TLS 1.2 warning-level alerts other than close_notify (e.g. no_renegotiation) and a HelloRequest are
+    // fatal here rather than ignored — revisit if a real server sends one on an established connection.
+    ConnectionFail(c, "unexpected record content type on established connection");
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1866,11 +1895,11 @@ bool ServerCompleteHandshake(Connection* c, const u8* client_hello_rec, u32 clie
     RecordView cke_rv{};
     RecordView ccs_rv{};
     RecordView fin_rv{};
-    if (!RecordIterNext(&cit, &cke_rv) || cke_rv.type != kContentHandshake)
+    if (RecordIterNext(&cit, &cke_rv) != RecordStep::Ok || cke_rv.type != kContentHandshake)
         return false;
-    if (!RecordIterNext(&cit, &ccs_rv) || ccs_rv.type != kContentChangeCipherSpec)
+    if (RecordIterNext(&cit, &ccs_rv) != RecordStep::Ok || ccs_rv.type != kContentChangeCipherSpec)
         return false;
-    if (!RecordIterNext(&cit, &fin_rv) || fin_rv.type != kContentHandshake)
+    if (RecordIterNext(&cit, &fin_rv) != RecordStep::Ok || fin_rv.type != kContentHandshake)
         return false;
 
     // Rebuild the server's transcript exactly as the client's:

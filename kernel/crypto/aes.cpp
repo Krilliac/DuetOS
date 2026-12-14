@@ -6,14 +6,17 @@
 /*
  * Reference: FIPS 197 (Advanced Encryption Standard, NIST 2001).
  *
- * Plain table-driven implementation — one S-box + inverse S-box
- * + GF(2^8) xtime for the column mix, no T-tables. Slower than a
- * 4 KiB T-table form, but ~12x smaller in .rodata + simpler to
- * read alongside the spec. AES-NI hardware path is gated behind
- * CPUID and not in v0; the kernel-side AES caller surface is
- * small enough (Wi-Fi key unwrap on association, not per-frame)
- * that the software path is acceptable until a per-frame consumer
- * appears.
+ * Constant-time software implementation: the S-box is a bitsliced
+ * Boyar-Peralta circuit (see SubBytesConstTime), the column mix is
+ * branchless GF(2^8) xtime, and nothing indexes memory with a secret
+ * byte. Callers include the TLS 1.3 record layer (AES-128-GCM), the
+ * TPM FDE path (AES-256-GCM) and Wi-Fi key unwrap, so a table-driven
+ * S-box would leak key-dependent cache lines to any local observer
+ * with a cycle counter.
+ *
+ * GAP: no AES-NI path — the kernel builds with -mno-sse and has no
+ * kernel-mode SIMD save/restore section to borrow XMM state in; revisit
+ * when that facility exists (it would give both speed and constant time).
  */
 
 namespace duetos::crypto
@@ -22,7 +25,9 @@ namespace duetos::crypto
 namespace
 {
 
-// FIPS 197 Figure 7 — forward S-box.
+// FIPS 197 Figure 7 — forward S-box. Reference only: AesSelfTest checks
+// the constant-time circuit against it for all 256 inputs. The cipher
+// itself never indexes it with secret data.
 const u8 kSBox[256] = {
     0x63, 0x7C, 0x77, 0x7B, 0xF2, 0x6B, 0x6F, 0xC5, 0x30, 0x01, 0x67, 0x2B, 0xFE, 0xD7, 0xAB, 0x76, 0xCA, 0x82, 0xC9,
     0x7D, 0xFA, 0x59, 0x47, 0xF0, 0xAD, 0xD4, 0xA2, 0xAF, 0x9C, 0xA4, 0x72, 0xC0, 0xB7, 0xFD, 0x93, 0x26, 0x36, 0x3F,
@@ -38,23 +43,6 @@ const u8 kSBox[256] = {
     0x3E, 0xB5, 0x66, 0x48, 0x03, 0xF6, 0x0E, 0x61, 0x35, 0x57, 0xB9, 0x86, 0xC1, 0x1D, 0x9E, 0xE1, 0xF8, 0x98, 0x11,
     0x69, 0xD9, 0x8E, 0x94, 0x9B, 0x1E, 0x87, 0xE9, 0xCE, 0x55, 0x28, 0xDF, 0x8C, 0xA1, 0x89, 0x0D, 0xBF, 0xE6, 0x42,
     0x68, 0x41, 0x99, 0x2D, 0x0F, 0xB0, 0x54, 0xBB, 0x16};
-
-// FIPS 197 Figure 14 — inverse S-box.
-const u8 kInvSBox[256] = {
-    0x52, 0x09, 0x6A, 0xD5, 0x30, 0x36, 0xA5, 0x38, 0xBF, 0x40, 0xA3, 0x9E, 0x81, 0xF3, 0xD7, 0xFB, 0x7C, 0xE3, 0x39,
-    0x82, 0x9B, 0x2F, 0xFF, 0x87, 0x34, 0x8E, 0x43, 0x44, 0xC4, 0xDE, 0xE9, 0xCB, 0x54, 0x7B, 0x94, 0x32, 0xA6, 0xC2,
-    0x23, 0x3D, 0xEE, 0x4C, 0x95, 0x0B, 0x42, 0xFA, 0xC3, 0x4E, 0x08, 0x2E, 0xA1, 0x66, 0x28, 0xD9, 0x24, 0xB2, 0x76,
-    0x5B, 0xA2, 0x49, 0x6D, 0x8B, 0xD1, 0x25, 0x72, 0xF8, 0xF6, 0x64, 0x86, 0x68, 0x98, 0x16, 0xD4, 0xA4, 0x5C, 0xCC,
-    0x5D, 0x65, 0xB6, 0x92, 0x6C, 0x70, 0x48, 0x50, 0xFD, 0xED, 0xB9, 0xDA, 0x5E, 0x15, 0x46, 0x57, 0xA7, 0x8D, 0x9D,
-    0x84, 0x90, 0xD8, 0xAB, 0x00, 0x8C, 0xBC, 0xD3, 0x0A, 0xF7, 0xE4, 0x58, 0x05, 0xB8, 0xB3, 0x45, 0x06, 0xD0, 0x2C,
-    0x1E, 0x8F, 0xCA, 0x3F, 0x0F, 0x02, 0xC1, 0xAF, 0xBD, 0x03, 0x01, 0x13, 0x8A, 0x6B, 0x3A, 0x91, 0x11, 0x41, 0x4F,
-    0x67, 0xDC, 0xEA, 0x97, 0xF2, 0xCF, 0xCE, 0xF0, 0xB4, 0xE6, 0x73, 0x96, 0xAC, 0x74, 0x22, 0xE7, 0xAD, 0x35, 0x85,
-    0xE2, 0xF9, 0x37, 0xE8, 0x1C, 0x75, 0xDF, 0x6E, 0x47, 0xF1, 0x1A, 0x71, 0x1D, 0x29, 0xC5, 0x89, 0x6F, 0xB7, 0x62,
-    0x0E, 0xAA, 0x18, 0xBE, 0x1B, 0xFC, 0x56, 0x3E, 0x4B, 0xC6, 0xD2, 0x79, 0x20, 0x9A, 0xDB, 0xC0, 0xFE, 0x78, 0xCD,
-    0x5A, 0xF4, 0x1F, 0xDD, 0xA8, 0x33, 0x88, 0x07, 0xC7, 0x31, 0xB1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xEC, 0x5F, 0x60,
-    0x51, 0x7F, 0xA9, 0x19, 0xB5, 0x4A, 0x0D, 0x2D, 0xE5, 0x7A, 0x9F, 0x93, 0xC9, 0x9C, 0xEF, 0xA0, 0xE0, 0x3B, 0x4D,
-    0xAE, 0x2A, 0xF5, 0xB0, 0xC8, 0xEB, 0xBB, 0x3C, 0x83, 0x53, 0x99, 0x61, 0x17, 0x2B, 0x04, 0x7E, 0xBA, 0x77, 0xD6,
-    0x26, 0xE1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0C, 0x7D};
 
 // Round constants (Rcon[i] = x^(i-1) in GF(2^8) for i ≥ 1).
 // AES-128 uses indices 1..10; AES-256 uses 1..7 (one Rcon use per
@@ -92,6 +80,197 @@ u8 GMulE(u8 b)
     return static_cast<u8>(XTime(XTime(XTime(b))) ^ XTime(XTime(b)) ^ XTime(b));
 }
 
+// Constant-time S-box (S5). The S-box is computed, never looked up: the
+// bytes are transposed into eight bit planes (plane b holds bit b of every
+// input byte, one byte per lane) and run through the Boyar-Peralta
+// 113-gate circuit for GF(2^8) inversion + the AES affine map (the same
+// circuit BearSSL's aes_ct uses). Every input byte costs the same fixed
+// sequence of AND/XOR/NOT on registers, with no secret-indexed memory
+// access, so the cache-line timing channel of a 256-byte table is gone.
+// Up to 16 bytes go through one evaluation (a whole AES state, or the
+// four bytes of a key-schedule SubWord).
+void SubBytesConstTime(u8* bytes, u32 count)
+{
+    u32 q[8] = {};
+    ScopeWipe wipe_q{q, sizeof(q)};
+    for (u32 i = 0; i < count; ++i)
+        for (u32 b = 0; b < 8; ++b)
+            q[b] |= ((static_cast<u32>(bytes[i]) >> b) & 1u) << i;
+
+    // x0 is the most significant bit plane.
+    const u32 x0 = q[7];
+    const u32 x1 = q[6];
+    const u32 x2 = q[5];
+    const u32 x3 = q[4];
+    const u32 x4 = q[3];
+    const u32 x5 = q[2];
+    const u32 x6 = q[1];
+    const u32 x7 = q[0];
+
+    // Top linear transformation.
+    const u32 y14 = x3 ^ x5;
+    const u32 y13 = x0 ^ x6;
+    const u32 y9 = x0 ^ x3;
+    const u32 y8 = x0 ^ x5;
+    const u32 t0 = x1 ^ x2;
+    const u32 y1 = t0 ^ x7;
+    const u32 y4 = y1 ^ x3;
+    const u32 y12 = y13 ^ y14;
+    const u32 y2 = y1 ^ x0;
+    const u32 y5 = y1 ^ x6;
+    const u32 y3 = y5 ^ y8;
+    const u32 t1 = x4 ^ y12;
+    const u32 y15 = t1 ^ x5;
+    const u32 y20 = t1 ^ x1;
+    const u32 y6 = y15 ^ x7;
+    const u32 y10 = y15 ^ t0;
+    const u32 y11 = y20 ^ y9;
+    const u32 y7 = x7 ^ y11;
+    const u32 y17 = y10 ^ y11;
+    const u32 y19 = y10 ^ y8;
+    const u32 y16 = t0 ^ y11;
+    const u32 y21 = y13 ^ y16;
+    const u32 y18 = x0 ^ y16;
+
+    // Non-linear section.
+    const u32 t2 = y12 & y15;
+    const u32 t3 = y3 & y6;
+    const u32 t4 = t3 ^ t2;
+    const u32 t5 = y4 & x7;
+    const u32 t6 = t5 ^ t2;
+    const u32 t7 = y13 & y16;
+    const u32 t8 = y5 & y1;
+    const u32 t9 = t8 ^ t7;
+    const u32 t10 = y2 & y7;
+    const u32 t11 = t10 ^ t7;
+    const u32 t12 = y9 & y11;
+    const u32 t13 = y14 & y17;
+    const u32 t14 = t13 ^ t12;
+    const u32 t15 = y8 & y10;
+    const u32 t16 = t15 ^ t12;
+    const u32 t17 = t4 ^ t14;
+    const u32 t18 = t6 ^ t16;
+    const u32 t19 = t9 ^ t14;
+    const u32 t20 = t11 ^ t16;
+    const u32 t21 = t17 ^ y20;
+    const u32 t22 = t18 ^ y19;
+    const u32 t23 = t19 ^ y21;
+    const u32 t24 = t20 ^ y18;
+
+    const u32 t25 = t21 ^ t22;
+    const u32 t26 = t21 & t23;
+    const u32 t27 = t24 ^ t26;
+    const u32 t28 = t25 & t27;
+    const u32 t29 = t28 ^ t22;
+    const u32 t30 = t23 ^ t24;
+    const u32 t31 = t22 ^ t26;
+    const u32 t32 = t31 & t30;
+    const u32 t33 = t32 ^ t24;
+    const u32 t34 = t23 ^ t33;
+    const u32 t35 = t27 ^ t33;
+    const u32 t36 = t24 & t35;
+    const u32 t37 = t36 ^ t34;
+    const u32 t38 = t27 ^ t36;
+    const u32 t39 = t29 & t38;
+    const u32 t40 = t25 ^ t39;
+
+    const u32 t41 = t40 ^ t37;
+    const u32 t42 = t29 ^ t33;
+    const u32 t43 = t29 ^ t40;
+    const u32 t44 = t33 ^ t37;
+    const u32 t45 = t42 ^ t41;
+    const u32 z0 = t44 & y15;
+    const u32 z1 = t37 & y6;
+    const u32 z2 = t33 & x7;
+    const u32 z3 = t43 & y16;
+    const u32 z4 = t40 & y1;
+    const u32 z5 = t29 & y7;
+    const u32 z6 = t42 & y11;
+    const u32 z7 = t45 & y17;
+    const u32 z8 = t41 & y10;
+    const u32 z9 = t44 & y12;
+    const u32 z10 = t37 & y3;
+    const u32 z11 = t33 & y4;
+    const u32 z12 = t43 & y13;
+    const u32 z13 = t40 & y5;
+    const u32 z14 = t29 & y2;
+    const u32 z15 = t42 & y9;
+    const u32 z16 = t45 & y14;
+    const u32 z17 = t41 & y8;
+
+    // Bottom linear transformation.
+    const u32 t46 = z15 ^ z16;
+    const u32 t47 = z10 ^ z11;
+    const u32 t48 = z5 ^ z13;
+    const u32 t49 = z9 ^ z10;
+    const u32 t50 = z2 ^ z12;
+    const u32 t51 = z2 ^ z5;
+    const u32 t52 = z7 ^ z8;
+    const u32 t53 = z0 ^ z3;
+    const u32 t54 = z6 ^ z7;
+    const u32 t55 = z16 ^ z17;
+    const u32 t56 = z12 ^ t48;
+    const u32 t57 = t50 ^ t53;
+    const u32 t58 = z4 ^ t46;
+    const u32 t59 = z3 ^ t54;
+    const u32 t60 = t46 ^ t57;
+    const u32 t61 = z14 ^ t57;
+    const u32 t62 = t52 ^ t58;
+    const u32 t63 = t49 ^ t58;
+    const u32 t64 = z4 ^ t59;
+    const u32 t65 = t61 ^ t62;
+    const u32 t66 = z1 ^ t63;
+    const u32 s0 = t59 ^ t63;
+    const u32 s6 = t56 ^ ~t62;
+    const u32 s7 = t48 ^ ~t60;
+    const u32 t67 = t64 ^ t65;
+    const u32 s3 = t53 ^ t66;
+    const u32 s4 = t51 ^ t66;
+    const u32 s5 = t47 ^ t65;
+    const u32 s1 = t64 ^ ~s3;
+    const u32 s2 = t55 ^ ~t67;
+
+    q[7] = s0;
+    q[6] = s1;
+    q[5] = s2;
+    q[4] = s3;
+    q[3] = s4;
+    q[2] = s5;
+    q[1] = s6;
+    q[0] = s7;
+    for (u32 i = 0; i < count; ++i)
+    {
+        u32 out = 0;
+        for (u32 b = 0; b < 8; ++b)
+            out |= ((q[b] >> i) & 1u) << b;
+        bytes[i] = static_cast<u8>(out);
+    }
+}
+
+u8 RotL8(u8 b, u32 n)
+{
+    return static_cast<u8>((static_cast<u32>(b) << n) | (static_cast<u32>(b) >> (8u - n)));
+}
+
+// Inverse of the AES affine map A (FIPS 197 §5.3.2):
+// A^-1(b) = (b <<< 1) ^ (b <<< 3) ^ (b <<< 6) ^ 0x05.
+u8 InvAffine(u8 b)
+{
+    return static_cast<u8>(RotL8(b, 1) ^ RotL8(b, 3) ^ RotL8(b, 6) ^ 0x05u);
+}
+
+// S(y) = A(y^-1), so y^-1 = A^-1(S(y)) and InvS(x) = (A^-1(x))^-1 =
+// A^-1(S(A^-1(x))). Reuses the constant-time forward circuit; the affine
+// steps are fixed rotations and XORs.
+void InvSubBytesConstTime(u8* bytes, u32 count)
+{
+    for (u32 i = 0; i < count; ++i)
+        bytes[i] = InvAffine(bytes[i]);
+    SubBytesConstTime(bytes, count);
+    for (u32 i = 0; i < count; ++i)
+        bytes[i] = InvAffine(bytes[i]);
+}
+
 void AddRoundKey(u8 state[16], const u8 round_key[16])
 {
     for (u32 i = 0; i < 16; ++i)
@@ -100,14 +279,12 @@ void AddRoundKey(u8 state[16], const u8 round_key[16])
 
 void SubBytes(u8 state[16])
 {
-    for (u32 i = 0; i < 16; ++i)
-        state[i] = kSBox[state[i]];
+    SubBytesConstTime(state, 16);
 }
 
 void InvSubBytes(u8 state[16])
 {
-    for (u32 i = 0; i < 16; ++i)
-        state[i] = kInvSBox[state[i]];
+    InvSubBytesConstTime(state, 16);
 }
 
 // AES state layout: state[r + 4*c] (column-major). ShiftRows
@@ -213,20 +390,26 @@ void AesKeyExpand(AesCtx& ctx, const u8* key, u32 key_bytes, u32 num_rounds)
 
         if (i % nk == 0)
         {
-            // RotWord + SubWord + Rcon.
-            const u8 r0 = t0;
-            t0 = static_cast<u8>(kSBox[t1] ^ kRcon[i / nk]);
-            t1 = kSBox[t2];
-            t2 = kSBox[t3];
-            t3 = kSBox[r0];
+            // RotWord + SubWord + Rcon. The key bytes go through the same
+            // constant-time S-box circuit as the cipher rounds.
+            u8 word[4] = {t1, t2, t3, t0};
+            ScopeWipe wipe_word{word, sizeof(word)};
+            SubBytesConstTime(word, 4);
+            t0 = static_cast<u8>(word[0] ^ kRcon[i / nk]);
+            t1 = word[1];
+            t2 = word[2];
+            t3 = word[3];
         }
         else if (nk > 6 && (i % nk) == 4)
         {
             // SubWord only (AES-256 path, fires every 8 words at i%8==4).
-            t0 = kSBox[t0];
-            t1 = kSBox[t1];
-            t2 = kSBox[t2];
-            t3 = kSBox[t3];
+            u8 word[4] = {t0, t1, t2, t3};
+            ScopeWipe wipe_word{word, sizeof(word)};
+            SubBytesConstTime(word, 4);
+            t0 = word[0];
+            t1 = word[1];
+            t2 = word[2];
+            t3 = word[3];
         }
 
         rk[i * 4 + 0] = static_cast<u8>(rk[(i - nk) * 4 + 0] ^ t0);
@@ -306,6 +489,31 @@ void AesDecryptBlock(const AesCtx& ctx, const u8 in[kAesBlockBytes], u8 out[kAes
 
 void AesSelfTest()
 {
+    // The constant-time S-box circuit against the FIPS 197 table for all
+    // 256 inputs, at the 16-lane width SubBytes uses and at the 4-lane
+    // width the key schedule uses, plus InvS(S(x)) == x for every x.
+    for (u32 base = 0; base < 256; base += 16)
+    {
+        u8 block[16];
+        for (u32 i = 0; i < 16; ++i)
+            block[i] = static_cast<u8>(base + i);
+        SubBytesConstTime(block, 16);
+        for (u32 i = 0; i < 16; ++i)
+            KASSERT(block[i] == kSBox[base + i], "crypto/aes", "constant-time S-box differs from FIPS 197 table");
+        InvSubBytesConstTime(block, 16);
+        for (u32 i = 0; i < 16; ++i)
+            KASSERT(block[i] == static_cast<u8>(base + i), "crypto/aes", "constant-time inverse S-box round trip");
+        for (u32 quarter = 0; quarter < 16; quarter += 4)
+        {
+            u8 word[4];
+            for (u32 i = 0; i < 4; ++i)
+                word[i] = static_cast<u8>(base + quarter + i);
+            SubBytesConstTime(word, 4);
+            for (u32 i = 0; i < 4; ++i)
+                KASSERT(word[i] == kSBox[base + quarter + i], "crypto/aes", "constant-time SubWord differs");
+        }
+    }
+
     // FIPS 197 Appendix B — AES-128 worked example.
     //   Plaintext: 32 43 F6 A8 88 5A 30 8D 31 31 98 A2 E0 37 07 34
     //   Key:       2B 7E 15 16 28 AE D2 A6 AB F7 15 88 09 CF 4F 3C

@@ -3,7 +3,7 @@
 //     u64 wraparound guard, WatchRefresh unlocked ReadMem (asserting zero held
 //     spinlocks inside AddressSpaceReadUserMemory), INT64_MIN formatting
 //     without signed overflow UB, and thread-safe WatchSnapshot/WatchCount.
-//   - Fix #3/#8 (desktop_icons.cpp): AuthIsAdmin() RBAC gate on the Inspect
+//   - Fix #3/#8 (desktop_icons.cpp): AuthLocalConsoleIsAdmin() RBAC gate on the Inspect
 //     (Debugger) desktop launcher + Aurora Light/Dark adaptive hover & labels.
 //   - Fix #4 (dnd.cpp): WindowTopmostAt Z-order & occlusion enforcement,
 //     deferred DndDrainResolved() outside CompositorLock, invalid-kind guard,
@@ -150,7 +150,8 @@ extern "C" const u64 g_duetos_symtab_count = 1;
     std::abort();
 }
 
-bool AuthIsAdmin()
+// The desktop admin gate (a Local admin session); g_is_admin plays that.
+bool AuthLocalConsoleIsAdmin()
 {
     return g_is_admin;
 }

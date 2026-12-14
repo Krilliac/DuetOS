@@ -4,6 +4,7 @@
 #include "debug/probes.h"
 #include "security/privilege/audit.h"
 #include "web/js/object.h" // EnvNew
+#include "web/priv_origin_policy.h"
 
 namespace duetos::web::priv
 {
@@ -67,6 +68,11 @@ alignas(16) unsigned char g_arena_buf[96 * 1024];
 
 void PrivBindingSelfTest()
 {
+    // The signed privileged-origin policy (DP-22) gates which origin may ever
+    // reach this binding; its self-test rides on this boot hook. Independent
+    // PASS/FAIL line.
+    PrivOriginPolicySelfTest();
+
     auto fail = [](duetos::u32 c)
     {
         arch::SerialWrite("[priv-binding-selftest] FAIL check=");

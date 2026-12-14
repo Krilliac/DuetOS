@@ -399,7 +399,8 @@ void FormatPayload(char* dst, u64 cap, u64* len_out)
         Append(dst, &pos, cap, "\ncalc.memset=1\n");
     }
 
-    // ImageView last-loaded filename — empty string means "no
+    // ImageView last-loaded image (a root name, or the volume path of an
+    // image opened from a subdirectory) -- empty string means "no
     // selection on the most recent boot", which the Apply path
     // ignores (no point selecting "" through SelectByName).
     const char* iv_name = apps::imageview::ImageViewCurrentName();
@@ -575,7 +576,11 @@ bool ApplyOne(const char* key, const char* val)
     }
     if (StrEqual(key, "imageview.last"))
     {
-        if (SessionImageNameValid(val))
+        // A root image is saved as its bare name, one opened from a
+        // subdirectory as its full volume path; ImageViewSelectByName
+        // resolves the path itself, so the restore reopens that file and
+        // not a same-named root file.
+        if (SessionImageNameValid(val) || SessionImagePathValid(val))
         {
             apps::imageview::ImageViewSelectByName(val);
         }

@@ -347,18 +347,6 @@ void ReleaseJitPages(::duetos::core::Process* proc, u32 count)
     }
 }
 
-// Derive the Win32 protection constant a page's live PTE flags
-// correspond to, for VirtualProtect's lpflOldProtect out-param on
-// pages the vmap region tracker knows nothing about. Only the
-// non-executable shapes can occur: Win32ProtToPageFlags refuses every
-// PAGE_EXECUTE_* request, so no page we protect ever carries X.
-u32 PageFlagsToWin32Prot(u64 pte)
-{
-    if ((pte & mm::kPagePresent) == 0)
-        return kPageNoAccess;
-    return ((pte & mm::kPageWritable) != 0) ? kPageReadWrite : kPageReadOnly;
-}
-
 // VirtualProtect on pages outside any VirtualAlloc region — the loaded
 // image, the thread stack, a preloaded DLL. Windows allows this on any
 // committed page in the process; we only ever tracked VirtualAlloc
@@ -424,7 +412,7 @@ bool ProtectMappedRange(::duetos::core::Process* proc, u64 base_va, u64 size_byt
 
     if (user_old_prot != 0)
     {
-        u32 old = PageFlagsToWin32Prot(::duetos::mm::AddressSpaceProbePteRaw(proc->as, first));
+        u32 old = Win32ProtFromUserPte(::duetos::mm::AddressSpaceProbePteRaw(proc->as, first));
         if (!::duetos::mm::CopyToUser(reinterpret_cast<void*>(user_old_prot), &old, sizeof(old)))
             return false;
     }
@@ -1045,44 +1033,47 @@ void DoVirtualAlloc(arch::TrapFrame* frame)
     frame->rax = r.base_va;
 }
 
-void DoVirtualFree(arch::TrapFrame* frame)
+u32 Win32ProtFromUserPte(u64 pte)
+{
+    if ((pte & mm::kPagePresent) == 0)
+        return kPageNoAccess;
+    const bool writable = (pte & mm::kPageWritable) != 0;
+    // Image code pages (and a JIT page currently flipped to X) are
+    // present without NX. W^X keeps writable+executable from ever being
+    // mapped, but report it faithfully if it were.
+    if ((pte & mm::kPageNoExecute) == 0)
+        return writable ? kPageExecuteReadWrite : kPageExecuteRead;
+    return writable ? kPageReadWrite : kPageReadOnly;
+}
+
+bool Win32VmapRangeOverlapsTracked(const ::duetos::core::Process* proc, u64 lo, u64 hi)
 {
     using ::duetos::core::Process;
-    Process* proc = ::duetos::core::CurrentProcess();
-    if (proc == nullptr)
+    if (proc == nullptr || hi <= lo)
+        return false;
+    for (u64 i = 0; i < Process::kWin32VmapRegionCap; ++i)
     {
-        frame->rax = 0;
-        return;
+        const auto& r = proc->vmap_regions[i];
+        if (!r.in_use)
+            continue;
+        const u64 r_end = r.base_va + static_cast<u64>(r.pages) * mm::kPageSize;
+        if (lo < r_end && r.base_va < hi)
+            return true;
     }
-    const u64 base_va = frame->rdi;
-    const u64 size_bytes = frame->rsi;
-    const u64 free_type = frame->rdx;
+    return false;
+}
 
-    if (base_va == 0)
-    {
-        frame->rax = 0;
-        return;
-    }
-
+Win32VmapTrackedResult Win32VmapFreeTracked(::duetos::core::Process* proc, u64 base_va, u64 size_bytes, u64 free_type)
+{
+    using ::duetos::core::Process;
     const bool release = (free_type & kMemRelease) != 0;
     const bool decommit = (free_type & kMemDecommit) != 0;
-    if (release == decommit) // both or neither — illegal mix
-    {
-        frame->rax = 0;
-        return;
-    }
-
-    // Serialise release/decommit against concurrent VirtualAlloc / VirtualFree
-    // / VirtualProtect on sibling threads so a VA range can never be recycled
-    // while another thread is still unmapping or mutating it.
-    core::ScopedProcessVmTransaction vm_tx(proc);
+    if (proc == nullptr || base_va == 0 || release == decommit) // both or neither — illegal mix
+        return Win32VmapTrackedResult::Failed;
 
     const u64 idx = FindRegionContaining(proc, base_va);
     if (idx == Process::kWin32VmapRegionCap)
-    {
-        frame->rax = 0;
-        return;
-    }
+        return Win32VmapTrackedResult::NotTracked;
     auto& r = proc->vmap_regions[idx];
 
     if (release)
@@ -1091,8 +1082,7 @@ void DoVirtualFree(arch::TrapFrame* frame)
         // base_va == region.base_va.
         if (size_bytes != 0 || base_va != r.base_va)
         {
-            frame->rax = 0;
-            return;
+            return Win32VmapTrackedResult::Failed;
         }
         const u64 released_va = r.base_va;
         const u64 released_pages = r.pages;
@@ -1123,8 +1113,7 @@ void DoVirtualFree(arch::TrapFrame* frame)
         // mapped (e.g. pinned by an active AddressSpaceWriteLease).
         if (!all_unmapped)
         {
-            frame->rax = 0;
-            return;
+            return Win32VmapTrackedResult::Failed;
         }
         r.in_use = false;
         r.is_jit = false;
@@ -1136,8 +1125,7 @@ void DoVirtualFree(arch::TrapFrame* frame)
         r.committed_lo_page = 0;
         r.committed_hi_page = 0;
         core::VmapFreePages(proc, released_va, released_pages);
-        frame->rax = 1;
-        return;
+        return Win32VmapTrackedResult::Ok;
     }
 
     // Reject size_bytes near 2^64 before +kPageSize-1 wraparound and check
@@ -1148,21 +1136,18 @@ void DoVirtualFree(arch::TrapFrame* frame)
     {
         if (!TryCeilPagesForVmap(size_bytes, pages))
         {
-            frame->rax = 0;
-            return;
+            return Win32VmapTrackedResult::Failed;
         }
         const u64 offset_in_page = base_va & (mm::kPageSize - 1);
         if (offset_in_page != 0 &&
             (size_bytes > (~u64(0) - offset_in_page) || !TryCeilPagesForVmap(size_bytes + offset_in_page, pages)))
         {
-            frame->rax = 0;
-            return;
+            return Win32VmapTrackedResult::Failed;
         }
     }
     if (pages == 0 || pages > r.pages || first_page > (r.pages - pages))
     {
-        frame->rax = 0;
-        return;
+        return Win32VmapTrackedResult::Failed;
     }
     bool all_unmapped = false;
     if (r.pages <= Process::kWin32VmapRegionPagesMax)
@@ -1176,10 +1161,10 @@ void DoVirtualFree(arch::TrapFrame* frame)
     {
         all_unmapped = DecommitLargeRange(proc, r, static_cast<u32>(first_page), static_cast<u32>(first_page + pages));
     }
-    frame->rax = all_unmapped ? 1 : 0;
+    return all_unmapped ? Win32VmapTrackedResult::Ok : Win32VmapTrackedResult::Failed;
 }
 
-void DoVirtualProtect(arch::TrapFrame* frame)
+void DoVirtualFree(arch::TrapFrame* frame)
 {
     using ::duetos::core::Process;
     Process* proc = ::duetos::core::CurrentProcess();
@@ -1188,36 +1173,40 @@ void DoVirtualProtect(arch::TrapFrame* frame)
         frame->rax = 0;
         return;
     }
-    const u64 base_va = frame->rdi;
-    const u64 size_bytes = frame->rsi;
-    const u64 new_prot = frame->rdx;
-    const u64 user_old_prot = frame->r10;
-
-    if (base_va == 0 || size_bytes == 0)
-    {
-        frame->rax = 0;
-        return;
-    }
+    // Serialise release/decommit against concurrent VirtualAlloc / VirtualFree
+    // / VirtualProtect on sibling threads so a VA range can never be recycled
+    // while another thread is still unmapping or mutating it.
     core::ScopedProcessVmTransaction vm_tx(proc);
+    frame->rax = Win32VmapFreeTracked(proc, frame->rdi, frame->rsi, frame->rdx) == Win32VmapTrackedResult::Ok ? 1 : 0;
+}
+
+Win32VmapTrackedResult Win32VmapProtectTracked(const ::duetos::core::Process* caller, ::duetos::core::Process* proc,
+                                               u64 base_va, u64 size_bytes, u64 new_prot, u64 user_old_prot)
+{
+    using ::duetos::core::Process;
+    if (caller == nullptr || proc == nullptr || base_va == 0 || size_bytes == 0)
+        return Win32VmapTrackedResult::Failed;
     const u64 idx = FindRegionContaining(proc, base_va);
     if (idx == Process::kWin32VmapRegionCap)
-    {
-        // Not a VirtualAlloc region — the loaded image, the thread
-        // stack or a preloaded DLL. Protect it through the process
-        // address space directly; see ProtectMappedRange for why
-        // failing here broke every MSVC CRT's startup.
-        frame->rax = ProtectMappedRange(proc, base_va, size_bytes, new_prot, user_old_prot) ? 1 : 0;
-        return;
-    }
+        return Win32VmapTrackedResult::NotTracked;
     auto& r = proc->vmap_regions[idx];
 
+    // Re-protecting another process's JIT region needs the caller's own JIT
+    // authority, not just kCapDebug: the target's jit=1 + kCapJitCode say what
+    // the TARGET may do to itself, and must not let a debugger that lacks
+    // kCapJitCode mint (or revoke) RX in it. A JIT region's pages carry
+    // kPageUserJit, which only the JIT path may flip, so the whole call is
+    // refused rather than falling back to the plain NX path.
+    if (r.is_jit && caller != proc && !::duetos::core::ProcessHasCap(caller, ::duetos::core::kCapJitCode))
+    {
+        return Win32VmapTrackedResult::Failed;
+    }
     const bool jit_allowed = ProcessAllowsJitWx(proc);
     const bool req_exec = IsWin32ExecProt(new_prot);
     const bool use_jit = r.is_jit && jit_allowed;
     if (req_exec && !use_jit)
     {
-        frame->rax = 0;
-        return;
+        return Win32VmapTrackedResult::Failed;
     }
 
     u64 new_flags = 0;
@@ -1228,8 +1217,7 @@ void DoVirtualProtect(arch::TrapFrame* frame)
                              : Win32ProtToPageFlags(new_prot, new_flags, is_guard);
     if (!prot_ok)
     {
-        frame->rax = 0;
-        return;
+        return Win32VmapTrackedResult::Failed;
     }
 
     // Reject size_bytes near 2^64 before +kPageSize-1 wraparound and check
@@ -1237,26 +1225,22 @@ void DoVirtualProtect(arch::TrapFrame* frame)
     u64 pages = 0;
     if (!TryCeilPagesForVmap(size_bytes, pages))
     {
-        frame->rax = 0;
-        return;
+        return Win32VmapTrackedResult::Failed;
     }
     const u64 offset_in_page = base_va & (mm::kPageSize - 1);
     if (offset_in_page != 0 &&
         (size_bytes > (~u64(0) - offset_in_page) || !TryCeilPagesForVmap(size_bytes + offset_in_page, pages)))
     {
-        frame->rax = 0;
-        return;
+        return Win32VmapTrackedResult::Failed;
     }
     const u64 first_page = (base_va - r.base_va) / mm::kPageSize;
     if (pages > r.pages || first_page > (r.pages - pages))
     {
-        frame->rax = 0;
-        return;
+        return Win32VmapTrackedResult::Failed;
     }
     if (r.pages > Process::kWin32VmapRegionPagesMax && (is_guard || pages > Process::kWin32VmapLargeCommitPagesMax))
     {
-        frame->rax = 0;
-        return;
+        return Win32VmapTrackedResult::Failed;
     }
 
     const u64 base_new_prot = new_prot & ~kPageGuard;
@@ -1276,11 +1260,14 @@ void DoVirtualProtect(arch::TrapFrame* frame)
         }
         if (!TryReserveJitPages(proc, jit_retag_reserved))
         {
-            frame->rax = 0;
-            return;
+            return Win32VmapTrackedResult::Failed;
         }
     }
 
+    // GAP: the tracker keeps one protection per region, so after a
+    // sub-range protect OldProtect for a page outside that sub-range is the
+    // last protection set anywhere in the region — revisit with per-page
+    // protection bookkeeping.
     const u32 prev_prot = r.protection;
     if (user_old_prot != 0)
     {
@@ -1288,8 +1275,7 @@ void DoVirtualProtect(arch::TrapFrame* frame)
         if (!::duetos::mm::CopyToUser(reinterpret_cast<void*>(user_old_prot), &v, sizeof(v)))
         {
             ReleaseJitPages(proc, jit_retag_reserved);
-            frame->rax = 0;
-            return;
+            return Win32VmapTrackedResult::OutFault;
         }
     }
 
@@ -1301,6 +1287,9 @@ void DoVirtualProtect(arch::TrapFrame* frame)
             for (u32 i = 0; i < pages; ++i)
             {
                 const u32 page_idx = static_cast<u32>(first_page) + i;
+                // GAP: Windows fails VirtualProtect / NtProtectVirtualMemory
+                // on reserved-only pages; here they are skipped and the call
+                // succeeds — revisit if a caller depends on that failure.
                 if ((r.committed_bits & (1u << page_idx)) == 0)
                     continue; // not committed — protection is a future-on-commit hint
                 const u64 va = r.base_va + page_idx * mm::kPageSize;
@@ -1331,7 +1320,41 @@ void DoVirtualProtect(arch::TrapFrame* frame)
             r.protection = static_cast<u32>(new_prot);
         }
     }
-    frame->rax = 1;
+    return Win32VmapTrackedResult::Ok;
+}
+
+void DoVirtualProtect(arch::TrapFrame* frame)
+{
+    using ::duetos::core::Process;
+    Process* proc = ::duetos::core::CurrentProcess();
+    if (proc == nullptr)
+    {
+        frame->rax = 0;
+        return;
+    }
+    const u64 base_va = frame->rdi;
+    const u64 size_bytes = frame->rsi;
+    const u64 new_prot = frame->rdx;
+    const u64 user_old_prot = frame->r10;
+
+    if (base_va == 0 || size_bytes == 0)
+    {
+        frame->rax = 0;
+        return;
+    }
+    core::ScopedProcessVmTransaction vm_tx(proc);
+    const Win32VmapTrackedResult tracked =
+        Win32VmapProtectTracked(proc, proc, base_va, size_bytes, new_prot, user_old_prot);
+    if (tracked == Win32VmapTrackedResult::NotTracked)
+    {
+        // Not a VirtualAlloc region — the loaded image, the thread
+        // stack or a preloaded DLL. Protect it through the process
+        // address space directly; see ProtectMappedRange for why
+        // failing here broke every MSVC CRT's startup.
+        frame->rax = ProtectMappedRange(proc, base_va, size_bytes, new_prot, user_old_prot) ? 1 : 0;
+        return;
+    }
+    frame->rax = tracked == Win32VmapTrackedResult::Ok ? 1 : 0;
 }
 
 bool Win32VmapPageGuardClear(u64 cr2)

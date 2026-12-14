@@ -1,6 +1,7 @@
 #include "crypto/sha1.h"
 
 #include "core/panic.h"
+#include "crypto/block_loop.h"
 #include "crypto/wipe.h"
 #include "util/compiler.h"
 
@@ -108,7 +109,7 @@ void Sha1Update(Sha1Ctx& ctx, const u8* data, u32 length)
             ctx.buffered_bytes = 0;
         }
     }
-    while (i + kSha1BlockBytes <= length)
+    while (HasFullBlock(i, length, kSha1BlockBytes))
     {
         Sha1ProcessBlock(ctx, data + i);
         i += kSha1BlockBytes;

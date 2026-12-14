@@ -50,7 +50,8 @@ edit could quietly invert. Four independent layers:
 
 1. **There is no raw passthrough.** `kernel/drivers/tpm/tpm.h` exposes
    typed operations (`TpmGetRandom`, `TpmPcrRead`, `TpmPcrExtend`,
-   `TpmSeal`, `TpmUnseal`) that build their own commands. There is
+   `TpmSeal`, `TpmUnseal`, `TpmNvCounterEnsure` / `Read` / `Increment`)
+   that build their own commands. There is
    deliberately no "submit these bytes to the TPM" entrypoint, because
    one would let any caller hand-marshal `TPM2_Quote` and walk around
    every other layer. This is the most important of the four.
@@ -58,7 +59,13 @@ edit could quietly invert. Four independent layers:
    `kernel/drivers/tpm/tpm_wire.h` enumerates the sealing-half opcodes;
    `TpmTisTransact` refuses anything else before a byte reaches the
    FIFO. It is an allow-list, so an opcode nobody has considered yet is
-   refused by default.
+   refused by default. Both transports (TIS and CRB) call
+   `wire::CommandBytesAllowed()`, which adds a handle check for the NV
+   commands: `NV_DefineSpace` / `NV_ReadPublic` / `NV_Read` /
+   `NV_Increment` must name an NV Index in the TCG Owner range
+   (`01 80 00 00`..`01 BF FF FF`). Opcode-only gating would let a future
+   builder point `TPM2_NV_Read` at an EK certificate (`01 C0 00 02`),
+   which is the identity half. `TPM2_NV_Certify` is a named refusal.
 3. **The refused opcodes are named.** `kCcQuote`, `kCcCertify`,
    `kCcActivateCredential`, `kCcGetTime` and the rest are written down
    as constants next to the allow-list, so a reader who greps for them
@@ -82,14 +89,15 @@ even locally.
 |---|---|---|
 | TIS/FIFO transport | REAL | Locality handshake, burst-count flow control, `tpmGo`, response read |
 | Presence detection | REAL | Distinguishes absent, present-but-unstartable, and working |
-| ACPI TPM2 table | REAL | Read for the Start Method only; FIFO (2, 6) accepted, CRB (7/8/11) and ACPI-Start (1) refused |
+| ACPI TPM2 table | REAL | Read for the Start Method (and the CRB control area); FIFO (2, 6) and CRB MMIO (7) accepted, ACPI-start CRB variants (8, 11) and anything else stand down |
 | `TPM2_Startup` | REAL | Handles the already-started-by-firmware case |
 | `TPM2_GetRandom` | REAL | Mixed into the kernel entropy pool at boot |
 | `TPM2_PCR_Read` | REAL | One PCR per call, SHA-256 bank |
 | `TPM2_PCR_Extend` | REAL | Password auth area |
 | Measured-boot tripwire | REAL | See below |
 | Seal / unseal | REAL | Big-endian marshalling + response validation (`CreatePrimary`, `Create`, `Load`, `Unseal`, `StartAuthSession`, `PolicyPCR`, `PolicyGetDigest`) in `tpm_wire.h`, software PCR policy digest builder in `tpm_seal.h`, and `TpmSeal` / `TpmUnseal` in `tpm.cpp` (`kObjUserWithAuth` cleared so password auth cannot bypass PCR policy) |
-| CRB interface | MISSING | `// GAP:` in `tpm.cpp`; revisit when a target machine reports it |
+| CRB interface | REAL | Start method 7 (AMD fTPM / Intel PTT): `TpmCrbTransactHardened` in `tpm.cpp` (locality, Ready/Idle, bounded `CTRL_START` polling with cancel) over the `tpm_crb` register model; same allow-list gate as TIS |
+| NV monotonic counters | REAL | `NV_DefineSpace` / `NV_ReadPublic` / `NV_Increment` / `NV_Read` in `tpm_nv.{h,cpp}`; kernel API `TpmNvCounterEnsure` / `TpmNvCounterRead` / `TpmNvCounterReadAnchored` (also reports whether `NV_ReadPublic` proved the counter when the value read fails) / `TpmNvCounterIncrement` in `tpm.h`. Consumed by the auth-store rollback epoch (`security/seal_boot.cpp`) and the sealed-baseline epoch (`tpm_baseline_boot.cpp`). See "NV monotonic counters" below |
 
 Registers are at the architectural window `0xFED40000`. That covers a
 discrete LPC/SPI chip and an fTPM in AMD PSP or Intel PTT identically —
@@ -163,11 +171,142 @@ baseline and no pinned boot in that harness can report `match`.
 
 The deeper limitation is that the baseline shares storage with the thing
 it measures, so someone who can edit the boot configuration can add a
-token *and* re-pin. The fix is a baseline that lives outside the
-measured set — a persistent store, ideally with the baseline sealed to
-the TPM. DuetOS has no writable persistent store yet (see
-[Persistence](Persistence.md)); when it lands, it becomes an additional
-baseline source rather than a redesign.
+token *and* re-pin. The isolated alternative is the **sealed baseline**
+(`tpm_baseline_store.h`, `tpm_baseline_boot.cpp`): `tpm.baseline=seal`
+writes `TPMBASE.DAT` (a MAC'd manifest plus a key `TpmSeal`ed to PCRs
+0-7, 10, 11) to the DuetOS system volume, and later boots
+(`tpm.baseline=require`) unseal and verify it.
+
+**Rollback anchor.** Each provisioning defines (first time) and increments
+the NV counter `nv::kNvIndexBaselineCounter` and seals the new value into
+the manifest's `policy_epoch`; every check reads the counter (read-only)
+and requires `policy_epoch >= counter`. An older `TPMBASE.DAT` restored
+together with its older OS image reproduces the old PCRs, so the TPM
+still unseals its key and the MAC still verifies; only the epoch floor
+catches it (`RollbackRejected` -> `MISMATCH`, boot integrity CHANGED).
+A counter proven to exist with no store reads as `STORE-MISSING` even
+without `require`. Proven means the value was read, or `NV_ReadPublic`
+matched our written counter template and Name and only the `NV_Read`
+after it failed (`nv::NvCounterReadAnchored`, `anchor_proven` in the
+report). An undefined counter next to a store is `MISMATCH` (no floor-0
+fallback). An unreadable counter next to a store, or a provisioning
+whose counter cannot advance (owner password set, NV full, index taken),
+is `error` and writes nothing. No store and no proven counter is
+`no-store` (verdict stays UNPINNED). The boot line shows
+`nv-epoch=<value>` or the `TpmNvError` name.
+
+Operational consequences:
+
+- **Counter existence unknown on a never-provisioned machine.** No
+  `TPMBASE.DAT` and a counter that is undefined, never incremented,
+  replaced by a foreign index (other owner software; DuetOS provisioning
+  refuses such an index, so it was never our anchor), or whose
+  `NV_ReadPublic` itself fails (a transport fault, `NvBusy` that outlasts
+  the retries, a TPM error) is `no-store`: boot integrity stays UNPINNED,
+  not CHANGED (owner decision 2026-12-13: a machine never provisioned
+  must not read as tampered). The boot line keeps the cause
+  (`nv-epoch=<TpmNvError>`) and the WARN "epoch counter foreign or
+  unverifiable and no TPMBASE.DAT" fires. Consequence: a provisioned
+  machine whose store is deleted while `NV_ReadPublic` fails is
+  `no-store` too, so provisioned machines should still boot with
+  `tpm.baseline=require`, which makes it `STORE-MISSING`. Treating
+  *unknown* existence as `no-store` is a fail-open choice the decision
+  text does not spell out; it is the lane's reading and awaits the
+  owner's confirmation.
+- **Counter proven, value unreadable.** When `NV_ReadPublic` proves our
+  written counter and the `NV_Read` that follows fails (busy past the
+  retries, transport, malformed response, auth, or a code that
+  contradicts `NV_ReadPublic`), a missing store is `STORE-MISSING`
+  (WARN "sealed baseline store MISSING: the TPM NV epoch counter exists")
+  and a present store is `error`. Proof from any retry attempt counts. A
+  transient `NvBusy` (`TPM_RC_RETRY` / `NV_RATE` / ...) is retried up to
+  5 times, 2 ticks apart, before it counts.
+- **Failure after the counter advanced.** Provisioning advances the
+  counter before it writes `TPMBASE.DAT`; if sealing the manifest or the
+  FAT32 save fails after that, the counter stays moved and the next
+  ordinary boot reports `STORE-MISSING` until the operator boots once more
+  with `tpm.baseline=seal`.
+- **Upgrading a store sealed before the anchor existed.** Such a store
+  (`policy_epoch` 1, counter undefined) is indistinguishable from a store
+  whose anchor was removed, so it reports `MISMATCH` (boot integrity
+  CHANGED) with the WARN "sealed baseline has no TPM NV anchor" on every
+  boot. Recovery: delete `TPMBASE.DAT` (system-reserved, so from outside
+  DuetOS or by an operator with access to the volume) and boot once with
+  `tpm.baseline=seal`.
+
+`// GAP:` this narrows rollback, it does not close it. An attacker who
+can restore an old image together with its `TPMBASE.DAT` can equally
+restore the old image, delete `TPMBASE.DAT` and boot once with
+`tpm.baseline=seal`, which re-provisions the old image; `require` does
+not help, since the same attacker controls the boot config. Closing it
+needs re-provisioning to demand owner authorisation. None of this has
+run against a physical TPM or swtpm yet: in particular, whether a real
+TPM's `NV_ReadPublic` on an undefined index classifies as `NotDefined`
+only changes the logged `nv-epoch=` cause when no store is present
+(both report `no-store` then), but a misclassification next to a store
+decides `MISMATCH` (anchor missing) versus `error`.
+`tests/host/test_tpm_sealed_baseline_wave26.cpp` covers the decision
+logic and, in `TestEpochRealReadPath`, the kernel's real read path
+(`ReadEpoch` + `RetryNvBusy` compiled verbatim, `NvCounterReadAnchored`)
+against a wire-level fake TPM; `tests/host/test_tpm_nv_w2t.cpp` covers
+`NvCounterReadAnchored` itself.
+
+## NV monotonic counters
+
+A TPM NV counter only ever increases; it is what lets a sealed store
+notice that an older copy of itself was put back (rollback).
+
+**Indices.** All three live in the Owner range of the TCG *Registry of
+Reserved TPM 2.0 Handles and Localities* v1.1 rev 1.00, Table 2
+(`01 80 00 00`..`01 BF FF FF`, "OS or application specific usages" per
+Table 3). The registry assigns nothing inside that range, so a value
+there can collide with other owner software; a collision is detected and
+refused, never adopted.
+
+| Index | Use |
+|---|---|
+| `0x018D0E00` (`nv::kNvIndexRollbackCounter`) | Auth-store rollback epoch. Defined at key provisioning, incremented once per sealed auth-store save (`security/seal_store.cpp`) |
+| `0x018D0E01` (`nv::kNvIndexSelfTestCounter`) | Boot self-test only, so the self-test's per-boot increment never moves the rollback epoch |
+| `0x018D0E02` (`nv::kNvIndexBaselineCounter`) | Sealed measured-boot baseline epoch. Incremented only by a `tpm.baseline=seal` provisioning (the first one also defines it and spends one increment initialising it); read on every boot check |
+
+**Attributes** (`nv::kCounterAttributes` = `0x02040014`):
+`TPM_NT_COUNTER | AUTHWRITE | AUTHREAD | NO_DA`, SHA-256 nameAlg, empty
+authValue, empty authPolicy, dataSize 8.
+
+- AUTHWRITE/AUTHREAD with an empty authValue: owner auth (assumed empty,
+  as for the storage primary) is needed once, to define the Index. An
+  owner password set later by another OS does not break increments.
+  Anyone with TPM access can increment, which is only a denial of
+  service (the store reads as rolled back and the system boots RAM-only,
+  per the owner decision). Nobody can decrement.
+- NO_DA: the authValue is empty and public, so there is nothing to
+  guess. Without it, a TPM put into dictionary-attack lockout by other
+  software would also block our increments (Part 1 §19.8).
+- Not ORDERLY: an orderly counter is advanced on a disorderly reset,
+  which would read as an epoch mismatch after every crash. Not
+  POLICY_DELETE, no lock attributes, not PLATFORMCREATE.
+
+**Adoption.** Every operation starts with `TPM2_NV_ReadPublic`. An
+existing Index is used only if its `TPMS_NV_PUBLIC` is byte-equal to the
+template (`TPMA_NV_WRITTEN` may differ) and its Name equals
+`000B || SHA-256(template)`. Anything else is `TpmNvError::IndexMismatch`
+and no further command is sent. Undefining and redefining the Index
+identically cannot roll it back. The first increment of a counter starts
+above any value a counter with the same Name ever had (Part 1 §37.2.6.3).
+The reference implementation keeps one TPM-wide maxCount that every
+deleted written counter folds into, and starts a new counter at
+maxCount + 1. A redefinition therefore shows up as a forward jump in
+value. It has the same Name, so the Name check does not catch it.
+
+**Errors** (`TpmNvError`): `NoDevice`, `InvalidIndex`, `NotDefined`,
+`IndexMismatch`, `NvSpaceExhausted`, `AuthFailed` (owner password set or
+owner hierarchy disabled), `Lockout`, `NvBusy`, `Uninitialized`,
+`Corrupt`, `Transport`, `TpmError`. The kernel wrappers log failures at
+DEBUG; the caller decides how loud to be.
+
+GAP: commands use a clear password session, like the rest of this tier,
+so a bus interposer could forge responses. Revisit with salted HMAC
+sessions bound to the Index Name.
 
 ## Testing it
 
@@ -189,12 +328,37 @@ Expected on a good boot:
 [tpm] present=yes
 [tpm-tis-selftest] PASS
 [tpm-selftest] PASS (live: rng + pcr read)
+[tpm-nv-selftest] PASS (index=0x...018d0e01 before=0x...N after=0x...N+1)
 [tpm-measure] boot-integrity=unpinned digest=<64 hex>
 ```
 
+The NV self-test runs only in builds with boot self-tests (debug by
+default), only with a TPM present, and only when the cmdline carries
+`tpm_nv_selftest=1`. Without that token it prints `[tpm-nv-selftest]
+self-test SKIP (opt-in: tpm_nv_selftest=1)` and sends no NV command. It
+is opt-in because the first run permanently defines an owner NV Index,
+and every run writes NV, on a TPM the machine may share with other OSes.
+With the token it defines the self-test Index on first boot and
+increments it once per boot:
+
+```bash
+DUETOS_TPM=1 DUETOS_TPM_STATE_DIR=<dir> DUETOS_EXTRA_CMDLINE=tpm_nv_selftest=1 tools/qemu/run.sh
+```
+
+Keeping the same state dir across boots shows persistence: the second
+boot's `before` equals the first boot's `after`. A TPM refusal that is
+about the machine rather than DuetOS (owner password set, NV full or
+busy, DA lockout, Index taken) prints `[tpm-nv-selftest] self-test SKIP
+(<reason>)` plus a WARN; any other failure prints `FAIL`, a WARN, and
+fires `kBootSelftestFail` with value `0x4E5600 | step`.
+
 Hosted tests: `tpm_wire` (marshalling and the allow-list), `tpm_seal_marshal`
 (seal/unseal wire encodings, bounds/overflow rejection, software PCR
-policy digest derivation, and permanent identity-op refusal), and
+policy digest derivation, and permanent identity-op refusal),
+`tpm_nv_w2t` (NV golden command bytes, counter Name, truncated /
+oversized / inconsistent replies, response-code classification, the
+Owner-range submission gate, and Ensure/Read/Increment against a fake
+TPM), and
 `cmdline` (token parsing and the strict hex decoder the baseline depends
 on).
 

@@ -1137,8 +1137,8 @@ Result<u32> CrbTransact(const CrbRegOps& ops, const CrbDeviceInfo& info, AcpiSta
 
     // Enforce DuetOS's mandatory TPM Sealing-Only command allow-list before
     // requesting locality or touching CRB MMIO (mirrors `tpm_tis.cpp`).
-    const u32 command_code = ReadBe32(cmd + 6u);
-    if (!wire::CommandAllowed(command_code))
+    // The gate checks the opcode and, for NV commands, the NV Index range.
+    if (!wire::CommandBytesAllowed(cmd, cmd_len))
     {
         return Err{ErrorCode::PermissionDenied};
     }

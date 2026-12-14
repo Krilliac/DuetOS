@@ -122,10 +122,33 @@ the syscall surface, not to be a complete FS.
 | Create `/tmp/<name>`   | `TmpFsTouch` — reserves a slot; succeeds idempotently on a duplicate name. |
 | Write `/tmp/<name>`    | `TmpFsWrite` — replaces the slot's content; bounded by `kTmpFsContentMax`. |
 | Append `/tmp/<name>`   | `TmpFsAppend` — appends to the slot's content; fills up to `kTmpFsContentMax`. |
-| Read `/tmp/<name>`     | `TmpFsRead` — returns the slot's bytes.                                  |
+| Read `/tmp/<name>`     | `TmpFsReadCopy` — copies the content under the lock (a consistent snapshot). `TmpFsRead` returns a pointer that a concurrent writer can change; use it for existence / length. |
 | Rename `/tmp/<src>` → `/tmp/<dst>` | `TmpFsRename` — renames a slot in place (both names validated). |
 | Delete `/tmp/<name>`   | `TmpFsUnlink` — frees the slot.                                          |
-| List `/tmp/`           | `TmpFsEnumerate` — walks the slot table; empty slots elided.             |
+| List `/tmp/`           | `TmpFsEnumerate` — snapshots the slot table under the lock, then calls back outside it; empty slots elided. |
+
+### Locking
+
+Shells on several tasks (console input tasks, drsh, scripts; each
+Dispatch chain has its own pipe file `__pipeNN__`) and the klog line
+sink (appending `/tmp/boot.log` from whatever context logged) use the
+slot table at once. One irqsave spinlock (`g_flat_lock`) guards it. It
+is a leaf lock: nothing is called while it is held, so the "slot table
+full" warning is logged after it is released. Critical sections are a
+16-slot scan plus at most a 512-byte copy. Every entry point takes it by
+try-then-acquire: when this CPU already holds it (an NMI, e.g. the NMI
+watchdog, logging into the boot.log sink mid-operation) the call fails
+instead of self-deadlocking, and that log line is not appended.
+`TmpFsUnlink` zeroes the freed slot's name and content.
+
+### Private files
+
+Names starting with `__pipe` (`kTmpFsPrivatePrefix`) are private: only
+`TmpFsWritePrivate` creates them, owned by the caller key the shell
+registers (`TmpFsSetCallerKeyFn(&ShellChainKey)`, one key per task).
+Every other key's read, list, write, append, touch, unlink and rename miss
+them, and the public API refuses to create or rename anything into the
+prefix. The shell's pipe stages use this for their handoff files.
 
 ### Why kept separate from ramfs
 
@@ -139,16 +162,85 @@ Every later writable tier (on-disk FS, network mount) plugs into
 the VFS instead of routing through tmpfs. tmpfs is not a stepping
 stone toward "ramfs with writes" — it is a permanent /tmp backend.
 
+## RamVol (the writable RAM volume, also in `tmpfs.{h,cpp}`)
+
+`RamVol*` is the nested, quota-bounded RAM filesystem behind `/run`, `/tmp`
+and friends (frames charged against a boot-time quota). Its node identity
+rules are what file mmaps and the page cache depend on:
+
+- **Node ids.** Every node gets a `u64` id at creation from a counter that
+  never repeats, under `g_ram_lock`. A rename or `RENAME_EXCHANGE` keeps
+  the id. An id -> node bucket index (`g_ram_id_index`) finds a node in one
+  bucket walk, wherever it is now, without walking the tree with IRQs off.
+- **Page-cache identity.** A RamVol file's page-cache object is keyed by
+  its node id (`fs/page_cache_identity.h`), never by its path. Fills and
+  writebacks address the node by id (`RamVolReadNode`, `RamVolWriteNode`).
+  `write(2)` and truncate notes carry the id that `RamVolWrite` or
+  `RamVolTruncate` reached under the same lock hold (`node_out`). Looking
+  the path up again after the call could already name a different file
+  (unlink + create in between). A RamVol note without an id is dropped.
+- **Unlinked while mapped (POSIX).** A Linux mmap takes a node reference
+  (`RamVolNodeAcquire`), and the page-cache context's destroy callback drops
+  it (`RamVolNodeRelease`). An unlink, or a rename that replaces the node,
+  removes the name. A referenced node stays alive as an orphan: out of the
+  tree, still in the id index, frames still charged to the quota. Unfaulted
+  or evicted pages of the mapping still read the file's data. The last
+  release frees it and retires its id. A fill that finds no node is an I/O
+  error (SIGBUS), never a zero fill.
+- **Retention.** Dirty pages a writeback could not deliver are retained,
+  up to 16 files and 2048 pages plus the files being retried
+  (`mm/page_cache.h`). A gone file's pages drop quietly at the last release
+  and are not counted in `dropped_dirty_pages`.
+
+Lock order: the page-cache mutex and `g_ram_lock` never nest. If they ever
+did, the only legal order would be the mutex, then the spinlock.
+
+Create, write and mode rules:
+
+- **Exclusive create.** `RamVolCreate` is idempotent (an existing file is
+  success). `RamVolCreateExclusive(path, &node)` is the `O_CREAT|O_EXCL` /
+  `CREATE_NEW` form: the existence check and the create are one hold of
+  `g_ram_lock`, so of two racing creators exactly one gets `Created` (with
+  the new node id, the identity a rollback must check before unlinking)
+  and the other `Exists`. `NotFound` covers a bad name or a missing /
+  non-directory parent. GAP: the Linux `open(O_CREAT|O_EXCL)` path
+  (`syscall_file.cpp`) and the Win32 `SYS_FILE_CREATE` RamVol arm
+  (`file_route.cpp`) still check, then call `RamVolCreate`, until they
+  switch to it.
+- **Failed writes roll back.** A write or grow that runs out of frames
+  part-way frees the frames it took, so the file keeps exactly its old
+  frames and quota charge (`RamEnsureFrames`). A `RamVolWrite` /
+  `RamVolAppend` that created its file and then failed removes it again:
+  a failed write never leaves an empty file behind. Host test:
+  `test_w3u_bd_fs_metadata`.
+- **Permission bits.** Every node stores `mode & 07777`: 0644 for a new
+  file, 0755 for a directory, 0777 for a symlink (`RamVolDefaultMode`).
+  `RamVolChmod` changes it (refused for a sealed node or a symlink);
+  `RamVolMode` reads it. The bits are stored only: access to RamVol is
+  gated by capabilities and namespaces, never by mode bits. Linux
+  `chmod` / `fchmod` / `fchmodat2` on RamVol store through it and publish
+  `IN_ATTRIB`. GAP: Linux `stat` still reports the fixed 0644 / 0755 for
+  RamVol until `LinuxStatCanonicalPath` / `LinuxFillStatFromSnapshot`
+  read `RamVolMode`. Other backends: FAT32 and exFAT take Linux `chmod` and
+  `chown` as a silent no-op (vfat `quiet`, `EROFS` on a read-only volume;
+  see [FAT32](FAT32.md#known-limits--gaps)); DuetFS, ext4, NTFS, the
+  embedded ramfs and the virtual `/dev`, `/proc` and cgroup objects keep no
+  mode either, so there a request for exactly the
+  mode `stat` reports succeeds and anything else is `EPERM` (chown: only
+  uid/gid 0 or -1).
+
 ## Threading & Locking Model
 
 - **ramfs**: stateless traversal over `.rodata`. Safe from IRQ.
   Snapshot writers (`Ramfs*Snapshot`) hold their respective source
   ring's lock during the format — heartbeat thread context, not
   trap context.
-- **tmpfs**: no internal synchronisation. All callers are expected
-  to be in task context with the shell's single-thread invariant
-  holding. SMP / multi-process tmpfs needs a spinlock per slot
-  table (or a single coarse one — contention is unlikely).
+- **tmpfs**: one irqsave leaf spinlock (`g_flat_lock`) guards the
+  slot table; see [Locking](#locking) above.
+- **RamVol**: one reentrant spinlock (`g_ram_lock`) covers every
+  public op; existence checks and the mutation they guard (exclusive
+  create, `RENAME_NOREPLACE` / `RENAME_EXCHANGE`, node-id I/O) are one
+  hold of it.
 
 ## Capability Surface
 

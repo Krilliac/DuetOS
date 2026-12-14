@@ -139,6 +139,14 @@ u64 AppendU64(u8* buf, u64 cap, u64 pos, u64 v)
     return pos;
 }
 
+u64 AppendCh(u8* buf, u64 cap, u64 pos, char c)
+{
+    if (pos >= cap)
+        return cap;
+    buf[pos++] = static_cast<u8>(c);
+    return pos;
+}
+
 } // namespace
 
 State Default()
@@ -308,6 +316,10 @@ State BeginInstall(const State& cur, Slot target)
     State next = cur;
     next.pending = target;
     next.tries_remaining = 3;
+    // A new install starts without an epoch (BeginInstallWithEpoch sets
+    // one); inheriting a superseded install's pending_epoch would let
+    // MarkHealthy advance installed_epoch to a value nobody staged.
+    next.pending_epoch = 0;
     // `last_healthy` stays as the previous active — if `target`
     // fails, that's the slot we roll back to.
     next.valid = (target == Slot::kA || target == Slot::kB);
@@ -357,6 +369,48 @@ State Rollback(const State& cur)
     return next;
 }
 
+State BeginBootAttempt(const State& cur, Slot running)
+{
+    const bool has_pending = (cur.pending == Slot::kA || cur.pending == Slot::kB);
+    if (!has_pending || (running != Slot::kA && running != Slot::kB))
+        return cur;
+    State next = cur;
+    if (running == cur.pending)
+    {
+        // Booting the pending image: spend one attempt before it can hang.
+        // An exhausted budget (manual pick from the GRUB menu) is left
+        // alone; MarkHealthy still promotes it if it comes up healthy.
+        if (cur.tries_remaining > 0)
+            next.tries_remaining = static_cast<u8>(cur.tries_remaining - 1u);
+        return next;
+    }
+    // Running the other slot while an install is pending: the pending
+    // image failed to come up this boot.
+    if (cur.tries_remaining <= 1)
+        return Rollback(cur);
+    next.tries_remaining = static_cast<u8>(cur.tries_remaining - 1u);
+    return next;
+}
+
+State BeginBootAttemptWithLoaderTries(const State& cur, Slot running, i32 loader_tries)
+{
+    State next = BeginBootAttempt(cur, running);
+    const bool has_pending = (cur.pending == Slot::kA || cur.pending == Slot::kB);
+    // Nothing to fold: no grubenv count, no install in flight, or the charge
+    // above already rolled it back. GRUB's count only ever lowers the
+    // record's (min), so this attempt is charged once whichever counter
+    // saw it, and pre-storage deaths GRUB counted become visible here.
+    if (loader_tries < 0 || !has_pending || next.pending != cur.pending)
+        return next;
+    if (static_cast<u32>(loader_tries) >= next.tries_remaining)
+        return next;
+    const bool running_other = (running == Slot::kA || running == Slot::kB) && running != cur.pending;
+    if (running_other && loader_tries == 0)
+        return Rollback(cur); // GRUB spent the pending budget and fell back
+    next.tries_remaining = static_cast<u8>(loader_tries);
+    return next;
+}
+
 namespace
 {
 // In-RAM current state. Default at boot; SetCurrentState replaces
@@ -366,6 +420,9 @@ namespace
 // no lock yet.
 constinit State g_current = {};
 constinit bool g_current_initialised = false;
+// Slot the bootloader booted (cmdline `slot=`); written once on the boot
+// thread, read by the heartbeat and shell threads, so accessed atomically.
+constinit u8 g_boot_running_slot = static_cast<u8>(Slot::kInvalid);
 
 void EnsureInitialised()
 {
@@ -389,11 +446,17 @@ void SetCurrentState(const State& state)
     g_current_initialised = true;
 }
 
-State MarkHealthyNow()
+Slot BootRunningSlot()
 {
-    EnsureInitialised();
-    g_current = MarkHealthy(g_current, g_current.active);
-    return g_current;
+    const u8 raw = __atomic_load_n(&g_boot_running_slot, __ATOMIC_ACQUIRE);
+    return (raw == static_cast<u8>(Slot::kA) || raw == static_cast<u8>(Slot::kB)) ? static_cast<Slot>(raw)
+                                                                                  : Slot::kInvalid;
+}
+
+void SetBootRunningSlot(Slot running)
+{
+    const Slot s = (running == Slot::kA || running == Slot::kB) ? running : Slot::kInvalid;
+    __atomic_store_n(&g_boot_running_slot, static_cast<u8>(s), __ATOMIC_RELEASE);
 }
 
 const char* SlotKernelPath(Slot s)
@@ -422,6 +485,34 @@ char EntryIndexChar(Slot s)
 
 } // namespace
 
+// Loader-side try budget. The kernel can only charge an attempt once storage
+// mounts, so a pending kernel that dies earlier (PCI, GPU, USB, storage init)
+// would never spend one; GRUB therefore counts attempts itself in
+// /boot/grub/grubenv (`duetos_tries`): the pending entry decrements it and
+// `save_env`s it BEFORE `multiboot2`, and the top level boots the pending
+// slot only while it reads 1..budget. Anything else, including no or an
+// unreadable grubenv, boots the active slot (fail safe: that boot's charge
+// re-persists the counter). Both commands name one fixed file on the device
+// grub.cfg came from, so an entry's `set root` cannot split them.
+//
+// grubenv is rewritten by GRUB, so it carries no kernel MAC: its only
+// authority is the try budget. It is consulted only to pick between the two
+// slots the record names (pending vs active) and the kernel folds it in with
+// min() (BeginBootAttemptWithLoaderTries), so a forged value can at most
+// end an install early; it can never select a slot outside the record.
+//
+// save_env constraints. GRUB manual, "Environment block": the block is only
+// writable "on a plain disk (no LVM or RAID), using a non-checksumming
+// filesystem (no ZFS), and using BIOS or EFI functions (no ATA, USB or
+// IEEE1275)". grub-core/commands/loadenv.c (GRUB 2.12, the loadenv.mod
+// error strings checked on the dev host) rewrites the file in place through
+// the disk extents it was read from and never resizes it: it refuses a
+// non-disk device ("disk device required"), overlapping extents ("malformed
+// file") and extents that do not cover the whole file ("sparse file not
+// allowed"); several disjoint extents are accepted, so a fragmented file is
+// still writable. The DuetOS ESP is plain-GPT FAT read through the
+// firmware's block I/O, and the installer always writes the block at
+// exactly kGrubEnvBytes (at most two 512 B clusters).
 u64 GrubCfgGenerateWithRoot(const State& state, const GrubRootConfig* root_cfg, u8* buf, u64 buf_cap)
 {
     if (buf == nullptr || buf_cap < 512)
@@ -472,7 +563,6 @@ u64 GrubCfgGenerateWithRoot(const State& state, const GrubRootConfig* root_cfg, 
     Slot first = state.active;
     if ((state.pending == Slot::kA || state.pending == Slot::kB) && state.tries_remaining > 0)
         first = state.pending;
-    const Slot second = Other(first);
 
     auto append_root_clause = [&](u64 p, const char* hint, const char* uuid, const char* sentinel_file) -> u64
     {
@@ -515,12 +605,48 @@ u64 GrubCfgGenerateWithRoot(const State& state, const GrubRootConfig* root_cfg, 
                     "# do not hand-edit.\n"
                     "set timeout=3\n"
                     "set default=");
-    if (pos < buf_cap)
-        buf[pos++] = static_cast<u8>(EntryIndexChar(first));
-    pos = AppendStr(buf, buf_cap, pos, "\nset fallback=\"");
-    if (pos < buf_cap)
-        buf[pos++] = static_cast<u8>(EntryIndexChar(second));
-    pos = AppendStr(buf, buf_cap, pos, " 2\"\n");
+    // With a pending install that has budget left, GRUB's own counter
+    // decides: the static default is the ACTIVE slot and only a counter of
+    // 1..budget switches to the pending one. A missing or unreadable
+    // counter (no grubenv, or a crash between the grub.cfg and grubenv
+    // writes of a persist) therefore boots the active slot, whose charge
+    // re-persists the counter; it can never loop on the pending slot.
+    //
+    // The static fallback is the legacy entry alone: the other slot never
+    // holds an image the record authorises without a try. While an install
+    // is pending it is that install (in flight or spent), and booting it
+    // after the active entry fails inside GRUB (missing kernel, bad ELF)
+    // would boot it uncharged on every boot. With no install in flight it is
+    // either the image a rollback rejected or the one a promotion superseded
+    // (below installed_epoch); the record cannot tell which, and the kernel
+    // treats a boot of it as an unknown running slot (nothing charged or
+    // confirmed). Only the counter branch below, which just granted a try,
+    // may put the pending slot first.
+    const bool loader_counts = (first != state.active);
+    const u8 loader_budget = (state.tries_remaining > kGrubEnvTriesMax) ? kGrubEnvTriesMax : state.tries_remaining;
+    pos = AppendCh(buf, buf_cap, pos, EntryIndexChar(state.active));
+    pos = AppendStr(buf, buf_cap, pos, "\nset fallback=\"2\"\n");
+    if (loader_counts)
+    {
+        // One fixed file for load_env and save_env: the device grub.cfg was
+        // read from ($root at the top level), captured before any entry's
+        // `set root` / search can move $root elsewhere.
+        pos = AppendStr(buf, buf_cap, pos, "set duetos_env=\"(${root})");
+        pos = AppendStr(buf, buf_cap, pos, kGrubEnvPath);
+        pos = AppendStr(buf, buf_cap, pos,
+                        "\"\n"
+                        "load_env -f \"${duetos_env}\" duetos_tries\n");
+        for (u8 t = 1; t <= loader_budget; ++t)
+        {
+            pos = AppendStr(buf, buf_cap, pos, "if [ \"${duetos_tries}\" = \"");
+            pos = AppendU64(buf, buf_cap, pos, t);
+            pos = AppendStr(buf, buf_cap, pos, "\" ]; then set default=");
+            pos = AppendCh(buf, buf_cap, pos, EntryIndexChar(first));
+            pos = AppendStr(buf, buf_cap, pos, "; set fallback=\"");
+            pos = AppendCh(buf, buf_cap, pos, EntryIndexChar(state.active));
+            pos = AppendStr(buf, buf_cap, pos, " 2\"; fi\n");
+        }
+    }
 
     const Slot order[2] = {Slot::kA, Slot::kB};
     for (u32 i = 0; i < 2; ++i)
@@ -533,6 +659,20 @@ u64 GrubCfgGenerateWithRoot(const State& state, const GrubRootConfig* root_cfg, 
                         "    insmod part_gpt\n"
                         "    insmod fat\n");
         pos = append_root_clause(pos, esp_hint, esp_uuid, kSlotStateFilePath);
+        if (loader_counts && s == first)
+        {
+            // Spend one loader try (in the file load_env read) before
+            // the kernel can die. Ascending order: each `if` sees the value
+            // the previous one left, so exactly one decrement fires.
+            for (u8 t = 1; t <= loader_budget; ++t)
+            {
+                pos = AppendStr(buf, buf_cap, pos, "    if [ \"${duetos_tries}\" = \"");
+                pos = AppendU64(buf, buf_cap, pos, t);
+                pos = AppendStr(buf, buf_cap, pos, "\" ]; then set duetos_tries=");
+                pos = AppendU64(buf, buf_cap, pos, static_cast<u64>(t - 1u));
+                pos = AppendStr(buf, buf_cap, pos, "; save_env -f \"${duetos_env}\" duetos_tries; fi\n");
+            }
+        }
         pos = AppendStr(buf, buf_cap, pos, "    multiboot2 ");
         pos = AppendStr(buf, buf_cap, pos, SlotKernelPath(s));
         pos = AppendStr(buf, buf_cap, pos, " slot=");
@@ -558,6 +698,68 @@ u64 GrubCfgGenerateWithRoot(const State& state, const GrubRootConfig* root_cfg, 
 u64 GrubCfgGenerate(const State& state, u8* buf, u64 buf_cap)
 {
     return GrubCfgGenerateWithRoot(state, nullptr, buf, buf_cap);
+}
+
+namespace
+{
+// GRUB's environment-block signature (grub-core/lib/envblk.c,
+// GRUB_ENVBLK_SIGNATURE); the rest of the block is `name=value\n` lines and
+// '#' padding up to the fixed file size.
+constexpr char kGrubEnvSignature[] = "# GRUB Environment Block\n";
+constexpr char kGrubEnvTriesKey[] = "duetos_tries=";
+
+// GRUB variable names and the signature are case-sensitive (unlike the
+// slot-state keys IEqRange matches).
+bool BytesEqual(const char* a, const u8* b, u64 len)
+{
+    for (u64 i = 0; i < len; ++i)
+    {
+        if (static_cast<u8>(a[i]) != b[i])
+            return false;
+    }
+    return true;
+}
+} // namespace
+
+u64 GrubEnvGenerate(const State& state, u8* buf, u64 buf_cap)
+{
+    if (buf == nullptr || buf_cap < kGrubEnvBytes)
+        return 0;
+    u64 pos = AppendStr(buf, kGrubEnvBytes, 0, kGrubEnvSignature);
+    if (state.pending == Slot::kA || state.pending == Slot::kB)
+    {
+        const u8 budget = (state.tries_remaining > kGrubEnvTriesMax) ? kGrubEnvTriesMax : state.tries_remaining;
+        pos = AppendStr(buf, kGrubEnvBytes, pos, kGrubEnvTriesKey);
+        pos = AppendU64(buf, kGrubEnvBytes, pos, budget);
+        pos = AppendCh(buf, kGrubEnvBytes, pos, '\n');
+    }
+    while (pos < kGrubEnvBytes)
+        buf[pos++] = '#';
+    return kGrubEnvBytes;
+}
+
+i32 GrubEnvLoaderTries(const u8* buf, u64 buf_len)
+{
+    constexpr u64 kSigLen = sizeof(kGrubEnvSignature) - 1;
+    constexpr u64 kKeyLen = sizeof(kGrubEnvTriesKey) - 1;
+    if (buf == nullptr || buf_len < kSigLen || !BytesEqual(kGrubEnvSignature, buf, kSigLen))
+        return -1;
+    u64 p = kSigLen;
+    while (p < buf_len)
+    {
+        u64 line_end = p;
+        while (line_end < buf_len && buf[line_end] != '\n')
+            ++line_end;
+        if (line_end - p > kKeyLen && BytesEqual(kGrubEnvTriesKey, buf + p, kKeyLen))
+        {
+            u64 v = 0;
+            if (line_end < buf_len && ParseUint(buf + p + kKeyLen, line_end - p - kKeyLen, &v) && v <= 255)
+                return static_cast<i32>(v);
+            return -1;
+        }
+        p = line_end + 1;
+    }
+    return -1;
 }
 
 bool LoadVia(LoadFn fn, void* ctx, State* out)
@@ -714,18 +916,21 @@ void SelfTest()
     const u64 cfg_n = GrubCfgGenerate(Default(), cfg, sizeof(cfg));
     if (cfg_n == 0)
         ::duetos::core::Panic("fs/boot_slot", "self-test: GrubCfgGenerate(Default) returned 0");
-    if (!Contains(cfg, cfg_n, "set default=0") || !Contains(cfg, cfg_n, "set fallback=\"1 2\""))
+    if (!Contains(cfg, cfg_n, "set default=0\nset fallback=\"2\"\n"))
         ::duetos::core::Panic("fs/boot_slot", "self-test: cfg default/fallback wrong for Default state");
     if (!Contains(cfg, cfg_n, "/boot/duetos-kernel-a.elf slot=a") ||
         !Contains(cfg, cfg_n, "/boot/duetos-kernel-b.elf slot=b"))
         ::duetos::core::Panic("fs/boot_slot", "self-test: cfg slot entries malformed");
     State pending_b = BeginInstall(Default(), Slot::kB);
     const u64 cfg_pb = GrubCfgGenerate(pending_b, cfg, sizeof(cfg));
-    if (cfg_pb == 0 || !Contains(cfg, cfg_pb, "set default=1") || !Contains(cfg, cfg_pb, "set fallback=\"0 2\""))
+    // Pending B: active A by default, legacy only as the static fallback;
+    // the counter branch moves B (then A, then legacy) to the front.
+    if (cfg_pb == 0 || !Contains(cfg, cfg_pb, "set default=0\nset fallback=\"2\"\n") ||
+        !Contains(cfg, cfg_pb, "then set default=1; set fallback=\"0 2\"; fi"))
         ::duetos::core::Panic("fs/boot_slot", "self-test: cfg default didn't follow pending");
     pending_b.tries_remaining = 0; // exhausted install — boot active again
     const u64 cfg_exhausted = GrubCfgGenerate(pending_b, cfg, sizeof(cfg));
-    if (cfg_exhausted == 0 || !Contains(cfg, cfg_exhausted, "set default=0"))
+    if (cfg_exhausted == 0 || !Contains(cfg, cfg_exhausted, "set default=0\nset fallback=\"2\"\n"))
         ::duetos::core::Panic("fs/boot_slot", "self-test: cfg default ignored exhausted tries");
     State invalid_active = Default();
     invalid_active.active = Slot::kInvalid;
@@ -754,6 +959,26 @@ void SelfTest()
         bad_cfg.esp_fs_uuid = "CAFE;reboot";
         if (GrubCfgGenerateWithRoot(Default(), &bad_cfg, root_cfg_buf, sizeof(root_cfg_buf)) != 0)
             ::duetos::core::Panic("fs/boot_slot", "self-test: GrubCfgGenerateWithRoot accepted injected UUID");
+    }
+
+    // 11. BeginBootAttempt: pending boots spend tries until GRUB stops
+    //     selecting the pending slot; a fallback boot on the active slot
+    //     with the budget spent rolls back; steady state is untouched.
+    {
+        State pend = BeginInstallWithEpoch(Default(), Slot::kB, 7);
+        for (u32 boot = 0; boot < 3; ++boot)
+            pend = BeginBootAttempt(pend, Slot::kB);
+        if (pend.pending != Slot::kB || pend.tries_remaining != 0)
+            ::duetos::core::Panic("fs/boot_slot", "self-test: BeginBootAttempt didn't spend pending tries");
+        const u64 cfg_spent = GrubCfgGenerate(pend, cfg, sizeof(cfg));
+        if (cfg_spent == 0 || !Contains(cfg, cfg_spent, "set default=0"))
+            ::duetos::core::Panic("fs/boot_slot", "self-test: spent pending slot still GRUB default");
+        const State rolled = BeginBootAttempt(pend, Slot::kA);
+        if (rolled.active != Slot::kA || rolled.pending != Slot::kInvalid || rolled.pending_epoch != 0)
+            ::duetos::core::Panic("fs/boot_slot", "self-test: BeginBootAttempt didn't roll back spent install");
+        const State steady = BeginBootAttempt(Default(), Slot::kA);
+        if (steady.tries_remaining != Default().tries_remaining || steady.active != Slot::kA)
+            ::duetos::core::Panic("fs/boot_slot", "self-test: BeginBootAttempt touched steady state");
     }
 
     KLOG_INFO("fs/boot_slot", "self-test PASS");

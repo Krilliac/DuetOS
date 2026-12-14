@@ -36,16 +36,10 @@ u32 ReadFileToBuf(const char* path, char* buf, u32 cap)
     }
     if (const char* tmp_leaf = TmpLeaf(path); tmp_leaf != nullptr && *tmp_leaf != '\0')
     {
-        const char* bytes = nullptr;
-        u32 len = 0;
-        if (!duetos::fs::TmpFsRead(tmp_leaf, &bytes, &len))
+        u32 n = 0;
+        if (!duetos::fs::TmpFsReadCopy(tmp_leaf, buf, cap, &n))
         {
             return static_cast<u32>(-1);
-        }
-        const u32 n = (len > cap) ? cap : len;
-        for (u32 i = 0; i < n; ++i)
-        {
-            buf[i] = bytes[i];
         }
         return n;
     }

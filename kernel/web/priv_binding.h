@@ -60,7 +60,7 @@ struct PrivBind
 {
     const duetos::security::privilege::PrivTab* tab = nullptr;
     duetos::security::privilege::Roots roots{};
-    const char* origin = "https://claude.ai/code";
+    const char* origin = "";        // matched signed-policy origin label (web/priv_origin_policy.h)
     const char* client = "browser"; // audit client-identity tag
     SpawnExec spawnExec = nullptr;  // null => proc.spawn validate+audit only
     FetchExec fetchExec = nullptr;  // null => net.fetch  validate+audit only

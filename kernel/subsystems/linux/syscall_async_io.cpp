@@ -36,6 +36,7 @@
  */
 
 #include "subsystems/linux/devpts_linux.h"
+#include "subsystems/linux/linux_exit_work.h"
 #include "subsystems/linux/signal_deliver.h"
 #include "subsystems/linux/syscall_async_io.h"
 #include "subsystems/linux/syscall_internal.h"
@@ -804,45 +805,18 @@ i64 SignalfdRead(u32 idx, u64 user_dst, u64 len, bool nonblocking)
         // set is drained first, then the process-wide bitmap (Linux
         // dequeue_signal order). Records are built after g_async_lock drops
         // because the timer overrun hook takes g_linux_timer_lock.
+        // A re-armed process-wide signal is re-published only after the lock
+        // drops, so one read takes at most one of its queued instances.
         constexpr u32 kMaxRecords = 2;
-        struct Claimed
-        {
-            u32 sig;
-            u64 thread_tid;
-            bool has_info;
-            core::LinuxSigInfo info;
-        };
-        Claimed claimed[kMaxRecords] = {};
+        LinuxClaimedSignal claimed[kMaxRecords] = {};
         u32 claimed_count = 0;
         u64 rearm_mask = 0;
         const u64 self_tid = sched::CurrentTaskId();
-        const u64 thread_pending = core::ProcessLinuxThreadSignalPendingSnapshot(p, self_tid);
-        for (u32 sig = 1; sig < core::Process::kLinuxSignalCount && claimed_count < kMaxRecords &&
-                          (static_cast<u64>(claimed_count) + 1) * 128 <= len;
-             ++sig)
+        while (claimed_count < kMaxRecords && (static_cast<u64>(claimed_count) + 1) * 128 <= len &&
+               LinuxClaimSignal(p, self_tid, s.mask, &claimed[claimed_count]))
         {
-            const u64 bit = core::ProcessLinuxSignalBit(sig);
-            if ((s.mask & bit) == 0)
-                continue;
-            Claimed& c = claimed[claimed_count];
-            c.sig = sig;
-            if ((thread_pending & bit) != 0 &&
-                core::ProcessLinuxThreadSignalClaim(p, self_tid, sig, &c.info, &c.has_info))
-            {
-                c.thread_tid = self_tid;
-                ++claimed_count;
-                continue;
-            }
-            // Claim the exact coalesced signal bit. A producer on another CPU may
-            // publish concurrently; compare/exchange prevents this consumer from
-            // erasing that publication through a stale load/store pair.
-            if (!core::ProcessLinuxSignalClaimPending(p, sig))
-                continue;
-            bool rearm = false;
-            c.thread_tid = 0;
-            c.has_info = core::ProcessLinuxSignalTakeInfo(p, sig, &c.info, &rearm);
-            if (rearm)
-                rearm_mask |= bit;
+            if (claimed[claimed_count].rearm)
+                rearm_mask |= core::ProcessLinuxSignalBit(claimed[claimed_count].sig);
             ++claimed_count;
         }
         sync::SpinLockRelease(g_async_lock, lock_flags);
@@ -863,12 +837,8 @@ i64 SignalfdRead(u32 idx, u64 user_dst, u64 len, bool nonblocking)
         u8 stage[kMaxRecords * 128];
         for (u32 i = 0; i < claimed_count; ++i)
         {
-            Claimed& c = claimed[i];
-            if (c.has_info && c.info.code == core::kLinuxSiTimerCode && c.info.status != kLinuxTimerOverrunResolved)
-            {
-                c.info.uid = LinuxTimerSignalDequeued(p, c.info.pid);
-                c.info.status = kLinuxTimerOverrunResolved;
-            }
+            LinuxClaimedSignal& c = claimed[i];
+            LinuxResolveClaimedTimer(p, c);
             LinuxFillSignalfdSiginfo(stage + static_cast<u64>(i) * 128, c.sig, c.has_info, c.info.errno_value,
                                      c.info.code, c.info.pid, c.info.uid, c.info.status, c.info.value, c.info.uid);
         }
@@ -879,10 +849,7 @@ i64 SignalfdRead(u32 idx, u64 user_dst, u64 len, bool nonblocking)
             // every claimed instance (with its info) on EFAULT; standard signals
             // remain coalesced if a producer raised the same signum meanwhile.
             for (u32 i = claimed_count; i > 0; --i)
-            {
-                const Claimed& c = claimed[i - 1];
-                core::ProcessLinuxSignalUnclaim(p, c.thread_tid, c.sig, c.has_info ? &c.info : nullptr);
-            }
+                LinuxUnclaimSignal(p, claimed[i - 1]);
             return kEFAULT;
         }
         return static_cast<i64>(emitted);
@@ -1433,6 +1400,14 @@ i64 DoEpollWait(u64 epfd, u64 user_events, u64 maxevents, u64 timeout_ms)
             const u64 remaining = deadline_tick - now;
             step = remaining < 10 ? remaining : 10;
         }
+        // Linux epoll_wait ends with -EINTR when a handled signal is pending
+        // (poll / select do the same): raise due timers, and keep the step
+        // within the next real-time deadline. A sent signal wakes the poll
+        // queue (LinuxSignalDeliverInfo); a timer-raised one is seen when the
+        // step clamped to that timer's deadline ends.
+        if (LinuxWaitInterrupted(p))
+            return kEINTR;
+        step = LinuxWaitClampTicks(p, infinite ? ~u64{0} : deadline_tick, step);
         const sched::WaitQueueBlockResult wait_result = WaitForStableSequenceTimeout(
             LinuxPollEventWq(), LinuxPollEventSequenceAddress(), observed_poll_sequence, step);
         if (wait_result == sched::WaitQueueBlockResult::Cancelled)
@@ -1442,11 +1417,37 @@ i64 DoEpollWait(u64 epfd, u64 user_events, u64 maxevents, u64 timeout_ms)
     }
 }
 
+// epoll_pwait(epfd, events, maxevents, timeout, sigmask, sigsetsize): with a
+// non-NULL sigmask, that mask replaces the caller's for the duration of the
+// wait (Linux set_user_sigmask; sigsetsize must be 8). If the wait ends with
+// -EINTR, a handler frame delivered on the way out records the ORIGINAL mask
+// (sigreturn restores it) and the syscall exit restores it otherwise
+// (LinuxSigsuspendBegin / LinuxSigsuspendRestoreIfPending). Any other result
+// restores the original mask before returning, so a signal unblocked only by
+// the temporary mask stays pending (Linux restore_saved_sigmask_unless).
+// GAP: the process-wide mask has one saved-original slot, so a concurrent
+// rt_sigsuspend / masked wait in a sibling thread makes this call return
+// -EINTR at once (the libc retry loop runs again) — revisit when the Linux
+// layer keeps a per-thread saved sigmask (same limit as io_uring_enter).
 i64 DoEpollPwait(u64 epfd, u64 events, u64 maxevents, u64 timeout_ms, u64 sigmask, u64 sigsetsize)
 {
-    (void)sigmask;
-    (void)sigsetsize;
-    return DoEpollWait(epfd, events, maxevents, timeout_ms);
+    if (sigmask == 0)
+        return DoEpollWait(epfd, events, maxevents, timeout_ms);
+    if (sigsetsize != kLinuxSigsetBytes)
+        return kEINVAL;
+    u64 mask = 0;
+    if (!mm::CopyFromUser(&mask, reinterpret_cast<const void*>(sigmask), sizeof(mask)))
+        return kEFAULT;
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return DoEpollWait(epfd, events, maxevents, timeout_ms); // no process: no signal state to mask
+    const u64 tid = sched::CurrentTaskId();
+    if (!LinuxSigsuspendBegin(p, tid, mask))
+        return kEINTR;
+    const i64 rc = DoEpollWait(epfd, events, maxevents, timeout_ms);
+    if (rc != kEINTR)
+        LinuxSigsuspendRestoreIfPending(p, tid);
+    return rc;
 }
 
 // =============================================================

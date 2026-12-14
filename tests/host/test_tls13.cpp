@@ -801,11 +801,16 @@ struct LoopServer
     Bytes out;
     size_t consumed = 0;
     int writes = 0;
+    // When non-zero, every transport read returns at most this many bytes, so
+    // records reach the client split at arbitrary (TCP-segment-like) offsets.
+    u32 read_chunk = 0;
     i64 Read(u8* buf, u32 len)
     {
         const size_t avail = out.size() - consumed;
         if (avail == 0)
             return 0; // EOF: the server has nothing more to say
+        if (read_chunk != 0 && len > read_chunk)
+            len = read_chunk;
         const u32 n = len < avail ? len : static_cast<u32>(avail);
         std::memcpy(buf, out.data() + consumed, n);
         consumed += n;
@@ -1556,6 +1561,11 @@ struct Tls13TestServer : LoopServer
     void SendTicket() { SendCustomTicket(7200u, 0x1234u, Bytes{}, Bytes{1, 2, 3, 4}, false, 0); }
     void SendCustomTicket(u32 lifetime, u32 age_add, const Bytes& nonce, const Bytes& ticket, bool has_ed, u32 max_ed)
     {
+        Append(out, EncHs(&app_w, TicketMsg(lifetime, age_add, nonce, ticket, has_ed, max_ed)));
+    }
+    // The NewSessionTicket handshake message (header + body), unencrypted.
+    static Bytes TicketMsg(u32 lifetime, u32 age_add, const Bytes& nonce, const Bytes& ticket, bool has_ed, u32 max_ed)
+    {
         Bytes b;
         P16(b, static_cast<u16>((lifetime >> 16) & 0xFFFF));
         P16(b, static_cast<u16>(lifetime & 0xFFFF));
@@ -1577,7 +1587,7 @@ struct Tls13TestServer : LoopServer
         {
             P16(b, 0);
         }
-        Append(out, EncHs(&app_w, Hs(4, b)));
+        return Hs(4, b);
     }
     void DeriveTicketPsk(const Bytes& nonce, u8 out_psk[32]) const
     {
@@ -1605,6 +1615,7 @@ struct Tls12TestServer : LoopServer
     bool with_extensions = true;
     bool fragment_sh = false;
     bool inject_sv_13_ext = false;
+    bool oversize_hs_record = false; // first flight: one handshake record larger than the client's buffer
     ClientHelloInfo ch;
     Transcript tr{};
     u8 server_random[32];
@@ -1695,7 +1706,16 @@ struct Tls12TestServer : LoopServer
         Append(flight, Hs(2, sh));
         Append(flight, Hs(11, cert));
         Append(flight, Hs(14, Bytes{}));
-        if (fragment_sh)
+        if (oversize_hs_record)
+        {
+            // A valid ServerHello record (TLS 1.2 is negotiated), then a
+            // handshake record of legal TLS 1.2 ciphertext size (<= 2^14 +
+            // 2048) but one byte past the client's kTls13RecordMax inbound
+            // record buffer used by the TLS 1.2 handshake loop.
+            out = Rec(22, Hs(2, sh));
+            Append(out, Rec(22, Bytes(kTls13RecordMax - 4, 0x16)));
+        }
+        else if (fragment_sh)
         {
             out = Rec(22, Bytes(flight.begin(), flight.begin() + 10));
             Append(out, Rec(22, Bytes(flight.begin() + 10, flight.end())));
@@ -1793,11 +1813,15 @@ struct Tls12TestServer : LoopServer
         return true;
     }
 
-    void SendApp(const Bytes& data)
+    void SendApp(const Bytes& data) { SendRecord(23, data); }
+    // One AES-GCM protected record of any content type (23 = application
+    // data, 21 = alert), sized for a full 16 KiB plaintext.
+    void SendRecord(u8 type, const Bytes& data)
     {
-        u8 rec[512];
-        const u32 n = TlsEncryptRecord(skey, siv, srv_seq++, 23, data.data(), Len(data), rec, sizeof(rec));
-        Append(out, rec, n);
+        Bytes rec(data.size() + 64);
+        const u32 n = TlsEncryptRecord(skey, siv, srv_seq++, type, data.data(), Len(data), rec.data(), Len(rec));
+        EXPECT_TRUE(n > 0u);
+        Append(out, rec.data(), n);
     }
 };
 
@@ -2722,8 +2746,21 @@ void TestClientHelloBuilder()
     EXPECT_EQ(ci.sni, std::string("example.test"));
     EXPECT_TRUE(ci.versions.size() == 2 && ci.versions[0] == 0x0304 && ci.versions[1] == 0x0303);
     EXPECT_TRUE(ci.groups.size() == 1 && ci.groups[0] == 0x001D);
-    EXPECT_TRUE(ci.sig_algs.size() == 5 && ci.sig_algs[0] == 0x0804 && ci.sig_algs[1] == 0x0403 &&
-                ci.sig_algs[2] == 0x0503 && ci.sig_algs[3] == 0x0401 && ci.sig_algs[4] == 0x0501);
+    // One signature_algorithms list for every ClientHello builder (BS46): the
+    // production hello offers ecdsa_secp521r1_sha512, which the TLS 1.3
+    // CertificateVerify path verifies, exactly like the 0-RTT hello does.
+    const std::vector<u16> kExpectSigAlgs = {0x0804, 0x0403, 0x0503, 0x0603, 0x0401, 0x0501};
+    EXPECT_TRUE(ci.sig_algs == kExpectSigAlgs);
+    {
+        u8 buf0[600];
+        const u32 n0 = Tls13BuildClientHello0Rtt(random, sid, 32, pub, "example.test", false, false, nullptr, false, 0,
+                                                 buf0, sizeof(buf0));
+        EXPECT_TRUE(n0 > 100u);
+        Bytes rec0 = Rec(22, Bytes(buf0, buf0 + n0));
+        ClientHelloInfo ci0 = ParseClientHello(rec0.data(), Len(rec0));
+        EXPECT_TRUE(ci0.ok);
+        EXPECT_TRUE(ci0.sig_algs == kExpectSigAlgs);
+    }
     EXPECT_TRUE(ci.has_x25519_share && Eq(ci.x25519_share, pub, 32));
     // Without SNI the extension is omitted; empty session id is allowed.
     const u32 n2 = Tls13BuildClientHello(random, nullptr, 0, pub, "", buf, sizeof(buf));
@@ -3021,13 +3058,35 @@ void TestPostHandshakeEdges()
         u8 b[64];
         EXPECT_EQ(TlsSocketRecv(sock.get(), b, sizeof(b)), -1);
     }
-    // EOF (peer closed the transport without close_notify).
+    // Transport EOF without close_notify is a truncation (RFC 8446 §6.1): an
+    // error, never the orderly 0, and the session is retired.
     {
         Tls13TestServer srv(o);
         auto sock = NewSock();
         EXPECT_TRUE(Handshake(srv, *sock));
+        srv.SendApp(ToBytes("partial-body"));
+        EXPECT_TRUE(RecvAll(*sock) == ToBytes("partial-body"));
         u8 b[64];
-        EXPECT_EQ(TlsSocketRecv(sock.get(), b, sizeof(b)), 0);
+        EXPECT_EQ(TlsSocketRecv(sock.get(), b, sizeof(b)), -1);
+        EXPECT_FALSE(sock->t13.active);
+        EXPECT_TRUE(sock->conn.state == State::Failed);
+        u8 zk[16] = {0};
+        EXPECT_TRUE(Eq(sock->t13.read.key, zk, 16));
+        EXPECT_EQ(TlsSocketRecv(sock.get(), b, sizeof(b)), -1);
+        EXPECT_EQ(TlsSocketSend(sock.get(), b, 4), -1);
+    }
+    // A record truncated mid-payload (transport EOF inside the record) retires
+    // the session so a retry cannot resume decryption mid-record.
+    {
+        Tls13TestServer srv(o);
+        auto sock = NewSock();
+        EXPECT_TRUE(Handshake(srv, *sock));
+        srv.SendApp(ToBytes("will-be-cut"));
+        srv.out.resize(srv.out.size() - 3);
+        u8 b[64];
+        EXPECT_EQ(TlsSocketRecv(sock.get(), b, sizeof(b)), -1);
+        EXPECT_FALSE(sock->t13.active);
+        EXPECT_TRUE(sock->conn.state == State::Failed);
     }
     // Send-side sequence exhaustion fails closed and never sends.
     {
@@ -3993,6 +4052,283 @@ void TestPskResumptionLoopbackAndCache()
 
 } // namespace
 
+// ===========================================================================
+// Deep-pass H3: TLS record streaming (BS5 / BS6 / BS21 / BS22)
+// ===========================================================================
+
+// BS5: the TLS 1.2 handshake must survive a server flight whose records reach
+// the client split at arbitrary byte offsets (TCP segment boundaries), and
+// ConnectionFeed must treat an incomplete trailing record as "wait for more".
+void TestTls12SplitFlight()
+{
+    const u32 kChunks[] = {1, 2, 3, 5, 7, 13, 64, 1000};
+    for (const u32 chunk : kChunks)
+    {
+        VerifierScope vs;
+        Tls12TestServer srv;
+        srv.read_chunk = chunk;
+        auto sock = NewSock();
+        const bool ok = Handshake(srv, *sock);
+        if (!ok)
+            std::fprintf(stderr, "TLS 1.2 split flight (chunk=%u) failed: %s\n", chunk,
+                         sock->conn.err != nullptr ? sock->conn.err : "(none)");
+        EXPECT_TRUE(ok);
+        EXPECT_TRUE(sock->version == kVersionTls12);
+        srv.SendApp(ToBytes("split-flight data"));
+        EXPECT_TRUE(RecvAll(*sock) == ToBytes("split-flight data"));
+    }
+
+    // Direct ConnectionFeed: a valid ServerHello record re-fed as a growing
+    // prefix (the documented re-feed contract) never fails on a partial
+    // header or a partial payload.
+    {
+        auto conn = std::make_unique<Connection>();
+        Material m;
+        u8 pub[32];
+        crypto::X25519Base(pub, m.x25519_priv);
+        u8 ch_msg[512];
+        const u32 ch_msg_len =
+            Tls13BuildClientHello(m.client_random, m.session_id, 32, pub, kHost, ch_msg, sizeof(ch_msg));
+        u8 ch_rec[600];
+        EXPECT_TRUE(ConnectionStartWithClientHello(conn.get(), m.client_random, m.pms, kHost, ch_msg, ch_msg_len,
+                                                   ch_rec, sizeof(ch_rec)) > 0u);
+        Bytes sh;
+        P16(sh, 0x0303);
+        u8 sr[32];
+        for (u32 i = 0; i < 32; ++i)
+            sr[i] = static_cast<u8>(0x10 + i);
+        Append(sh, sr, 32);
+        P8(sh, 0);
+        P16(sh, 0x009C);
+        P8(sh, 0);
+        const Bytes wire = Rec(22, Hs(2, sh));
+        u8 out[64];
+        auto rand_nz = []() -> u8 { return 0x42; };
+        for (u32 k = 1; k <= Len(wire); ++k)
+        {
+            EXPECT_EQ(ConnectionFeed(conn.get(), wire.data(), k, out, sizeof(out), rand_nz), 0u);
+            EXPECT_TRUE(conn->state == State::SentClientHello);
+        }
+        EXPECT_EQ(conn->server_flight_consumed, Len(wire));
+    }
+
+    // A record header announcing more than 2^14 + 2048 bytes is a
+    // record_overflow, not an incomplete record to wait on forever.
+    {
+        auto conn = std::make_unique<Connection>();
+        Material m;
+        u8 ch_rec[600];
+        EXPECT_TRUE(ConnectionStart(conn.get(), m.client_random, m.pms, kHost, ch_rec, sizeof(ch_rec)) > 0u);
+        const u8 hdr[5] = {22, 0x03, 0x03, 0x48, 0x01}; // length 18433
+        u8 out[64];
+        auto rand_nz = []() -> u8 { return 0x42; };
+        EXPECT_EQ(ConnectionFeed(conn.get(), hdr, sizeof(hdr), out, sizeof(out), rand_nz), 0u);
+        EXPECT_TRUE(conn->state == State::Failed);
+    }
+}
+
+// BS6 + BS21: TLS 1.2 receive path — a full 16 KiB record drained through a
+// small caller buffer, an empty record that is not EOF, and close_notify as
+// an orderly EOF.
+void TestTls12RecvStream()
+{
+    VerifierScope vs;
+    {
+        Tls12TestServer srv;
+        auto sock = NewSock();
+        EXPECT_TRUE(Handshake(srv, *sock));
+        Bytes big(16384);
+        for (size_t i = 0; i < big.size(); ++i)
+            big[i] = static_cast<u8>((i * 7u + 3u) & 0xFF);
+        srv.SendApp(big);
+        Bytes got;
+        for (int i = 0; i < 64 && got.size() < big.size(); ++i)
+        {
+            u8 b[1024];
+            const i64 n = TlsSocketRecv(sock.get(), b, sizeof(b));
+            EXPECT_TRUE(n > 0);
+            if (n <= 0)
+                break;
+            got.insert(got.end(), b, b + n);
+        }
+        EXPECT_TRUE(got == big);
+
+        // An empty application_data record (legal in TLS 1.2) is skipped, not
+        // reported as EOF.
+        srv.SendApp(Bytes{});
+        srv.SendApp(ToBytes("after-empty"));
+        EXPECT_TRUE(RecvAll(*sock, 64) == ToBytes("after-empty"));
+
+        // Authenticated close_notify -> 0 (EOF), connection retired.
+        srv.SendApp(ToBytes("last"));
+        srv.SendRecord(21, Bytes{1, 0});
+        EXPECT_TRUE(RecvAll(*sock, 64) == ToBytes("last"));
+        u8 b[16];
+        EXPECT_EQ(TlsSocketRecv(sock.get(), b, sizeof(b)), 0);
+        EXPECT_EQ(sock->version, 0);
+        EXPECT_EQ(TlsSocketSend(sock.get(), b, 4), -1);
+        u8 z16[16] = {0};
+        EXPECT_TRUE(Eq(sock->conn.server_write_key, z16, 16));
+    }
+    // A fatal alert stays an error.
+    {
+        Tls12TestServer srv;
+        auto sock = NewSock();
+        EXPECT_TRUE(Handshake(srv, *sock));
+        srv.SendRecord(21, Bytes{2, 40});
+        u8 b[16];
+        EXPECT_EQ(TlsSocketRecv(sock.get(), b, sizeof(b)), -1);
+        EXPECT_TRUE(sock->conn.state == State::Failed);
+    }
+    // Transport EOF without close_notify after data is a truncation (RFC 5246
+    // §7.2.1): an error, never the orderly 0, and the connection is retired.
+    {
+        Tls12TestServer srv;
+        auto sock = NewSock();
+        EXPECT_TRUE(Handshake(srv, *sock));
+        srv.SendApp(ToBytes("partial-body"));
+        EXPECT_TRUE(RecvAll(*sock, 64) == ToBytes("partial-body"));
+        u8 b[16];
+        EXPECT_EQ(TlsSocketRecv(sock.get(), b, sizeof(b)), -1);
+        EXPECT_TRUE(sock->conn.state == State::Failed);
+        EXPECT_EQ(sock->version, 0);
+        u8 z16[16] = {0};
+        EXPECT_TRUE(Eq(sock->conn.server_write_key, z16, 16));
+        EXPECT_EQ(TlsSocketRecv(sock.get(), b, sizeof(b)), -1);
+        EXPECT_EQ(TlsSocketSend(sock.get(), b, 4), -1);
+    }
+    // A record truncated mid-payload retires the connection at the point of
+    // the error: later calls fail closed instead of decrypting mid-record.
+    {
+        Tls12TestServer srv;
+        auto sock = NewSock();
+        EXPECT_TRUE(Handshake(srv, *sock));
+        srv.SendApp(ToBytes("will-be-cut"));
+        srv.out.resize(srv.out.size() - 3);
+        u8 b[64];
+        EXPECT_EQ(TlsSocketRecv(sock.get(), b, sizeof(b)), -1);
+        EXPECT_TRUE(sock->conn.state == State::Failed);
+        EXPECT_EQ(sock->version, 0);
+        u8 z16[16] = {0};
+        EXPECT_TRUE(Eq(sock->conn.server_write_key, z16, 16));
+        srv.SendApp(ToBytes("late"));
+        EXPECT_EQ(TlsSocketRecv(sock.get(), b, sizeof(b)), -1);
+    }
+    // A TLS 1.2 handshake record larger than the inbound record buffer fails
+    // the handshake closed instead of overrunning or waiting forever.
+    {
+        Tls12TestServer srv;
+        srv.oversize_hs_record = true;
+        auto sock = NewSock();
+        EXPECT_FALSE(Handshake(srv, *sock));
+        EXPECT_TRUE(sock->conn.state == State::Failed);
+        EXPECT_FALSE(ConnectionIsEstablished(&sock->conn));
+        u8 b[16];
+        EXPECT_EQ(TlsSocketRecv(sock.get(), b, sizeof(b)), -1);
+    }
+}
+
+// A TLS 1.3 KeyUpdate split across handshake records is reassembled
+// (RFC 8446 §5.1) and the receive keys rotate exactly once, after the last
+// fragment; a requested update is still answered.
+void TestTls13FragmentedKeyUpdate()
+{
+    VerifierScope vs;
+    Srv13Opts o;
+    o.use_ec = true;
+    const std::vector<std::vector<u32>> kSplits = {{1}, {2}, {4}, {1, 3}};
+    for (const bool requested : {false, true})
+    {
+        for (const auto& cuts : kSplits)
+        {
+            Tls13TestServer srv(o);
+            auto sock = NewSock();
+            EXPECT_TRUE(Handshake(srv, *sock));
+            const Bytes ku = Hs(24, Bytes{static_cast<u8>(requested ? 1 : 0)});
+            u32 prev = 0;
+            for (const u32 cut : cuts)
+            {
+                Append(srv.out, srv.EncHs(&srv.app_w, Bytes(ku.begin() + prev, ku.begin() + cut)));
+                prev = cut;
+            }
+            Append(srv.out, srv.EncHs(&srv.app_w, Bytes(ku.begin() + prev, ku.end())));
+            Tls13NextTrafficSecret(srv.srv_app_secret);
+            Tls13DeriveTrafficKeys(srv.srv_app_secret, &srv.app_w);
+            srv.SendApp(ToBytes("after-split-ku"));
+            EXPECT_TRUE(RecvAll(*sock) == ToBytes("after-split-ku"));
+            EXPECT_TRUE(sock->t13.active);
+            EXPECT_EQ(srv.client_key_updates, requested ? 1 : 0);
+            const u8 m[5] = {'h', 'e', 'l', 'l', 'o'};
+            EXPECT_EQ(TlsSocketSend(sock.get(), m, 5), 5);
+            EXPECT_FALSE(srv.failed);
+        }
+    }
+}
+
+// BS22: a TLS 1.3 NewSessionTicket split across several handshake records is
+// reassembled (RFC 8446 §5.1), not treated as a fatal protocol error.
+void TestTls13FragmentedTicket()
+{
+    VerifierScope vs;
+    Srv13Opts o;
+    o.use_ec = true;
+    const Bytes nst = Tls13TestServer::TicketMsg(7200u, 0x1234u, Bytes{9, 9}, Bytes(40, 0x5A), false, 0);
+    // Split at every offset class: inside the 4-byte header, right after it,
+    // and inside the body; then three fragments.
+    const std::vector<std::vector<u32>> kSplits = {{2}, {4}, {11}, {1, 3, 20}};
+    for (const auto& cuts : kSplits)
+    {
+        Tls13TestServer srv(o);
+        auto sock = NewSock();
+        EXPECT_TRUE(Handshake(srv, *sock));
+        u32 prev = 0;
+        for (const u32 cut : cuts)
+        {
+            Append(srv.out, srv.EncHs(&srv.app_w, Bytes(nst.begin() + prev, nst.begin() + cut)));
+            prev = cut;
+        }
+        Append(srv.out, srv.EncHs(&srv.app_w, Bytes(nst.begin() + prev, nst.end())));
+        srv.SendApp(ToBytes("after-ticket"));
+        EXPECT_TRUE(RecvAll(*sock) == ToBytes("after-ticket"));
+        EXPECT_TRUE(sock->t13.active);
+    }
+    // An oversized (never-cached) ticket split across records is discarded
+    // without killing the connection.
+    {
+        const Bytes big = Tls13TestServer::TicketMsg(7200u, 1u, Bytes{}, Bytes(3000, 0x33), false, 0);
+        Tls13TestServer srv(o);
+        auto sock = NewSock();
+        EXPECT_TRUE(Handshake(srv, *sock));
+        Append(srv.out, srv.EncHs(&srv.app_w, Bytes(big.begin(), big.begin() + 1500)));
+        Append(srv.out, srv.EncHs(&srv.app_w, Bytes(big.begin() + 1500, big.end())));
+        srv.SendApp(ToBytes("after-big"));
+        EXPECT_TRUE(RecvAll(*sock) == ToBytes("after-big"));
+    }
+    // A partial handshake message followed by application data interleaves
+    // record types mid-message: fatal (RFC 8446 §5.1).
+    {
+        Tls13TestServer srv(o);
+        auto sock = NewSock();
+        EXPECT_TRUE(Handshake(srv, *sock));
+        Append(srv.out, srv.EncHs(&srv.app_w, Bytes(nst.begin(), nst.begin() + 6)));
+        srv.SendApp(ToBytes("interleaved"));
+        u8 b[64];
+        EXPECT_EQ(TlsSocketRecv(sock.get(), b, sizeof(b)), -1);
+        EXPECT_FALSE(sock->t13.active);
+    }
+    // A record whose handshake message has a known non-ticket type and does
+    // not fit is still fatal (only tickets may be skipped).
+    {
+        Tls13TestServer srv(o);
+        auto sock = NewSock();
+        EXPECT_TRUE(Handshake(srv, *sock));
+        const u8 cert_hdr[4] = {11, 0x00, 0x10, 0x00}; // Certificate, 4096-byte body
+        Append(srv.out, srv.EncHs(&srv.app_w, Bytes(cert_hdr, cert_hdr + 4)));
+        u8 b[64];
+        EXPECT_EQ(TlsSocketRecv(sock.get(), b, sizeof(b)), -1);
+    }
+}
+
 int main()
 {
     TestRfc8448KeySchedule();
@@ -4012,5 +4348,9 @@ int main()
     TestReviewFixCycle1();
     TestHrrLoopback();
     TestPskResumptionLoopbackAndCache();
+    TestTls12SplitFlight();
+    TestTls12RecvStream();
+    TestTls13FragmentedTicket();
+    TestTls13FragmentedKeyUpdate();
     return duetos_host_test::finish_main("tls13");
 }

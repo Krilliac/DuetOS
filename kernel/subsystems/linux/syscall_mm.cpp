@@ -5,10 +5,9 @@
  * mprotect / madvise / mremap / msync / mincore / mlock /
  * munlock / mlockall / munlockall.
  *
- * v0 supports MAP_PRIVATE + MAP_ANONYMOUS (the canonical malloc
- * shape) and MAP_PRIVATE + file-backed (private writable copy of
- * a regular FAT32 file). MAP_SHARED is rejected — that would
- * need a page cache + writeback we don't have. mprotect /
+ * Supports MAP_PRIVATE and MAP_SHARED, anonymous and file-backed
+ * (see DoMmap below for the backing kinds; memfd MAP_SHARED borrows
+ * the shared physical frames). mprotect /
  * madvise / mremap / msync / mincore / mlock validate inputs the
  * way Linux does but mostly accept as no-op since there's no
  * swap and no page reclaim.
@@ -20,6 +19,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "fs/fat32.h"
+#include "fs/io_uring.h"
 #include "log/klog.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
@@ -971,13 +971,14 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
 // [addr, addr+len) and asks the AS to release it. Pages that
 // weren't mapped by mmap() (or were already unmapped) are silently
 // ignored — matches Linux's relaxed behaviour where munmap of an
-// un-mapped range is a no-op rather than -EINVAL.
+// un-mapped range is a no-op rather than -EINVAL. A zero length is
+// -EINVAL, as on Linux since 2.6.12.
 i64 DoMunmap(u64 addr, u64 len)
 {
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/mm", "munmap ENTRY; addr", addr);
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/mm", "  len", len);
     if (len == 0)
-        return 0;
+        return kEINVAL;
     if ((addr & 0xFFF) != 0)
     {
         KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "munmap: addr not page-aligned -> EINVAL", addr);
@@ -996,11 +997,19 @@ i64 DoMunmap(u64 addr, u64 len)
     if (LinuxIsRangeSealed(p->pid, addr, aligned_len))
         return kEPERM;
 
-    u64 memfd_freed = MemfdUnmapRange(p, addr, aligned_len);
+    // io_uring ring mappings are borrowed frames tracked in the io_uring map
+    // table, not AS regions, so they are torn down explicitly. This runs after
+    // the seal check and inside the same VM transaction: a sibling thread's
+    // mseal(2) can no longer land between the check and the teardown and leave
+    // the ring unmapped behind an -EPERM. Lock order: vm_transaction_lock ->
+    // g_io_uring_lock (spin, dropped before every AS edit) -> AS mutation_lock;
+    // IoUringUnmapRange never takes vm_transaction_lock.
+    u64 borrowed_freed = fs::IoUringUnmapRange(p, addr, aligned_len);
+    borrowed_freed += MemfdUnmapRange(p, addr, aligned_len);
     // File VMAs: retire present pages (dirty MAP_SHARED data written back)
     // and drop the lazily-filled part of the range.
     if (const i64 file_freed = mm::AddressSpaceUnmapFileRange(p->as, addr, addr + aligned_len); file_freed > 0)
-        memfd_freed += static_cast<u64>(file_freed);
+        borrowed_freed += static_cast<u64>(file_freed);
 
     u64 unmap_begin = addr;
     u64 unmap_end = addr + aligned_len;
@@ -1010,7 +1019,7 @@ i64 DoMunmap(u64 addr, u64 len)
         if (summary.page_count == 0 || unmap_end <= summary.min_vaddr || unmap_begin >= summary.max_vaddr_exclusive)
         {
             KLOG_INFO_AV(::duetos::core::LogArea::Linux, "linux/mm", "munmap OK; addr", addr);
-            KLOG_INFO_AV(::duetos::core::LogArea::Linux, "linux/mm", "  pages_released", memfd_freed);
+            KLOG_INFO_AV(::duetos::core::LogArea::Linux, "linux/mm", "  pages_released", borrowed_freed);
             return 0;
         }
         if (summary.min_vaddr > unmap_begin)
@@ -1027,7 +1036,7 @@ i64 DoMunmap(u64 addr, u64 len)
         return kEINVAL;
     }
 
-    u64 freed = memfd_freed;
+    u64 freed = borrowed_freed;
     for (u64 va = unmap_begin; va < unmap_end; va += mm::kPageSize)
     {
         const bool was_jit = (mm::AddressSpaceProbePteRaw(p->as, va) & mm::kPageUserJit) != 0;
@@ -1343,11 +1352,13 @@ i64 DoMunlockall()
 // threads. cmd=0 is MEMBARRIER_CMD_QUERY which reports the
 // bitmask of supported commands. v0 supports none, so QUERY
 // returns 0 (which IS the documented "no commands" response).
-// Other commands: -EINVAL. Real callers handle this by
-// falling back to atomic-fence intrinsics they generate
-// themselves.
+// Other commands: -EINVAL. musl's membarrier emulation then
+// falls back to signal-based barriers of its own.
 i64 DoMembarrier(u64 cmd, u64 flags)
 {
+    // GAP: no MEMBARRIER_CMD_* beyond QUERY (an empty mask) - add an IPI-backed
+    // barrier when a caller needs one. musl's dlopen TLS install uses it only while
+    // other threads are alive; the dynamic-musl smoke does not cover that path.
     (void)flags;
     if (cmd == 0)
         return 0;

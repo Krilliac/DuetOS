@@ -110,7 +110,10 @@ void UnmapPage(uptr virt);
 /// peer that has joined the fixed-IPI service domain executes `invlpg` for
 /// the whole range through a confirmed `cpu::IpiCallOne(..., wait=true)`;
 /// delayed peers are waited out instead of being treated as an optional
-/// timeout. The local CPU is already invalidated by UnmapPage.
+/// timeout. The CPU running the barrier also invalidates the range locally:
+/// a preemptible caller may have run its UnmapPage loop on a different CPU
+/// than the one it is pinned to here, so "UnmapPage already flushed the local
+/// CPU" does not hold for the barrier CPU.
 ///
 /// This is a task-context reclamation primitive: if a ready peer exists,
 /// interrupts must be enabled so simultaneous cross-CPU barriers can service

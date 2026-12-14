@@ -4,10 +4,14 @@
  * The Reg* family moved to advapi32_32_reg.c when it stopped being a
  * set of constant-returners and started driving the kernel-owned
  * registry over SYS_REGISTRY; the security / token / SID tier lives
- * in advapi32_32_sec.c. What is left here is still v0 stub tier and
- * carries its markers inline.
+ * in advapi32_32_sec.c. Here: CryptGenRandom (kernel CSPRNG), the CSP
+ * handle and MD5 / SHA-1 / SHA-256 hash objects (shared core with the
+ * 64-bit DLL), plus the remaining STUB tier (keys, signing, provider
+ * enumeration, event log), each marked inline.
  */
 #include "../common/duet32_syscall.h"
+#define DUET_CAPI_HANDLE32 1
+#include "../common/duet_capi_hash.h"
 
 /* SYS_RANDOM_BYTES (kernel/syscall/syscall.h) — kernel CSPRNG, RDSEED/RDRAND
  * seeded. Returns the number of bytes written; a short count means the copy
@@ -48,7 +52,35 @@ static BOOL duet32_csprng_fill(void* buf, unsigned len)
     return (wrote >= 0 && (unsigned)wrote == len) ? 1 : 0;
 }
 
-/* CryptoAPI stubs. v0 returns FALSE so caller's NULL-on-fail path runs. */
+/* CryptoAPI. The provider handle and the MD5 / SHA-1 / SHA-256 hash objects
+ * are real and shared with the 64-bit advapi32.dll (common/duet_capi_hash.h,
+ * 32-bit handle encoding). Keys, signing and provider enumeration are not
+ * implemented: those calls fail with a last error instead of pretending. */
+#define ADV32_SYS_SETLASTERROR 10
+#define ADV32_ERROR_NOT_SUPPORTED 50u
+
+#ifndef DUETOS_ADVAPI32_32_HOST_TEST
+/* SetLastError via SYS_SETLASTERROR. Host tests (DUETOS_ADVAPI32_32_HOST_TEST)
+ * supply their own recorder. */
+static void adv32_set_last_error(unsigned err)
+{
+    (void)duet_syscall1(ADV32_SYS_SETLASTERROR, err);
+}
+#endif
+
+static BOOL adv32_fail(unsigned err)
+{
+    adv32_set_last_error(err);
+    return 0;
+}
+
+static BOOL adv32_capi_result(unsigned err)
+{
+    return err == 0 ? 1 : adv32_fail(err);
+}
+
+/* Both report the one in-process CSP (verify-context semantics: no key
+ * containers), so CryptCreateHash / CryptGenRandom callers get a provider. */
 __declspec(dllexport) BOOL __stdcall CryptAcquireContextA(HCRYPTPROV* h, const char* n, const char* p, DWORD type,
                                                           DWORD flags)
 {
@@ -56,32 +88,53 @@ __declspec(dllexport) BOOL __stdcall CryptAcquireContextA(HCRYPTPROV* h, const c
     (void)p;
     (void)type;
     (void)flags;
-    if (h)
-        *h = 0;
-    return 0;
+    if (!h)
+        return adv32_fail(DUET_CAPI_ERROR_INVALID_PARAMETER);
+    *h = (HCRYPTPROV)(unsigned long)DUET_CAPI_PROV_HANDLE;
+    return 1;
 }
 __declspec(dllexport) BOOL __stdcall CryptAcquireContextW(HCRYPTPROV* h, const void* n, const void* p, DWORD type,
                                                           DWORD flags)
 {
-    (void)n;
-    (void)p;
-    (void)type;
-    (void)flags;
-    if (h)
-        *h = 0;
-    return 0;
+    return CryptAcquireContextA(h, (const char*)n, (const char*)p, type, flags);
 }
 __declspec(dllexport) BOOL __stdcall CryptCreateHash(HCRYPTPROV p, DWORD algid, HCRYPTKEY k, DWORD flags,
                                                      HCRYPTHASH* out)
 {
-    (void)p;
-    (void)algid;
-    (void)k;
-    (void)flags;
     if (out)
         *out = 0;
-    return 0;
+    if (out && (unsigned long)p != DUET_CAPI_PROV_HANDLE)
+        return adv32_fail(DUET_CAPI_ERROR_INVALID_HANDLE);
+    unsigned long long h = 0;
+    const unsigned err = duet_capi_create(algid, (unsigned long long)(unsigned long)k, flags, out ? &h : 0);
+    if (err == 0)
+        *out = (HCRYPTHASH)(unsigned long)h;
+    return adv32_capi_result(err);
 }
+__declspec(dllexport) BOOL __stdcall CryptDuplicateHash(HCRYPTHASH h, DWORD* reserved, DWORD flags, HCRYPTHASH* out)
+{
+    if (out)
+        *out = 0;
+    unsigned long long nh = 0;
+    const unsigned err = duet_capi_duplicate((unsigned long long)(unsigned long)h, reserved != 0, flags, out ? &nh : 0);
+    if (err == 0)
+        *out = (HCRYPTHASH)(unsigned long)nh;
+    return adv32_capi_result(err);
+}
+__declspec(dllexport) BOOL __stdcall CryptHashData(HCRYPTHASH h, const BYTE* data, DWORD len, DWORD flags)
+{
+    return adv32_capi_result(duet_capi_hash_data((unsigned long long)(unsigned long)h, data, len, flags));
+}
+__declspec(dllexport) BOOL __stdcall CryptGetHashParam(HCRYPTHASH h, DWORD p, BYTE* data, DWORD* len, DWORD flags)
+{
+    return adv32_capi_result(duet_capi_get_param((unsigned long long)(unsigned long)h, p, data, len, flags));
+}
+__declspec(dllexport) BOOL __stdcall CryptDestroyHash(HCRYPTHASH h)
+{
+    return adv32_capi_result(duet_capi_destroy((unsigned long long)(unsigned long)h));
+}
+// STUB: no symmetric keys exist (CryptDeriveKey/CryptImportKey are absent), so
+// there is nothing to decrypt with.
 __declspec(dllexport) BOOL __stdcall CryptDecrypt(HCRYPTKEY k, HCRYPTHASH h, BOOL final, DWORD flags, BYTE* data,
                                                   DWORD* len)
 {
@@ -91,18 +144,14 @@ __declspec(dllexport) BOOL __stdcall CryptDecrypt(HCRYPTKEY k, HCRYPTHASH h, BOO
     (void)flags;
     (void)data;
     (void)len;
-    return 0;
+    return adv32_fail(ADV32_ERROR_NOT_SUPPORTED);
 }
-__declspec(dllexport) BOOL __stdcall CryptDestroyHash(HCRYPTHASH h)
-{
-    (void)h;
-    return 1;
-}
+/* No export creates a key object, so no key handle is ever valid. */
 __declspec(dllexport) BOOL __stdcall CryptDestroyKey(HCRYPTKEY k)
 {
-    (void)k;
-    return 1;
+    return adv32_fail(k == 0 ? DUET_CAPI_ERROR_INVALID_PARAMETER : DUET_CAPI_NTE_BAD_KEY);
 }
+// STUB: provider enumeration is not implemented; reports no providers.
 __declspec(dllexport) BOOL __stdcall CryptEnumProvidersW(DWORD idx, DWORD* rsv, DWORD flags, DWORD* type, void* name,
                                                          DWORD* nlen)
 {
@@ -112,8 +161,9 @@ __declspec(dllexport) BOOL __stdcall CryptEnumProvidersW(DWORD idx, DWORD* rsv, 
     (void)type;
     (void)name;
     (void)nlen;
-    return 0;
+    return adv32_fail(ADV32_ERROR_NOT_SUPPORTED);
 }
+// STUB: no key objects exist to export.
 __declspec(dllexport) BOOL __stdcall CryptExportKey(HCRYPTKEY k, HCRYPTKEY exp_k, DWORD type, DWORD flags, BYTE* data,
                                                     DWORD* len)
 {
@@ -123,23 +173,14 @@ __declspec(dllexport) BOOL __stdcall CryptExportKey(HCRYPTKEY k, HCRYPTKEY exp_k
     (void)flags;
     (void)data;
     (void)len;
-    return 0;
+    return adv32_fail(ADV32_ERROR_NOT_SUPPORTED);
 }
 __declspec(dllexport) BOOL __stdcall CryptGenRandom(HCRYPTPROV p, DWORD len, BYTE* buf)
 {
     (void)p;
     return duet32_csprng_fill(buf, len);
 }
-__declspec(dllexport) BOOL __stdcall CryptGetHashParam(HCRYPTHASH h, DWORD p, BYTE* data, DWORD* len, DWORD flags)
-{
-    (void)h;
-    (void)p;
-    (void)data;
-    (void)flags;
-    if (len)
-        *len = 0;
-    return 0;
-}
+// STUB: provider parameters are not implemented.
 __declspec(dllexport) BOOL __stdcall CryptGetProvParam(HCRYPTPROV p, DWORD param, BYTE* data, DWORD* len, DWORD flags)
 {
     (void)p;
@@ -148,38 +189,41 @@ __declspec(dllexport) BOOL __stdcall CryptGetProvParam(HCRYPTPROV p, DWORD param
     (void)flags;
     if (len)
         *len = 0;
-    return 0;
+    return adv32_fail(ADV32_ERROR_NOT_SUPPORTED);
 }
+// STUB: no key containers (verify-context provider only).
 __declspec(dllexport) BOOL __stdcall CryptGetUserKey(HCRYPTPROV p, DWORD spec, HCRYPTKEY* out)
 {
     (void)p;
     (void)spec;
     if (out)
         *out = 0;
-    return 0;
+    return adv32_fail(ADV32_ERROR_NOT_SUPPORTED);
 }
-__declspec(dllexport) BOOL __stdcall CryptHashData(HCRYPTHASH h, const BYTE* data, DWORD len, DWORD flags)
-{
-    (void)h;
-    (void)data;
-    (void)len;
-    (void)flags;
-    return 0;
-}
+/* The verify-context CSP is one shared constant handle with no per-acquire
+ * state, so release only validates its arguments.
+ * A foreign handle reports ERROR_INVALID_HANDLE, matching CryptCreateHash;
+ * the Win32 docs also list NTE_BAD_UID for an invalid hProv, the alternative
+ * if a caller is found that tests for it. */
 __declspec(dllexport) BOOL __stdcall CryptReleaseContext(HCRYPTPROV p, DWORD flags)
 {
-    (void)p;
-    (void)flags;
+    if ((unsigned long)p != DUET_CAPI_PROV_HANDLE)
+        return adv32_fail(DUET_CAPI_ERROR_INVALID_HANDLE);
+    if (flags != 0)
+        return adv32_fail(DUET_CAPI_NTE_BAD_FLAGS);
+    // GAP: no per-acquire reference count; the handle stays usable after release - revisit with key containers.
     return 1;
 }
+// STUB: no settable hash parameters (HP_HMAC_INFO needs keyed hashes).
 __declspec(dllexport) BOOL __stdcall CryptSetHashParam(HCRYPTHASH h, DWORD param, const BYTE* data, DWORD flags)
 {
     (void)h;
     (void)param;
     (void)data;
     (void)flags;
-    return 0;
+    return adv32_fail(ADV32_ERROR_NOT_SUPPORTED);
 }
+// STUB: no signing keys exist.
 __declspec(dllexport) BOOL __stdcall CryptSignHashW(HCRYPTHASH h, DWORD spec, const void* desc, DWORD flags, BYTE* sig,
                                                     DWORD* siglen)
 {
@@ -190,7 +234,7 @@ __declspec(dllexport) BOOL __stdcall CryptSignHashW(HCRYPTHASH h, DWORD spec, co
     (void)sig;
     if (siglen)
         *siglen = 0;
-    return 0;
+    return adv32_fail(ADV32_ERROR_NOT_SUPPORTED);
 }
 
 /* Event log stubs. */

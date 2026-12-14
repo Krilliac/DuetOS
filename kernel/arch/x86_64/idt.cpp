@@ -1,6 +1,7 @@
 #include "arch/x86_64/idt.h"
 
 #include "arch/x86_64/gdt.h"
+#include "arch/x86_64/kpti.h"
 
 #include "core/panic.h"
 #include "log/klog.h"
@@ -43,7 +44,9 @@ struct [[gnu::packed]] IdtPointer
     u64 base;
 };
 
-alignas(16) constinit IdtGate g_idt[256] = {};
+// DUETOS_KPTI_ENTRY_DATA: the CPU reads the IDT on every ring-3 interrupt,
+// while the KPTI user root is live.
+alignas(16) DUETOS_KPTI_ENTRY_DATA constinit IdtGate g_idt[256] = {};
 
 // Not constinit — see comment in gdt.cpp. Populated by IdtInit().
 IdtPointer g_idt_pointer;

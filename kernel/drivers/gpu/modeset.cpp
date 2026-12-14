@@ -174,9 +174,12 @@ bool DisplaySetMode(u32 width, u32 height)
     //    path feasibility-probes the new backing before touching the
     //    live resource (so an allocation shortfall is safe), and if the
     //    post-teardown device-command setup fails it rebuilds the
-    //    PREVIOUS mode from scratch. Either way, the freed-and-rebuilt
-    //    backing lives at a NEW address, so step 2 must rebind whenever
-    //    a scanout is live — not only on the requested-mode success.
+    //    PREVIOUS mode on the same backing frames. On success the old
+    //    backing is retired, not freed: virtio_gpu.cpp releases it only
+    //    once FramebufferGet() has moved off it (the rebind in step 2),
+    //    because the lock-free BSOD painter may draw through the
+    //    framebuffer at any time. Step 2 must rebind whenever a scanout
+    //    is live — not only on the requested-mode success.
     const bool applied = VirtioGpuResetScanout(width, height);
     const auto& sc = VirtioGpuScanoutInfo();
 
@@ -184,8 +187,12 @@ bool DisplaySetMode(u32 width, u32 height)
     {
         // Catastrophic: the requested mode failed AND the previous-mode
         // recovery also failed. Nothing to rebind to. The framebuffer
-        // still points at the freed old backing, but there is no live
-        // scanout to repoint it at — surface the failure.
+        // still points at the old backing; VirtioGpuResetScanout keeps
+        // those frames allocated for exactly this case (a later
+        // driver-domain restart re-creates the scanout on them through
+        // VirtioGpuRestoreScanout, without moving the framebuffer), so
+        // the compositor's blits stay in memory the driver owns. Surface
+        // the failure.
         arch::SerialWrite("[modeset] scanout down after reset (no live mode to bind)\n");
         return false;
     }

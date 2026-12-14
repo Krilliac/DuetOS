@@ -881,6 +881,10 @@ i64 WriteControlFileOnTable(CgroupTable* table, u32 cgroup_id, CgroupFsControlFi
             return kCgroupFsErrInval;
         }
         const u32 pid = static_cast<u32>(pid_u64);
+        // GAP: a first attach charges the process alone; threads it already
+        // had stay outside pids.current until they exit (only threads created
+        // after the attach are charged) — revisit when the scheduler exposes a
+        // per-process task count to this layer.
         const u32 existing_cg = CgroupTableLookupPid(table, pid);
         const CgroupStatus st = (existing_cg == kCgroupInvalidId) ? CgroupTableAttachPid(table, cgroup_id, pid)
                                                                   : CgroupTableMigratePid(table, pid, cgroup_id);
@@ -889,6 +893,11 @@ i64 WriteControlFileOnTable(CgroupTable* table, u32 cgroup_id, CgroupFsControlFi
 
     case CgroupFsControlFile::CgroupSubtreeControl:
     {
+        // GAP: the mask is stored and read back only; child lookup, listing
+        // and cgroup.controllers ignore it, so every controller stays enabled
+        // in every cgroup — revisit with the delegation-default decision
+        // (Linux default-off would hide controller files in existing nested
+        // cgroups).
         u8 candidate = GetSubtreeMask(table, cgroup_id);
         u32 token_count = 0u;
         while (NextToken(data, data_len, &cursor, &tok1, &tok1_len))

@@ -28,10 +28,12 @@
  */
 
 #include "shell/shell.h"
+#include "shell/shell_depth.h"
 
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/rtc.h"
 #include "arch/x86_64/serial.h"
+#include "crypto/wipe.h"
 #include "drivers/video/console.h"
 #include "drivers/video/cursor.h"
 #include "drivers/video/theme.h"
@@ -48,8 +50,10 @@
 #include "diag/cleanroom_trace.h"
 #include "diag/crprobe.h"
 #include "power/reboot.h"
+#include "security/auth.h"
 #include "security/exploit_regression.h"
 #include "shell/shell_internal.h"
+#include "shell/shell_pipe.h"
 #include "shell/shell_pkg_rdp.h"
 
 namespace duetos::core::shell::internal
@@ -476,7 +480,9 @@ void CmdTime(u32 argc, char** argv)
     // sub-dispatch goes through the full pipeline (alias /
     // env / redirect), so `time alias` and `time ls /etc`
     // both work.
+    // May hold a secret verb's line (`time login a pw`): wiped on exit.
     char buf[kInputMax];
+    duetos::crypto::ScopeWipe wipe_buf{buf, sizeof(buf)};
     u32 o = 0;
     for (u32 i = 1; i < argc; ++i)
     {
@@ -505,9 +511,18 @@ void CmdTime(u32 argc, char** argv)
 // CmdSource recurses via Dispatch (declared cross-TU above).
 void CmdSource(u32 argc, char** argv)
 {
-    static constinit u32 s_source_depth = 0;
+    // Per invocation chain, like Dispatch's caps (shell_depth.h): joins
+    // the chain of the Dispatch that ran this command.
+    DispatchChain chain;
+    if (!chain.Ok())
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("SOURCE: TOO MANY CONCURRENT SHELL COMMANDS");
+        return;
+    }
+    u32& source_depth = chain.Depths().source;
     constexpr u32 kMaxSourceDepth = 8;
-    if (s_source_depth >= kMaxSourceDepth)
+    if (source_depth >= kMaxSourceDepth)
     {
         ShellSetExit(1);
         ConsoleWriteln("SOURCE: MAX NESTING DEPTH EXCEEDED");
@@ -542,7 +557,7 @@ void CmdSource(u32 argc, char** argv)
         u32& depth;
         explicit SourceDepthGuard(u32& d) : depth(d) { ++depth; }
         ~SourceDepthGuard() { --depth; }
-    } depth_guard(s_source_depth);
+    } depth_guard(source_depth);
 
     char script_lines[kScriptMaxLines][kScriptLineMax];
     const u32 lc = ScriptSplitLines(scratch, n, script_lines, kScriptMaxLines);
@@ -651,7 +666,12 @@ void CmdRepeat(u32 argc, char** argv)
     }
     // Join argv[2..] into one line for Dispatch. Tokenisation
     // of args is preserved verbatim on the join.
+    // The joined line may be a secret verb's (`repeat 1 login a pw`):
+    // wiped with its per-iteration copy on every exit.
     char line[kInputMax];
+    char copy[kInputMax];
+    duetos::crypto::ScopeWipe wipe_line{line, sizeof(line)};
+    duetos::crypto::ScopeWipe wipe_copy{copy, sizeof(copy)};
     u32 o = 0;
     for (u32 i = 2; i < argc; ++i)
     {
@@ -670,7 +690,6 @@ void CmdRepeat(u32 argc, char** argv)
         }
         // Dispatch mutates `line`, so we need a fresh copy
         // each iteration.
-        char copy[kInputMax];
         for (u32 j = 0; j < sizeof(copy); ++j)
         {
             copy[j] = line[j];
@@ -700,14 +719,15 @@ void CmdRepeat(u32 argc, char** argv)
     duetos::arch::Halt();
 }
 
-constexpr u32 kMaxArgs = 8;
-
 // Tokenize `buf` in place. Spaces and tabs are separators; runs
 // of whitespace collapse to a single break. Mutates `buf` —
 // separator bytes get NUL'd so each argv entry is a proper
 // NUL-terminated string sitting inside the original buffer.
-// Stops at kMaxArgs; trailing tokens past the cap are ignored.
-u32 Tokenize(char* buf, char** argv)
+// Stops at kMaxArgs; *truncated reports whether a token was left over
+// (callers refuse such a line: running it would drop arguments).
+static_assert(kMaxArgs == 8, "the TOO MANY ARGUMENTS (MAX 8) messages name kMaxArgs");
+
+u32 Tokenize(char* buf, char** argv, bool* truncated)
 {
     u32 count = 0;
     char* p = buf;
@@ -732,6 +752,11 @@ u32 Tokenize(char* buf, char** argv)
             ++p;
         }
     }
+    while (*p == ' ' || *p == '\t')
+    {
+        ++p;
+    }
+    *truncated = *p != '\0';
     return count;
 }
 
@@ -814,7 +839,8 @@ void ExpandStageAlias(char (&stage)[kInputMax])
 
 void FormatShellLastExit(char (&out)[16])
 {
-    i32 v = ShellLastExit();
+    // i64: negating INT32_MIN in i32 would overflow.
+    i64 v = ShellLastExit();
     u32 n = 0;
     if (v < 0)
     {
@@ -1057,8 +1083,12 @@ void WaitForPipelineChildren(duetos::core::ScopedProcessRef* procs, const u64* p
     }
 }
 
-void ExecuteMultiAbiPipeline(const char* line)
+// `chain_index` names this chain's private tmpfs pipe file (shell_pipe.h)
+// for builtin stages fed by a process stage.
+void ExecuteMultiAbiPipeline(const char* line, u32 chain_index)
 {
+    char pipe_name[kPipeFileNameMax];
+    PipeFileName(chain_index, pipe_name);
     auto* ws = static_cast<PipelineScratch*>(duetos::mm::KMalloc(sizeof(PipelineScratch)));
     if (ws == nullptr)
     {
@@ -1096,7 +1126,14 @@ void ExecuteMultiAbiPipeline(const char* line)
         for (u32 a = 0; a < kMaxArgs; ++a)
             ws->argv[s][a] = nullptr;
 
-        ws->argc[s] = Tokenize(ws->tok_stages[s], ws->argv[s]);
+        bool too_many = false;
+        ws->argc[s] = Tokenize(ws->tok_stages[s], ws->argv[s], &too_many);
+        if (too_many)
+        {
+            ShellSetExit(2);
+            ConsoleWriteln("SHELL: TOO MANY ARGUMENTS (MAX 8), PIPELINE NOT RUN");
+            return;
+        }
         if (ws->argc[s] == 0)
         {
             ShellSetExit(2);
@@ -1188,13 +1225,57 @@ void ExecuteMultiAbiPipeline(const char* line)
 
         if (ws->kind[s] == ShellExternalKind::None)
         {
-            char builtin_cmd[kInputMax] = {};
-            u32 bw = 0;
-            for (u32 k = 0; ws->raw_stages[s][k] != '\0' && bw + 1 < sizeof(builtin_cmd); ++k)
-                builtin_cmd[bw++] = ws->raw_stages[s][k];
+            // A builtin stage that cannot run as asked is refused, never run
+            // altered: a line (plus the pipe path when it reads the previous
+            // stage) that does not fit, a pipe file that cannot be written,
+            // or no free capture level for a mid-pipeline stage.
+            const auto refuse = [&](const char* why)
+            {
+                if (prev_read_pipe >= 0)
+                {
+                    ::duetos::ipc::PipeReleaseRead(static_cast<u32>(prev_read_pipe));
+                    prev_read_pipe = -1;
+                }
+                if (next_pipe >= 0)
+                {
+                    ::duetos::ipc::PipeReleaseRead(static_cast<u32>(next_pipe));
+                    ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(next_pipe));
+                }
+                ConsoleWriteln(why);
+                spawn_failed = true;
+            };
 
-            bool have_tmp_pipe = false;
-            if (prev_read_pipe >= 0)
+            const bool reads_prev = prev_read_pipe >= 0;
+            const char path_prefix[] = " /tmp/";
+            const char* const parts[] = {ws->raw_stages[s], reads_prev ? path_prefix : "", reads_prev ? pipe_name : ""};
+            char builtin_cmd[kInputMax] = {};
+            duetos::crypto::ScopeWipe wipe_cmd{builtin_cmd, sizeof(builtin_cmd)};
+            u32 bw = 0;
+            bool fits = true;
+            for (const char* part : parts)
+            {
+                for (u32 k = 0; fits && part[k] != '\0'; ++k)
+                {
+                    fits = bw + 1 < sizeof(builtin_cmd);
+                    if (fits)
+                    {
+                        builtin_cmd[bw++] = part[k];
+                    }
+                }
+            }
+            builtin_cmd[bw] = '\0';
+            if (!fits)
+            {
+                refuse("SHELL: PIPE LINE TOO LONG");
+                break;
+            }
+            if (reads_prev && CountShellTokens(ws->raw_stages[s], kInputMax) >= kMaxArgs)
+            {
+                refuse("SHELL: PIPE STAGE HAS NO ROOM FOR THE PIPE PATH (MAX 8 ARGS), NOT RUN");
+                break;
+            }
+
+            if (reads_prev)
             {
                 u32 drained = 0;
                 (void)DrainPipeToBufferOrConsole(static_cast<u32>(prev_read_pipe), ws->capture_buf,
@@ -1211,29 +1292,40 @@ void ExecuteMultiAbiPipeline(const char* line)
                     }
                     break;
                 }
-                duetos::fs::TmpFsWrite("__pipe__", ws->capture_buf, drained);
-                have_tmp_pipe = true;
-                const char suffix[] = " /tmp/__pipe__";
-                for (u32 k = 0; suffix[k] != '\0' && bw + 1 < sizeof(builtin_cmd); ++k)
-                    builtin_cmd[bw++] = suffix[k];
+                // Private to this chain (shell_pipe.h), like the builtin pipe.
+                if (!duetos::fs::TmpFsWritePrivate(pipe_name, ws->capture_buf, drained))
+                {
+                    refuse("SHELL: PIPE FILE COULD NOT BE WRITTEN");
+                    break;
+                }
             }
-            builtin_cmd[bw] = '\0';
 
             if (is_last)
             {
                 Dispatch(builtin_cmd);
-                if (have_tmp_pipe)
-                    duetos::fs::TmpFsUnlink("__pipe__");
+                if (reads_prev)
+                    (void)duetos::fs::TmpFsUnlink(pipe_name);
                 final_was_builtin = true;
                 break;
             }
 
             u32 captured = 0;
-            duetos::drivers::video::ConsoleBeginCapture(ws->capture_buf, sizeof(ws->capture_buf), &captured);
-            Dispatch(builtin_cmd);
+            const bool capturing =
+                duetos::drivers::video::ConsoleBeginCapture(ws->capture_buf, sizeof(ws->capture_buf), &captured);
+            if (capturing)
+            {
+                Dispatch(builtin_cmd);
+            }
             duetos::drivers::video::ConsoleEndCapture();
-            if (have_tmp_pipe)
-                duetos::fs::TmpFsUnlink("__pipe__");
+            if (reads_prev)
+                (void)duetos::fs::TmpFsUnlink(pipe_name);
+            if (!capturing)
+            {
+                // Uncaptured, the stage's output would reach the console
+                // (or another capture) and the next stage would get nothing.
+                refuse("SHELL: PIPE CAPTURE BUSY, COMMAND NOT RUN");
+                break;
+            }
 
             const u32 to_push = (captured < ::duetos::ipc::kPipeBufBytes) ? captured : ::duetos::ipc::kPipeBufBytes;
             if (to_push > 0)
@@ -1370,6 +1462,31 @@ constinit const char* const kCommandSet[] = {
 };
 constinit const u32 kCommandCount = sizeof(kCommandSet) / sizeof(kCommandSet[0]);
 
+namespace
+{
+
+// The crash-trace record of one dispatched command: (hash of the command
+// name, argc, 0). No argument content is recorded, for any command: a
+// password argument (the kShellSecretVerbs table in shell_secret_line.h)
+// would otherwise sit in the trace ring as an FNV hash that is cheap to
+// brute-force, and an argv hash has no consumer (tools/cleanroom/
+// decode_hash.py reverses command names only). The name is hashed only
+// when it is a known command (kCommandSet), so a password typed at the
+// prompt by mistake ("command not found") records 0, not its hash. The
+// lookup is a linear scan of kCommandSet once per command: not a hot path.
+void TraceShellCommand(u32 argc, char** argv)
+{
+    bool known = false;
+    for (u32 i = 0; i < kCommandCount && !known; ++i)
+    {
+        known = StrEq(kCommandSet[i], argv[0]);
+    }
+    duetos::core::CleanroomTraceRecord("shell", "command", known ? duetos::core::CleanroomTraceHashToken(argv[0]) : 0,
+                                       argc, 0);
+}
+
+} // namespace
+
 void Prompt()
 {
     // Re-arm the log-line redraw suppressor so the first async klog
@@ -1396,30 +1513,85 @@ void Prompt()
 
 void Dispatch(char* line)
 {
-    // !N / !! history expansion — resolve before tokenizing so
+    // Recursion caps (history / pipe / source) are per invocation chain:
+    // Dispatch runs concurrently on several tasks (keyboard / serial /
+    // terminal / OSK ShellSubmit, drsh), so a shared counter could wrap.
+    // Nested calls on this task join this chain (shell_depth.h).
+    DispatchChain chain;
+    if (!chain.Ok())
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("SHELL: TOO MANY CONCURRENT SHELL COMMANDS");
+        return;
+    }
+    DispatchDepths& depth = chain.Depths();
+    // Wrappers (`time`, `repeat`, `watch`, `assert`, `script`, aliases of
+    // them) re-dispatch with no cap of their own: `alias t=time t` would
+    // recurse until the kernel stack overflowed.
+    if (chain.Nesting() > kMaxDispatchNesting)
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("SHELL: COMMAND NESTING TOO DEEP");
+        return;
+    }
+
+    // Dispatch never writes past the caller's NUL: callers hand in
+    // buffers of every size (a script line is kScriptLineMax = 64
+    // bytes, g_input is kInputMax). History recall and alias
+    // expansion therefore build their result in a buffer owned by
+    // this frame and dispatch / tokenize from that instead.
+    //
+    // !N / !! history expansion -- resolve before tokenizing so
     // the recalled text goes through the full command path as
     // if the user had typed it. Echo the recalled text first so
-    // the user can see what they ran.
+    // the user can see what they ran. HistoryRecallInto never
+    // yields a line starting with '!', so the recalled line itself
+    // cannot expand again; depth.history is the explicit cap on top
+    // of that property (a recalled `source` may legitimately run a
+    // script that holds its own `!` reference, hence > 1).
     if (line[0] == '!')
     {
-        const char* recalled = HistoryExpand(line);
-        if (recalled == nullptr)
+        constexpr u32 kMaxHistoryDepth = 4;
+        if (depth.history >= kMaxHistoryDepth)
         {
-            ConsoleWriteln("SHELL: NO SUCH HISTORY ENTRY");
+            ShellSetExit(1);
+            ConsoleWriteln("SHELL: HISTORY RECALL TOO DEEP");
             return;
         }
-        ConsoleWriteln(recalled);
-        // Copy into g_input (it's the buffer `line` points into)
-        // and recurse once into Dispatch with the new content.
-        // Bounded recursion depth = 1 because the recalled entry
-        // never starts with '!'.
-        u32 i = 0;
-        for (; recalled[i] != '\0' && i + 1 < kInputMax; ++i)
+        char recalled[kInputMax];
+        bool recalled_serial = false;
+        const HistoryRecallResult rr = HistoryRecallInto(line, recalled, sizeof(recalled), &recalled_serial);
+        if (rr != HistoryRecallResult::Expanded)
         {
-            line[i] = recalled[i];
+            ShellSetExit(1);
+            ConsoleWriteln(rr == HistoryRecallResult::TooLong ? "SHELL: HISTORY ENTRY TOO LONG"
+                                                              : "SHELL: NO SUCH HISTORY ENTRY");
+            return;
         }
-        line[i] = '\0';
-        Dispatch(line);
+        // An entry COM1 typed runs as Serial again when recalled from a line
+        // that would otherwise count as Local (security/auth.h AuthChannel);
+        // a Serial / Remote binding already in place stays.
+        const u64 task_id = duetos::sched::CurrentTaskId();
+        bool bound_here = false;
+        if (recalled_serial && duetos::core::AuthTaskChannelOr(task_id, duetos::core::AuthChannel::Local) ==
+                                   duetos::core::AuthChannel::Local)
+        {
+            bound_here = duetos::core::AuthTaskChannelBind(task_id, duetos::core::AuthChannel::Serial);
+            if (!bound_here)
+            {
+                ShellSetExit(1);
+                ConsoleWriteln("SHELL: INPUT CHANNEL TABLE FULL; LINE NOT RUN");
+                duetos::crypto::VolatileZero(recalled, sizeof(recalled));
+                return;
+            }
+        }
+        ShellWriteMaskedLine(recalled);
+        ++depth.history;
+        Dispatch(recalled);
+        --depth.history;
+        if (bound_here)
+            duetos::core::AuthTaskChannelUnbind(task_id);
+        duetos::crypto::VolatileZero(recalled, sizeof(recalled));
         return;
     }
 
@@ -1432,7 +1604,6 @@ void Dispatch(char* line)
     // only thing to skip. A whole-pipeline recursion keeps
     // the implementation self-contained.
     {
-        static constinit u32 s_pipe_depth = 0;
         constexpr u32 kMaxPipeDepth = 8;
         u32 pipe_at = 0;
         bool have_pipe = false;
@@ -1447,7 +1618,7 @@ void Dispatch(char* line)
         }
         if (have_pipe)
         {
-            if (s_pipe_depth >= kMaxPipeDepth)
+            if (depth.pipe >= kMaxPipeDepth)
             {
                 ShellSetExit(1);
                 ConsoleWriteln("SHELL: MAX PIPE DEPTH EXCEEDED");
@@ -1458,7 +1629,7 @@ void Dispatch(char* line)
                 u32& depth;
                 explicit PipeDepthGuard(u32& d) : depth(d) { ++depth; }
                 ~PipeDepthGuard() { --depth; }
-            } pipe_guard(s_pipe_depth);
+            } pipe_guard(depth.pipe);
 
             // Multi-ABI process pipelines (`linuxexec` / `peexec` stages, mixed
             // optionally with builtin producers/consumers) run concurrently
@@ -1466,7 +1637,7 @@ void Dispatch(char* line)
             // `SpawnAttachPipeStdio`) with immediate parent-end release.
             if (PipelineHasExternalStage(line))
             {
-                ExecuteMultiAbiPipeline(line);
+                ExecuteMultiAbiPipeline(line, chain.Index());
                 return;
             }
 
@@ -1495,45 +1666,36 @@ void Dispatch(char* line)
             }
             right[ri] = '\0';
 
-            // Run the LEFT half with output captured.
-            static constexpr u32 kPipeBufMax = duetos::fs::kTmpFsContentMax;
-            static char g_pipe_buf[kPipeBufMax];
-            u32 captured = 0;
-            duetos::drivers::video::ConsoleBeginCapture(g_pipe_buf, kPipeBufMax, &captured);
-            Dispatch(left);
-            duetos::drivers::video::ConsoleEndCapture();
-
-            // Stash captured output in a reserved tmpfs slot.
-            // Use a well-known name so nested pipes share the
-            // space — each level overwrites as it unwinds.
-            constexpr const char* kPipeName = "__pipe__";
-            duetos::fs::TmpFsWrite(kPipeName, g_pipe_buf, captured);
-
-            // Append "/tmp/__pipe__" to the right command so it
-            // receives the prior stage's output as its final arg.
-            // Works for any command that takes a path last:
-            // cat, grep, head, tail, wc, sort, uniq, find (for
-            // find the needle is arg1 and the pipe-file becomes
-            // a spurious extra arg it ignores — fine).
-            char combined[kInputMax];
-            u32 ci = 0;
-            for (u32 i = 0; right[i] != '\0' && ci + 1 < sizeof(combined); ++i)
+            // Run the LEFT half captured, publish its output as this
+            // chain's private tmpfs pipe file and run the RIGHT half with
+            // that path appended (shell_pipe.h). Works for any command
+            // that takes a path last: cat, grep, head, tail, wc, sort,
+            // uniq, find (for find the needle is arg1 and the pipe file
+            // becomes a spurious extra arg it ignores). The right half
+            // recurses here when it holds another pipe.
+            const PipeStageResult pr = RunBuiltinPipeStage(left, right, chain.Index(), &Dispatch);
+            duetos::crypto::VolatileZero(left, sizeof(left));
+            duetos::crypto::VolatileZero(right, sizeof(right));
+            if (pr == PipeStageResult::LineTooLong)
             {
-                combined[ci++] = right[i];
+                ShellSetExit(1);
+                ConsoleWriteln("SHELL: PIPE LINE TOO LONG");
             }
-            const char suffix[] = " /tmp/__pipe__";
-            for (u32 i = 0; suffix[i] != '\0' && ci + 1 < sizeof(combined); ++i)
+            else if (pr == PipeStageResult::CaptureBusy)
             {
-                combined[ci++] = suffix[i];
+                ShellSetExit(1);
+                ConsoleWriteln("SHELL: PIPE CAPTURE BUSY, COMMAND NOT RUN");
             }
-            combined[ci] = '\0';
-
-            // Recurse — the right half may itself contain
-            // another pipe. Final stage writes to the console.
-            Dispatch(combined);
-
-            // Drop the temp file so `ls /tmp` stays clean.
-            duetos::fs::TmpFsUnlink(kPipeName);
+            else if (pr == PipeStageResult::PublishFailed)
+            {
+                ShellSetExit(1);
+                ConsoleWriteln("SHELL: PIPE FILE COULD NOT BE WRITTEN");
+            }
+            else if (pr == PipeStageResult::TooManyArgs)
+            {
+                ShellSetExit(2);
+                ConsoleWriteln("SHELL: PIPE STAGE HAS NO ROOM FOR THE PIPE PATH (MAX 8 ARGS), NOT RUN");
+            }
             return;
         }
     }
@@ -1544,33 +1706,38 @@ void Dispatch(char* line)
     // of the line. One level of expansion; an alias that
     // references another alias is NOT recursively expanded,
     // matching bash's default (`shopt -u expand_aliases`
-    // territory — recursive is a footgun).
+    // territory -- recursive is a footgun). The expansion lands
+    // in `aliased` (this frame), never in the caller's buffer; a
+    // line that would not fit is rejected, not truncated, so a
+    // cut-off argument can never run as a different command.
+    char aliased[kInputMax];
+    // An alias may expand to a secret verb's line (`alias l=login a`).
+    duetos::crypto::ScopeWipe wipe_aliased{aliased, sizeof(aliased)};
     {
-        u32 wend = 0;
-        while (line[wend] != '\0' && line[wend] != ' ' && line[wend] != '\t')
-            ++wend;
-        const char saved = line[wend];
-        line[wend] = '\0';
-        AliasSlot* a = AliasFind(line);
-        line[wend] = saved;
-        if (a != nullptr)
+        const AliasExpandResult ar = AliasExpandInto(line, aliased, sizeof(aliased));
+        if (ar == AliasExpandResult::TooLong)
         {
-            char scratch[kInputMax + kAliasExpansionMax];
-            u32 o = 0;
-            for (u32 i = 0; a->expansion[i] != '\0' && o + 1 < sizeof(scratch); ++i)
-                scratch[o++] = a->expansion[i];
-            for (u32 i = wend; line[i] != '\0' && o + 1 < sizeof(scratch); ++i)
-                scratch[o++] = line[i];
-            scratch[o] = '\0';
-            u32 j = 0;
-            for (; scratch[j] != '\0' && j + 1 < kInputMax; ++j)
-                line[j] = scratch[j];
-            line[j] = '\0';
+            ShellSetExit(1);
+            ConsoleWriteln("SHELL: ALIAS EXPANSION TOO LONG");
+            return;
+        }
+        if (ar == AliasExpandResult::Expanded)
+        {
+            line = aliased;
         }
     }
 
     char* argv[kMaxArgs] = {};
-    const u32 argc = Tokenize(line, argv);
+    bool too_many_args = false;
+    const u32 argc = Tokenize(line, argv, &too_many_args);
+    if (too_many_args)
+    {
+        // Running it with the extra tokens dropped would run a different
+        // command (a cut-off pipe path, a lost flag).
+        ShellSetExit(2);
+        ConsoleWriteln("SHELL: TOO MANY ARGUMENTS (MAX 8), COMMAND NOT RUN");
+        return;
+    }
     if (argc == 0)
     {
         return; // empty submission — no diagnostic, just re-prompt
@@ -1580,47 +1747,19 @@ void Dispatch(char* line)
     // becomes its env value; `/etc/$PATH` stays verbatim. Empty
     // value (undefined var) substitutes as "". `$?` is special-
     // cased to the last command's exit code, decimal-formatted into
-    // a TU-static scratch buffer. Keeping the whole-token rule
+    // `exit_buf` on this frame (Dispatch runs on several tasks at
+    // once, so no shared scratch). Keeping the whole-token rule
     // makes substitution trivial + safe; a real parser lands when
     // someone needs quoted / concatenated expansions.
-    static char env_empty[1] = {'\0'};
-    static char exit_buf[12] = {'\0'};
+    char env_empty[1] = {'\0'};
+    char exit_buf[16] = {'\0'};
     for (u32 i = 1; i < argc; ++i)
     {
         if (argv[i][0] != '$' || argv[i][1] == '\0')
             continue;
         if (argv[i][1] == '?' && argv[i][2] == '\0')
         {
-            // Format the last exit code into the static scratch.
-            // Single shared slot is fine — `$?` doesn't appear in
-            // an argv twice with different values, and this runs
-            // single-threaded inside the shell task.
-            i32 v = ShellLastExit();
-            u32 n = 0;
-            if (v < 0)
-            {
-                exit_buf[n++] = '-';
-                v = -v;
-            }
-            char digits[11];
-            u32 d = 0;
-            if (v == 0)
-            {
-                digits[d++] = '0';
-            }
-            else
-            {
-                while (v > 0)
-                {
-                    digits[d++] = static_cast<char>('0' + (v % 10));
-                    v /= 10;
-                }
-            }
-            while (d > 0 && n + 1 < sizeof(exit_buf))
-            {
-                exit_buf[n++] = digits[--d];
-            }
-            exit_buf[n] = '\0';
+            FormatShellLastExit(exit_buf);
             argv[i] = exit_buf;
             continue;
         }
@@ -1636,8 +1775,7 @@ void Dispatch(char* line)
     ShellSetExit(0);
 
     const char* cmd = argv[0];
-    duetos::core::CleanroomTraceRecord("shell", "command", duetos::core::CleanroomTraceHashToken(cmd), argc,
-                                       duetos::core::CleanroomTraceHashToken((argc > 1) ? argv[1] : nullptr));
+    TraceShellCommand(argc, argv);
     if (StrEq(cmd, "help"))
     {
         CmdHelp();

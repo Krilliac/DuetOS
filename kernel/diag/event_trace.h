@@ -21,12 +21,15 @@
  * SCOPE
  *   - `kEventMaxCpus` (32) cache-line-isolated per-CPU rings, each holding
  *     `kEventPerCpuRingCapacity` (128) records so the aggregate live window
- *     matches `kEventRingCapacity` (4096) with ~130 KiB total BSS.
+ *     matches `kEventRingCapacity` (4096) with ~162 KiB total BSS (records
+ *     plus one u64 sequence word per slot).
  *   - Each event carries `kind` (caller-defined u32), `arg0`, `arg1` (u64s),
  *     CPU slot attribution in `_pad0`, and an automatically-stamped tick count.
  *   - Lockless append via atomic fetch-add on the calling CPU's `total` index
- *     (safe across nested IRQs on the same CPU) and release-store on `kind`
- *     last as the torn-slot publication gate.
+ *     (safe across nested IRQs on the same CPU) and a per-slot sequence lock
+ *     (`seq[]`, odd while written, even = ticket published) as the torn-slot
+ *     publication gate: a snapshot copies a slot only if its sequence names
+ *     the expected ticket before and after the copy.
  *   - Stack-bounded K-way merge in `EventTraceSnapshot` returning up to
  *     `out_capacity` most-recent records sorted oldest-first by `tick`.
  *
@@ -50,7 +53,7 @@ inline constexpr u32 kEventRingCapacity = 4096;
 inline constexpr u32 kEventMaxCpus = 32;
 
 /// Per-CPU ring capacity. `kEventMaxCpus * kEventPerCpuRingCapacity ==
-/// kEventRingCapacity` (32 * 128 == 4096), keeping total BSS ~130 KiB and
+/// kEventRingCapacity` (32 * 128 == 4096), keeping total BSS ~162 KiB and
 /// guaranteeing `EventTraceLiveCount() <= kEventRingCapacity`.
 inline constexpr u32 kEventPerCpuRingCapacity = kEventRingCapacity / kEventMaxCpus;
 
@@ -158,14 +161,98 @@ inline void EventAtomicFenceAcqRel()
 #endif
 }
 
+inline void EventAtomicFenceAcquire()
+{
+#if defined(DUETOS_HOST_TEST) || defined(_MSC_VER)
+    std::atomic_thread_fence(std::memory_order_acquire);
+#else
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
+}
+
+inline void EventAtomicFenceRelease()
+{
+#if defined(DUETOS_HOST_TEST) || defined(_MSC_VER)
+    std::atomic_thread_fence(std::memory_order_release);
+#else
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+}
+
+inline u64 EventAtomicLoadRelaxedU64(const u64* ptr)
+{
+#if defined(DUETOS_HOST_TEST) || defined(_MSC_VER)
+    return std::atomic_ref<u64>(*const_cast<u64*>(ptr)).load(std::memory_order_relaxed);
+#else
+    return __atomic_load_n(ptr, __ATOMIC_RELAXED);
+#endif
+}
+
+inline void EventAtomicStoreRelaxedU64(u64* ptr, u64 value)
+{
+#if defined(DUETOS_HOST_TEST) || defined(_MSC_VER)
+    std::atomic_ref<u64>(*ptr).store(value, std::memory_order_relaxed);
+#else
+    __atomic_store_n(ptr, value, __ATOMIC_RELAXED);
+#endif
+}
+
+inline u32 EventAtomicLoadRelaxedU32(const u32* ptr)
+{
+#if defined(DUETOS_HOST_TEST) || defined(_MSC_VER)
+    return std::atomic_ref<u32>(*const_cast<u32*>(ptr)).load(std::memory_order_relaxed);
+#else
+    return __atomic_load_n(ptr, __ATOMIC_RELAXED);
+#endif
+}
+
+inline void EventAtomicStoreRelaxedU32(u32* ptr, u32 value)
+{
+#if defined(DUETOS_HOST_TEST) || defined(_MSC_VER)
+    std::atomic_ref<u32>(*ptr).store(value, std::memory_order_relaxed);
+#else
+    __atomic_store_n(ptr, value, __ATOMIC_RELAXED);
+#endif
+}
+
+/// Strong CAS; on failure `*expected` receives the current value.
+inline bool EventAtomicCasAcqRelU64(u64* ptr, u64* expected, u64 desired)
+{
+#if defined(DUETOS_HOST_TEST) || defined(_MSC_VER)
+    return std::atomic_ref<u64>(*ptr).compare_exchange_strong(*expected, desired, std::memory_order_acq_rel,
+                                                              std::memory_order_relaxed);
+#else
+    return __atomic_compare_exchange_n(ptr, expected, desired, /*weak=*/false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+#endif
+}
+
 } // namespace detail
+
+/// Per-slot sequence word for record ticket `t` (the value `total` had when
+/// the writer claimed the slot): odd = being written, even = published.
+/// Ticket 0 publishes as 2, so a zeroed slot (seq 0) never matches a ticket.
+inline constexpr u64 EventSlotSeqWriting(u64 ticket)
+{
+    return 2ULL * ticket + 1ULL;
+}
+inline constexpr u64 EventSlotSeqPublished(u64 ticket)
+{
+    return 2ULL * ticket + 2ULL;
+}
 
 /// Cache-line-aligned single-CPU event ring. Each CPU writes only to its own
 /// slot so concurrent tracing across CPUs incurs zero cross-CPU head-counter
 /// cache-line bouncing.
+///
+/// `seq[i]` is ring[i]'s sequence lock (see EventSlotSeq*): a reader accepts
+/// a copy only if the slot held exactly the ticket it expected, published,
+/// both before and after the copy. That rejects a slot a writer is filling,
+/// one already overwritten by a newer lap, and a copy torn by a wrapping
+/// writer, instead of pairing one record's kind with another's payload.
 struct alignas(64) EventTracePerCpuRing
 {
     EventRecord ring[kEventPerCpuRingCapacity];
+    u64 seq[kEventPerCpuRingCapacity];
     u64 total;
     u8 _pad[56];
 };
@@ -186,11 +273,13 @@ struct EventTraceRingSet
             detail::EventAtomicStoreReleaseU64(&cpus[c].total, 0ULL);
             for (u32 i = 0; i < kEventPerCpuRingCapacity; ++i)
             {
-                detail::EventAtomicStoreReleaseU32(&cpus[c].ring[i].kind, kEventNone);
-                cpus[c].ring[i].tick = 0ULL;
-                cpus[c].ring[i]._pad0 = 0u;
-                cpus[c].ring[i].arg0 = 0ULL;
-                cpus[c].ring[i].arg1 = 0ULL;
+                detail::EventAtomicStoreReleaseU64(&cpus[c].seq[i], 0ULL);
+                EventRecord& slot = cpus[c].ring[i];
+                detail::EventAtomicStoreRelaxedU32(&slot.kind, kEventNone);
+                detail::EventAtomicStoreRelaxedU64(&slot.tick, 0ULL);
+                detail::EventAtomicStoreRelaxedU32(&slot._pad0, 0u);
+                detail::EventAtomicStoreRelaxedU64(&slot.arg0, 0ULL);
+                detail::EventAtomicStoreRelaxedU64(&slot.arg1, 0ULL);
             }
         }
     }
@@ -203,17 +292,38 @@ struct EventTraceRingSet
         }
         const u32 cpu = EventTraceClampCpuSlot(raw_cpu_id, kEventMaxCpus);
         EventTracePerCpuRing& r = cpus[cpu];
-        const u64 idx = detail::EventAtomicFetchAddAcqRelU64(&r.total, 1ULL);
-        EventRecord& slot = r.ring[static_cast<u32>(idx % kEventPerCpuRingCapacity)];
-        // Clear `kind` first + barrier so subsequent payload stores cannot hoist
-        // above resetting `kind = kEventNone`.
-        detail::EventAtomicStoreReleaseU32(&slot.kind, kEventNone);
-        detail::EventAtomicFenceAcqRel();
-        slot.tick = tick;
-        slot._pad0 = cpu;
-        slot.arg0 = arg0;
-        slot.arg1 = arg1;
-        detail::EventAtomicStoreReleaseU32(&slot.kind, kind);
+        const u64 ticket = detail::EventAtomicFetchAddAcqRelU64(&r.total, 1ULL);
+        const u32 idx = static_cast<u32>(ticket % kEventPerCpuRingCapacity);
+        EventRecord& slot = r.ring[idx];
+        u64* seq = &r.seq[idx];
+        // Claim the slot (even -> odd) only from an older published ticket.
+        // A writer that finds it odd interrupted another writer of this slot
+        // a whole lap behind (or ahead) - possible only when a nested IRQ /
+        // NMI traced kEventPerCpuRingCapacity events on top of it - and one
+        // that finds a newer ticket would roll the slot back a lap. Either
+        // way this record is dropped (it still counts in `total`): a tracer
+        // that can run in NMI context never waits.
+        u64 cur = detail::EventAtomicLoadRelaxedU64(seq);
+        for (;;)
+        {
+            if ((cur & 1ULL) != 0ULL || cur >= EventSlotSeqPublished(ticket))
+            {
+                return;
+            }
+            if (detail::EventAtomicCasAcqRelU64(seq, &cur, EventSlotSeqWriting(ticket)))
+            {
+                break;
+            }
+        }
+        // The odd seq must be visible before any payload store (pairs with
+        // the reader's acquire fence before its second seq load).
+        detail::EventAtomicFenceRelease();
+        detail::EventAtomicStoreRelaxedU64(&slot.tick, tick);
+        detail::EventAtomicStoreRelaxedU32(&slot.kind, kind);
+        detail::EventAtomicStoreRelaxedU32(&slot._pad0, cpu);
+        detail::EventAtomicStoreRelaxedU64(&slot.arg0, arg0);
+        detail::EventAtomicStoreRelaxedU64(&slot.arg1, arg1);
+        detail::EventAtomicStoreReleaseU64(seq, EventSlotSeqPublished(ticket));
     }
 
     u64 CpuTotalRecords(u32 raw_cpu_id) const
@@ -287,19 +397,33 @@ struct EventTraceRingSet
             head_valid[c] = false;
             while (pos[c] < live[c])
             {
-                const u32 idx = static_cast<u32>((oldest[c] + pos[c]) % kEventPerCpuRingCapacity);
+                const u64 ticket = oldest[c] + pos[c];
+                const u32 idx = static_cast<u32>(ticket % kEventPerCpuRingCapacity);
                 ++pos[c];
-                const u32 k = detail::EventAtomicLoadAcquireU32(&cpus[c].ring[idx].kind);
-                if (k == kEventNone)
+                // Sequence-lock read: the slot must hold exactly `ticket`,
+                // published, before and after the copy. Anything else is a
+                // slot being written, overwritten by a newer lap, or torn by
+                // a wrapping writer mid-copy; skip it rather than return a
+                // record stitched from two events.
+                const u64* seq = &cpus[c].seq[idx];
+                const u64 before = detail::EventAtomicLoadAcquireU64(seq);
+                if (before != EventSlotSeqPublished(ticket))
                 {
                     continue;
                 }
                 const EventRecord& src = cpus[c].ring[idx];
-                head[c].tick = src.tick;
-                head[c].kind = k;
-                head[c]._pad0 = src._pad0;
-                head[c].arg0 = src.arg0;
-                head[c].arg1 = src.arg1;
+                EventRecord copy{};
+                copy.tick = detail::EventAtomicLoadRelaxedU64(&src.tick);
+                copy.kind = detail::EventAtomicLoadRelaxedU32(&src.kind);
+                copy._pad0 = detail::EventAtomicLoadRelaxedU32(&src._pad0);
+                copy.arg0 = detail::EventAtomicLoadRelaxedU64(&src.arg0);
+                copy.arg1 = detail::EventAtomicLoadRelaxedU64(&src.arg1);
+                detail::EventAtomicFenceAcquire();
+                if (detail::EventAtomicLoadRelaxedU64(seq) != before || copy.kind == kEventNone)
+                {
+                    continue;
+                }
+                head[c] = copy;
                 head_valid[c] = true;
                 return;
             }

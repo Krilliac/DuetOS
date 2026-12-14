@@ -223,6 +223,6 @@ bool EnvGet(const Env* e, const char* key, u32 keyLen, JsValue& out);
 bool EnvDefine(Env* e, Arena& a, const char* key, u32 keyLen, const JsValue& v);
 // Assign to an EXISTING binding, walking the parent chain. Returns
 // false if the name is not bound anywhere (caller may auto-global).
-bool EnvAssign(Env* e, const char* key, u32 keyLen, const JsValue& v);
+bool EnvAssign(Env* e, Arena& a, const char* key, u32 keyLen, const JsValue& v);
 
 } // namespace duetos::web::js

@@ -72,15 +72,15 @@ void __cdecl mainCRTStartup(void)
         Out("[d2d1_smoke] CreateSolidColorBrush  = ");
         Out((hr == 0 && brush) ? "PASS\r\n" : "FAIL\r\n");
 
-        /* slot 27 = BeginDraw */
+        /* slot 48 = BeginDraw (SDK ID2D1RenderTarget order) */
         typedef void (*PFN_BD)(void*);
-        ((PFN_BD)rt_vt[27])(rt);
+        ((PFN_BD)rt_vt[48])(rt);
         Out("[d2d1_smoke] BeginDraw              = PASS (returned)\r\n");
 
-        /* slot 26 = Clear(color) */
+        /* slot 47 = Clear(color) */
         float bg[4] = {0.0f, 0.0f, 0.5f, 1.0f}; /* dark blue */
         typedef void (*PFN_Clr)(void*, const void*);
-        ((PFN_Clr)rt_vt[26])(rt, bg);
+        ((PFN_Clr)rt_vt[47])(rt, bg);
         Out("[d2d1_smoke] Clear(dark blue)       = PASS (returned)\r\n");
 
         /* slot 17 = FillRectangle(rect, brush)  rect = 4x float */
@@ -89,9 +89,9 @@ void __cdecl mainCRTStartup(void)
         ((PFN_FR)rt_vt[17])(rt, rect, brush);
         Out("[d2d1_smoke] FillRectangle          = PASS (returned)\r\n");
 
-        /* slot 28 = EndDraw(tag1, tag2) */
+        /* slot 49 = EndDraw(tag1, tag2) */
         typedef long (*PFN_ED)(void*, void*, void*);
-        hr = ((PFN_ED)rt_vt[28])(rt, NULL, NULL);
+        hr = ((PFN_ED)rt_vt[49])(rt, NULL, NULL);
         Out("[d2d1_smoke] EndDraw                = ");
         Out((hr == 0) ? "PASS\r\n" : "FAIL\r\n");
 

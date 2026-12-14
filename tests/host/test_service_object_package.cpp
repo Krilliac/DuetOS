@@ -47,7 +47,8 @@ ServiceDirectoryStatus ServiceDirectoryPublishRegistration(ServiceDirectory*, Se
     return ServiceDirectoryStatus::CorruptState;
 }
 
-ServiceDirectoryStatus ServiceDirectoryCommitJointReady(ServiceDirectory*, ServiceKey, ServiceInstanceToken, bool*)
+ServiceDirectoryStatus ServiceDirectoryCommitJointReady(ServiceDirectory*, ServiceKey, ServiceInstanceToken,
+                                                        ServiceReadinessState*)
 {
     return ServiceDirectoryStatus::CorruptState;
 }

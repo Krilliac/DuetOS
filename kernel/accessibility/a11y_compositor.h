@@ -11,8 +11,11 @@
  * Bridges desktop window (`window_id`) and child widget (`widget_id`) lifecycle
  * events onto `duetos::accessibility` nodes and `duetos::i18n` localized string
  * catalogs:
- *   - Fixed-capacity tracking of up to `kMaxCompositorWindows = 16` windows and
- *     up to `kMaxWidgetsPerWindow = 16` child widgets per window.
+ *   - Fixed-capacity tracking of up to `kMaxCompositorWindows = 40` windows
+ *     (one per desktop window-registry slot, `drivers::video::kMaxWindows`;
+ *     the relation is static_asserted in `i18n/live_ui_hooks.cpp`, the hook
+ *     layer that forwards `WindowRegister` here) and up to
+ *     `kMaxWidgetsPerWindow = 16` child widgets per window.
  *   - Closing a window deterministically destroys every owned child a11y node
  *     and the window root node so no accessibility tree slots leak.
  *   - Localized UI label binding (`BindLocalizedLabel`) binds a window or
@@ -28,8 +31,16 @@
 namespace duetos::accessibility
 {
 
-inline constexpr u32 kMaxCompositorWindows = 16u;
+// Must equal `drivers::video::kMaxWindows`: every live desktop window needs
+// a root node or the screen reader cannot see it (static_assert lives in
+// `i18n/live_ui_hooks.cpp` so this header stays free of video includes).
+inline constexpr u32 kMaxCompositorWindows = 40u;
 inline constexpr u32 kMaxWidgetsPerWindow = 16u;
+
+// Every window binding owns one tree node, so the node pool must be able to
+// hold a root for every window slot. Child widgets share the remainder
+// (64 - 40 = 24 nodes; the kernel apps that register widgets use 8).
+static_assert(kMaxA11yNodes >= kMaxCompositorWindows, "a11y node pool cannot hold one root per window slot");
 inline constexpr u32 kInvalidWindowId = 0u;
 inline constexpr u32 kInvalidWidgetId = 0u;
 

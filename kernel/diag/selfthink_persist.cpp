@@ -80,6 +80,11 @@ void LoadPriorFromDisk()
         const u64 src_off = sizeof(DiskHeader) + i * sizeof(CausalEntry);
         for (u64 b = 0; b < sizeof(CausalEntry); ++b)
             reinterpret_cast<u8*>(&g_prior_ring[i])[b] = g_scratch[src_off + b];
+        // The file is untrusted input (hand-edited, corrupt, or written by
+        // another build): a tag with no NUL would make every reader print
+        // past it into the next entry (B58). The live ring always NULs at
+        // tag[15] (CopyTag caps at 15 chars), so this changes no valid tag.
+        g_prior_ring[i].tag[sizeof(g_prior_ring[i].tag) - 1] = '\0';
     }
     g_prior_count = hdr.entry_count;
     g_prior_loaded = true;

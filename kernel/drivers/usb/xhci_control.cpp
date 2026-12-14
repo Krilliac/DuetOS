@@ -1,10 +1,11 @@
 /*
  * DuetOS — xHCI driver: control-EP0 transfer helpers.
  *
- * Sibling TU. Houses the three building blocks that every control
+ * Sibling TU. Houses the building blocks that every control
  * transfer on a device's default endpoint goes through:
  *
- *   DoControlIn         — IN data stage, common GET_DESCRIPTOR shape
+ *   DoControlInActual   — IN data stage, reports the bytes received
+ *   DoControlIn         — the same, for callers that ignore the length
  *   DoControlNoData     — no data stage, SET_CONFIGURATION / SET_IDLE
  *   ControlOutWithData  — OUT with optional payload, class-specific
  *
@@ -22,15 +23,25 @@ namespace duetos::drivers::usb::xhci::internal
 
 // Generic USB control-IN transfer on EP0. Builds a three-TRB chain
 // (Setup / Data / Status), rings DB[slot_id] target=1, and waits
-// for the Transfer Event matching the Status Stage TRB. On success
-// the device has written `wLength` bytes into `dev->scratch_virt`.
+// for the Transfer Event matching the Status Stage TRB.
+//
+// The Data Stage TRB carries ISP: when the device answers with fewer
+// than wLength bytes the controller posts a Short Packet Transfer
+// Event for the Data TRB (residual = bytes not transferred) and then
+// still runs the Status Stage. That event precedes the Status Stage
+// event in ring order, and every event-ring consumer parks events it
+// doesn't own in the side cache before releasing evt_lock, so once the
+// Status Stage completes the Data Stage event (if any) is already in
+// the cache. Taking it here also keeps it from lingering there.
 //
 // bmRequestType / bRequest / wValue / wIndex / wLength map to the
 // USB 2.0 §9.3 Setup Packet. Direction bit is expected to be IN
-// (bmRequestType & 0x80); IN is the only variant this slice needs.
-bool DoControlIn(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, u16 wLength,
-                 const char* diag)
+// (bmRequestType & 0x80).
+bool DoControlInActual(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex,
+                       u16 wLength, const char* diag, u16* out_actual)
 {
+    if (out_actual != nullptr)
+        *out_actual = 0;
     const u32 setup_lo = u32(bmRequestType) | (u32(bRequest) << 8) | (u32(wValue) << 16);
     const u32 setup_hi = u32(wIndex) | (u32(wLength) << 16);
     const u32 setup_status = 8u;
@@ -40,15 +51,20 @@ bool DoControlIn(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bRequest, u
                        kTrbTypeSetupStage, setup_lo, setup_hi, setup_status, setup_ctl);
     (void)setup_phys;
 
-    const u64 data_phys =
-        EnqueueRingTrb(dev->ep0_ring, dev->ep0_ring_phys, dev->ep0_slots, dev->ep0_idx, dev->ep0_cycle,
-                       kTrbTypeDataStage, u32(dev->scratch_phys), u32(dev->scratch_phys >> 32), wLength, kTrbCtlDirIn);
-    (void)data_phys;
+    const u64 data_phys = EnqueueRingTrb(dev->ep0_ring, dev->ep0_ring_phys, dev->ep0_slots, dev->ep0_idx,
+                                         dev->ep0_cycle, kTrbTypeDataStage, u32(dev->scratch_phys),
+                                         u32(dev->scratch_phys >> 32), wLength, kTrbCtlDirIn | kTrbCtlIsp);
 
     const u64 status_phys = EnqueueRingTrb(dev->ep0_ring, dev->ep0_ring_phys, dev->ep0_slots, dev->ep0_idx,
                                            dev->ep0_cycle, kTrbTypeStatusStage, 0, 0, 0, kTrbCtlIoc);
-    if (status_phys == 0)
+    if (data_phys == 0 || status_phys == 0)
         return false;
+
+    // EP0 TRB slots are reused once the ring wraps: drop any orphan
+    // completion a timed-out earlier transfer left for these addresses
+    // so it can't be mistaken for this transfer's.
+    (void)TrbEventCacheTake(data_phys, nullptr, nullptr, nullptr);
+    (void)TrbEventCacheTake(status_phys, nullptr, nullptr, nullptr);
 
     RingDoorbell(rt, dev->slot_id, 1);
 
@@ -62,6 +78,9 @@ bool DoControlIn(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bRequest, u
         arch::SerialWrite("\n");
         return false;
     }
+    u32 data_code = 0;
+    u32 data_residual = 0;
+    const bool data_event = TrbEventCacheTake(data_phys, &data_code, &data_residual, nullptr);
     const u32 code = (event.status >> 24) & 0xFF;
     if (code != kCompletionCodeSuccess)
     {
@@ -76,7 +95,22 @@ bool DoControlIn(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bRequest, u
         arch::SerialWrite("\n");
         return false;
     }
+    u16 actual = wLength;
+    if (data_event)
+    {
+        if (data_code != kCompletionCodeSuccess && data_code != kCompletionCodeShortPacket)
+            return false;
+        actual = data_residual >= wLength ? u16(0) : u16(wLength - data_residual);
+    }
+    if (out_actual != nullptr)
+        *out_actual = actual;
     return true;
+}
+
+bool DoControlIn(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, u16 wLength,
+                 const char* diag)
+{
+    return DoControlInActual(rt, dev, bmRequestType, bRequest, wValue, wIndex, wLength, diag, nullptr);
 }
 
 // Generic USB control transfer with NO data stage. Used by
@@ -102,6 +136,10 @@ bool DoControlNoData(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bReques
                                            dev->ep0_cycle, kTrbTypeStatusStage, 0, 0, 0, kTrbCtlIoc | kTrbCtlDirIn);
     if (status_phys == 0)
         return false;
+
+    // Reused EP0 slot: drop an orphan completion left at this address
+    // by a timed-out earlier transfer (see DoControlInActual).
+    (void)TrbEventCacheTake(status_phys, nullptr, nullptr, nullptr);
 
     RingDoorbell(rt, dev->slot_id, 1);
 
@@ -148,16 +186,16 @@ bool ControlOutWithData(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bReq
                        kTrbTypeSetupStage, setup_lo, setup_hi, setup_status, setup_ctl);
     (void)setup_phys;
 
+    u64 data_phys = 0;
     if (has_data)
     {
         // Copy payload into the device's scratch page for DMA.
         const auto* src = static_cast<const u8*>(buf);
         for (u16 i = 0; i < len; ++i)
             dev->scratch_virt[i] = src[i];
-        const u64 data_phys =
+        data_phys =
             EnqueueRingTrb(dev->ep0_ring, dev->ep0_ring_phys, dev->ep0_slots, dev->ep0_idx, dev->ep0_cycle,
                            kTrbTypeDataStage, u32(dev->scratch_phys), u32(dev->scratch_phys >> 32), len, /*ctl=*/0);
-        (void)data_phys;
     }
 
     // Status stage IN (opposite of OUT data), IOC=1.
@@ -165,6 +203,12 @@ bool ControlOutWithData(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bReq
                                            dev->ep0_cycle, kTrbTypeStatusStage, 0, 0, 0, kTrbCtlIoc | kTrbCtlDirIn);
     if (status_phys == 0)
         return false;
+    // Reused EP0 slots: drop orphan completions a timed-out earlier
+    // transfer left at these addresses (an error on the Data Stage
+    // posts an event for the Data TRB).
+    if (data_phys != 0)
+        (void)TrbEventCacheTake(data_phys, nullptr, nullptr, nullptr);
+    (void)TrbEventCacheTake(status_phys, nullptr, nullptr, nullptr);
     RingDoorbell(rt, dev->slot_id, 1);
     Trb e{};
     if (!WaitEvent(rt, status_phys, kTrbTypeTransferEvent, &e, 4'000'000))

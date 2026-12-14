@@ -16,8 +16,10 @@
  *          chunked trailers with forbidden-header filtering), 3xx
  *          redirect following with absolute + relative Location
  *          resolution (hop-capped), Set-Cookie callback hook,
- *          caller-supplied Cookie header, optional body sink for
- *          over-cap streaming.
+ *          caller-supplied Cookie header or a per-hop Cookie
+ *          provider, `Host:` with the non-default port, interim 1xx
+ *          responses (other than 101) skipped, URL query/fragment
+ *          split, optional body sink for over-cap streaming.
  *   GAP  — gzip/deflate content-encoding, HTTP/2, 100-continue,
  *          multipart bodies, connection pooling / reuse across
  *          hosts.
@@ -49,7 +51,9 @@ inline constexpr u32 kMaxHostLen = 256;  // host portion
 inline constexpr u32 kMaxPathLen = 1024; // path+query portion
 inline constexpr u32 kMaxReasonLen = 64; // status reason phrase
 inline constexpr u32 kDefaultMaxRedirects = 5;
-inline constexpr u32 kRequestBufCap = 4096; // outbound request bytes
+inline constexpr u32 kRequestBufCap = 4096;      // outbound request bytes
+inline constexpr u32 kMaxCookieHeaderLen = 1024; // per-hop provider Cookie: value
+inline constexpr u32 kMaxInterimResponses = 8;   // 1xx blocks skipped before the final response
 
 // -----------------------------------------------------------------
 // Byte transport. Mirrors the callback shape `tls` uses so a TLS
@@ -97,6 +101,20 @@ using HttpBodySink = bool (*)(const u8* data, u32 len, void* ctx);
 // with the raw header value (decoupled from the cookie module).
 using HttpSetCookie = void (*)(const char* header_value, void* ctx);
 
+// Per-hop Cookie provider. When set, HttpRequest calls it before every
+// request it sends (the first one and each followed redirect hop) with
+// that hop's target, and sends what it writes into `buf` (NUL-terminated,
+// `cap` bytes) as the Cookie header; it returns the length, 0 for none.
+// `cookie_header` is ignored while a provider is set. The provider also
+// tells the caller which target the following Set-Cookie headers belong
+// to: `host` / `path` point into HttpRequest's own buffers, hold this
+// hop's target until the next hop starts, and dangle once HttpRequest
+// returns. `path` is the request target (it may carry a `?query`).
+// Called with `cookie_ctx`. A cross-origin redirect disables it together
+// with `on_set_cookie` (no cookies ride a cross-origin hop).
+using HttpCookieProvider = u32 (*)(bool scheme_https, const char* host, const char* path, char* buf, u32 cap,
+                                   void* ctx);
+
 // -----------------------------------------------------------------
 // Connect hook for redirect following. When a redirect points at a
 // host/port/scheme, HTTP needs a fresh transport. The caller
@@ -142,8 +160,9 @@ struct HttpRequestSpec
     HttpBodySink body_sink = nullptr;
     void* sink_ctx = nullptr;
 
-    // Cookie hook.
+    // Cookie hooks (both receive cookie_ctx).
     HttpSetCookie on_set_cookie = nullptr;
+    HttpCookieProvider cookie_provider = nullptr;
     void* cookie_ctx = nullptr;
 };
 

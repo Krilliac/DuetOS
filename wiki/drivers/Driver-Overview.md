@@ -24,7 +24,7 @@ directly.
 | Storage | `kernel/drivers/storage/` | NVMe, AHCI, RAID, SDHCI (`sdhci_blk`) |
 | USB | `kernel/drivers/usb/` | xHCI host + HID/MSC/CDC-ECM/RNDIS/UAC/UVC/Printer/BTUSB + USB4 Connection Manager (`usb4_pci` NHI) |
 | Network | `kernel/drivers/net/` | AMD PCnet and exact-identity RTL8125 (wired); mt76 / iwlwifi / rtl88xx / bcm43xx / ath9k_htc (wireless shells) |
-| GPU | `kernel/drivers/gpu/` | virtio-gpu, Intel/AMD/NVIDIA discovery |
+| GPU | `kernel/drivers/gpu/` | virtio-gpu; Intel/AMD discovery + bring-up; NVIDIA discovery-only (GSP staging, no GPU register writes) |
 | Audio | `kernel/drivers/audio/` | Intel HDA |
 | Input | `kernel/drivers/input/` | PS/2 keyboard/mouse, HID keyboard/gamepad, Precision Touchpad (`touchpad_hid`), IME |
 | TTY | `kernel/drivers/tty/` | POSIX PTY master/slave pairs (`/dev/ptmx`, `/dev/pts/*` via `devpts`) |
@@ -103,7 +103,7 @@ userland. See [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 <!-- AUTO:driver_list -->
 | Class | Source files | Path |
 |-------|--------------|------|
-| `audio` | 6 | `kernel/drivers/audio/` |
+| `audio` | 7 | `kernel/drivers/audio/` |
 | `gpu` | 30 | `kernel/drivers/gpu/` |
 | `input` | 8 | `kernel/drivers/input/` |
 | `iommu` | 6 | `kernel/drivers/iommu/` |
@@ -114,10 +114,10 @@ userland. See [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 | `power` | 2 | `kernel/drivers/power/` |
 | `psp` | 1 | `kernel/drivers/psp/` |
 | `storage` | 6 | `kernel/drivers/storage/` |
-| `tpm` | 5 | `kernel/drivers/tpm/` |
+| `tpm` | 9 | `kernel/drivers/tpm/` |
 | `tty` | 2 | `kernel/drivers/tty/` |
 | `usb` | 26 | `kernel/drivers/usb/` |
-| `video` | 56 | `kernel/drivers/video/` |
+| `video` | 60 | `kernel/drivers/video/` |
 | `virtio` | 11 | `kernel/drivers/virtio/` |
 <!-- /AUTO:driver_list -->
 

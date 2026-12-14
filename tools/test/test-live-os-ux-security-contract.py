@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import shutil
 import socket
 import struct
@@ -33,6 +34,32 @@ def _load_module(mod_name: str, path: Path):
 
 
 suite_mod = _load_module("live_os_ux_and_security_suite", ROOT / "tools" / "test" / "live-os-ux-and-security-suite.py")
+
+
+# The production QmpClient fixes a 5 s socket timeout, sized for a real QEMU. The
+# in-process mock QMP server shares this box's CPU with whatever else is running,
+# so on a starved host a reply can legitimately take longer. Widen the timeout for
+# these tests only; the production module is not modified.
+_MOCK_QMP_SOCKET_TIMEOUT_S = 120.0
+_production_qmp_connect = suite_mod.QmpClient.connect.__func__
+
+
+def _patient_qmp_connect(cls, *args, **kwargs):
+    client = _production_qmp_connect(cls, *args, **kwargs)
+    client.sock.settimeout(_MOCK_QMP_SOCKET_TIMEOUT_S)
+    return client
+
+
+suite_mod.QmpClient.connect = classmethod(_patient_qmp_connect)
+
+# A-S3: the kernel prints a per-boot admin one-time password to serial; the
+# live purple stage must use it (and the forced change), never admin/admin.
+_PURPLE_OTP = "abcd2345efgh6789"
+_PURPLE_BOOT_SERIAL = (
+    "[purple] self-test PASS\n"
+    "boot : metrics bringup-complete\n"
+    f"[auth] first-boot admin one-time password: {_PURPLE_OTP}\n"
+)
 pentest_mod = _load_module("run_pentest_gui", ROOT / "tools" / "security" / "run_pentest_gui.py")
 import drsh_attack  # noqa: E402
 import drsh_desktop  # noqa: E402
@@ -49,7 +76,10 @@ class GrubAndPentestGuiContractTests(unittest.TestCase):
         self.assertEqual(used_idx, idx)
         self.assertIn(f"set default={idx}", patched)
         self.assertIn("set timeout=0", patched)
-        self.assertNotIn("set default=11", patched)
+        original_default = re.search(r"^set default=(\S+)$", grub_text, flags=re.MULTILINE)
+        self.assertIsNotNone(original_default)
+        self.assertNotEqual(original_default.group(1), str(idx), "pentest entry must not be the menu default")
+        self.assertNotIn(original_default.group(0), patched)
         self.assertNotIn("set timeout=10", patched)
 
     def test_patch_pentest_grub_cfg_rejects_missing_directives(self) -> None:
@@ -342,7 +372,9 @@ class _MockQmpServer:
         self.commands: list[dict[str, object]] = []
         self.key_chords: list[tuple[str, ...]] = []
         self.hmp_lines: list[str] = []
+        self.submitted_lines: list[str] = []
         self._frame_seq = 0
+        self._frame_cache: dict[tuple[bool, int], bytes] = {}
         self._light_theme = False
         self._tty_line = ""
         self._stop = threading.Event()
@@ -357,7 +389,14 @@ class _MockQmpServer:
             return
         seq = 1 if self.mode == "frozen" else self._frame_seq
         seed = (seq * 37) & 0xFF
-        if self._light_theme and self.mode != "dark_stuck_on_light":
+        light = self._light_theme and self.mode != "dark_stuck_on_light"
+        # A 900 KB frame is rebuilt per screendump otherwise; on a starved box that
+        # CPU time alone can outlast the client's fixed 5 s QMP socket timeout.
+        cached = self._frame_cache.get((light, seed))
+        if cached is not None:
+            filename.write_bytes(cached)
+            return
+        if light:
             palette = (
                 bytes([235, 240, 248]),
                 bytes([220, 228, 240]),
@@ -376,7 +415,9 @@ class _MockQmpServer:
         tile = b"".join(palette)
         repeats = (w * h * 3) // len(tile) + 1
         rgb = (tile * repeats)[: w * h * 3]
-        filename.write_bytes(f"P6\n{w} {h}\n255\n".encode("ascii") + rgb)
+        frame = f"P6\n{w} {h}\n255\n".encode("ascii") + rgb
+        self._frame_cache[(light, seed)] = frame
+        filename.write_bytes(frame)
 
     def _append_serial(self, line: str) -> None:
         with self.serial_log.open("a", encoding="utf-8") as fh:
@@ -389,77 +430,85 @@ class _MockQmpServer:
                 conn, _ = self.sock.accept()
             except OSError:
                 continue
-            with conn:
-                stream = conn.makefile("rwb", buffering=0)
-                stream.write(b'{"QMP":{"version":{"qemu":{"major":8,"minor":2,"micro":0}},"capabilities":[]}}\r\n')
-                while not self._stop.is_set():
-                    raw = stream.readline()
-                    if not raw:
-                        break
-                    req = json.loads(raw.decode("utf-8"))
-                    self.commands.append(req)
-                    cmd = req.get("execute")
-                    args = req.get("arguments", {})
-                    if cmd == "send-key":
-                        keys = tuple(str(k.get("data")) for k in args.get("keys", []))
-                        self.key_chords.append(keys)
-                        if keys == ("ctrl", "esc"):
-                            self._append_serial("[ui] ^Esc Start menu toggle")
-                        elif keys == ("alt", "tab"):
-                            self._append_serial("[ui] alt-tab")
-                        elif keys == ("ctrl", "alt", "left"):
-                            self._append_serial("[ui] snap-left")
-                        elif keys == ("ctrl", "alt", "right"):
-                            self._append_serial("[ui] snap-right")
-                        elif keys == ("ctrl", "alt", "y"):
-                            self._append_serial("[ui] theme -> Slate10")
-                        elif keys == ("ctrl", "alt", "1"):
-                            self._light_theme = False
-                            self._append_serial("[ui] theme set -> classic")
-                        elif keys == ("ctrl", "alt", "4"):
-                            self._light_theme = False
-                            self._append_serial("[ui] theme set -> duet")
-                        elif keys == ("ctrl", "alt", "5"):
-                            self._light_theme = True
-                            self._append_serial("[ui] theme set -> duetlight")
-                        elif keys == ("ctrl", "f"):
-                            self._append_serial("[ui] ^F notes toggle find bar")
-                        elif len(keys) == 1 and len(keys[0]) == 1 and keys[0].isalnum():
-                            self._tty_line += keys[0]
-                        elif keys == ("spc",):
-                            self._tty_line += " "
-                        elif keys == ("ret",):
-                            submitted = self._tty_line.strip()
-                            self._tty_line = ""
-                            if submitted == "purple":
-                                if self.purple_mode == "pass_20":
-                                    self._append_serial(
-                                        "[purple] scorecard (complete=1):\n"
-                                        "[purple]   attacks: run=0x14 passed=0x14 failed=0x0 skipped=0x0\n"
-                                        "[purple]   events: observed=0x7 dropped=0x0 runbooks=0x2 policy_changes=0x2\n"
-                                        "[purple]   coverage: 100% (passed/effective)"
-                                    )
-                                elif self.purple_mode == "fail_partial":
-                                    self._append_serial(
-                                        "[purple] scorecard (complete=1):\n"
-                                        "[purple]   attacks: run=0x14 passed=0x12 failed=0x2 skipped=0x0\n"
-                                        "[purple]   coverage: 90% (passed/effective)"
-                                    )
-                                elif self.purple_mode == "panic":
-                                    self._append_serial(
-                                        "** CPU EXCEPTION **\n"
-                                        '[panic-summary] subsystem=arch/traps msg="#PF Page fault" value=0x0'
-                                    )
-                    elif cmd == "human-monitor-command":
-                        cmdline = str(args.get("command-line", ""))
-                        self.hmp_lines.append(cmdline)
-                        if cmdline == "mouse_button 1":
-                            self._append_serial("[ui] show-desktop ON")
-                        elif cmdline == "mouse_button 2":
-                            self._append_serial("[ui] right-click target=taskbar\n[ui] right-click target=desktop")
-                    elif cmd == "screendump":
-                        self._write_ppm(Path(str(args["filename"])))
-                    stream.write(b'{"return": {}}\r\n')
+            # One thread per connection: a client that times out its handshake and
+            # reconnects must not be stuck behind the abandoned first connection.
+            threading.Thread(target=self._serve_conn, args=(conn,), daemon=True).start()
+
+    def _serve_conn(self, conn: socket.socket) -> None:
+        with conn:
+            # Buffered reads (not one recv() per byte) and one sendall per reply
+            # keep GIL hand-offs low when the box is oversubscribed.
+            stream = conn.makefile("rb")
+            conn.sendall(b'{"QMP":{"version":{"qemu":{"major":8,"minor":2,"micro":0}},"capabilities":[]}}\r\n')
+            while not self._stop.is_set():
+                raw = stream.readline()
+                if not raw:
+                    break
+                req = json.loads(raw.decode("utf-8"))
+                self.commands.append(req)
+                cmd = req.get("execute")
+                args = req.get("arguments", {})
+                if cmd == "send-key":
+                    keys = tuple(str(k.get("data")) for k in args.get("keys", []))
+                    self.key_chords.append(keys)
+                    if keys == ("ctrl", "esc"):
+                        self._append_serial("[ui] ^Esc Start menu toggle")
+                    elif keys == ("alt", "tab"):
+                        self._append_serial("[ui] alt-tab")
+                    elif keys == ("ctrl", "alt", "left"):
+                        self._append_serial("[ui] snap-left")
+                    elif keys == ("ctrl", "alt", "right"):
+                        self._append_serial("[ui] snap-right")
+                    elif keys == ("ctrl", "alt", "y"):
+                        self._append_serial("[ui] theme -> Slate10")
+                    elif keys == ("ctrl", "alt", "1"):
+                        self._light_theme = False
+                        self._append_serial("[ui] theme set -> classic")
+                    elif keys == ("ctrl", "alt", "4"):
+                        self._light_theme = False
+                        self._append_serial("[ui] theme set -> duet")
+                    elif keys == ("ctrl", "alt", "5"):
+                        self._light_theme = True
+                        self._append_serial("[ui] theme set -> duetlight")
+                    elif keys == ("ctrl", "f"):
+                        self._append_serial("[ui] ^F notes toggle find bar")
+                    elif len(keys) == 1 and len(keys[0]) == 1 and keys[0].isalnum():
+                        self._tty_line += keys[0]
+                    elif keys == ("spc",):
+                        self._tty_line += " "
+                    elif keys == ("ret",):
+                        submitted = self._tty_line.strip()
+                        self._tty_line = ""
+                        self.submitted_lines.append(submitted)
+                        if submitted == "purple":
+                            if self.purple_mode == "pass_20":
+                                self._append_serial(
+                                    "[purple] scorecard (complete=1):\n"
+                                    "[purple]   attacks: run=0x14 passed=0x14 failed=0x0 skipped=0x0\n"
+                                    "[purple]   events: observed=0x7 dropped=0x0 runbooks=0x2 policy_changes=0x2\n"
+                                    "[purple]   coverage: 100% (passed/effective)"
+                                )
+                            elif self.purple_mode == "fail_partial":
+                                self._append_serial(
+                                    "[purple] scorecard (complete=1):\n"
+                                    "[purple]   attacks: run=0x14 passed=0x12 failed=0x2 skipped=0x0\n"
+                                    "[purple]   coverage: 90% (passed/effective)"
+                                )
+                            elif self.purple_mode == "panic":
+                                self._append_serial(
+                                    "** CPU EXCEPTION **\n"
+                                    '[panic-summary] subsystem=arch/traps msg="#PF Page fault" value=0x0'
+                                )
+                elif cmd == "human-monitor-command":
+                    cmdline = str(args.get("command-line", ""))
+                    self.hmp_lines.append(cmdline)
+                    if cmdline == "mouse_button 1":
+                        self._append_serial("[ui] show-desktop ON")
+                    elif cmdline == "mouse_button 2":
+                        self._append_serial("[ui] right-click target=taskbar\n[ui] right-click target=desktop")
+                elif cmd == "screendump":
+                    self._write_ppm(Path(str(args["filename"])))
+                conn.sendall(b'{"return": {}}\r\n')
 
     def close(self) -> None:
         self._stop.set()
@@ -566,7 +615,7 @@ class LiveSuiteEndToEndMockQmpTests(unittest.TestCase):
             out_ok = Path(tmp) / "purple_ok"
             out_ok.mkdir(parents=True, exist_ok=True)
             slog_ok = out_ok / "serial.log"
-            slog_ok.write_text("[purple] self-test PASS\nboot : metrics bringup-complete\n", encoding="utf-8")
+            slog_ok.write_text(_PURPLE_BOOT_SERIAL, encoding="utf-8")
             srv_ok = _MockQmpServer(slog_ok, purple_mode="pass_20")
             try:
                 args = suite_mod.parse_args(
@@ -591,11 +640,51 @@ class LiveSuiteEndToEndMockQmpTests(unittest.TestCase):
             self.assertEqual(rc_ok, 0, summary_ok)
             self.assertTrue(summary_ok["ok"])
             self.assertIn("live_admin_purple_scorecard", [s["name"] for s in summary_ok["stages"]])
+            # No well-known credential (A-S3): the stage logs in with the one-time
+            # password from serial and completes the forced change in one line.
+            logins = [ln for ln in srv_ok.submitted_lines if ln.startswith("login admin")]
+            self.assertEqual(len(logins), 1, srv_ok.submitted_lines)
+            parts = logins[0].split()
+            self.assertEqual(parts[:3], ["login", "admin", _PURPLE_OTP])
+            self.assertEqual(len(parts), 4)
+            self.assertNotEqual(parts[3], _PURPLE_OTP)
+            self.assertNotIn("login admin admin", srv_ok.submitted_lines)
+
+            # Without the one-time password line on serial the stage fails closed
+            # instead of guessing a password.
+            out_noopt = Path(tmp) / "purple_no_otp"
+            out_noopt.mkdir(parents=True, exist_ok=True)
+            slog_noopt = out_noopt / "serial.log"
+            slog_noopt.write_text("[purple] self-test PASS\nboot : metrics bringup-complete\n", encoding="utf-8")
+            srv_noopt = _MockQmpServer(slog_noopt, purple_mode="pass_20")
+            try:
+                args_noopt = suite_mod.parse_args(
+                    [
+                        "--connect-only",
+                        "--qmp-endpoint",
+                        f"tcp:127.0.0.1:{srv_noopt.port}",
+                        "--serial-log",
+                        str(slog_noopt),
+                        "--out-dir",
+                        str(out_noopt),
+                        "--settle",
+                        "0",
+                        "--step-delay",
+                        "0.0005",
+                        "--run-purple",
+                    ]
+                )
+                summary_noopt, rc_noopt = suite_mod.run_suite(args_noopt)
+            finally:
+                srv_noopt.close()
+            self.assertEqual(rc_noopt, 1)
+            self.assertIn("live_admin_purple_scorecard", summary_noopt["stages_failed"])
+            self.assertFalse(any(ln.startswith("login") for ln in srv_noopt.submitted_lines))
 
             out_bad = Path(tmp) / "purple_bad"
             out_bad.mkdir(parents=True, exist_ok=True)
             slog_bad = out_bad / "serial.log"
-            slog_bad.write_text("[purple] self-test PASS\nboot : metrics bringup-complete\n", encoding="utf-8")
+            slog_bad.write_text(_PURPLE_BOOT_SERIAL, encoding="utf-8")
             srv_bad = _MockQmpServer(slog_bad, purple_mode="fail_partial")
             try:
                 args_bad = suite_mod.parse_args(
@@ -624,7 +713,7 @@ class LiveSuiteEndToEndMockQmpTests(unittest.TestCase):
             out_panic = Path(tmp) / "purple_panic"
             out_panic.mkdir(parents=True, exist_ok=True)
             slog_panic = out_panic / "serial.log"
-            slog_panic.write_text("[purple] self-test PASS\nboot : metrics bringup-complete\n", encoding="utf-8")
+            slog_panic.write_text(_PURPLE_BOOT_SERIAL, encoding="utf-8")
             srv_panic = _MockQmpServer(slog_panic, purple_mode="panic")
             try:
                 args_panic = suite_mod.parse_args(

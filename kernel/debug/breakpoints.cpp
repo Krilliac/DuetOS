@@ -27,7 +27,10 @@
 
 #include "debug/breakpoints.h"
 
+#include "acpi/acpi.h"
 #include "arch/x86_64/smp.h"
+#include "arch/x86_64/user_rflags.h"
+#include "cpu/percpu.h"
 #include "log/klog.h"
 #include "proc/process.h"
 #include "mm/address_space.h"
@@ -109,18 +112,38 @@ BpEntry g_hw_table[kMaxHwSlots]{};
 u32 g_next_id = 1;
 bool g_inited = false;
 
-// Single-step reinsertion state. Populated by HandleBreakpoint when
-// a SW BP fires; consumed by HandleDebug on the following #DB that
-// the set-TF raises. Phase 1 is single-CPU, so one pending reinsert
-// slot suffices; a second SW BP hit while reinsert is pending is a
-// reentrancy bug and gets logged + dropped.
+// Single-step reinsertion state. A SW BP hit restores the original byte,
+// sets RFLAGS.TF and records a slot here; the #DB that TF raises after the
+// original instruction re-patches 0xCC and frees the slot.
+//
+// A slot is owned by the context that will take the step (task id; CPU id
+// only before the scheduler has a current task). Ownership matters on SMP,
+// and on UP too: iretq with TF+IF set can take an IRQ, and the kernel
+// preempts from IRQ, before the stepped instruction runs, so a different
+// task can hit another BP (or take an unrelated BS #DB) while this step is
+// still pending. Only the owner's #DB consumes its slot. A context nesting
+// hits (BP inside a BP's step window) holds several slots; its newest one
+// (highest `seq`) is the innermost pending step.
+//
+// `debugger_step` records that a debugger also asked for this step (GDB
+// `s` / `vCont;s` from the breakpoint stop, via BpNoteDebuggerResume, or
+// TF already set by someone else when the BP fired). After the re-patch
+// the #DB is then the debugger's stop, so BpHandleDebug leaves it
+// unclaimed for gdb::HandleDebugException.
+constexpr usize kMaxReinsertSlots = 8;
+constexpr usize kMaxBpCpus = acpi::kMaxCpus;
+constexpr u64 kNoTask = ~0ULL; // sched::CurrentTaskId() "no current task"
 struct ReinsertSlot
 {
     bool pending;
+    bool debugger_step; // a debugger owns this step too: after the re-patch the #DB is its stop
+    u32 owner_cpu;      // compared only while owner_task == kNoTask (pre-scheduler boot)
+    u64 owner_task;
     u64 addr;
-    u8 orig_byte;
+    u64 seq; // hit order; a context's newest slot is its innermost pending step
 };
-ReinsertSlot g_reinsert{};
+ReinsertSlot g_reinsert[kMaxReinsertSlots]{};
+u64 g_reinsert_seq = 0;
 
 // Phase 3 stepping state. Set by BpStep when the operator wants
 // to advance one instruction and re-suspend; consumed by the #DB
@@ -134,17 +157,17 @@ struct SteppingSlot
 };
 SteppingSlot g_stepping{};
 
-// Re-entrancy depth for the trap-handler entry points. A non-zero
-// value means a BP fired while we were already inside one of the
-// handlers on this CPU — the cause is almost always a BP attached
-// to a function the handler itself reaches (klog, the symbol
-// resolver, the allocator). The unsafe-zone install gate
-// catches this at install time for the common cases; the
-// counter is the backstop for paths the gate doesn't know
-// about (HW write watches, AllowUnsafe overrides). Phase 1 is
-// single-CPU, so a plain int suffices; v0 SMP grows this to a
-// per-CPU array.
-u32 g_handler_depth = 0;
+// Re-entrancy depth for the trap-handler entry points, per CPU. A non-zero
+// value means a BP fired while this CPU was already inside one of the
+// handlers — the cause is almost always a BP attached to a function the
+// handler itself reaches (klog, the symbol resolver, the allocator). The
+// unsafe-zone install gate catches this at install time for the common
+// cases; the counter is the backstop for paths the gate doesn't know about
+// (HW write watches, AllowUnsafe overrides). Indexed by the trapping CPU's
+// id: #BP and #DB enter through interrupt gates (IF=0), so the id is stable
+// for the handler's lifetime, and cpu ids are bounded by acpi::kMaxCpus.
+// One global counter made a second CPU's unrelated hit look like recursion.
+u32 g_handler_depth[kMaxBpCpus]{};
 
 bool IsInKernelText(u64 va)
 {
@@ -155,9 +178,12 @@ bool IsInKernelText(u64 va)
 
 // Patch a single byte in kernel .text. Flips the containing 4 KiB
 // page writable, writes the byte, flips it back to R+X. Caller
-// MUST hold g_lock. Phase 1 single-CPU — other CPUs executing
-// from this page during the W window are not a concern because
-// there are no other CPUs.
+// MUST hold g_lock.
+// GAP: no cross-CPU TLB shootdown (SetPteFlags4K invlpg's only this CPU) and
+// no cross-modifying-code serialisation of the other CPUs — revisit with SMP
+// software breakpoints. BpInstallSoftware refuses installs with more than one
+// CPU online, but a BP installed before the APs start (the DUETOS_GDB_DEMO
+// stop) is still re-patched by its hit / step after they come up.
 void PokeByte(u64 va, u8 byte)
 {
     const u64 page = va & ~0xFFFULL;
@@ -175,6 +201,88 @@ void PokeByte(u64 va, u8 byte)
 u8 PeekByte(u64 va)
 {
     return *reinterpret_cast<volatile u8*>(va);
+}
+
+// True iff `s` is a pending reinsert owned by the context (task, cpu_id).
+// The CPU id only identifies a context while there is no current task
+// (pre-scheduler boot, where the BP self-test runs). Caller holds g_lock.
+bool ReinsertOwnedBy(const ReinsertSlot& s, u64 task, u32 cpu_id)
+{
+    return s.pending && s.owner_task == task && (task != kNoTask || s.owner_cpu == cpu_id);
+}
+
+// The current context's innermost pending reinsert (its newest slot), or
+// nullptr. Trap / stop-loop context (IF=0); caller holds g_lock.
+ReinsertSlot* FindReinsertForCurrent()
+{
+    const u64 task = sched::CurrentTaskId();
+    const u32 cpu_id = cpu::CurrentCpuIdOrBsp();
+    ReinsertSlot* newest = nullptr;
+    for (auto& s : g_reinsert)
+    {
+        if (ReinsertOwnedBy(s, task, cpu_id) && (newest == nullptr || s.seq > newest->seq))
+            newest = &s;
+    }
+    return newest;
+}
+
+// Record a pending reinsert at `addr` for the current context. Reuses the
+// context's own slot for the same address (a BP re-installed at PC while
+// its step was pending, then hit again), else takes the first free slot.
+// Returns nullptr when every slot is busy. Trap context (IF=0); caller
+// holds g_lock.
+ReinsertSlot* ClaimReinsertSlot(u64 addr, bool debugger_step)
+{
+    const u64 task = sched::CurrentTaskId();
+    const u32 cpu_id = cpu::CurrentCpuIdOrBsp();
+    ReinsertSlot* slot = nullptr;
+    for (auto& s : g_reinsert)
+    {
+        if (ReinsertOwnedBy(s, task, cpu_id) && s.addr == addr)
+        {
+            slot = &s;
+            break;
+        }
+    }
+    if (slot == nullptr)
+    {
+        for (auto& s : g_reinsert)
+        {
+            if (!s.pending)
+            {
+                slot = &s;
+                break;
+            }
+        }
+    }
+    if (slot == nullptr)
+        return nullptr;
+    slot->pending = true;
+    slot->debugger_step = debugger_step;
+    slot->owner_cpu = cpu_id;
+    slot->owner_task = task;
+    slot->addr = addr;
+    slot->seq = ++g_reinsert_seq;
+    return slot;
+}
+
+// Take a software BP out of service: wake any task parked on it, put the
+// original byte back, free the table row. A reinsert still pending for
+// the address stays pending (its TF is already in a trap frame); the #DB
+// sees the entry is gone and skips the 0xCC write. Caller holds g_lock
+// (the recursion exit in BpHandleBreakpoint may run on the CPU that already
+// holds it, inside the outer handler's critical section; see there).
+void DropSwEntry(BpEntry& e)
+{
+    if (e.stopped_task_id != 0)
+    {
+        sched::WaitQueueWakeAll(&e.wq);
+        e.stopped_task_id = 0;
+        e.stopped_frame = nullptr;
+        e.stopped_as = nullptr;
+    }
+    PokeByte(e.address, e.orig_byte);
+    e.id = 0;
 }
 
 BpEntry* FindSwByAddr(u64 va)
@@ -282,6 +390,21 @@ void ClearDrSlot(u8 slot)
     dr::WriteDr7(dr7);
 }
 
+// Take a hardware BP out of service: wake any task parked on it, disarm
+// its debug-register slot, free the table row. Caller holds g_lock.
+void DropHwEntry(BpEntry& e)
+{
+    if (e.stopped_task_id != 0)
+    {
+        sched::WaitQueueWakeAll(&e.wq);
+        e.stopped_task_id = 0;
+        e.stopped_frame = nullptr;
+        e.stopped_as = nullptr;
+    }
+    ClearDrSlot(e.hw_slot);
+    e.id = 0;
+}
+
 u64 KindToRw(BpKind k)
 {
     switch (k)
@@ -339,7 +462,10 @@ u64 LenToDr7(BpLen l)
 // extend, no name fragility), add operator-extensible runtime
 // `dbg bp unsafe-add <addr> <name>` for site-specific lockouts.
 
-constexpr usize kMaxUnsafeRanges = 128;
+// The curated substrings match about 150-165 sized symbols in the x86_64
+// debug kernel (nm -C -S count, 2026-12); 128 filled up and left the rest
+// unprotected at install time. 256 x 24 B of BSS keeps headroom.
+constexpr usize kMaxUnsafeRanges = 256;
 
 struct UnsafeRangeSlot
 {
@@ -487,7 +613,8 @@ void BpInit()
             e.stopped_as = nullptr;
         }
         g_next_id = 1;
-        g_reinsert.pending = false;
+        for (auto& r : g_reinsert)
+            r.pending = false;
         g_stepping.task_id = 0;
         g_stepping.bp_id = 0;
         // Clear the DR state to a known baseline. All slots disabled,
@@ -511,8 +638,7 @@ void BpInit()
             // Hitting the cap means the curated substring list matched
             // more symbols than the table can hold; some critical paths
             // are unprotected at install time. The re-entrancy guard
-            // still backstops them, but operators should bump the cap
-            // in a follow-up slice.
+            // still backstops them; raise kMaxUnsafeRanges.
             KLOG_WARN("debug/bp", "unsafe-zone table FULL — some critical paths unprotected at install time");
         }
     }
@@ -581,7 +707,8 @@ void BpTeardown()
             e.stopped_as = nullptr;
         }
         g_next_id = 1;
-        g_reinsert.pending = false;
+        for (auto& r : g_reinsert)
+            r.pending = false;
         g_stepping.task_id = 0;
         g_stepping.bp_id = 0;
         g_inited = false;
@@ -791,19 +918,15 @@ BpError BpRemove(BreakpointId id, u64 requester_pid)
             // shell, the self-test, and process-exit cleanup.
             if (requester_pid != 0 && sw->owner_pid != requester_pid)
                 return BpError::NotInstalled;
-            // Auto-wake any task parked on this BP so it doesn't
-            // strand on a dead queue.
-            if (sw->stopped_task_id != 0)
-            {
-                sched::WaitQueueWakeAll(&sw->wq);
-                sw->stopped_task_id = 0;
-                sw->stopped_frame = nullptr;
-                sw->stopped_as = nullptr;
-            }
-            PokeByte(sw->address, sw->orig_byte);
+            // DropSwEntry auto-wakes any task parked on this BP so it
+            // doesn't strand on a dead queue. A reinsert still pending for
+            // this address stays pending on purpose: the hit already set TF,
+            // so the coming #DB must still be consumed by its owner (and TF
+            // cleared). BpHandleDebug sees the entry is gone and skips the
+            // 0xCC write.
             removed_kind = RemovedKind::Software;
             removed_id = sw->id;
-            sw->id = 0;
+            DropSwEntry(*sw);
         }
         else
         {
@@ -812,17 +935,9 @@ BpError BpRemove(BreakpointId id, u64 requester_pid)
             {
                 if (requester_pid != 0 && hw->owner_pid != requester_pid)
                     return BpError::NotInstalled;
-                if (hw->stopped_task_id != 0)
-                {
-                    sched::WaitQueueWakeAll(&hw->wq);
-                    hw->stopped_task_id = 0;
-                    hw->stopped_frame = nullptr;
-                    hw->stopped_as = nullptr;
-                }
-                ClearDrSlot(hw->hw_slot);
                 removed_kind = RemovedKind::Hardware;
                 removed_id = hw->id;
-                hw->id = 0;
+                DropHwEntry(*hw);
             }
         }
     }
@@ -837,6 +952,31 @@ BpError BpRemove(BreakpointId id, u64 requester_pid)
         return BpError::None;
     }
     return BpError::NotInstalled;
+}
+
+u32 BpRemoveAllForOwner(u64 owner_pid)
+{
+    // Kernel-owned BPs (shell, self-test, GDB stub) are never tied to a
+    // process lifetime.
+    if (owner_pid == 0)
+        return 0;
+    u32 removed = 0;
+    {
+        sync::SpinLockGuard g(g_lock);
+        // Only HW entries carry a non-zero owner: SYS_BP_INSTALL arms HW
+        // watches, and software BPs are kernel-scope (owner_pid = 0).
+        for (auto& hw : g_hw_table)
+        {
+            if (hw.id != 0 && hw.owner_pid == owner_pid)
+            {
+                DropHwEntry(hw);
+                ++removed;
+            }
+        }
+    }
+    if (removed != 0)
+        KLOG_DEBUG_V("debug/bp", "HW BPs released at owner exit, count=", removed);
+    return removed;
 }
 
 // ------------------ Phase 3: resume + step + inspect --------
@@ -875,6 +1015,9 @@ BpError BpWriteRegs(BreakpointId id, const arch::TrapFrame* in)
     arch::TrapFrame* tf = e->stopped_frame;
 
     // GPRs transfer verbatim.
+    // Captured before the copy: whether the operator moved RIP decides
+    // whether the stopped frame's RF still applies (below).
+    const u64 stopped_rip = tf->rip;
     tf->rax = in->rax;
     tf->rbx = in->rbx;
     tf->rcx = in->rcx;
@@ -893,21 +1036,17 @@ BpError BpWriteRegs(BreakpointId id, const arch::TrapFrame* in)
     tf->rip = in->rip;
     tf->rsp = in->rsp;
 
-    // RFLAGS sanitisation — same shape as SYS_THREAD_SET_CONTEXT
-    // (kernel/syscall/syscall.cpp around the SetContext handler).
-    // Force IF=1 (otherwise the target wakes with interrupts off
-    // and the next timer tick deadlocks), force IOPL=0 (no port-
-    // IO privilege gift), clear NT (no nested-task chains) and TF
-    // (no surprise single-step). Operator-chosen arithmetic /
-    // comparison flags pass through.
-    constexpr u64 kRflagsIf = 1ULL << 9;
-    constexpr u64 kRflagsTf = 1ULL << 8;
-    constexpr u64 kRflagsNt = 1ULL << 14;
-    constexpr u64 kRflagsIoplMask = 0x3ULL << 12;
-    u64 new_flags = in->rflags;
-    new_flags |= kRflagsIf;
-    new_flags &= ~(kRflagsTf | kRflagsNt | kRflagsIoplMask);
-    tf->rflags = new_flags;
+    // RFLAGS: the shared ring-3 allow-list (arch/x86_64/user_rflags.h),
+    // same as SYS_THREAD_SET_CONTEXT and rt_sigreturn. Operator-chosen
+    // arithmetic flags, DF and RF pass through; IF and reserved bit 1 are
+    // forced; IOPL, NT, TF, VM, AC and ID are cleared. RF is decided by
+    // RIP: left unchanged, the stopped frame's RF is carried over (the
+    // execute-breakpoint path set it so the resume does not re-fire the
+    // same breakpoint, and an edit that omits RF must not undo that);
+    // moved, RF is cleared so an execute breakpoint at the new RIP fires.
+    const u64 carried_rf = (tf->rip == stopped_rip) ? (tf->rflags & arch::kRflagsRf) : 0;
+    const u64 requested = (tf->rip == stopped_rip) ? in->rflags : (in->rflags & ~arch::kRflagsRf);
+    tf->rflags = arch::SanitizeUserRflags(requested | carried_rf);
 
     // Force ring-3 selectors. A malicious operator (or a buggy
     // GUI binding edit-fields to wide ints) passing kernel
@@ -1109,61 +1248,81 @@ bool BpHandleBreakpoint(arch::TrapFrame* frame)
     // int3 (0xCC) pushes rip pointing to the byte AFTER the 0xCC,
     // so the patched address is rip - 1.
     const u64 bp_addr = frame->rip - 1;
+    // #BP enters through an interrupt gate (IF=0): the id is stable for the
+    // whole handler and indexes this CPU's recursion-depth slot.
+    const u32 cpu_id = cpu::CurrentCpuIdOrBsp();
 
-    // Cross-handler re-entrancy: a BP firing while we are already
-    // executing a BP handler means the BP is attached to a path
-    // the handler itself reaches. Don't recurse — claim the trap,
-    // log once, and let the iretq run. If the BP is software
-    // (int3 still patched), the very next execution of this VA
-    // will re-fire — that's deliberate, the operator gets a
-    // klog flood until they remove the BP.
-    if (g_handler_depth > 0)
+    // Cross-handler re-entrancy: a BP firing while this CPU is already
+    // executing a BP handler means the BP is attached to a path the
+    // handler itself reaches. Don't recurse. A SW BP of ours is taken out
+    // of service and the trap resumes ON the original instruction (its
+    // byte restored); resuming at bp+1 would land one byte into it. A
+    // bare int3 that isn't ours resumes after itself, as before.
+    if (g_handler_depth[cpu_id] > 0)
     {
-        KLOG_WARN_V("debug/bp", "RECURSION: nested handler entry at addr=", bp_addr);
+        bool removed = false;
+        {
+            // This CPU already holding g_lock (the outer handler is inside
+            // its critical section, working on a different entry): go on
+            // without re-taking it; no other CPU can be in the table. Any
+            // other holder is a peer CPU in a short IRQ-off section: wait
+            // for it, so DropSwEntry's PokeByte and the row free never race
+            // that holder's table walk or patch.
+            sync::SpinLockRecursiveGuard g(g_lock);
+            BpEntry* e = FindSwByAddr(bp_addr);
+            if (e != nullptr)
+            {
+                frame->rip = bp_addr; // resume ON the instruction, never one byte into it
+                DropSwEntry(*e);
+                removed = true;
+            }
+        }
+        KLOG_WARN_V("debug/bp",
+                    removed ? "RECURSION: SW BP inside the BP handler path removed, addr="
+                            : "RECURSION: nested handler entry at addr=",
+                    bp_addr);
         return true;
     }
-    ++g_handler_depth;
+    ++g_handler_depth[cpu_id];
 
     u32 hit_id = 0;
     u64 hit_count = 0;
-    u64 pending_reinsert_addr = 0;
-    bool nested_reinsert = false;
+    bool no_slot = false;
     BpHitCallback hit_callback = nullptr;
     {
         sync::SpinLockGuard g(g_lock);
         BpEntry* e = FindSwByAddr(bp_addr);
         if (e == nullptr)
         {
-            --g_handler_depth;
+            --g_handler_depth[cpu_id];
             return false; // spurious int3 — not one of ours
         }
-        // Reentrancy guard: a second SW BP while reinsert is
-        // pending means we'd lose the first one's re-patch.
-        if (g_reinsert.pending)
+        // TF already set in the frame: someone else's step was armed
+        // (a debugger's, or this context's own stale reinsert step for a
+        // BP re-installed at PC). The #DB after the re-patch then belongs
+        // to the debugger unless a stop session says otherwise
+        // (BpNoteDebuggerResume).
+        const bool foreign_tf = (frame->rflags & 0x100ULL) != 0;
+        frame->rip = bp_addr;
+        ++e->hit_count;
+        hit_id = e->id;
+        hit_count = e->hit_count;
+        hit_callback = e->on_hit;
+        if (ClaimReinsertSlot(bp_addr, foreign_tf) != nullptr)
         {
-            pending_reinsert_addr = g_reinsert.addr;
-            nested_reinsert = true;
+            PokeByte(bp_addr, e->orig_byte);
+            frame->rflags |= 0x100ULL; // RFLAGS.TF → single-step next insn
         }
         else
         {
-            ++e->hit_count;
-            frame->rip = bp_addr;
-            PokeByte(bp_addr, e->orig_byte);
-            frame->rflags |= 0x100ULL; // RFLAGS.TF → single-step next insn
-            g_reinsert.pending = true;
-            g_reinsert.addr = bp_addr;
-            g_reinsert.orig_byte = e->orig_byte;
-            hit_id = e->id;
-            hit_count = e->hit_count;
-            hit_callback = e->on_hit;
+            // Every slot busy: this hit cannot be stepped, so take the BP
+            // out of service and resume on the original instruction.
+            DropSwEntry(*e);
+            no_slot = true;
         }
     }
-    if (nested_reinsert)
-    {
-        KLOG_WARN_V("debug/bp", "nested SW BP hit while reinsert pending at", pending_reinsert_addr);
-        --g_handler_depth;
-        return true;
-    }
+    if (no_slot)
+        KLOG_WARN_V("debug/bp", "SW BP removed: no free reinsert slot, addr=", bp_addr);
     KLOG_INFO_2V("debug/bp", "SW BP hit", "addr", bp_addr, "hits", hit_count);
     // Drop g_lock before invoking the on-hit callback OR the
     // potential block — both can re-enter through APIs that
@@ -1173,7 +1332,7 @@ bool BpHandleBreakpoint(arch::TrapFrame* frame)
     // PokeByte under g_lock) is over; a peer task that fires
     // a BP while we're parked in MaybeSuspend should be
     // handled normally, not skipped.
-    --g_handler_depth;
+    --g_handler_depth[cpu_id];
     if (hit_callback != nullptr)
     {
         hit_callback({hit_id}, frame);
@@ -1189,12 +1348,14 @@ bool BpHandleDebug(arch::TrapFrame* frame)
     // installed on a kernel data slot the handler itself touches
     // (g_reinsert, g_stepping, the slot tables). Skip + log so
     // the trap iretqs without stacking into the same handler.
-    if (g_handler_depth > 0)
+    // #DB enters through an interrupt gate (IF=0); see BpHandleBreakpoint.
+    const u32 cpu_id = cpu::CurrentCpuIdOrBsp();
+    if (g_handler_depth[cpu_id] > 0)
     {
         KLOG_WARN("debug/bp", "RECURSION: nested #DB handler entry");
         return true;
     }
-    ++g_handler_depth;
+    ++g_handler_depth[cpu_id];
 
     const u64 dr6 = dr::ReadDr6();
     bool claimed = false;
@@ -1205,29 +1366,64 @@ bool BpHandleDebug(arch::TrapFrame* frame)
     // while the handler runs — NOT to the saved image on the
     // stack). We must clear TF in the trap frame ourselves so
     // iretq resumes without stepping further.
-    if ((dr6 & dr::kDr6Bs) != 0 && g_reinsert.pending)
+    //
+    // Only the current context's own pending reinsert is consumed: a BS
+    // #DB from another task (preempted between its hit and its step, or
+    // on another CPU) leaves this slot alone.
+    //
+    // Re-patch only while a SW BP is still registered at the address.
+    // BpRemove (shell `bp del`, GDB `z0` from the stop loop, which GDB
+    // sends on every stop) can run between the hit and this #DB; writing
+    // 0xCC then would leave an int3 no entry claims, routed as a bare
+    // SoftBreak with no RIP rollback, so execution would resume one byte
+    // into the instruction. A BP re-installed at the same address
+    // meanwhile already wrote its own 0xCC; writing it again is harmless.
+    //
+    // The step is ours to claim only when no debugger asked for it too.
+    // GDB continues from a breakpoint by stepping over it (z0, vCont;s,
+    // stop, Z0, c): that step's #DB is GDB's stop, so it is left unclaimed
+    // and traps.cpp hands it to gdb::HandleDebugException, which sends
+    // the T05. TF is cleared either way (the stub's own `s` re-sets it).
+    //
+    // Every BS #DB (any debugger single-step) looks here, so the guard is
+    // the recursive one: a step through code that holds g_lock on this CPU
+    // must not self-deadlock. That context can own no pending reinsert (the
+    // step window is the one instruction at a BP address, entered with
+    // g_lock released), so the lookup simply finds nothing.
+    bool deliver_to_debugger = false;
+    if ((dr6 & dr::kDr6Bs) != 0)
     {
-        PokeByte(g_reinsert.addr, 0xCC);
-        g_reinsert.pending = false;
-        frame->rflags &= ~0x100ULL; // clear RFLAGS.TF
-        claimed = true;
-    }
+        sync::SpinLockRecursiveGuard g(g_lock);
+        ReinsertSlot* slot = FindReinsertForCurrent();
+        if (slot != nullptr)
+        {
+            if (FindSwByAddr(slot->addr) != nullptr)
+                PokeByte(slot->addr, 0xCC);
+            deliver_to_debugger = slot->debugger_step;
+            slot->pending = false;
+            frame->rflags &= ~0x100ULL; // clear RFLAGS.TF
+            if (!deliver_to_debugger)
+                claimed = true;
+        }
 
-    // Stepping-session path. BpStep set g_stepping.{task_id,bp_id}
-    // and woke a task whose BP had suspend_on_hit. The task ran one
-    // instruction (the CPU single-stepped via TF) and now we're in
-    // #DB with BS=1 — re-suspend it on the same BP. Must run AFTER
-    // the reinsert block so a SW-BP step first re-patches 0xCC,
-    // then re-parks. Order the `task_id != 0` check FIRST so we
-    // don't call CurrentTaskId() during the boot-time self-test
-    // (scheduler / per-CPU GSBASE isn't live yet at that point).
-    if ((dr6 & dr::kDr6Bs) != 0 && g_stepping.task_id != 0 && g_stepping.task_id == sched::CurrentTaskId())
-    {
-        suspend_id = g_stepping.bp_id;
-        g_stepping.task_id = 0;
-        g_stepping.bp_id = 0;
-        frame->rflags &= ~0x100ULL; // cancel TF before re-parking
-        claimed = true;
+        // Stepping-session path. BpStep set g_stepping.{task_id,bp_id}
+        // and woke a task whose BP had suspend_on_hit. The task ran one
+        // instruction (the CPU single-stepped via TF) and now we're in
+        // #DB with BS=1 — re-suspend it on the same BP. Must run AFTER
+        // the reinsert block so a SW-BP step first re-patches 0xCC,
+        // then re-parks. Read and consumed under g_lock: BpStep writes
+        // the pair under it from another CPU, and an unlocked
+        // read-then-clear could pair one session's task with another's
+        // bp_id or wipe a session armed in between. CurrentTaskId() is
+        // safe pre-scheduler (it returns ~0 before per-CPU install).
+        if (g_stepping.task_id != 0 && g_stepping.task_id == sched::CurrentTaskId())
+        {
+            suspend_id = g_stepping.bp_id;
+            g_stepping.task_id = 0;
+            g_stepping.bp_id = 0;
+            frame->rflags &= ~0x100ULL; // cancel TF before re-parking
+            claimed = true;
+        }
     }
 
     // Hardware-breakpoint hits. B0..B3 map to DR0..DR3; sticky
@@ -1274,7 +1470,7 @@ bool BpHandleDebug(arch::TrapFrame* frame)
             // so set it explicitly here — write breakpoints (trap-after
             // semantics) don't need it.
             if (any_exec)
-                frame->rflags |= 0x10000ULL;
+                frame->rflags |= arch::kRflagsRf;
         }
         // ML-05: only the kernel-owned (owner_pid == 0) hit logs the
         // raw watched address at INFO. A ring-3-owned watch is now
@@ -1299,7 +1495,7 @@ bool BpHandleDebug(arch::TrapFrame* frame)
     // (DR access + log emission) is over. Callback / suspend run
     // outside the guard so a peer task firing a BP isn't skipped
     // while we're parked in MaybeSuspend.
-    --g_handler_depth;
+    --g_handler_depth[cpu_id];
 
     // GDB-style on-hit callback runs AFTER DR6 clear (so a
     // GDB session can read DR6 and see the cleared state if it
@@ -1315,7 +1511,25 @@ bool BpHandleDebug(arch::TrapFrame* frame)
     if (suspend_id != 0)
         MaybeSuspend(suspend_id, frame);
 
+    // A step the debugger asked for is the debugger's stop. Unclaimed,
+    // traps.cpp hands the #DB to gdb::HandleDebugException. If an on-hit
+    // callback already ran a stop for this trap, do not raise a second one.
+    if (deliver_to_debugger && hit_callback == nullptr)
+        return false;
     return claimed;
+}
+
+void BpNoteDebuggerResume(bool step)
+{
+    // Bounded: a peer frozen by the stop NMI may hold g_lock, and the stop
+    // loop must not hang on it. On failure the flag keeps its hit-time value
+    // and at worst one step stop is lost (the reinsert claims the #DB).
+    sync::SpinLockTryGuard g(g_lock, sync::kSpinTryDefaultSpins);
+    if (!g.held())
+        return;
+    ReinsertSlot* slot = FindReinsertForCurrent();
+    if (slot != nullptr)
+        slot->debugger_step = step;
 }
 
 // Sentinel used by BpSelfTest. `noinline + used` keeps it at a

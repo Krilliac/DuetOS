@@ -43,13 +43,13 @@ RGBA canvas, then blits to the window.
 
 | Area | Files | What's REAL |
 |------|-------|-------------|
-| HTML | `html.cpp`, `entities.cpp`, `dom.{h,cpp}` | Tokeniser + tree builder, void elements, comments, named/numeric entities, `<p>`/`<li>` recovery. Fragment parse (`ParseHtmlFragment`) backs `innerHTML`. |
+| HTML | `html.cpp`, `entities.cpp`, `dom.{h,cpp}` | Tokeniser + tree builder, void elements, comments, named/numeric entities, `<p>`/`<li>` recovery, raw-text elements (`script`/`style`/`title`/`textarea`) that close only on `</tag` followed by whitespace, `/` or `>` (so `</scripture>` inside a script stays text). Fragment parse (`ParseHtmlFragment`) backs `innerHTML`. |
 | CSS | `css*.cpp` (`parse`, `apply`, `values`, `ua`) | Selector parse, specificity cascade (incl. **`!important` cascade tier**), inheritance, the UA sheet, `display:none`, the common box/text/colour properties (incl. **1/2/3/4-value `margin`/`padding` shorthands**, **`#rgba`/`#rrggbbaa` hex colours**, **`em`/`rem` length units**, **Flexbox properties** — `display:flex`/`inline-flex`, `flex-direction`, `flex-wrap`, `flex-flow`, `justify-content`, `align-items`, `align-self`, `flex-grow`/`flex-shrink`/`flex-basis`, `flex` shorthand, `gap`/`row-gap`/`column-gap` — and **`min-width`/`max-width`/`min-height`/`max-height`**). **Multi-class compound selectors** (`li.item.active`), **structural pseudo-classes** — `:first-child`/`:last-child`/`:nth-child(an+b\|even\|odd)`/`:empty`, the **of-type family** (`:first-of-type`/`:last-of-type`/`:nth-of-type`/`:only-of-type`), the **from-end variants** (`:nth-last-child`/`:nth-last-of-type`), and `:only-child` — **attribute selectors** (`[attr]`, `[attr=]`, `~=`/`^=`/`$=`/`*=`), the **`>`/`+`/`~` combinators**, and **`:not(...)` + `:has(...)` with simple, compound, or complex selector arguments**. |
 | DOM bindings | `js_dom.cpp` | `document`/element host objects: `getElementById`, `getElementsByTagName`/`ClassName`, **`querySelector`/`querySelectorAll`/`matches`/`closest` backed by the full CSS selector engine** (combinators, multi-class, attribute, structural/relational pseudos, and comma selector lists), `classList` (`add`/`remove`/`contains`/`toggle`/`replace`/`item`/`length`), a **live event model** (`addEventListener`/`removeEventListener`/`dispatchEvent`/`click()` with capture + target + bubble phases, `capture`/`once`/`passive` options with **`passive: true` `preventDefault()` suppression**, `stopPropagation`/`preventDefault`, `currentTarget`/`bubbles`/`key`/`keyCode`, and `JsDomContextDispatchEvent`/`Key`), tree navigation & mutation (`children`, `firstElementChild`, `lastElementChild`, `nextElementSibling`, `previousElementSibling`, `parentElement`, `lastChild`, `previousSibling`, `insertBefore`, `replaceChild`, `remove`, `cloneNode`, `contains`), in-place `textContent`/`setAttribute` buffer reuse, and `innerHTML` get **and set**. |
 | JavaScript | `js/*` | Lexer (incl. `\xHH` and `\uXXXX` UTF-8 escapes) → Pratt parser → tree-walking interp. Closures, `for`/`while`, recursion, objects/arrays, **`++`/`--` (prefix + postfix)**, **`try`/`catch`/`finally`/`throw`**, **prototype chain** (`Object.prototype`), **template literals**, object-to-primitive coercion, `JSON.parse`/`stringify`, **a bounded RegExp engine** (`regexp*.cpp` — bytecode + explicit backtrack stack, step-budget-bounded), `new` (native ctors). Built-ins: `Array` (`isArray`, `map`/`filter`/`forEach`/`find`/`findIndex`/`some`/`every`/`reduce`/`slice`/`concat`/`reverse`/`shift`/`unshift`/`includes`/`indexOf`/`join`/…), `String` (incl. function-replacer `replace`/`replaceAll`, regex capture-splicing `split`, UTF-8 NBSP `trim`/`trimStart`/`trimEnd`, `startsWith`/`endsWith`/`includes`/`repeat`/`padStart`/`padEnd`/`substring`/`lastIndexOf`/`fromCharCode`), `Number` (`toFixed`, `toString(radix)` with fractional digits), `Math`, **`Date`** (`new Date(ms\|isoStr\|y,m,...)`, `Date.now`, `Date.parse`, `Date.UTC`, UTC getters + setters, `toISOString`), `Object.keys`/`values`/`entries`/`assign`/`hasOwnProperty` (strict insertion order across multi-chunk objects), `parseInt(radix)`/`parseFloat`/`isNaN`/`isFinite`. |
 | Layout | `layout*.cpp` (`layout`, `layout_inline`, `layout_flex`), `display_list.h` | Block formatting (vertical stacking, margin/border/padding box, width/height + min/max clamping), inline formatting (line boxes, word wrap, text-align), **CSS Flexbox** (`display:flex`/`inline-flex`, all 4 directions, `nowrap`/`wrap`/`wrap-reverse`, all 6 `justify-content` modes, `align-items`/`align-self`, integer fixed-point `flex-grow`/`flex-shrink`/`flex-basis` with CSS §9.7 min/max freeze loop, `gap`/`row-gap`/`column-gap`, nested flex containers, anonymous text flex items), `<img>` boxes, **anonymous-block wrapping**, the **block-in-inline split**, and **vertical margin collapsing** (adjacent-sibling + parent-child + empty-block). |
 | Paint | `paint.cpp` | Fills, glyph runs, borders, image blits, clip rects, scroll offset → framebuffer. |
-| Images | `png.cpp`, `jpeg.cpp` | PNG: greyscale/palette/truecolour ±alpha, bit depths **1/2/4/8/16**, **Adam7 interlacing**, tRNS. JPEG: baseline + progressive, 4:2:0 / 4:2:2 / greyscale. Both reject corrupt/truncated input. |
+| Images | `png.cpp`, `jpeg.cpp` | PNG: greyscale/palette/truecolour ±alpha, bit depths **1/2/4/8/16**, **Adam7 interlacing**, tRNS (full 16-bit compare at depth 16), **APNG**. JPEG: baseline + progressive, 4:2:0 / 4:2:2 / greyscale. Both reject corrupt/truncated input. |
 
 ## Native-stack safety (important)
 
@@ -108,6 +108,7 @@ stack is not an arena slot) and every one of those walkers uses it:
 | `ContainsBlockDescendant`, `LayoutBlock` ⇄ `LayoutBlockInInline` ⇄ `LayoutFlexContainer` | `layout.cpp`, `layout_flex.cpp` | no boxes for the subtree (plus bounded `kMaxFlexMeasureOps` / `kMaxFlexRelayoutOps` work budgets) |
 | `CollectInlineRuns` | `layout_inline.cpp` | text not collected into runs |
 | `FindById`, `CollectByTag`, `CollectByClass`, `QueryFindFirst`, `QueryCollect`, `SerializeChildren` | `js_dom.cpp` | iterative pre-order walk via intrusive DOM links (`NextInSubtree`, O(1) stack) |
+| `GatherStyles`, `RunScripts`, `ExtractHtmlTitle` | `apps/browser.cpp` | iterative document-order walk via intrusive DOM links (O(1) stack, bounded by `Arena::kMaxNodes`) |
 
 Every bail is a **visual degradation, never a fault**.
 
@@ -273,8 +274,27 @@ live path.
   (`grid-template-columns`/`rows`, `fr`/`px`/`repeat`/`gap`), HTML tables,
   block-in-inline decoration splitting, per-edge borders, `<template>` inert
   fragments, and HTML5 table foster-parenting (`tests/host/test_web_layout_wave12.cpp`).
-- **CSS:** compound/complex `:not(...)` and `:has(...)`, `:empty`,
-  multi-class compounds, `!important` cascade ordering, 1/2/3/4-value
+- **Layout (scrolling):** layout places every display item at its
+  `scrollY = 0` position and stamps a `ScrollAnchor` (`display_list.h`) on
+  `position: fixed` and `position: sticky` subtrees; the painter and the
+  browser hit-tester add `ScrollAnchorDy(anchor, scrollY)` at the live scroll
+  offset, so a fixed header stays in view and a sticky box sticks at its
+  `top`/`bottom` inset until its containing block runs out
+  (`tests/host/test_web_render_h8.cpp`). `LayoutDocument` takes the viewport
+  height (the browser passes its live body band and re-lays the page out from
+  `BrowserTick` when the window size changes); the width-only overload keeps
+  a 600 px default for headless callers. Fixed items add no scrollable page
+  height. GAP: a sticky box inside an `overflow` clip stays in flow (nested
+  scrollports never scroll), horizontal stickiness is resolved at
+  `scrollX = 0` only (there is no horizontal page scroll), and nested sticky
+  boxes follow only the outermost sticky ancestor.
+- **CSS:** every rule that matches an element takes part in its cascade
+  (the matched-rule scratch is sized to the sheet's rule count and heap
+  sorted, O(n log n)); the sort key gives origin, specificity and the full
+  32-bit source order separate bit ranges, so a sheet past 65535 rules
+  cannot let source order outrank specificity. Compound/complex `:not(...)`
+  and `:has(...)`, `:empty`, multi-class compounds, `!important` cascade
+  ordering, 1/2/3/4-value
   `margin`/`padding` shorthands, `#rgba`/`#rrggbbaa` hex colours, and
   `em`/`rem` length units are supported. Still out of scope: `:nth-col` /
   column combinator (`||`) and dynamic/state pseudo-classes
@@ -290,6 +310,28 @@ live path.
   (`mousedown`/`mouseup`/`click`) and keyboard events route through the
   retained `JsDomContext`, and `passive: true` listeners enforce
   `preventDefault()` suppression.
+- **DOM bindings (type safety and limits):** every host object carries a
+  `JsHostKind` tag set through `ObjSetHost` (DOM node, classList, event,
+  privileged binding), and every DOM native reads `this` and node arguments
+  through checked accessors that also require the object to belong to the
+  native's own `DomCtx`; a wrong-kind or foreign object (`.call` / `.apply` /
+  `bind` with an event as an element, an element as an event, ...) throws
+  `TypeError: Illegal invocation` instead of reinterpreting one payload as
+  another (D-S1). Collections, text and attribute values have no fixed cap,
+  and the wrapper cache is a growable hash, so `x === x` holds for every node
+  (D-S20, D-S21). String *arguments* (selectors, attribute names, ids, tags,
+  class names, classList tokens, event types, a non-string `innerHTML`) go
+  through JS ToString at full length; they used to be cut to 64..256-byte
+  stack buffers, so a long id or selector matched a different set and a long
+  attribute name, token or event type aliased another. The listener table
+  (128 slots per page) compacts removed and fired-`once` tombstones, keeping
+  registration order, when the outermost dispatch starts and ends and when a
+  top-level registration finds it full. It never compacts while a dispatch is
+  walking the slots (`DomCtx::dispatchDepth`), so a listener added during a
+  dispatch never fires in that same dispatch. GAP: more than 128 *live*
+  listeners per page, or live listeners plus the tombstones made within one
+  dispatch filling the table, drops the registration. Regression test:
+  `tests/host/test_web_js_host_kind.cpp`.
 - **DOM:** `ParseHtmlFragment` seeds the element-specific *initial*
   insertion context (`table`/`tbody`/`thead`/`tfoot`/`tr`/`colgroup`/
   `select`), so `el.innerHTML = '<td>…'` on a `<tr>` parses correctly. It
@@ -301,8 +343,12 @@ live path.
   doesn't hoist the ancestor's border box); the block-in-inline split
   doesn't re-draw the inline element's own borders/padding; monospace
   metrics only.
-- **PNG:** no APNG, gamma/ICC colour management, or ancillary chunks
-  beyond tRNS.
+- **PNG:** APNG (`PngIsApng` / `PngDecodeApng`: acTL/fcTL/fdAT, dispose +
+  blend ops) is supported, and a frame's IDAT/fdAT data may follow ancillary
+  chunks after its fcTL. 16-bit gray/RGB tRNS compares all 16 bits of a
+  sample (8-bit and sub-byte depths use the sample's low byte). No
+  gamma/ICC colour management; ancillary chunks other than tRNS are walked
+  past, not interpreted.
 - **TLS trust:** HTTPS verifies the server's full chain against x509's
   embedded **real** roots (incl. ISRG Root X1) — see
   `apps/browser.cpp::BrowserCertVerify`. Any certificate acting as an
@@ -316,6 +362,64 @@ live path.
 
 Re-derive the live inventory with `git grep -nE "// (STUB|GAP):"
 kernel/web`.
+
+## JS arena call scopes (DP-13)
+
+The JS engine allocates everything from one bump arena
+(`kernel/web/js/arena.h`) and has no collector. Before DP-13 a call's `Env`,
+rest array, strings and object temporaries stayed allocated until the eval
+ended, so about 3,000 calls exhausted a tab's 256 KiB arena. Each JS closure
+call (the iterative `Call` frame path in `interp.cpp`) now runs in an arena
+**scope**: `Mark()` before the call `Env` is bound, `ScopeEnd()` when the
+`JsCall` frame completes. The scope is released (the bump pointer rewinds)
+only when the arena can prove no pointer into it survives:
+
+- **Write barrier.** Every store of a pointer-bearing value, or any store that
+  allocated, into a container calls `Arena::NoteMutation(container)`; the
+  lowest mutated offset is tracked, and a scope is kept if it is below the
+  scope's mark (an older container now reaches scope memory). The barrier
+  lives in the `object.cpp` primitives (`ObjSet`, `ObjDefine`,
+  `ObjDefineAccessor`, `ObjSetSym`, `ArrPush` / `ArrSet` / `ArrResize`,
+  `EnvDefine`, `EnvAssign`) plus the few direct writers (`[[Prototype]]`
+  assignment, `Object.setPrototypeOf`, `unshift`, `Object.defineProperty` on a
+  non-configurable slot, the lazy `Function.props`). A store into an object
+  born inside the scope is free, so the typical pure helper is released.
+- **Host state.** A host callback or host property hook (DOM natives, timers,
+  listeners, and every `kNativeCallback` function) can retain `JsValue`s in C++
+  state, so those entry points call `Arena::Poison()` and the scope and all
+  enclosing scopes are kept. Ordinary `Function.prototype.bind` results and
+  builtin iterator `next()` are `kNativeCallback` too, so using them inside a
+  call also keeps that call's scope (correct, but conservative).
+- **Pinned allocations.** The frame / argument stack chunks and the cached RegExp
+  scratch call `Arena::Pin()`; a release never rewinds below the pin watermark.
+  A pin can be taken in the middle of a call (first RegExp, frame stack past
+  128 frames, more than 64 pushed args), leaving a result below the pin while
+  its later-written property tables and strings sit above it, so the result
+  check uses the whole scope range `[mark, Used())`, not the releasable range.
+- **Results.** A number / boolean / undefined / null result releases the scope;
+  a returned string is moved down to the new top (`ScopeEndKeeping`); a returned
+  object / function / symbol that lives inside the scope keeps it; an abrupt exit
+  (throw, timeout) abandons the scope (`ScopeAbandon`).
+
+Anything the checks cannot prove stays allocated, exactly the old behaviour. The
+proof rests on the write-barrier audit above, so the guarantee is "audited safe
+plus poison-tested", not safe by construction. Pinned by
+`tests/host/test_web_js_scoped_arena.cpp` (20,000 calls leave usage flat;
+returned strings / objects / closures, stores into globals, outer objects,
+arrays, `this`, prototype links, function properties, accessors and thrown
+objects stay valid, including results whose call took a mid-call pin), built
+with `DUETOS_JS_ARENA_POISON_RELEASE` so released bytes read as `0xDD`. Define the same macro to re-run any other JS host test with
+poisoning.
+
+GAP: only closure calls on the iterative `Call` frame path are scoped;
+`super(...)` frames and re-entrant `CallFunction` calls (builtin callbacks such
+as `map` / `forEach`) are not. Per-iteration `for` / `for-of` loop
+environments, template buffers and string temporaries in top-level code (or in
+a long-running loop inside one call) still accumulate until the eval ends; a
+function that stores a pointer into any older object keeps its whole scope; a
+string returned in a loop is re-allocated once per call (the previous value is
+not reclaimed without a collector). A new direct writer of a JS container that
+bypasses the `object.cpp` primitives must call `Arena::NoteMutation` itself.
 
 ## Threading & Locking Model
 

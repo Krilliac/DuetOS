@@ -101,13 +101,28 @@ enum class BootIntegrity : u8
 /// that follow, and deleting `require` changes PCR 11 -> Mismatch rather
 /// than silently downgrading the check. Only a `tpm.baseline=<digest>` pin is
 /// excluded from the measurement.
-/// GAP: the TPM driver's command allow-list (tpm_wire.h) has no TPM2_NV_*
-/// commands, so no NV index anchors "this machine was provisioned" or the
-/// manifest's policy epoch. Without `tpm.baseline=require`, deleting
-/// TPMBASE.DAT (and re-provisioning) is not detected as rollback: the verdict
-/// falls back to Unpinned / the cmdline pin, with a loud warning; the
-/// UEFI final-events table (events logged after ExitBootServices) is not
-/// read; neither path has run against a physical TPM or firmware log.
+/// Rollback anchor: the TPM NV monotonic counter `nv::kNvIndexBaselineCounter`
+/// is advanced by every provisioning boot and its new value sealed into the
+/// manifest's MAC-covered `policy_epoch`; each check requires
+/// `policy_epoch >= counter`, so an older TPMBASE.DAT restored with its older
+/// OS image is RollbackRejected (Mismatch), and a deleted store next to a
+/// counter proven to exist (read, or NV_ReadPublic matched our written
+/// counter before the value read failed) is StoreMissing even without
+/// `tpm.baseline=require`.
+/// GAP: deleting TPMBASE.DAT and booting with `tpm.baseline=seal` re-provisions
+/// whatever image is booting (seal is the operator's update path and carries
+/// no owner authorisation beyond control of the boot config), so an attacker
+/// able to restore an old image can restore it, delete the store and seal:
+/// rollback is narrowed by the counter, not closed; an owner who
+/// undefines the counter AND deletes the store reads as never provisioned
+/// (NoStore) unless booted with `require`, and so does a deleted store next
+/// to a counter whose existence cannot be checked (NV_ReadPublic itself
+/// fails: busy after retries, transport, auth) or whose index was replaced
+/// by a foreign one (owner decision 2026-12-13: unproven anchor + no store
+/// is NoStore, not Error); the UEFI final-events table
+/// (events logged after ExitBootServices) is not read; neither path has run
+/// against a physical TPM or firmware log — revisit with an owner-authorised
+/// re-provision step.
 ///
 /// Safe to call with a nullptr cmdline and safe with no TPM.
 void TpmMeasureBoot(const char* cmdline);
@@ -133,7 +148,7 @@ enum class TpmSealedBaselineOutcome : u8
     Mismatch = 4,     // PCR policy / manifest / event log disagree with this boot
     StoreCorrupt = 5, // TPMBASE.DAT exists but does not decode
     Error = 6,        // TPM or storage I/O failure while checking
-    StoreMissing = 7, // tpm.baseline=require (machine was provisioned) but TPMBASE.DAT is gone
+    StoreMissing = 7, // provisioned (tpm.baseline=require or NV epoch counter proven) but TPMBASE.DAT is gone
 };
 
 /// Human-readable form of `TpmSealedBaselineOutcome`.
@@ -143,9 +158,9 @@ const char* TpmSealedBaselineOutcomeName(TpmSealedBaselineOutcome outcome);
 /// Mismatch / StoreCorrupt / StoreMissing / Error report Changed (unless no
 /// TPM was ever measured); Verified reports Match unless the cmdline pin
 /// already said Changed; NoStore / Provisioned / NotChecked leave the cmdline
-/// verdict (NoStore additionally warns loudly: without `tpm.baseline=require`
-/// a deleted TPMBASE.DAT is indistinguishable from a never-provisioned
-/// machine, so the verdict stays Unpinned rather than Match).
+/// verdict (NoStore additionally warns loudly: no store and no proven NV
+/// epoch counter reads as never provisioned, so the verdict stays Unpinned
+/// rather than Match).
 void TpmApplySealedBaselineOutcome(TpmSealedBaselineOutcome outcome);
 
 /// Last value passed to `TpmApplySealedBaselineOutcome` (NotChecked if none).

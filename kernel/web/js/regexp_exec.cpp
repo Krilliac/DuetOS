@@ -391,6 +391,7 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
                 return result;
             scratch->arenaBase = arena.Base();
             scratch->arenaStamp = arena.Used();
+            arena.Pin(); // DP-13: cached scratch outlives every call scope
         }
         stack = scratch->threads;
         if (prog->hasAssertions)
@@ -402,6 +403,7 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
                     return result;
                 scratch->arenaBase = arena.Base();
                 scratch->arenaStamp = arena.Used();
+                arena.Pin(); // DP-13: cached scratch outlives every call scope
             }
             assertStack = scratch->asserts;
         }

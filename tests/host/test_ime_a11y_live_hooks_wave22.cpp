@@ -18,6 +18,7 @@
 #include "accessibility/screen_reader.h"
 #include "crypto_host_shims.h"
 #include "drivers/input/ime.h"
+#include "drivers/video/widget.h"
 #include "i18n/ime_input_bridge.h"
 #include "i18n/live_ui_hooks.h"
 #include "i18n/locale_table.h"
@@ -131,7 +132,7 @@ void TestWindowLifecycleAndFocusNarration()
     EXPECT_EQ(GlobalA11yCompositor().WindowCount(), 0u);
     EXPECT_EQ(NodeCount(), 0u);
 
-    // 25 open/focus/close cycles (> kMaxCompositorWindows=16) prove zero leaks.
+    // 25 open/focus/close cycles prove zero leaks.
     for (u32 cycle = 0u; cycle < 25u; ++cycle)
     {
         const u32 wid = 700u + cycle;
@@ -583,10 +584,115 @@ void TestImeA11yLiveHooksBootSelfTest()
         EXPECT_EQ(first_nl + 1u, g_crypto_serial.size());
     }
 
-    // Self-test must leave global state clean and screen reader disabled.
+    // Self-test must leave global state clean and restore the boot defaults
+    // (screen reader ON, en-US) a selftests-off boot starts with (S20).
     EXPECT_EQ(NodeCount(), 0u);
-    EXPECT_FALSE(ScreenReaderIsEnabled());
+    EXPECT_EQ(GlobalA11yCompositor().WindowCount(), 0u);
+    EXPECT_TRUE(ScreenReaderIsEnabled());
+    EXPECT_TRUE(GlobalA11yCompositor().IsScreenReaderEnabled());
     EXPECT_EQ(GetActiveLocale(), LocaleId::EnUs);
+}
+
+// ---------------------------------------------------------------------------
+// 8. S20: the self-test must never wipe live desktop accessibility state
+// ---------------------------------------------------------------------------
+
+void TestSelfTestRefusesToWipeLiveWindows()
+{
+    UiResetLiveHooks(true, true);
+    UiNotifyWindowOpened(6001u, "Calculator", 60, 60, 300, 330, 0u);
+    UiNotifyWindowOpened(6002u, "Notepad", 400, 60, 400, 300, 0u);
+    const u32 n_calc = GlobalA11yCompositor().ResolveNode(6001u);
+    EXPECT_NE(n_calc, kInvalidNodeId);
+
+    g_crypto_serial.clear();
+    ImeA11yLiveHooksSelfTest();
+    EXPECT_NE(g_crypto_serial.find("[ime-a11y-hooks-selftest] FAIL (live-state-present)"), std::string::npos);
+    EXPECT_EQ(g_crypto_serial.find("PASS"), std::string::npos);
+
+    // Desktop bindings, nodes, names and the reader toggle survive untouched.
+    EXPECT_EQ(GlobalA11yCompositor().WindowCount(), 2u);
+    EXPECT_EQ(NodeCount(), 2u);
+    EXPECT_EQ(GlobalA11yCompositor().ResolveNode(6001u), n_calc);
+    A11yNode snap{};
+    EXPECT_TRUE(GetNode(GlobalA11yCompositor().ResolveNode(6002u), &snap));
+    EXPECT_STREQ(snap.name, "Notepad");
+    EXPECT_TRUE(ScreenReaderIsEnabled());
+
+    UiResetLiveHooks(true, false);
+}
+
+// ---------------------------------------------------------------------------
+// 9. S21: every desktop window-registry slot is bindable to an a11y root
+// ---------------------------------------------------------------------------
+
+void TestEveryDesktopWindowSlotIsTracked()
+{
+    UiResetLiveHooks(true, true);
+    constexpr u32 kSlots = drivers::video::kMaxWindows;
+    for (u32 i = 0u; i < kSlots; ++i)
+    {
+        UiNotifyWindowOpened(9000u + i, "Win", 10, 10, 200, 100, 0u);
+    }
+    EXPECT_EQ(GlobalA11yCompositor().WindowCount(), kSlots);
+    u32 resolvable = 0u;
+    for (u32 i = 0u; i < kSlots; ++i)
+    {
+        if (GlobalA11yCompositor().ResolveNode(9000u + i) != kInvalidNodeId)
+        {
+            ++resolvable;
+        }
+    }
+    EXPECT_EQ(resolvable, kSlots);
+    EXPECT_EQ(UiGetLiveHookStats().windows_untracked, 0u);
+
+    // One past the registry capacity cannot bind: it is counted, not dropped silently.
+    UiNotifyWindowOpened(9000u + kSlots, "Overflow", 0, 0, 10, 10, 0u);
+    EXPECT_EQ(GlobalA11yCompositor().ResolveNode(9000u + kSlots), kInvalidNodeId);
+    EXPECT_EQ(UiGetLiveHookStats().windows_untracked, 1u);
+
+    // Re-notifying an already-bound window is a bounds refresh, never "untracked".
+    UiNotifyWindowOpened(9000u, "Win", 20, 20, 200, 100, 0u);
+    EXPECT_EQ(UiGetLiveHookStats().windows_untracked, 1u);
+
+    UiResetLiveHooks(true, false);
+}
+
+// ---------------------------------------------------------------------------
+// 10. S25: WindowSetTitle propagates to the a11y root name
+// ---------------------------------------------------------------------------
+
+void TestWindowTitleChangeRenamesA11yRoot()
+{
+    UiResetLiveHooks(true, true);
+    UiNotifyWindowOpened(7001u, "Untitled", 0, 0, 640, 480, 0u);
+    const u32 root = GlobalA11yCompositor().ResolveNode(7001u);
+    EXPECT_NE(root, kInvalidNodeId);
+
+    UiNotifyWindowTitleChanged(7001u, "secret.txt - Notepad");
+    A11yNode snap{};
+    EXPECT_TRUE(GetNode(root, &snap));
+    EXPECT_STREQ(snap.name, "secret.txt - Notepad");
+    EXPECT_EQ(UiGetLiveHookStats().titles_changed, 1u);
+
+    // An explicit title overrides a localized-title binding: a later locale
+    // refresh must not revert the name to the catalog string.
+    EXPECT_TRUE(GlobalA11yCompositor().BindLocalizedLabel(7001u, kInvalidWidgetId, 0u, MsgId::Settings));
+    UiNotifyWindowTitleChanged(7001u, "report.doc - Notepad");
+    (void)GlobalA11yCompositor().RefreshAllLocalizedLabels();
+    EXPECT_TRUE(GetNode(root, &snap));
+    EXPECT_STREQ(snap.name, "report.doc - Notepad");
+
+    // Null title clears; untracked / invalid windows are clean no-ops.
+    UiNotifyWindowTitleChanged(7001u, nullptr);
+    EXPECT_TRUE(GetNode(root, &snap));
+    EXPECT_STREQ(snap.name, "");
+    UiNotifyWindowTitleChanged(7999u, "ghost");
+    UiNotifyWindowTitleChanged(0u, "ghost");
+    EXPECT_EQ(NodeCount(), 1u);
+    EXPECT_EQ(UiGetLiveHookStats().titles_changed, 3u);
+
+    UiResetLiveHooks(true, false);
 }
 
 } // namespace
@@ -600,5 +706,8 @@ int main()
     TestDirectAsciiShellFallthroughAndImeConsumption();
     TestAudioCueArmingHonestAccountingAndDeferFlush();
     TestImeA11yLiveHooksBootSelfTest();
+    TestSelfTestRefusesToWipeLiveWindows();
+    TestEveryDesktopWindowSlotIsTracked();
+    TestWindowTitleChangeRenamesA11yRoot();
     return ::duetos_host_test::finish_main("ime_a11y_live_hooks_wave22");
 }

@@ -150,7 +150,18 @@ void TestParkHoldsTheNavigationToken(const std::string& src)
     EXPECT_TRUE(Has(FunctionBody(src, "void BrowserNewTab()"), "g_state.fetch_in_flight"));
     EXPECT_TRUE(Has(FunctionBody(src, "void BrowserCycleTab(bool reverse)"), "g_state.fetch_in_flight"));
     // Arming installs window.duetos on the live context: never while parked.
-    EXPECT_TRUE(Has(src, "if (PrivArmAffordanceVisible() && !g_state.fetch_in_flight)"));
+    // The only user arm path is the confirm click in BrowserMouseInput; the
+    // condition guarding its PrivArm() call must include both the affordance
+    // re-check and !fetch_in_flight (other clauses, e.g. the dialog's
+    // describe/entry checks, may sit alongside them).
+    const std::size_t armCall = At(mouse, "PrivArm();");
+    EXPECT_TRUE(armCall != std::string::npos);
+    const std::size_t armIf = (armCall == std::string::npos) ? std::string::npos : mouse.rfind("if (", armCall);
+    EXPECT_TRUE(armIf != std::string::npos);
+    const std::string armCond = (armIf == std::string::npos) ? std::string() : mouse.substr(armIf, armCall - armIf);
+    EXPECT_TRUE(Has(armCond, "PrivArmAffordanceVisible()"));
+    EXPECT_TRUE(Has(armCond, "!g_state.fetch_in_flight"));
+    EXPECT_TRUE(At(mouse.substr(armCall == std::string::npos ? 0 : armCall + 1), "PrivArm();") == std::string::npos);
 }
 
 // Hazard: a kill switch (or any arm-state / tab / context change) lands while

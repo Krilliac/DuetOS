@@ -21,6 +21,7 @@
 #include "mm/frame_allocator.h"
 #include "sched/loadavg.h"
 #include "sched/sched.h"
+#include "security/auth.h"
 
 namespace duetos::apps::taskman
 {
@@ -2309,8 +2310,18 @@ SortMode HitTestColHeader(duetos::u32 px, duetos::u32 py, duetos::u32 client_x, 
 // ---------------------------------------------------------------
 
 // Kill-confirm callback. Fires from the kbd-reader after the
-// user resolves the dialog. On Ok we hand the recorded PID to
-// SchedKillByPid; on Cancel we drop the request.
+// user resolves the dialog. On Ok we hand the recorded PROCESS pid
+// (Row::owner_pid) to SchedKillProcessByPid, which signals every task
+// of that process; on Cancel we drop the request. SchedKillByPid is
+// NOT usable here: despite its name it resolves a task TID, and TIDs
+// and process PIDs are independent counters, so it would kill
+// whichever unrelated task happens to carry the same number.
+//
+// Authority: the same rule as the shell's `kill` (RequireAdmin). A
+// process carries no per-user owner, so there is no same-owner case;
+// only an administrator session may end a process. Checked here as
+// well as when the dialog opens, because the session can change
+// (logout, lock, switch user) while the dialog is up.
 void OnKillConfirm(duetos::drivers::video::DialogResult r, const char* /*text*/, void* /*user*/)
 {
     duetos::drivers::video::CompositorLock();
@@ -2319,9 +2330,27 @@ void OnKillConfirm(duetos::drivers::video::DialogResult r, const char* /*text*/,
     duetos::drivers::video::CompositorUnlock();
     if (r != duetos::drivers::video::DialogResult::Ok || target_pid == 0)
         return;
-    const auto kr = duetos::sched::SchedKillByPid(target_pid);
+    // Re-check the protected-task rule (pid 0/1) at confirm time too; the
+    // dialog path checks it on the selected row, this path trusts nothing.
+    if (target_pid <= 1)
+    {
+        duetos::drivers::video::CompositorLock();
+        duetos::drivers::video::NotifyShow("taskman: protected task");
+        duetos::drivers::video::CompositorUnlock();
+        return;
+    }
+    if (!duetos::core::AuthLocalConsoleIsAdmin())
+    {
+        duetos::drivers::video::CompositorLock();
+        duetos::drivers::video::NotifyShow("taskman: ending a process requires admin");
+        duetos::drivers::video::CompositorUnlock();
+        return;
+    }
+    const duetos::u64 tasks = duetos::sched::SchedKillProcessByPid(target_pid);
+    // The count includes tasks whose cancellation is deferred until a
+    // blocked wait wakes, so the toast says "requested", not "killed".
     duetos::drivers::video::CompositorLock();
-    duetos::drivers::video::NotifyShow(duetos::sched::KillResultName(kr));
+    duetos::drivers::video::NotifyShow(tasks != 0 ? "taskman: kill requested" : "taskman: no killable tasks");
     duetos::drivers::video::CompositorUnlock();
 }
 
@@ -2333,6 +2362,12 @@ void OpenKillDialogForSelected()
     if (!r.has_process || r.owner_pid <= 1)
     {
         duetos::drivers::video::NotifyShow("taskman: protected task");
+        return;
+    }
+    // Same admin gate as OnKillConfirm; refuse before arming the dialog.
+    if (!duetos::core::AuthLocalConsoleIsAdmin())
+    {
+        duetos::drivers::video::NotifyShow("taskman: ending a process requires admin");
         return;
     }
     g_kill_target_pid = r.owner_pid;

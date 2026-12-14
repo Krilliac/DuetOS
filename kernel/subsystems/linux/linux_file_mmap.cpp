@@ -139,6 +139,16 @@ i64 FileCtxRead(void* opaque, u64 offset, void* dst, u64 len, u64 file_size)
         const i64 got = fs::fat32::Fat32ReadAt(v, &entry, offset, dst, len);
         return (got < 0) ? kEIO : got;
     }
+    if (ctx->snap.vfs_backing == core::Process::kLinuxFdBackingRamVol)
+    {
+        // By node id (set at mmap), so a rename keeps the mapping on its
+        // file and a name reused by a new file is never read into it.
+        // The mapping holds a node reference (RamVolNodeAcquire), so an
+        // unlinked file is still readable here; "gone" cannot happen while
+        // the reference is held and is an I/O error (SIGBUS), never zeros.
+        const i64 got = fs::RamVolReadNode(ctx->snap.path, ctx->snap.vfs_object, offset, dst, len);
+        return (got < 0) ? kEIO : got;
+    }
     // Every other page-cached backend re-resolves its live inode / node /
     // path on each read (the snapshot names the file, not its size); the
     // cache already bounded `len` by `file_size`. The process pointer is
@@ -181,7 +191,15 @@ i64 FileCtxWrite(void* opaque, u64 offset, const void* src, u64 len, u64 file_si
             return 0;
         if (len > file_size - offset)
             len = file_size - offset;
-        const i64 wrote = fs::RamVolWrite(snap.path, offset, src, len);
+        // By node id: the id check and the write happen under the RamVol
+        // lock, so the data lands in the mapped file wherever it is now
+        // (renamed, or unlinked but still mapped) and never in a file
+        // created later under its name. The mapping's node reference keeps
+        // the node alive, so kRamVolNodeGone cannot happen here; like the
+        // read path, it would be an I/O error (kEIO below).
+        const i64 wrote = fs::RamVolWriteNode(snap.path, snap.vfs_object, offset, src, len);
+        if (wrote == fs::kRamVolNodeSealed)
+            return kEROFS;
         return (wrote < 0) ? kEIO : wrote;
     }
     case core::Process::kLinuxFdBackingDuetFs:
@@ -218,9 +236,15 @@ void FileCtxDestroy(void* opaque)
     const bool fat32_holder =
         ctx != nullptr && ctx->snap.vfs_backing == core::Process::kLinuxFdBackingFat32 && ctx->snap.vfs_object != 0;
     const u32 volume = fat32_holder ? ctx->snap.vfs_volume : 0;
+    // A RamVol context holds one node reference (taken at mmap): drop it,
+    // which frees the file if it was unlinked and this was the last one.
+    const u64 ram_node =
+        (ctx != nullptr && ctx->snap.vfs_backing == core::Process::kLinuxFdBackingRamVol) ? ctx->snap.vfs_object : 0;
     mm::KFree(opaque);
     if (fat32_holder)
         fs::fat32::Fat32ReapUnreferenced(fs::fat32::Fat32Volume(volume));
+    if (ram_node != 0)
+        fs::RamVolNodeRelease(ram_node);
 }
 
 constexpr mm::PageCacheFileOps kReadOnlyOps = {&FileCtxRead, nullptr, &FileCtxDestroy};
@@ -275,6 +299,20 @@ i64 LinuxMmapFilePageCached(core::Process* p, const core::Process::LinuxFd& snap
     ctx->snap.ofd = 0;
     ctx->snap.kf_handle = 0;
     ctx->snap.offset = 0;
+    if (ctx->snap.vfs_backing == core::Process::kLinuxFdBackingRamVol)
+    {
+        // Pin the mapping to the file incarnation at this path now: its node
+        // id is the page-cache identity and the address of every fill /
+        // writeback (fs/page_cache_identity.h), and the reference keeps the
+        // file's data alive if it is unlinked while mapped. Released by
+        // FileCtxDestroy on every path from here on.
+        ctx->snap.vfs_object = fs::RamVolNodeAcquire(ctx->snap.path);
+        if (ctx->snap.vfs_object == 0)
+        {
+            mm::KFree(ctx);
+            return kENOENT;
+        }
+    }
     const mm::PageCacheFileIdentity id = IdentityOf(ctx->snap);
     // The cache owns ctx from here on, on every path.
     mm::PageCacheFile* file =

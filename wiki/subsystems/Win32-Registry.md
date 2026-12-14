@@ -2,11 +2,11 @@
 
 > **Audience:** Win32 ABI authors, PE compatibility maintainers, ops
 >
-> **Execution context:** Kernel — registry syscall handlers; persistence
-> from a worker thread
+> **Execution context:** Kernel — registry syscall handlers; hive
+> persistence runs synchronously in the calling task
 >
-> **Maturity:** v0 — static well-known keys + 32-slot mutable sidecar
-> with FAT32 persistence; full HKEY mutation deferred
+> **Maturity:** v0 — static well-known keys + 64 app-created keys +
+> 32-slot mutable sidecar, all persisted to FAT32
 
 ## Overview
 
@@ -112,58 +112,167 @@ under a microsecond) and writes hit the same backing structure.
 Tombstones mark deletions so a subsequent read returns
 `ERROR_FILE_NOT_FOUND` rather than the static fallback.
 
-When the pool fills, the oldest non-tombstone slot is evicted to make
-room. v0 keeps the pool deliberately small because the user-facing
-workload (settings app, a handful of compat shims) does not fill it.
+When the pool fills, a value write (or a delete that needs a tombstone)
+fails with `STATUS_INSUFFICIENT_RESOURCES`; nothing is evicted and no
+partial state is left. v0 keeps the pool deliberately small because the
+user-facing workload (settings app, a handful of compat shims) does not
+fill it.
+
+A sidecar entry whose name matches a built-in value **shadows** it: a
+tombstone hides it, an override replaces it. Enumeration
+(`RegEnumValue`) and `RegQueryInfoKey` counts list an overridden
+built-in value once, with the override's type and size.
+
+## App-Created Keys
+
+`RegCreateKeyEx` adds a dynamic key (64 slots, 128-byte paths) and any
+missing parents, all or nothing: a full pool, an exhausted quota or an
+oversized path leaves no orphan parent keys behind, and a create whose
+handle cannot be handed out (the 8-entry per-process handle table is
+full, or the out pointer faults) rolls back the keys it claimed. A key
+another thread gave a subkey or a value in that window is kept (it is
+now someone else's data) and its watchers are signalled. The rollback
+re-saves the hive whether it kept or freed the keys: any save another
+thread made in the window already persisted them. Rules for the key set:
+
+- **Per-spawn-tree quota.** One spawn tree may hold at most 16 of the
+  64 slots (a quarter; auto-created parents count against it), so one
+  writer cannot fill the persisted pool for everyone else; past it
+  `NtCreateKey` returns `STATUS_INSUFFICIENT_RESOURCES`
+  (`ERROR_NOT_ENOUGH_MEMORY`). The share is charged to the creator's
+  `ResourceDomain`, which every child inherits, so spawning children
+  does not buy a fresh share (a process without a valid domain falls
+  back to its pid). Processes the kernel starts each get their own
+  domain; a launcher's children share the launcher's 16. Deleting a key
+  returns its slot to its creator's share, whoever deletes it.
+- **Paths are canonical.** Create, open and delete collapse runs of
+  backslashes and drop leading / trailing ones (`A\\B\` names
+  `A\B`), and the pool refuses any other spelling, hive records
+  included, so every key is a direct child of its parent and delete's
+  subkey check sees all of them.
+
+- **Delete refuses a key with subkeys** (`STATUS_CANNOT_DELETE`, which
+  advapi32 maps to `ERROR_ACCESS_DENIED`, the Windows answer), so a
+  child can never be orphaned. `RegDeleteTreeW` deletes children first.
+  Built-in keys cannot be deleted (`ERROR_ACCESS_DENIED`).
+- **Handles carry a slot generation.** Each dynamic slot's generation is
+  bumped when it is freed and every handle records the generation it was
+  opened at, so an operation through a handle whose key was deleted
+  fails with `STATUS_KEY_DELETED` (`ERROR_KEY_DELETED`) instead of
+  reaching a later key that reuses the slot. Mutators re-check the
+  generation under the lock that applies the change, including the
+  parent handle of a create or a delete by subkey path.
+- Keys are persisted (next section), empty ones included. The Win32
+  class string and last-write time stay boot-session only.
 
 ## On-Disk Hive Format
 
-`REGISTRY.HIV` lives at the FAT32 root. Format: **line-oriented
-ASCII**, deliberately human-readable so an operator can `cat` the
-file on another OS to debug.
+`REGISTRY.HIV` lives at the FAT32 root. Each file is a 16-byte header
+(magic `DHIV`, u32 version 1, u32 payload length, u32 CRC-32 of the
+payload, little-endian) followed by the payload, so a torn or corrupt
+file is detected instead of applied. Headerless files from earlier
+builds fail the check. The payload is **line-oriented ASCII**, still
+human-readable after the header so an operator can inspect it on
+another OS.
 
 ```
-v|80000002|Software\DuetOS\Runtime|Version|1|1.0.0
-v|80000001|Volatile Environment|USERNAME|1|alice
+k|80000001|Software\MyApp
+k|80000001|Software\MyApp\Settings
+v|80000001|Software\MyApp\Settings|Theme|1|6461726b00
+v|80000001|Volatile Environment|USERNAME|1|616c69636500
 t|80000002|Software\Foo|Bar
 ```
 
 Each line:
 
-- `v` (value) or `t` (tombstone)
+- `k` (app-created key), `v` (value) or `t` (tombstone)
 - Root sentinel as 8-digit hex (`80000002` = HKLM, `80000001` = HKCU, …)
 - Path
-- Name
-- For `v`: `type|data_hex`
+- For `v` / `t`: name; for `v`: `type|data_hex`
+
+`k` records come first, so load re-creates every app-created key
+(empty ones included) before its values. A `v` record whose key is
+missing re-creates the key too (hives written before `k` records
+existed), and a `t` record applies only to a built-in key.
 
 Path and name must not contain `|` or `\n`. The persister enforces
-this on write; the loader rejects malformed lines.
+this on write; the loader rejects malformed lines. Load applies every
+record it can and logs one WARN with the count of rejected records
+(malformed, unknown record type, refused root, full pool); the next
+save rewrites the file from the live registry, so those are dropped.
+Load replaces the whole mutable state: it clears the sidecar and the
+app-created keys (bumping slot generations) before applying the file.
 
-Forward-compatibility: unknown lines are silently skipped on load.
-That keeps old kernels readable against new hives.
+## Persistence and Crash Safety
 
-## Persistence Throttling
+`RegistryHiveSave()` runs synchronously from the success leg of every
+value set / delete, key create and key delete, so each mutation reaches
+the disk before the syscall returns. It returns a `HiveSaveResult`
+(`Saved`, `Unchanged`, `NoVolume`, `Blocked`, `Failed`). Mutations
+ignore it (the in-RAM change stands, as on Windows); `NtFlushKey` /
+`RegFlushKey` (op 6, the real export in both advapi32.dll and
+advapi32_32.dll) validate the handle (open key or predefined root),
+then — only for a caller holding `kCapFsWrite`, like every other path
+into the save — re-run the save, which retries one that failed earlier,
+and return `STATUS_REGISTRY_IO_FAILED` for `Blocked` / `Failed`. Without
+the cap a valid handle gets `STATUS_ACCESS_DENIED` and nothing is
+written. Two rules keep the
+save cheap and safe:
 
-`RegistryHiveSave()` is **throttled** to avoid drumming the FAT32 layer
-on every keystroke from the settings app:
+- **Throttle.** The pool is serialised into a candidate buffer and
+  byte-compared against the last successfully written payload; an
+  identical payload skips the FAT32 write entirely.
+- **Never delete before the replacement is durable.** The new payload
+  is written to `REGISTRY.TMP`, read back byte-for-byte and flushed
+  before `REGISTRY.HIV` is touched
+  (`fat32::Fat32ReplaceAtPathPreservingOld`, the same primitive
+  `SESSION.CFG` uses). A failed create or a power cut at any step leaves
+  either the previous hive or the verified staging copy. On failure the
+  in-RAM value change stands (Windows flushes hives lazily too) and the
+  last-written buffer is left alone, so the next mutation retries.
 
-- A pending-save flag is set by every mutation.
-- A worker thread polls the flag every ~5 seconds. If set, it
-  serialises the active pool into a candidate buffer.
-- The candidate is byte-compared against the last successfully written
-  payload. If identical, the FAT32 write is skipped (no-op).
-- If different, the write goes through and the last-written buffer is
-  updated.
+`RegistryHiveLoad()` checks the header of each candidate.
+`REGISTRY.HIV` is used whenever it verifies, and a `REGISTRY.TMP` beside
+it is then deleted as stale. `REGISTRY.TMP` is used only when
+`REGISTRY.HIV` is missing or fails the check. It is applied and then
+promoted back to `REGISTRY.HIV`, and the replace primitive drops it only
+after the new `REGISTRY.HIV` verifies. When neither file verifies, both
+are kept and a WARN is logged. A read error on `REGISTRY.HIV` (a short
+read after retries, as opposed to a failed check) never falls back to
+`REGISTRY.TMP`. It disables saves for that boot, so a possibly good hive
+is never overwritten from a partly loaded pool.
 
-The result: a busy mutation period (user dragging a slider) condenses
-into a single FAT32 write seconds later, not a write per slider step.
+The replace primitive refuses a non-matching staging file, so a save
+first clears `REGISTRY.TMP`. It is deleted when `REGISTRY.HIV`
+verifies. If only `REGISTRY.TMP` verifies (for example after a
+`RecoveryStaged` save left `REGISTRY.HIV` absent), it is promoted first.
+If neither verifies, the live pool supersedes both.
+
+Host tests: `tests/host/test_w2k_registry_hive_atomic.cpp` (create
+failures on either name, staging recovery, stale staging cleanup,
+torn and corrupt HIV/TMP combinations, headerless files, short reads,
+saves after `RecoveryStaged`, save result codes) and
+`tests/host/test_w3b_registry_key_lifecycle.cpp` (real `registry.cpp` +
+`registry_hive.cpp` through `DoRegistry`: delete refuses a key with
+subkeys, stale handle after delete and slot reuse, overridden value
+enumerated once, all-or-nothing create, app-created keys and empty keys
+surviving a reload, `FlushKey` handle check and I/O-failure status),
+and `tests/host/test_fureg_registry_security.cpp` (`FlushKey` cap gate,
+create rollback on a full handle table and a faulting out pointer, the
+keep-what-others-built rule with its save and watcher signal, the
+re-save after a rollback that freed every claimed key, parent-generation
+re-check on delete by subkey, canonical paths at create / open / hive
+load, the per-spawn-tree quota (a child shares its parent's domain
+share), and a threaded create / set / delete stress over the real lock
+discipline).
 
 ## Capability Gates
 
-Registry read paths are open to any process. Write paths
-(`RegSetValueExW`, `RegDeleteValueW`) are gated by the surrounding NT
-syscall handler on `kCapRegistryWrite` (proposed) or, in v0,
-`kCapFsWrite` since the hive ultimately reaches the disk. See
+Registry read paths are open to any process. Every path that mutates
+the registry or writes the hive — set / delete value, create / delete
+key, and `FlushKey` — is gated in the kernel handler on `kCapFsWrite`,
+since the hive ultimately reaches the disk (`kCapRegistryWrite` is
+proposed, not implemented). See
 [Capabilities](../security/Capabilities.md). The settings app
 elevates through the broker on first write.
 
@@ -193,6 +302,7 @@ operation sub-selector. Operations:
 | `QueryKey` | `RegQueryInfoKeyW` |
 | `SetValue` | `RegSetValueExW` |
 | `DeleteValue` | `RegDeleteValueW` |
+| `FlushKey` (`6`) | `RegFlushKey` / `NtFlushKey` |
 | `CreateKey` | `RegCreateKeyExW` |
 | `DeleteKey` | `RegDeleteKeyW` |
 | `NotifyChangeKey` (`12`) | `RegNotifyChangeKeyValue` / `NtNotifyChangeKey` (async `KEvent` signal or sync wait; subtree + `NAME`/`ATTRIBUTES`/`LAST_SET`/`SECURITY` filters; auto-cancelled & signalled on key close or process exit) |
@@ -206,8 +316,9 @@ issue this syscall.
 - A single spinlock guards the pool. Writes happen under it; reads
   too (the table is small enough that a per-slot read lock isn't
   worth the complexity).
-- The persistence worker takes a snapshot under the lock, then writes
-  to FAT32 outside the lock so I/O doesn't block readers.
+- The hive save formats the payload by snapshotting each slot under the
+  spinlock, then writes to FAT32 outside it (serialised by the hive
+  mutex), so I/O doesn't block readers.
 - Static keys are immutable after boot — no lock needed to read them.
 
 ## Known Limits / GAPs
@@ -222,8 +333,16 @@ issue this syscall.
 - **Hive size cap** — 32 sidecar slots; refusal once full. Increases
   belong in a Roadmap entry.
 - **Path length cap** — 128 chars. Names — 64. Payload — 256 bytes.
+- **Key quota is per boot.** Keys restored from the hive have no
+  owner, so a spawn tree that is re-run on every boot can add 16 more
+  keys each boot; four boots can still fill the pool. Closing
+  that needs a durable owner (per-user, persisted in the `k|` record) —
+  a hive-format change (`// GAP:` at `kDynKeysPerProcess`).
 - **No persistence schema migration.** Format changes need a manual
   hive rewrite tool.
+- **No FAT32 root volume** — the registry is boot-volatile and
+  `FlushKey` returns success with nothing written (`// GAP:` in
+  `DoFlushKey`).
 
 ## Related Pages
 

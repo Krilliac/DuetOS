@@ -262,9 +262,9 @@ ServiceKey Register(ServiceDirectory& directory, const ServiceDirectoryName& nam
     const ServiceKey key = reserved.reservation.service;
     EXPECT_EQ(ServiceDirectoryPublishRegistration(&directory, &reserved.reservation, owner),
               ServiceDirectoryStatus::Ok);
-    bool lifecycle_ready = false;
+    ServiceReadinessState lifecycle_ready = kServiceReadinessInitial;
     EXPECT_EQ(ServiceDirectoryCommitJointReady(&directory, key, owner, &lifecycle_ready), ServiceDirectoryStatus::Ok);
-    EXPECT_TRUE(lifecycle_ready);
+    EXPECT_TRUE(lifecycle_ready == kServiceReadinessServing);
     return key;
 }
 
@@ -392,10 +392,10 @@ int main()
                   .status,
               ServiceDirectoryStatus::NotReady);
     EXPECT_EQ(HandleTableLiveCount(client_handles), 0U);
-    bool alpha_lifecycle_ready = false;
+    ServiceReadinessState alpha_lifecycle_ready = kServiceReadinessInitial;
     EXPECT_EQ(ServiceDirectoryCommitJointReady(&directory, alpha, alpha_owner, &alpha_lifecycle_ready),
               ServiceDirectoryStatus::Ok);
-    EXPECT_TRUE(alpha_lifecycle_ready);
+    EXPECT_TRUE(alpha_lifecycle_ready == kServiceReadinessServing);
 
     ServiceEndpointProtocolAuthority wrong_protocol = alpha_protocol;
     ++wrong_protocol.service_identity;

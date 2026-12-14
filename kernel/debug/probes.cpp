@@ -73,9 +73,27 @@ constexpr ProbeRow kProbeTable[] = {
     {ProbeId::kKernelStackDeepUsage, "mm.kernel_stack_deep_usage", ProbeArm::ArmedLog},
     {ProbeId::kUserStackGuardHit, "mm.user_stack_guard_hit", ProbeArm::ArmedLog},
     {ProbeId::kElfUnwindSmpNoise, "loader.elf_unwind_smp_noise", ProbeArm::ArmedLog},
+    {ProbeId::kTscCalibrationFailed, "time.tsc_calibration_failed", ProbeArm::ArmedLog},
+    {ProbeId::kIrqDrainTimeout, "arch.irq_drain_timeout", ProbeArm::ArmedLog},
+    {ProbeId::kUserGsBaseRefused, "sched.user_gs_base_refused", ProbeArm::ArmedLog},
+    {ProbeId::kSmpApRefused, "arch.smp_ap_refused", ProbeArm::ArmedLog},
+    {ProbeId::kBootSlotEspUnselected, "fs.boot_slot_esp_unselected", ProbeArm::ArmedLog},
+    {ProbeId::kIommuDmaFault, "iommu.dma_fault", ProbeArm::ArmedLog},
 };
 static_assert(sizeof(kProbeTable) / sizeof(kProbeTable[0]) == static_cast<u64>(ProbeId::kCount),
               "kProbeTable size must match ProbeId::kCount — add a row for every enum entry");
+
+// ArmedSuspend is refused by ProbeSetArm (see probes.h); no default may use it.
+constexpr bool NoDefaultArmedSuspend()
+{
+    for (const ProbeRow& row : kProbeTable)
+    {
+        if (row.default_arm == ProbeArm::ArmedSuspend)
+            return false;
+    }
+    return true;
+}
+static_assert(NoDefaultArmedSuspend(), "kProbeTable: ArmedSuspend is not supported for static probes");
 
 // Live state, indexed by ProbeId. Explicit atomic operations keep qRcmd NMI
 // control changes linearizable with the interrupted path and preserve every
@@ -160,25 +178,19 @@ void ProbeFire(ProbeId id, u64 caller_rip, u64 value)
     {
         KLOG_INFO_V("debug/probes", name, caller_rip);
     }
-    // ArmedSuspend: phase 3 suspend-on-hit semantics would apply
-    // here. Today this requires a TrapFrame* which probes don't
-    // carry (they're plain call sites, not traps). Left for a
-    // future slice — the infrastructure to park on a WaitQueue
-    // from inside a plain kernel call is a separate problem from
-    // parking from a trap handler. For now, ArmedSuspend behaves
-    // like ArmedLog + a one-liner warning so the operator knows
-    // it didn't actually suspend.
-    if (arm == ProbeArm::ArmedSuspend)
-    {
-        KLOG_WARN_V("debug/probes", "ArmedSuspend not implemented for static probes (logged only), id",
-                    static_cast<u64>(id));
-    }
 }
 
 bool ProbeSetArm(ProbeId id, ProbeArm arm)
 {
     const u64 idx = static_cast<u64>(id);
     if (idx >= static_cast<u64>(ProbeId::kCount))
+        return false;
+    // GAP: suspend-on-hit for static probes — a probe is a plain call site
+    // with no TrapFrame*, so it cannot park the task the way a breakpoint
+    // does. Refuse the state instead of accepting it and only logging.
+    // Revisit once a plain kernel call can park on a WaitQueue; until then
+    // `b duetos::debug::ProbeFire` in GDB is the stop-on-hit path.
+    if (arm != ProbeArm::Disarmed && arm != ProbeArm::ArmedLog)
         return false;
     __atomic_store_n(&g_probe_arm[idx], static_cast<u8>(arm), __ATOMIC_RELEASE);
     return true;

@@ -1,6 +1,7 @@
 #include "crypto/aes_gcm.h"
 
 #include "arch/x86_64/serial.h"
+#include "crypto/block_loop.h"
 #include "crypto/wipe.h"
 
 namespace duetos::crypto
@@ -120,7 +121,7 @@ void Ghash(const u8 H[16], const u8* aad, u32 aad_len, const u8* ct, u32 ct_len,
     auto consume = [&](const u8* data, u32 n)
     {
         u32 off = 0;
-        while (off + 16 <= n)
+        while (HasFullBlock(off, n, 16))
         {
             GhashBlock(Y, H, data + off);
             off += 16;
@@ -155,7 +156,7 @@ bool AesGcm128Encrypt(const u8 key[kAes128KeyBytes], const u8 iv[kGcmIvBytes], c
         return false;
     if (aad_len > 0 && aad == nullptr)
         return false;
-    if (pt_len > 0x80000000u)
+    if (pt_len > kGcmMaxDataBytes || aad_len > kGcmMaxDataBytes)
         return false;
     AesCtx ctx{};
     u8 H[16] = {0};
@@ -193,7 +194,7 @@ bool AesGcm128Decrypt(const u8 key[kAes128KeyBytes], const u8 iv[kGcmIvBytes], c
 {
     if (key == nullptr || iv == nullptr || tag == nullptr)
         return false;
-    if (ct_len > 0x80000000u)
+    if (ct_len > kGcmMaxDataBytes || aad_len > kGcmMaxDataBytes)
         return false;
     if (ct_len > 0 && (ct == nullptr || pt == nullptr))
         return false;

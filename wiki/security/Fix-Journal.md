@@ -123,6 +123,8 @@ $ cat /proc/fixjournal            # tab-separated dump (no shell needed)
 
 Audited records are excluded from `dfix list` unless `--all` is passed, so the working set stays focused on un-triaged gaps.
 
+**Trap-deferred records.** Trap and NMI context cannot take the journal lock, so `FixJournalRecordFromTrap` / `FixJournalRecordFromTrap2` post into a per-CPU lock-free mailbox (`kernel/diag/trap_mailbox.h`, 16 slots indexed `cpu_id mod 16`). `FixJournalDrainTrapPending` promotes every pending slot into a full record; it runs from the 1 Hz housekeeping tick (`FixJournalPersistPeriodicTick`, before the KERNEL.FIX sink gates, so it runs with no FAT32 volume too) and at the top of every `FixJournalSnapshot`, so `dfix list`, `/proc/fixjournal` and KERNEL.FIX see a trap record without waiting for a tick. `dfix stats` shows `trap-defer` (posts) and `trap-drop` (a value replaced before a drain, or a nested post on one CPU). Limit: the lock-free Tier-3 panic snapshot does not include records still pending in the mailboxes (GAP in `FixJournalSnapshotPanicSafe`). Every KERNEL.FIX rewrite that uses the shared 128 KiB scratch (periodic tick, `dfix flush`, install, and the persist self-test's flush) holds one sleeping mutex; the persist self-test's later read-back of KERNEL.FIX does not take it, which is safe only because that self-test runs from `BootBringupDevices`, before the ui-ticker exists. A `dfix flush` that lands also re-arms a backed-off periodic sink. The in-memory `FixJournalSelfTest` checks exact counter deltas, so it relies on boot order: it runs on the BSP from `BootBringupMemPaging`, before the ui-ticker (the 1 Hz drain) exists and before any AP is up.
+
 ## Offline review
 
 After capture (or a panic), a host-side script summarizes the journal:

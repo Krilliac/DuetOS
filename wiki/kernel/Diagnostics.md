@@ -40,34 +40,34 @@ The contract every module follows:
 | `gdb_server` | [`gdb_server.h`](../../kernel/diag/gdb_server.h) | GDB remote serial protocol server (g, m, M, s, c, ?, X, Z/z, vCont, qRcmd). | `GdbServerSelfTest()` |
 | `gdb_monitor` | [`gdb_monitor.h`](../../kernel/diag/gdb_monitor.h) | DuetOS-aware `monitor` (`qRcmd`) surface: `duet ps/caps/threads/handles/vm/mods/win/win32/reg/probe/kdbg/watch/trip/dump`. Read-only introspection + kernel-owned debug-facility control; reached via `monitor duet …` from stock gdb or `tools/debug/duetos-gdb-monitor.py`. | `GdbMonitorSelfTest()` → `[gdb-monitor-selftest] PASS` |
 | `recovery` | [`recovery.h`](../../kernel/diag/recovery.h) | Runtime recovery taxonomy (classes A–F) + `RetryWithBackoff<Fn>` template. | none |
-| `minidump` | [`minidump.h`](../../kernel/diag/minidump.h) | Emits Windows-format `.dmp` over debugcon port 0xE9. Persists to NVMe + FAT32. | `MinidumpSelfTest()`, `DiskPersistSelfTest()` |
+| `minidump` | [`minidump.h`](../../kernel/diag/minidump.h) | Emits Windows-format `.dmp` over debugcon port 0xE9 and persists it to the DuetOS crash-dump partition (NVMe/AHCI). One dump at a time through a lock-free emit claim (a ring-3 crash on a second CPU mid-dump is skipped); each build owns its write cursor; the module list comes from the try-lock DLL-ledger snapshot. | `MinidumpSelfTest()`, `DiskPersistSelfTest()` |
 | `leak_detector` | [`leak_detector.h`](../../kernel/diag/leak_detector.h) | Aggregates per-subsystem resource counters; fires `kLeakAttributable` on process exit if any pinned. | none (read-only of existing counters) |
 | `soft_lockup` | [`soft_lockup.h`](../../kernel/diag/soft_lockup.h) | Single-task CPU hog detector (100 ticks ≈ 1 s default). | `SoftLockupSelfTest()` |
 | `stress_driver` | [`stress_driver.h`](../../kernel/diag/stress_driver.h) | Boot-time stress harness driven by `stress=` cmdline. | none |
 | `ubsan` | [`ubsan.h`](../../kernel/diag/ubsan.h) | Sanitizer runtime — 21 handler classes (overflow, shift, OOB, alignment, float-cast-overflow, missing-return, vla-bound, implicit-conversion, nullability-arg/return, …) covering `-fsanitize=undefined,nullability,float-divide-by-zero` and (under `x86_64-debug-san`) the `integer` family. Each incident emits one `[W] diag/ubsan : <kind>` klog line carrying the failing class as the ring-entry message (so the BSOD recent-log tail shows the actual UB class, not a generic placeholder). `type-mismatch` additionally emits one deduped `[ubsan]   tm-detail …` line per call site decoding the access kind (load/store/…), the failing pointer, the required alignment, and which fault it is (`null-deref` / `misaligned` / `obj-too-small`) — the source line alone is misleading when the UB is a misaligned wide access whose attributed line is a plain scalar op. ON in `x86_64-debug`; the in-tree KASAN-equivalent (`DUETOS_KASAN`) is the co-equal ASan stand-in (real `-fsanitize=address`/`kernel-address` is infeasible on the freestanding target). | `UbsanSelfTest()` |
-| `fault_react` | [`fault_react.h`](../../kernel/diag/fault_react.h) | Self-defensive fault dispatcher (`FaultKind` × `FaultSeverity` → `FaultReaction`). Trap-safe deferred drain. | `FaultReactSelfTest()` |
+| `fault_react` | [`fault_react.h`](../../kernel/diag/fault_react.h) | Self-defensive fault dispatcher (`FaultKind` × `FaultSeverity` → `FaultReaction`). Trap-safe deferred drain: one lock-free `TrapMailbox` per domain (`diag/trap_mailbox.h`), so a trap on one CPU never tears a record the heartbeat drain reads on another; a replaced or colliding post counts in `FaultReactPendingOverwriteCount`. Each dispatch feeds the selfthink `FaultReact` causal channel. | `FaultReactSelfTest()` |
 | `fix_journal` | [`fix_journal.h`](../../kernel/diag/fix_journal.h) | Record-and-defer for STUB/GAP hits at runtime — 1024×128B ring. Macros `FIX_NOTE_STUB()` / `FIX_NOTE_GAP()`. | `FixJournalSelfTest()` |
 | `fix_journal_persist` | [`fix_journal_persist.h`](../../kernel/diag/fix_journal_persist.h) | Tier-2/3 persistence to FAT32 `/KERNEL.FIX` and NVMe reserved LBAs. | `FixJournalPersistSelfTest()` |
 | `kpath` | [`kpath.h`](../../kernel/diag/kpath.h) | Code path execution ledger. Linker-section sites + auto-enrolled syscall / vector / initcall / probe / fix-journal views. `KPATH(category, name)` macro. Emits `[kpath] visited=N/M ...` sentinel at smoke completion and on panic. See [Code Path Ledger](Code-Path-Ledger.md). | `KPathSelfTest()` |
 | `kpath_persist` | [`kpath_persist.h`](../../kernel/diag/kpath_persist.h) | Tier-2 persistence to FAT32 `KERNEL.KPATH.TSV`. Consumed by `tools/test/kpath-coverage.sh` for cross-boot coverage diff. | none (verified via `KPathSelfTest`) |
-| `perf_profile` | [`perf_profile.h`](../../kernel/diag/perf_profile.h) | PMU sample ring (4096 × 16 B). Sampling wiring pending. | `PerfProfileSelfTest()` |
-| `event_trace` | [`event_trace.h`](../../kernel/diag/event_trace.h) | Lock-free per-CPU event ring (4096 × 32 B). 8 canonical event kinds. | `EventTraceSelfTest()` |
+| `perf_profile` | [`perf_profile.h`](../../kernel/diag/perf_profile.h) | PMU sample ring (4096 × 16 B, per-slot ticket sequence lock), fed by the NMI watchdog's counter-0 overflow (`PerfRecord`). Each heartbeat forwards the samples taken since the last beat (`PerfSnapshotSince`) into the callstack profiler's default session, which drives the per-beat `[kheartbeat] perf` line (silent without perfmon, e.g. QEMU TCG). | `PerfProfileSelfTest()` |
+| `event_trace` | [`event_trace.h`](../../kernel/diag/event_trace.h) | Lock-free per-CPU event ring (4096 × 32 B, per-slot ticket sequence lock: a snapshot never returns a stale-lap or torn record). 8 canonical event kinds. | `EventTraceSelfTest()` |
 | `heartbeat` | [`heartbeat.h`](../../kernel/diag/heartbeat.h) | Stats thread (`kheartbeat`). Calls `RcuTick`, `RuntimeCheckerTick`, fix-journal flush. | none |
 | `hexdump` | [`hexdump.h`](../../kernel/diag/hexdump.h) | Memory/instruction dump helpers; `DumpHexRegionSafe` survives page-faults via extable. | `HexdumpSelfTest()` |
 | `log_names` | [`log_names.h`](../../kernel/diag/log_names.h) | Symbolic resolvers (`SyscallName`, `PciVendorName`, `IdtVectorName`, `LinuxSignalName`, `NtStatusName`, …). | none (pure tables) |
 | `cleanroom_trace` | [`cleanroom_trace.h`](../../kernel/diag/cleanroom_trace.h) | Dual-region trace: sticky 256-entry boot + rolling 4096-entry tail. | none |
-| `crprobe` | [`crprobe.h`](../../kernel/diag/crprobe.h) | Cleanroom-trace exercise — fake Wi-Fi backend asks for an unsatisfiable firmware blob. | `CrProbeRun()` |
+| `crprobe` | [`crprobe.h`](../../kernel/diag/crprobe.h) | Cleanroom-trace exercise — fake Wi-Fi backend asks for an unsatisfiable firmware blob. Borrows a free Wi-Fi iface (`WifiRegisterBackendIfFree`) and hands it back (`WifiUnregisterBackend`); it never displaces a real backend. | `CrProbeRun()` |
 | `boot_observe` | [`boot_observe.h`](../../kernel/diag/boot_observe.h) | Early-boot RDTSC markers, pre-HPET, plus the init-wedge watchdog. Emits `[boot] tag +δ tsc=…` to COM1. | none |
 | `bsod` | [`bsod.h`](../../kernel/diag/bsod.h) | Fullscreen panic UI ("Blue Screen of Death"). Called from `Panic()` after the serial/minidump dump, before the final halt — title strip, subsystem + message + value, symbolised faulting RIP, register snapshot. | none |
 | `hung_task` | [`hung_task.h`](../../kernel/diag/hung_task.h) | Blocked-task detector (complement to `soft_lockup`): scans tasks stuck in `TaskState::Blocked`, warns once per TID when it crosses the threshold. No kill-on-hang escalation in v0. | `HungTaskSelfTest()` |
 | `kstat` | [`kstat.h`](../../kernel/diag/kstat.h) | Unified kernel-statistics registry — flat table of named typed counters/gauges (`module:name`) walked through one read interface (illumos `kstat(9F)` pattern). Boot-only registration. | `KstatSelfTest()` |
 | `panic_wait` | [`panic_wait.h`](../../kernel/diag/panic_wait.h) | "Wait for debugger" gate the panic / triple-fault paths consult when `panic_wait=gdb` is on cmdline — emits a sentinel + INT3 instead of halting so an attached GDB stub catches the panic state. | none |
 | `tlb_history` | [`tlb_history.h`](../../kernel/diag/tlb_history.h) | 64-entry circular ring of recent TLB-shootdown IPI broadcasts (source CPU/RIP, target AS, VA range, tick). Lock-free single-writer-per-CPU; read out at panic. | none |
-| `fma/ereport` | [`fma/ereport.h`](../../kernel/diag/fma/ereport.h) | Fault-management error-report ring — fixed BSS, wrapping slot index. Subsystems `EreportPost` hardware/error events for the FMA diagnosis engine to correlate. | none |
+| `fma/ereport` | [`fma/ereport.h`](../../kernel/diag/fma/ereport.h) | Fault-management error-report ring — fixed BSS, wrapping slot index. Each slot is a `TrapMailbox` carrying its ticket, so `EreportWalk` hands callbacks only complete events (a slot mid-write or reused by a later lap is skipped). Subsystems `EreportPost` hardware/error events for the FMA diagnosis engine to correlate. | none |
 | `fma/diagnose` | [`fma/diagnose.h`](../../kernel/diag/fma/diagnose.h) | FMA diagnosis engine — reads the ereport ring, applies correlation rules (ECC, …), appends `Suspect` records. Builds an audit trail; does not itself remediate. | `FmaSelfTest()` |
 | `diag_decode` | [`diag_decode.h`](../../kernel/diag/diag_decode.h) | CR/RFLAGS/page-walk decoders + `ClassifyVa()` region tagger. | `VaRegionSelfTest()` |
 | `debugcon` | [`debugcon.h`](../../kernel/diag/debugcon.h) | Binary writer to port 0xE9 (QEMU debugcon). | none |
-| `runtime_checker` | [`runtime_checker.h`](../../kernel/diag/runtime_checker.h) | Invariant scanner (31 issue types). Periodic from heartbeat. Fires probes on heap corruption, CR drift, stack overflow, fs-write storm, IRQ-nesting runaway (`IrqNestMax()` vs `kIrqNestingCeiling`). | `RuntimeCheckerInit()` captures baseline |
+| `runtime_checker` | [`runtime_checker.h`](../../kernel/diag/runtime_checker.h) | Invariant scanner (31 issue types). Periodic from heartbeat; whole scans are serialised by `g_scan_lock` (the heartbeat try-locks and skips a beat while a forced scan from `health` / attack-sim / autonomic runs). Fires probes on heap corruption, CR drift, stack overflow, fs-write storm, IRQ-nesting runaway (`IrqNestMax()` vs `kIrqNestingCeiling`). | `RuntimeCheckerInit()` captures baseline |
 | `resmon` | [`resmon.h`](../../kernel/diag/resmon.h) | One-call CPU + memory + box utilisation roll-up (`ResmonSample()`). Single source of truth for the derived percentages (`cpu_busy_pct`, `phys_used_pct`, `heap_used_pct`) so `top` / `free` / `loadavg` and any future telemetry sink agree on the arithmetic. Lock-free, any context. Surfaced by the `resmon` shell command. | none (read-only of existing counters) |
 
 ## Diagnostic Modules — Active
@@ -95,8 +95,13 @@ moment of interest. Defined in [`probes.h`](../../kernel/debug/probes.h) +
 
 - An ID (`ProbeId::kFoo`) chosen so a `git grep kFoo` finds the firing site
 - A name (`"diag.foo"`) the shell uses
-- A default `ProbeArm` — `Disarmed`, `ArmedLog` (writes a one-liner +
-  bumps a counter), or `ArmedSuspend` (stops the world for GDB)
+- A default `ProbeArm` — `Disarmed` or `ArmedLog` (writes a one-liner +
+  bumps a counter). `ArmedSuspend` is a reserved enum value only:
+  `ProbeSetArm` refuses it (a static probe is a plain call site with no
+  trap frame to park the task from), the shell's `probe arm <name>
+  --suspend` reports it unsupported and leaves the state unchanged, and a
+  `static_assert` keeps it out of the default table. To stop on a probe
+  hit, arm it and set `b duetos::debug::ProbeFire` in GDB.
 
 **ArmedLog by default** (high-signal, low-rate):
 
@@ -192,12 +197,51 @@ its self-test belongs in the appropriate block.
 ## Threading and Locking
 
 - **Diag ring writers** (kdbg, event_trace, cleanroom_trace,
-  fix_journal) use lock-free or per-CPU rings. IRQ-safe.
+  fix_journal) use lock-free or per-CPU rings. IRQ-safe. The event_trace
+  and perf_profile rings guard each slot with a ticket sequence word (odd
+  while written, 2*ticket+2 published): a writer claims the slot by CAS
+  only from an older published ticket and otherwise drops its record
+  (never waits; NMI-safe); a reader copies a slot only if the sequence
+  names the expected ticket before and after the copy. Records parked
+  from trap / NMI context for a later task-context drain (fix_journal,
+  fault_react, fma/ereport slots) go through `diag/trap_mailbox.h`: a
+  per-slot sequence lock where a post never waits (a colliding post is
+  dropped and counted) and a drain accepts only an untorn copy and
+  claims it with one CAS.
 - **Debug primitives** (breakpoints, watchpoints) modify global state
   (the IDT and DR registers); they take a spinlock with IRQs masked.
+- **Software-breakpoint reinsert.** A hit restores the original byte,
+  sets RFLAGS.TF and takes one of eight reinsert slots owned by the
+  context that will take the step (its task id; the CPU id only before
+  the scheduler has a current task). The #DB after the original
+  instruction consumes only its owner's newest slot, re-patches 0xCC
+  while a breakpoint is still registered there (a `z0` / `bp del` in
+  between leaves no stray int3), clears TF and frees the slot. So a
+  foreign BS #DB, a second task hitting another breakpoint before the
+  first one's step (IRQ preemption after `iretq`, or another CPU), and
+  nested hits on one task each keep their own re-arm, and no path
+  resumes one byte into an instruction. The step is the breakpoint
+  subsystem's to claim unless a debugger asked for it too: the GDB stop
+  loop reports its resume decision through `debug::BpNoteDebuggerResume`
+  (bounded try-lock), and a step-over (`z0`, `vCont;s`, stop, `Z0`, `c`)
+  then gets its T05 from `gdb::HandleDebugException` after the
+  re-patch. A breakpoint is removed with a WARN when it fires inside the
+  breakpoint handler path itself (recursion, per-CPU depth) or when
+  every reinsert slot is busy; either way the trap resumes on the
+  original instruction. That recursion exit, and the `bp step` session
+  the single-step #DB consumes, run under `g_lock` (the recursion exit
+  re-uses the hold when its own CPU's outer handler owns it). Process
+  runtime teardown calls `debug::BpRemoveAllForOwner(pid)`, so hardware
+  watches a process armed through `SYS_BP_INSTALL` never outlive it.
 - **GDB server** runs from process context. It enters a busy-wait stop
-  loop when a probe fires `ArmedSuspend` so the rest of the CPU is
-  quiescent while a remote operator pokes registers.
+  loop when the attached debugger halts the kernel (for example on a
+  `b duetos::debug::ProbeFire` breakpoint) so the rest of the CPU is
+  quiescent while a remote operator pokes registers. A trapping CPU
+  captures its registers privately and publishes them to the session
+  only after it owns the stop generation; a CPU that loses that claim
+  resumes its trap frame untouched. `monitor duet reg` is refused inside
+  the stop loop (the registry lookup takes a spinlock a frozen peer may
+  hold).
 - **Hot-patch** modifies executable text. It quiesces with stop-the-world
   before applying the JMP overlay.
 
@@ -377,9 +421,20 @@ rather than one shared slot.
   Diagnostic-only (x86 tolerates the access); needs its own slice to
   trace the offending frame — a kernel-wide stack-ABI change is too
   risky to land blind.
-- **PMU sampling wiring deferred.** `perf_profile` rings are present and
-  exercised by the self-test, but no `OvfInterrupt → PerfRecord` path
-  yet.
+- **PMU profile is leaf-only.** The heartbeat bridge records one frame
+  (the interrupted RIP) with cpu_id / pid 0: the NMI sampler captures
+  neither a stack nor its CPU (GAP in `heartbeat.cpp`).
+- **Software-breakpoint stepping is in place.** While one context steps
+  over a breakpoint the original byte is in the text, so another context
+  passing that address meanwhile is not trapped. Patching is not SMP-safe
+  (GAP in `breakpoints.cpp` `PokeByte`: the page-flag flip is invlpg'd on
+  the patching CPU only, and the write is cross-modifying code);
+  `BpInstallSoftware` refuses installs with more than one CPU online, but
+  a breakpoint set at the pre-AP `DUETOS_GDB_DEMO` stop stays live after
+  the APs start. A GDB step of a frozen peer that has its own reinsert
+  pending is claimed by that reinsert (GAP in `gdb_server.cpp`). A slot
+  left pending because a debugger cleared TF by writing RFLAGS stays
+  busy; with all eight busy, newly hit breakpoints are auto-removed.
 - **GDB server is stop-only**, no step/cont over SMP. The
   `monitor` (`qRcmd`) `duet …` surface is likewise stop-only —
   commands dispatch from inside the stop loop, so the target must

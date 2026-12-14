@@ -399,7 +399,8 @@ int main()
         ServiceLifecycleSnapshot lifecycle = InspectLifecycle(fixture);
         ServiceDirectoryInspectResult directory = ServiceDirectoryInspectExact(&fixture.directory, directory_key);
         EXPECT_EQ(lifecycle.phase, ServiceTransitionPhase::Running);
-        EXPECT_FALSE(lifecycle.ready);
+        EXPECT_EQ(lifecycle.readiness.readiness, ServiceReadiness::NotReady);
+        EXPECT_EQ(lifecycle.readiness.reason, ServiceReadinessReason::AwaitingDeclaration);
         EXPECT_EQ(directory.status, ServiceDirectoryStatus::Ok);
         EXPECT_EQ(directory.snapshot.state, ServiceDirectoryEntryState::Active);
         EXPECT_FALSE(directory.snapshot.ready);
@@ -434,7 +435,7 @@ int main()
         const ServiceLifecycleDirectoryReadyResult stale_broker =
             ServiceLifecycleBrokerMarkReady(&fixture.broker, stale_instance, &fixture.directory, directory_key);
         EXPECT_EQ(stale_broker.lifecycle_status, ServiceLifecycleStatus::TransitionRejected);
-        EXPECT_FALSE(InspectLifecycle(fixture).ready);
+        EXPECT_EQ(InspectLifecycle(fixture).readiness.readiness, ServiceReadiness::NotReady);
         EXPECT_FALSE(ServiceDirectoryInspectExact(&fixture.directory, directory_key).snapshot.ready);
 
         const ServiceKey stale_directory{directory_key.slot, directory_key.generation + 1U};
@@ -442,7 +443,7 @@ int main()
             ServiceLifecycleBrokerMarkReady(&fixture.broker, joined.instance, &fixture.directory, stale_directory);
         EXPECT_EQ(stale_row.lifecycle_status, ServiceLifecycleStatus::Ok);
         EXPECT_EQ(stale_row.directory_status, ServiceDirectoryStatus::StaleKey);
-        EXPECT_FALSE(InspectLifecycle(fixture).ready);
+        EXPECT_EQ(InspectLifecycle(fixture).readiness.readiness, ServiceReadiness::NotReady);
         EXPECT_FALSE(ServiceDirectoryInspectExact(&fixture.directory, directory_key).snapshot.ready);
 
         const ServiceLifecycleDirectoryReadyResult marked =
@@ -455,7 +456,7 @@ int main()
         EXPECT_EQ(replay.directory_status, ServiceDirectoryStatus::Ok);
         lifecycle = InspectLifecycle(fixture);
         directory = ServiceDirectoryInspectExact(&fixture.directory, directory_key);
-        EXPECT_TRUE(lifecycle.ready);
+        EXPECT_TRUE(lifecycle.readiness == kServiceReadinessServing);
         EXPECT_TRUE(directory.snapshot.ready);
         const ServiceLifecycleStartResult dependent =
             ServiceLifecycleBrokerReserveStartWithDependencies(&fixture.broker, 200, 0, 33);
@@ -468,9 +469,128 @@ int main()
         const ServiceLifecycleStopResult stop =
             ServiceLifecycleBrokerRequestStop(&fixture.broker, 100, joined.instance.start.transition.generation, 35);
         EXPECT_EQ(stop.status, ServiceLifecycleStatus::KillRequired);
-        EXPECT_FALSE(InspectLifecycle(fixture).ready);
+        EXPECT_EQ(InspectLifecycle(fixture).readiness.readiness, ServiceReadiness::NotReady);
         EXPECT_EQ(ServiceLifecycleBrokerObserveExit(&fixture.broker, joined.instance, 36, false),
                   ServiceLifecycleStatus::Ok);
+    }
+
+    // DP-23: a Dormant service (serviced parked without its ingress) is healthy
+    // but not serving. It satisfies a dependent's START ORDER, but Connect to
+    // it is refused; MarkReady later promotes it, and Ready can never be
+    // demoted back to Dormant.
+    {
+        Fixture fixture(DependencyDocument());
+        ReservedPublication publication = Reserve(fixture, 0, 50, 0xEE01, 501);
+        const ServiceKey directory_key = publication.directory.service;
+        const ServiceLifecycleDirectoryPublicationResult joined = ServiceLifecycleBrokerCommitDirectoryPublication(
+            &fixture.broker, publication.start, publication.process, 51, &fixture.directory, &publication.directory);
+        EXPECT_EQ(joined.lifecycle_status, ServiceLifecycleStatus::Ok);
+        EXPECT_EQ(joined.directory_status, ServiceDirectoryStatus::Ok);
+
+        EXPECT_EQ(
+            ServiceLifecycleBrokerMarkDormant(&fixture.broker, joined.instance, ServiceReadinessReason::Serving, 52),
+            ServiceLifecycleStatus::ReadinessRejected);
+        EXPECT_EQ(ServiceLifecycleBrokerMarkDormant(&fixture.broker, joined.instance,
+                                                    ServiceReadinessReason::InstanceEnded, 52),
+                  ServiceLifecycleStatus::ReadinessRejected);
+        // A timestamp older than the publication is refused without mutation.
+        EXPECT_EQ(ServiceLifecycleBrokerMarkDormant(&fixture.broker, joined.instance,
+                                                    ServiceReadinessReason::IngressUnavailable, 50),
+                  ServiceLifecycleStatus::InvalidTimestamp);
+        EXPECT_TRUE(InspectLifecycle(fixture).readiness.readiness == ServiceReadiness::NotReady);
+        EXPECT_EQ(ServiceLifecycleBrokerMarkDormant(&fixture.broker, joined.instance,
+                                                    ServiceReadinessReason::IngressUnavailable, 52),
+                  ServiceLifecycleStatus::Ok);
+        EXPECT_EQ(InspectLifecycle(fixture).last_transition_ns, 52ULL);
+        ServiceLifecycleSnapshot lifecycle = InspectLifecycle(fixture);
+        EXPECT_EQ(lifecycle.phase, ServiceTransitionPhase::Running);
+        EXPECT_EQ(lifecycle.readiness.readiness, ServiceReadiness::Dormant);
+        EXPECT_EQ(lifecycle.readiness.reason, ServiceReadinessReason::IngressUnavailable);
+        EXPECT_FALSE(ServiceDirectoryInspectExact(&fixture.directory, directory_key).snapshot.ready);
+
+        // Dormant satisfies start order: the dependent may start.  Roll the
+        // reservation back so the rest of the block sees a Stopped dependent.
+        {
+            const ServiceLifecycleStartResult ordered =
+                ServiceLifecycleBrokerReserveStartWithDependencies(&fixture.broker, 200, 0, 52);
+            EXPECT_EQ(ordered.status, ServiceLifecycleStatus::Ok);
+            EXPECT_EQ(ServiceLifecycleBrokerRecordSpawnFailure(&fixture.broker, ordered.ticket, 52),
+                      ServiceLifecycleStatus::Ok);
+        }
+        // ...but Connect to a Dormant service is refused: clients need Ready.
+        {
+            const ServiceDirectoryName name = DirectoryName();
+            ServiceDirectoryLookupResult lookup = ServiceDirectoryLookup(&fixture.directory, &name);
+            EXPECT_EQ(lookup.status, ServiceDirectoryStatus::Ok);
+            const ServiceEndpointCredentialSnapshot client_credential = Credential();
+            const ServiceEndpointProtocolAuthority protocol = Protocol(100);
+            const ServiceDirectoryRequestCleanupSink cleanup{&IgnoreCleanup, nullptr};
+            duetos::ipc::HandleTable client_handles{};
+            const ServiceDirectoryConnectResult denied =
+                ServiceDirectoryConnect(&fixture.directory, lookup.pin, ResourceDomainKey{0, 1}, &client_handles,
+                                        ProcessKey{0xCC05, 305}, &client_credential, &protocol,
+                                        duetos::ipc::kHandleRightRead | duetos::ipc::kHandleRightWrite, &cleanup);
+            EXPECT_EQ(denied.status, ServiceDirectoryStatus::NotReady);
+            EXPECT_EQ(ServiceDirectoryReleaseOperation(&fixture.directory, &lookup.pin), ServiceDirectoryStatus::Ok);
+        }
+
+        // Same reason is an exact replay; a new Dormant reason replaces the old.
+        EXPECT_EQ(ServiceLifecycleBrokerMarkDormant(&fixture.broker, joined.instance,
+                                                    ServiceReadinessReason::IngressUnavailable, 53),
+                  ServiceLifecycleStatus::Ok);
+        EXPECT_EQ(InspectLifecycle(fixture).last_transition_ns, 52ULL); // a replay does not restamp
+        EXPECT_EQ(
+            ServiceLifecycleBrokerMarkDormant(&fixture.broker, joined.instance, ServiceReadinessReason::NoDevice, 53),
+            ServiceLifecycleStatus::Ok);
+        EXPECT_EQ(InspectLifecycle(fixture).last_transition_ns, 53ULL);
+        EXPECT_EQ(InspectLifecycle(fixture).readiness.reason, ServiceReadinessReason::NoDevice);
+        ServiceLifecycleInstanceToken stale_instance = joined.instance;
+        ++stale_instance.process.pid;
+        EXPECT_EQ(
+            ServiceLifecycleBrokerMarkDormant(&fixture.broker, stale_instance, ServiceReadinessReason::OnDemand, 53),
+            ServiceLifecycleStatus::TransitionRejected);
+        EXPECT_EQ(InspectLifecycle(fixture).readiness.reason, ServiceReadinessReason::NoDevice);
+
+        // Dormant -> Ready once it really serves; only now is Connect admitted.
+        const ServiceLifecycleDirectoryReadyResult marked =
+            ServiceLifecycleBrokerMarkReady(&fixture.broker, joined.instance, &fixture.directory, directory_key);
+        EXPECT_EQ(marked.lifecycle_status, ServiceLifecycleStatus::Ok);
+        EXPECT_EQ(marked.directory_status, ServiceDirectoryStatus::Ok);
+        lifecycle = InspectLifecycle(fixture);
+        EXPECT_TRUE(lifecycle.readiness == kServiceReadinessServing);
+        EXPECT_TRUE(ServiceDirectoryInspectExact(&fixture.directory, directory_key).snapshot.ready);
+        // Ready satisfies start order too (the dependent's earlier rollback
+        // left it Failed, so this reservation names its current generation).
+        const u64 dependent_generation =
+            ServiceLifecycleBrokerInspect(&fixture.broker, 200).snapshot.transition_generation;
+        const ServiceLifecycleStartResult dependent =
+            ServiceLifecycleBrokerReserveStartWithDependencies(&fixture.broker, 200, dependent_generation, 53);
+        EXPECT_EQ(dependent.status, ServiceLifecycleStatus::Ok);
+        EXPECT_EQ(ServiceLifecycleBrokerRecordSpawnFailure(&fixture.broker, dependent.ticket, 54),
+                  ServiceLifecycleStatus::Ok);
+
+        // Ready -> Dormant is refused: Connect admission was already granted.
+        EXPECT_EQ(
+            ServiceLifecycleBrokerMarkDormant(&fixture.broker, joined.instance, ServiceReadinessReason::OnDemand, 54),
+            ServiceLifecycleStatus::ReadinessRejected);
+        EXPECT_TRUE(InspectLifecycle(fixture).readiness == kServiceReadinessServing);
+
+        // Stop and exit retire readiness with an explicit reason.
+        const ServiceDirectoryInspectResult directory = ServiceDirectoryInspectExact(&fixture.directory, directory_key);
+        EXPECT_EQ(ServiceDirectoryUnregister(&fixture.directory, directory_key, directory.snapshot.owner).status,
+                  ServiceDirectoryStatus::Ok);
+        const ServiceLifecycleStopResult stop =
+            ServiceLifecycleBrokerRequestStop(&fixture.broker, 100, joined.instance.start.transition.generation, 55);
+        EXPECT_EQ(stop.status, ServiceLifecycleStatus::KillRequired);
+        lifecycle = InspectLifecycle(fixture);
+        EXPECT_EQ(lifecycle.readiness.readiness, ServiceReadiness::NotReady);
+        EXPECT_EQ(lifecycle.readiness.reason, ServiceReadinessReason::InstanceEnded);
+        EXPECT_EQ(
+            ServiceLifecycleBrokerMarkDormant(&fixture.broker, joined.instance, ServiceReadinessReason::OnDemand, 55),
+            ServiceLifecycleStatus::TransitionRejected);
+        EXPECT_EQ(ServiceLifecycleBrokerObserveExit(&fixture.broker, joined.instance, 56, false),
+                  ServiceLifecycleStatus::Ok);
+        EXPECT_EQ(InspectLifecycle(fixture).readiness.reason, ServiceReadinessReason::InstanceEnded);
     }
 
     // A hostile stop racing an injected final-directory failure must serialize

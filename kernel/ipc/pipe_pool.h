@@ -37,6 +37,19 @@
  *     blocked readers (EOF -> 0).
  *   - When `read_refs == 0 && write_refs == 0 && pins == 0`, the ring buffer
  *     is freed outside the lock and the slot returns to the pool.
+ *
+ * Wakeups:
+ *   Every transfer wakes one waiter per direction whose predicate the ring now
+ *   satisfies: one reader while bytes remain, one writer while space remains.
+ *   That cascade is what lets N parked readers (or writers) all drain a single
+ *   larger write (or read); a bare wake-one stranded all but the first.
+ *
+ * Non-blocking I/O:
+ *   `PipeTry*` decide "would block" under `g_pipe_lock` at the point the
+ *   blocking twin would park and return `kPipeErrWouldBlock` there. O_NONBLOCK
+ *   callers must use them; `PipeReadReady`/`PipeWriteReady` followed by a
+ *   blocking call is a TOCTOU (a competitor can drain or fill the ring in the
+ *   gap and park the caller).
  */
 
 #include "util/types.h"
@@ -55,6 +68,7 @@ inline constexpr u32 kPipePoolKernelReserve = 2;
 // These match the POSIX/Linux negative-errno encoding consumed directly
 // by Linux syscalls and translated by kernel VFS / Win32 / socket callers.
 inline constexpr i64 kPipeErrInterrupted = -4; // -EINTR (cancellable wait interrupted)
+inline constexpr i64 kPipeErrWouldBlock = -11; // -EAGAIN (PipeTry* only: the op would park)
 inline constexpr i64 kPipeErrFault = -14;      // -EFAULT (user copy fault)
 inline constexpr i64 kPipeErrInvalid = -22;    // -EINVAL (e.g. splice/tee self-pipe)
 inline constexpr i64 kPipeErrBrokenPipe = -32; // -EPIPE (every reader closed)
@@ -84,6 +98,15 @@ i64 PipeWrite(u32 idx, u64 user_src, u64 len);
 i64 PipeReadKernel(u32 idx, u8* dst, u64 len);
 i64 PipeWriteKernel(u32 idx, const u8* src, u64 len);
 
+/// Non-blocking twins of the four calls above. Identical results, except that
+/// where the blocking call would park (read: ring empty with writers left;
+/// write: ring full with readers left) they return `kPipeErrWouldBlock`. EOF
+/// (0) and broken pipe (`kPipeErrBrokenPipe`) still win over would-block.
+i64 PipeTryRead(u32 idx, u64 user_dst, u64 len);
+i64 PipeTryWrite(u32 idx, u64 user_src, u64 len);
+i64 PipeTryReadKernel(u32 idx, u8* dst, u64 len);
+i64 PipeTryWriteKernel(u32 idx, const u8* src, u64 len);
+
 /// Release one read-end or write-end reference. Wakes opposite-end waiters
 /// when an end count reaches 0, and frees the ring + slot once both end
 /// counts and all in-flight pins drop to 0.
@@ -96,7 +119,8 @@ void PipeReleaseWrite(u32 idx);
 [[nodiscard]] bool PipeRetainRead(u32 idx);
 [[nodiscard]] bool PipeRetainWrite(u32 idx);
 
-/// Non-blocking readiness probes.
+/// Non-blocking readiness probes: an advisory snapshot for poll/select/epoll.
+/// Never gate a blocking transfer on them; use the `PipeTry*` calls instead.
 ///   PipeReadReady: true iff the slot is live and either has buffered bytes
 ///                  or every writer has closed (read returns EOF without blocking).
 ///   PipeWriteReady: true iff the slot is live and either has free ring space
@@ -107,11 +131,15 @@ bool PipeWriteReady(u32 idx);
 /// Pipe-to-pipe byte movement inside kernel ring buffers (no user copy).
 ///   PipeSpliceFromPipe: single-iteration consume (moves <= min(len, src_avail, dst_free)).
 ///   PipeTeeFromPipe:    single-iteration peek (copies without advancing src tail/count).
-/// Blocks on `src` if empty while writers remain; returns 0 on src EOF,
-/// `kPipeErrBrokenPipe` if `dst` has no readers, `kPipeErrInvalid` if
-/// `dst_idx == src_idx`, or `kPipeErrInterrupted` if cancelled while waiting.
+/// Blocks on `src` while it is empty and writers remain, and on `dst` while it
+/// is full and readers remain; returns 0 on src EOF, `kPipeErrBrokenPipe` if
+/// `dst` has no readers, `kPipeErrInvalid` if `dst_idx == src_idx`, or
+/// `kPipeErrInterrupted` if cancelled while waiting. The `PipeTry*` twins
+/// return `kPipeErrWouldBlock` where these would park.
 i64 PipeSpliceFromPipe(u32 dst_idx, u32 src_idx, u64 len);
 i64 PipeTeeFromPipe(u32 dst_idx, u32 src_idx, u64 len);
+i64 PipeTrySpliceFromPipe(u32 dst_idx, u32 src_idx, u64 len);
+i64 PipeTryTeeFromPipe(u32 dst_idx, u32 src_idx, u64 len);
 
 #if defined(DUETOS_HOST_TEST)
 /// Host-test helpers for resetting global pool state and exercising
@@ -122,6 +150,8 @@ void PipePoolHostClearCancel();
 void PipePoolHostSetUserCopyFault(bool fail_from_user, bool fail_to_user);
 void PipePoolHostSetAllocFail(bool fail_alloc);
 u32 PipePoolHostLiveCount();
+/// Tasks currently parked on slot `idx`'s read (readers == true) or write queue.
+u32 PipePoolHostWaiterCount(u32 idx, bool readers);
 #endif
 
 } // namespace duetos::ipc

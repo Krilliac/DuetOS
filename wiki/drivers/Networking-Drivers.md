@@ -33,6 +33,21 @@ interface only after its staged PCI transport has been revalidated by exact BDF
 and capability/BAR fingerprint. Other AMD NIC identities and transitional
 virtio-net `1AF4:1000` remain inventory-only.
 
+### DMA isolation (DP-20)
+
+Every wired PCI NIC driver that allocates DMA memory owns an IOMMU DMA
+identity: e1000 / e1000e (`net.cpp`), `intel_wired` (I219 / igb / igc; its
+bring-up scaffold allocates the rings but never sets Bus Master Enable),
+`rtl8125`, `pcnet` and virtio-net call `mm::DmaDeviceAttach` before the first
+buffer is allocated, and their descriptor rings and packet buffers come from
+`AllocDmaCoherent(dev, ...)`, so under `iommu=strict` the NIC can reach exactly
+those pages (plus its firmware unity regions) and nothing else. A failed attach
+refuses the bind (`DMA domain attach failed; controller not bound`). Teardown
+frees every buffer (each is unmapped, or leaked on an unmap failure) before
+`DmaDeviceDetach` destroys the domain, so a stopped NIC is blocked fail-closed.
+The PCI Wi-Fi candidates (class 02/80) are still on the legacy identity
+domain; see [IOMMU](IOMMU.md#dp-20-per-device-dma-domains-in-strict).
+
 ## Realtek RTL8125 (Wired, Exact-Identity v0)
 
 `kernel/drivers/net/rtl8125.cpp` admits only `10EC:8125` with subsystem
@@ -131,7 +146,15 @@ the four PCI hardware shells fail closed before BAR mapping or MMIO:
   candidates, including exact companion-function and alternate-vendor rows)
 - **ath9k_htc** (Qualcomm Atheros AR9271 / AR7010, USB — the
   canonical open-firmware Wi-Fi target; firmware is uploaded over
-  USB control transfers via the `core::FwLoad` path)
+  USB control transfers via the `core::FwLoad` path). As in Linux
+  `hif_usb.c`, every `FIRMWARE_DOWNLOAD` chunk goes to the shared download
+  base `0x501000` + offset for both chips; only `FIRMWARE_DOWNLOAD_COMP`
+  differs, naming the chip's entry address (AR9271 `0x903000`, AR7010
+  `0x906000`, wValue `0x9030` / `0x9060`). The chip, and so the entry
+  address, comes from the USB VID/PID match; the image size is only checked
+  against that chip's band, because the two bands overlap on 56-96 KiB
+  (`AthHtcFirmwareParse`, `AthHtcBuildUploadPlan`,
+  `tests/host/test_ath9k_htc_target_w3scg.cpp`)
 
 Offline parsers, 802.11 frame helpers, crypto/MLME scaffolds, ring structures,
 and self-tests exist, but they are not evidence of a functional PCI driver.

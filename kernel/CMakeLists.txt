@@ -254,10 +254,11 @@ function(duetos_native_app app_name)
     set(_header "${CMAKE_CURRENT_BINARY_DIR}/generated_${app_name}_native.h")
     set(_script "${CMAKE_SOURCE_DIR}/tools/build/build-native-app.sh")
     set(_app_src "${CMAKE_SOURCE_DIR}/userland/native-apps/${app_name}/${app_name}.c")
+    file(GLOB _app_hdrs CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/userland/native-apps/${app_name}/*.h")
     add_custom_command(
         OUTPUT  "${_header}"
         COMMAND "${_script}" "${CMAKE_SOURCE_DIR}" "${_header}" "${app_name}"
-        DEPENDS "${_app_src}" "${_script}" "${DUETOS_EMBED_BLOB_SCRIPT}"
+        DEPENDS "${_app_src}" ${_app_hdrs} "${_script}" "${DUETOS_EMBED_BLOB_SCRIPT}"
                 ${DUETOS_NATIVE_APP_LIBC_DEPS}
         COMMENT "Building + embedding portable native app /bin/${app_name}"
         VERBATIM)
@@ -567,22 +568,67 @@ add_custom_command(
 list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${DUETOS_WINKILL_HEADER}")
 
 # ----------------------------------------------------------------------------
-# UEFI loader bytes — embed BOOTX64.EFI into the kernel image so the
-# disk installer can copy it onto the freshly-formatted ESP. Same
-# embed pattern as windows-kill above; depends on the duetos-uefi
-# target output set by add_subdirectory(boot/uefi). DUETOS_UEFI_EFI
-# is cached by boot/uefi/CMakeLists.txt; that subdirectory is
-# processed before this one (see CMakeLists.txt at the repo root).
+# UEFI boot loader bytes for the disk installer: a GRUB x86_64-efi image
+# that the installer copies to the ESP's removable-media path
+# /EFI/BOOT/BOOTX64.EFI. The release boot contract is GRUB + Multiboot2
+# (boot/grub/grub.cfg); the installed disk follows it, and GRUB reads the
+# installer-generated /boot/grub/grub.cfg + grubenv from the ESP it was
+# loaded from (prefix /boot/grub, no device: GRUB's own boot partition).
+# Every module the generated grub.cfg uses is built in, so the image needs
+# no module directory on the ESP; all_video lets GRUB satisfy the kernel's
+# Multiboot2 framebuffer request.
+#
+# boot/uefi's BOOTX64.EFI (DUETOS_UEFI_EFI) is the EXPERIMENTAL direct
+# loader: it loads the kernel ELF straight from the ESP and hands off to
+# entry_uefi, bypassing GRUB, grub.cfg and the grubenv slot selection, and
+# its smoke is not a required CI gate. So it must never be the firmware's
+# boot file on an installed disk. It keeps its own experimental smoke target.
+#
+# Without grub-mkimage / the x86_64-efi modules the blob is empty and the
+# installer stages no boot loader (it WARNs), the same graceful degrade as
+# the duetos-iso target.
 # ----------------------------------------------------------------------------
+# Debian/Ubuntu ship grub-mkimage + /usr/lib/grub; Fedora/openSUSE ship
+# grub2-mkimage + /usr/lib/grub2.
+find_program(GRUB_MKIMAGE NAMES grub-mkimage grub2-mkimage)
+set(_duetos_grub_efi_module_dir_default "/usr/lib/grub/x86_64-efi")
+if(NOT EXISTS "${_duetos_grub_efi_module_dir_default}/moddep.lst" AND EXISTS "/usr/lib/grub2/x86_64-efi/moddep.lst")
+    set(_duetos_grub_efi_module_dir_default "/usr/lib/grub2/x86_64-efi")
+endif()
+set(DUETOS_GRUB_EFI_MODULE_DIR "${_duetos_grub_efi_module_dir_default}" CACHE PATH
+    "GRUB x86_64-efi module directory used to build the installer's BOOTX64.EFI")
+set(DUETOS_GRUB_EFI_MODULES
+    part_gpt fat normal configfile loadenv test echo search search_fs_file search_fs_uuid
+    multiboot2 boot all_video gfxterm)
+set(DUETOS_GRUB_EFI "${CMAKE_CURRENT_BINARY_DIR}/grub-efi/BOOTX64.EFI")
 set(DUETOS_BOOTX64_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated_bootx64_efi.h")
-add_custom_command(
-    OUTPUT "${DUETOS_BOOTX64_HEADER}"
-    COMMAND python3 "${DUETOS_EMBED_BLOB_SCRIPT}"
-            "${DUETOS_UEFI_EFI}" "${DUETOS_BOOTX64_HEADER}"
-            kBinBootX64EfiBytes --namespace "duetos::fs::generated"
-    DEPENDS "${DUETOS_UEFI_EFI}" "${DUETOS_EMBED_BLOB_SCRIPT}"
-    COMMENT "Embedding UEFI loader BOOTX64.EFI for the disk installer"
-    VERBATIM)
+if(GRUB_MKIMAGE AND EXISTS "${DUETOS_GRUB_EFI_MODULE_DIR}/moddep.lst")
+    add_custom_command(
+        OUTPUT "${DUETOS_GRUB_EFI}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/grub-efi"
+        COMMAND "${GRUB_MKIMAGE}" -O x86_64-efi -d "${DUETOS_GRUB_EFI_MODULE_DIR}" -p /boot/grub
+                -o "${DUETOS_GRUB_EFI}" ${DUETOS_GRUB_EFI_MODULES}
+        DEPENDS "${DUETOS_GRUB_EFI_MODULE_DIR}/moddep.lst"
+        COMMENT "Building GRUB x86_64-efi BOOTX64.EFI for the disk installer"
+        VERBATIM)
+    add_custom_command(
+        OUTPUT "${DUETOS_BOOTX64_HEADER}"
+        COMMAND python3 "${DUETOS_EMBED_BLOB_SCRIPT}"
+                "${DUETOS_GRUB_EFI}" "${DUETOS_BOOTX64_HEADER}"
+                kBinBootX64EfiBytes --namespace "duetos::fs::generated"
+        DEPENDS "${DUETOS_GRUB_EFI}" "${DUETOS_EMBED_BLOB_SCRIPT}"
+        COMMENT "Embedding GRUB BOOTX64.EFI for the disk installer"
+        VERBATIM)
+else()
+    message(STATUS "installer GRUB EFI image disabled (grub-mkimage or ${DUETOS_GRUB_EFI_MODULE_DIR} not found).")
+    add_custom_command(
+        OUTPUT "${DUETOS_BOOTX64_HEADER}"
+        COMMAND python3 "${DUETOS_EMBED_BLOB_SCRIPT}" --empty
+                "${DUETOS_BOOTX64_HEADER}" kBinBootX64EfiBytes --namespace "duetos::fs::generated"
+        DEPENDS "${DUETOS_EMBED_BLOB_SCRIPT}"
+        COMMENT "Embedding empty BOOTX64.EFI stub (no GRUB x86_64-efi tooling)"
+        VERBATIM)
+endif()
 list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${DUETOS_BOOTX64_HEADER}")
 
 # Source-built Win32 smoke PE fixtures. These used to be checked-in
@@ -1432,7 +1478,10 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
     elseif("${name}" STREQUAL "ntdll" OR "${name}" STREQUAL "vcruntime140")
         list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h")
     elseif("${name}" STREQUAL "advapi32")
-        list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_security_acl.h")
+        list(APPEND _extra_32_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_security_acl.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_capi_hash.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_hash.h")
     elseif("${name}" STREQUAL "ole32")
         # ole32_32's DCOM client compiles the rpcrt4_32 NDR / connection /
         # socket headers into its own TU.
@@ -1547,11 +1596,34 @@ duetos_embed_blob(generated_dbghelp_dll.h
     SRC     "${CMAKE_SOURCE_DIR}/userland/libs/dbghelp/dbghelp.c"
     COMMENT "Compiling + embedding dbghelp.dll (Sym* no-ops)")
 
+# The builder compiles every .c in the DLL directory, so the glob (re-checked at
+# build time via CONFIGURE_DEPENDS) keeps every TU and the shared internal header
+# in the dependency list: an edit to msvcp140_throw.c or msvcp140_internal.h alone
+# must rebuild the DLL. The builder generates its own vcruntime140 / ntdll import
+# libraries, so no build-order edge on those embeds is needed.
+file(GLOB _msvcp140_srcs CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/userland/libs/msvcp140/*.c"
+    "${CMAKE_SOURCE_DIR}/userland/libs/msvcp140/*.h")
 duetos_embed_blob(generated_msvcp140_dll.h
-    SCRIPT     "${CMAKE_SOURCE_DIR}/tools/build/build-msvcp140-dll.sh"
-    SRC        "${CMAKE_SOURCE_DIR}/userland/libs/msvcp140/msvcp140.c"
-    EXTRA_DEPS "${CMAKE_SOURCE_DIR}/userland/libs/msvcp140/msvcp140.def"
-    COMMENT    "Compiling + embedding msvcp140.dll (C++ std throw + ostream helpers)")
+    SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-msvcp140-dll.sh"
+    SRC     "${CMAKE_SOURCE_DIR}/userland/libs/msvcp140/msvcp140.c"
+    EXTRA_DEPS
+        ${_msvcp140_srcs}
+        "${CMAKE_SOURCE_DIR}/userland/libs/msvcp140/msvcp140.def"
+    COMMENT "Compiling + embedding msvcp140.dll (C++ throw helpers, exception_ptr, _Lockit, iostream, C threads)")
+
+# msvcp_pe.exe - msvcp140.dll runtime smoke (C threads layer, _X* throwers caught in the PE,
+# exception_ptr, _Lockit, std::cout). Links our own import libs, so it depends on the
+# kernel32 / ntdll / vcruntime140 / msvcp140 embeds having produced their .lib files.
+duetos_embed_blob(generated_msvcp_pe.h
+    SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-msvcp-pe.sh"
+    SRC     "${CMAKE_SOURCE_DIR}/userland/apps/msvcp_pe/msvcp_pe.cpp"
+    EXTRA_DEPS
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_kernel32_dll.h"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_ntdll_dll.h"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_vcruntime140_dll.h"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_msvcp140_dll.h"
+    COMMENT "Compiling + embedding msvcp_pe.exe (msvcp140 runtime smoke)")
 
 duetos_embed_blob(generated_kernelbase_dll.h
     SCRIPT     "${CMAKE_SOURCE_DIR}/tools/build/build-kernelbase-dll.sh"
@@ -1564,6 +1636,8 @@ duetos_embed_blob(generated_advapi32_dll.h
     SRC     "${CMAKE_SOURCE_DIR}/userland/libs/advapi32/advapi32.c"
     EXTRA_DEPS
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_security_acl.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_capi_hash.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_hash.h"
     COMMENT "Compiling + embedding advapi32.dll (Reg* / token / ACL-SDDL / ETW / GetUserName / RtlGenRandom)")
 
 duetos_embed_blob(generated_ucrtbase_dll.h
@@ -1622,6 +1696,9 @@ macro(duetos_stub_dll name base_va exports)
         list(APPEND _extra_stub_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi32_fill.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi32_path_geom.h")
+    elseif("${name}" STREQUAL "bcrypt")
+        # MD5 / SHA-1 / SHA-256 cores shared with advapi32.dll.
+        list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_hash.h")
     endif()
     add_custom_command(
         OUTPUT "${_header}"

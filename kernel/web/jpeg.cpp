@@ -8,8 +8,10 @@
  * -mno-sse -mno-80387, so no float/double may appear on any code
  * path. The inverse DCT is the integer AAN (Arai-Agui-Nakajima)
  * variant with fixed-point constants, and the YCbCr->RGB convert
- * uses fixed-point coefficients with rounding — both standard
- * 32-bit-integer formulations.
+ * uses fixed-point coefficients with rounding. Dequantised
+ * coefficients saturate to [-32768, 32767] (SatCoef) and the IDCT
+ * computes in 64-bit integers, so no hostile quantiser or DC
+ * predictor run can overflow a signed intermediate.
  */
 
 namespace duetos::web
@@ -28,13 +30,30 @@ constexpr u8 kZigZag[64] = {
 };
 
 // Clamp an integer to a u8 [0,255].
-inline u8 Clamp8(i32 v)
+inline u8 Clamp8(i64 v)
 {
     if (v < 0)
         return 0;
     if (v > 255)
         return 255;
     return static_cast<u8>(v);
+}
+
+// Saturate to the 16-bit signed range of libjpeg's JCOEF (D-S11). Every
+// coefficient and DC predictor a conforming 8-bit-precision stream can produce
+// lies well inside it (|DC| <= 2047 * Q, |AC| <= 1023 * Q before rounding), so
+// legal images are unchanged; a hostile one (DC category 15, 16-bit quant
+// tables, an unbounded run of large DC differences) is held to a range the
+// i64 IDCT below evaluates without overflow.
+constexpr i64 kCoefMin = -32768;
+constexpr i64 kCoefMax = 32767;
+inline i32 SatCoef(i64 v)
+{
+    if (v < kCoefMin)
+        return static_cast<i32>(kCoefMin);
+    if (v > kCoefMax)
+        return static_cast<i32>(kCoefMax);
+    return static_cast<i32>(v);
 }
 
 // ---------------------------------------------------------------------------
@@ -322,33 +341,42 @@ inline i32 Extend(u32 bits, u32 s)
 // Integer inverse DCT (AAN-style separable, fixed-point). Input is
 // the 64 dequantised coefficients in natural order; output is the
 // 8x8 spatial block (before the +128 level shift) written into
-// `out` (row-major, stride 8). All arithmetic is i32 with fixed
-// 13-bit fractional constants — no floating point.
+// `out` (row-major, stride 8). Fixed 13-bit fractional constants,
+// no floating point.
 //
 // This is the well-known "stbi" / jidctint integer IDCT: a 1-D
 // pass over the columns, then a 1-D pass over the rows, with the
 // standard rotation constants scaled by 4096 (12 bits).
-constexpr i32 kFix_0_298631336 = 2446;
-constexpr i32 kFix_0_390180644 = 3196;
-constexpr i32 kFix_0_541196100 = 4433;
-constexpr i32 kFix_0_765366865 = 6270;
-constexpr i32 kFix_0_899976223 = 7373;
-constexpr i32 kFix_1_175875602 = 9633;
-constexpr i32 kFix_1_501321110 = 12299;
-constexpr i32 kFix_1_847759065 = 15137;
-constexpr i32 kFix_1_961570560 = 16069;
-constexpr i32 kFix_2_053119869 = 16819;
-constexpr i32 kFix_2_562915447 = 20995;
-constexpr i32 kFix_3_072711026 = 25172;
+//
+// Arithmetic is i64 (D-S11). The callers saturate every input
+// coefficient to the 16-bit JCOEF range [-32768, 32767]; with i32
+// accumulators a hostile block of such coefficients overflows the
+// column pass (|sum| up to ~2^32) and the row pass (~2^38), which is
+// signed-overflow UB. i64 holds both with room to spare, and for
+// every input whose i32 evaluation did not overflow the result is
+// bit-identical. The kernel builds -mno-sse, so this scalar code
+// costs the same in i64 as in i32 on x86_64.
+constexpr i64 kFix_0_298631336 = 2446;
+constexpr i64 kFix_0_390180644 = 3196;
+constexpr i64 kFix_0_541196100 = 4433;
+constexpr i64 kFix_0_765366865 = 6270;
+constexpr i64 kFix_0_899976223 = 7373;
+constexpr i64 kFix_1_175875602 = 9633;
+constexpr i64 kFix_1_501321110 = 12299;
+constexpr i64 kFix_1_847759065 = 15137;
+constexpr i64 kFix_1_961570560 = 16069;
+constexpr i64 kFix_2_053119869 = 16819;
+constexpr i64 kFix_2_562915447 = 20995;
+constexpr i64 kFix_3_072711026 = 25172;
 
-inline i32 Descale(i32 x, i32 n)
+inline i64 Descale(i64 x, u32 n)
 {
-    return (x + (1 << (n - 1))) >> n;
+    return (x + (i64{1} << (n - 1))) >> n;
 }
 
 void IDCT8x8(const i32* coeff, u8* out, u32 stride)
 {
-    i32 tmp[64];
+    i64 tmp[64];
 
     // Column pass.
     for (u32 c = 0; c < 8; ++c)
@@ -358,29 +386,29 @@ void IDCT8x8(const i32* coeff, u8* out, u32 stride)
         // output column is a constant (DC term only).
         if (s[8] == 0 && s[16] == 0 && s[24] == 0 && s[32] == 0 && s[40] == 0 && s[48] == 0 && s[56] == 0)
         {
-            const i32 dc = s[0] << 2;
+            const i64 dc = static_cast<i64>(s[0]) * 4;
             for (u32 r = 0; r < 8; ++r)
                 tmp[r * 8 + c] = dc;
             continue;
         }
 
-        i32 z2 = s[16], z3 = s[48];
-        i32 z1 = (z2 + z3) * kFix_0_541196100;
-        i32 t2 = z1 + z3 * (-kFix_1_847759065);
-        i32 t3 = z1 + z2 * kFix_0_765366865;
-        i32 t0 = (s[0] + s[32]) << 13;
-        i32 t1 = (s[0] - s[32]) << 13;
-        const i32 x0 = t0 + t3;
-        const i32 x3 = t0 - t3;
-        const i32 x1 = t1 + t2;
-        const i32 x2 = t1 - t2;
+        i64 z2 = s[16], z3 = s[48];
+        i64 z1 = (z2 + z3) * kFix_0_541196100;
+        const i64 t2 = z1 + z3 * (-kFix_1_847759065);
+        const i64 t3 = z1 + z2 * kFix_0_765366865;
+        const i64 t0 = (static_cast<i64>(s[0]) + s[32]) * 8192;
+        const i64 t1 = (static_cast<i64>(s[0]) - s[32]) * 8192;
+        const i64 x0 = t0 + t3;
+        const i64 x3 = t0 - t3;
+        const i64 x1 = t1 + t2;
+        const i64 x2 = t1 - t2;
 
-        i32 a0 = s[56], a1 = s[40], a2 = s[24], a3 = s[8];
+        i64 a0 = s[56], a1 = s[40], a2 = s[24], a3 = s[8];
         z1 = a0 + a3;
         z2 = a1 + a2;
         z3 = a0 + a2;
-        i32 z4 = a1 + a3;
-        i32 z5 = (z3 + z4) * kFix_1_175875602;
+        i64 z4 = a1 + a3;
+        const i64 z5 = (z3 + z4) * kFix_1_175875602;
 
         a0 *= kFix_0_298631336;
         a1 *= kFix_2_053119869;
@@ -410,24 +438,24 @@ void IDCT8x8(const i32* coeff, u8* out, u32 stride)
     // Row pass + level shift + clamp.
     for (u32 r = 0; r < 8; ++r)
     {
-        const i32* s = tmp + r * 8;
-        i32 z2 = s[2], z3 = s[6];
-        i32 z1 = (z2 + z3) * kFix_0_541196100;
-        i32 t2 = z1 + z3 * (-kFix_1_847759065);
-        i32 t3 = z1 + z2 * kFix_0_765366865;
-        i32 t0 = (s[0] + s[4]) << 13;
-        i32 t1 = (s[0] - s[4]) << 13;
-        const i32 x0 = t0 + t3;
-        const i32 x3 = t0 - t3;
-        const i32 x1 = t1 + t2;
-        const i32 x2 = t1 - t2;
+        const i64* s = tmp + r * 8;
+        i64 z2 = s[2], z3 = s[6];
+        i64 z1 = (z2 + z3) * kFix_0_541196100;
+        const i64 t2 = z1 + z3 * (-kFix_1_847759065);
+        const i64 t3 = z1 + z2 * kFix_0_765366865;
+        const i64 t0 = (s[0] + s[4]) * 8192;
+        const i64 t1 = (s[0] - s[4]) * 8192;
+        const i64 x0 = t0 + t3;
+        const i64 x3 = t0 - t3;
+        const i64 x1 = t1 + t2;
+        const i64 x2 = t1 - t2;
 
-        i32 a0 = s[7], a1 = s[5], a2 = s[3], a3 = s[1];
+        i64 a0 = s[7], a1 = s[5], a2 = s[3], a3 = s[1];
         z1 = a0 + a3;
         z2 = a1 + a2;
         z3 = a0 + a2;
-        i32 z4 = a1 + a3;
-        i32 z5 = (z3 + z4) * kFix_1_175875602;
+        i64 z4 = a1 + a3;
+        const i64 z5 = (z3 + z4) * kFix_1_175875602;
 
         a0 *= kFix_0_298631336;
         a1 *= kFix_2_053119869;
@@ -545,8 +573,10 @@ bool DecodeBlock(Decoder& d, BitReader& br, Component& c, u32 px, u32 py)
     if (s == 0xFFFF || s > 15)
         return false;
     const i32 diff = Extend(br.GetBits(s), s);
-    c.dcPred += diff;
-    coeff[0] = c.dcPred * static_cast<i32>(q[0]);
+    // Saturating predictor + i64 dequantisation (D-S11): category 15 and a
+    // 16-bit quantiser would otherwise overflow i32 in both steps.
+    c.dcPred = SatCoef(static_cast<i64>(c.dcPred) + diff);
+    coeff[0] = SatCoef(static_cast<i64>(c.dcPred) * q[0]);
 
     // AC coefficients: run/length.
     u32 k = 1;
@@ -571,7 +601,7 @@ bool DecodeBlock(Decoder& d, BitReader& br, Component& c, u32 px, u32 py)
             break;
         const i32 val = Extend(br.GetBits(size), size);
         const u8 zz = kZigZag[k];
-        coeff[zz] = val * static_cast<i32>(q[zz]);
+        coeff[zz] = SatCoef(static_cast<i64>(val) * q[zz]);
         ++k;
     }
 
@@ -985,7 +1015,9 @@ bool DecodeProgBlock(Decoder& d, BitReader& br, Component& c, u32 blockIndex)
             if (s == 0xFFFF || s > 15)
                 return false;
             const i32 diff = (s != 0) ? Extend(br.GetBits(s), s) : 0;
-            c.dcPred += diff;
+            // Saturate the predictor: an unbounded run of category-15
+            // differences would otherwise overflow i32 (D-S11).
+            c.dcPred = SatCoef(static_cast<i64>(c.dcPred) + diff);
             blk[0] = static_cast<i16>(static_cast<u32>(c.dcPred) << al);
         }
         else if (br.GetBits(1) != 0u)
@@ -1212,15 +1244,15 @@ bool FinishProgressive(Decoder& d)
                 i32 coeff[64];
                 for (u32 k = 0; k < 64; ++k)
                 {
-                    // Natural-order slot; clamp the product so a hostile
-                    // quantiser cannot push the fixed-point IDCT past i32.
+                    // Natural-order slot. Saturate the product to the same
+                    // [kCoefMin, kCoefMax] range as the baseline path. An i16
+                    // coefficient times a u16 quantiser still fits i32 (at
+                    // most 32768 * 65535 < 2^31); the clamp keeps both paths
+                    // feeding the IDCT one input range (real coefficients
+                    // stay within +-2048), which is the range the i64 IDCT
+                    // and the overflow host test are sized for.
                     const u32 zz = kZigZag[k];
-                    i64 v = static_cast<i64>(blk[k]) * static_cast<i64>(q[zz]);
-                    if (v > 16384)
-                        v = 16384;
-                    else if (v < -16384)
-                        v = -16384;
-                    coeff[zz] = static_cast<i32>(v);
+                    coeff[zz] = SatCoef(static_cast<i64>(blk[k]) * static_cast<i64>(q[zz]));
                 }
                 IDCT8x8(coeff, c.plane + (by * 8) * c.planeW + bx * 8, c.planeW);
             }

@@ -726,14 +726,20 @@ void TestCgroupUnifiedTableLifecycleAndRoundTrips()
             pos += d_reclen;
         }
     }
-    EXPECT_EQ(total_entries, static_cast<std::size_t>(2u + kCgroupFsControlFileCount + 1u));
+    // Every file lookup resolves must also enumerate: the core table files plus
+    // the Linux-bridge memory.events / pids.events / io.max (w3u-a12 U28).
+    EXPECT_EQ(total_entries,
+              static_cast<std::size_t>(2u + kCgroupFsControlFileCount + kLinuxCgroupExtControlFileCount + 1u));
     EXPECT_TRUE(seen_dirs.contains("."));
     EXPECT_TRUE(seen_dirs.contains(".."));
     EXPECT_TRUE(seen_dirs.contains("worker"));
-    EXPECT_EQ(seen_files.size(), static_cast<std::size_t>(kCgroupFsControlFileCount));
+    EXPECT_EQ(seen_files.size(), static_cast<std::size_t>(kCgroupFsControlFileCount + kLinuxCgroupExtControlFileCount));
     EXPECT_TRUE(seen_files.contains("cpu.max"));
     EXPECT_TRUE(seen_files.contains("cgroup.procs"));
     EXPECT_TRUE(seen_files.contains("memory.current"));
+    EXPECT_TRUE(seen_files.contains("memory.events"));
+    EXPECT_TRUE(seen_files.contains("pids.events"));
+    EXPECT_TRUE(seen_files.contains("io.max"));
 
     // 5. Process exit teardown releases PIDs cleanly so rmdir succeeds (no -ENOTEMPTY leak).
     EXPECT_EQ(LinuxCgroupRmdir(admin.get(), "/sys/fs/cgroup"), kCgroupFsErrBusy);
@@ -954,6 +960,106 @@ void TestLinuxSchedRtSyscalls()
 }
 
 // ===========================================================================
+// 4b. CLONE_THREAD admission: pids.max counts threads (w3u-a12 U13)
+// ===========================================================================
+u32 PidsCurrentOf(u32 cgroup_id)
+{
+    CgroupNodeSnapshot snap{};
+    EXPECT_TRUE(CgroupGetNodeSnapshot(cgroup_id, &snap));
+    return snap.pids_current;
+}
+
+void TestCgroupCloneThreadPidsMax()
+{
+    g_env.Reset();
+    CgroupInit();
+    CgroupFsResetMetadata(nullptr);
+    CgroupFsInit();
+    LinuxCgroupResetExtendedStateForTest();
+
+    auto admin = MakeHostProcess(20ULL, CapSetTrusted());
+    EXPECT_EQ(LinuxCgroupMkdir(admin.get(), "/sys/fs/cgroup/thr"), 0);
+    EXPECT_EQ(LinuxCgroupMkdir(admin.get(), "/sys/fs/cgroup/thr2"), 0);
+    CgroupFsResolvedPath res{};
+    EXPECT_EQ(CgroupFsResolvePath(nullptr, "/thr", &res), 0);
+    const u32 thr = res.cgroup_id;
+    EXPECT_EQ(CgroupFsResolvePath(nullptr, "/thr2", &res), 0);
+    const u32 thr2 = res.cgroup_id;
+    EXPECT_EQ(CgroupSetPidsMax(thr, 2u), CgroupStatus::Ok);
+    EXPECT_EQ(CgroupAttachPid(thr, 900u), CgroupStatus::Ok);
+    EXPECT_EQ(PidsCurrentOf(thr), 1u);
+
+    // An unattached process is unconstrained and takes no ledger row.
+    u32 slot = 0u;
+    EXPECT_EQ(LinuxCgroupReserveThreadCharge(901u, &slot), 0);
+    EXPECT_EQ(slot, kLinuxCgroupNoThreadCharge);
+
+    // First thread fits (process + 1 thread == pids.max 2).
+    EXPECT_EQ(LinuxCgroupReserveThreadCharge(900u, &slot), 0);
+    EXPECT_NE(slot, kLinuxCgroupNoThreadCharge);
+    LinuxCgroupBindThreadCharge(slot, 5001u);
+    EXPECT_EQ(PidsCurrentOf(thr), 2u);
+    EXPECT_EQ(LinuxCgroupThreadChargeCount(900u), 1u);
+
+    // Second thread breaches pids.max: refused, counted in pids.events, and a
+    // fork is refused too because threads occupy the budget.
+    u32 refused = 0u;
+    EXPECT_EQ(LinuxCgroupReserveThreadCharge(900u, &refused), kEAGAIN);
+    EXPECT_EQ(refused, kLinuxCgroupNoThreadCharge);
+    EXPECT_EQ(PidsCurrentOf(thr), 2u);
+    LinuxCgroupPidsEvents ev{};
+    EXPECT_TRUE(LinuxCgroupGetPidsEvents(thr, &ev));
+    EXPECT_EQ(ev.max, 1ULL);
+    EXPECT_FALSE(LinuxCgroupCheckForkAllowed(900u));
+
+    // The real per-task exit hook releases the charge exactly once.
+    LinuxSchedOnTaskExit(5001u);
+    LinuxSchedOnTaskExit(5001u);
+    EXPECT_EQ(PidsCurrentOf(thr), 1u);
+    EXPECT_EQ(LinuxCgroupThreadChargeCount(900u), 0u);
+    EXPECT_TRUE(LinuxCgroupCheckForkAllowed(900u));
+
+    // Creation failure rolls the reservation back (pending or bound).
+    EXPECT_EQ(LinuxCgroupReserveThreadCharge(900u, &slot), 0);
+    LinuxCgroupCancelThreadCharge(slot);
+    EXPECT_EQ(PidsCurrentOf(thr), 1u);
+    EXPECT_EQ(LinuxCgroupReserveThreadCharge(900u, &slot), 0);
+    LinuxCgroupBindThreadCharge(slot, 5002u);
+    LinuxCgroupCancelThreadCharge(slot);
+    LinuxCgroupCancelThreadCharge(slot);
+    EXPECT_EQ(PidsCurrentOf(thr), 1u);
+    EXPECT_EQ(LinuxCgroupThreadChargeCount(900u), 0u);
+
+    // Migration moves the whole thread group: a destination that fits the
+    // process but not its thread is refused; a large enough one takes both.
+    EXPECT_EQ(LinuxCgroupReserveThreadCharge(900u, &slot), 0);
+    LinuxCgroupBindThreadCharge(slot, 5003u);
+    EXPECT_EQ(CgroupSetPidsMax(thr2, 1u), CgroupStatus::Ok);
+    EXPECT_EQ(CgroupMigratePid(900u, thr2), CgroupStatus::PidsLimitExceeded);
+    EXPECT_EQ(CgroupSetPidsMax(thr2, 2u), CgroupStatus::Ok);
+    EXPECT_EQ(CgroupMigratePid(900u, thr2), CgroupStatus::Ok);
+    EXPECT_EQ(PidsCurrentOf(thr), 0u);
+    EXPECT_EQ(PidsCurrentOf(thr2), 2u);
+    LinuxSchedOnTaskExit(5003u);
+    EXPECT_EQ(PidsCurrentOf(thr2), 1u);
+
+    // Process teardown releases every unit still charged (process + threads)
+    // and drops ledger rows, so a recycled pid inherits nothing.
+    EXPECT_EQ(LinuxCgroupReserveThreadCharge(900u, &slot), 0);
+    LinuxCgroupBindThreadCharge(slot, 5004u);
+    EXPECT_EQ(PidsCurrentOf(thr2), 2u);
+    LinuxCgroupOnProcessExit(900u);
+    EXPECT_EQ(PidsCurrentOf(thr2), 0u);
+    EXPECT_EQ(LinuxCgroupThreadChargeCount(900u), 0u);
+    LinuxSchedOnTaskExit(5004u); // stale tid: no-op, no underflow
+    EXPECT_EQ(PidsCurrentOf(thr2), 0u);
+    EXPECT_EQ(CgroupUnchargePidTask(900u), CgroupStatus::NotFound);
+
+    EXPECT_EQ(LinuxCgroupRmdir(admin.get(), "/sys/fs/cgroup/thr"), 0);
+    EXPECT_EQ(LinuxCgroupRmdir(admin.get(), "/sys/fs/cgroup/thr2"), 0);
+}
+
+// ===========================================================================
 // 5. Boot & Host Self-Test Hook (`CgroupLinuxSelfTest`)
 // ===========================================================================
 void TestCgroupLinuxSelfTest()
@@ -972,6 +1078,7 @@ int main()
     TestCgroupCapabilityGatesAndErrors();
     TestCgroupUnifiedTableLifecycleAndRoundTrips();
     TestLinuxSchedRtSyscalls();
+    TestCgroupCloneThreadPidsMax();
     TestCgroupLinuxSelfTest();
     return duetos_host_test::finish_main("test_linux_cgroup_rt_wave22");
 }

@@ -197,8 +197,14 @@ core::Process* TaskProcess(Task* t);
 /// the default "use Process::user_gs_base" behaviour. The
 /// scheduler writes the resolved value into KERNEL_GS_BASE after
 /// every ContextSwitch so the task's return-to-user swapgs loads
-/// the correct (per-thread) TEB. No-op on a null task.
-void SchedSetUserGsOverride(Task* t, u64 gs_base);
+/// the correct (per-thread) TEB. Returns false (and stores nothing)
+/// for a null task or a GS base at or above 2^47
+/// (arch/x86_64/user_gs_base.h).
+[[nodiscard]] bool SchedSetUserGsOverride(Task* t, u64 gs_base);
+
+/// User GS base for an EnterUserMode* stub: `gs_base` when below 2^47,
+/// else 0 with a once-per-boot WARN and a kUserGsBaseRefused probe.
+u64 SchedSanitizeEntryGsBase(u64 gs_base);
 
 /// T6-02 kernel→user SEH delivery recursion guard. Returns true
 /// if the kernel may build an EXCEPTION_RECORD/CONTEXT and resume
@@ -931,10 +937,19 @@ void IdlePowerSelfTest();
 /// Top (high address) of the current task's kernel stack. Returns 0 for
 /// the boot task (it never had a scheduler-managed kernel stack — it
 /// runs on the boot.S stack, which is irrelevant for ring-3 RSP0
-/// purposes). Used by the ring-3 entry path: the caller passes this to
-/// arch::TssSetRsp0 before iretq so the first interrupt from user mode
-/// lands on a valid kernel stack.
+/// purposes). Migration-safe read of the caller's own value. Ring-3 entry
+/// paths publish it with SchedPublishCurrentKernelStackTop instead.
 u64 SchedCurrentKernelStackTop();
+
+/// Ring-3 entry preamble: write the current task's kernel-stack top into
+/// THIS CPU's TSS.RSP0 and PerCpu::kernel_rsp, with IRQs masked from the
+/// task read through both stores, and return it (0 = no scheduler stack,
+/// nothing written). Unpinned, a preempt + steal inside the sequence
+/// stored the top into the CPU the task had left, while another task ran
+/// there, and that task's next syscall or user trap landed on a foreign
+/// kernel stack. After the pin is dropped a migration is harmless: every
+/// switch-in republishes both slots for the incoming task.
+u64 SchedPublishCurrentKernelStackTop();
 
 /*
  * Per-task user-VM bookkeeping has moved into `mm::AddressSpace`.

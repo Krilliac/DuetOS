@@ -563,32 +563,52 @@ void TestVfsSmb2MountAndRouting()
     const u8 track[] = "track01-pcm";
     EXPECT_TRUE(Smb2LoopbackAddFile(srv.get(), "music\\track.raw", track, sizeof(track) - 1u));
 
+    // Each mount owns its own session: Smb2RegisterMount moves the client in
+    // and wipes the caller's copy, so every registration needs a fresh,
+    // connected client (the loopback server re-authenticates each one).
+    auto connect = [&srv](Smb2Client* c)
+    {
+        Smb2ClientInit(c, Smb2LoopbackTransport(srv.get()));
+        EXPECT_TRUE(Smb2Negotiate(c));
+        Smb2Credentials creds{};
+        creds.username = "Bob";
+        creds.domain = "WORKGROUP";
+        creds.password = "Pass123";
+        EXPECT_TRUE(Smb2SessionSetupNtlmv2(c, creds));
+        EXPECT_TRUE(Smb2TreeConnect(c, "\\\\nas\\media"));
+    };
     Smb2Client client{};
-    Smb2ClientInit(&client, Smb2LoopbackTransport(srv.get()));
-    EXPECT_TRUE(Smb2Negotiate(&client));
-    Smb2Credentials creds{};
-    creds.username = "Bob";
-    creds.domain = "WORKGROUP";
-    creds.password = "Pass123";
-    EXPECT_TRUE(Smb2SessionSetupNtlmv2(&client, creds));
-    EXPECT_TRUE(Smb2TreeConnect(&client, "\\\\nas\\media"));
+    connect(&client);
 
     // Register mount under /smb/media (handle 1).
     const u32 h1 = Smb2RegisterMount("media", "/smb/media", "nas", "media", client, false);
     EXPECT_TRUE(h1 != kSmb2InvalidHandle);
     EXPECT_EQ(Smb2MountCount(), 1u);
+    EXPECT_FALSE(client.tree_connected); // moved into the mount slot
 
-    // Duplicate name or mount point rejected.
-    EXPECT_EQ(Smb2RegisterMount("media", "/smb/other", "nas", "media", client, false), kSmb2InvalidHandle);
-    EXPECT_EQ(Smb2RegisterMount("other", "/smb/media", "nas", "media", client, false), kSmb2InvalidHandle);
+    // Duplicate name or mount point rejected, even from a live connected client,
+    // and a rejected registration leaves the caller's client usable.
+    Smb2Client spare{};
+    connect(&spare);
+    EXPECT_EQ(Smb2RegisterMount("media", "/smb/other", "nas", "media", spare, false), kSmb2InvalidHandle);
+    EXPECT_EQ(Smb2RegisterMount("other", "/smb/media", "nas", "media", spare, false), kSmb2InvalidHandle);
+    EXPECT_TRUE(spare.tree_connected && spare.signing_active);
 
     // Fill remaining 3 slots to kSmb2MaxMounts (4), verify 5th is rejected.
-    const u32 h2 = Smb2RegisterMount("ro", "/smb/ro", "nas", "media", client, true);
-    const u32 h3 = Smb2RegisterMount("m3", "/smb/m3", "nas", "media", client, false);
-    const u32 h4 = Smb2RegisterMount("m4", "/smb/m4", "nas", "media", client, false);
+    const u32 h2 = Smb2RegisterMount("ro", "/smb/ro", "nas", "media", spare, true);
+    Smb2Client c3{};
+    connect(&c3);
+    const u32 h3 = Smb2RegisterMount("m3", "/smb/m3", "nas", "media", c3, false);
+    Smb2Client c4{};
+    connect(&c4);
+    const u32 h4 = Smb2RegisterMount("m4", "/smb/m4", "nas", "media", c4, false);
     EXPECT_TRUE(h2 != kSmb2InvalidHandle && h3 != kSmb2InvalidHandle && h4 != kSmb2InvalidHandle);
     EXPECT_EQ(Smb2MountCount(), kSmb2MaxMounts);
-    EXPECT_EQ(Smb2RegisterMount("m5", "/smb/m5", "nas", "media", client, false), kSmb2InvalidHandle);
+    Smb2Client c5{};
+    connect(&c5);
+    EXPECT_EQ(Smb2RegisterMount("m5", "/smb/m5", "nas", "media", c5, false), kSmb2InvalidHandle);
+    EXPECT_TRUE(c5.tree_connected); // table full: caller keeps ownership
+    Smb2ClientWipeKeys(&c5);
 
     // Read-only mount rejects writes.
     EXPECT_EQ(Smb2WriteFile(h2, "/readme.txt", 0u, clip, 4u, false), -1);

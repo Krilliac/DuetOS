@@ -88,7 +88,17 @@ typedef struct DxGuid
 
 typedef const DxGuid* REFIID;
 
+// Keep the byte loops below from being turned back into memset/memcpy calls
+// (the DLLs link no libc). Clang spells this no_builtin; GCC (the host-test
+// compiler) ignores that attribute with a -Werror=attributes warning, so it
+// gets the equivalent loop-pattern switch instead.
+#if defined(__clang__)
 #define DX_NO_BUILTIN __attribute__((no_builtin("memset", "memcpy", "memcmp", "memmove")))
+#elif defined(__GNUC__)
+#define DX_NO_BUILTIN __attribute__((optimize("no-tree-loop-distribute-patterns")))
+#else
+#define DX_NO_BUILTIN
+#endif
 
 static DX_NO_BUILTIN inline void dx_memzero(void* p, SIZE_T n)
 {
@@ -207,6 +217,27 @@ static inline void dx_gfx_trace(int kind)
     __asm__ volatile("int $0x80"
                      : "=a"(discard)
                      : "a"((long long)101) /* SYS_GFX_D3D_STUB */, "D"((long long)kind)
+                     : "memory");
+    (void)discard;
+}
+
+/* SYS_EVENT_SET = 31 — signal a kernel event handle (the syscall behind
+ * kernel32!SetEvent; rdi = handle, rax = 0 on success). Used by D3D12
+ * ID3D12Fence::SetEventOnCompletion. */
+static inline int dx_event_set(HANDLE h)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)31) /* SYS_EVENT_SET */, "D"((long long)h) : "memory");
+    return rv == 0;
+}
+
+/* SYS_SLEEP_MS = 19 — block the calling thread for `ms` milliseconds. */
+static inline void dx_sleep_ms(DWORD ms)
+{
+    long long discard;
+    __asm__ volatile("int $0x80"
+                     : "=a"(discard)
+                     : "a"((long long)19) /* SYS_SLEEP_MS */, "D"((long long)ms)
                      : "memory");
     (void)discard;
 }

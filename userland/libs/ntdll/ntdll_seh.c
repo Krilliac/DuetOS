@@ -648,21 +648,45 @@ __declspec(dllexport) DWORD RtlComputeCrc32(DWORD seed, const unsigned char* buf
     return crc ^ 0xFFFFFFFFu;
 }
 
-/* RtlGenRandom. Mixes SYS_PERF_COUNTER ticks per call.
- * NOT formally cryptographic. */
-static unsigned long long g_rtl_rand = 0xCAFEBABEDEADBEEFULL;
+/* SYS_RANDOM_BYTES (212): fill [buf, buf+len) from the kernel CSPRNG
+ * (RDSEED/RDRAND-seeded). Returns the byte count written; a short count
+ * means the kernel refused the buffer or faulted part-way. Host tests
+ * (DUETOS_NTDLL_SEH_HOST_TEST) supply their own definition. */
+#ifndef DUETOS_NTDLL_SEH_HOST_TEST
+static long long ntdll_random_bytes(void* buf, unsigned long long len)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)212), "D"((long long)(unsigned long long)buf), "S"((long long)len)
+                     : "memory");
+    return rv;
+}
+#endif
+
+/* The kernel caps one SYS_RANDOM_BYTES call at 1 MiB (kRandomBytesMax). */
+#define NTDLL_RANDOM_CHUNK_MAX (1ULL << 20)
+
+/* RtlGenRandom: cryptographically strong bytes from the kernel CSPRNG.
+ * Returns TRUE only when every byte came from the kernel; any short or
+ * negative count fails the call. There is deliberately no fallback
+ * generator. */
 __declspec(dllexport) BOOL RtlGenRandom(void* buf, ULONG len)
 {
-    if (!buf || len == 0)
+    if (len == 0)
         return 1;
-    long long ticks;
-    __asm__ volatile("int $0x80" : "=a"(ticks) : "a"((long long)13) : "memory");
-    g_rtl_rand ^= (unsigned long long)ticks;
+    if (!buf)
+        return 0;
     unsigned char* p = (unsigned char*)buf;
-    for (ULONG i = 0; i < len; ++i)
+    unsigned long long done = 0;
+    while (done < (unsigned long long)len)
     {
-        g_rtl_rand = g_rtl_rand * 6364136223846793005ULL + 1442695040888963407ULL;
-        p[i] = (unsigned char)(g_rtl_rand >> 56);
+        const unsigned long long room = (unsigned long long)len - done;
+        const unsigned long long chunk = room < NTDLL_RANDOM_CHUNK_MAX ? room : NTDLL_RANDOM_CHUNK_MAX;
+        const long long got = ntdll_random_bytes(p + done, chunk);
+        if (got < 0 || (unsigned long long)got != chunk)
+            return 0;
+        done += chunk;
     }
     return 1;
 }

@@ -64,6 +64,35 @@ constinit u32 g_disk_count = 0;
 // 1-based naming: "<parent>pN", e.g. "sata0p1", "nvme0n1p2".
 constinit char g_part_names[kMaxDisks][kMaxPartitionsPerDisk][20] = {};
 
+// A record is live while its handle still carries the generation it was
+// probed at (C-U11). Generation 0 never names a live handle.
+bool DiskRecordLive(const Disk& d)
+{
+    return d.block_generation != 0u && drivers::storage::BlockDeviceGeneration(d.block_handle) == d.block_generation;
+}
+
+// Slot for a new record of `block_handle`: append while there is room, else
+// the highest stale slot after which no live record of the same handle
+// exists (so the newest index of a handle stays its current table). A stale
+// record's partition views died with its parent's generation, so its slot
+// and g_part_names row are free. kMaxDisks when nothing can be reused.
+u32 PickDiskSlot(u32 block_handle)
+{
+    if (g_disk_count < kMaxDisks)
+        return g_disk_count;
+    for (u32 i = kMaxDisks; i-- > 0;)
+    {
+        if (DiskRecordLive(g_disks[i]))
+        {
+            if (g_disks[i].block_handle == block_handle)
+                return kMaxDisks; // every lower slot would precede this live record
+            continue;
+        }
+        return i;
+    }
+    return kMaxDisks;
+}
+
 bool IsZeroGuid(const u8* guid)
 {
     for (u32 i = 0; i < kGuidBytes; ++i)
@@ -300,7 +329,8 @@ void LogPartitionLine(const Partition& p, u32 index)
 bool GptProbe(u32 block_handle, u32* out_index)
 {
     KLOG_TRACE_SCOPE("fs/gpt", "GptProbe");
-    if (g_disk_count >= kMaxDisks)
+    const u32 slot = PickDiskSlot(block_handle);
+    if (slot >= kMaxDisks)
     {
         core::Log(core::LogLevel::Warn, "fs/gpt", "disk registry full");
         return false;
@@ -310,8 +340,14 @@ bool GptProbe(u32 block_handle, u32* out_index)
         core::LogWithValue(core::LogLevel::Warn, "fs/gpt", "invalid block handle", block_handle);
         return false;
     }
+    const u32 generation = drivers::storage::BlockDeviceGeneration(block_handle);
     const u32 sector_size = drivers::storage::BlockDeviceSectorSize(block_handle);
     const u64 sector_count = drivers::storage::BlockDeviceSectorCount(block_handle);
+    if (generation == 0u || !drivers::storage::BlockDeviceIsAlive(block_handle))
+    {
+        core::LogWithValue(core::LogLevel::Warn, "fs/gpt", "block handle not live", block_handle);
+        return false;
+    }
     if (sector_size < 512 || sector_count < 34)
     {
         core::Log(core::LogLevel::Warn, "fs/gpt", "disk too small or sector_size < 512");
@@ -384,9 +420,10 @@ bool GptProbe(u32 block_handle, u32* out_index)
     }
 
     // 4) Register the disk and collect non-empty partitions.
-    Disk& disk = g_disks[g_disk_count];
+    Disk& disk = g_disks[slot];
     ZeroBytes(reinterpret_cast<u8*>(&disk), sizeof(disk));
     disk.block_handle = block_handle;
+    disk.block_generation = generation;
     disk.disk_sector_count = sector_count;
     disk.sector_size = sector_size;
     CopyBytes(disk.disk_guid, hdr.disk_guid, kGuidBytes);
@@ -412,8 +449,9 @@ bool GptProbe(u32 block_handle, u32* out_index)
         ++found;
     }
     disk.partition_count = found;
-    const u32 index = g_disk_count;
-    ++g_disk_count;
+    const u32 index = slot;
+    if (slot == g_disk_count)
+        ++g_disk_count;
 
     arch::SerialWrite("[fs/gpt] disk handle=");
     arch::SerialWriteHex(block_handle);
@@ -498,7 +536,7 @@ u32 GptDiskCount()
 
 const Disk* GptDisk(u32 index)
 {
-    if (index >= g_disk_count)
+    if (index >= g_disk_count || !DiskRecordLive(g_disks[index]))
         return nullptr;
     return &g_disks[index];
 }
@@ -509,7 +547,11 @@ bool GptFindCrashDumpRegion(u32 block_handle, u64* first_lba_out, u64* sector_co
     {
         return false;
     }
-    for (u32 di = 0; di < g_disk_count; ++di)
+    // Newest record first: an install re-probes the disk in-session and a
+    // re-attached disk is re-probed, so the newest record of the handle is
+    // its current table. (No generation check here: this runs on the panic
+    // path, which must not take the block-registry lock.)
+    for (u32 di = g_disk_count; di-- > 0;)
     {
         const Disk& d = g_disks[di];
         if (d.block_handle != block_handle)
@@ -647,6 +689,15 @@ bool GptInitDisk(u32 block_handle, u64 disk_sector_count, const u8 disk_guid[kGu
     }
 
     constexpr u32 kSectorSize = 512;
+    // The PMBR / header sectors below are 512-byte buffers and the entries
+    // array is laid out in 512-byte LBAs. On a 4Kn device a one-sector write
+    // would read 4096 bytes out of the 512-byte stack sector, so refuse.
+    // GAP: no 4Kn GPT layout (4096-byte LBAs) -- revisit when an installer targets 4Kn media.
+    if (drivers::storage::BlockDeviceSectorSize(block_handle) != kSectorSize)
+    {
+        core::Log(core::LogLevel::Warn, "fs/gpt", "GptInitDisk: only 512-byte-sector devices are supported");
+        return false;
+    }
     constexpr u32 kEntriesArrayBytes = kCanonicalPartitionCount * kCanonicalEntryBytes; // 16384
     constexpr u32 kEntriesArraySectors = kEntriesArrayBytes / kSectorSize;              // 32
     const u64 backup_entries_lba = disk_sector_count - 1 - kEntriesArraySectors;
@@ -771,27 +822,35 @@ bool GptInitDisk(u32 block_handle, u64 disk_sector_count, const u8 disk_guid[kGu
 void GptProbeAllBlockDevices()
 {
     KLOG_TRACE_SCOPE("fs/gpt", "GptProbeAllBlockDevices");
-    const u32 block_count = drivers::storage::BlockDeviceCount();
-    static u64 s_attempted_mask = 0;
-    bool any_new = false;
-    for (u32 h = 0; h < block_count; ++h)
+    u32 block_count = drivers::storage::BlockDeviceCount();
+    if (block_count > drivers::storage::kBlockMaxDevices)
+        block_count = drivers::storage::kBlockMaxDevices;
+    // Per handle, the block generation last attempted (0 = never). Keyed by
+    // generation, not a sticky bit, so a disk that detached and re-attached
+    // on the same handle is probed again (C-U11). Serialised by the caller
+    // like GptProbe.
+    // GAP: nothing re-probes a disk re-attached after the system-volume settle
+    // window closed (fs/system_volume.h) -- revisit with a block-registry change notifier.
+    static u32 s_attempted_gen[drivers::storage::kBlockMaxDevices] = {};
+    auto needs_probe = [&](u32 h, u32* out_gen) -> bool
     {
-        if (h < 64u && (s_attempted_mask & (1ull << h)) != 0ull)
-            continue;
-        bool already_probed = false;
+        const u32 gen = drivers::storage::BlockDeviceGeneration(h);
+        *out_gen = gen;
+        // A dead handle (e.g. a destroyed RAID array) keeps a non-zero generation.
+        if (gen == 0u || s_attempted_gen[h] == gen || !drivers::storage::BlockDeviceIsAlive(h))
+            return false;
         for (u32 d = 0; d < g_disk_count; ++d)
         {
-            if (g_disks[d].block_handle == h)
-            {
-                already_probed = true;
-                break;
-            }
+            if (g_disks[d].block_handle == h && g_disks[d].block_generation == gen)
+                return false; // already recorded at this generation (GptProbe by another caller)
         }
-        if (!already_probed)
-        {
-            any_new = true;
-            break;
-        }
+        return true;
+    };
+    bool any_new = false;
+    for (u32 h = 0; h < block_count && !any_new; ++h)
+    {
+        u32 gen = 0;
+        any_new = needs_probe(h, &gen);
     }
     if (!any_new)
         return;
@@ -801,23 +860,10 @@ void GptProbeAllBlockDevices()
     arch::SerialWrite(" block devices\n");
     for (u32 h = 0; h < block_count; ++h)
     {
-        if (h < 64u && (s_attempted_mask & (1ull << h)) != 0ull)
+        u32 gen = 0;
+        if (!needs_probe(h, &gen))
             continue;
-        bool already_probed = false;
-        for (u32 d = 0; d < g_disk_count; ++d)
-        {
-            if (g_disks[d].block_handle == h)
-            {
-                already_probed = true;
-                break;
-            }
-        }
-        if (already_probed)
-        {
-            continue;
-        }
-        if (h < 64u)
-            s_attempted_mask |= (1ull << h);
+        s_attempted_gen[h] = gen;
         arch::SerialWrite("[fs/gpt]  handle=");
         arch::SerialWriteHex(h);
         arch::SerialWrite(" name=");

@@ -422,6 +422,8 @@ search --no-floppy --file --set=root /boot/duetos-kernel.elf
 
 menuentry "DuetOS removable media" {
     multiboot2 /boot/duetos-kernel.elf ${PRIMARY_ARGS}
+    # GRUB 2.12 EFI heap headroom before boot; see boot/grub/grub.cfg.
+    set duetos_heap_pad="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; for duetos_heap_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do set duetos_heap_pad="\${duetos_heap_pad}\${duetos_heap_pad}"; done; unset duetos_heap_pad; unset duetos_heap_i
     boot
 }
 GRUB
@@ -434,16 +436,22 @@ search --no-floppy --file --set=root /boot/duetos-kernel.elf
 
 menuentry "DuetOS removable media" {
     multiboot2 /boot/duetos-kernel.elf ${PRIMARY_ARGS}
+    # GRUB 2.12 EFI heap headroom before boot; see boot/grub/grub.cfg.
+    set duetos_heap_pad="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; for duetos_heap_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do set duetos_heap_pad="\${duetos_heap_pad}\${duetos_heap_pad}"; done; unset duetos_heap_pad; unset duetos_heap_i
     boot
 }
 
 menuentry "DuetOS Safe Mode (GOP + no IOMMU + read-only)" {
     multiboot2 /boot/duetos-kernel.elf ${SAFE_ARGS}
+    # GRUB 2.12 EFI heap headroom before boot; see boot/grub/grub.cfg.
+    set duetos_heap_pad="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; for duetos_heap_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do set duetos_heap_pad="\${duetos_heap_pad}\${duetos_heap_pad}"; done; unset duetos_heap_pad; unset duetos_heap_i
     boot
 }
 
 menuentry "DuetOS Hardware Probe (serial/log recon, read-only)" {
     multiboot2 /boot/duetos-kernel.elf ${PROBE_ARGS}
+    # GRUB 2.12 EFI heap headroom before boot; see boot/grub/grub.cfg.
+    set duetos_heap_pad="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; for duetos_heap_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do set duetos_heap_pad="\${duetos_heap_pad}\${duetos_heap_pad}"; done; unset duetos_heap_pad; unset duetos_heap_i
     boot
 }
 GRUB

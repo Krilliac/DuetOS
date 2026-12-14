@@ -8,25 +8,29 @@
  * DuetOS — ath9k_htc open firmware download protocol.
  *
  * AR9271 / AR7010 USB Wi-Fi adapters boot with a small ROM that
- * waits for the host to push a target image into SRAM via a pair
+ * waits for the host to push a target image into memory via a pair
  * of vendor-specific control transfers. The protocol is two
  * requests, no acknowledgements above USB status:
  *
  *   bRequest = 0x30 (FIRMWARE_DOWNLOAD)
  *     bmRequestType = 0x40 (host-to-device, vendor, device)
- *     wValue        = (load_addr + chunk_offset) >> 8  (24-bit hi)
+ *     wValue        = (download_base + chunk_offset) >> 8
+ *                     download_base = 0x501000 for BOTH chips
  *     wIndex        = 0
  *     wLength       = chunk_bytes (≤ 4 KiB)
  *     payload       = chunk bytes
  *
  *   bRequest = 0x31 (FIRMWARE_DOWNLOAD_COMP)
  *     bmRequestType = 0x40
- *     wValue        = load_addr >> 8
+ *     wValue        = entry_addr >> 8
+ *                     entry_addr = 0x903000 (AR9271) / 0x906000 (AR7010)
  *     wIndex        = 0
  *     wLength       = 0  (no payload)
  *
- * The bootrom infers the post-load entry point from `load_addr`
- * and jumps to it on completion. This TU implements the chunk
+ * The completion request names the chip's text (entry) address,
+ * which is NOT the download base; the bootrom starts the image
+ * there. The entry address is chosen by the USB VID/PID-matched
+ * target (`AthHtcFirmwareParsed::entry_address`). This TU implements the chunk
  * planner so it can be exercised entirely without USB hardware,
  * and exposes a thin USB-bound `Drive` function that drains the
  * plan onto an xHCI-bound slot. Linux reference:
@@ -85,15 +89,17 @@ inline constexpr u32 kAthHtcMaxPlanChunks = 128;
 struct AthHtcUploadPlan
 {
     AthHtcTarget target;
-    u32 load_address;
+    u32 load_address;  // download base for chunk wValues (kAthHtcDownloadBase)
+    u32 entry_address; // per-target entry address the finalize wValue encodes
     u32 chunk_count;
     AthHtcChunkPlan chunks[kAthHtcMaxPlanChunks];
-    u32 finalize_wvalue; // wValue for FIRMWARE_DOWNLOAD_COMPLETE
+    u32 finalize_wvalue; // wValue for FIRMWARE_DOWNLOAD_COMPLETE = entry_address >> 8
 };
 
 /// Build the chunk plan from a parsed firmware blob. Returns
-/// `Corrupt` if the parsed record is not `.valid`, or if the plan
-/// would exceed `kAthHtcMaxPlanChunks`. The plan is deterministic
+/// `Corrupt` if the parsed record is not `.valid`, has a zero download
+/// base or entry address, or if the plan would exceed
+/// `kAthHtcMaxPlanChunks`. The plan is deterministic
 /// and self-tested below; an upload that uses it does not need to
 /// re-derive chunk offsets at run time.
 ::duetos::core::Result<void> AthHtcBuildUploadPlan(const AthHtcFirmwareParsed& parsed, AthHtcUploadPlan* plan);

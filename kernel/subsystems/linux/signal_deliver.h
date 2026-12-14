@@ -27,6 +27,7 @@
 
 #include "util/types.h"
 #include "mm/uaccess_bounds.h"
+#include "proc/linux_sigqueue.h"
 
 #ifndef DUETOS_HOST_TEST
 #include "arch/x86_64/traps.h"
@@ -60,9 +61,13 @@ inline constexpr bool LinuxValidateSigactionRestorer(u64 flags, u64 restorer_va)
     return (flags & kLinuxSaRestorerFlag) == 0 || restorer_va == 0 || LinuxIsCanonicalUserVa(restorer_va);
 }
 
+// Linux places no alignment demand on the clone() child stack: musl's __clone
+// hands the kernel (top & -16) - 8 (the entry-point argument is stored just
+// below top, then popped in the child; fn travels in a register), so an 8-mod-16 stack is the
+// normal pthread_create shape. Only null and non-user VAs are refused.
 inline constexpr bool LinuxValidateCloneStack(u64 child_stack)
 {
-    return child_stack != 0 && (child_stack & 0xFULL) == 0 && LinuxIsCanonicalUserVa(child_stack);
+    return child_stack != 0 && LinuxIsCanonicalUserVa(child_stack);
 }
 
 inline constexpr bool LinuxComputeClone3StackTop(u64 stack_base, u64 stack_size, u64* out_top)
@@ -319,6 +324,24 @@ inline constexpr u32 kLinuxSigchld = 17;
 // in the instance's otherwise-unused `status` slot with this marker so a
 // rolled-back and re-delivered instance reports the same si_overrun.
 inline constexpr i32 kLinuxTimerOverrunResolved = 1;
+
+// sizeof(sigset_t) on x86_64 Linux (_NSIG = 64 bits). rt_sigaction /
+// rt_sigprocmask / rt_sigsuspend / rt_sigtimedwait / epoll_pwait require
+// exactly this sigsetsize; rt_sigpending accepts up to it.
+inline constexpr u64 kLinuxSigsetBytes = sizeof(u64);
+
+// One signal instance claimed from the pending sets by LinuxClaimSignal:
+// where it came from (a thread's private set or the process bitmap) and its
+// queued siginfo, if any, so a failed consumer can put back exactly what it
+// took (LinuxUnclaimSignal). Plain value; owned by the consumer's stack.
+struct LinuxClaimedSignal
+{
+    u32 sig = 0;
+    u64 thread_tid = 0; // != 0: claimed from that thread's private set
+    bool has_info = false;
+    bool rearm = false; // process-wide: another queued instance remains; caller re-publishes the bit
+    ::duetos::core::LinuxSigInfo info{};
+};
 
 // Overlay a queued instance's sender fields onto a siginfo already filled by
 // LinuxFillSiginfo. The x86_64 siginfo union places, at byte 16/20/24:
@@ -1634,8 +1657,10 @@ inline constexpr i64 LinuxMsealCopyProcess(LinuxMsealTable* table, u64 parent_pi
 #ifndef DUETOS_HOST_TEST
 // Examine the current process's pending-signal bitmap and, if a
 // caught (handler != SIG_DFL/SIG_IGN with SA_RESTORER + restorer_va)
-// signal is unmasked, mutate the frame to deliver it. Called at
-// the tail of LinuxSyscallDispatch.
+// signal is unmasked, mutate the frame to deliver it. An unmasked
+// SIG_DFL signal with a fatal default (one that was blocked when it was
+// sent) terminates the process instead. Called at the tail of
+// LinuxSyscallDispatch and on IRQ returns to ring 3 (LinuxExitToUserMode).
 //
 // Returns true if a delivery was injected (caller's rax has been
 // preserved into the saved frame for sigreturn to restore later).
@@ -1686,6 +1711,27 @@ void LinuxSignalReleaseThread(u64 pid, u64 tid);
 // Defined in syscall_timer.cpp; takes g_linux_timer_lock (call with no
 // other Linux signal/timer spinlock held).
 u32 LinuxTimerSignalDequeued(core::Process* p, i32 timer_id);
+
+// Claim one pending signal of `set` for thread `tid`: the lowest-numbered
+// one in its private set first, then in the process-wide bitmap (Linux
+// dequeue_signal order). Each claim is an atomic compare/exchange, so the
+// return path, signalfd and rt_sigtimedwait never consume the same instance.
+// A process-wide claim with another queued instance left sets `rearm`; the
+// caller re-publishes the bit (ProcessLinuxSignalRestorePending) once it
+// holds no spinlock. False (and *out untouched) when nothing of `set` is
+// pending. Takes only the sigqueue leaf; callable under another spinlock.
+bool LinuxClaimSignal(core::Process* p, u64 tid, u64 set, LinuxClaimedSignal* out);
+// Put a claimed instance back after a failed consumer (wakes signalfd
+// readers). Call with no spinlock held.
+void LinuxUnclaimSignal(core::Process* p, const LinuxClaimedSignal& claimed);
+// A consumed SI_TIMER instance resolves its timer's overrun count exactly
+// once (LinuxTimerSignalDequeued; takes g_linux_timer_lock, so call with no
+// other Linux signal / timer spinlock held). No-op for other instances.
+void LinuxResolveClaimedTimer(core::Process* p, LinuxClaimedSignal& claimed);
+// Build the user-visible siginfo_t for a claimed instance (resolves a timer
+// overrun first). Queued info carries the sender; a bare bitmap publication
+// reports SI_KERNEL with no sender. Same lock rule as LinuxResolveClaimedTimer.
+void LinuxFillClaimedSiginfo(core::Process* p, LinuxClaimedSignal& claimed, LinuxSiginfoT* out);
 
 // Query / release helpers for mseal(2) sealed VA ranges (defined in extra_syscalls.cpp).
 bool LinuxIsRangeSealed(u64 pid, u64 addr, u64 len);

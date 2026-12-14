@@ -2,6 +2,8 @@
 
 #include "core/panic.h"
 #include "diag/fix_journal.h"
+#include "diag/selfthink.h"
+#include "diag/trap_mailbox.h"
 #include "log/klog.h"
 #include "proc/process.h"
 #include "sched/sched.h"
@@ -24,28 +26,25 @@ namespace
 constexpr u32 kPolicySlotCount = 48; // == core::kMaxFaultDomains
 constinit FaultReactionFn g_policies[kPolicySlotCount] = {};
 
-// Per-domain pending fault, written by trap handlers via
-// FaultReactReportFromTrap and drained by the heartbeat thread
-// via FaultReactDrainPending. The `valid` flag is the producer/
-// consumer signal — write order is `kind/rip first`, `valid =
-// true` last on the producer side; consumer reads `valid` first
-// and only consults the rest if it was set. On x86_64 plain
-// stores have release semantics within the same CPU, and the
-// trap handler runs with IF=0 so a single CPU cannot observe
-// its own torn write. Cross-CPU races on this slot are bounded:
-// the heartbeat thread is single-threaded, so the only contender
-// is a second trap on the SAME CPU before drain — handled by the
-// overwrite counter.
+// Per-domain pending fault, posted by trap handlers via
+// FaultReactReportFromTrap and taken by the heartbeat thread via
+// FaultReactDrainPending. Each slot is a TrapMailbox
+// (diag/trap_mailbox.h): with SMP live, a trap on one CPU can post
+// while the drain on another CPU reads, and two CPUs can trap into the
+// same domain at once. The old plain `kind / rip / valid` stores let the
+// drain pair one fault's kind with another's rip and clear `valid` over
+// a fault that landed after its reads (B45). The mailbox never waits,
+// so it stays trap-safe.
 struct PendingFault
 {
-    FaultKind kind;
+    u64 kind; // FaultKind
     u64 faulting_rip;
-    bool valid;
 };
-constinit PendingFault g_pending[kPolicySlotCount] = {};
+constinit TrapMailbox<PendingFault> g_pending[kPolicySlotCount] = {};
 // Lifetime tallies — saturating per class BB. Read by inspect /
-// shell health; never used in modular arithmetic.
-constinit util::SatU64 g_pending_overwrites = 0;
+// shell health; never used in modular arithmetic. Bumped from trap
+// context on any CPU, so via SatAtomicAdd on the raw word.
+constinit u64 g_pending_overwrites = 0;
 
 constinit util::SatU64 g_dispatch_count = 0;
 constinit util::SatU64 g_reaction_counts[5] = {}; // indexed by FaultReaction
@@ -252,6 +251,14 @@ FaultReaction FaultReactDispatch(::duetos::core::FaultDomainId domain_id, const 
     if (static_cast<u32>(chosen) < 5)
         ++g_reaction_counts[static_cast<u32>(chosen)];
 
+    // Feed the selfthink causal chain (its FaultReact channel had no
+    // producer, so the narrative always reported fault_react=0 — B67).
+    // Recorded before the switch: the Halt arm never returns.
+    // value = (kind << 32) | reaction; CausalRecord is lock-free.
+    ::duetos::diag::selfthink::CausalRecord(
+        ::duetos::diag::selfthink::CausalKind::FaultReact, static_cast<u16>(domain_id),
+        (static_cast<u64>(ev.kind) << 32) | static_cast<u64>(chosen), ev.faulting_rip, "fault-react");
+
     switch (chosen)
     {
     case FaultReaction::Continue:
@@ -367,24 +374,17 @@ void FaultReactReportFromTrap(::duetos::core::FaultDomainId domain_id, FaultKind
         // status-quo path.
         return;
     }
-    if (g_pending[domain_id].valid)
+    // A second fault before the drain replaces the first (the first's
+    // MarkRestart already fired, so the restart still happens; only its
+    // kind/rip is lost). A post that collides with another CPU's
+    // in-flight post on the same domain is dropped the same way. Both
+    // count, so an audit can tell whether one slot per domain is
+    // undersized for the real fault rate.
+    const PendingFault rec{static_cast<u64>(kind), faulting_rip};
+    if (TrapMailboxPost(g_pending[domain_id], rec) != TrapPostResult::Posted)
     {
-        // Track overwrites so an audit can tell whether the
-        // single-slot model is undersized for the actual fault
-        // rate. The first fault's MarkRestart already fired —
-        // the bool is still set — so the restart will still
-        // happen; only the kind/rip from the first fault is
-        // lost.
-        ++g_pending_overwrites;
+        (void)util::SatAtomicAdd<u64>(&g_pending_overwrites, 1u);
     }
-    // Order of writes matters for the heartbeat-side reader:
-    // populate kind + rip first, set `valid` last. On x86_64
-    // single-CPU all stores are release within the CPU and the
-    // trap handler runs with IF=0; cross-CPU drain reads only
-    // happen from the heartbeat thread which is single-threaded.
-    g_pending[domain_id].kind = kind;
-    g_pending[domain_id].faulting_rip = faulting_rip;
-    g_pending[domain_id].valid = true;
 
     // Lossless backbone — even if the heartbeat drain misses a
     // slot for any reason, FaultDomainTick will still run the
@@ -397,15 +397,14 @@ void FaultReactDrainPending()
     const u32 dn = ::duetos::core::FaultDomainCount();
     for (u32 i = 0; i < dn; ++i)
     {
-        if (!g_pending[i].valid)
+        // Take (copy + mark consumed) before dispatch, so a fault that
+        // lands during the dispatch's own logging stays pending for the
+        // next drain instead of being lost.
+        PendingFault rec{};
+        if (!TrapMailboxTake(g_pending[i], &rec))
             continue;
-
-        // Snapshot + clear before dispatch, so a fault that lands
-        // during the dispatch's own logging doesn't get lost or
-        // silently overwritten.
-        const FaultKind kind = g_pending[i].kind;
-        const u64 rip = g_pending[i].faulting_rip;
-        g_pending[i].valid = false;
+        const FaultKind kind = static_cast<FaultKind>(rec.kind);
+        const u64 rip = rec.faulting_rip;
 
         const auto* d = ::duetos::core::FaultDomainGet(i);
         FaultEvidence ev = {};
@@ -448,7 +447,7 @@ void FaultReactDrainPending()
 
 u64 FaultReactPendingOverwriteCount()
 {
-    return g_pending_overwrites;
+    return __atomic_load_n(&g_pending_overwrites, __ATOMIC_RELAXED);
 }
 
 u64 FaultReactDispatchCount()
@@ -590,11 +589,14 @@ void FaultReactSelfTest()
     FaultReactSetPolicy(id, &PermissiveAlwaysContinue);
     const u64 before_trap_dispatch = FaultReactDispatchCount();
     FaultReactReportFromTrap(id, FaultKind::DeviceTimeout, 0xCAFE);
-    Expect(g_pending[id].valid, "case7 trap-report sets pending");
-    Expect(g_pending[id].faulting_rip == 0xCAFE, "case7 rip recorded");
+    Expect(TrapMailboxPending(g_pending[id]), "case7 trap-report sets pending");
+    {
+        PendingFault peek{};
+        Expect(TrapMailboxPeek(g_pending[id], &peek) && peek.faulting_rip == 0xCAFE, "case7 rip recorded");
+    }
     Expect(::duetos::core::FaultDomainGet(id)->restart_pending, "case7 lossless backbone armed");
     FaultReactDrainPending();
-    Expect(!g_pending[id].valid, "case7 drain clears pending");
+    Expect(!TrapMailboxPending(g_pending[id]), "case7 drain clears pending");
     Expect(FaultReactDispatchCount() == before_trap_dispatch + 1, "case7 drain dispatched once");
 
     // Case 8 — overwrite counter increments when a domain hits
@@ -603,7 +605,12 @@ void FaultReactSelfTest()
     FaultReactReportFromTrap(id, FaultKind::DeviceTimeout, 0x1111);
     FaultReactReportFromTrap(id, FaultKind::DmaError, 0x2222);
     Expect(FaultReactPendingOverwriteCount() == before_overwrites + 1, "case8 overwrite counted");
-    Expect(g_pending[id].faulting_rip == 0x2222, "case8 second write wins");
+    {
+        PendingFault peek{};
+        Expect(TrapMailboxPeek(g_pending[id], &peek) && peek.faulting_rip == 0x2222 &&
+                   peek.kind == static_cast<u64>(FaultKind::DmaError),
+               "case8 second write wins");
+    }
     FaultReactDrainPending(); // clean up so subsequent drains are no-ops
     // Drain the bool re-arm from the previous restart-class
     // dispatches so the toy domain is left alive for the rest

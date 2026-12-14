@@ -9,8 +9,6 @@ namespace duetos::drivers::tpm
 namespace
 {
 
-constexpr u64 kProvisionPolicyEpoch = 1u;
-
 void PutBe16(u8* p, u16 v)
 {
     p[0] = static_cast<u8>(v >> 8u);
@@ -104,7 +102,7 @@ TpmEventLogCheck CheckEventLog(const TpmBaselineBootOps& ops, TpmBaselineScratch
 }
 
 TpmSealedBaselineOutcome Provision(const TpmBaselineBootOps& ops, TpmBaselineScratch* scratch,
-                                   const TpmSealedBaselineReport& rep)
+                                   TpmSealedBaselineReport& rep)
 {
     u8 key[kTpmMeasureDigestBytes] = {};
     u8 salt[kTpmBaselineSaltBytes] = {};
@@ -120,7 +118,19 @@ TpmSealedBaselineOutcome Provision(const TpmBaselineBootOps& ops, TpmBaselineScr
     {
         return TpmSealedBaselineOutcome::Error;
     }
-    if (!TpmSealGoldenBaseline(scratch->pcrs, kTpmBaselinePcrMask, kProvisionPolicyEpoch, key, salt, rep.log_events,
+    // Advance the rollback anchor before the store is written: the new store
+    // carries the new value, so every copy sealed before it now reads as
+    // rolled back. No anchor, no store (fail closed, nothing written). A
+    // failure after this point leaves the counter advanced with no store,
+    // which the next ordinary boot reports as StoreMissing (fail closed).
+    u64 epoch = 0u;
+    rep.epoch_error = ops.advance_epoch(ops.ctx, &epoch);
+    if (rep.epoch_error != TpmNvError::None)
+    {
+        return TpmSealedBaselineOutcome::Error;
+    }
+    rep.nv_epoch = epoch;
+    if (!TpmSealGoldenBaseline(scratch->pcrs, kTpmBaselinePcrMask, epoch, key, salt, rep.log_events,
                                kTpmBaselineFlagImmutablePcrBound, &scratch->manifest))
     {
         return TpmSealedBaselineOutcome::Error;
@@ -266,6 +276,8 @@ TpmSealedBaselineOutcome TpmRunSealedBaselineCheck(const TpmBaselineBootOps& ops
     rep.log_status = TcgLogStatus::InvalidArgument;
     rep.replay_status = TpmReplayStatus::InvalidArgument;
     rep.event_log = TpmEventLogCheck::Unavailable;
+    rep.epoch_error = TpmNvError::NoDevice;
+    rep.nv_epoch = 0u;
     auto finish = [&](TpmSealedBaselineOutcome outcome) -> TpmSealedBaselineOutcome
     {
         rep.outcome = outcome;
@@ -277,7 +289,8 @@ TpmSealedBaselineOutcome TpmRunSealedBaselineCheck(const TpmBaselineBootOps& ops
     };
 
     if (scratch == nullptr || ops.load_store == nullptr || ops.save_store == nullptr || ops.read_pcrs == nullptr ||
-        ops.unseal_key == nullptr || ops.seal_key == nullptr || ops.get_random == nullptr)
+        ops.unseal_key == nullptr || ops.seal_key == nullptr || ops.get_random == nullptr ||
+        ops.read_epoch == nullptr || ops.advance_epoch == nullptr)
     {
         return finish(TpmSealedBaselineOutcome::Error);
     }
@@ -287,6 +300,20 @@ TpmSealedBaselineOutcome TpmRunSealedBaselineCheck(const TpmBaselineBootOps& ops
     }
 
     rep.event_log = CheckEventLog(ops, scratch, rep);
+
+    // Read-only: never defines or increments anything on a check.
+    u64 floor_epoch = 0u;
+    bool anchor_proven = false;
+    rep.epoch_error = ops.read_epoch(ops.ctx, &floor_epoch, &anchor_proven);
+    rep.anchor_proven = anchor_proven || rep.epoch_error == TpmNvError::None;
+    if (rep.epoch_error == TpmNvError::None)
+    {
+        rep.nv_epoch = floor_epoch;
+    }
+    // Absent means no provisioning ever defined + incremented the counter. A
+    // NotDefined / Uninitialized from the value read AFTER ReadPublic proved
+    // our written counter is a TPM contradicting itself: a failure, not absence.
+    const bool epoch_absent = TpmBaselineEpochAbsent(rep.epoch_error) && !rep.anchor_proven;
 
     u32 len = 0u;
     const TpmStoreLoad loaded = ops.load_store(ops.ctx, scratch->store, static_cast<u32>(sizeof(scratch->store)), &len);
@@ -304,6 +331,19 @@ TpmSealedBaselineOutcome TpmRunSealedBaselineCheck(const TpmBaselineBootOps& ops
         }
         if (!provision_requested)
         {
+            // The counter is defined only by provisioning: it outlives a
+            // deleted TPMBASE.DAT, so deletion is caught without `require`,
+            // including when ReadPublic proved the counter but its value
+            // read failed (busy after retries, bus, auth, malformed).
+            if (rep.anchor_proven)
+            {
+                return finish(TpmSealedBaselineOutcome::StoreMissing);
+            }
+            // No store and no proven anchor (undefined, foreign index, never
+            // incremented, or ReadPublic itself failed): never provisioned as
+            // far as this boot can prove. Owner decision 2026-12-13: NoStore
+            // (verdict stays Unpinned, loud WARN), not Error. `epoch_error`
+            // keeps the cause; `tpm.baseline=require` makes it StoreMissing.
             return finish(TpmSealedBaselineOutcome::NoStore);
         }
         // Never seal a boot whose own firmware log contradicts its PCRs.
@@ -333,7 +373,20 @@ TpmSealedBaselineOutcome TpmRunSealedBaselineCheck(const TpmBaselineBootOps& ops
         return finish(TpmSealedBaselineOutcome::Error);
     }
 
-    rep.verify_status = TpmVerifySealedBaseline(scratch->manifest, scratch->pcrs, key, 0u, kTpmBaselinePcrMask);
+    // A store exists, so provisioning defined the counter. Undefined now means
+    // the anchor was removed (owner undefine) or the store predates the
+    // anchor (upgrade): never fall back to floor 0.
+    if (epoch_absent)
+    {
+        rep.anchor_missing = true;
+        return finish(TpmSealedBaselineOutcome::Mismatch);
+    }
+    if (rep.epoch_error != TpmNvError::None)
+    {
+        return finish(TpmSealedBaselineOutcome::Error);
+    }
+    rep.verify_status =
+        TpmVerifySealedBaseline(scratch->manifest, scratch->pcrs, key, floor_epoch, kTpmBaselinePcrMask);
     if (rep.verify_status != TpmBaselineVerifyStatus::Verified || rep.event_log == TpmEventLogCheck::Divergent)
     {
         return finish(TpmSealedBaselineOutcome::Mismatch);

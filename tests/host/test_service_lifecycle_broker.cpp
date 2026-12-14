@@ -50,7 +50,8 @@ ServiceDirectoryStatus ServiceDirectoryPublishRegistration(ServiceDirectory*, Se
     return ServiceDirectoryStatus::CorruptState;
 }
 
-ServiceDirectoryStatus ServiceDirectoryCommitJointReady(ServiceDirectory*, ServiceKey, ServiceInstanceToken, bool*)
+ServiceDirectoryStatus ServiceDirectoryCommitJointReady(ServiceDirectory*, ServiceKey, ServiceInstanceToken,
+                                                        ServiceReadinessState*)
 {
     return ServiceDirectoryStatus::CorruptState;
 }
@@ -369,7 +370,8 @@ int main()
         EXPECT_EQ(prerequisite.status, ServiceLifecycleStatus::Ok);
         const ServiceLifecycleInstanceToken prerequisite_instance =
             Publish(dependency_broker, prerequisite.ticket, 0xD00, 3);
-        EXPECT_FALSE(ServiceLifecycleBrokerInspect(&dependency_broker, 100).snapshot.ready);
+        EXPECT_EQ(ServiceLifecycleBrokerInspect(&dependency_broker, 100).snapshot.readiness.readiness,
+                  ServiceReadiness::NotReady);
         const ServiceLifecycleStartResult still_blocked =
             ServiceLifecycleBrokerReserveStartWithDependencies(&dependency_broker, 200, 0, 4);
         EXPECT_EQ(still_blocked.status, ServiceLifecycleStatus::DependencyNotReady);

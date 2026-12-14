@@ -547,6 +547,9 @@ void SpawnRing3LinuxFileSmoke()
 
     core::CapSet file_caps = core::CapSetEmpty();
     core::CapSetAdd(file_caps, core::kCapFsRead);
+    // Its stdout IS the smoke output: Linux fd 1/2 writes reach COM1 only
+    // with kCapSerialConsole (same gate as native SYS_WRITE).
+    core::CapSetAdd(file_caps, core::kCapSerialConsole);
     Process* proc = ProcessCreate("linux-file-smoke", as, file_caps, fs::RamfsTrustedRoot(), code_va, stack_va,
                                   core::kTickBudgetSandbox);
     if (proc == nullptr)
@@ -745,6 +748,9 @@ void SpawnRing3LinuxMmapSmoke()
 
     core::CapSet mmap_caps = core::CapSetEmpty();
     core::CapSetAdd(mmap_caps, core::kCapFsRead);
+    // Its stdout IS the smoke output: Linux fd 1/2 writes reach COM1 only
+    // with kCapSerialConsole (same gate as native SYS_WRITE).
+    core::CapSetAdd(mmap_caps, core::kCapSerialConsole);
     Process* proc = ProcessCreate("linux-mmap-smoke", as, mmap_caps, fs::RamfsTrustedRoot(), code_va, stack_va,
                                   core::kTickBudgetSandbox);
     if (proc == nullptr)
@@ -778,7 +784,11 @@ void SpawnRing3LinuxElfSmoke()
         core::DebugPanicOrWarn("linux/smoke", "BuildLinuxElf scratch too small");
         return;
     }
-    const u64 pid = core::SpawnElfLinux("linux-elf-smoke", scratch, n, core::CapSetEmpty(), fs::RamfsSandboxRoot(),
+    // Its stdout IS the smoke output: Linux fd 1/2 writes reach COM1 only
+    // with kCapSerialConsole (same gate as native SYS_WRITE).
+    core::CapSet elf_caps = core::CapSetEmpty();
+    core::CapSetAdd(elf_caps, core::kCapSerialConsole);
+    const u64 pid = core::SpawnElfLinux("linux-elf-smoke", scratch, n, elf_caps, fs::RamfsSandboxRoot(),
                                         /*frame_budget=*/16, core::kTickBudgetSandbox);
     if (pid == 0)
     {
@@ -801,9 +811,14 @@ void SpawnSynxTestElf()
     // PT_LOAD segments (note + text + rodata + eh_frame) each
     // on its own 4 KiB alignment, so it needs more user frames
     // than the hand-rolled smokes.
+    // Deliberately no kCapFsRead: synxtest asserts the open() denial
+    // ("[exe] open denied (sandbox: no FsRead cap) ok"). kCapSerialConsole
+    // only lets its [exe] report lines reach COM1.
+    core::CapSet synx_caps = core::CapSetEmpty();
+    core::CapSetAdd(synx_caps, core::kCapSerialConsole);
     const u64 pid =
         core::SpawnElfLinux("synxtest", fs::generated::kBinSynxtestElfBytes, fs::generated::kBinSynxtestElfBytes_len,
-                            core::CapSetEmpty(), fs::RamfsSandboxRoot(), /*frame_budget=*/32, core::kTickBudgetSandbox);
+                            synx_caps, fs::RamfsSandboxRoot(), /*frame_budget=*/32, core::kTickBudgetSandbox);
     if (pid == 0)
     {
         arch::SerialWrite("[linux] SpawnElfLinux FAILED for synxtest — see [elf-loader] / [pe] lines above\n");
@@ -825,6 +840,9 @@ void SpawnSynfsElf()
     core::CapSet caps = core::CapSetEmpty();
     core::CapSetAdd(caps, core::kCapFsRead);
     core::CapSetAdd(caps, core::kCapFsWrite);
+    // Its stdout IS the smoke output: Linux fd 1/2 writes reach COM1 only
+    // with kCapSerialConsole (same gate as native SYS_WRITE).
+    core::CapSetAdd(caps, core::kCapSerialConsole);
     const u64 pid = core::SpawnElfLinux("synfs", fs::generated::kBinSynfsElfBytes, fs::generated::kBinSynfsElfBytes_len,
                                         caps, fs::RamfsTrustedRoot(), /*frame_budget=*/32, core::kTickBudgetSandbox);
     if (pid == 0)
@@ -847,6 +865,9 @@ void SpawnSynetElf()
     // surfaces `[net] <name> rc=<rc>` per call.
     core::CapSet caps = core::CapSetEmpty();
     core::CapSetAdd(caps, core::kCapNet);
+    // Its stdout IS the smoke output: Linux fd 1/2 writes reach COM1 only
+    // with kCapSerialConsole (same gate as native SYS_WRITE).
+    core::CapSetAdd(caps, core::kCapSerialConsole);
     const u64 pid = core::SpawnElfLinux("synet", fs::generated::kBinSynetElfBytes, fs::generated::kBinSynetElfBytes_len,
                                         caps, fs::RamfsSandboxRoot(), /*frame_budget=*/32, core::kTickBudgetSandbox);
     if (pid == 0)
@@ -873,6 +894,9 @@ void SpawnSynfullElf()
     core::CapSetAdd(caps, core::kCapFsWrite);
     core::CapSetAdd(caps, core::kCapNet);
     core::CapSetAdd(caps, core::kCapSpawnThread);
+    // Its stdout IS the smoke output: Linux fd 1/2 writes reach COM1 only
+    // with kCapSerialConsole (same gate as native SYS_WRITE).
+    core::CapSetAdd(caps, core::kCapSerialConsole);
     // Larger frame + tick budget — the loop runs ~440 iterations
     // and each syscall is at least a few page-touches. Budget
     // matches a heavyweight smoke; if synfull starves itself the
@@ -1205,6 +1229,346 @@ void SpawnRing3LinuxExtendSmoke()
     sched::SchedCreateUser(&core::Ring3UserEntry, nullptr, "linux-extend-smoke", proc);
 }
 
+namespace
+{
+
+// /dev/tty serial-gate smoke (deep-pass B-S19 follow-up). Each payload is
+// open("/dev/tty", O_WRONLY) -> write(fd, msg, len) -> exit_group(write rc).
+// /dev/tty is COM1, so the write must pass the kCapSerialConsole gate.
+//   - The capless payload's message is a "] FAIL" line: if the gate ever
+//     regresses, the line reaches COM1 and the boot-smoke forbidden list
+//     fails the row. With the gate, the write returns -EACCES (exit status
+//     0x...fff3) and "[linux] denied tty-write" is logged instead.
+//   - The cap-holder payload is the positive control: its PASS line proves
+//     the open + write path itself works, so the missing FAIL line is the
+//     gate and not a broken open.
+// Byte layout: 58 bytes of code, then "/dev/tty\0", then the message; both
+// LEAs are RIP-relative (generated with a two-pass assembler script).
+constexpr u8 kDevTtyCaplessPayload[] = {
+    0xB8,
+    0x02,
+    0x00,
+    0x00,
+    0x00, // mov eax, 2 (sys_open)
+    0x48,
+    0x8D,
+    0x3D,
+    0x2E,
+    0x00,
+    0x00,
+    0x00, // lea rdi, [rip+path]
+    0xBE,
+    0x01,
+    0x00,
+    0x00,
+    0x00, // mov esi, 1 (O_WRONLY)
+    0x31,
+    0xD2, // xor edx, edx (mode=0)
+    0x0F,
+    0x05, // syscall
+    0x49,
+    0x89,
+    0xC4, // mov r12, rax (fd)
+    0xB8,
+    0x01,
+    0x00,
+    0x00,
+    0x00, // mov eax, 1 (sys_write)
+    0x4C,
+    0x89,
+    0xE7, // mov rdi, r12
+    0x48,
+    0x8D,
+    0x35,
+    0x1C,
+    0x00,
+    0x00,
+    0x00, // lea rsi, [rip+msg]
+    0xBA,
+    0x3F,
+    0x00,
+    0x00,
+    0x00, // mov edx, len(msg)
+    0x0F,
+    0x05, // syscall
+    0x48,
+    0x89,
+    0xC7, // mov rdi, rax (exit status = write rc)
+    0xB8,
+    0xE7,
+    0x00,
+    0x00,
+    0x00, // mov eax, 231 (sys_exit_group)
+    0x0F,
+    0x05, // syscall
+    0x0F,
+    0x0B, // ud2
+    // "/dev/tty\0"
+    0x2F,
+    0x64,
+    0x65,
+    0x76,
+    0x2F,
+    0x74,
+    0x74,
+    0x79,
+    0x00,
+    // '[linux-devtty-smoke] FAIL: capless /dev/tty write reached COM1' + newline
+    0x5B,
+    0x6C,
+    0x69,
+    0x6E,
+    0x75,
+    0x78,
+    0x2D,
+    0x64,
+    0x65,
+    0x76,
+    0x74,
+    0x74,
+    0x79,
+    0x2D,
+    0x73,
+    0x6D,
+    0x6F,
+    0x6B,
+    0x65,
+    0x5D,
+    0x20,
+    0x46,
+    0x41,
+    0x49,
+    0x4C,
+    0x3A,
+    0x20,
+    0x63,
+    0x61,
+    0x70,
+    0x6C,
+    0x65,
+    0x73,
+    0x73,
+    0x20,
+    0x2F,
+    0x64,
+    0x65,
+    0x76,
+    0x2F,
+    0x74,
+    0x74,
+    0x79,
+    0x20,
+    0x77,
+    0x72,
+    0x69,
+    0x74,
+    0x65,
+    0x20,
+    0x72,
+    0x65,
+    0x61,
+    0x63,
+    0x68,
+    0x65,
+    0x64,
+    0x20,
+    0x43,
+    0x4F,
+    0x4D,
+    0x31,
+    0x0A,
+};
+
+constexpr u8 kDevTtyCapHolderPayload[] = {
+    0xB8,
+    0x02,
+    0x00,
+    0x00,
+    0x00, // mov eax, 2 (sys_open)
+    0x48,
+    0x8D,
+    0x3D,
+    0x2E,
+    0x00,
+    0x00,
+    0x00, // lea rdi, [rip+path]
+    0xBE,
+    0x01,
+    0x00,
+    0x00,
+    0x00, // mov esi, 1 (O_WRONLY)
+    0x31,
+    0xD2, // xor edx, edx (mode=0)
+    0x0F,
+    0x05, // syscall
+    0x49,
+    0x89,
+    0xC4, // mov r12, rax (fd)
+    0xB8,
+    0x01,
+    0x00,
+    0x00,
+    0x00, // mov eax, 1 (sys_write)
+    0x4C,
+    0x89,
+    0xE7, // mov rdi, r12
+    0x48,
+    0x8D,
+    0x35,
+    0x1C,
+    0x00,
+    0x00,
+    0x00, // lea rsi, [rip+msg]
+    0xBA,
+    0x42,
+    0x00,
+    0x00,
+    0x00, // mov edx, len(msg)
+    0x0F,
+    0x05, // syscall
+    0x48,
+    0x89,
+    0xC7, // mov rdi, rax (exit status = write rc)
+    0xB8,
+    0xE7,
+    0x00,
+    0x00,
+    0x00, // mov eax, 231 (sys_exit_group)
+    0x0F,
+    0x05, // syscall
+    0x0F,
+    0x0B, // ud2
+    // "/dev/tty\0"
+    0x2F,
+    0x64,
+    0x65,
+    0x76,
+    0x2F,
+    0x74,
+    0x74,
+    0x79,
+    0x00,
+    // '[linux-devtty-smoke] PASS: cap-holder /dev/tty write reached COM1' + newline
+    0x5B,
+    0x6C,
+    0x69,
+    0x6E,
+    0x75,
+    0x78,
+    0x2D,
+    0x64,
+    0x65,
+    0x76,
+    0x74,
+    0x74,
+    0x79,
+    0x2D,
+    0x73,
+    0x6D,
+    0x6F,
+    0x6B,
+    0x65,
+    0x5D,
+    0x20,
+    0x50,
+    0x41,
+    0x53,
+    0x53,
+    0x3A,
+    0x20,
+    0x63,
+    0x61,
+    0x70,
+    0x2D,
+    0x68,
+    0x6F,
+    0x6C,
+    0x64,
+    0x65,
+    0x72,
+    0x20,
+    0x2F,
+    0x64,
+    0x65,
+    0x76,
+    0x2F,
+    0x74,
+    0x74,
+    0x79,
+    0x20,
+    0x77,
+    0x72,
+    0x69,
+    0x74,
+    0x65,
+    0x20,
+    0x72,
+    0x65,
+    0x61,
+    0x63,
+    0x68,
+    0x65,
+    0x64,
+    0x20,
+    0x43,
+    0x4F,
+    0x4D,
+    0x31,
+    0x0A,
+};
+
+void SpawnDevTtyPayload(const char* name, const u8* payload, u64 payload_len, core::CapSet caps)
+{
+    auto as_r = AddressSpaceCreate(/*frame_budget=*/16);
+    AddressSpace* as = as_r.has_value() ? as_r.value() : nullptr;
+    if (as == nullptr)
+    {
+        core::DebugPanicOrWarn("linux/smoke", "AddressSpaceCreate failed");
+        return;
+    }
+    const PhysAddr code_frame = mm::AllocateFrame().value_or(mm::kNullFrame);
+    const PhysAddr stack_frame = mm::AllocateFrame().value_or(mm::kNullFrame);
+    if (code_frame == mm::kNullFrame || stack_frame == mm::kNullFrame)
+    {
+        core::DebugPanicOrWarn("linux/smoke", "frame allocation failed");
+        return;
+    }
+    auto* code_direct = static_cast<u8*>(mm::PhysToVirt(code_frame));
+    for (u64 i = 0; i < mm::kPageSize; ++i)
+        code_direct[i] = 0;
+    for (u64 i = 0; i < payload_len; ++i)
+        code_direct[i] = payload[i];
+
+    const u64 code_va = 0x0000'6C00'0000'0000ull;
+    const u64 stack_va = code_va + 0x10000;
+    AddressSpaceMapUserPage(as, code_va, code_frame, mm::kPagePresent | mm::kPageUser);
+    AddressSpaceMapUserPage(as, stack_va, stack_frame,
+                            mm::kPagePresent | mm::kPageWritable | mm::kPageUser | mm::kPageNoExecute);
+    Process* proc = ProcessCreate(name, as, caps, fs::RamfsSandboxRoot(), code_va, stack_va, core::kTickBudgetSandbox);
+    if (proc == nullptr)
+    {
+        core::DebugPanicOrWarn("linux/smoke", "ProcessCreate failed");
+        return;
+    }
+    proc->abi_flavor = kAbiLinux;
+    proc->linux_brk_base = code_va + 0x100'0000ull;
+    proc->linux_brk_current = proc->linux_brk_base;
+    proc->linux_mmap_cursor = 0x0000'7400'0000'0000ull;
+    sched::SchedCreateUser(&core::Ring3UserEntry, nullptr, name, proc);
+}
+
+void SpawnDevTtyGateSmokes()
+{
+    // Capless: no kCapSerialConsole (and no FsRead: /dev/* needs none).
+    SpawnDevTtyPayload("linux-devtty-deny", kDevTtyCaplessPayload, sizeof(kDevTtyCaplessPayload), core::CapSetEmpty());
+    core::CapSet holder = core::CapSetEmpty();
+    core::CapSetAdd(holder, core::kCapSerialConsole);
+    SpawnDevTtyPayload("linux-devtty-allow", kDevTtyCapHolderPayload, sizeof(kDevTtyCapHolderPayload), holder);
+    arch::SerialWrite("[linux] queued /dev/tty gate smokes: linux-devtty-deny (capless), linux-devtty-allow\n");
+}
+
+} // namespace
+
 void SpawnRing3LinuxSmoke()
 {
     KLOG_TRACE_SCOPE("linux/smoke", "SpawnRing3LinuxSmoke");
@@ -1241,7 +1605,10 @@ void SpawnRing3LinuxSmoke()
                             mm::kPagePresent | mm::kPageWritable | mm::kPageUser | mm::kPageNoExecute);
 
     // Minimal caps — smoke doesn't need filesystem / networking.
-    const core::CapSet caps = core::CapSetEmpty();
+    // Its "MOK" / "hello linux!" stdout lines reach COM1 only with
+    // kCapSerialConsole (same gate as native SYS_WRITE).
+    core::CapSet caps = core::CapSetEmpty();
+    core::CapSetAdd(caps, core::kCapSerialConsole);
     Process* proc =
         ProcessCreate("linux-smoke", as, caps, fs::RamfsSandboxRoot(), kCodeVa, kStackVa, core::kTickBudgetSandbox);
     if (proc == nullptr)
@@ -1260,6 +1627,8 @@ void SpawnRing3LinuxSmoke()
 
     arch::SerialWrite("[linux] queued ring3 smoke: mmap + write + exit_group via syscall\n");
     sched::SchedCreateUser(&core::Ring3UserEntry, nullptr, "linux-smoke", proc);
+
+    SpawnDevTtyGateSmokes();
 }
 
 } // namespace duetos::subsystems::linux

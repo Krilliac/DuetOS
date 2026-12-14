@@ -142,15 +142,27 @@ fi
 # set, the extra string is appended to the profile's cmdline instead
 # (so e.g. `bringup` + `selftests=full` can run together for a manual
 # on-target crypto self-test check). Default empty (no sidecar).
+#
+# With neither knob set, run.sh boots the canonical ISO's default GRUB
+# entry, which is the login-gated Duet desktop (boot/grub/grub.cfg never
+# defaults to an autologin entry). `DUETOS_AUTOLOGIN=1` builds the same
+# sidecar with no extra arguments (`boot=desktop autologin=1`) for
+# harnesses that need a composed desktop without driving the login gate.
+# DUETOS_AUTOLOGIN is ignored when DUETOS_SMOKE_PROFILE is set: every
+# profile cmdline already carries `autologin=1`.
 EXTRA_CMDLINE="${DUETOS_EXTRA_CMDLINE:-}"
+AUTOLOGIN_SIDECAR="${DUETOS_AUTOLOGIN:-0}"
 
 SMOKE_PROFILE="${DUETOS_SMOKE_PROFILE:-}"
-if [[ -z "${SMOKE_PROFILE}" && -n "${EXTRA_CMDLINE}" ]]; then
+if [[ -z "${SMOKE_PROFILE}" && ( -n "${EXTRA_CMDLINE}" || "${AUTOLOGIN_SIDECAR}" == "1" ) ]]; then
     if ! command -v grub-mkrescue >/dev/null 2>&1; then
-        echo "error: DUETOS_EXTRA_CMDLINE requires grub-mkrescue" >&2
+        echo "error: DUETOS_EXTRA_CMDLINE / DUETOS_AUTOLOGIN=1 require grub-mkrescue" >&2
         exit 1
     fi
     EXTRA_TAG="$(printf '%s' "${EXTRA_CMDLINE}" | tr -c 'a-zA-Z0-9' '_' | cut -c1-32)"
+    if [[ -z "${EXTRA_TAG}" ]]; then
+        EXTRA_TAG="autologin"
+    fi
     EXTRA_ISO_STAGE="${BUILD_DIR}/extra-iso-stage-${EXTRA_TAG}"
     EXTRA_ISO="${BUILD_DIR}/duetos-extra-${EXTRA_TAG}.iso"
     rm -rf "${EXTRA_ISO_STAGE}"
@@ -180,6 +192,8 @@ set timeout=0
 set default=0
 menuentry "DuetOS — extra cmdline" {
     multiboot2 /boot/duetos-kernel.elf boot=desktop autologin=1 ${EXTRA_CMDLINE}
+    # GRUB 2.12 EFI heap headroom before boot; see boot/grub/grub.cfg.
+    set duetos_heap_pad="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; for duetos_heap_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do set duetos_heap_pad="\${duetos_heap_pad}\${duetos_heap_pad}"; done; unset duetos_heap_pad; unset duetos_heap_i
     boot
 }
 EOF
@@ -188,7 +202,7 @@ EOF
     ISO_IMAGE="${EXTRA_ISO}"
     BOOT_SOURCE=(-cdrom "${ISO_IMAGE}" -boot d)
     echo "[run.sh] extra cmdline ISO: ${ISO_IMAGE}"
-    echo "[run.sh] extra cmdline    : ${EXTRA_CMDLINE}"
+    echo "[run.sh] extra cmdline    : boot=desktop autologin=1 ${EXTRA_CMDLINE}"
 fi
 
 if [[ -n "${SMOKE_PROFILE}" ]]; then
@@ -227,6 +241,8 @@ set timeout=0
 set default=0
 menuentry "DuetOS — smoke ${SMOKE_PROFILE}" {
     multiboot2 /boot/duetos-kernel.elf boot=desktop smoke=${SMOKE_PROFILE} autologin=1${BOOT_STALL_ARG}${EXTRA_ARG}
+    # GRUB 2.12 EFI heap headroom before boot; see boot/grub/grub.cfg.
+    set duetos_heap_pad="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; for duetos_heap_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do set duetos_heap_pad="\${duetos_heap_pad}\${duetos_heap_pad}"; done; unset duetos_heap_pad; unset duetos_heap_i
     boot
 }
 EOF
@@ -280,7 +296,14 @@ if [[ -z "${DUETOS_NO_SXS_FIXTURE:-}" \
 fi
 
 python3 "${SCRIPT_DIR}/make-gpt-image.py" "${NVME_IMAGE}"
-python3 "${SCRIPT_DIR}/make-gpt-image.py" "${SATA_IMAGE}"
+# DUETOS_STAGE_SATA=0 keeps the caller's staged files off the SATA image, for
+# a fixture that must sit on exactly one disk (a boot-slot record on two
+# disks is ambiguous to the system-volume selection, fs/system_volume.cpp).
+if [[ "${DUETOS_STAGE_SATA:-1}" == "0" ]]; then
+    DUETOS_STAGE_FILES="" DUETOS_STAGE_DIRS="" python3 "${SCRIPT_DIR}/make-gpt-image.py" "${SATA_IMAGE}"
+else
+    python3 "${SCRIPT_DIR}/make-gpt-image.py" "${SATA_IMAGE}"
+fi
 
 # Raw scratch disk for virtio-blk (IRQ-driven completion +
 # multi-in-flight self-test). Deliberately NOT GPT-formatted: the
@@ -331,7 +354,8 @@ MINIDUMP_FILE="${BUILD_DIR}/duetos.dmp"
 echo "[run.sh] minidump sink=${MINIDUMP_FILE}" >&2
 
 # COM2 transport selector. Set DUETOS_GDB_TRANSPORT to:
-#   tcp  (default) — TCP server on DUETOS_GDB_PORT (1234).
+#   tcp  (default) — TCP server on DUETOS_GDB_BIND:DUETOS_GDB_PORT
+#          (127.0.0.1:1234; see DUETOS_GDB_BIND below).
 #   pty  — host pty whose name QEMU prints to stderr; GDB
 #          attaches via `target remote /dev/pts/N`. This is the
 #          software null-modem path — same UART code path the
@@ -345,11 +369,32 @@ echo "[run.sh] minidump sink=${MINIDUMP_FILE}" >&2
 # ephemeral port instead. Without this, the ctest boot-smoke
 # fails to even spawn qemu when the port is held — yielding a
 # blizzard of MISSING signatures despite the kernel being fine.
+#
+# DUETOS_GDB_BIND is the host address the tcp transport listens on.
+# Default 127.0.0.1: the in-kernel stub answers `m`/`M` packets
+# (read/write arbitrary kernel memory) for whoever connects, with no
+# authentication, so an all-interfaces listener hands the debug VM's
+# kernel to anyone on the developer's network. Any other IPv4 literal
+# is an explicit opt-in and draws a warning. Only dotted-quad IPv4 is
+# accepted: the value is spliced into QEMU's comma-separated chardev
+# spec, so a free-form string could inject chardev options.
 duetos_gdb_port_is_pinned=0
 if [[ -n "${DUETOS_GDB_PORT:-}" ]]; then
     duetos_gdb_port_is_pinned=1
 fi
 DUETOS_GDB_PORT="${DUETOS_GDB_PORT:-1234}"
+DUETOS_GDB_BIND="${DUETOS_GDB_BIND:-127.0.0.1}"
+if [[ "${DUETOS_GDB_TRANSPORT:-tcp}" == "tcp" ]]; then
+    if [[ ! "${DUETOS_GDB_BIND}" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] ||
+        ((10#${BASH_REMATCH[1]} > 255 || 10#${BASH_REMATCH[2]} > 255 ||
+          10#${BASH_REMATCH[3]} > 255 || 10#${BASH_REMATCH[4]} > 255)); then
+        echo "[run.sh] error: DUETOS_GDB_BIND=${DUETOS_GDB_BIND} is not an IPv4 address literal" >&2
+        exit 2
+    fi
+    if [[ "${DUETOS_GDB_BIND}" != 127.* ]]; then
+        echo "[run.sh] WARNING: GDB stub reachable on ${DUETOS_GDB_BIND}:${DUETOS_GDB_PORT} (unauthenticated kernel memory read/write)" >&2
+    fi
+fi
 if [[ "${DUETOS_GDB_TRANSPORT:-tcp}" == "tcp" ]] && command -v python3 > /dev/null 2>&1; then
     # Try to bind the requested port. If python3 can't grab it, the
     # port is in use (or otherwise unbindable). Pinned port: exit
@@ -360,12 +405,12 @@ if [[ "${DUETOS_GDB_TRANSPORT:-tcp}" == "tcp" ]] && command -v python3 > /dev/nu
     # `|| true` keeps a python non-zero exit (port unbindable) from
     # tripping `set -e`. The probe distinguishes the free / busy
     # cases by stdout content (`free`) not by exit code.
-    duetos_gdb_probe_rc=$(python3 - "${DUETOS_GDB_PORT}" 2>/dev/null <<'PY' || true
+    duetos_gdb_probe_rc=$(python3 - "${DUETOS_GDB_PORT}" "${DUETOS_GDB_BIND}" 2>/dev/null <<'PY' || true
 import socket, sys
 port = int(sys.argv[1])
 s = socket.socket()
 try:
-    s.bind(("", port))
+    s.bind((sys.argv[2], port))
     print("free")
 finally:
     s.close()
@@ -373,16 +418,20 @@ PY
 )
     if [[ "${duetos_gdb_probe_rc}" != "free" ]]; then
         if [[ ${duetos_gdb_port_is_pinned} -eq 1 ]]; then
-            echo "[run.sh] error: DUETOS_GDB_PORT=${DUETOS_GDB_PORT} is not bindable" >&2
+            echo "[run.sh] error: ${DUETOS_GDB_BIND}:${DUETOS_GDB_PORT} is not bindable (port in use, or the address is not on this host)" >&2
             exit 2
         fi
-        DUETOS_GDB_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("",0)); print(s.getsockname()[1]); s.close()')"
+        DUETOS_GDB_PORT="$(python3 -c 'import socket, sys; s=socket.socket(); s.bind((sys.argv[1], 0)); print(s.getsockname()[1]); s.close()' "${DUETOS_GDB_BIND}" 2>/dev/null || true)"
+        if [[ -z "${DUETOS_GDB_PORT}" ]]; then
+            echo "[run.sh] error: cannot bind any port on DUETOS_GDB_BIND=${DUETOS_GDB_BIND} (address not on this host?)" >&2
+            exit 2
+        fi
         echo "[run.sh] default GDB port busy — falling back to ${DUETOS_GDB_PORT}" >&2
     fi
 fi
 
 case "${DUETOS_GDB_TRANSPORT:-tcp}" in
-    tcp)   DUETOS_GDB_TRANSPORT_QEMU="tcp::${DUETOS_GDB_PORT},server=on,wait=off" ;;
+    tcp)   DUETOS_GDB_TRANSPORT_QEMU="tcp:${DUETOS_GDB_BIND}:${DUETOS_GDB_PORT},server=on,wait=off" ;;
     pty)   DUETOS_GDB_TRANSPORT_QEMU="pty" ;;
     stdio) DUETOS_GDB_TRANSPORT_QEMU="stdio" ;;
     *)
@@ -561,7 +610,7 @@ QEMU_ARGS=(
     -display  "${DISPLAY_MODE}"
     "${COM1_ARGS[@]}"
     # COM2 → GDB transport. Default is a TCP server on
-    # ${DUETOS_GDB_PORT} (1234) — the canonical attach path under
+    # ${DUETOS_GDB_BIND}:${DUETOS_GDB_PORT} (127.0.0.1:1234) — the canonical attach path under
     # QEMU. Set DUETOS_GDB_TRANSPORT=pty to instead create a
     # host-side pty (path printed in QEMU's stderr line `char
     # device redirected to /dev/pts/N`); GDB then attaches via
@@ -586,7 +635,13 @@ QEMU_ARGS=(
     # Always present (no-op for full boots that never call
     # TestExit); harmless on bare metal where port 0xf4 is unused.
     -device   "isa-debug-exit,iobase=0xf4,iosize=0x01"
-    -drive    "file=${NVME_IMAGE},if=none,id=nvme0,format=raw"
+    # cache=unsafe on every scratch disk (nvme0, sata0, vblk0): the images are
+    # regenerated per run, so QEMU may complete a guest Flush without waiting
+    # on the host disk. Under host load a host fsync stalled one NVMe Flush
+    # for 20-23 s (3/24 bringup runs, 2026-12-12), past the guest's command
+    # timeout. The guest still issues every Flush, so the driver path is
+    # exercised; data still reaches the image file for multi-boot smokes.
+    -drive    "file=${NVME_IMAGE},if=none,id=nvme0,format=raw,cache=unsafe"
     -device   "nvme,serial=cafebabe,drive=nvme0"
     # Separate AHCI controller with one SATA disk. The q35 machine
     # has a built-in AHCI at 0:1f.2 carrying the CD-ROM; adding a
@@ -594,7 +649,7 @@ QEMU_ARGS=(
     # gives us a clean test path with only a hard-disk device
     # (no ATAPI), which matches the v1 driver scope.
     -device   "ahci,id=ahci1"
-    -drive    "file=${SATA_IMAGE},if=none,id=sata0,format=raw"
+    -drive    "file=${SATA_IMAGE},if=none,id=sata0,format=raw,cache=unsafe"
     -device   "ide-hd,bus=ahci1.0,drive=sata0"
     # xHCI host controller. q35 doesn't ship with one by default,
     # so explicitly attach so the USB stack has something to bring
@@ -633,7 +688,7 @@ QEMU_ARGS=(
     # (the boot self-test spawns concurrent readers/writers against
     # vblk0). disable-legacy=on is mandatory — VirtioInit skips
     # transitional device IDs (0x1000-0x103f).
-    -drive    "file=${VBLK_IMAGE},if=none,id=vblk0,format=raw"
+    -drive    "file=${VBLK_IMAGE},if=none,id=vblk0,format=raw,cache=unsafe"
     -device   "virtio-blk-pci,drive=vblk0,disable-legacy=on"
     # Intel HDA controller + output codec so the audio backend's
     # BDL/stream/DMA byte path is exercised every smoke. audiodev

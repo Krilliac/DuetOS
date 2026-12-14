@@ -29,6 +29,7 @@
 
 #include "fs/fat32.h"
 
+#include "fs/fat32_geometry.h"
 #include "fs/fat32_internal.h"
 #include "fs/fat32_write_internal.h"
 #include "fs/object_generation.h"
@@ -189,7 +190,7 @@ void DecodeEntry(const u8* e, DirEntry& out)
     out.attributes = e[11];
     const u16 cl_lo = LeU16(e + 26);
     const u16 cl_hi = LeU16(e + 20);
-    out.first_cluster = (u32(cl_hi) << 16) | u32(cl_lo);
+    out.first_cluster = ((u32(cl_hi) << 16) | u32(cl_lo)) & kClusterNumberMask;
     out.size_bytes = LeU32(e + 28);
     out.mtime_time = LeU16(e + 22); // FAT write-time (WrtTime)
     out.mtime_date = LeU16(e + 24); // FAT write-date (WrtDate)
@@ -384,7 +385,13 @@ bool WalkDirChain(const Volume& v, u32 first_cluster, DirVisitor visit, void* ct
             if (!visit(decoded, ctx))
                 return true;
         }
-        cluster = ReadFatEntry(v, cluster);
+        u32 next = 0;
+        const FatLink link = ReadFatLink(v, cluster, &next);
+        if (link == FatLink::Error)
+            return false;
+        if (link == FatLink::End)
+            return true;
+        cluster = next;
     }
     return true;
 }
@@ -426,6 +433,11 @@ u32 Fat32ListDirByCluster(const Volume* v, u32 first_cluster, DirEntry* out, u32
         u32 n;
     };
     Ctx ctx{out, cap, 0};
+    // GAP: an I/O error mid-walk returns the entries read so far (the u32
+    // count API has no error channel) - revisit when callers need to tell a
+    // truncated listing from a complete one. No FAT32 mutator decides from
+    // this listing (rmdir's emptiness test and every name probe use
+    // WalkDirOnDisk, which fails on an I/O error).
     WalkDirChain(
         *v, first_cluster,
         [](const DirEntry& e, void* cx) -> bool

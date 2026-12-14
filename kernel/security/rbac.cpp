@@ -9,6 +9,7 @@
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
 #if !defined(DUETOS_HOST_TEST)
+#include "fs/page_cache_identity.h"
 #include "fs/ramfs.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
@@ -150,9 +151,17 @@ bool DefaultBackendWrite(const char* path, const u8* data, u32 len)
         (void)duetos::fs::RamVolMkdir("/system");
         (void)duetos::fs::RamVolMkdir("/system/secrets");
         (void)duetos::fs::RamVolCreate(path);
-        const i64 wrote = duetos::fs::RamVolWrite(path, 0, data, len);
-        if (wrote == static_cast<i64>(len))
-            (void)duetos::fs::RamVolTruncate(path, len);
+        // Keep any mapping of the file coherent: note by the node each
+        // operation reached (never by re-resolving the path).
+        u64 ram_node = 0;
+        const i64 wrote = duetos::fs::RamVolWrite(path, 0, data, len, &ram_node);
+        if (wrote > 0)
+            duetos::fs::PageCacheNoteBackingWrite(
+                duetos::fs::BackingIdentityOf(duetos::core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0), path, 0,
+                data, static_cast<u64>(wrote));
+        if (wrote == static_cast<i64>(len) && duetos::fs::RamVolTruncate(path, len, &ram_node))
+            duetos::fs::PageCacheNoteBackingTruncate(
+                duetos::fs::BackingIdentityOf(duetos::core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0), path, len);
     }
 #else
     (void)path;

@@ -24,6 +24,7 @@
 
 #include "security/login.h"
 
+#include "apps/notes.h"
 #include "arch/x86_64/rtc.h"
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
@@ -36,10 +37,13 @@
 #include "drivers/video/wallpaper.h"
 #include "drivers/video/widget.h"
 #include "log/klog.h"
+#include "net/cookies.h"
 #include "sched/sched.h"
 #include "security/auth.h"
+#include "security/guard_boot_policy.h"
 #include "time/tick.h"
 #include "util/datetime.h"
+#include "util/string.h"
 
 namespace duetos::core
 {
@@ -49,6 +53,11 @@ using duetos::drivers::video::ChromeTextMeasure;
 using duetos::drivers::video::ChromeTextRole;
 using duetos::drivers::video::ChromeTextRoleHeight;
 using duetos::drivers::video::ChromeTextWeight;
+using duetos::drivers::video::ConsoleActiveSession;
+using duetos::drivers::video::ConsoleClear;
+using duetos::drivers::video::ConsoleRedraw;
+using duetos::drivers::video::ConsoleSessionId;
+using duetos::drivers::video::ConsoleSetActiveSession;
 using duetos::drivers::video::ConsoleWrite;
 using duetos::drivers::video::ConsoleWriteChar;
 using duetos::drivers::video::ConsoleWriteln;
@@ -90,15 +99,64 @@ struct State
 
     // Lock-screen same-user-only policy. When `locked` is true the
     // gate is up because LoginLock fired (vs. LoginStart on a fresh
-    // boot or LoginReopen after a logout). `locked_user` holds the
+    // boot or LoginReopenGate after a logout). `locked_user` holds the
     // username that was active at lock time so the unlock path can
     // refuse credentials for any other account. Cleared on
-    // successful unlock and on LoginReopen.
+    // successful unlock and on LoginReopenGate.
     bool locked;
     char locked_user[kUsernameFieldMax];
+
+    // Forced password change at first login (A-S3). The account holds the
+    // first-boot one-time password, which AuthLogin refuses: once it
+    // verifies, `changing` is set, `old_password` keeps it, and the next
+    // submit of the password field is the NEW password.
+    bool changing;
+    char old_password[kPasswordFieldMax];
+    // The TTY banner printed the one-time password into the console grid;
+    // clear the grid (and the mux scrollback) once a session opens.
+    bool otp_on_console;
+    ConsoleSessionId otp_session; // console mux session that printed the OTP banner
+    // Input channels (kChannel*) that fed any key into the gate since it
+    // last came up. A session is tagged as a COM1 session only when every
+    // key came from COM1; mixed input is a local session (COM1 cannot then
+    // answer its guard prompts). Fed from the kbd-reader and the serial
+    // pump, both under the compositor lock.
+    u8 input_channels;
+
+    // Owner of the per-user desktop state (Notes document, undo ring and
+    // find query; the browser cookie jar): ONE session, the auth session
+    // slot at generation `desktop_generation`, whose account was
+    // `desktop_owner`. Every write to the slot (logout, a shell `su` /
+    // `login`, a role change, a forced session end) moves the generation,
+    // so ownership follows the session, not the account name alone.
+    // `desktop_bound` is false after boot, when that state (the cookie jar
+    // loaded from disk) has no known owner. Written only by
+    // BindDesktopToSession / LoginFeedKeyFromSerial, under the compositor
+    // lock.
+    char desktop_owner[kUsernameFieldMax];
+    u64 desktop_generation;
+    bool desktop_bound;
+    // Session generation when the gate last came up (LoginStart). With
+    // `locked`, it names the session the screen lock interrupted.
+    u64 gate_generation;
 };
 
+constexpr u8 kChannelKeyboard = 0x01u;
+constexpr u8 kChannelSerial = 0x02u;
+
 constinit State g_login = {};
+
+// g_login.active is read lock-free from other tasks (kbd-reader, serial
+// pump, guard prompt, pentest/fuzz runners): publish it atomically.
+bool LoginActiveLoad()
+{
+    return __atomic_load_n(&g_login.active, __ATOMIC_ACQUIRE);
+}
+
+void LoginActiveStore(bool v)
+{
+    __atomic_store_n(&g_login.active, v, __ATOMIC_RELEASE);
+}
 
 // Colours for the Pass B corner-card login screen.
 // T13+ will add corner-card palette constants here.
@@ -107,6 +165,99 @@ void ClearField(char* buf, u32* len)
 {
     buf[0] = '\0';
     *len = 0;
+}
+
+// Scrub a stack buffer that held the first-boot one-time password.
+void ScrubText(char* buf, u32 cap)
+{
+    volatile char* p = buf;
+    for (u32 i = 0; i < cap; ++i)
+    {
+        p[i] = '\0';
+    }
+}
+
+// Room for the 16-char one-time password plus NUL (see auth.cpp).
+constexpr u32 kFirstBootPwBuf = 24;
+
+// Minimum length of the password chosen at the forced first-login change.
+constexpr u32 kMinNewPasswordChars = 8;
+
+void EndChangeStage()
+{
+    ScrubText(g_login.old_password, sizeof(g_login.old_password));
+    g_login.changing = false;
+}
+
+enum class SubmitOutcome : u8
+{
+    Opened,          // session open
+    NeedNewPassword, // one-time password verified: collect a new one
+    NewPasswordWeak, // new password too short / same as the old one: ask again
+    Failed,          // wrong credentials, or the change was refused
+};
+
+// Shared by the TTY and GUI submit paths. Runs KDFs (task context).
+SubmitOutcome SubmitCredentialsOrChange()
+{
+    if (g_login.changing)
+    {
+        if (g_login.password_len < kMinNewPasswordChars || StrEqual(g_login.password, g_login.old_password))
+        {
+            ScrubText(g_login.password, sizeof(g_login.password));
+            g_login.password_len = 0;
+            return SubmitOutcome::NewPasswordWeak;
+        }
+        const bool ok = AuthChangePassword(g_login.username, g_login.old_password, g_login.password) &&
+                        AuthLogin(g_login.username, g_login.password);
+        EndChangeStage();
+        if (ok)
+        {
+            KLOG_INFO("login", "first-login password change completed");
+        }
+        return ok ? SubmitOutcome::Opened : SubmitOutcome::Failed;
+    }
+    if (AuthPasswordChangeRequired(g_login.username))
+    {
+        if (!AuthVerifyOneTimePassword(g_login.username, g_login.password))
+        {
+            return SubmitOutcome::Failed;
+        }
+        for (u32 i = 0; i < sizeof(g_login.old_password); ++i)
+        {
+            g_login.old_password[i] = g_login.password[i];
+        }
+        ScrubText(g_login.password, sizeof(g_login.password));
+        g_login.password_len = 0;
+        g_login.changing = true;
+        return SubmitOutcome::NeedNewPassword;
+    }
+    return AuthLogin(g_login.username, g_login.password) ? SubmitOutcome::Opened : SubmitOutcome::Failed;
+}
+
+// The session is open: drop the one-time password from the console grid
+// and scrollback the TTY banner wrote it into.
+// Clear the console session that printed the one-time password banner
+// (which may no longer be the active one), then restore the active session.
+void ScrubConsoleOtp()
+{
+    if (!g_login.otp_on_console)
+    {
+        return;
+    }
+    const ConsoleSessionId active = ConsoleActiveSession();
+    if (active == g_login.otp_session)
+    {
+        ConsoleClear();
+    }
+    else if (ConsoleSetActiveSession(g_login.otp_session))
+    {
+        ConsoleClear();
+        (void)ConsoleSetActiveSession(active);
+    }
+    // else: the banner's session no longer exists, and its output went with it.
+    ConsoleRedraw();
+    g_login.otp_on_console = false;
 }
 
 bool LockedSameUser(const char* submitted)
@@ -138,6 +289,68 @@ void CopyName(char* dst, const char* src, u32 cap)
         ++i;
     }
     dst[i] = '\0';
+}
+
+// Per-user desktop state (E-S7). The state belongs to one session (see
+// State::desktop_generation). It is dropped, and rebound to the current
+// session, at two points, both under the compositor lock:
+//   - HandDesktopTo, on every gate admission;
+//   - LoginDesktopFollowSession, on desktop use (Notes input, save and
+//     load; a browser navigation) when the session slot was written since
+//     the state was bound: a shell `su` / `login` in the desktop Terminal
+//     replaces the Local session without the gate.
+// Only one case keeps the state across the gate: it was raised by the
+// screen lock on the very session that owns it, and the same account
+// unlocks. A logout and a login, even by the same account, starts empty.
+// GAP: the browser's tabs, history, bookmarks (FAT root) and live page,
+// and the desktop clipboard, still pass to the next user; the cookie jar
+// file is one shared file, so clearing it also ends cookie persistence
+// across boots and across logout - revisit with per-user browser profiles
+// and a per-user cookie jar path in net/cookies.cpp. Saving the
+// cleared (empty) jar removes COOKIES.TXT and COOKIES.TMP without any
+// write or allocation; only a failed FAT delete (WARNed by cookies.cpp)
+// can leave the previous jar on disk.
+void ScrubDesktopState()
+{
+    duetos::net::CookieJarClear();
+    duetos::net::CookieJarSave();
+    duetos::apps::notes::NotesResetForLogout();
+}
+
+void BindDesktopToSession(u64 generation, const char* user)
+{
+    CopyName(g_login.desktop_owner, user, kUsernameFieldMax);
+    g_login.desktop_generation = generation;
+    g_login.desktop_bound = true;
+}
+
+// The gate admitted `user` and the session is open (generation moved by
+// that login). Caller holds the compositor lock (the kbd reader, the
+// serial pump and the sign-in click all take it around LoginFeedKey*).
+void HandDesktopTo(const char* user)
+{
+    const AuthSessionSnapshot session = AuthCurrentSession();
+    const bool unlocked_same_session = g_login.locked && g_login.desktop_bound &&
+                                       g_login.gate_generation == g_login.desktop_generation &&
+                                       StrEqual(g_login.desktop_owner, user);
+    if (!unlocked_same_session)
+    {
+        ScrubDesktopState();
+        KLOG_INFO("login", "desktop handed to a new session: cookie jar cleared, notes buffer empty");
+    }
+    BindDesktopToSession(session.generation, user);
+}
+
+// The gate's submit: credentials (or the forced change), then, once a
+// session is open, the desktop handover to the admitted account.
+SubmitOutcome SubmitAndHandOver()
+{
+    const SubmitOutcome outcome = SubmitCredentialsOrChange();
+    if (outcome == SubmitOutcome::Opened)
+    {
+        HandDesktopTo(g_login.username);
+    }
+    return outcome;
 }
 
 void FieldAppend(char* buf, u32* len, u32 cap, char c)
@@ -172,8 +385,26 @@ void TtyPrintBanner()
     ConsoleWriteln("================================");
     ConsoleWriteln("  DUETOS LOGIN");
     ConsoleWriteln("================================");
-    ConsoleWriteln("  DEFAULTS: admin / admin");
-    ConsoleWriteln("            guest / (empty)");
+    // No default credentials (A-S3). On first boot the local screen shows
+    // the admin one-time password until it is used or changed.
+    char otp[kFirstBootPwBuf];
+    if (AuthFirstBootAdminPassword(otp, sizeof(otp)))
+    {
+        ConsoleWrite("  FIRST BOOT: admin / ");
+        ConsoleWriteln(otp);
+        ConsoleWriteln("  (ONE-TIME; A NEW PASSWORD IS REQUIRED AT FIRST LOGIN)");
+        if (AuthFirstBootPasswordWeak())
+        {
+            ConsoleWriteln("  WARNING: DRAWN WITHOUT HARDWARE ENTROPY - TREAT AS WEAK");
+        }
+        g_login.otp_on_console = true;
+        g_login.otp_session = ConsoleActiveSession();
+    }
+    if (AuthPersistenceBlocked())
+    {
+        ConsoleWriteln("  AUTH STORE UNREADABLE; CHANGES WILL NOT BE SAVED (ADMIN: unlock --auth-store)");
+    }
+    ScrubText(otp, sizeof(otp));
     ConsoleWriteln("");
     ConsoleWrite("USERNAME: ");
 }
@@ -250,14 +481,24 @@ bool TtySubmit()
         KLOG_WARN("login", "tty unlock attempted for different user");
         return true;
     }
-    if (AuthLogin(g_login.username, g_login.password))
+    const SubmitOutcome outcome = SubmitAndHandOver();
+    if (outcome == SubmitOutcome::NeedNewPassword || outcome == SubmitOutcome::NewPasswordWeak)
     {
+        ConsoleWriteln(outcome == SubmitOutcome::NeedNewPassword
+                           ? "ONE-TIME PASSWORD ACCEPTED. CHOOSE A NEW PASSWORD."
+                           : "NEW PASSWORD MUST BE 8+ CHARACTERS AND DIFFER FROM THE ONE-TIME PASSWORD.");
+        ConsoleWrite("NEW PASSWORD: ");
+        return true;
+    }
+    if (outcome == SubmitOutcome::Opened)
+    {
+        ScrubConsoleOtp();
         ConsoleWrite("WELCOME, ");
         ConsoleWriteln(g_login.username);
         ConsoleWriteln("");
         ClearField(g_login.username, &g_login.username_len);
         ClearField(g_login.password, &g_login.password_len);
-        g_login.active = false;
+        LoginActiveStore(false);
         g_login.focus = Field::Username;
         g_login.locked = false;
         g_login.locked_user[0] = '\0';
@@ -566,8 +807,33 @@ void GuiRepaint()
     // rather than a username candidate. Revisit when RBAC v1 persistence
     // lands and we have a real role-per-user lookup.
     // Pass C: hint → Caption role (subdued informational).
-    ChromeTextDraw(ChromeTextRole::Caption, name_x, role_y, "default: admin / admin", kHintInk,
-                   ThemeCurrent().taskbar_bg);
+    // No default credentials (A-S3): on first boot, show the admin one-time
+    // password on the local screen until it is used or changed.
+    {
+        char otp[kFirstBootPwBuf];
+        char hint[56];
+        if (g_login.changing)
+        {
+            ChromeTextDraw(ChromeTextRole::Caption, name_x, role_y, "first login: type a NEW password (8+ chars)",
+                           kHintInk, ThemeCurrent().taskbar_bg);
+        }
+        else if (AuthFirstBootAdminPassword(otp, sizeof(otp)))
+        {
+            const char* prefix = "first boot: admin / ";
+            const char* suffix = AuthFirstBootPasswordWeak() ? " (WEAK RNG)" : "";
+            u32 o = 0;
+            for (u32 i = 0; prefix[i] != '\0' && o + 1 < sizeof(hint); ++i)
+                hint[o++] = prefix[i];
+            for (u32 i = 0; otp[i] != '\0' && o + 1 < sizeof(hint); ++i)
+                hint[o++] = otp[i];
+            for (u32 i = 0; suffix[i] != '\0' && o + 1 < sizeof(hint); ++i)
+                hint[o++] = suffix[i];
+            hint[o] = '\0';
+            ChromeTextDraw(ChromeTextRole::Caption, name_x, role_y, hint, kHintInk, ThemeCurrent().taskbar_bg);
+        }
+        ScrubText(otp, sizeof(otp));
+        ScrubText(hint, sizeof(hint));
+    }
 
     // 5. Password field — single-line accent-stroked rect with masked echo.
     //    Pass B Task 15.
@@ -680,11 +946,20 @@ bool GuiTrySubmit()
         GuiRepaint();
         return true;
     }
-    if (AuthLogin(g_login.username, g_login.password))
+    const SubmitOutcome outcome = SubmitAndHandOver();
+    if (outcome == SubmitOutcome::NeedNewPassword || outcome == SubmitOutcome::NewPasswordWeak)
+    {
+        g_login.focus = Field::Password;
+        g_login.status =
+            outcome == SubmitOutcome::NewPasswordWeak ? "NEW PASSWORD: 8+ CHARS, NOT THE ONE-TIME ONE" : nullptr;
+        GuiRepaint();
+        return true;
+    }
+    if (outcome == SubmitOutcome::Opened)
     {
         ClearField(g_login.username, &g_login.username_len);
         ClearField(g_login.password, &g_login.password_len);
-        g_login.active = false;
+        LoginActiveStore(false);
         g_login.focus = Field::Username;
         g_login.status = nullptr;
         g_login.locked = false;
@@ -770,12 +1045,18 @@ bool GuiFeedKey(u16 code)
 
 void LoginStart(LoginMode mode)
 {
-    g_login.active = true;
+    // The login gate is the first point where a person can type a
+    // credential: the boot self-test credential must be gone by now.
+    AuthEndBootSelfTestWindow();
+    EndChangeStage();
+    g_login.input_channels = 0u;
+    g_login.gate_generation = AuthCurrentSession().generation;
+    LoginActiveStore(true);
     g_login.mode = mode;
     g_login.focus = Field::Username;
     ClearField(g_login.username, &g_login.username_len);
     ClearField(g_login.password, &g_login.password_len);
-    g_login.status = nullptr;
+    g_login.status = AuthPersistenceBlocked() ? "AUTH STORE UNREADABLE: CHANGES NOT SAVED" : nullptr;
     g_login.attempts = 0;
     if (mode == LoginMode::Gui)
     {
@@ -791,7 +1072,50 @@ void LoginStart(LoginMode mode)
 
 bool LoginIsActive()
 {
-    return g_login.active;
+    return LoginActiveLoad();
+}
+
+bool LoginDesktopFollowSession()
+{
+    if (LoginActiveLoad())
+    {
+        // The gate is up: its admission (HandDesktopTo) decides.
+        return false;
+    }
+    const AuthSessionSnapshot session = AuthCurrentSession();
+    if (g_login.desktop_bound && session.generation == g_login.desktop_generation)
+    {
+        return false;
+    }
+    // Never bound: no gate admission since boot (the boot self-tests, or an
+    // autologin=1 boot, which skips the gate). Nothing was handed to anyone
+    // yet, so the first use binds without dropping. With the gate, which
+    // holds back all desktop input until it admits a session, the
+    // admission is the first binding and drops the jar loaded from disk.
+    const bool drop = g_login.desktop_bound;
+    if (drop)
+    {
+        ScrubDesktopState();
+    }
+    // The account name is read outside the snapshot; a write landing in
+    // between leaves the owner unnamed, which only means a later screen
+    // lock of this session cannot keep the state.
+    char user[kUsernameFieldMax] = {};
+    if (session.active)
+    {
+        const char* name = AuthCurrentUserName();
+        CopyName(user, (name != nullptr) ? name : "", kUsernameFieldMax);
+        if (AuthCurrentSession().generation != session.generation)
+        {
+            user[0] = '\0';
+        }
+    }
+    BindDesktopToSession(session.generation, user);
+    if (drop)
+    {
+        KLOG_INFO("login", "desktop session changed outside the gate: cookie jar cleared, notes buffer empty");
+    }
+    return drop;
 }
 
 LoginMode LoginCurrentMode()
@@ -799,12 +1123,11 @@ LoginMode LoginCurrentMode()
     return g_login.mode;
 }
 
-bool LoginFeedKey(u16 code)
+namespace
 {
-    if (!g_login.active)
-    {
-        return false;
-    }
+
+bool FeedKeyImpl(u16 code)
+{
     if (g_login.mode == LoginMode::Gui)
     {
         return GuiFeedKey(code);
@@ -835,9 +1158,47 @@ bool LoginFeedKey(u16 code)
     return true;
 }
 
+} // namespace
+
+bool LoginFeedKey(u16 code)
+{
+    if (!LoginActiveLoad())
+    {
+        return false;
+    }
+    g_login.input_channels |= kChannelKeyboard;
+    return FeedKeyImpl(code);
+}
+
+bool LoginFeedKeyFromSerial(u16 code)
+{
+    if (!LoginActiveLoad())
+    {
+        return false;
+    }
+    g_login.input_channels |= kChannelSerial;
+    const bool still_active = FeedKeyImpl(code);
+    if (!still_active && AuthIsAuthenticated() &&
+        duetos::security::LoginSessionOwnedBySerial((g_login.input_channels & kChannelKeyboard) != 0,
+                                                    (g_login.input_channels & kChannelSerial) != 0))
+    {
+        // This keystroke opened the session and every key of it (and of
+        // any earlier attempt since the gate came up) came from COM1.
+        const u64 admitted_generation = AuthCurrentSession().generation;
+        AuthMarkSessionSerialConsole();
+        // Re-marking the console writes the session slot; it is still the
+        // session just handed the desktop, so the binding moves with it.
+        if (g_login.desktop_bound && g_login.desktop_generation == admitted_generation)
+        {
+            g_login.desktop_generation = AuthCurrentSession().generation;
+        }
+    }
+    return still_active;
+}
+
 void LoginRepaint()
 {
-    if (!g_login.active)
+    if (!LoginActiveLoad())
     {
         return;
     }
@@ -851,7 +1212,7 @@ void LoginRepaint()
 
 bool LoginHitTestSignInButton(u32 cx, u32 cy)
 {
-    if (!g_login.active || g_login.mode != LoginMode::Gui)
+    if (!LoginActiveLoad() || g_login.mode != LoginMode::Gui)
     {
         return false;
     }
@@ -867,7 +1228,7 @@ bool LoginHitTestSignInButton(u32 cx, u32 cy)
 
 bool LoginHitTestUsernameField(u32 cx, u32 cy)
 {
-    if (!g_login.active || g_login.mode != LoginMode::Gui)
+    if (!LoginActiveLoad() || g_login.mode != LoginMode::Gui)
         return false;
     if (!duetos::drivers::video::FramebufferAvailable())
         return false;
@@ -879,7 +1240,7 @@ bool LoginHitTestUsernameField(u32 cx, u32 cy)
 
 bool LoginHitTestPasswordField(u32 cx, u32 cy)
 {
-    if (!g_login.active || g_login.mode != LoginMode::Gui)
+    if (!LoginActiveLoad() || g_login.mode != LoginMode::Gui)
         return false;
     if (!duetos::drivers::video::FramebufferAvailable())
         return false;
@@ -891,7 +1252,7 @@ bool LoginHitTestPasswordField(u32 cx, u32 cy)
 
 void LoginFocusUsername()
 {
-    if (!g_login.active || g_login.mode != LoginMode::Gui)
+    if (!LoginActiveLoad() || g_login.mode != LoginMode::Gui)
         return;
     if (g_login.focus == Field::Username)
         return; // already focused, no repaint
@@ -901,7 +1262,7 @@ void LoginFocusUsername()
 
 void LoginFocusPassword()
 {
-    if (!g_login.active || g_login.mode != LoginMode::Gui)
+    if (!LoginActiveLoad() || g_login.mode != LoginMode::Gui)
         return;
     if (g_login.focus == Field::Password)
         return;
@@ -909,10 +1270,12 @@ void LoginFocusPassword()
     GuiRepaint();
 }
 
-void LoginReopen()
+namespace
 {
-    AuthLogout();
-    const LoginMode mode = g_login.mode;
+
+// Clear the form and the lock policy, then raise the gate in `mode`.
+void ReopenGateIn(LoginMode mode)
+{
     ClearField(g_login.username, &g_login.username_len);
     ClearField(g_login.password, &g_login.password_len);
     g_login.status = nullptr;
@@ -925,27 +1288,104 @@ void LoginReopen()
     LoginStart(mode);
 }
 
+// The gate mode that matches what is on screen: the GUI gate on the
+// desktop (only it holds back desktop mouse input), the TTY banner on the
+// full-screen console.
+LoginMode GateModeForDisplay()
+{
+    return duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Desktop ? LoginMode::Gui
+                                                                                                    : LoginMode::Tty;
+}
+
+} // namespace
+
+void LoginReopenGate()
+{
+    // The display's mode, not the stored one (the zero value Tty after an
+    // autologin=1 boot): shell `logout` typed in a desktop terminal must
+    // raise the GUI gate, the one that holds back desktop mouse input.
+    ReopenGateIn(GateModeForDisplay());
+}
+
 bool LoginIsLocked()
 {
     return g_login.locked;
+}
+
+DesktopLogoutResult LoginDesktopLogout(LoginMode gate_mode)
+{
+    // One snapshot: the session the desktop is acting on. Desktop input is
+    // treated as a Local line, so it may end only a session opened at the
+    // local console: a COM1 or drsh session is not this console's to end
+    // (AuthSnapshotOwnedByLine, the shell `logout` rule). Refusals are an
+    // expected outcome the caller shows to the user, so they log at DEBUG
+    // only.
+    // GAP: input events carry no source, and the drsh desktop channel injects
+    // keys and mouse packets into the same queues, so a connected drsh desktop
+    // client counts as Local here — revisit when input events carry their source.
+    const AuthSessionSnapshot session = AuthCurrentSession();
+    if (!session.active)
+    {
+        // Nothing to end. No AuthLogout: it could only end a session another
+        // console opened after the check above.
+        ReopenGateIn(gate_mode);
+        return DesktopLogoutResult::NoSession;
+    }
+    if (!AuthSnapshotOwnedByLine(session, AuthChannel::Local))
+    {
+        KLOG_DEBUG_V("login", "desktop logout refused: session not opened at the local console", session.generation);
+        return DesktopLogoutResult::NotLocal;
+    }
+    // End it only if it is still the session checked above: a login on
+    // another console since the snapshot moved the generation and survives.
+    if (!AuthLogoutIfGeneration(session.generation, nullptr, 0))
+    {
+        KLOG_DEBUG_V("login", "desktop logout refused: session changed since the check", session.generation);
+        return DesktopLogoutResult::SessionChanged;
+    }
+    ReopenGateIn(gate_mode);
+    return DesktopLogoutResult::Ended;
 }
 
 void LoginSwitchUser()
 {
     if (!g_login.locked)
     {
-        // Caller assumed the gate is locked; if it isn't,
-        // LoginReopen still does the right thing (logs out +
-        // re-opens), but log the surprise so a misuse surfaces.
+        // Caller assumed the gate is locked; if it isn't, the desktop
+        // logout below still does the right thing (ends the local session
+        // + re-opens), but log the surprise so a misuse surfaces.
         KLOG_WARN("login", "LoginSwitchUser called outside of locked state");
     }
-    KLOG_INFO_S("login", "switch-user requested from locked gate", "previous", g_login.locked_user);
-    LoginReopen();
+    // DEBUG, not INFO: a held chord against a COM1 session repeats this per
+    // key press, and the outcome (session end INFO, or the status line) is
+    // the real record.
+    KLOG_DEBUG_S("login", "switch-user requested from locked gate", "previous", g_login.locked_user);
+    // The switch-user chord is local keyboard input on the gate, not the
+    // secure attention sequence: it follows the desktop logout rule. On a
+    // refusal the gate stays locked to the same user and says why. The gate
+    // re-opens in the mode of the gate the chord was pressed on: it is up,
+    // so the stored mode is the one on screen, and switching surfaces under
+    // the user's hands (a GUI panel on the TTY console or the reverse) would
+    // be wrong either way.
+    switch (LoginDesktopLogout(g_login.mode))
+    {
+    case DesktopLogoutResult::NotLocal:
+        g_login.status = "SWITCH USER REFUSED: SESSION WAS NOT OPENED AT THIS CONSOLE";
+        LoginRepaint();
+        break;
+    case DesktopLogoutResult::SessionChanged:
+        g_login.status = "SWITCH USER REFUSED: SESSION CHANGED";
+        LoginRepaint();
+        break;
+    case DesktopLogoutResult::Ended:
+    case DesktopLogoutResult::NoSession:
+        break;
+    }
 }
 
 void LoginLock()
 {
-    // Same as LoginReopen minus the AuthLogout — the session
+    // Like LoginReopenGate but WITHOUT ending anything — the session
     // stays valid under the hood, the gate just intercepts kbd
     // until credentials are re-entered. Capture the active user
     // so the unlock submit path can refuse credentials for any
@@ -953,8 +1393,10 @@ void LoginLock()
     // no session is active when LoginLock fires (programmer
     // error — locking an empty desktop), fall back to a regular
     // login gate without the same-user constraint so the box
-    // doesn't become unreachable.
-    const LoginMode mode = g_login.mode;
+    // doesn't become unreachable. The mode follows the display, not the
+    // stored mode: after an autologin=1 boot that is the zero value Tty, and
+    // a TTY gate on the desktop leaves the windows taking mouse clicks.
+    const LoginMode mode = GateModeForDisplay();
     const char* active = AuthCurrentUserName();
     if (active != nullptr && active[0] != '\0')
     {
@@ -1070,6 +1512,11 @@ void IdleLockTaskStart()
         return;
     }
     g_idle_task_started = true;
+    // Runs on every boot, including autologin=1 boots that never open the
+    // login gate (kernel_main starts it right after the kbd-reader and
+    // before the serial pump): close the boot self-test credential window
+    // here too.
+    AuthEndBootSelfTestWindow();
     // Stamp once so the first idle window starts now rather than
     // counting from 0. The task itself wakes once a second; the
     // watch is cheap enough to coexist with other 1Hz consumers.

@@ -9,6 +9,12 @@ issues a `screendump` via the monitor to capture the framebuffer.
 Converts the resulting PPM to PNG so a multimodal viewer can see
 it.
 
+The canonical ISO's default GRUB entry is login-gated, and while the
+login gate is up every serial byte feeds the username field, so
+`panic-test` would never reach the shell. The harness therefore boots a
+one-entry sidecar ISO with `boot=desktop autologin=1` (the same cmdline
+tools/qemu/run.sh's DUETOS_AUTOLOGIN=1 sidecar uses). Needs grub-mkrescue.
+
 Run from the repo root: python3 tools/test/capture-bsod.py
 """
 
@@ -28,6 +34,36 @@ REPO = Path(__file__).resolve().parents[2]
 PRESET = os.environ.get("DUETOS_PRESET", "x86_64-debug")
 BUILD = REPO / "build" / PRESET
 ISO = BUILD / "duetos.iso"
+KERNEL_ELF = BUILD / "kernel" / "duetos-kernel.elf"
+SIDECAR_STAGE = BUILD / "bsod-iso-stage"
+SIDECAR_ISO = BUILD / "duetos-bsod-autologin.iso"
+# The video-mode lines mirror boot/grub/grub.cfg: without them no
+# framebuffer tag reaches the kernel and there is no BSOD to capture.
+SIDECAR_GRUB_CFG = """if loadfont unicode ; then
+    insmod gfxterm
+    if [ "${feature_all_video_module}" = "y" ] ; then
+        insmod all_video
+    else
+        insmod vbe
+        insmod vga
+        insmod efi_gop
+        insmod efi_uga
+    fi
+    set gfxmode=1024x768x32
+    set gfxpayload=keep
+    terminal_output gfxterm
+fi
+set timeout=0
+set default=0
+menuentry "DuetOS - BSOD capture (autologin)" {
+    multiboot2 /boot/duetos-kernel.elf boot=desktop autologin=1
+    # GRUB 2.12 EFI heap headroom before boot; see boot/grub/grub.cfg.
+    set duetos_heap_pad="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; for duetos_heap_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do set duetos_heap_pad="${duetos_heap_pad}${duetos_heap_pad}"; done; unset duetos_heap_pad; unset duetos_heap_i
+    boot
+}
+"""
+
+
 def _find_ovmf() -> tuple[str, str]:
     candidates = [
         ("/usr/share/OVMF/OVMF_CODE.fd", "/usr/share/OVMF/OVMF_VARS.fd"),
@@ -61,7 +97,20 @@ def ensure_disks() -> None:
                 f.truncate(size)
 
 
-def qemu_args() -> list[str]:
+def build_autologin_iso() -> Path:
+    if shutil.which("grub-mkrescue") is None:
+        raise FileNotFoundError("grub-mkrescue not found (needed for the autologin sidecar ISO)")
+    if not KERNEL_ELF.exists():
+        raise FileNotFoundError(f"kernel ELF not found at {KERNEL_ELF}; build it first")
+    shutil.rmtree(SIDECAR_STAGE, ignore_errors=True)
+    (SIDECAR_STAGE / "boot" / "grub").mkdir(parents=True)
+    shutil.copy(KERNEL_ELF, SIDECAR_STAGE / "boot" / "duetos-kernel.elf")
+    (SIDECAR_STAGE / "boot" / "grub" / "grub.cfg").write_text(SIDECAR_GRUB_CFG, encoding="utf-8")
+    subprocess.run(["grub-mkrescue", "-o", str(SIDECAR_ISO), str(SIDECAR_STAGE)], check=True, capture_output=True)
+    return SIDECAR_ISO
+
+
+def qemu_args(boot_iso: Path) -> list[str]:
     return [
         "qemu-system-x86_64",
         "-no-reboot",
@@ -82,7 +131,7 @@ def qemu_args() -> list[str]:
         "-device", "usb-mouse,bus=xhci.0",
         "-netdev", "user,id=net0",
         "-device", "e1000e,netdev=net0,mac=52:54:00:12:34:56",
-        "-cdrom", str(ISO),
+        "-cdrom", str(boot_iso),
         "-boot", "d",
         "-vga", "virtio",
         "-display", "none",
@@ -158,6 +207,11 @@ def main() -> int:
         return 1
 
     ensure_disks()
+    try:
+        boot_iso = build_autologin_iso()
+    except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+        print(f"error: cannot build the autologin sidecar ISO: {exc}", file=sys.stderr)
+        return 1
     for p in (MON_SOCK, PPM_OUT, PNG_OUT, SERIAL_LOG):
         try:
             os.unlink(p)
@@ -166,7 +220,7 @@ def main() -> int:
 
     print("[harness] launching QEMU")
     qemu = subprocess.Popen(
-        qemu_args(),
+        qemu_args(boot_iso),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
