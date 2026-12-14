@@ -91,6 +91,8 @@ core::CapSet g_caps{};
 core::Process::LinuxFd g_fd3{};
 u32 g_fd_committed_size = 0;
 bool g_fd_committed = false;
+// fd 3's OFD status flags (open(2) access mode in the low two bits).
+u32 g_fd3_status_flags = 2; // O_RDWR
 } // namespace
 
 namespace duetos::sync
@@ -152,6 +154,11 @@ bool LinuxFdIoGuardEnter(const LinuxFdAcquired*, LinuxFdIoGuard*)
     return true;
 }
 void LinuxFdIoGuardExit(LinuxFdIoGuard*) {}
+bool LinuxFdIoGuardGetStatusFlags(const LinuxFdIoGuard*, u32* flags_out)
+{
+    *flags_out = g_fd3_status_flags;
+    return true;
+}
 bool LinuxFdRefreshRetainedRegular(const LinuxFdAcquired* acquired, const LinuxFdIoGuard*, Process::LinuxFd* out)
 {
     *out = acquired->snapshot;
@@ -472,6 +479,9 @@ namespace
 [[maybe_unused]] constexpr u64 kRenameExchange = 0x2;
 [[maybe_unused]] constexpr u64 kRenameWhiteout = 0x4;
 [[maybe_unused]] constexpr i64 kRenameEBUSY = -16;
+// ...and its open(2) access-mode constants (DoFtruncate).
+[[maybe_unused]] constexpr u32 kOAccmode = 0x3;
+[[maybe_unused]] constexpr u32 kORdonly = 0x0;
 
 // DoFtruncate's memfd hook: no fd in this test is a memfd.
 i64 TryFtruncateMemfd(core::Process*, u32, u64)
@@ -860,6 +870,7 @@ void TestDoFtruncate()
     g_fd3.vfs_volume = 1;
     g_fd3.first_cluster = 7;
     g_fd3.vfs_generation = 0;
+    g_fd3_status_flags = 2; // O_RDWR
     g_fd_committed = false;
     EXPECT_EQ(DoFtruncate(3, 1ull << 32), kEFBIG);
     EXPECT_EQ(DoFtruncate(3, ~0ull), kEINVAL);
@@ -872,6 +883,18 @@ void TestDoFtruncate()
     EXPECT_TRUE(g_fd_committed);
     EXPECT_EQ(g_fd_committed_size, 100u << 20);
     EXPECT_EQ(DoFtruncate(4, 0), kEBADF);
+
+    // A description opened O_RDONLY cannot truncate (Linux: EINVAL, no
+    // FMODE_WRITE); the file keeps its size. O_WRONLY can.
+    g_fd3_status_flags = 0; // O_RDONLY
+    g_fd_committed = false;
+    EXPECT_EQ(DoFtruncate(3, 5), kEINVAL);
+    EXPECT_EQ(g_duet[1]["/f"].size, 100ull << 20);
+    EXPECT_FALSE(g_fd_committed);
+    g_fd3_status_flags = 1; // O_WRONLY
+    EXPECT_EQ(DoFtruncate(3, 5), 0);
+    EXPECT_EQ(g_duet[1]["/f"].size, 5ull);
+    g_fd3_status_flags = 2;
 }
 } // namespace
 

@@ -195,16 +195,46 @@ rules are what file mmaps and the page cache depend on:
 Lock order: the page-cache mutex and `g_ram_lock` never nest. If they ever
 did, the only legal order would be the mutex, then the spinlock.
 
+Create, write and mode rules:
+
+- **Exclusive create.** `RamVolCreate` is idempotent (an existing file is
+  success). `RamVolCreateExclusive(path, &node)` is the `O_CREAT|O_EXCL` /
+  `CREATE_NEW` form: the existence check and the create are one hold of
+  `g_ram_lock`, so of two racing creators exactly one gets `Created` (with
+  the new node id, the identity a rollback must check before unlinking)
+  and the other `Exists`. `NotFound` covers a bad name or a missing /
+  non-directory parent. GAP: the Linux `open(O_CREAT|O_EXCL)` path
+  (`syscall_file.cpp`) and the Win32 `SYS_FILE_CREATE` RamVol arm
+  (`file_route.cpp`) still check, then call `RamVolCreate`, until they
+  switch to it.
+- **Failed writes roll back.** A write or grow that runs out of frames
+  part-way frees the frames it took, so the file keeps exactly its old
+  frames and quota charge (`RamEnsureFrames`). A `RamVolWrite` /
+  `RamVolAppend` that created its file and then failed removes it again:
+  a failed write never leaves an empty file behind. Host test:
+  `test_w3u_bd_fs_metadata`.
+- **Permission bits.** Every node stores `mode & 07777`: 0644 for a new
+  file, 0755 for a directory, 0777 for a symlink (`RamVolDefaultMode`).
+  `RamVolChmod` changes it (refused for a sealed node or a symlink);
+  `RamVolMode` reads it. The bits are stored only: access to RamVol is
+  gated by capabilities and namespaces, never by mode bits. Linux
+  `chmod` / `fchmod` / `fchmodat2` on RamVol store through it and publish
+  `IN_ATTRIB`. GAP: Linux `stat` still reports the fixed 0644 / 0755 for
+  RamVol until `LinuxStatCanonicalPath` / `LinuxFillStatFromSnapshot`
+  read `RamVolMode`.
+
 ## Threading & Locking Model
 
 - **ramfs**: stateless traversal over `.rodata`. Safe from IRQ.
   Snapshot writers (`Ramfs*Snapshot`) hold their respective source
   ring's lock during the format — heartbeat thread context, not
   trap context.
-- **tmpfs**: no internal synchronisation. All callers are expected
-  to be in task context with the shell's single-thread invariant
-  holding. SMP / multi-process tmpfs needs a spinlock per slot
-  table (or a single coarse one — contention is unlikely).
+- **tmpfs**: one irqsave leaf spinlock (`g_flat_lock`) guards the
+  slot table; see [Locking](#locking) above.
+- **RamVol**: one reentrant spinlock (`g_ram_lock`) covers every
+  public op; existence checks and the mutation they guard (exclusive
+  create, `RENAME_NOREPLACE` / `RENAME_EXCHANGE`, node-id I/O) are one
+  hold of it.
 
 ## Capability Surface
 

@@ -45,6 +45,10 @@ constexpr u64 kRenameExchange = 0x2;
 constexpr u64 kRenameWhiteout = 0x4;
 constexpr i64 kRenameEBUSY = -16; // EBUSY; syscall_internal.h has no shared constant
 
+// open(2) access mode (include/uapi/asm-generic/fcntl.h).
+constexpr u32 kOAccmode = 0x3;
+constexpr u32 kORdonly = 0x0;
+
 // Subsystem isolation gate. Every Linux-ABI FS-mutation handler in this
 // TU calls this first; on miss it records the denial and returns -EACCES.
 static inline bool RequireFsWrite(core::Process* p)
@@ -661,17 +665,219 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
 
 } // namespace
 
-// chmod / fchmod / chown / fchown / lchown: v0 has no permission
-// model and no uid/gid model, but mutating metadata requires write
-// capability and target existence matching other FS-mutation handlers.
+namespace
+{
+
+// *at() flag bits (include/uapi/linux/fcntl.h).
+constexpr u64 kAtSymlinkNofollow = 0x100;
+constexpr u64 kAtEmptyPath = 0x1000;
+// chown's "leave this id unchanged" value, (uid_t)-1.
+constexpr u32 kOwnerUnchanged = 0xFFFFFFFFu;
+// utimensat's special tv_nsec values (include/uapi/linux/stat.h).
+constexpr i64 kUtimeNow = (i64{1} << 30) - 1;
+constexpr i64 kUtimeOmit = (i64{1} << 30) - 2;
+// st_mode file-type bits.
+constexpr u32 kStatIfmt = 0170000;
+constexpr u32 kStatIflnk = 0120000;
+
+// st_mode of a 144-byte Linux struct stat (offset 24, little-endian), as
+// LinuxStatCanonicalPath / LinuxFillStatFromSnapshot fill it.
+u32 StatModeOf(const u8* st)
+{
+    return static_cast<u32>(st[24]) | (static_cast<u32>(st[25]) << 8) | (static_cast<u32>(st[26]) << 16) |
+           (static_cast<u32>(st[27]) << 24);
+}
+
+// chmod of a file whose backend stores no permission bits: stat reports a
+// fixed mode for it, so only a request for exactly that mode can succeed.
+// Any other request is EPERM, like Linux vfat without `quiet` -- never a
+// success that stat then contradicts.
+// GAP: only RamVol stores permission bits; FAT32 / DuetFS / ext4 / NTFS /
+// exFAT and the virtual / pipe / socket / memfd objects do not -- revisit
+// when a backend's on-disk format carries a mode.
+i64 ChmodUnstoredError(u32 reported_mode, u64 mode)
+{
+    const u32 want = static_cast<u32>(mode) & fs::kRamVolModePermMask;
+    return (want == (reported_mode & fs::kRamVolModePermMask)) ? 0 : kEPERM;
+}
+
+// chown: every file reports owner 0:0 (FillStatRaw) and no backend stores an
+// owner, so only "unchanged" ((uid_t)-1) or 0 can succeed; any other id is
+// EPERM (what Linux returns to a caller that may not give the file away).
+// GAP: no uid/gid model for Linux processes (authority is capabilities) --
+// revisit if one lands.
+i64 ChownRequestError(u64 uid, u64 gid)
+{
+    const u32 u = static_cast<u32>(uid);
+    const u32 g = static_cast<u32>(gid);
+    const bool uid_ok = (u == kOwnerUnchanged || u == 0);
+    const bool gid_ok = (g == kOwnerUnchanged || g == 0);
+    return (uid_ok && gid_ok) ? 0 : kEPERM;
+}
+
+// utimensat's times array: null ("now" for both), or two timespecs whose
+// tv_nsec is UTIME_NOW, UTIME_OMIT or in [0, 1e9) (Linux nsec_valid).
+i64 UtimensTimespecError(u64 user_times)
+{
+    if (user_times == 0)
+        return 0;
+    i64 ts[4] = {};
+    if (!mm::CopyFromUser(ts, reinterpret_cast<const void*>(user_times), sizeof(ts)))
+        return kEFAULT;
+    for (u32 i = 0; i < 2; ++i)
+    {
+        const i64 nsec = ts[i * 2 + 1];
+        if (nsec == kUtimeNow || nsec == kUtimeOmit)
+            continue;
+        if (nsec < 0 || nsec >= 1000000000)
+            return kEINVAL;
+    }
+    return 0;
+}
+
+// utimes / futimesat's times array: null, or two timevals whose tv_usec is
+// in [0, 1e6) (Linux do_futimesat). No UTIME_NOW / UTIME_OMIT here.
+i64 UtimesTimevalError(u64 user_times)
+{
+    if (user_times == 0)
+        return 0;
+    i64 tv[4] = {};
+    if (!mm::CopyFromUser(tv, reinterpret_cast<const void*>(user_times), sizeof(tv)))
+        return kEFAULT;
+    for (u32 i = 0; i < 2; ++i)
+    {
+        const i64 usec = tv[i * 2 + 1];
+        if (usec < 0 || usec >= 1000000)
+            return kEINVAL;
+    }
+    return 0;
+}
+
+// Store `mode` on the RamVol node `rv_abs` (the only backend that keeps
+// permission bits). EPERM for a sealed node, ENOENT if it went away.
+i64 RamVolChmodErrno(const char* rv_abs, u64 mode)
+{
+    if (::duetos::security::CanaryCheck(rv_abs, "chmod"))
+        return kEACCES;
+    if (::duetos::security::PersistenceCheck(rv_abs, "chmod"))
+        return kEACCES;
+    if (!fs::RamVolChmod(rv_abs, static_cast<u32>(mode)))
+        return fs::RamVolMode(rv_abs, nullptr) ? kEPERM : kENOENT;
+    PublishRamVolEvent(rv_abs, fs::FsWatchMask::kAttrib);
+    return 0;
+}
+
+// chmod by path, after the *at() flags are decoded. The target must exist
+// (stat), RamVol stores the bits, every other backend takes only its
+// reported mode.
+i64 ChmodCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, u64 mode, bool follow_final)
+{
+    if (!RequireFsWrite(p))
+        return kEACCES;
+    char canon[256];
+    const i64 prc = CopyAndCanonicalizeLinuxPathAt(p, dirfd, user_path, canon, follow_final);
+    if (prc < 0)
+        return prc;
+    u8 sbuf[144];
+    const i64 src = LinuxStatCanonicalPath(p, canon, follow_final, sbuf);
+    if (src < 0)
+        return src;
+    const u32 reported = StatModeOf(sbuf);
+    // fchmodat2(AT_SYMLINK_NOFOLLOW) on a symlink: Linux has no symlink modes.
+    if ((reported & kStatIfmt) == kStatIflnk)
+        return kEOPNOTSUPP;
+    bool denied = false;
+    char rv_abs[256];
+    if (ResolveRamVolForMutation(p, canon, rv_abs, &denied))
+        return denied ? kEACCES : RamVolChmodErrno(rv_abs, mode);
+    return ChmodUnstoredError(reported, mode);
+}
+
+// chown by path: the target must exist (stat); see ChownRequestError.
+i64 ChownCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, u64 uid, u64 gid, bool follow_final)
+{
+    if (!RequireFsWrite(p))
+        return kEACCES;
+    char canon[256];
+    const i64 prc = CopyAndCanonicalizeLinuxPathAt(p, dirfd, user_path, canon, follow_final);
+    if (prc < 0)
+        return prc;
+    u8 sbuf[144];
+    const i64 src = LinuxStatCanonicalPath(p, canon, follow_final, sbuf);
+    if (src < 0)
+        return src;
+    return ChownRequestError(uid, gid);
+}
+
+// utime / utimes / futimesat / utimensat by path, after the times array was
+// validated: the target must exist (stat).
+// GAP: Linux stat reports no timestamps (every st_*tim is 0), so a valid
+// request has nothing observable to update and succeeds -- revisit by
+// storing into the fs::file_times overlay (fs/file_times.h, today Win32
+// SetFileTime only) once Linux stat reads it.
+i64 TouchCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, bool follow_final)
+{
+    if (!RequireFsWrite(p))
+        return kEACCES;
+    char canon[256];
+    const i64 prc = CopyAndCanonicalizeLinuxPathAt(p, dirfd, user_path, canon, follow_final);
+    if (prc < 0)
+        return prc;
+    u8 sbuf[144];
+    return LinuxStatCanonicalPath(p, canon, follow_final, sbuf);
+}
+
+} // namespace
+
+// chmod / fchmod / chown / fchown / lchown: a request either takes effect
+// (RamVol stores permission bits) or fails; it never reports success for a
+// change stat would contradict. Mutating metadata needs kCapFsWrite and an
+// existing target, like every other FS-mutation handler here.
 i64 DoChmod(u64 user_path, u64 mode)
 {
-    return DoFchmodat(kAtFdCwd, user_path, mode, 0);
+    return ChmodCanonicalAt(core::CurrentProcess(), kAtFdCwd, user_path, mode, true);
 }
 
 i64 DoFchmod(u64 fd, u64 mode)
 {
-    (void)mode;
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr || fd >= 16)
+        return kEBADF;
+    // Spectre v1 nospec — see syscall_io.cpp DoWrite for rationale.
+    fd = util::MaskedIndex(fd, 16);
+    core::LinuxFdAcquired acquired{};
+    if (!core::LinuxFdAcquire(p, static_cast<u32>(fd), 0, &acquired))
+        return kEBADF;
+    i64 rc = 0;
+    const core::Process::LinuxFd& snap = acquired.snapshot;
+    u8 sbuf[144];
+    if (!RequireFsWrite(p))
+    {
+        rc = kEACCES;
+    }
+    else if (snap.state == 2 && snap.vfs_backing == core::Process::kLinuxFdBackingRamVol)
+    {
+        // GAP: addressed by the path the fd was opened with (RamVol fds carry
+        // no node handle), so a file renamed or replaced since is missed or
+        // hit in its place — revisit with RamVol fd node handles.
+        rc = fs::routing::IsKernelPrivateRamVolPath(snap.path) ? kEACCES : RamVolChmodErrno(snap.path, mode);
+    }
+    else
+    {
+        // Every other object reports a fixed mode (fstat); only that one.
+        rc = LinuxFillStatFromSnapshot(p, snap, sbuf) ? ChmodUnstoredError(StatModeOf(sbuf), mode) : kEBADF;
+    }
+    core::LinuxFdAcquiredRelease(&acquired);
+    return rc;
+}
+
+i64 DoChown(u64 user_path, u64 uid, u64 gid)
+{
+    return ChownCanonicalAt(core::CurrentProcess(), kAtFdCwd, user_path, uid, gid, true);
+}
+
+i64 DoFchown(u64 fd, u64 uid, u64 gid)
+{
     core::Process* p = core::CurrentProcess();
     if (p == nullptr || fd >= 16)
         return kEBADF;
@@ -681,40 +887,31 @@ i64 DoFchmod(u64 fd, u64 mode)
     if (!core::LinuxFdAcquire(p, static_cast<u32>(fd), 0, &acquired))
         return kEBADF;
     core::LinuxFdAcquiredRelease(&acquired);
-    return 0;
+    if (!RequireFsWrite(p))
+        return kEACCES;
+    return ChownRequestError(uid, gid);
 }
 
-i64 DoChown(u64 user_path, u64 uid, u64 gid)
-{
-    (void)uid;
-    (void)gid;
-    return DoChmod(user_path, 0);
-}
-
-i64 DoFchown(u64 fd, u64 uid, u64 gid)
-{
-    (void)uid;
-    (void)gid;
-    return DoFchmod(fd, 0);
-}
-
+// lchown: chown of the link itself (the final symlink is not followed).
 i64 DoLchown(u64 user_path, u64 uid, u64 gid)
 {
-    return DoChown(user_path, uid, gid);
+    return ChownCanonicalAt(core::CurrentProcess(), kAtFdCwd, user_path, uid, gid, false);
 }
 
+// utime(path, struct utimbuf*): whole seconds, nothing to range-check; an
+// unreadable buffer is EFAULT.
 i64 DoUtime(u64 user_path, u64 user_buf)
 {
-    (void)user_buf;
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return kEIO;
-    char canon[256];
-    const i64 rc = CopyAndCanonicalizeLinuxPath(p, user_path, canon, true);
-    if (rc < 0)
-        return rc;
-    u8 sbuf[144];
-    return LinuxStatCanonicalPath(p, canon, true, sbuf);
+    if (user_buf != 0)
+    {
+        i64 utimbuf[2] = {};
+        if (!mm::CopyFromUser(utimbuf, reinterpret_cast<const void*>(user_buf), sizeof(utimbuf)))
+            return kEFAULT;
+    }
+    return TouchCanonicalAt(p, kAtFdCwd, user_path, true);
 }
 
 // mknod(path, mode, dev): create a special file (FIFO, char,
@@ -852,6 +1049,16 @@ i64 DoFtruncate(u64 fd, u64 length)
     {
         core::LinuxFdAcquiredRelease(&acquired);
         return kEBADF;
+    }
+    // Linux: ftruncate needs a description opened for writing (FMODE_WRITE),
+    // else EINVAL. The access mode lives in the shared OFD status flags.
+    u32 status_flags = 0;
+    const bool have_flags = core::LinuxFdIoGuardGetStatusFlags(&guard, &status_flags);
+    if (!have_flags || (status_flags & kOAccmode) == kORdonly)
+    {
+        core::LinuxFdIoGuardExit(&guard);
+        core::LinuxFdAcquiredRelease(&acquired);
+        return have_flags ? kEINVAL : kEBADF;
     }
     core::LinuxFdRegularMetadataCommit identity_commit{};
     // OFD-authoritative backing state (a dup/fork sibling may have refreshed
@@ -1113,32 +1320,37 @@ i64 DoRenameat2(i64 olddirfd, u64 oldpath, i64 newdirfd, u64 newpath, u64 flags)
     return RenameCanonical(p, old_canon, new_canon, flags);
 }
 
+// fchownat(dirfd, path, uid, gid, flags). GAP: AT_EMPTY_PATH is accepted
+// but an empty path is not resolved to dirfd itself (path lookup gives
+// ENOENT) — revisit with AT_EMPTY_PATH in the shared path resolver.
 i64 DoFchownat(i64 dirfd, u64 user_path, u64 uid, u64 gid, u64 flags)
 {
-    (void)uid;
-    (void)gid;
-    return DoFchmodat(dirfd, user_path, 0, flags);
+    dirfd = static_cast<i64>(static_cast<i32>(dirfd));
+    if ((flags & ~(kAtSymlinkNofollow | kAtEmptyPath)) != 0)
+        return kEINVAL;
+    return ChownCanonicalAt(core::CurrentProcess(), dirfd, user_path, uid, gid, (flags & kAtSymlinkNofollow) == 0);
 }
 
+// futimesat(dirfd, path, struct timeval[2]): no flags.
 i64 DoFutimesat(i64 dirfd, u64 user_path, u64 user_times)
 {
-    return DoUtimensat(dirfd, user_path, user_times, 0);
-}
-
-i64 DoFchmodat(i64 dirfd, u64 user_path, u64 mode, u64 flags)
-{
-    (void)mode;
     dirfd = static_cast<i64>(static_cast<i32>(dirfd));
     core::Process* p = core::CurrentProcess();
-    if (!RequireFsWrite(p))
-        return kEACCES;
-    const bool follow_final = (flags & 0x100u) == 0;
-    char canon[256];
-    const i64 prc = CopyAndCanonicalizeLinuxPathAt(p, dirfd, user_path, canon, follow_final);
-    if (prc < 0)
-        return prc;
-    u8 sbuf[144];
-    return LinuxStatCanonicalPath(p, canon, follow_final, sbuf);
+    if (p == nullptr)
+        return kEIO;
+    if (const i64 trc = UtimesTimevalError(user_times); trc != 0)
+        return trc;
+    return TouchCanonicalAt(p, dirfd, user_path, true);
+}
+
+// fchmodat(dirfd, path, mode) takes no flags argument (Linux passes 0 to
+// do_fchmodat); the dispatcher hands over r10 regardless, which is whatever
+// the caller left there, so it is ignored. fchmodat2 carries real flags.
+i64 DoFchmodat(i64 dirfd, u64 user_path, u64 mode, u64 flags)
+{
+    (void)flags;
+    dirfd = static_cast<i64>(static_cast<i32>(dirfd));
+    return ChmodCanonicalAt(core::CurrentProcess(), dirfd, user_path, mode, true);
 }
 
 i64 DoFaccessat(i64 dirfd, u64 user_path, u64 mode, u64 flags)
@@ -1162,25 +1374,25 @@ i64 DoFaccessat2(i64 dirfd, u64 user_path, u64 mode, u64 flags)
     return DoFaccessat(dirfd, user_path, mode, flags);
 }
 
+// utimensat(dirfd, path, struct timespec[2], flags); path == NULL is
+// futimens(dirfd). Flags and times are validated as Linux does before
+// anything is looked up. GAP: AT_EMPTY_PATH with an empty path is not
+// resolved to dirfd (see DoFchownat).
 i64 DoUtimensat(i64 dirfd, u64 user_path, u64 user_times, u64 flags)
 {
-    (void)user_times;
     dirfd = static_cast<i64>(static_cast<i32>(dirfd));
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return kEIO;
+    if ((flags & ~(kAtSymlinkNofollow | kAtEmptyPath)) != 0)
+        return kEINVAL;
+    if (const i64 trc = UtimensTimespecError(user_times); trc != 0)
+        return trc;
     if (user_path != 0)
-    {
-        if (!RequireFsWrite(p))
-            return kEACCES;
-        const bool follow_final = (flags & 0x100u) == 0;
-        char canon[256];
-        const i64 prc = CopyAndCanonicalizeLinuxPathAt(p, dirfd, user_path, canon, follow_final);
-        if (prc < 0)
-            return prc;
-        u8 sbuf[144];
-        return LinuxStatCanonicalPath(p, canon, follow_final, sbuf);
-    }
+        return TouchCanonicalAt(p, dirfd, user_path, (flags & kAtSymlinkNofollow) == 0);
+    // futimens: Linux refuses AT_SYMLINK_NOFOLLOW without a path.
+    if ((flags & kAtSymlinkNofollow) != 0)
+        return kEINVAL;
     if (dirfd == kAtFdCwd)
         return kEFAULT;
     if (dirfd < 0 || dirfd >= 16)
@@ -1203,14 +1415,20 @@ i64 DoMknodat(i64 dirfd, u64 user_path, u64 mode, u64 dev)
     return DoMknod(user_path, mode, dev);
 }
 
+// utimes(path, struct timeval[2]).
 i64 DoUtimes(u64 user_path, u64 user_times)
 {
-    return DoUtimensat(kAtFdCwd, user_path, user_times, 0);
+    return DoFutimesat(kAtFdCwd, user_path, user_times);
 }
 
+// fchmodat2(dirfd, path, mode, flags): AT_SYMLINK_NOFOLLOW (a symlink is
+// EOPNOTSUPP) and AT_EMPTY_PATH (see DoFchownat's GAP); anything else EINVAL.
 i64 DoFchmodat2(i64 dirfd, u64 user_path, u64 mode, u64 flags)
 {
-    return DoFchmodat(dirfd, user_path, mode, flags);
+    dirfd = static_cast<i64>(static_cast<i32>(dirfd));
+    if ((flags & ~(kAtSymlinkNofollow | kAtEmptyPath)) != 0)
+        return kEINVAL;
+    return ChmodCanonicalAt(core::CurrentProcess(), dirfd, user_path, mode, (flags & kAtSymlinkNofollow) == 0);
 }
 
 } // namespace duetos::subsystems::linux::internal

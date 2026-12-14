@@ -256,6 +256,42 @@ bool RamVolMkdir(const char* path);
 /// the file already exists and is not a directory.
 bool RamVolCreate(const char* path);
 
+enum class RamVolCreateStatus : u8
+{
+    Created,  ///< a new empty regular file now holds the name
+    Exists,   ///< the name was taken (file, directory, symlink or the root); nothing changed
+    NotFound, ///< bad path or name, or a parent is missing or not a directory
+    NoMemory, ///< node allocation failed; nothing changed
+};
+
+/// Exclusive create (Linux O_CREAT|O_EXCL, Win32 CREATE_NEW): the
+/// existence check and the create are one hold of the volume lock, so of
+/// two racing callers exactly one gets Created and the other Exists; a
+/// file this call did not create is never adopted. `node_out` (optional):
+/// the new file's node id (RamVolNodeIdOf) on Created, else 0 -- the
+/// identity a rollback must check before unlinking.
+RamVolCreateStatus RamVolCreateExclusive(const char* path, u64* node_out);
+
+/// Permission bits (st_mode & 07777) every RamVol node stores.
+constexpr u32 kRamVolModePermMask = 07777;
+
+/// Permission bits a new node starts with: 0644 regular file, 0755
+/// directory, 0777 symlink (the values Linux stat reports for RamVol).
+constexpr u16 RamVolDefaultMode(bool is_dir, bool is_symlink)
+{
+    return is_symlink ? u16{0777} : (is_dir ? u16{0755} : u16{0644});
+}
+
+/// chmod: store `mode & kRamVolModePermMask` on the file or directory at
+/// `path`. False if missing, a symlink (Linux: symlink modes are fixed) or
+/// sealed (immutable). RamVol stores the bits only; access is gated by
+/// capabilities, never by mode bits.
+bool RamVolChmod(const char* path, u32 mode);
+
+/// The stored permission bits of the node at `path` (any kind). False if
+/// missing. `mode_out` may be null (existence probe).
+bool RamVolMode(const char* path, u32* mode_out);
+
 /// Positioned write; grows the file (allocating frames against the
 /// quota) as needed. Creates the file if absent. Returns bytes
 /// written, or -1 on bad path / sealed file / quota exhaustion.

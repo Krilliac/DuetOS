@@ -745,6 +745,7 @@ struct RamNode
     RamNode* id_next;     // next node in the same g_ram_id_index bucket
     u32 map_refs;         // page-cache mappings holding the id (RamVolNodeAcquire / Release)
     bool orphan;          // unlinked while mapped: out of the tree, data kept until the last release
+    u16 mode;             // permission bits (07777 mask); RamVolChmod / RamVolMode
 };
 
 constinit RamNode* g_ram_root = nullptr;
@@ -843,6 +844,7 @@ RamNode* RamAllocNode(RamKind kind, const char* name, u64 name_len, RamNode* par
     n->id = g_ram_next_node_id++; // every caller holds g_ram_lock
     n->map_refs = 0;
     n->orphan = false;
+    n->mode = RamVolDefaultMode(kind == RamKind::Dir, kind == RamKind::Symlink);
     n->id_next = RamIdBucket(n->id);
     RamIdBucket(n->id) = n;
     if (parent != nullptr)
@@ -912,9 +914,12 @@ RamNode* RamWalk(const char* path, bool want_parent, const char** leaf, u64* lea
 }
 
 // Ensure the file is backed by at least `need_frames` frames.
-// Charges the quota per newly-allocated frame; rolls back and
-// returns false if the quota would be exceeded or a frame alloc
-// fails (leaving the file unchanged).
+// Charges the quota per newly-allocated frame; returns false if the
+// quota would be exceeded or a frame alloc fails. On failure the file
+// keeps exactly the frames (and quota charge) it had before the call:
+// the frames this call added are freed again, so a failed write or
+// grow never leaves capacity charged to a file whose size did not move.
+// (The frame-pointer array may stay grown; it is heap, not quota.)
 bool RamEnsureFrames(RamNode* f, u32 need_frames)
 {
     if (need_frames <= f->frame_count)
@@ -954,12 +959,21 @@ bool RamEnsureFrames(RamNode* f, u32 need_frames)
         f->frames = na;
         f->frame_cap = new_cap;
     }
+    const u32 frames_before = f->frame_count;
     for (u32 k = f->frame_count; k < need_frames; ++k)
     {
         mm::PhysAddr p = mm::AllocateFrame().value_or(mm::kNullFrame);
         if (p == mm::kNullFrame)
         {
-            return false; // OOM; previously-added frames stay (still owned/usable)
+            // OOM: give back what this call took, so the file and the
+            // quota are exactly as before.
+            while (f->frame_count > frames_before)
+            {
+                --f->frame_count;
+                mm::FreeFrame(f->frames[f->frame_count]);
+                g_ram_used_bytes -= kRamFrameBytes;
+            }
+            return false;
         }
         auto* v = static_cast<u8*>(mm::PhysToVirt(p));
         for (u64 b = 0; b < kRamFrameBytes; ++b)
@@ -1008,8 +1022,13 @@ void RamUnlinkChild(RamNode* parent, RamNode* victim)
 }
 
 // Resolve-or-create a regular file at `path` (parent must exist).
-RamNode* RamFileForWrite(const char* path)
+// `created_out` (optional): true iff this call created the node.
+RamNode* RamFileForWrite(const char* path, bool* created_out = nullptr)
 {
+    if (created_out != nullptr)
+    {
+        *created_out = false;
+    }
     RamNode* existing = RamWalk(path, false, nullptr, nullptr);
     if (existing != nullptr)
     {
@@ -1022,7 +1041,12 @@ RamNode* RamFileForWrite(const char* path)
     {
         return nullptr;
     }
-    return RamAllocNode(RamKind::File, leaf, leaf_len, parent);
+    RamNode* created = RamAllocNode(RamKind::File, leaf, leaf_len, parent);
+    if (created_out != nullptr)
+    {
+        *created_out = (created != nullptr);
+    }
+    return created;
 }
 
 // The node with id `id` (g_ram_lock held), orphans included; nullptr once
@@ -1078,6 +1102,19 @@ void RamDropNodeLocked(RamNode* n)
     {
         n->orphan = true;
         return;
+    }
+    RamDestroyNodeLocked(n);
+}
+
+// Undo a create (g_ram_lock held): a file this lock hold created and then
+// failed to write leaves the namespace again, so a failed RamVolWrite /
+// RamVolAppend never leaves an empty file behind. Nothing can have mapped
+// it (it never existed outside this hold), so it is freed outright.
+void RamUndoCreateLocked(RamNode* n)
+{
+    if (n->parent != nullptr)
+    {
+        RamUnlinkChild(n->parent, n);
     }
     RamDestroyNodeLocked(n);
 }
@@ -1256,15 +1293,80 @@ bool RamVolCreate(const char* path)
     return RamFileForWrite(path) != nullptr;
 }
 
+RamVolCreateStatus RamVolCreateExclusive(const char* path, u64* node_out)
+{
+    if (node_out != nullptr)
+    {
+        *node_out = 0;
+    }
+    sync::SpinLockRecursiveGuard g(g_ram_lock);
+    // The existence check and the create are this one lock hold: of two
+    // racing exclusive creates exactly one sees the name free.
+    if (RamWalk(path, false, nullptr, nullptr) != nullptr)
+    {
+        return RamVolCreateStatus::Exists; // any kind, including the root
+    }
+    const char* leaf = nullptr;
+    u64 leaf_len = 0;
+    RamNode* parent = RamWalk(path, true, &leaf, &leaf_len);
+    if (parent == nullptr)
+    {
+        return RamVolCreateStatus::NotFound;
+    }
+    RamNode* f = RamAllocNode(RamKind::File, leaf, leaf_len, parent);
+    if (f == nullptr)
+    {
+        return RamVolCreateStatus::NoMemory;
+    }
+    if (node_out != nullptr)
+    {
+        *node_out = f->id;
+    }
+    return RamVolCreateStatus::Created;
+}
+
+bool RamVolChmod(const char* path, u32 mode)
+{
+    sync::SpinLockRecursiveGuard g(g_ram_lock);
+    RamNode* n = RamWalk(path, false, nullptr, nullptr);
+    if (n == nullptr || n->kind == RamKind::Symlink || n->sealed)
+    {
+        return false;
+    }
+    n->mode = static_cast<u16>(mode & kRamVolModePermMask);
+    return true;
+}
+
+bool RamVolMode(const char* path, u32* mode_out)
+{
+    sync::SpinLockRecursiveGuard g(g_ram_lock);
+    const RamNode* n = RamWalk(path, false, nullptr, nullptr);
+    if (n == nullptr)
+    {
+        return false;
+    }
+    if (mode_out != nullptr)
+    {
+        *mode_out = n->mode;
+    }
+    return true;
+}
+
 i64 RamVolWrite(const char* path, u64 offset, const void* buf, u64 len, u64* node_out)
 {
     sync::SpinLockRecursiveGuard g(g_ram_lock);
-    RamNode* f = RamFileForWrite(path);
+    bool created = false;
+    RamNode* f = RamFileForWrite(path, &created);
     if (f == nullptr)
     {
         return -1;
     }
     const i64 wrote = RamWriteFileLocked(f, offset, buf, len);
+    if (wrote < 0 && created)
+    {
+        RamUndoCreateLocked(f);
+        return wrote;
+    }
     if (node_out != nullptr && wrote >= 0)
     {
         *node_out = f->id;
@@ -1351,12 +1453,18 @@ i64 RamVolReadNode(const char* path_hint, u64 node_id, u64 offset, void* buf, u6
 i64 RamVolAppend(const char* path, const void* buf, u64 len)
 {
     sync::SpinLockRecursiveGuard g(g_ram_lock);
-    RamNode* f = RamFileForWrite(path);
+    bool created = false;
+    RamNode* f = RamFileForWrite(path, &created);
     if (f == nullptr)
     {
         return -1;
     }
-    return RamVolWrite(path, f->size, buf, len);
+    const i64 wrote = RamWriteFileLocked(f, f->size, buf, len);
+    if (wrote < 0 && created)
+    {
+        RamUndoCreateLocked(f);
+    }
+    return wrote;
 }
 
 i64 RamVolRead(const char* path, u64 offset, void* buf, u64 len)
@@ -1892,6 +2000,28 @@ void RamVolSelfTest()
         used_after_orphan != used_before_orphan)
     {
         return fail("orphan not freed at last release");
+    }
+
+    // Exclusive create: a free name is Created with its node id, a taken
+    // one is Exists (left untouched), a missing parent NotFound.
+    u64 excl_id = 0;
+    if (RamVolCreateExclusive("/run/selftest/x", &excl_id) != RamVolCreateStatus::Created || excl_id == 0 ||
+        RamVolNodeIdOf("/run/selftest/x") != excl_id ||
+        RamVolCreateExclusive("/run/selftest/x", nullptr) != RamVolCreateStatus::Exists ||
+        RamVolCreateExclusive("/run/selftest", nullptr) != RamVolCreateStatus::Exists ||
+        RamVolCreateExclusive("/run/selftest-none/x", nullptr) != RamVolCreateStatus::NotFound)
+    {
+        return fail("exclusive create");
+    }
+
+    // chmod stores the permission bits (the file-type bits are dropped);
+    // a sealed file refuses.
+    u32 mode_back = 0;
+    if (!RamVolMode("/run/selftest/x", &mode_back) || mode_back != 0644 || !RamVolChmod("/run/selftest/x", 0100755) ||
+        !RamVolMode("/run/selftest/x", &mode_back) || mode_back != 0755 || RamVolChmod("/run/selftest/a", 0600) ||
+        !RamVolUnlink("/run/selftest/x"))
+    {
+        return fail("chmod");
     }
 
     // An unsealed sibling still unlinks; rmdir needs it empty.
