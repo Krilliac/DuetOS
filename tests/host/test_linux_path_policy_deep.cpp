@@ -16,6 +16,12 @@
 //     open / stat and the native SYS_FILE_READLINK all require.
 //   - B-S28: chdir stored any non-empty string, so chdir("/nonexistent")
 //     succeeded and a relative argument was stored relative.
+//   - fu-readlink (owner decision 2026-12-13): the B-S26 gate refused every
+//     real path, so a capless readlink of a regular file, /dev/null or a
+//     /proc pseudo file was -EACCES and glibc realpath failed; and with the
+//     cap, a VFS root that maps /dev onto a RamVol called /dev/null -ENOENT.
+//     A non-link is now -EINVAL whatever the caps; -EACCES stays for a
+//     symlink the caller may not read.
 //
 // The filesystem (a RamVol-shaped table), the cap set, the CWD and the fd
 // table are fakes; OpenCanonicalPath and DoOpenat only record what they get.
@@ -38,6 +44,7 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <string_view>
 
 namespace
 {
@@ -70,10 +77,30 @@ bool g_opened_follow = false;
 u32 g_open_calls = 0;   // OpenCanonicalPath calls
 u32 g_plain_openat = 0; // DoOpenat calls (openat2 with resolve == 0)
 
+// Probe counters: a caller without kCapFsRead must not reach any of these
+// from LinuxResolveReadlink (each could tell an existing path from a missing one,
+// or read a link's target).
+u32 g_ramvol_stat_calls = 0;     // fs::RamVolStat
+u32 g_stat_probe_calls = 0;      // LinuxStatCanonicalPath
+u32 g_duetfs_readlink_calls = 0; // fs::duetfs::duetfs_readlink
+
+// The fake DuetFS mount's node ids and its one symlink's target.
+constexpr u32 kDuetLinkId = 7;
+constexpr u32 kDuetFileId = 8;
+constexpr u32 kDuetDirId = 9;
+constexpr std::string_view kDuetLinkTarget = "/etc/passwd";
+
 const Node* Find(const std::string& path)
 {
     const auto it = g_fs.find(path);
     return it == g_fs.end() ? nullptr : &it->second;
+}
+
+// True when `path` is `prefix` or lies under it.
+bool HasPrefix(const char* path, const char* prefix)
+{
+    const std::size_t n = std::strlen(prefix);
+    return std::strncmp(path, prefix, n) == 0 && (path[n] == '\0' || path[n] == '/');
 }
 
 void ResetFs()
@@ -90,6 +117,10 @@ void ResetFs()
     g_fs["/d/rel"] = {Kind::Link, "sub"};           // relative, stays in /d
     g_fs["/d/up"] = {Kind::Link, ".."};             // the base's parent
     g_fs["/d/sub/back"] = {Kind::Link, "../f"};     // physical ".." -> /d/f
+    g_fs["/ext"] = {Kind::Dir, ""};                 // the ext4 mount (stat probe arm)
+    g_fs["/ext/f"] = {Kind::File, ""};
+    g_fs["/rom"] = {Kind::Dir, ""}; // no backend target (stat probe arm)
+    g_fs["/rom/f"] = {Kind::File, ""};
 }
 } // namespace
 
@@ -165,17 +196,55 @@ UserStringCopyResult CopyUserCString(char* kernel_dst, u64 dst_cap, const void* 
 
 namespace duetos::fs
 {
-// Every absolute path maps onto the one fake RamVol, as the trusted root does.
+// Absolute paths map onto the one fake RamVol, as the trusted root does,
+// except three test prefixes that reach the other LinuxResolveReadlink arms:
+//   /duet/... -> a DuetFS mount (VfsResolveForProcess below gives the node)
+//   /ext/...  -> an ext4 mount (not read by the resolver; stat probe arm)
+//   /rom/...  -> no backend target at all (the map misses; stat probe arm)
 bool VfsMapPathForProcess(const core::Process*, const char* path, u64, VfsBackendTarget* out)
 {
     *out = VfsBackendTarget{};
-    out->backend = VfsBackend::RamVol;
+    if (HasPrefix(path, "/rom"))
+        return false;
+    if (HasPrefix(path, "/duet"))
+        out->backend = VfsBackend::DuetFs;
+    else if (HasPrefix(path, "/ext"))
+        out->backend = VfsBackend::Ext4;
+    else
+        out->backend = VfsBackend::RamVol;
     std::strncpy(out->backend_path, path, sizeof(out->backend_path) - 1);
     return true;
 }
-VfsNode VfsResolveForProcess(const core::Process*, const char*, u64)
+// The DuetFS mount: a symlink, a file and a directory; anything else misses.
+VfsNode VfsResolveForProcess(const core::Process*, const char* path, u64)
 {
-    return VfsNode{};
+    VfsNode n{};
+    const std::string s = path;
+    u32 kind = 0;
+    u32 id = 0;
+    if (s == "/duet/link")
+    {
+        kind = duetfs::kKindSymlink;
+        id = kDuetLinkId;
+    }
+    else if (s == "/duet/file")
+    {
+        kind = duetfs::kKindFile;
+        id = kDuetFileId;
+    }
+    else if (s == "/duet" || s == "/duet/dir")
+    {
+        kind = duetfs::kKindDir;
+        id = kDuetDirId;
+    }
+    else
+    {
+        return n; // backend Invalid: the lookup missed
+    }
+    n.backend = VfsBackend::DuetFs;
+    n.duetfs_node_id = id;
+    n.duetfs_kind = kind;
+    return n;
 }
 bool RamVolIsSymlink(const char* path)
 {
@@ -194,6 +263,7 @@ i64 RamVolReadlink(const char* path, char* out, u64 out_cap)
 }
 bool RamVolStat(const char* path, u64* size_out, bool* is_dir_out, bool* sealed_out)
 {
+    ++g_ramvol_stat_calls;
     const Node* n = Find(path);
     if (n == nullptr)
         return false;
@@ -210,9 +280,18 @@ Device DeviceForMountHandle(u32)
 {
     return Device{nullptr, 0, 1, nullptr, nullptr};
 }
-extern "C" u32 duetfs_readlink(const Device*, u32, void*, usize, usize*)
+// Reads the one DuetFS symlink; the file and the directory are not links.
+extern "C" u32 duetfs_readlink(const Device*, u32 node_id, void* dst, usize dst_max, usize* copied)
 {
-    return kStatusNotFound;
+    ++g_duetfs_readlink_calls;
+    if (node_id == kDuetFileId || node_id == kDuetDirId)
+        return kStatusNotASymlink;
+    if (node_id != kDuetLinkId)
+        return kStatusNotFound;
+    const usize len = (kDuetLinkTarget.size() < dst_max) ? kDuetLinkTarget.size() : dst_max;
+    std::memcpy(dst, kDuetLinkTarget.data(), len);
+    *copied = len;
+    return kStatusOk;
 }
 } // namespace duetos::fs::duetfs
 
@@ -274,6 +353,25 @@ struct StrBuilder
 #include "lpp_match_proc_fd_index.inc"
 #include "lpp_require_fs_read.inc"
 
+// Hand copies of syscall_file.cpp's anonymous-namespace kDev* / kProc*
+// subkinds (the "Virtual /dev/* subkinds" and "Virtual /proc/* subkinds"
+// blocks at the top of that file); keep them in step if either list changes.
+constexpr u8 kDevNull = 1;
+constexpr u8 kDevZero = 2;
+constexpr u8 kDevUrandom = 3;
+constexpr u8 kDevRandom = 4;
+constexpr u8 kDevTty = 5;
+constexpr u8 kProcCpuinfo = 1;
+constexpr u8 kProcMeminfo = 2;
+constexpr u8 kProcUptime = 3;
+constexpr u8 kProcSelfCmdline = 4;
+constexpr u8 kProcSelfStatus = 5;
+constexpr u8 kProcSelfStat = 6;
+constexpr u8 kProcSelfMaps = 7;
+#include "lpp_match_virtual_dev.inc"
+#include "lpp_match_virtual_proc_file.inc"
+#include "lpp_match_virtual_dir.inc"
+
 // The open body: records what openat2 decided to open.
 [[maybe_unused]] i64 OpenCanonicalPath(core::Process*, const char* canon, u64 flags, bool follow_final)
 {
@@ -306,6 +404,7 @@ i64 CopyAndCanonicalizeLinuxPath(core::Process*, u64 user_path, char (&out)[256]
 // LinuxStatCanonicalPath's real-path arm: kCapFsRead, then the fake RamVol.
 i64 LinuxStatCanonicalPath(core::Process*, const char* canon, bool, u8* out_stat_144)
 {
+    ++g_stat_probe_calls;
     if (!g_fs_read)
     {
         ++g_denials;
@@ -374,6 +473,9 @@ void Reset()
     g_opened_follow = false;
     g_open_calls = 0;
     g_plain_openat = 0;
+    g_ramvol_stat_calls = 0;
+    g_stat_probe_calls = 0;
+    g_duetfs_readlink_calls = 0;
 }
 
 u64 Addr(const void* p)
@@ -510,6 +612,88 @@ void TestReadlinkNeedsFsRead()
     EXPECT_STREQ(out, "sub");
 }
 
+// fu-readlink: a path that is not a symlink is -EINVAL whatever the caller's
+// caps (glibc realpath probes every component with readlink). Without
+// kCapFsRead the answer never depends on whether a non-link exists: a missing
+// RamVol path is -EINVAL too, and RamVolStat is never called.
+void TestReadlinkNonLinkIsEinval()
+{
+    char out[64];
+    Reset();
+    g_fs_read = false;
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/d/f", out, sizeof(out)), kEINVAL); // regular file
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/d", out, sizeof(out)), kEINVAL);   // directory
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/dev/null", out, sizeof(out)), kEINVAL);
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/proc/cpuinfo", out, sizeof(out)), kEINVAL);
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/proc/self/status", out, sizeof(out)), kEINVAL);
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/proc/66", out, sizeof(out)), kEINVAL); // own pid dir
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/d/none", out, sizeof(out)), kEINVAL);  // no oracle
+    EXPECT_EQ(g_denials, 0ull); // asking whether a path is a link is no denial
+    EXPECT_EQ(g_ramvol_stat_calls, 0u);
+    // A symlink the caller may not read stays -EACCES, and is counted.
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/d/rel", out, sizeof(out)), kEACCES);
+    EXPECT_EQ(g_denials, 1ull);
+
+    // With the cap: the fake root maps these paths onto a RamVol, the shape of
+    // a pivoted root that has no /dev or /proc. Virtual nodes stay -EINVAL;
+    // a missing real path is -ENOENT for a caller that could stat it.
+    Reset();
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/dev/null", out, sizeof(out)), kEINVAL);
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/proc/self/status", out, sizeof(out)), kEINVAL);
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/dev", out, sizeof(out)), kEINVAL);
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/d/none", out, sizeof(out)), kENOENT);
+    EXPECT_EQ(g_ramvol_stat_calls, 1u);
+    EXPECT_EQ(g_denials, 0ull);
+
+    // The kernel-private RamVol path is a wall, not a cap gate: -EACCES for
+    // every caller, uncounted, before any probe (it tells nothing either way).
+    Reset();
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/run/guard-allowed", out, sizeof(out)), kEACCES);
+    g_fs_read = false;
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/run//GUARD-ALLOWED", out, sizeof(out)), kEACCES);
+    EXPECT_EQ(g_denials, 0ull);
+    EXPECT_EQ(g_ramvol_stat_calls, 0u);
+}
+
+// fu-readlink: the DuetFS arm (the root-boot backend) and the stat-probe arm
+// (any other backend, or a path with no backend target) apply the same rule.
+// Without kCapFsRead: a DuetFS symlink is a counted -EACCES and its target is
+// never read; every other path, existing or not, is -EINVAL, and neither
+// duetfs_readlink nor the stat probe runs.
+void TestReadlinkBackendArms()
+{
+    char out[64];
+    Reset();
+    g_fs_read = false;
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/duet/link", out, sizeof(out)), kEACCES);
+    EXPECT_EQ(g_denials, 1ull);
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/duet/file", out, sizeof(out)), kEINVAL);
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/duet/dir", out, sizeof(out)), kEINVAL);
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/duet/none", out, sizeof(out)), kEINVAL); // no oracle
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/ext/f", out, sizeof(out)), kEINVAL);
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/ext/none", out, sizeof(out)), kEINVAL); // no oracle
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/rom/f", out, sizeof(out)), kEINVAL);
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/rom/none", out, sizeof(out)), kEINVAL); // no oracle
+    EXPECT_EQ(g_denials, 1ull);
+    EXPECT_EQ(g_duetfs_readlink_calls, 0u);
+    EXPECT_EQ(g_stat_probe_calls, 0u);
+
+    // With the cap: the DuetFS target is read; a non-link is -EINVAL and a
+    // missing path -ENOENT on every arm.
+    Reset();
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/duet/link", out, sizeof(out)), static_cast<i64>(kDuetLinkTarget.size()));
+    EXPECT_STREQ(out, "/etc/passwd");
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/duet/file", out, sizeof(out)), kEINVAL);
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/duet/none", out, sizeof(out)), kENOENT);
+    EXPECT_EQ(g_duetfs_readlink_calls, 2u); // the missing node never reaches it
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/ext/f", out, sizeof(out)), kEINVAL);
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/ext/none", out, sizeof(out)), kENOENT);
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/rom/f", out, sizeof(out)), kEINVAL);
+    EXPECT_EQ(LinuxResolveReadlink(&g_proc, "/rom/none", out, sizeof(out)), kENOENT);
+    EXPECT_EQ(g_stat_probe_calls, 4u);
+    EXPECT_EQ(g_denials, 0ull);
+}
+
 // B-S28: chdir resolves, requires an existing directory, stores it canonical.
 void TestChdirValidates()
 {
@@ -544,6 +728,8 @@ int main()
     TestOpenat2InRoot();
     TestOpenat2SymlinkPolicy();
     TestReadlinkNeedsFsRead();
+    TestReadlinkNonLinkIsEinval();
+    TestReadlinkBackendArms();
     TestChdirValidates();
     return duetos_host_test::finish_main("linux_path_policy_deep");
 }

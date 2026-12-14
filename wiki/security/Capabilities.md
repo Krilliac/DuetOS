@@ -145,8 +145,21 @@ syscalls stay **dynamic** rows in `abi/native_syscalls.json` (no
   of a real filesystem symlink needs `kCapFsRead`, as `open`, `stat` and
   native `SYS_FILE_READLINK` do; the process's own virtual links
   (`/proc/self`, `/proc/self/exe`, `/proc/self/fd/N`, `/dev/std*`) stay
-  readable. `chdir` stats its target through the same gate, so it is not
-  an existence oracle `stat` would refuse; `chdir("/")` needs no cap.
+  readable. The cap gates reading a link, not asking whether a path is
+  one: a path that is not a symlink (a regular file, a directory,
+  `/dev/null`, a `/proc` pseudo file) is `-EINVAL` whatever the caller's
+  caps, so glibc `realpath` works for a capless process. Without the cap,
+  `-EACCES` (counted) means "this is a RamVol / DuetFS symlink", and a
+  missing path is also `-EINVAL`: `-ENOENT` reaches only a caller that
+  could `stat` the path, so readlink tells a capless caller nothing about
+  which non-links exist. One exception, which is a wall rather than a cap
+  gate: the kernel-private RamVol file `/run/guard-allowed` is `-EACCES`
+  (uncounted) for every caller, with or without the cap, before any probe,
+  so the answer does not depend on whether it exists or what it is.
+  Known gap: only RamVol and DuetFS links are read; an ext4 symlink
+  answers `-EINVAL` (`// GAP:` in `LinuxResolveReadlink`). `chdir` stats
+  its target through the same gate, so it is not an existence oracle
+  `stat` would refuse; `chdir("/")` needs no cap.
 
 ### A cap with no syscall: `kCapPowerTune`
 

@@ -7215,6 +7215,10 @@ host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "v
 host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "i64 Openat2Walk" lpp_openat2_walk)
 host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "i64 DoOpenat2" lpp_do_openat2)
 host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_path.cpp "i64 DoChdir" lpp_do_chdir)
+# fu-readlink: readlink of a non-link is -EINVAL whatever the caps (DuetFS, RamVol and stat-probe arms); virtual /dev, /proc matchers
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "u8 MatchVirtualDev" lpp_match_virtual_dev)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "u8 MatchVirtualProcFile" lpp_match_virtual_proc_file)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "bool MatchVirtualDir" lpp_match_virtual_dir)
 
 # w3u-d2: socket layer (triage-D H2: BS13 IPv6 wire TCP, BS14 bound source port, BS15 UDP dst, BS16 connected UDP peer filter, BS17 IPv6 UDP source/MAC, BS19 EMSGSIZE); real net stack + IPv6 wire hook, helper thread for blocking connects.
 if(NOT MSVC)

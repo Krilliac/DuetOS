@@ -885,11 +885,24 @@ i64 LinuxResolveReadlink(core::Process* p, const char* path, char* out, u64 cap)
         return static_cast<i64>(sb.Finish());
     }
 
-    // Real filesystem paths require kCapFsRead, the same gate as open/stat and
-    // the native SYS_FILE_READLINK (cap_table.def). The virtual /proc and /dev
-    // links above describe the caller itself and stay ungated, as in DoOpenat.
-    if (!RequireFsRead(p))
-        return kEACCES;
+    // The virtual /dev nodes, /proc pseudo files and virtual directories are
+    // not links, whatever the caller's caps or VFS root: stat answers them
+    // before any mount lookup, so readlink does too (a pivoted RamVol root
+    // would otherwise call /dev/null missing).
+    if (MatchVirtualDev(canon) != 0 || MatchVirtualProcFile(p, canon) != 0 || MatchVirtualDir(p, canon))
+        return kEINVAL;
+
+    // Reading a real filesystem link requires kCapFsRead, the same gate as
+    // open/stat and the native SYS_FILE_READLINK (cap_table.def); the virtual
+    // /proc and /dev links above describe the caller itself and stay ungated,
+    // as in DoOpenat. The cap gates reading a link, not asking whether a path
+    // is one: a caller without it gets -EACCES only for a path that IS a
+    // RamVol / DuetFS symlink, and -EINVAL for everything else (a regular
+    // file, a directory, /dev/null, a /proc pseudo file, and a path that does
+    // not exist), so glibc realpath works for a capless process. -ENOENT is
+    // reported only to a caller that could stat the path, so readlink is not
+    // an existence oracle that stat would refuse.
+    const bool may_read_fs = core::ProcessHasCap(p, core::kCapFsRead);
 
     // 5. Mounted or custom-rooted RamVol and DuetFS symlinks.
     fs::VfsBackendTarget mapped{};
@@ -897,14 +910,24 @@ i64 LinuxResolveReadlink(core::Process* p, const char* path, char* out, u64 cap)
     {
         if (mapped.backend == fs::VfsBackend::RamVol)
         {
+            // A kernel-private RamVol path is a wall, not a cap gate: -EACCES
+            // for every caller, before any probe, so the answer says nothing
+            // about whether it exists or is a link.
             if (fs::routing::IsKernelPrivateRamVolPath(canon) ||
                 fs::routing::IsKernelPrivateRamVolPath(mapped.backend_path))
                 return kEACCES;
             if (fs::RamVolIsSymlink(mapped.backend_path))
             {
+                if (!may_read_fs)
+                {
+                    core::RecordSandboxDenial(core::kCapFsRead);
+                    return kEACCES;
+                }
                 const i64 n = fs::RamVolReadlink(mapped.backend_path, out, cap);
                 return (n >= 0) ? n : kEIO;
             }
+            if (!may_read_fs)
+                return kEINVAL;
             u64 sz = 0;
             bool is_dir = false;
             bool sealed = false;
@@ -914,7 +937,14 @@ i64 LinuxResolveReadlink(core::Process* p, const char* path, char* out, u64 cap)
         {
             const fs::VfsNode vnode = fs::VfsResolveForProcess(p, canon, sizeof(canon));
             if (vnode.backend != fs::VfsBackend::DuetFs)
-                return kENOENT;
+                return may_read_fs ? kENOENT : kEINVAL;
+            if (!may_read_fs)
+            {
+                if (vnode.duetfs_kind != fs::duetfs::kKindSymlink)
+                    return kEINVAL;
+                core::RecordSandboxDenial(core::kCapFsRead);
+                return kEACCES;
+            }
             fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(vnode.duetfs_block_handle);
             usize copied = 0;
             const u32 st = fs::duetfs::duetfs_readlink(&dev, vnode.duetfs_node_id, out, cap > 1 ? cap - 1 : 0, &copied);
@@ -929,6 +959,12 @@ i64 LinuxResolveReadlink(core::Process* p, const char* path, char* out, u64 cap)
         }
     }
 
+    // This resolver reads only RamVol and DuetFS links; a path on any other
+    // backend is answered as a non-link by the stat probe below, which a
+    // capless caller must not run (it would tell -EINVAL from -ENOENT).
+    // GAP: ext4 symlinks are not read here (answered -EINVAL) — revisit when ext4 readlink is wired.
+    if (!may_read_fs)
+        return kEINVAL;
     // Check if target exists as a non-symlink (Linux returns -EINVAL).
     u8 probe_stat[144];
     if (LinuxStatCanonicalPath(p, canon, false, probe_stat) == 0)
