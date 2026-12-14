@@ -230,6 +230,16 @@ bool Gate(const ImageDescriptor&)
 {
     Trap("security::Gate");
 }
+// Load-time Exploit Guard admission (security/guard.cpp). Only
+// PeLoadInternal calls these, never the validate/report path.
+bool GuardAdmitHostImage(const char*, const u8*, u64)
+{
+    Trap("security::GuardAdmitHostImage");
+}
+bool GuardAdmitDllImage(const char*, const char*, const u8*, u64)
+{
+    Trap("security::GuardAdmitDllImage");
+}
 } // namespace duetos::security
 
 namespace duetos::win32

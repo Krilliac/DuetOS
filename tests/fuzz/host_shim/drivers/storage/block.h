@@ -22,10 +22,35 @@ namespace duetos::drivers::storage
 {
 
 inline constexpr u32 kBlockHandleInvalid = 0xFFFFFFFFu;
+// Same registry capacity as the real layer: the FS drivers size
+// per-handle tables with it.
+inline constexpr u32 kBlockMaxDevices = 64u;
 
 inline u32 BlockDeviceCount()
 {
     return 1;
+}
+
+// The registry holds exactly one device, "fuzz0" at handle 0, registered
+// once and never detached.
+inline bool BlockDeviceIsAlive(u32 handle)
+{
+    return handle == 0u;
+}
+
+// Real contract: monotonic per-slot generation, non-zero once a slot has
+// been registered, 0 for an out-of-range or never-registered handle. Handle
+// 0 registered once, so its generation is 1 for the whole run.
+inline u32 BlockDeviceGeneration(u32 handle)
+{
+    return (handle == 0u) ? 1u : 0u;
+}
+
+// The fuzz input models a removable physical disk (the threat model), not a
+// volatile ramdisk, so the probe paths that skip RAM devices still walk it.
+inline bool BlockDeviceIsRamBacked(u32)
+{
+    return false;
 }
 
 inline const char* BlockDeviceName(u32)
@@ -72,9 +97,14 @@ inline i32 BlockDeviceWrite(u32, u64, u32, const void*)
     return -1; // read-only fuzz disk; GptInitDisk is not fuzzed
 }
 
-// Real contract: returns 0 on success. The fuzz disk is read-only, so a
-// flush has nothing to commit — report success so the FS write paths that
-// flush after a (no-op) write don't spuriously surface an I/O error.
+// Real contract: 0 when every completed write is durable,
+// kBlockFlushUnsupported when the device has no flush command, negative on
+// I/O error. The fuzz disk is read-only (the real layer returns 0 for a
+// device with no flush op), so a flush has nothing to commit — report
+// success so the FS write paths that flush after a (no-op) write don't
+// spuriously surface an I/O error.
+inline constexpr i32 kBlockFlushUnsupported = 1;
+
 inline i32 BlockDeviceFlush(u32)
 {
     return 0;
