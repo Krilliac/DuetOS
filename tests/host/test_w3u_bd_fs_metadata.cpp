@@ -34,6 +34,7 @@
 #include "fs/fat32.h"
 #include "fs/file_route.h"
 #include "fs/fs_watch.h"
+#include "fs/mount.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
 #include "log/klog.h"
@@ -111,7 +112,8 @@ std::map<std::string, bool> g_exfat_nodes;
 // read-only volume). Entries are keyed by (volume, leaf without '/').
 fs::fat32::Volume g_fat_volumes[3]{};
 std::map<std::pair<u32, std::string>, fs::fat32::DirEntry> g_fat_entries;
-bool g_fat_mount_visible = true; // /disk/0 visible from the process root
+bool g_fat_mount_visible = true;  // /disk/0 visible from the process root
+bool g_pivot_ramvol_root = false; // custom/pivoted RamVol root maps "/" -> "/pivot/..."
 
 void AddFatEntry(u32 vol, const char* leaf, bool is_dir, u32 first_cluster)
 {
@@ -184,7 +186,7 @@ u64 RecordSandboxDenial(Cap)
 }
 bool ProcessHasCustomVfsRoot(const Process*)
 {
-    return false;
+    return g_pivot_ramvol_root;
 }
 bool LinuxFdAcquire(Process*, u32 fd, u8, LinuxFdAcquired* acquired)
 {
@@ -280,6 +282,19 @@ bool VfsMapPathForProcess(const core::Process*, const char* path, u64, VfsBacken
         {"/mnt/exrw", VfsBackend::Exfat, 0, false},
     };
     *out = VfsBackendTarget{};
+    if (std::strcmp(path, "/tmp/kpriv") == 0)
+    {
+        out->backend = VfsBackend::RamVol;
+        std::strncpy(out->backend_path, "/run/guard-allowed", sizeof(out->backend_path) - 1);
+        return true;
+    }
+    if (g_pivot_ramvol_root)
+    {
+        out->backend = VfsBackend::RamVol;
+        std::string mapped_path = std::string("/pivot") + path;
+        std::strncpy(out->backend_path, mapped_path.c_str(), sizeof(out->backend_path) - 1);
+        return true;
+    }
     for (const Mount& m : kMounts)
     {
         const std::size_t n = std::strlen(m.prefix);
@@ -305,6 +320,11 @@ bool VfsHasGlobalRootOverride()
 bool VfsMountVisibleFromRoot(const RamfsNode*, const char* mount_point)
 {
     return g_fat_mount_visible && std::strcmp(mount_point, "/disk/0") == 0;
+}
+
+const MountEntry* VfsMountResolve(const char*, const char**)
+{
+    return nullptr;
 }
 
 #ifdef FUCHMOD_RED_PREV
@@ -397,6 +417,11 @@ void PutStat(u8* st, u32 mode, u64 dev, u64 ino)
 // (st_dev 0).
 bool LinuxFillStatFromSnapshot(core::Process*, const core::Process::LinuxFd& snap, u8* st)
 {
+    if (snap.state == 2 && snap.vfs_backing == core::Process::kLinuxFdBackingRamVol)
+    {
+        PutStat(st, 0100644u, 3, 0x300);
+        return true;
+    }
     if (snap.state == 2 && snap.vfs_backing == core::Process::kLinuxFdBackingFat32)
     {
         PutStat(st, 0100644u, 1, snap.first_cluster);
@@ -439,6 +464,14 @@ i64 StatFat32(u32 vol, const char* leaf, u8* st)
     return 0;
 }
 
+bool LinuxIsVirtualPath(const core::Process*, const char* canon)
+{
+    if (canon == nullptr)
+        return false;
+    return std::strcmp(canon, "/dev/null") == 0 || std::strcmp(canon, "/dev") == 0 ||
+           std::strcmp(canon, "/proc/self/fd/3") == 0 || std::strncmp(canon, "/sys/fs/cgroup/", 15) == 0;
+}
+
 // LinuxStatCanonicalPath in the real order: the virtual /dev, /proc and
 // cgroup objects first (before any mount lookup), then the mapped backends,
 // then the embedded ramfs, then the legacy /disk/0 view. Modes and stat
@@ -468,6 +501,17 @@ i64 LinuxStatCanonicalPath(core::Process* p, const char* canon, bool follow_fina
     if (std::strncmp(canon, "/sys/fs/cgroup/", 15) == 0)
     {
         PutStat(st, 040755u, 10, 0x9000);
+        return 0;
+    }
+    if (g_pivot_ramvol_root)
+    {
+        if (fs::routing::IsKernelPrivateRamVolPath(canon))
+            return kEACCES;
+        std::string piv = std::string("/pivot") + canon;
+        bool is_dir = false;
+        if (!fs::RamVolStat(piv.c_str(), nullptr, &is_dir, nullptr))
+            return kENOENT;
+        PutStat(st, is_dir ? 040755u : 0100644u, 3, 0x300);
         return 0;
     }
     if (std::strncmp(canon, "/tmp/", 5) == 0)
@@ -519,21 +563,8 @@ namespace
 [[maybe_unused]] constexpr u32 kStatIfmt = 0170000;
 [[maybe_unused]] constexpr u32 kStatIflnk = 0120000;
 
-// /tmp is RamVol; /tmp/kpriv is a kernel-private RamVol path.
-bool ResolveRamVolForMutation(const core::Process*, const char* canon, char (&out_abs)[256], bool* out_private_denied)
-{
-    *out_private_denied = false;
-    if (std::strncmp(canon, "/tmp/", 5) != 0)
-        return false;
-    if (std::strcmp(canon, "/tmp/kpriv") == 0)
-    {
-        *out_private_denied = true;
-        return true;
-    }
-    std::strncpy(out_abs, canon, sizeof(out_abs) - 1);
-    out_abs[sizeof(out_abs) - 1] = '\0';
-    return true;
-}
+#include "w3ubd_copy_mut_path.inc"
+#include "w3ubd_resolve_ramvol_for_mutation.inc"
 
 #include "w3ubd_require_fs_write.inc"
 #include "w3ubd_publish_ramvol.inc"
@@ -565,6 +596,12 @@ bool ResolveRamVolForMutation(const core::Process*, const char* canon, char (&ou
 #include "w3ubd_do_futimesat.inc"
 #include "w3ubd_do_utimes.inc"
 #include "w3ubd_do_utime.inc"
+
+bool TestResolveRamVolForMutation(const core::Process* p, const char* canon, char (&out_abs)[256],
+                                  bool* out_private_denied)
+{
+    return ResolveRamVolForMutation(p, canon, out_abs, out_private_denied);
+}
 } // namespace duetos::subsystems::linux::internal
 
 // ------------------------------------------------------------------ tests
@@ -957,6 +994,43 @@ void TestUtimensValidates()
 }
 // The FAT32 / exFAT / DuetFS objects the metadata tests use. FAT32
 // volume 2 is read-only.
+// C3: custom/pivoted RamVol root must not map virtual /dev, /proc or
+// cgroup paths into RamVol (chmod("/dev/null") -> EPERM, not ENOENT).
+void TestPivotedRamVolVirtualPaths()
+{
+    EXPECT_TRUE(fs::RamVolMkdir("/pivot"));
+    EXPECT_TRUE(fs::RamVolMkdir("/pivot/app"));
+    EXPECT_TRUE(fs::RamVolCreate("/pivot/app/file"));
+    g_pivot_ramvol_root = true;
+    char rv_abs[256];
+    bool denied = false;
+    EXPECT_FALSE(TestResolveRamVolForMutation(&g_proc, "/dev/null", rv_abs, &denied));
+    EXPECT_FALSE(TestResolveRamVolForMutation(&g_proc, "/dev", rv_abs, &denied));
+    EXPECT_FALSE(TestResolveRamVolForMutation(&g_proc, "/proc/self/fd/3", rv_abs, &denied));
+    EXPECT_FALSE(TestResolveRamVolForMutation(&g_proc, "/sys/fs/cgroup/slice", rv_abs, &denied));
+    EXPECT_TRUE(TestResolveRamVolForMutation(&g_proc, "/app/file", rv_abs, &denied));
+    EXPECT_FALSE(denied);
+    EXPECT_EQ(std::strcmp(rv_abs, "/pivot/app/file"), 0);
+
+    EXPECT_EQ(DoChmod(P("/dev/null"), 0600), kEPERM);
+    EXPECT_EQ(DoChmod(P("/dev/null"), 0666), 0);
+    EXPECT_EQ(DoChmod(P("/dev"), 0700), kEPERM);
+    EXPECT_EQ(DoChmod(P("/sys/fs/cgroup/slice"), 0700), kEPERM);
+    // Even /proc/self/fd/3 pointing at a RamVol fd (st_dev=3) must not
+    // try to chmod "/pivot/proc/self/fd/3" (ENOENT).
+    g_fd = core::Process::LinuxFd{};
+    g_fd.state = 2;
+    g_fd.vfs_backing = core::Process::kLinuxFdBackingRamVol;
+    EXPECT_EQ(DoChmod(P("/proc/self/fd/3"), 0600), kEPERM);
+    g_fd = core::Process::LinuxFd{};
+    // A real pivoted RamVol file still stores modes.
+    EXPECT_EQ(DoChmod(P("/app/file"), 0755), 0);
+    u32 stored = 0;
+    EXPECT_TRUE(fs::RamVolMode("/pivot/app/file", &stored));
+    EXPECT_EQ(stored, 0755u);
+    g_pivot_ramvol_root = false;
+}
+
 void SetUpVolumes()
 {
     for (fs::fat32::Volume& v : g_fat_volumes)
@@ -991,6 +1065,7 @@ int main()
     TestUnstoredChmodRefusesChanges();
     TestFatChmodChownQuiet();
     TestQuietIsFatOnly();
+    TestPivotedRamVolVirtualPaths();
     TestChownOnlyReportedOwner();
     TestUtimensValidates();
     return duetos_host_test::finish_main("w3u_bd_fs_metadata");

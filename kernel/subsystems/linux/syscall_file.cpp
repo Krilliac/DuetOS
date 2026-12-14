@@ -1275,6 +1275,30 @@ bool LinuxFillStatFromSnapshot(core::Process* p, const core::Process::LinuxFd& s
     }
 }
 
+bool LinuxIsVirtualPath(const core::Process* p, const char* canon)
+{
+    if (canon == nullptr)
+        return false;
+    if (MatchVirtualDev(canon) != 0)
+        return true;
+    if (StrEq(canon, "/dev/stdin") || StrEq(canon, "/dev/stdout") || StrEq(canon, "/dev/stderr"))
+        return true;
+    if (StrEq(canon, "/proc/self"))
+        return true;
+    const char* proc_tail = MatchProcSelfTail(p, canon);
+    if (proc_tail != nullptr && StrEq(proc_tail, "exe"))
+        return true;
+    if (MatchProcFdIndex(p, canon, nullptr))
+        return true;
+    if (MatchVirtualProcFile(p, canon) != 0)
+        return true;
+    if (MatchVirtualDir(p, canon))
+        return true;
+    if (LinuxDevPtsIsPath(canon) || LinuxCgroupIsPath(canon))
+        return true;
+    return false;
+}
+
 i64 LinuxStatCanonicalPath(core::Process* p, const char* canon, bool follow_final_symlink, u8* out_stat_144)
 {
     if (p == nullptr || canon == nullptr || out_stat_144 == nullptr)

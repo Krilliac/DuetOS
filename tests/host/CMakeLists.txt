@@ -7124,6 +7124,8 @@ host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut
 host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "bool StatIsFat32Node" fuchmod_stat_is_fat32_node)
 host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "bool ResolveModelessFatForMutation" fuchmod_resolve_modeless_fat)
 host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "bool ModelessFatFd" fuchmod_modeless_fat_fd)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "bool CopyMutPath" w3ubd_copy_mut_path)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "bool ResolveRamVolForMutation" w3ubd_resolve_ramvol_for_mutation)
 # w3u-bc: Linux file I/O (triage group C): append section, DuetFS/FAT32 live end, writev units,
 # RWF_* flags, fsync (files, directories, kCapFsWrite gate), sendfile position.
 add_host_test(linux_file_io_w3ubc)

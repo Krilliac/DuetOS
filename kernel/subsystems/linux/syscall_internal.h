@@ -286,6 +286,7 @@ i64 LinuxReadRegularVfsBytes(core::Process* p, const core::Process::LinuxFd& sna
                              u64 len);
 i64 LinuxWriteVirtualFile(core::Process* p, const core::Process::LinuxFd& snap, const void* kernel_src, u64 len);
 bool LinuxFillStatFromSnapshot(core::Process* p, const core::Process::LinuxFd& snap, u8* out_stat_144);
+bool LinuxIsVirtualPath(const core::Process* p, const char* canon_path);
 i64 LinuxStatCanonicalPath(core::Process* p, const char* canon_path, bool follow_final_symlink, u8* out_stat_144);
 
 // Memfd backing helpers (defined in extra_syscalls.cpp, consumed by

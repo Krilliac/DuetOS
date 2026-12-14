@@ -101,6 +101,12 @@ bool ResolveRamVolForMutation(const core::Process* p, const char* canon, char (&
         *out_private_denied = false;
     if (p == nullptr || canon == nullptr)
         return false;
+    // Virtual /dev, /proc, /dev/pts and cgroup paths take precedence over any
+    // process root (LinuxStatCanonicalPath steps 1-2). Never map them into a
+    // custom or pivoted RamVol root: chmod("/dev/null") must answer EPERM (via
+    // ChmodUnstoredError), not ENOENT from a missing RamVol entry.
+    if (LinuxIsVirtualPath(p, canon))
+        return false;
     fs::VfsBackendTarget mapped{};
     if (fs::VfsMapPathForProcess(p, canon, 256, &mapped) && mapped.backend == fs::VfsBackend::RamVol)
     {
@@ -899,9 +905,10 @@ i64 ChmodCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, u64 mode, bool 
     // fchmodat2(AT_SYMLINK_NOFOLLOW) on a symlink: Linux has no symlink modes.
     if ((reported & kStatIfmt) == kStatIflnk)
         return kEOPNOTSUPP;
+    constexpr u64 kStatDevRamVol = 3;
     bool denied = false;
     char rv_abs[256];
-    if (ResolveRamVolForMutation(p, canon, rv_abs, &denied))
+    if (StatU64At(sbuf, 0) == kStatDevRamVol && ResolveRamVolForMutation(p, canon, rv_abs, &denied))
         return denied ? kEACCES : RamVolChmodErrno(rv_abs, mode);
     bool read_only = false;
     if (ResolveModelessFatForMutation(p, canon, sbuf, &read_only))
