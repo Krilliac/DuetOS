@@ -816,6 +816,15 @@ bool BuildVariablesAndEntries(Program* p)
             const u32 mode = p->words[i + 2];
             if (mode != kExecutionModeLocalSize || wc < 6)
                 break;
+            // LocalSize is guest-chosen and later sizes the per-invocation
+            // context array. Every dimension must be 1..kMaxWorkgroupInvocations
+            // (the interpreter's workgroup limit); the product is checked
+            // overflow-safely at dispatch by ResolveWorkgroupSize.
+            for (u32 d = 3; d < 6; ++d)
+            {
+                if (p->words[i + d] == 0u || p->words[i + d] > kMaxWorkgroupInvocations)
+                    return false;
+            }
             for (u32 e = 0; e < ep_idx; ++e)
             {
                 if (p->entry_points[e].function_id == entry_id)

@@ -8,7 +8,9 @@
 // Each input is treated as a SPIR-V word stream (the magic word is forced
 // so every input reaches the passes). A module that Parse() accepts is then
 // run: every entry point through the single-invocation path, and the first
-// one also through a 2x1x1 compute workgroup and a 2x2 fragment quad. The
+// one also through a compute workgroup sized by its own OpExecutionMode
+// LocalSize (gated by ResolveWorkgroupSize, as ShaderDispatchCompute does,
+// then again with the raw triple) and a 2x2 fragment quad. The
 // interpreter's own step budget bounds each run.
 //
 // Built against the real kernel headers (no host_shim/), like fuzz_sdhci;
@@ -129,12 +131,24 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         }
         if (prog->entry_point_count > 0)
         {
-            const char* name = prog->entry_points[0].name;
+            const spirv::EntryPointRecord& ep = prog->entry_points[0];
+            const char* name = ep.name;
             const u32 groups[3] = {1u, 1u, 1u};
             const u32 group_id[3] = {0u, 0u, 0u};
-            const u32 local[3] = {2u, 1u, 1u};
+            // Size the workgroup from the module's own LocalSize through the
+            // same gate the real dispatcher (ShaderDispatchCompute) uses, so
+            // guest-chosen sizes reach ExecuteComputeWorkgroup.
+            const u32 ep_local[3] = {ep.local_size_x, ep.local_size_y, ep.local_size_z};
+            u32 local[3] = {};
+            if (spirv::ResolveWorkgroupSize(ep_local, local) != 0u)
+            {
+                spirv::ResetIO(prog);
+                (void)spirv::ExecuteComputeWorkgroup(prog, name, groups, group_id, local);
+            }
+            // And the raw triple: ExecuteComputeWorkgroup must refuse an
+            // oversized or wrapping size on its own.
             spirv::ResetIO(prog);
-            (void)spirv::ExecuteComputeWorkgroup(prog, name, groups, group_id, local);
+            (void)spirv::ExecuteComputeWorkgroup(prog, name, groups, group_id, ep_local);
 
             spirv::QuadFragmentInputs in[4]{};
             spirv::QuadFragmentOutputs out[4]{};

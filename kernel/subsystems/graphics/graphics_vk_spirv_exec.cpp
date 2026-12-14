@@ -69,13 +69,14 @@
  *     mipmap chain). Unbound samples return the UV coordinate as
  *     the "missing texture" diagnostic.
  *
- * Out of scope for v1 — opcodes that survive parsing but cause
- * execution to abort:
- *   - OpAtomic*, OpControlBarrier, OpMemoryBarrier
- *   - OpImageRead / OpImageWrite (storage images)
- *   - OpKill (deferred — frag shaders that discard are rare in
- *     hello-world cases)
- *   - OpSwitch (sane shaders rarely emit; deferred)
+ * Also executed: OpAtomic* (Workgroup / StorageBuffer cells),
+ * OpControlBarrier / OpMemoryBarrier (cooperative workgroup scheduler in
+ * ExecuteComputeWorkgroup), OpImageRead / OpImageWrite / OpImageFetch,
+ * OpKill (reported per call), and the derivative ops (2x2 quad path).
+ *
+ * Unrecognised opcodes are a silent no-op rather than an abort (see the
+ * switch's default arm). That includes OpSwitch: as a block terminator it
+ * falls off the block end, which the executor treats as OpReturn.
  */
 
 namespace duetos::subsystems::graphics::spirv
@@ -259,7 +260,8 @@ constexpr u32 kGlslNormalize = 69;
 
 // Per-invocation SSA state. All variable-sized arrays are carved from
 // a single `mm::KMalloc` arena (sized to `prog->id_bound`), keeping the
-// 16 KiB kernel stack and `.bss` free of 64 KiB allocations.
+// kernel stack (kKernelStackPages = 32 pages, mm/kstack.h) and `.bss` free
+// of 64 KiB allocations.
 struct ExecContext
 {
     Program* prog;
@@ -2492,13 +2494,15 @@ bool ExecuteComputeWorkgroup(Program* prog, const char* name, const u32 num_work
     if (f == nullptr)
         return false;
 
-    const u32 lx_dim = (local_size[0] > 0u) ? local_size[0] : 1u;
-    const u32 ly_dim = (local_size[1] > 0u) ? local_size[1] : 1u;
-    const u32 lz_dim = (local_size[2] > 0u) ? local_size[2] : 1u;
-    const u64 wg_total = static_cast<u64>(lx_dim) * ly_dim * lz_dim;
-    if (wg_total == 0u || wg_total > kMaxWorkgroupInvocations)
+    // The seeding loops below write lx_dim * ly_dim * lz_dim contexts, so the
+    // allocation must be sized from a product that cannot wrap.
+    u32 dims[3] = {};
+    const u32 inv_count = ResolveWorkgroupSize(local_size, dims);
+    if (inv_count == 0u)
         return false;
-    const u32 inv_count = static_cast<u32>(wg_total);
+    const u32 lx_dim = dims[0];
+    const u32 ly_dim = dims[1];
+    const u32 lz_dim = dims[2];
 
     // Zero workgroup-shared memory before launching this workgroup so
     // previous workgroups cannot leak stale state.

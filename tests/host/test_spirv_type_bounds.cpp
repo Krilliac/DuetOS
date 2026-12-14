@@ -19,6 +19,10 @@
 //   F1  OpVectorShuffle component literals past the two source vectors'
 //       combined width read as 0 instead of indexing past the interpreter's
 //       16-word operand buffer (fuzz-all crash: stack overread / SEGV).
+//   F2  A compute LocalSize whose x*y*z wraps u64 (4294836226 * 17362 *
+//       247385 == 4 mod 2^64) is rejected by Parse() and by
+//       ExecuteComputeWorkgroup; it used to size 4 exec contexts and then
+//       seed x*y*z of them (heap-buffer-overflow write).
 
 #include "host_test_helper.h"
 
@@ -891,6 +895,67 @@ void TestVectorShuffleIndexBounds()
     }
 }
 
+// ---------------------------------------------------------------------------
+// F2: compute LocalSize bounds.
+// ---------------------------------------------------------------------------
+
+constexpr u32 kWrapX = 4294836226u;
+constexpr u32 kWrapY = 17362u;
+constexpr u32 kWrapZ = 247385u;
+
+std::vector<u32> ComputeModule(u32 lx, u32 ly, u32 lz)
+{
+    SpvBuilder spv(100);
+    spv.Emit(kOpCapability, {1u});
+    spv.Emit(kOpMemoryModel, {0u, 1u});
+    spv.EmitEntryMain(spirv::execution_models::kGLCompute, kFnMain);
+    spv.Emit(kOpExecutionMode, {kFnMain, 17u, lx, ly, lz}); // LocalSize
+    EmitScalarPrelude(spv);
+    EmitEmptyMain(spv);
+    return spv.words;
+}
+
+bool RunWorkgroup(spirv::Program* prog, const u32 local[3])
+{
+    const u32 groups[3] = {1u, 1u, 1u};
+    const u32 group_id[3] = {0u, 0u, 0u};
+    return spirv::ExecuteComputeWorkgroup(prog, "main", groups, group_id, local);
+}
+
+void TestComputeLocalSizeBounds()
+{
+    // Parse: every dimension must be 1..kMaxWorkgroupInvocations.
+    EXPECT_TRUE(ParseWords(ComputeModule(4u, 2u, 1u)));
+    EXPECT_TRUE(ParseWords(ComputeModule(spirv::kMaxWorkgroupInvocations, 1u, 1u)));
+    const u32 bad_sizes[][3] = {{kWrapX, kWrapY, kWrapZ}, {0u, 1u, 1u}, {1u, 65u, 1u}, {1u, 1u, 0xFFFFFFFFu}};
+    for (const auto& b : bad_sizes)
+    {
+        const std::vector<u32> words = ComputeModule(b[0], b[1], b[2]);
+        auto prog = std::make_unique<spirv::Program>();
+        const bool parsed = spirv::Parse(words.data(), static_cast<u32>(words.size()), prog.get());
+        EXPECT_FALSE(parsed);
+        // Before the fix Parse() accepted these; drive the real dispatch
+        // shape so the old code's overflow shows up under ASan.
+        if (parsed && prog->entry_point_count > 0)
+        {
+            const spirv::EntryPointRecord& ep = prog->entry_points[0];
+            const u32 local[3] = {ep.local_size_x, ep.local_size_y, ep.local_size_z};
+            EXPECT_FALSE(RunWorkgroup(prog.get(), local));
+        }
+    }
+
+    // ExecuteComputeWorkgroup on its own: a valid module, a hostile size.
+    const std::vector<u32> words = ComputeModule(2u, 1u, 1u);
+    auto prog = std::make_unique<spirv::Program>();
+    EXPECT_TRUE(spirv::Parse(words.data(), static_cast<u32>(words.size()), prog.get()));
+    const u32 ok_local[3] = {2u, 1u, 1u};
+    EXPECT_TRUE(RunWorkgroup(prog.get(), ok_local));
+    const u32 wrap_local[3] = {kWrapX, kWrapY, kWrapZ};
+    EXPECT_FALSE(RunWorkgroup(prog.get(), wrap_local));
+    const u32 big_local[3] = {65u, 1u, 1u};
+    EXPECT_FALSE(RunWorkgroup(prog.get(), big_local));
+}
+
 } // namespace
 
 int main()
@@ -903,5 +968,6 @@ int main()
     TestShaderModuleQuota();
     TestUnbuildableModuleKeepsNoCodeCopy();
     TestVectorShuffleIndexBounds();
+    TestComputeLocalSizeBounds();
     return ::duetos_host_test::finish_main("spirv_type_bounds");
 }
