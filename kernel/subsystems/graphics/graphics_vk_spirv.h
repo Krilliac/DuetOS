@@ -408,6 +408,27 @@ bool ExecuteEntryPoint(Program* prog, const char* name);
 /// Maximum invocations executed cooperatively in a single compute workgroup.
 inline constexpr u32 kMaxWorkgroupInvocations = 64;
 
+/// Resolve a compute LocalSize triple (0 reads as 1) into `out` and return
+/// its invocation count, or 0 when it cannot run as one workgroup. Each
+/// dimension is bounded by kMaxWorkgroupInvocations before the product is
+/// formed, so the product (<= 64^3) cannot wrap: a guest-chosen triple such
+/// as (4294836226, 17362, 247385), whose u64 product is 4 mod 2^64, must not
+/// pass. The one gate for ExecuteComputeWorkgroup and every caller sizing a
+/// dispatch from an EntryPointRecord.
+constexpr u32 ResolveWorkgroupSize(const u32 local_size[3], u32 out[3])
+{
+    u64 product = 1;
+    for (u32 d = 0; d < 3; ++d)
+    {
+        const u32 dim = (local_size[d] > 0u) ? local_size[d] : 1u;
+        if (dim > kMaxWorkgroupInvocations)
+            return 0;
+        out[d] = dim;
+        product *= dim;
+    }
+    return (product <= kMaxWorkgroupInvocations) ? static_cast<u32>(product) : 0u;
+}
+
 /// Execute one compute workgroup cooperatively across all
 /// `local_size[0] * local_size[1] * local_size[2]` invocations (up to
 /// `kMaxWorkgroupInvocations`). Zeroes `prog->workgroup` before launch,

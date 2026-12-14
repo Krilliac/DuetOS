@@ -10,7 +10,8 @@
 # parser in parallel and tells you, with one exit code, whether any
 # of them fell over. That is this script. It doubles as a CI gate:
 # non-zero exit iff any harness produced a crash / timeout / OOM /
-# leak artifact, so it can sit in a workflow unmodified.
+# leak artifact or exited non-zero, so it can sit in a workflow
+# unmodified.
 #
 # Seeded corpora: harnesses with a seeds/gen_<name>_seeds.py get
 # their corpus pre-seeded (so the fuzzer starts past the format
@@ -20,11 +21,15 @@
 # ENV:   FUZZ_SECONDS  per-harness wall budget       (default 60)
 #        FUZZ_JOBS     max harnesses in parallel     (default nproc)
 #        FUZZ_DIR      tests/fuzz location           (default repo tests/fuzz)
+#        FUZZ_REPORT_LINES  sanitizer-report lines printed per failing
+#                      harness                       (default 150)
 #
 # Quick triage one-liners (artifacts are per-harness under
 # build/art/<name>/ so a crash names its own harness):
 #   ls tests/fuzz/build/art/*/crash-* tests/fuzz/corpus/*/crash-* 2>/dev/null
 #   tests/fuzz/build/fuzz_<name> tests/fuzz/build/art/<name>/crash-*  # replay
+# A failing harness also gets its full log copied to
+# build/art/<name>/fuzz.log and its sanitizer report printed to stderr.
 
 set -u
 
@@ -33,6 +38,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 FUZZ_DIR="${FUZZ_DIR:-${REPO_ROOT}/tests/fuzz}"
 FUZZ_SECONDS="${FUZZ_SECONDS:-60}"
 FUZZ_JOBS="${FUZZ_JOBS:-$(nproc 2>/dev/null || echo 4)}"
+FUZZ_REPORT_LINES="${FUZZ_REPORT_LINES:-150}"
 
 cd "${FUZZ_DIR}" || { echo "fuzz-all: no ${FUZZ_DIR}" >&2; exit 2; }
 
@@ -94,6 +100,10 @@ run_one() {
         -timeout=20 \
         -artifact_prefix="art/${name}/" \
         "../${corpus}" >"/tmp/fuzz-all-${name}.log" 2>&1 )
+    # Keep the exit status: a harness that dies without writing an
+    # artifact (UBSan abort under -fno-sanitize-recover, a startup
+    # failure, a signal libFuzzer could not catch) must still fail.
+    echo "$?" >"/tmp/fuzz-all-${name}.rc"
 }
 
 # Throttle to FUZZ_JOBS concurrent harnesses.
@@ -108,6 +118,7 @@ wait
 echo
 echo "== fuzz-all: results =="
 fail=0
+failed=()
 printf '%-14s %-8s %s\n' "HARNESS" "VERDICT" "DETAIL"
 for h in "${HARNESSES[@]}"; do
     name="${h#fuzz_}"
@@ -117,6 +128,11 @@ for h in "${HARNESSES[@]}"; do
     if [ -n "${art}" ]; then
         printf '%-14s %-8s %s\n' "${name}" "FAIL" "artifact: ${art}"
         fail=1
+        failed+=("${name}")
+    elif rc=$(cat "/tmp/fuzz-all-${name}.rc" 2>/dev/null) && [ "${rc}" != "0" ]; then
+        printf '%-14s %-8s %s\n' "${name}" "FAIL" "exit ${rc}, no artifact"
+        fail=1
+        failed+=("${name}")
     else
         stats=$(grep -hoE 'cov: [0-9]+ ft: [0-9]+' "/tmp/fuzz-all-${name}.log" 2>/dev/null | tail -1)
         printf '%-14s %-8s %s\n' "${name}" "ok" "${stats:-ran}"
@@ -125,7 +141,29 @@ done
 
 echo
 if [ "${fail}" -ne 0 ]; then
-    echo "fuzz-all: FAIL — at least one harness produced a crash artifact." >&2
+    # Make a red gate debuggable without a rerun: print each failing
+    # harness's sanitizer report (from the first error banner on,
+    # capped) and keep the full log next to its artifact so CI's
+    # upload of build/art/** carries the stack trace with the input.
+    for name in "${failed[@]}"; do
+        log="/tmp/fuzz-all-${name}.log"
+        echo "== fuzz-all: ${name} sanitizer log (${log}) ==" >&2
+        if [ ! -f "${log}" ]; then
+            echo "(no log)" >&2
+            continue
+        fi
+        mkdir -p "build/art/${name}"
+        cp -f "${log}" "build/art/${name}/fuzz.log" 2>/dev/null
+        first=$(grep -nE '^==[0-9]+==(ERROR|WARNING)|runtime error:|ERROR: libFuzzer|deadly signal' "${log}" |
+            head -1 | cut -d: -f1)
+        if [ -n "${first}" ]; then
+            tail -n "+${first}" "${log}" | head -n "${FUZZ_REPORT_LINES}" >&2
+        else
+            tail -n "${FUZZ_REPORT_LINES}" "${log}" >&2
+        fi
+        echo >&2
+    done
+    echo "fuzz-all: FAIL — at least one harness produced a crash artifact or exited non-zero." >&2
     echo "Replay: tests/fuzz/build/fuzz_<name> tests/fuzz/build/art/<name>/<artifact>" >&2
     exit 1
 fi

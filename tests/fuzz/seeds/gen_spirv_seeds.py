@@ -4,8 +4,8 @@
 Emits small, valid SPIR-V modules in the subset the kernel interpreter
 accepts (graphics_vk_spirv_parse.cpp): vector / matrix / array / struct /
 pointer types, constants, Private / Output / Function variables, composite
-construct + extract, matrix-times-vector, a loop, OpKill, and a compute
-entry point. fuzz_spirv then starts past the header, id and type-graph
+construct + extract, matrix-times-vector, a loop, OpKill, a compute
+entry point, and regression seeds for interpreter crashes fuzz-all found. fuzz_spirv then starts past the header, id and type-graph
 gates and reaches the interpreter.
 
 USAGE: python3 gen_spirv_seeds.py <out_dir>
@@ -26,7 +26,7 @@ OP = {
     "Constant": 43, "ConstantComposite": 44,
     "Function": 54, "FunctionEnd": 56, "Variable": 59,
     "Load": 61, "Store": 62, "AccessChain": 65,
-    "CompositeConstruct": 80, "CompositeExtract": 81,
+    "VectorShuffle": 79, "CompositeConstruct": 80, "CompositeExtract": 81,
     "IAdd": 128, "FAdd": 129, "FMul": 133, "MatrixTimesVector": 145,
     "SLessThan": 177,
     "LoopMerge": 246, "SelectionMerge": 247, "Label": 248, "Branch": 249,
@@ -212,12 +212,41 @@ def nested_types() -> bytes:
     return m.blob()
 
 
+def shuffle_oob_frag() -> bytes:
+    # Regression seed (fuzz-all crash, 2026-12): OpVectorShuffle with
+    # component literals past the two vec2 sources' combined width. The
+    # interpreter indexed its u32[16] operand buffer with `idx - n1`
+    # unchecked; 18 is the first word past it, 0x3E000036 the fuzzer's
+    # far-out-of-range value. Both must now read as 0.
+    m = Module()
+    m.prologue(EM_FRAGMENT, 90, 20)
+    m.emit("ExecutionMode", 90, 7)
+    m.emit("Decorate", 20, DEC_LOCATION, 0)
+    m.scalars()
+    m.emit("TypeVector", 10, 3, 2)
+    m.emit("TypeVector", 11, 3, 4)
+    m.emit("TypePointer", 12, SC_OUTPUT, 11)
+    m.emit("Variable", 12, 20, SC_OUTPUT)
+    for i in range(4):
+        m.emit("Constant", 3, 30 + i, f32(1.0 + i))
+    m.emit("ConstantComposite", 10, 34, 30, 31)
+    m.emit("ConstantComposite", 10, 35, 32, 33)
+    m.emit("Function", 1, 90, 0, 2)
+    m.emit("Label", 91)
+    m.emit("VectorShuffle", 11, 40, 34, 35, 1, 18, 0x3E000036, 0xFFFFFFFF)
+    m.emit("Store", 20, 40)
+    m.emit("Return")
+    m.emit("FunctionEnd")
+    return m.blob()
+
+
 SEEDS = {
     "const_color_frag.spv": const_color_frag,
     "matrix_vertex.spv": matrix_vertex,
     "kill_frag.spv": kill_frag,
     "array_loop_compute.spv": array_loop_compute,
     "nested_types.spv": nested_types,
+    "shuffle_oob_frag.spv": shuffle_oob_frag,
 }
 
 

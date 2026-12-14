@@ -35,11 +35,13 @@ CRYPTO   := $(KERNEL)/crypto
 WIRELESS := $(KERNEL)/net/wireless
 NETDRV   := $(KERNEL)/drivers/net
 
+# -fno-sanitize-recover=undefined: a UBSan finding aborts the run and
+# leaves a crash artifact instead of printing a line the gate never reads.
 CXXFLAGS := -std=c++23 -g -O1 -fno-omit-frame-pointer -DDUETOS_HOST_TEST \
-            -fsanitize=fuzzer,address,undefined \
+            -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined \
             -I host_shim -I $(KERNEL)
 CXXFLAGS_NO_SHIM := -std=c++23 -g -O1 -fno-omit-frame-pointer -DDUETOS_HOST_TEST \
-            -fsanitize=fuzzer,address,undefined \
+            -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined \
             -I $(KERNEL)
 
 LOADER   := $(KERNEL)/loader
