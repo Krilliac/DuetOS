@@ -379,8 +379,18 @@ void ArmRtxTimer(Tcb& t);
 // Process an inbound segment. Called from OnSegment after the TCB
 // lookup. `peer_mac`/`peer_ip` come from the L2/L3 headers; `ip_ecn`
 // is the 2-bit IP-layer ECN codepoint (RFC 3168 / RFC 9768); the rest
-// is parsed inline. Drops the TCB on Closed.
-void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len, u8 ip_ecn);
+// is parsed inline. Drops the TCB on Closed. Sets `*out_woke_accept`
+// when a newly-established child was queued onto a parent listener so
+// the caller can fire the post-unlock accept-wake hook after dropping
+// `g_tcb_lock`.
+void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len, u8 ip_ecn,
+                    bool* out_woke_accept);
+
+inline void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len,
+                           u8 ip_ecn)
+{
+    DeliverSegment(idx, peer_mac, peer_ip, tcp, tcp_len, ip_ecn, nullptr);
+}
 
 // Classic RFC 3168 bool-CE compatibility overload for callers/tests
 // that pass `ip_ce = true/false` directly.
@@ -492,8 +502,10 @@ void EnterTimeWait(Tcb& t);
 void DropTcb(u32 idx);
 
 // Wake any blocked accept() on the parent listener after a child
-// hits ESTABLISHED. Idempotent.
-void NotifyParentAccept(Tcb& child);
+// hits ESTABLISHED. Idempotent. Returns true iff a child was queued
+// onto the parent's accept backlog (so the caller invokes the
+// post-unlock AcceptWakeFn callback once g_tcb_lock is dropped).
+bool NotifyParentAccept(Tcb& child);
 
 // ---------------------------------------------------------------
 // CUBIC congestion control (RFC 9438 / Linux tcp_cubic.c port).

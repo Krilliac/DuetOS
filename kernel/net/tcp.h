@@ -172,6 +172,14 @@ TcbId AcceptNonblocking(TcbId listener, Ipv4Address* out_peer_ip, u16* out_peer_
 /// ESTABLISHED and pushes the child onto the backlog.
 sched::WaitQueue* AcceptWaitQueue(TcbId listener);
 
+/// Callback invoked after `g_tcb_lock` is released whenever a listener
+/// queues a newly-established child onto its accept backlog. Used by the
+/// socket layer (`SocketNotifyActivity`) so dual-stack `accept()` and
+/// poll/select/epoll wake immediately for both IPv4 and IPv6 children
+/// without nesting locks under `g_tcb_lock`.
+using AcceptWakeFn = void (*)();
+void SetAcceptWakeCallback(AcceptWakeFn fn);
+
 /// Active open. `local_port = 0` picks an ephemeral. Returns the
 /// new TCB in SYN_SENT — caller blocks on WaitConnected.
 TcbId Connect(u32 iface_index, Ipv4Address dst_ip, u16 dst_port, u16 local_port);

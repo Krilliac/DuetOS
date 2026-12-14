@@ -398,8 +398,10 @@ throughput display.
   `tcp::ConnectV6` for non-loopback peers (GAP: the bound IPv6 address does
   not pin the source; IPv6 uses the first bound NIC because there is no IPv6
   route table). Blocking `accept()` on a dual-stack listener with both
-  halves live parks on the IPv4 queue, so an IPv6 child is picked up by the
-  5-tick poll (GAP). DRSH writes are non-blocking, so a zero-window peer is
+  halves live parks on `SocketPollWaitQueue()` with a `SocketPollSequence()`
+  check, woken after `g_tcb_lock` release by `tcp::SetAcceptWakeCallback`
+  (`SocketNotifyActivity`) whenever either an IPv4 or IPv6 child hits
+  `ESTABLISHED`. DRSH writes are non-blocking, so a zero-window peer is
   cut off after `kWriteStallMaxTicks`. Tests:
   `tests/host/test_net_socket_w3u_d2.cpp`,
   `tests/host/test_security_pentest_hardening.cpp`.

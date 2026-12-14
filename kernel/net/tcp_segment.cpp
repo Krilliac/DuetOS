@@ -938,10 +938,10 @@ void EnterTimeWait(Tcb& t)
     sched::WaitQueueWakeAll(&t.write_wq);
 }
 
-void NotifyParentAccept(Tcb& child)
+bool NotifyParentAccept(Tcb& child)
 {
     if (child.parent_listener == 0)
-        return;
+        return false;
     Tcb* parent = TcbFromId(child.parent_listener);
     if (parent == nullptr || !parent->is_listener)
     {
@@ -952,7 +952,7 @@ void NotifyParentAccept(Tcb& child)
         SendSegment(child, kFlagRst | kFlagAck, child.snd_nxt, child.rcv_nxt, nullptr, 0);
         ++g_stats.rst_tx;
         DropTcb(u32(&child - &g_tcbs[0]));
-        return;
+        return false;
     }
     if (parent->backlog_count >= parent->backlog_max)
     {
@@ -964,7 +964,7 @@ void NotifyParentAccept(Tcb& child)
         SendSegment(child, kFlagRst | kFlagAck, child.snd_nxt, child.rcv_nxt, nullptr, 0);
         ++g_stats.rst_tx;
         DropTcb(u32(&child - &g_tcbs[0]));
-        return;
+        return false;
     }
     parent->backlog_ring[parent->backlog_head] = MakeId(u32(&child - &g_tcbs[0]), child.generation);
     parent->backlog_head = (parent->backlog_head + 1) % kListenBacklogMax;
@@ -976,6 +976,7 @@ void NotifyParentAccept(Tcb& child)
         --parent->syn_backlog_count;
     child.parent_listener = 0; // one-shot push
     sched::WaitQueueWakeAll(&parent->accept_wq);
+    return true;
 }
 
 void DropTcb(u32 idx)
@@ -1372,7 +1373,8 @@ bool DeliverPayload(Tcb& t, u32 seq, const u8* data, u32 len)
     return false;
 }
 
-void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len, u8 ip_ecn)
+void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len, u8 ip_ecn,
+                    bool* out_woke_accept)
 {
     Tcb& t = g_tcbs[idx];
     (void)peer_ip;
@@ -1573,7 +1575,8 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
                 t.rtx_queue[i].len = 0;
             t.rtx_deadline = 0;
             t.state = State::Established;
-            NotifyParentAccept(t);
+            if (NotifyParentAccept(t) && out_woke_accept != nullptr)
+                *out_woke_accept = true;
             sched::WaitQueueWakeAll(&t.connect_wq);
             // Fall through to data processing.
         }
@@ -2096,6 +2099,23 @@ void HandleListenSynV6(u32 listener_idx, const NetInterfaceSnapshot& interface, 
 
 } // namespace internal
 
+namespace
+{
+constinit AcceptWakeFn g_accept_wake_cb = nullptr;
+
+void InvokeAcceptWakeCallback()
+{
+    const AcceptWakeFn cb = __atomic_load_n(&g_accept_wake_cb, __ATOMIC_ACQUIRE);
+    if (cb != nullptr)
+        cb();
+}
+} // namespace
+
+void SetAcceptWakeCallback(AcceptWakeFn fn)
+{
+    __atomic_store_n(&g_accept_wake_cb, fn, __ATOMIC_RELEASE);
+}
+
 void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len, u8 ip_ecn)
 {
     using namespace internal;
@@ -2127,8 +2147,11 @@ void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip,
     const u32 idx = LookupExact(interface.binding, local_ip, dst_port, peer_ip, src_port);
     if (idx != kTcbCap)
     {
-        DeliverSegment(idx, peer_mac, peer_ip, tcp, tcp_len, ip_ecn);
+        bool woke_accept = false;
+        DeliverSegment(idx, peer_mac, peer_ip, tcp, tcp_len, ip_ecn, &woke_accept);
         sync::SpinLockRelease(g_tcb_lock, lock_flags);
+        if (woke_accept)
+            InvokeAcceptWakeCallback();
         return;
     }
 
@@ -2199,8 +2222,11 @@ void OnSegmentV6(u32 iface_index, const MacAddress& peer_mac, const Ipv6Address&
     const u32 idx = LookupExactV6(interface.binding, dst_ip6, dst_port, peer_ip6, src_port);
     if (idx != kTcbCap)
     {
-        DeliverSegment(idx, peer_mac, Ipv4Address{}, tcp, tcp_len, ip_ecn);
+        bool woke_accept = false;
+        DeliverSegment(idx, peer_mac, Ipv4Address{}, tcp, tcp_len, ip_ecn, &woke_accept);
         sync::SpinLockRelease(g_tcb_lock, lock_flags);
+        if (woke_accept)
+            InvokeAcceptWakeCallback();
         return;
     }
 
