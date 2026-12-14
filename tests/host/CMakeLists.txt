@@ -5270,6 +5270,9 @@ host_kernel_function(diag_minidump_emit_serialise diag/minidump.cpp "void EmitMi
 # exiting process's own reference, socket refs are generation-tagged, and DNS
 # answers are readable only through their query receipt (transaction + owner).
 # Real kernel/net/{socket,stack}.cpp under the hosted net shim.
+# Links the hosted Rust parser staticlib and compiles the production net TUs
+# (GNU builtins / inline asm), so like net_stack_restart it is Unix/Clang only.
+if(NOT MSVC)
 add_host_test(net_socket_ownership_deep)
 target_compile_definitions(test_net_socket_ownership_deep PRIVATE DUETOS_HOST_TEST=1)
 target_compile_options(
@@ -5316,6 +5319,7 @@ set_property(
     TARGET test_net_socket_ownership_deep
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
 )
+endif()
 
 # Deep-pass L3 (B-S5): SCM_RIGHTS in-flight descriptors are keyed by target
 # socket incarnation; enqueue after the target's close, or onto a recycled
@@ -5517,6 +5521,8 @@ target_link_libraries(test_web_priv_fs_write_w2f PRIVATE Threads::Threads)
 # close() queues the FIN behind unsent data, full-MSS segments with
 # timestamps/SACK fit one Ethernet frame, and a peer-half-closed child stays
 # accept()able (real stack + TCP TUs, frames injected via NetStackInjectRx).
+# Needs the hosted Rust parser staticlib (defined only off MSVC): Unix/Clang only.
+if(NOT MSVC)
 add_host_test(tcp_w2i_close_mss_accept)
 target_compile_definitions(test_tcp_w2i_close_mss_accept PRIVATE DUETOS_HOST_TEST=1)
 target_compile_options(
@@ -5570,6 +5576,7 @@ set_property(
     TARGET test_tcp_w2i_close_mss_accept
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
 )
+endif()
 
 # w2h (U7): HPET disable paths zero the period with the MMIO window, and the
 # bounded TSC calibration loop (time/tsc_calibrate.h) ends on a dead, frozen,
@@ -6667,6 +6674,8 @@ host_kernel_function(linux_pipe_try_callsites subsystems/linux/syscall_io.cpp "i
 host_kernel_function(linux_pipe_try_callsites subsystems/linux/pidfd_splice.cpp "i64 DoSplice" lptc_do_splice)
 host_kernel_function(linux_pipe_try_callsites subsystems/linux/pidfd_splice.cpp "i64 DoTee" lptc_do_tee)
 host_kernel_function(linux_pipe_try_callsites subsystems/linux/pidfd_splice.cpp "i64 DoVmsplice" lptc_do_vmsplice)
+# net_loopback_pipe_try links the hosted Rust parser staticlib (defined only off MSVC): Unix/Clang only.
+if(NOT MSVC)
 add_host_test(net_loopback_pipe_try)
 target_compile_definitions(test_net_loopback_pipe_try PRIVATE DUETOS_HOST_TEST=1 DUETOS_NET_STUBS_EXTERNAL_PIPES=1)
 target_compile_options(test_net_loopback_pipe_try PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-variable -Wno-unused-parameter)
@@ -6676,6 +6685,7 @@ target_sources(test_net_loopback_pipe_try PRIVATE "${CMAKE_SOURCE_DIR}/../../ker
 add_dependencies(test_net_loopback_pipe_try duetos_net_parsers_host_rust)
 target_link_libraries(test_net_loopback_pipe_try PRIVATE Threads::Threads "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
 set_property(TARGET test_net_loopback_pipe_try APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
+endif()
 # fu-vm: SYS_VM_ALLOCATE/FREE/PROTECT case bodies + kNtVmMaxRangeBytes extracted verbatim from syscall.cpp (page-loop cap, refusals, foreign caller); Win32VmapProtectTracked foreign-JIT caller authority (vmap_syscall.cpp); runtime-DLL TLS never published before a failable step (pe_loader.cpp UnwindRuntimeTlsSlotBlocks).
 function(fuvm_extract_span target source begin_marker end_marker output)
     set(path "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/${source}")
