@@ -44,6 +44,7 @@
 #include <thread>
 
 #define KLOG_INFO_V(...) ((void)0)
+#define KLOG_DEBUG(...) ((void)0)
 
 // ---------------------------------------------------------------------------
 // Real mutex-backed spinlock for TSan concurrency testing of g_history_lock.
@@ -56,6 +57,9 @@ std::mutex g_w3_spin_mutex;
 std::atomic<u32> g_w3_lock_acquires{0};
 using UnlockHookFn = void (*)();
 std::atomic<UnlockHookFn> g_w3_unlock_once{nullptr};
+// Releases to let pass before g_w3_unlock_once fires (0 = the next one).
+std::atomic<u32> g_w3_unlock_skip{0};
+std::atomic<u32> g_w3_lock_releases{0};
 } // namespace
 
 IrqFlags SpinLockAcquire(SpinLock&)
@@ -68,6 +72,16 @@ IrqFlags SpinLockAcquire(SpinLock&)
 void SpinLockRelease(SpinLock&, IrqFlags)
 {
     g_w3_spin_mutex.unlock();
+    g_w3_lock_releases.fetch_add(1u, std::memory_order_relaxed);
+    if (g_w3_unlock_once.load(std::memory_order_acquire) == nullptr)
+    {
+        return;
+    }
+    if (g_w3_unlock_skip.load(std::memory_order_acquire) != 0u)
+    {
+        g_w3_unlock_skip.fetch_sub(1u, std::memory_order_acq_rel);
+        return;
+    }
     UnlockHookFn fn = g_w3_unlock_once.exchange(nullptr, std::memory_order_acq_rel);
     if (fn != nullptr)
     {
@@ -140,15 +154,26 @@ i64 SysCheckpointOpExecute(CheckpointOp, SyscallCallerAuth* auth, CheckpointOpRe
     return 0;
 }
 
+// One-task binding table: ShellSubmit binds Serial around a COM1 line, and
+// Dispatch (below) records the channel the line actually ran on.
+bool g_w3_bound = false;
+AuthChannel g_w3_bound_channel = AuthChannel::Local;
+
 AuthChannel AuthTaskChannelOr(u64, AuthChannel fallback)
 {
-    return fallback;
+    return g_w3_bound ? g_w3_bound_channel : fallback;
 }
-bool AuthTaskChannelBind(u64, AuthChannel)
+bool AuthTaskChannelBind(u64, AuthChannel channel)
 {
+    g_w3_bound = true;
+    g_w3_bound_channel = channel;
     return true;
 }
-void AuthTaskChannelUnbind(u64) {}
+void AuthTaskChannelUnbind(u64)
+{
+    g_w3_bound = false;
+    g_w3_bound_channel = AuthChannel::Local;
+}
 } // namespace duetos::core
 
 namespace duetos::proc::checkpoint
@@ -169,7 +194,9 @@ bool g_w3_admin = false;
 u32 g_w3_admin_checks = 0;
 i32 g_w3_exit = 0;
 u32 g_w3_dispatch_calls = 0;
+u32 g_w3_local_dispatches = 0;
 std::string g_w3_last_dispatched;
+duetos::core::AuthChannel g_w3_last_dispatch_channel = duetos::core::AuthChannel::Local;
 
 void ConsoleWrite(const char* s)
 {
@@ -196,6 +223,11 @@ void Dispatch(char* line)
 {
     ++g_w3_dispatch_calls;
     g_w3_last_dispatched = (line != nullptr) ? line : "";
+    g_w3_last_dispatch_channel = duetos::core::AuthTaskChannelOr(1u, duetos::core::AuthChannel::Local);
+    if (g_w3_last_dispatch_channel == duetos::core::AuthChannel::Local)
+    {
+        ++g_w3_local_dispatches;
+    }
 }
 void Prompt() {}
 // RequireAdmin's contract (shell_security.cpp): false + a DENIED line for a
@@ -459,6 +491,7 @@ void TestSubmitRacingWipeDoesNotPush()
     // (1) Without an intervening wipe, ShellSubmit snapshots g_input, clears it,
     //     pushes the line to history, and dispatches it.
     sh::g_w3_dispatch_calls = 0;
+    sh::g_w3_local_dispatches = 0;
     sh::g_w3_last_dispatched.clear();
     std::strcpy(g_input, "echo live-submit");
     g_len = 16u;
@@ -476,11 +509,20 @@ void TestSubmitRacingWipeDoesNotPush()
         EXPECT_TRUE(newest != nullptr && std::strcmp(newest, "echo live-submit") == 0);
     }
 
+    EXPECT_EQ(sh::g_w3_local_dispatches, 0u);
+    EXPECT_TRUE(sh::g_w3_last_dispatch_channel == AuthChannel::Serial);
+    EXPECT_FALSE(g_w3_bound);
+
     // (2) Inject ShellHistorySecureWipe() on the exact g_history_lock release
     //     after ShellSubmit() snapshots g_input and submit_wipe_gen, BEFORE
     //     ShellSubmit() calls HistoryPush(..., &submit_wipe_gen). The stale
     //     pre-wipe line must NOT be pushed into the wiped ring (catches passing
-    //     nullptr instead of &submit_wipe_gen in shell.cpp).
+    //     nullptr instead of &submit_wipe_gen in shell.cpp), must NOT be
+    //     dispatched in the session the wipe started, and above all must not
+    //     run as Local: the wipe clears g_line_from_serial, so reading the mark
+    //     after the snapshot's lock hold lost the COM1 origin.
+    sh::g_w3_dispatch_calls = 0;
+    sh::g_w3_local_dispatches = 0;
     std::strcpy(g_input, "echo pre-wipe-real-submit");
     g_len = 25u;
     __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
@@ -492,6 +534,58 @@ void TestSubmitRacingWipeDoesNotPush()
     EXPECT_EQ(g_history_count, 0u);
     EXPECT_EQ(g_history_serial, 0u);
     EXPECT_TRUE(AllZero(g_history, sizeof(g_history)));
+    EXPECT_EQ(sh::g_w3_dispatch_calls, 0u);
+    EXPECT_EQ(sh::g_w3_local_dispatches, 0u);
+    EXPECT_FALSE(g_w3_bound);
+    EXPECT_FALSE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
+}
+
+// A COM1-typed line racing a wipe at EVERY lock release inside ShellSubmit:
+// it never runs as Local, and it runs at all only when the wipe lands after
+// the final pre-Dispatch generation check (the wipe is then ordered after the
+// line, which keeps its Serial binding). Every earlier wipe drops the line
+// (old code dispatched it: as Local at release 0, as stale Serial later).
+void TestSerialSubmitRacingWipeNeverRunsLocal()
+{
+    using namespace duetos::core;
+    video::ConsoleMuxReset();
+    g_shell_session = video::kConsoleSessionDefault;
+    ShellHistorySecureWipe();
+
+    // Count the lock releases of an un-raced COM1 submit.
+    sh::g_w3_dispatch_calls = 0;
+    std::strcpy(g_input, "echo count-releases");
+    g_len = 19u;
+    __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
+    const u32 before = duetos::sync::g_w3_lock_releases.load(std::memory_order_relaxed);
+    ShellSubmit();
+    const u32 releases = duetos::sync::g_w3_lock_releases.load(std::memory_order_relaxed) - before;
+    EXPECT_EQ(sh::g_w3_dispatch_calls, 1u);
+    EXPECT_TRUE(releases >= 2u); // snapshot + pre-Dispatch check, at least
+
+    for (u32 k = 0; k < releases; ++k)
+    {
+        ShellHistorySecureWipe();
+        sh::g_w3_dispatch_calls = 0;
+        sh::g_w3_local_dispatches = 0;
+        std::strcpy(g_input, "echo com1-racing-wipe");
+        g_len = 21u;
+        __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
+        duetos::sync::g_w3_unlock_skip.store(k, std::memory_order_release);
+        duetos::sync::g_w3_unlock_once.store(&ShellHistorySecureWipe, std::memory_order_release);
+        ShellSubmit();
+        EXPECT_EQ(duetos::sync::g_w3_unlock_once.load(std::memory_order_acquire), nullptr); // the wipe ran
+        EXPECT_EQ(sh::g_w3_local_dispatches, 0u);
+        EXPECT_EQ(sh::g_w3_dispatch_calls, (k + 1u == releases) ? 1u : 0u);
+        if (sh::g_w3_dispatch_calls != 0u)
+        {
+            EXPECT_TRUE(sh::g_w3_last_dispatch_channel == AuthChannel::Serial);
+        }
+        EXPECT_FALSE(g_w3_bound); // the drop path released the binding too
+        EXPECT_EQ(g_history_count, 0u);
+        EXPECT_TRUE(AllZero(g_history, sizeof(g_history)));
+    }
+    duetos::sync::g_w3_unlock_skip.store(0u, std::memory_order_release);
 }
 
 // Deterministic recall-vs-wipe race proof: when ShellHistorySecureWipe runs
@@ -746,6 +840,7 @@ int main()
     TestCheckpointListVerifyAdminOnly();
     TestHistorySecureWipeAllSessions();
     TestSubmitRacingWipeDoesNotPush();
+    TestSerialSubmitRacingWipeNeverRunsLocal();
     TestRecallRacingWipeDoesNotLand();
     TestMergedSwitchAndFallbackSingleLock();
     TestConcurrentSwitchPreservesSerialOrigin();

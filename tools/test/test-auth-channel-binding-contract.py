@@ -15,7 +15,10 @@ WHY
       - the keyboard and COM1 share one line buffer, so every COM1 edit is
         bracketed by ShellSerialEditScope (marked before and after, counted
         while open) and ShellSubmit snapshots the line before reading that
-        origin: a marked line runs bound as Serial whoever submits it (a
+        origin, both in one g_history_lock hold (a history wipe clears the
+        mark under that lock, so it cannot land between them), and drops a
+        line whose session was wiped after the snapshot instead of
+        dispatching it: a marked line runs bound as Serial whoever submits it (a
         mixed line takes the lower trust), with no window between mark and
         edit; the mark follows its console session and is cleared when the
         line is submitted or discarded,
@@ -188,6 +191,26 @@ class AuthChannelBindingContract(unittest.TestCase):
         refuse = fn[bind:dispatch]
         self.assertIn("return;", refuse)
         self.assertEqual(fn.count("Dispatch("), 1)
+        # Line and origin come out of ONE g_history_lock hold. A wipe clears
+        # the mark under that lock; reading it after the release let a wipe in
+        # the gap turn a COM1 line into a Local one.
+        hold = fn.index("SpinLockGuard guard(g_history_lock);")
+        hold_end = fn.index("\n    }\n", hold)
+        self.assertLess(hold, snapshot)
+        self.assertLess(take, hold_end)
+        self.assertLess(edits, hold_end)
+        # A wipe after the snapshot drops the line: the generation is re-checked
+        # under the lock after the bind, right before Dispatch, and the drop
+        # path releases the binding and returns without dispatching.
+        recheck = fn.index("wiped_since_snapshot = g_history_wipe_gen != submit_wipe_gen;")
+        recheck_hold = fn.rindex("SpinLockGuard guard(g_history_lock);", 0, recheck)
+        self.assertNotIn("\n    }\n", fn[recheck_hold:recheck])
+        self.assertLess(bind, recheck_hold)
+        self.assertLess(recheck, dispatch)
+        drop = fn[recheck:dispatch]
+        self.assertIn("if (wiped_since_snapshot)", drop)
+        self.assertIn("AuthTaskChannelUnbind(task_id)", drop)
+        self.assertIn("return;", drop)
         # History keeps the origin; a recalled COM1 entry runs as Serial.
         self.assertIn("HistoryRecallInto(line, recalled, sizeof(recalled), &recalled_serial)", fn)
         self.assertIn("line_from_serial = line_from_serial || recalled_serial;", fn)

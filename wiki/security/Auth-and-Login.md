@@ -350,7 +350,13 @@ login:
   backspace, tab, history recall) is bracketed by `ShellSerialEditScope`.
   The line is marked before the edit and again after it, and the edit is
   counted while it runs. `ShellSubmit` snapshots and resets the buffer
-  before it reads the origin, so the mark cannot be missed. It runs a
+  before it reads the origin, so the mark cannot be missed. Both happen
+  in one `g_history_lock` hold: a history wipe (logout, `Ctrl+Alt+K`)
+  clears the mark under the same lock, so it cannot land between the line
+  and its origin and turn a COM1 line into a Local one. A line whose
+  session was wiped after the snapshot is dropped, not dispatched: the
+  wipe generation is re-checked under the lock right before `Dispatch`.
+  It runs a
   marked line bound as Serial even when a local Enter submits it: a mixed
   line takes the lower trust. The mark is parked with its console session
   on a session switch and cleared when the line is submitted or discarded

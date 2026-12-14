@@ -296,12 +296,19 @@ void ShellSerialEditEnd()
 
 void ShellSubmit()
 {
-    // Take the line out of the shared buffer first, then read its origin. A
-    // COM1 edit visible in the snapshot began (ShellSerialEditBegin) before
-    // it, so the reads below see either its open count or its mark; an edit
-    // that lands after the snapshot belongs to the next line (End marks it).
+    // Take the line AND its origin out of the shared state in one
+    // g_history_lock hold. ShellHistorySecureWipe clears g_line_from_serial
+    // under the same lock, so a wipe lands either before the snapshot (line
+    // and mark both gone) or after it (the generation moves and the line is
+    // dropped before Dispatch). Reading the mark after the release let a wipe
+    // in the gap clear it, and a COM1-typed line ran with Local authority.
+    // Inside the hold the line is copied before its origin is read: a COM1
+    // edit visible in the snapshot began (ShellSerialEditBegin) before it, so
+    // the reads see either its open count or its mark; an edit that lands
+    // after the snapshot belongs to the next line (End marks it).
     char line[kInputMax];
     u64 submit_wipe_gen = 0;
+    bool line_from_serial = false;
     {
         duetos::sync::SpinLockGuard guard(g_history_lock);
         submit_wipe_gen = g_history_wipe_gen;
@@ -313,10 +320,10 @@ void ShellSubmit()
         line[len] = '\0';
         g_len = 0;
         duetos::crypto::VolatileZero(g_input, kInputMax);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        line_from_serial = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
+        line_from_serial = line_from_serial || __atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u;
     }
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    bool line_from_serial = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
-    line_from_serial = line_from_serial || __atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u;
 
     ConsoleWriteChar('\n');
     // Expand a `!!` / `!N` reference BEFORE recording, so history
@@ -370,6 +377,25 @@ void ShellSubmit()
             Prompt();
             return;
         }
+    }
+    // A logout / session-switch wipe after the snapshot ended the session
+    // this line was typed into: drop it instead of running it in the next
+    // one. This is the last g_history_lock hold before Dispatch; a wipe after
+    // it is ordered after this line, which still runs on its own channel.
+    bool wiped_since_snapshot = false;
+    {
+        duetos::sync::SpinLockGuard guard(g_history_lock);
+        wiped_since_snapshot = g_history_wipe_gen != submit_wipe_gen;
+    }
+    if (wiped_since_snapshot)
+    {
+        if (bound_here)
+            duetos::core::AuthTaskChannelUnbind(task_id);
+        duetos::crypto::VolatileZero(line, sizeof(line));
+        // A legitimate race (Enter pressed as the session ended), not a fault.
+        KLOG_DEBUG("shell", "submit: history wiped after snapshot; line dropped");
+        Prompt();
+        return;
     }
     Dispatch(line);
     if (bound_here)

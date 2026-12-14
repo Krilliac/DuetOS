@@ -16935,3 +16935,10 @@ CI run 49286388108 rejected a complete ring3 4-vCPU boot as `missing_completion`
 
 Rejected:
 - Matching the sentinel as a substring or with an unanchored regex. The verifier is anchored so that only the kernel's own sentinel line can pass a boot, not prose or a fragment that happens to contain it.
+
+### ShellSubmit takes a line and its origin in one lock hold and drops a line wiped after the snapshot (2026-12-14, W2 ag-wave3-polish)
+`ShellSubmit` reads `g_line_from_serial` (exchange) and `g_serial_edits` inside the same `g_history_lock` hold that copies and clears `g_input`. `ShellHistorySecureWipe` clears the mark under that lock, so a wipe that ran between a post-release read and the snapshot let a COM1-typed line run with Local authority. Before `Dispatch`, after the Serial bind, `ShellSubmit` re-checks `g_history_wipe_gen` under the lock; a moved generation drops the line (binding released, line zeroed, fresh prompt, DEBUG log only, since Enter pressed as a session ends is a legitimate race). `tests/host/test_w3s_e2_shell.cpp` injects a wipe at every lock release inside `ShellSubmit`; `tools/test/test-auth-channel-binding-contract.py` pins the ordering.
+
+Rejected:
+- Holding `g_history_lock` across `Dispatch`. Commands sleep, log and take other locks; the spinlock would invert with the serial lock and stall every history reader.
+- Re-checking only in `HistoryPush`. That kept stale lines out of the ring but still ran them in the next user's session.
