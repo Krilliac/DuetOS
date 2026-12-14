@@ -743,22 +743,42 @@ void TestReadlinkBufsizNonPositive()
     char buf[32];
     std::memset(buf, 0x5A, sizeof(buf));
 
-    // bufsiz == 0 and negative bufsiz must fail with -EINVAL on DoReadlink.
+    // bufsiz == 0 and negative 32-bit `int` bufsiz must fail with -EINVAL on
+    // DoReadlink (Linux SYSCALL_DEFINE3 narrows the register to `int`).
     EXPECT_EQ(DoReadlink(Addr("/d/abs"), Addr(buf), 0), kEINVAL);
     EXPECT_EQ(DoReadlink(Addr("/d/abs"), Addr(buf), static_cast<u64>(-1)), kEINVAL);
     EXPECT_EQ(DoReadlink(Addr("/d/abs"), Addr(buf), 0x8000000000000000ull), kEINVAL);
+    EXPECT_EQ(DoReadlink(Addr("/d/abs"), Addr(buf), 0x80000000ull), kEINVAL);
+    EXPECT_EQ(DoReadlink(Addr("/d/abs"), Addr(buf), 0xFFFFFFFFull), kEINVAL);
+    EXPECT_EQ(DoReadlink(Addr("/d/abs"), Addr(buf), 0x100000000ull), kEINVAL);
     EXPECT_EQ(DoReadlink(Addr("/proc/self/exe"), Addr(buf), 0), kEINVAL);
     EXPECT_EQ(DoReadlink(0, 0, 0), kEINVAL); // checked before user_path copy
     EXPECT_EQ(buf[0], 0x5A);
 
     // Same for DoReadlinkat (AT_FDCWD, absolute path, relative dirfd, bad dirfd).
     EXPECT_EQ(DoReadlinkat(kAtFdCwd, Addr("/d/abs"), Addr(buf), 0), kEINVAL);
+    EXPECT_EQ(DoReadlinkat(kAtFdCwd, Addr("/d/abs"), Addr(buf), 0x80000000ull), kEINVAL);
+    EXPECT_EQ(DoReadlinkat(kAtFdCwd, Addr("/d/abs"), Addr(buf), 0xFFFFFFFFull), kEINVAL);
+    EXPECT_EQ(DoReadlinkat(kAtFdCwd, Addr("/d/abs"), Addr(buf), 0x100000000ull), kEINVAL);
     EXPECT_EQ(DoReadlinkat(3, Addr("abs"), Addr(buf), 0), kEINVAL);
     EXPECT_EQ(DoReadlinkat(3, Addr("abs"), Addr(buf), static_cast<u64>(-1)), kEINVAL);
     EXPECT_EQ(DoReadlinkat(3, Addr("abs"), Addr(buf), 0x8000000000000000ull), kEINVAL);
+    EXPECT_EQ(DoReadlinkat(3, Addr("abs"), Addr(buf), 0x80000000ull), kEINVAL);
+    EXPECT_EQ(DoReadlinkat(3, Addr("abs"), Addr(buf), 0xFFFFFFFFull), kEINVAL);
+    EXPECT_EQ(DoReadlinkat(3, Addr("abs"), Addr(buf), 0x100000000ull), kEINVAL);
     EXPECT_EQ(DoReadlinkat(99, Addr("abs"), Addr(buf), 0), kEINVAL); // checked before dirfd
     EXPECT_EQ(buf[0], 0x5A);
     EXPECT_EQ(g_ramvol_stat_calls, 0u);
+
+    // Upper-32-bit garbage with a positive low 32-bit int narrows to 2 bytes.
+    std::memset(buf, 0x5A, sizeof(buf));
+    EXPECT_EQ(DoReadlink(Addr("/d/abs"), Addr(buf), 0x100000002ull), 2);
+    EXPECT_EQ(std::string_view(buf, 2), "/e");
+    EXPECT_EQ(buf[2], 0x5A);
+    std::memset(buf, 0x5A, sizeof(buf));
+    EXPECT_EQ(DoReadlinkat(3, Addr("rel"), Addr(buf), 0x100000002ull), 2);
+    EXPECT_EQ(std::string_view(buf, 2), "su");
+    EXPECT_EQ(buf[2], 0x5A);
 
     // Positive controls: truncation and full reads still work.
     std::memset(buf, 0, sizeof(buf));
