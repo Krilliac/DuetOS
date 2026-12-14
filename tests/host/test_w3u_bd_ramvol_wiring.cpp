@@ -56,6 +56,9 @@ int g_ramvol_stat_calls = 0;
 int g_ramvol_node_id_of_calls = 0;
 int g_ramvol_write_calls = 0;
 u64 g_ramvol_write_node_id = 0x4242ull;
+// DuetFS-only paths the extracted functions can reach (LinuxDuetFsOpenCreate,
+// DuetFsNodeModeOr). Every test here is RamVol, so none may be taken.
+int g_unexpected_duetfs_calls = 0;
 
 void ResetFakes()
 {
@@ -294,6 +297,11 @@ u32 DuetFsUnlinkPathTracked(const Device*, u32, const u8*, usize)
 {
     return 0;
 }
+u32 DuetFsNodeModeOr(u32, u32, u32 fallback)
+{
+    ++g_unexpected_duetfs_calls;
+    return fallback;
+}
 } // namespace duetfs
 
 namespace ext4
@@ -423,11 +431,6 @@ bool StrEq(const char* a, const char* b)
     return a != nullptr && b != nullptr && std::strcmp(a, b) == 0;
 }
 
-u64 StrLen(const char* s)
-{
-    return s != nullptr ? std::strlen(s) : 0;
-}
-
 void CopyCStringBounded(char* dst, u64 cap, const char* src)
 {
     if (dst == nullptr || cap == 0)
@@ -487,6 +490,8 @@ i64 BindSimpleRegularFd(core::Process*, const core::Process::LinuxFd&, u64)
     return 7;
 }
 
+#include "w3ubd_wire_dir_fd_perm.inc"
+
 } // namespace
 
 const char* StripFatPrefix(const char* p)
@@ -533,6 +538,14 @@ i64 LinuxCgroupFstatToBuf(const core::Process::LinuxFd&, u8*)
 i64 LinuxCgroupOpen(core::Process*, const char*, u64)
 {
     return kENOENT;
+}
+
+// OpenCanonicalPath's DuetFS O_CREAT arm (covered by test_w3u_bd_fs_metadata);
+// a RamVol open must never reach it.
+i64 LinuxDuetFsOpenCreate(core::Process*, const fs::VfsBackendTarget&, u64, u64, fs::VfsNode*)
+{
+    ++g_unexpected_duetfs_calls;
+    return kEIO;
 }
 
 #include "w3ubd_wire_fill_stat_raw.inc"
@@ -697,7 +710,7 @@ void TestLinuxOpenExclUsesRamVolCreateExclusive()
     ResetFakes();
     g_ramvol_exists = false;
     g_excl_status = fs::RamVolCreateStatus::Exists;
-    EXPECT_EQ(duetos::subsystems::linux::internal::OpenCanonicalPath(&proc, "/tmp/race", kExclFlags, true),
+    EXPECT_EQ(duetos::subsystems::linux::internal::OpenCanonicalPath(&proc, "/tmp/race", kExclFlags, true, 0644),
               duetos::subsystems::linux::internal::kEEXIST);
     EXPECT_EQ(g_excl_calls, 1);
     EXPECT_EQ(g_non_excl_create_calls, 0);
@@ -705,27 +718,27 @@ void TestLinuxOpenExclUsesRamVolCreateExclusive()
     // Missing parent -> -ENOENT.
     ResetFakes();
     g_excl_status = fs::RamVolCreateStatus::NotFound;
-    EXPECT_EQ(duetos::subsystems::linux::internal::OpenCanonicalPath(&proc, "/tmp/missing/f", kExclFlags, true),
+    EXPECT_EQ(duetos::subsystems::linux::internal::OpenCanonicalPath(&proc, "/tmp/missing/f", kExclFlags, true, 0644),
               duetos::subsystems::linux::internal::kENOENT);
     EXPECT_EQ(g_excl_calls, 1);
 
     // Out of frames / quota -> -ENOMEM.
     ResetFakes();
     g_excl_status = fs::RamVolCreateStatus::NoMemory;
-    EXPECT_EQ(duetos::subsystems::linux::internal::OpenCanonicalPath(&proc, "/tmp/full", kExclFlags, true),
+    EXPECT_EQ(duetos::subsystems::linux::internal::OpenCanonicalPath(&proc, "/tmp/full", kExclFlags, true, 0644),
               duetos::subsystems::linux::internal::kENOMEM);
     EXPECT_EQ(g_excl_calls, 1);
 
     // Success -> fd bound without calling RamVolCreate.
     ResetFakes();
     g_excl_status = fs::RamVolCreateStatus::Created;
-    EXPECT_EQ(duetos::subsystems::linux::internal::OpenCanonicalPath(&proc, "/tmp/ok", kExclFlags, true), 7);
+    EXPECT_EQ(duetos::subsystems::linux::internal::OpenCanonicalPath(&proc, "/tmp/ok", kExclFlags, true, 0644), 7);
     EXPECT_EQ(g_excl_calls, 1);
     EXPECT_EQ(g_non_excl_create_calls, 0);
 
     // Non-exclusive O_CREAT still uses RamVolCreate.
     ResetFakes();
-    EXPECT_EQ(duetos::subsystems::linux::internal::OpenCanonicalPath(&proc, "/tmp/nonexcl", 0x40u | 0x1u, true), 7);
+    EXPECT_EQ(duetos::subsystems::linux::internal::OpenCanonicalPath(&proc, "/tmp/nonexcl", 0x40u | 0x1u, true, 0644), 7);
     EXPECT_EQ(g_excl_calls, 0);
     EXPECT_EQ(g_non_excl_create_calls, 1);
 }
@@ -768,5 +781,6 @@ int main()
     TestLinuxStatReportsStoredRamVolMode();
     TestLinuxOpenExclUsesRamVolCreateExclusive();
     TestWin32CreateUsesRamVolCreateExclusive();
+    EXPECT_EQ(g_unexpected_duetfs_calls, 0);
     return duetos_host_test::finish_main("w3u_bd_ramvol_wiring");
 }
