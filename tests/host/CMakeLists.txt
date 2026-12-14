@@ -7272,3 +7272,11 @@ add_executable(test_entropy_seed_stuck_cpu_w3s_a7 test_entropy_seed_w3s_a7.cpp "
 target_compile_definitions(test_entropy_seed_stuck_cpu_w3s_a7 PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1 DUETOS_RANDOM_HOST_CPU_STUB=1 W3S_A7_STUCK_CPU=1)
 target_link_libraries(test_entropy_seed_stuck_cpu_w3s_a7 PRIVATE host_test_helper Threads::Threads)
 add_test(NAME entropy_seed_stuck_cpu_w3s_a7 COMMAND test_entropy_seed_stuck_cpu_w3s_a7)
+# w3u-bd held wiring: Linux stat/fstat report stored RamVol mode; Linux O_CREAT|O_EXCL and Win32 SYS_FILE_CREATE use RamVolCreateExclusive.
+add_host_test(w3u_bd_ramvol_wiring)
+target_compile_definitions(test_w3u_bd_ramvol_wiring PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "void FillStatRaw" w3ubd_wire_fill_stat_raw)
+host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "bool LinuxFillStatFromSnapshot" w3ubd_wire_fill_stat_snap)
+host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "i64 LinuxStatCanonicalPath" w3ubd_wire_stat_canon)
+host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "i64 OpenCanonicalPath" w3ubd_wire_open_canon)
+host_kernel_function(w3u_bd_ramvol_wiring fs/file_route.cpp "u64 CreateForProcess" w3ubd_wire_create_for_process)

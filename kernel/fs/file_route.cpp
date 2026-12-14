@@ -1645,20 +1645,14 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
         if (!reservation.IsValid())
             return u64(-1);
         // SYS_FILE_CREATE is create-new (kernel32 CreateFile unlinks first
-        // for CREATE_ALWAYS), like the NTFS and DuetFS arms above. RamVolCreate
-        // itself succeeds on an existing file, so refuse any existing name
-        // here: never write init bytes into, or roll back (unlink), a file
-        // this call did not create.
-        // GAP: check-then-create — a file created under the same name by
-        // another task between this check and RamVolCreate is adopted as
-        // ours (the node-id check below still never unlinks a different
-        // node) — revisit when RamVol grows an exclusive create (shared with
-        // Linux O_CREAT|O_EXCL).
-        if (duetos::fs::RamVolStat(rv_abs, nullptr, nullptr, nullptr))
+        // for CREATE_ALWAYS), like the NTFS and DuetFS arms above.
+        // RamVolCreateExclusive refuses any existing name (and any name
+        // created concurrently) in one RamVol lock hold, and returns the id of
+        // the node this call created so init-write or publish rollback never
+        // touches a file this call did not create.
+        duetos::u64 created_node = 0;
+        if (duetos::fs::RamVolCreateExclusive(rv_abs, &created_node) != duetos::fs::RamVolCreateStatus::Created)
             return u64(-1);
-        if (!duetos::fs::RamVolCreate(rv_abs))
-            return u64(-1);
-        const duetos::u64 created_node = duetos::fs::RamVolNodeIdOf(rv_abs);
         // Roll back only the node this call created, never whatever holds
         // the name by now.
         auto rollback_create = [&]()
