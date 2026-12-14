@@ -211,7 +211,8 @@ static_assert(kHistoryCap <= 8, "g_history_serial holds one bit per history slot
 /// Record a submitted line (acquires g_history_lock). `from_serial`: COM1
 /// edited it. A duplicate of the newest entry is not stored again but keeps
 /// the lower trust of the two.
-void HistoryPush(const char* line, bool from_serial = false);
+void HistoryPushLocked(const char* line, bool from_serial);
+bool HistoryPush(const char* line, bool from_serial = false, const u64* expected_wipe_gen = nullptr);
 /// Reset g_history_cursor to 0 under g_history_lock.
 void HistoryResetCursor();
 /// Caller must hold g_history_lock (or be in a single-threaded host test).
@@ -226,16 +227,13 @@ bool HistoryEntryFromSerial(const char* entry);
 /// HistoryOriginSwitchLocked / HistoryOriginFallbackLocked require
 /// `g_history_lock` to already be held so callers (`ShellSwitchSession`,
 /// `ShellActiveSession`) swap the mux ring and origin bits atomically in one
-/// critical section. `HistoryOriginSwitch` / `HistoryOriginFallback` are
-/// locking wrappers for standalone callers/tests.
+/// critical section.
 /// HistoryOriginWipeAllLocked: clears g_history_serial, all parked session
 /// history origin bits, and all parked `g_session_line_serial` marks while
 /// g_history_lock is already held (called from ShellHistorySecureWipe).
 inline constexpr u32 kOriginSessions = 8;
 bool HistoryOriginSwitchLocked(u32 from_sid, u32 to_sid, bool outgoing_line);
-bool HistoryOriginSwitch(u32 from_sid, u32 to_sid, bool outgoing_line);
 bool HistoryOriginFallbackLocked();
-bool HistoryOriginFallback();
 void HistoryOriginWipeAllLocked();
 const char* HistoryExpand(const char* line);
 

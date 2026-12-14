@@ -37,11 +37,16 @@ constexpr u32 kPersistenceMaxTimeCost = 16;
 constexpr u32 kPersistenceMaxParallelism = 4;
 
 // Set (atomically) when PersistenceEncode refuses on an unseeded pool or
-// PersistenceArmDeferredSeal() is called; doubles as the once-per-boot WARN
-// latch and the "a seal was dropped" marker that PersistenceTakeDeferredSeal
-// claims after seeding. Encoders run concurrently (auth and rbac re-seal on
-// every mutation), so a plain bool would be a data race.
+// PersistenceArmDeferredSeal() is called; serves purely as the "a seal was
+// dropped" marker that PersistenceTakeDeferredSeal claims after seeding.
+// Encoders run concurrently (auth and rbac re-seal on every mutation), so a
+// plain bool would be a data race.
 constinit u32 g_refused_unseeded = 0;
+
+// Dedicated once-per-boot WARN latch for PersistenceEncode's first refusal
+// (kept separate from g_refused_unseeded so a seal-side
+// PersistenceArmDeferredSeal() never suppresses PersistenceEncode's WARN).
+constinit u32 g_warned_unseeded = 0;
 
 // Atomic exchange on g_refused_unseeded. GCC/Clang builtin in the kernel;
 // std::atomic_ref under MSVC (host tests), the rcu.h pattern. acq_rel: the
@@ -52,6 +57,15 @@ u32 ExchangeRefusedUnseeded(u32 value)
     return std::atomic_ref<u32>(g_refused_unseeded).exchange(value, std::memory_order_acq_rel);
 #else
     return __atomic_exchange_n(&g_refused_unseeded, value, __ATOMIC_ACQ_REL);
+#endif
+}
+
+u32 ExchangeWarnedUnseeded(u32 value)
+{
+#if defined(_MSC_VER)
+    return std::atomic_ref<u32>(g_warned_unseeded).exchange(value, std::memory_order_acq_rel);
+#else
+    return __atomic_exchange_n(&g_warned_unseeded, value, __ATOMIC_ACQ_REL);
 #endif
 }
 
@@ -253,10 +267,10 @@ bool PersistenceEncode(const u8* records, u32 record_count, u32 record_size, con
     // redundant re-seal.
     if (!duetos::core::RandomIsSeeded())
     {
-        const bool first_refusal = ExchangeRefusedUnseeded(1u) == 0u;
+        (void)ExchangeRefusedUnseeded(1u);
         if (!duetos::core::RandomIsSeeded())
         {
-            if (first_refusal)
+            if (ExchangeWarnedUnseeded(1u) == 0u)
             {
                 KLOG_WARN("persistence",
                           "encode refused: entropy pool not seeded (no CPU RNG, no TPM/virtio-rng credit "

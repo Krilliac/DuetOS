@@ -176,22 +176,32 @@ void TestHistoryOrigin()
 
     // Marks follow their console session (the mux swaps the rings; here
     // only the bits move). Session 0 has no serial entries.
+    auto origin_switch = [](u32 from_sid, u32 to_sid, bool outgoing_line) -> bool
+    {
+        duetos::sync::SpinLockGuard guard(g_history_lock);
+        return HistoryOriginSwitchLocked(from_sid, to_sid, outgoing_line);
+    };
+    auto origin_fallback = []() -> bool
+    {
+        duetos::sync::SpinLockGuard guard(g_history_lock);
+        return HistoryOriginFallbackLocked();
+    };
     g_history_serial = 0;
-    Check(!HistoryOriginSwitch(0, 1, /*outgoing_line=*/true), "origin-switch-to-1");
+    Check(!origin_switch(0, 1, /*outgoing_line=*/true), "origin-switch-to-1");
     HistoryPush("id", /*from_serial=*/true); // typed on COM1 in session 1
     Check(g_history_serial != 0, "origin-session1-serial");
-    Check(HistoryOriginSwitch(1, 0, false) && g_history_serial == 0, "origin-back-to-0-line-mark");
-    Check(!HistoryOriginSwitch(0, 1, false) && g_history_serial != 0, "origin-session1-parked");
+    Check(origin_switch(1, 0, false) && g_history_serial == 0, "origin-back-to-0-line-mark");
+    Check(!origin_switch(0, 1, false) && g_history_serial != 0, "origin-session1-parked");
     // Session 1 closes externally: the fallback reloads session 0's ring,
     // so session 0's bits come back and session 1's are dropped, never
     // parked as session 0's at the next switch.
-    Check(!HistoryOriginFallback() && g_history_serial == 0, "origin-fallback-loads-session0");
-    (void)HistoryOriginSwitch(0, 2, false);
-    (void)HistoryOriginSwitch(2, 0, false);
+    Check(!origin_fallback() && g_history_serial == 0, "origin-fallback-loads-session0");
+    (void)origin_switch(0, 2, false);
+    (void)origin_switch(2, 0, false);
     Check(g_history_serial == 0, "origin-fallback-no-leak-into-session0");
     // An unknown session id is treated as all-serial (fails safe).
-    Check(HistoryOriginSwitch(0, 99, false) && g_history_serial == 0xFF, "origin-unknown-session");
-    (void)HistoryOriginSwitch(99, 0, false);
+    Check(origin_switch(0, 99, false) && g_history_serial == 0xFF, "origin-unknown-session");
+    (void)origin_switch(99, 0, false);
 }
 
 // A session closed from another task between an open-check and the mux
@@ -219,8 +229,18 @@ void TestFallbackObservedOnce()
     const ShellSessionLiveView view{input, &len, history, &head, &count, &cursor, &active, &redraw};
 
     // Origin bits: session 0 has none parked; session 1's are live.
+    auto origin_switch = [](u32 from_sid, u32 to_sid, bool outgoing_line) -> bool
+    {
+        duetos::sync::SpinLockGuard guard(g_history_lock);
+        return HistoryOriginSwitchLocked(from_sid, to_sid, outgoing_line);
+    };
+    auto origin_fallback = []() -> bool
+    {
+        duetos::sync::SpinLockGuard guard(g_history_lock);
+        return HistoryOriginFallbackLocked();
+    };
     g_history_serial = 0;
-    (void)HistoryOriginSwitch(0, 1, false);
+    (void)origin_switch(0, 1, false);
     g_history_serial = 0x01;
 
     // A separate pre-check sees session 1 open; the close lands right after.
@@ -232,12 +252,12 @@ void TestFallbackObservedOnce()
     Check(fell_back && sid == kConsoleSessionDefault && count == 1 && history[0][0] == 'z',
           "fallback-race-resolve-reports-own-check");
     if (fell_back)
-        (void)HistoryOriginFallback();
+        (void)origin_fallback();
     Check(g_history_serial == 0, "fallback-race-origin-follows-ring");
 
     // The same close between ShellActiveSession and the switch: the switch
     // reports its own fallback, so session 0 is the outgoing session.
-    (void)HistoryOriginSwitch(0, 1, false);
+    (void)origin_switch(0, 1, false);
     g_history_serial = 0x01;
     g_fake_sessions[1].open = true;
     active = 1;
@@ -246,7 +266,7 @@ void TestFallbackObservedOnce()
     Check(ShellMuxSwitchLive(2, view, &fell_back) && fell_back && active == 2, "fallback-race-switch-reports");
     fell_back = true;
     Check(!ShellMuxSwitchLive(1, view, &fell_back) && !fell_back, "fallback-switch-to-closed-not-fallback");
-    (void)HistoryOriginFallback();
+    (void)origin_fallback();
 }
 
 } // namespace

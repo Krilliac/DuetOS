@@ -82,9 +82,10 @@ bool g_confirm_answer = false; // the operator typed REPROVISION
 duetos::core::AuthChannel g_confirm_channel = duetos::core::AuthChannel::Local;
 duetos::u32 g_confirm_calls = 0;
 duetos::u32 g_unlock_prompts = 0;
-std::string g_unlock_answer;   // empty: the prompt times out
-std::string g_new_passphrase;  // empty: the sealpass=set prompt is abandoned
-int g_seeded_checks_left = -1; // core::RandomIsSeeded: -1 always true, else true this many more times
+std::string g_unlock_answer;    // empty: the prompt times out
+std::string g_new_passphrase;   // empty: the sealpass=set prompt is abandoned
+int g_seeded_checks_left = -1;  // core::RandomIsSeeded: -1 always true, else true this many more times
+int g_unseeded_checks_left = 0; // if > 0, return false this many times before consulting g_seeded_checks_left
 
 duetos::u32 g_unavailable_calls = 0;
 duetos::u32 g_attach_calls = 0;
@@ -146,6 +147,11 @@ bool CmdlineMatches(const char* cmdline, const char* key, const char* want)
 }
 bool RandomIsSeeded()
 {
+    if (g_unseeded_checks_left > 0)
+    {
+        --g_unseeded_checks_left;
+        return false;
+    }
     if (g_seeded_checks_left < 0)
         return true;
     if (g_seeded_checks_left == 0)
@@ -842,6 +848,19 @@ void TestDeferredSealFlushAfterNoEntropy()
     EXPECT_FALSE(duetos::security::PersistenceTakeDeferredSeal());
     EXPECT_FALSE(duetos::security::PersistenceFlushDeferredSeals());
     EXPECT_EQ(g_deferred_flush_calls, 1u);
+
+    // Pin the race-correct Random() arm independently of StoreSave's NoEntropy
+    // arm: first RandomIsSeeded() in Random() returns false -> Random() arms
+    // PersistenceArmDeferredSeal() -> second RandomIsSeeded() returns true
+    // (pool seeded mid-check), so StoreSave returns true (never hitting case
+    // SealStoreSaveResult::NoEntropy). The marker MUST still be armed.
+    g_unseeded_checks_left = 1;
+    g_seeded_checks_left = -1;
+    EXPECT_TRUE(g_attached_store.save(g_attached_store.ctx, reinterpret_cast<const duetos::u8*>(kAccountsV2),
+                                      static_cast<duetos::u32>(sizeof(kAccountsV2))));
+    EXPECT_EQ(g_unseeded_checks_left, 0);
+    EXPECT_TRUE(duetos::security::PersistenceTakeDeferredSeal());
+    EXPECT_FALSE(duetos::security::PersistenceTakeDeferredSeal());
     duetos::security::PersistenceSetDeferredSealHandler(nullptr);
 }
 

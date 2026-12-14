@@ -304,6 +304,13 @@ int main()
     EXPECT_FALSE(core::RandomIsSeeded());
 #endif
 
+    // Arm the deferred-seal marker from the seal-boot side first: this must
+    // NOT suppress PersistenceEncode's own once-per-boot refusal WARN below
+    // (separate g_warned_unseeded latch).
+#ifndef W3S_A7_RED_BASELINE
+    sec::PersistenceArmDeferredSeal();
+#endif
+
     // 0. First refusal and first health-check rejection, four threads at
     //    once: each once-per-boot latch logs exactly one WARN.
     //    The barrier keeps every thread's RandomMix (and its latch access)

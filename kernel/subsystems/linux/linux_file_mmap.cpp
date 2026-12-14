@@ -212,6 +212,11 @@ i64 FileCtxWrite(void* opaque, u64 offset, const void* src, u64 len, u64 file_si
         if (len > file_size - offset)
             len = file_size - offset;
         // A retired node id may belong to another file now: never write it.
+        // GAP: DuetFsNodeGeneration checks g_node_gens_lock before
+        // duetfs_write_in_place takes the DuetFS metadata lock, so an unlink
+        // plus node-id reuse in between can write into the new file within its
+        // live size — revisit by passing expected generation into the
+        // metadata-locked FFI.
         if (fs::duetfs::DuetFsNodeGeneration(snap.vfs_volume, snap.first_cluster) != snap.vfs_generation)
             return kEIO;
         // In place against the node's LIVE size, checked under the DuetFS

@@ -217,7 +217,12 @@ class SealBootContract(unittest.TestCase):
         # come from a hardware-seeded pool or not at all (the TSC-seeded DRBG
         # is modelable); behaviour: test_seal_key_s4 / test_seal_boot_s4.
         rnd = body(SEAL_BOOT, "bool Random(")
-        self.assertLess(rnd.index("if (!core::RandomIsSeeded())"), rnd.index("core::RandomFillBytes("))
+        first_check = rnd.index("if (!core::RandomIsSeeded())")
+        arm = rnd.index("security::PersistenceArmDeferredSeal();")
+        second_check = rnd.index("if (!core::RandomIsSeeded())", arm)
+        self.assertLess(first_check, arm)
+        self.assertLess(arm, second_check)
+        self.assertLess(second_check, rnd.index("core::RandomFillBytes("))
         self.assertIn("return false;", rnd)
         for src in (SEAL_KEY, SEAL_STORE):
             self.assertNotRegex(src, r"(?m)^\s*p\.random\(", "a seal draw must check the platform's refusal")

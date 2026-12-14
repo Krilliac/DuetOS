@@ -200,18 +200,8 @@ constinit u32 g_history_cursor = 0;
 constinit u8 g_history_serial = 0;
 constinit u64 g_history_wipe_gen = 0;
 
-void HistoryPush(const char* line, bool from_serial)
+void HistoryPushLocked(const char* line, bool from_serial)
 {
-    // Skip empty submissions and duplicates of the newest entry —
-    // matches every shell users are used to. A `!` history
-    // reference is never recorded: ShellSubmit records the line it
-    // expands to, and a stored "!!" would make `!!` recall itself
-    // (unbounded Dispatch recursion).
-    if (line[0] == '\0' || line[0] == '!')
-    {
-        return;
-    }
-    duetos::sync::SpinLockGuard guard(g_history_lock);
     if (g_history_count > 0)
     {
         const u32 newest = (g_history_head + kHistoryCap - 1) % kHistoryCap;
@@ -235,6 +225,26 @@ void HistoryPush(const char* line, bool from_serial)
     {
         ++g_history_count;
     }
+}
+
+bool HistoryPush(const char* line, bool from_serial, const u64* expected_wipe_gen)
+{
+    // Skip empty submissions and duplicates of the newest entry —
+    // matches every shell users are used to. A `!` history
+    // reference is never recorded: ShellSubmit records the line it
+    // expands to, and a stored "!!" would make `!!` recall itself
+    // (unbounded Dispatch recursion).
+    if (line[0] == '\0' || line[0] == '!')
+    {
+        return false;
+    }
+    duetos::sync::SpinLockGuard guard(g_history_lock);
+    if (expected_wipe_gen != nullptr && g_history_wipe_gen != *expected_wipe_gen)
+    {
+        return false;
+    }
+    HistoryPushLocked(line, from_serial);
+    return true;
 }
 
 void HistoryResetCursor()
@@ -273,22 +283,10 @@ bool HistoryOriginSwitchLocked(u32 from_sid, u32 to_sid, bool outgoing_line)
     return to_sid >= kOriginSessions || g_session_line_serial[to_sid];
 }
 
-bool HistoryOriginSwitch(u32 from_sid, u32 to_sid, bool outgoing_line)
-{
-    duetos::sync::SpinLockGuard guard(g_history_lock);
-    return HistoryOriginSwitchLocked(from_sid, to_sid, outgoing_line);
-}
-
 bool HistoryOriginFallbackLocked()
 {
     g_history_serial = g_session_history_serial[0];
     return g_session_line_serial[0];
-}
-
-bool HistoryOriginFallback()
-{
-    duetos::sync::SpinLockGuard guard(g_history_lock);
-    return HistoryOriginFallbackLocked();
 }
 
 void HistoryOriginWipeAllLocked()

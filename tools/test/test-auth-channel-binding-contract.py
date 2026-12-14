@@ -191,7 +191,8 @@ class AuthChannelBindingContract(unittest.TestCase):
         # History keeps the origin; a recalled COM1 entry runs as Serial.
         self.assertIn("HistoryRecallInto(line, recalled, sizeof(recalled), &recalled_serial)", fn)
         self.assertIn("line_from_serial = line_from_serial || recalled_serial;", fn)
-        self.assertIn("HistoryPush(line, line_from_serial)", fn)
+        self.assertIn("submit_wipe_gen = g_history_wipe_gen;", fn)
+        self.assertIn("HistoryPush(line, line_from_serial, &submit_wipe_gen)", fn)
 
     def test_history_recall_keeps_origin(self) -> None:
         for name in ("void ShellHistoryPrev()", "void ShellHistoryNext()"):
@@ -211,8 +212,10 @@ class AuthChannelBindingContract(unittest.TestCase):
         self.assertIn("&recalled_serial)", recall[:bind])
         self.assertLess(bind, recall.index("Dispatch(recalled);"))
         self.assertLess(recall.index("Dispatch(recalled);"), recall.index("AuthTaskChannelUnbind(task_id)"))
-        push = body(SHELL_STATE, "void HistoryPush(const char* line, bool from_serial)")
-        self.assertIn("g_history_serial", push)
+        push = body(SHELL_STATE, "bool HistoryPush(const char* line, bool from_serial, const u64* expected_wipe_gen)")
+        self.assertIn("g_history_wipe_gen != *expected_wipe_gen", push)
+        push_locked = body(SHELL_STATE, "void HistoryPushLocked(const char* line, bool from_serial)")
+        self.assertIn("g_history_serial", push_locked)
 
     def test_mark_cleared_on_discard_and_parked_per_session(self) -> None:
         intr = body(SHELL, "void ShellInterruptLine()")

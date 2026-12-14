@@ -153,10 +153,10 @@ constinit bool g_shell_self_test_passed = false;
 constinit bool g_line_from_serial = false;
 constinit u32 g_serial_edits = 0;
 // Per-session parking of the line mark and the history origin bits lives in
-// shell_state.cpp (HistoryOriginSwitch / HistoryOriginFallback).
+// shell_state.cpp (HistoryOriginSwitchLocked / HistoryOriginFallbackLocked).
 static_assert(duetos::drivers::video::kMaxMuxSessions == kOriginSessions,
               "origin marks are parked per console mux session");
-static_assert(duetos::drivers::video::kConsoleSessionDefault == 0u, "HistoryOriginFallback loads session 0");
+static_assert(duetos::drivers::video::kConsoleSessionDefault == 0u, "HistoryOriginFallbackLocked loads session 0");
 
 static_assert(duetos::drivers::video::kMuxLineEditCap == kInputMax, "console_mux line cap must match shell kInputMax");
 static_assert(duetos::drivers::video::kMuxHistoryDepth == kHistoryCap,
@@ -301,14 +301,19 @@ void ShellSubmit()
     // it, so the reads below see either its open count or its mark; an edit
     // that lands after the snapshot belongs to the next line (End marks it).
     char line[kInputMax];
-    u32 len = (g_len < kInputMax) ? g_len : kInputMax - 1u;
-    for (u32 i = 0; i < len; ++i)
+    u64 submit_wipe_gen = 0;
     {
-        line[i] = g_input[i];
+        duetos::sync::SpinLockGuard guard(g_history_lock);
+        submit_wipe_gen = g_history_wipe_gen;
+        const u32 len = (g_len < kInputMax) ? g_len : kInputMax - 1u;
+        for (u32 i = 0; i < len; ++i)
+        {
+            line[i] = g_input[i];
+        }
+        line[len] = '\0';
+        g_len = 0;
+        duetos::crypto::VolatileZero(g_input, kInputMax);
     }
-    line[len] = '\0';
-    g_len = 0;
-    duetos::crypto::VolatileZero(g_input, kInputMax);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     bool line_from_serial = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
     line_from_serial = line_from_serial || __atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u;
@@ -346,7 +351,7 @@ void ShellSubmit()
     }
     if (!ShellLineHasSecret(line, &ShellSecretLookup))
     {
-        HistoryPush(line, line_from_serial);
+        (void)HistoryPush(line, line_from_serial, &submit_wipe_gen);
     }
     HistoryResetCursor();
     // A line COM1 touched runs as Serial input even when a local Enter (an

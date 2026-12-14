@@ -390,7 +390,39 @@ void TestHistorySecureWipeAllSessions()
         EXPECT_TRUE(AllZero(g_history, sizeof(g_history)));
         EXPECT_FALSE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
     }
-    EXPECT_FALSE(HistoryOriginFallback());
+    {
+        duetos::sync::SpinLockGuard guard(g_history_lock);
+        EXPECT_FALSE(HistoryOriginFallbackLocked());
+    }
+}
+
+// Review5 follow-up: an in-flight ShellSubmit that copied g_input before
+// ShellHistorySecureWipe must NOT push the pre-wipe line into the new
+// session's ring once the wipe bumps g_history_wipe_gen.
+void TestSubmitRacingWipeDoesNotPush()
+{
+    using namespace duetos::core;
+    video::ConsoleMuxReset();
+    g_shell_session = video::kConsoleSessionDefault;
+    ShellHistorySecureWipe();
+
+    u64 captured_gen = 0;
+    {
+        duetos::sync::SpinLockGuard guard(g_history_lock);
+        captured_gen = g_history_wipe_gen;
+    }
+
+    // Matching generation: push succeeds.
+    EXPECT_TRUE(HistoryPush("echo before-wipe", /*from_serial=*/true, &captured_gen));
+    EXPECT_EQ(g_history_count, 1u);
+
+    // Wipe intervenes before a second in-flight submit pushes its snapshot.
+    ShellHistorySecureWipe();
+    EXPECT_EQ(g_history_count, 0u);
+    EXPECT_FALSE(HistoryPush("echo stale-pre-wipe", /*from_serial=*/true, &captured_gen));
+    EXPECT_EQ(g_history_count, 0u);
+    EXPECT_EQ(g_history_serial, 0u);
+    EXPECT_TRUE(AllZero(g_history, sizeof(g_history)));
 }
 
 // Deterministic recall-vs-wipe race proof: when ShellHistorySecureWipe runs
@@ -644,6 +676,7 @@ int main()
 {
     TestCheckpointListVerifyAdminOnly();
     TestHistorySecureWipeAllSessions();
+    TestSubmitRacingWipeDoesNotPush();
     TestRecallRacingWipeDoesNotLand();
     TestMergedSwitchAndFallbackSingleLock();
     TestConcurrentSwitchPreservesSerialOrigin();
