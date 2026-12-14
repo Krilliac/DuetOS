@@ -7202,6 +7202,8 @@ host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_stub.cpp "i64
 host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_stub.cpp "i64 DoAcct" bh_acct)
 host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_stub.cpp "i64 DoSync" bh_sync)
 host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_stub.cpp "i64 DoSyncfs" bh_syncfs)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_misc.cpp "i64 DoPpoll" bh_ppoll)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_misc.cpp "i64 DoPselect6" bh_pselect6)
 # w3s-b4: G4 Linux syscall policy - B-S8 read/write on socket fds need kCapNet (DoWrite arm in linux_tty_serial_cap_deep, DoRead arm in linux_pipe_try_callsites), B-S20 openat2 validates struct open_how + RESOLVE_BENEATH/IN_ROOT/NO_SYMLINKS/NO_MAGICLINKS walk, B-S26 readlink of filesystem links needs kCapFsRead, B-S28 chdir resolves and requires a directory.
 host_kernel_function(linux_tty_serial_cap_deep subsystems/linux/syscall_io.cpp "bool LinuxSocketFdIoAllowed" lts_socket_fd_gate)
 host_kernel_function(linux_pipe_try_callsites subsystems/linux/syscall_io.cpp "bool LinuxSocketFdIoAllowed" lptc_socket_fd_gate)
@@ -7280,3 +7282,7 @@ host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "boo
 host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "i64 LinuxStatCanonicalPath" w3ubd_wire_stat_canon)
 host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "i64 OpenCanonicalPath" w3ubd_wire_open_canon)
 host_kernel_function(w3u_bd_ramvol_wiring fs/file_route.cpp "u64 CreateForProcess" w3ubd_wire_create_for_process)
+# w3u-bh held patches: clone B36/B37 (CLONE_VM without CLONE_VFORK -> -EINVAL; no parent-side CLONE_CHILD_SETTID write).
+add_host_test(linux_clone_w3ubh)
+target_compile_definitions(test_linux_clone_w3ubh PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(linux_clone_w3ubh subsystems/linux/syscall_clone.cpp "i64 DoClone" bh_do_clone)

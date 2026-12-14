@@ -38,6 +38,7 @@
 #include "subsystems/linux/syscall_internal.h"
 
 #include "arch/x86_64/serial.h"
+#include "fs/duetfs.h"
 #include "fs/fat32.h"
 #include "mm/paging.h"
 #include "proc/process.h"
@@ -417,9 +418,6 @@ i64 DoUmount2(u64 target, u64 flags)
 // unpublishes the slot and then takes that same lock before it zeroes the
 // Volume, so a slot still published once the lock is held cannot be torn
 // down mid-read (an unlocked read could flush the zeroed block_handle 0).
-// GAP: DuetFS disk volumes have no fs-layer flush entry point, so sync()
-// leaves them to fsync / syncfs, which flush the fd's own volume — revisit
-// when fs/duetfs exports a per-mount flush.
 // GAP: a volume whose lock stays held past kSyncVolumeLockTicks (a wedged or
 // very long FAT32 operation) is skipped, not flushed, so sync() cannot hang
 // with it — revisit when fs/fat32 exports a blocking, revalidating flush.
@@ -442,6 +440,9 @@ i64 DoSync()
             (void)fs::fat32::Fat32SyncStatus(volume);
         fs::fat32::Fat32EndBestEffortForVolume(volume);
     }
+    const u32 duetfs_count = fs::duetfs::DiskMountCount();
+    for (u32 index = 0; index < duetfs_count; ++index)
+        (void)fs::duetfs::DiskMountFlush(index);
     return 0;
 }
 

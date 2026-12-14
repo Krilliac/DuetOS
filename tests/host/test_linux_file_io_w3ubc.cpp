@@ -81,6 +81,11 @@ u32 g_duet_last_off = 0;
 u32 g_readv_calls = 0;
 u32 g_sync_calls = 0; // DoSync (the old sync_file_range path)
 u32 g_fat_syncs = 0;  // Fat32SyncStatus calls
+u32 g_fat_unlocked_syncs = 0;
+bool g_fat_lock_held = false;
+bool g_fat_lock_busy = false;
+bool g_fat_forget_on_lock = false;
+bool g_fat_slot_present = true;
 u32 g_block_flushes = 0;
 u32 g_last_flush_handle = 0;
 duetos::i32 g_flush_rc = 0;
@@ -312,12 +317,27 @@ namespace duetos::fs::fat32
 {
 const Volume* Fat32Volume(u32)
 {
-    return &g_fat_volume;
+    return g_fat_slot_present ? &g_fat_volume : nullptr;
 }
 Fat32SyncResult Fat32SyncStatus(const Volume*)
 {
     ++g_fat_syncs;
+    if (!g_fat_lock_held)
+        ++g_fat_unlocked_syncs;
     return (g_flush_rc < 0) ? Fat32SyncResult::Failed : Fat32SyncResult::Durable;
+}
+bool Fat32BeginBestEffortForVolume(const Volume*, u64)
+{
+    if (g_fat_lock_busy)
+        return false;
+    if (g_fat_forget_on_lock)
+        g_fat_slot_present = false;
+    g_fat_lock_held = true;
+    return true;
+}
+void Fat32EndBestEffortForVolume(const Volume*)
+{
+    g_fat_lock_held = false;
 }
 bool Fat32VolumeIsReadOnly(const Volume*)
 {
@@ -622,6 +642,11 @@ void Reset()
     g_readv_calls = 0;
     g_sync_calls = 0;
     g_fat_syncs = 0;
+    g_fat_unlocked_syncs = 0;
+    g_fat_lock_held = false;
+    g_fat_lock_busy = false;
+    g_fat_forget_on_lock = false;
+    g_fat_slot_present = true;
     g_block_flushes = 0;
     g_last_flush_handle = 0;
     g_flush_rc = 0;
@@ -960,6 +985,11 @@ void TestFsync()
     // sync_file_range: ESPIPE on a pipe, EINVAL on bad flags / range, a
     // WRITE request flushes, a wait-only one does not; never the DoSync stub.
     g_fat_syncs = 0;
+    g_fat_unlocked_syncs = 0;
+    g_fat_lock_held = false;
+    g_fat_lock_busy = false;
+    g_fat_forget_on_lock = false;
+    g_fat_slot_present = true;
     EXPECT_EQ(DoSyncFileRange(3, 0, 0, 2), kESPIPE);
     EXPECT_EQ(DoSyncFileRange(6, 0, 0, 8), kEINVAL);
     EXPECT_EQ(DoSyncFileRange(6, ~0ull, 1, 2), kEINVAL);
@@ -1136,6 +1166,27 @@ int main()
     TestFsyncReadOnlyBackends();
     TestFsyncDirectory();
     TestFsyncNeedsFsWrite();
+    // Held patch w3u-bh: LinuxFlushFat32Volume acquires the volume lock and
+    // re-checks the slot before flushing (matches DoSync teardown safety).
+    {
+        Reset();
+        EXPECT_EQ(LinuxFlushFat32Volume(0), 0);
+        EXPECT_EQ(g_fat_syncs, 1u);
+        EXPECT_EQ(g_fat_unlocked_syncs, 0u);
+        EXPECT_FALSE(g_fat_lock_held);
+
+        Reset();
+        g_fat_forget_on_lock = true;
+        EXPECT_EQ(LinuxFlushFat32Volume(0), kEIO);
+        EXPECT_EQ(g_fat_syncs, 0u);
+        EXPECT_FALSE(g_fat_lock_held);
+
+        Reset();
+        g_fat_lock_busy = true;
+        EXPECT_EQ(LinuxFlushFat32Volume(0), kEIO);
+        EXPECT_EQ(g_fat_syncs, 0u);
+        EXPECT_FALSE(g_fat_lock_held);
+    }
     TestSendfileCursorShortWrite();
     TestSendfileByKindNotNumber();
     return duetos_host_test::finish_main("linux_file_io_w3ubc");

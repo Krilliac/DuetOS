@@ -1550,10 +1550,20 @@ namespace
 
 // Flush FAT32 volume `volume_index`: 0, or EIO when the flush failed. A
 // device without a flush command (Fat32SyncStatus NoBarrier) is not an error.
+// Take the volume's own lock and re-check the published slot before reading
+// `volume`: Fat32ForgetVolume unpublishes the slot and takes the same lock
+// before zeroing Volume (matching DoSync's teardown safety).
 i64 LinuxFlushFat32Volume(u32 volume_index)
 {
     const auto* volume = fs::fat32::Fat32Volume(volume_index);
-    const bool ok = volume != nullptr && fs::fat32::Fat32SyncStatus(volume) != fs::fat32::Fat32SyncResult::Failed;
+    if (volume == nullptr)
+        return kEIO;
+    constexpr u64 kSyncVolumeLockTicks = 10 * fs::fat32::kFat32BestEffortTicks; // 5 s at 100 Hz
+    if (!fs::fat32::Fat32BeginBestEffortForVolume(volume, kSyncVolumeLockTicks))
+        return kEIO;
+    const bool ok = fs::fat32::Fat32Volume(volume_index) == volume &&
+                    fs::fat32::Fat32SyncStatus(volume) != fs::fat32::Fat32SyncResult::Failed;
+    fs::fat32::Fat32EndBestEffortForVolume(volume);
     return ok ? 0 : kEIO;
 }
 

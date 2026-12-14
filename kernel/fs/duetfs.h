@@ -500,6 +500,12 @@ u32 DiskMountCount();
 /// if out of range).
 u32 DiskMountHandle(u32 index);
 
+/// Flush the device cache under registered on-disk mount `index` (NVMe
+/// Flush / ATA FLUSH CACHE EXT / virtio FLUSH). True when durable or when the
+/// device has no flush command; false on a flush error or a bad index.
+/// Task context (the flush sleeps).
+bool DiskMountFlush(u32 index);
+
 /// Mount point string (e.g. `"/disks/duetfs0"`) for registered on-disk mount
 /// `index`, or `nullptr` if out of range.
 const char* DiskMountPoint(u32 index);

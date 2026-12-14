@@ -889,6 +889,14 @@ u32 DiskMountHandle(u32 index)
     return h;
 }
 
+bool DiskMountFlush(u32 index)
+{
+    const u32 handle = DiskMountHandle(index);
+    if (handle == kBootHandleSentinel)
+        return false;
+    return drivers::storage::BlockDeviceFlush(handle) >= 0;
+}
+
 const char* DiskMountPoint(u32 index)
 {
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_mount_registry_lock);
