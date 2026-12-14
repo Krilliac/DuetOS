@@ -204,6 +204,21 @@ counter-bound stores, where a power cut that loses the unflushed
 `AUTH.DUE.tmp` after the increment leaves the next boot RolledBack (fail
 closed, RAM-only until an admin replace), never on an older store.
 
+Entropy: the install root key, the passphrase salt and wrap nonce, and every
+`AUTH.DUE` nonce come only from a kernel pool a hardware RNG has seeded
+(`core::RandomIsSeeded`: CPU RDSEED/RDRAND, TPM2 GetRandom or virtio-rng;
+the TSC-seeded DRBG alone is modelable). `SealPlatform::random` returns
+false otherwise and the core refuses with `NoEntropy`, the same rule as
+`PersistenceEncode`. Provisioning draws everything before the TPM counter
+is defined, so a refusal writes nothing and leaves the TPM untouched (the
+next seeded boot provisions, never `CounterExists`); a confirmed
+re-provision checks the pool before it removes the old store; a save
+refusal stages nothing, leaves the counter and `AUTH.DUE` alone and keeps
+the epoch, so a save after the pool is seeded later in the boot commits.
+Each refusal is a WARN and the accounts stay RAM-only; serial sentinel
+`[seal] auth store not sealed: no hardware RNG seeded the entropy pool;
+RAM-only`.
+
 The passphrase prompt reads COM1 and the PS/2 keyboard directly (the
 serial input pump and keyboard reader start after Devices), one byte from
 each per pass so neither starves the other, never echoes, waits 60 s per
@@ -225,6 +240,10 @@ boot`.
 
 - GAP: a system disk that registers after the boot pass is not attached
   until the next boot (no late attach).
+- GAP: a machine with no RDRAND/RDSEED, no TPM and no virtio-rng never
+  seeds the entropy pool (no jitter collector, `kernel/util/random.h`), so
+  it never provisions or saves a sealed store: accounts stay RAM-only -
+  revisit with the jitter source or a boot-loader RNG handoff.
 - GAP: only a PS/2 (or i8042-emulated) keyboard or COM1 can answer the
   passphrase prompt, and only that keyboard can confirm a re-provision: USB
   HID is not up at this boot stage. A USB-only TPM-less machine times out to
@@ -301,7 +320,9 @@ boot`.
   failed staging, first save), the TPM anchor (substituted passphrase and
   unbound TPM key files refused before any prompt, deletion not silently
   re-provisioned, explicit re-provision bound to the live counter),
-  passphrase attempt limits and timeouts, wipe of keys and scratch.
+  passphrase attempt limits and timeouts, wipe of keys and scratch, and
+  `NoEntropy` (a refused IRK, salt or nonce draw writes nothing, defines no
+  counter; a refused store nonce stages nothing and a later save commits).
 - `tests/host/test_seal_lookup_s4.cpp` - the tri-state root-file lookup
   over the real FAT32 driver: with every device read failing, all three
   seal names are errors, never absent; a root directory over several
@@ -322,15 +343,19 @@ boot`.
   delete, lookup, flush, TPM seal or key-file write midway ends RAM-only
   (`AuthSealedStoreUnavailable`), never the public-key store; a foreign key
   file is never a re-provision target; a flush-less device warns and
-  completes. Twelve single-decision mutations of `seal_boot.cpp` each fail
-  it.
+  completes; an unseeded entropy pool (`core::RandomIsSeeded` false) makes
+  no TPM or passphrase root key, no salt and no `AUTH.DUE`, defines no
+  counter, deletes nothing on a confirmed re-provision, and the next seeded
+  boot provisions. Twelve single-decision mutations of `seal_boot.cpp` each
+  fail it.
 - `tools/test/test-seal-boot-contract.py` - boot ordering, fail-closed
   routing, exact epoch rule, no secret on serial / klog, in-tree crypto,
   tri-state file reads (no `Fat32LookupPath` in the glue), the anchor
   running before unseal / prompt / counter define, the operator-gated
   re-provision (Local channel only, also for a `Downgraded` file, old store
   removed first, never a fallback), the root lookup never using `WalkDirChain` /
-  `ReadFatEntry`, the account table fitting the sealed payload.
+  `ReadFatEntry`, the account table fitting the sealed payload, every seal
+  random draw checked and gated on `core::RandomIsSeeded`.
 - `tests/host/test_seal_console_sc.cpp` - compiles `seal_console.cpp`
   over faked port I/O and a faked PS/2 ring: an all-PS/2 line is Local, any
   COM1 byte (all of it, the Enter alone, one letter, a NUL) makes it Serial,

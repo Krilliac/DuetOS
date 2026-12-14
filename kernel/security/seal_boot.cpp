@@ -200,9 +200,16 @@ tpm::TpmNvError CounterIncrement(void*, u64* out)
     return CounterResult(tpm::TpmNvCounterIncrement(tpm::nv::kNvIndexRollbackCounter), out);
 }
 
-void Random(void*, u8* out, u32 len)
+// The seal core's root key, passphrase salt and every AUTH.DUE nonce. An
+// unseeded pool (no RDSEED/RDRAND, TPM or virtio-rng credit yet) is only the
+// TSC-seeded DRBG, so the draw fails and the core refuses (NoEntropy): the
+// accounts stay RAM-only, the same fail-closed rule as PersistenceEncode.
+bool Random(void*, u8* out, u32 len)
 {
+    if (!core::RandomIsSeeded())
+        return false;
     core::RandomFillBytes(out, len);
+    return true;
 }
 
 SealPlatform MakePlatform()
@@ -260,6 +267,9 @@ bool StoreSave(void*, const u8* plain, u32 len)
         return false;
     case SealStoreSaveResult::EpochUnknown:
         KLOG_WARN("seal", "auth store save refused: store epoch unknown this boot");
+        return false;
+    case SealStoreSaveResult::NoEntropy:
+        KLOG_WARN("seal", "auth store save refused: kernel entropy pool not seeded from a hardware RNG (no nonce)");
         return false;
     case SealStoreSaveResult::WriteFailed:
         break;
@@ -322,6 +332,8 @@ const char* ProvisionResultName(SealProvisionResult r)
         return "sealing the key failed";
     case SealProvisionResult::WriteFailed:
         return "SEALKEY.DAT could not be written";
+    case SealProvisionResult::NoEntropy:
+        return "kernel entropy pool not seeded from a hardware RNG (no RDRAND/RDSEED, TPM or virtio-rng)";
     }
     return "unknown";
 }
@@ -402,8 +414,12 @@ bool RemoveIfPresent(const char* path)
 // crash midway leaves the CounterExists state (re-provision again), never a
 // new key next to an old store (which would end Blocked). Then a key bound
 // to the live counter; this boot starts a new store (NoStore -> migrate).
+// An unseeded entropy pool refuses before anything is removed: the new key
+// could not be made, so the old store is not discarded for nothing.
 SealProvisionResult Reprovision(const SealPlatform& p)
 {
+    if (!core::RandomIsSeeded())
+        return SealProvisionResult::NoEntropy;
     if (!RemoveIfPresent(kStoreStaging) || !RemoveIfPresent(kStorePath) || !RemoveIfPresent(kSealKeyPath))
     {
         KLOG_WARN("seal", "re-provision: the old SEALKEY.DAT / AUTH.DUE could not be removed");
@@ -463,6 +479,8 @@ bool Provision(bool reprovision_confirmed)
             arch::SerialWrite("[seal] auth store locked: SEALKEY.DAT missing but the TPM holds the rollback "
                               "counter; accounts RAM-only (sealkey=reprovision to start over)\n");
         }
+        if (r == SealProvisionResult::NoEntropy)
+            arch::SerialWrite("[seal] auth store not sealed: no hardware RNG seeded the entropy pool; RAM-only\n");
         // A key file that may exist, or a TPM anchor that says one did:
         // never fall back to another store.
         if (anchored || r == SealProvisionResult::AlreadyProvisioned || r == SealProvisionResult::CounterExists ||

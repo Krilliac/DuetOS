@@ -364,6 +364,25 @@ SealProvisionResult SealKeyProvision(const SealPlatform& p, SealMode mode, const
     if (anchor == CounterAnchor::Present && (mode == SealMode::Passphrase || !reprovision))
         return SealProvisionResult::CounterExists;
 
+    if (mode == SealMode::Passphrase && !PassphraseLengthOk(passphrase, passphrase_len))
+        return SealProvisionResult::NoTpmNoPassphrase;
+
+    // Every random draw comes first and fails closed: a root key, salt or
+    // nonce from an unseeded pool is never written, and a refusal leaves the
+    // TPM untouched (a counter defined first would turn the next boot's
+    // retry into CounterExists).
+    u8 irk[kIrkBytes];
+    u8 salt[kPassSaltBytes] = {};
+    u8 nonce[kNonceBytes] = {};
+    const bool drawn = p.random(p.ctx, irk, kIrkBytes) &&
+                       (mode != SealMode::Passphrase ||
+                        (p.random(p.ctx, salt, kPassSaltBytes) && p.random(p.ctx, nonce, kNonceBytes)));
+    if (!drawn)
+    {
+        crypto::VolatileZero(irk, sizeof(irk));
+        return SealProvisionResult::NoEntropy;
+    }
+
     if (mode == SealMode::Tpm)
     {
         u64 value = 0;
@@ -383,16 +402,11 @@ SealProvisionResult SealKeyProvision(const SealPlatform& p, SealMode mode, const
         }
         else
         {
+            crypto::VolatileZero(irk, sizeof(irk));
             return SealProvisionResult::CounterUnavailable;
         }
     }
-    else if (!PassphraseLengthOk(passphrase, passphrase_len))
-    {
-        return SealProvisionResult::NoTpmNoPassphrase;
-    }
 
-    u8 irk[kIrkBytes];
-    p.random(p.ctx, irk, kIrkBytes);
     u8 file[kSealKeyFileBytes];
     EncodeMeta(meta, file);
     bool sealed = false;
@@ -416,8 +430,8 @@ SealProvisionResult SealKeyProvision(const SealPlatform& p, SealMode mode, const
         PutU32(file + kOffKdfMemory, kPassKdfMemoryKib);
         PutU32(file + kOffKdfTime, kPassKdfTimeCost);
         PutU32(file + kOffKdfLanes, kPassKdfParallelism);
-        p.random(p.ctx, file + kOffSalt, kPassSaltBytes);
-        p.random(p.ctx, file + kOffNonce, kNonceBytes);
+        Copy(file + kOffSalt, salt, kPassSaltBytes);
+        Copy(file + kOffNonce, nonce, kNonceBytes);
         u8 kek[kKeyBytes];
         if (DeriveKek(passphrase, passphrase_len, file + kOffSalt, kPassKdfMemoryKib, kPassKdfTimeCost,
                       kPassKdfParallelism, kek))

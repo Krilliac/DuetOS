@@ -212,6 +212,23 @@ class SealBootContract(unittest.TestCase):
         for src in (SEAL_KEY, SEAL_BOOT, AUTH):
             self.assertNotIn("SealKeyRewriteAllowed", src)
 
+    def test_seal_randomness_fails_closed_unseeded(self) -> None:
+        # The root key, passphrase salt / wrap nonce and every AUTH.DUE nonce
+        # come from a hardware-seeded pool or not at all (the TSC-seeded DRBG
+        # is modelable); behaviour: test_seal_key_s4 / test_seal_boot_s4.
+        rnd = body(SEAL_BOOT, "bool Random(")
+        self.assertLess(rnd.index("if (!core::RandomIsSeeded())"), rnd.index("core::RandomFillBytes("))
+        self.assertIn("return false;", rnd)
+        for src in (SEAL_KEY, SEAL_STORE):
+            self.assertNotRegex(src, r"(?m)^\s*p\.random\(", "a seal draw must check the platform's refusal")
+        provision = body(SEAL_KEY, "SealProvisionResult SealKeyProvision(")
+        self.assertLess(provision.index("return SealProvisionResult::NoEntropy;"), provision.index("p.counter_ensure("))
+        save = body(SEAL_STORE, "SealStoreSaveResult SealStoreSave(")
+        self.assertIn("if (!p.random(p.ctx, nonce, kNonceBytes))", save)
+        self.assertLess(save.index("p.random("), save.index("p.write_file("))
+        reprov = body(SEAL_BOOT, "SealProvisionResult Reprovision(")
+        self.assertLess(reprov.index("if (!core::RandomIsSeeded())"), reprov.index("RemoveIfPresent("))
+
     def test_root_lookup_never_truncates_silently(self) -> None:
         lookup = body(SYSVOL, "SystemFileLookup SystemVolumeLookupRootFile(")
         self.assertNotIn("WalkDirChain", lookup, "WalkDirChain ends the chain silently on a FAT read failure")
