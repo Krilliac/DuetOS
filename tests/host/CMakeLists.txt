@@ -7030,3 +7030,8 @@ target_link_libraries(test_rtc_cmos_lock_w3u_a5 PRIVATE Threads::Threads)
 add_host_test(time_systemtime_w3u_a5)
 target_sources(test_time_systemtime_w3u_a5 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/util/datetime.cpp")
 host_kernel_function(time_systemtime_w3u_a5 syscall/time_syscall.cpp "u64 RtcToFileTime" w3u_a5_rtc_to_filetime)
+# w3u-a6: IpiCallEach admits only online peers and cancels an unclaimed call to a peer that went offline (B4/U8); ApicIdToDestination8 refuses x2APIC IDs above 0xFF (U6).
+add_host_test(ipi_call_offline_w3u_a6)
+target_compile_definitions(test_ipi_call_offline_w3u_a6 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_ipi_call_offline_w3u_a6 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/cpu/ipi_call.cpp")
+target_link_libraries(test_ipi_call_offline_w3u_a6 PRIVATE Threads::Threads)

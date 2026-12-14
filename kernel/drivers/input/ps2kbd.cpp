@@ -754,7 +754,15 @@ void Ps2KeyboardInit()
     // Destination APIC ID is the BSP — for v0 we pin every device IRQ
     // to CPU 0.
     const u32 gsi = acpi::IsaIrqToGsi(kKbdIsaIrq);
-    const u8 bsp_id = static_cast<u8>(arch::LapicRead(arch::kLapicRegId) >> 24);
+    u8 bsp_id = 0;
+    if (!arch::ApicIdToDestination8(arch::LapicCurrentId(), &bsp_id))
+    {
+        // Routing to a truncated ID would deliver to another CPU (or
+        // none); leave the pin masked and say why.
+        KLOG_WARN_V("drivers/ps2kbd", "BSP APIC ID does not fit an IOAPIC destination; IRQ 1 not routed",
+                    arch::LapicCurrentId());
+        return;
+    }
     arch::IoApicRoute(gsi, kKbdVector, bsp_id, kKbdIsaIrq);
 
     duetos::core::LogWithValue(duetos::core::LogLevel::Info, "drivers/ps2kbd", "routed isa_irq", kKbdIsaIrq);

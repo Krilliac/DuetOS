@@ -48,14 +48,35 @@ inline constexpr u32 kRingSlots = 16;
 inline constexpr u32 kRingMask = kRingSlots - 1;
 static_assert((kRingSlots & kRingMask) == 0, "kRingSlots must be a power of two");
 
-// Slot kind. Cleared back to Free by the consumer (target CPU)
-// after invocation; producers wait for Free before reusing the
-// slot the head index has rolled around to.
-enum class SlotKind : u32
+// Slot state, the low kSlotStateBits of `Slot::kind`. The rest of the
+// word is the producer's ticket (its claimed head index, truncated), so
+// a waiter's cancel CAS can only ever hit ITS OWN arming of the slot,
+// never a later producer's reuse of the same ring index.
+//
+//   Free      -> Armed      producer publish (release store)
+//   Armed     -> Free       consumer claim (CAS); the consumer now owns
+//                           fn/arg/completion and WILL post completion
+//   Armed     -> Cancelled  waiter cancel (CAS); the consumer will skip
+//                           the slot and never touch the completion word
+//   Cancelled -> Free       consumer drain (release store)
+enum class SlotState : u32
 {
     Free = 0,
     Armed = 1,
+    Cancelled = 2,
 };
+inline constexpr u32 kSlotStateBits = 2;
+inline constexpr u32 kSlotStateMask = (1u << kSlotStateBits) - 1u;
+
+constexpr u32 SlotWord(u32 ticket, SlotState state)
+{
+    return (ticket << kSlotStateBits) | static_cast<u32>(state);
+}
+
+constexpr SlotState SlotStateOf(u32 word)
+{
+    return static_cast<SlotState>(word & kSlotStateMask);
+}
 
 struct Slot
 {
@@ -65,7 +86,7 @@ struct Slot
     IpiCallFn fn;
     void* arg;
     volatile u32* completion_word; // nullptr ⇒ fire-and-forget
-    volatile u32 kind;             // SlotKind
+    volatile u32 kind;             // SlotWord(ticket, SlotState)
 };
 
 struct Mailbox
@@ -99,7 +120,9 @@ void ServiceOwnMailboxIfSafe()
 {
     u64 saved_rflags = 0;
     asm volatile("pushfq; pop %0" : "=r"(saved_rflags)::"memory");
+#if !defined(DUETOS_HOST_TEST)
     arch::Cli();
+#endif
     PerCpu* self = CurrentCpu();
     if (self != nullptr && self->cpu_id < acpi::kMaxCpus && !g_in_drain[self->cpu_id])
     {
@@ -108,10 +131,14 @@ void ServiceOwnMailboxIfSafe()
         DrainMailbox(g_mailboxes[cpu_id]);
         g_in_drain[cpu_id] = false;
     }
+#if !defined(DUETOS_HOST_TEST)
     if ((saved_rflags & 0x200u) != 0)
     {
         arch::Sti();
     }
+#else
+    (void)saved_rflags;
+#endif
 }
 
 // IPI vector. Lives in the 240..254 range reserved by traps.cpp
@@ -128,9 +155,12 @@ constexpr u32 kIcrLevelAssert = 1u << 14;
 
 // Soft cap on the wait-completion spin loop. Healthy hardware
 // services an IPI in microseconds; 1M pause iterations is a wide
-// safety margin. Beyond it we bump wait_timeout_count and KLOG_WARN
-// but DO NOT panic — a stuck peer is recoverable; an unconditional
-// panic on a transient LAPIC slowdown would be worse.
+// safety margin. Beyond it we bump wait_timeout_count, KLOG_WARN and
+// re-kick the peer but DO NOT panic — a stuck peer is recoverable; an
+// unconditional panic on a transient LAPIC slowdown would be worse.
+// A cancellable wait (IpiCallEach) additionally abandons a call that a
+// peer observed OFFLINE has still not started after one unanswered
+// kick (see SpinForCompletion).
 inline constexpr u64 kWaitSpinSoftCap = 1'000'000;
 
 // Diagnostic stats. Updated with relaxed atomics — they're
@@ -141,6 +171,17 @@ constinit u64 g_calls_each_total = 0;
 constinit u64 g_invocations_received = 0;
 constinit u64 g_wait_spin_max_loops = 0;
 constinit u64 g_wait_timeout_count = 0;
+constinit u64 g_wait_cancelled_count = 0;
+
+// "This peer is admitted as a live IPI target." `online` is published
+// by SMP bring-up / S3 resume only once the AP will service fixed
+// IPIs (resume: after `scheduler_ready`), and cleared by the S3 park
+// path and by a failed resume, which leaves the PerCpu allocated.
+bool PeerOnline(u32 cpu_id)
+{
+    PerCpu* peer = arch::SmpGetPercpu(cpu_id);
+    return peer != nullptr && __atomic_load_n(&peer->online, __ATOMIC_ACQUIRE);
+}
 
 // Send the IPI at the given target's LAPIC. Wraps `SmpSendIpi`
 // with the fixed-delivery encoding the call mailbox expects. No
@@ -164,7 +205,11 @@ void SendIpiToCpu(u32 cpu_id)
 // full ring after exhausting a short retry budget. A full ring is
 // astonishingly unlikely under normal load; if it ever fires we'd
 // want to learn about it, hence the KLOG_WARN.
-bool MailboxPost(Mailbox& target, IpiCallFn fn, void* arg, volatile u32* completion_word)
+//
+// `*out_ticket` (optional) receives the claimed head index; together
+// with the slot `target.slots[ticket & kRingMask]` it is what
+// TryCancelSlot needs to withdraw this exact posting.
+bool MailboxPost(Mailbox& target, IpiCallFn fn, void* arg, volatile u32* completion_word, u32* out_ticket)
 {
     // Bounded retry on full mailbox. The producer doesn't wait
     // forever — that would risk a deadlock if the target CPU is
@@ -201,7 +246,7 @@ bool MailboxPost(Mailbox& target, IpiCallFn fn, void* arg, volatile u32* complet
         // consumer drain. In practice we already checked the
         // head-tail distance, so this should be one read.
         u32 k = __atomic_load_n(&slot.kind, __ATOMIC_ACQUIRE);
-        while (k != static_cast<u32>(SlotKind::Free))
+        while (SlotStateOf(k) != SlotState::Free)
         {
             asm volatile("pause" ::: "memory");
             k = __atomic_load_n(&slot.kind, __ATOMIC_ACQUIRE);
@@ -212,7 +257,11 @@ bool MailboxPost(Mailbox& target, IpiCallFn fn, void* arg, volatile u32* complet
         // Release-store the arm tag. Pairs with the acquire load
         // in DrainMailbox so the consumer sees fn/arg/completion
         // populated.
-        __atomic_store_n(&slot.kind, static_cast<u32>(SlotKind::Armed), __ATOMIC_RELEASE);
+        __atomic_store_n(&slot.kind, SlotWord(head, SlotState::Armed), __ATOMIC_RELEASE);
+        if (out_ticket != nullptr)
+        {
+            *out_ticket = head;
+        }
         return true;
     }
     KLOG_WARN("cpu/ipi-call", "mailbox full — caller will see no-op");
@@ -236,11 +285,11 @@ void DrainMailbox(Mailbox& self)
         // Acquire-load kind. Pairs with the producer's release
         // store. If we observe Armed, fn/arg/completion_word are
         // guaranteed visible. A producer that won the head CAS
-        // but hasn't released yet leaves kind == Free here — we
+        // but hasn't released yet leaves the state Free here — we
         // just spin briefly waiting for them; we already saw
         // their head bump.
         u32 k = __atomic_load_n(&slot.kind, __ATOMIC_ACQUIRE);
-        while (k != static_cast<u32>(SlotKind::Armed))
+        while (SlotStateOf(k) == SlotState::Free)
         {
             asm volatile("pause" ::: "memory");
             k = __atomic_load_n(&slot.kind, __ATOMIC_ACQUIRE);
@@ -248,12 +297,29 @@ void DrainMailbox(Mailbox& self)
         IpiCallFn fn = slot.fn;
         void* arg = slot.arg;
         volatile u32* completion = slot.completion_word;
-        // Mark slot Free BEFORE bumping tail. The Free store has
-        // release semantics; the tail bump uses release so a
-        // future producer sees an in-bounds slot in Free state.
-        __atomic_store_n(&slot.kind, static_cast<u32>(SlotKind::Free), __ATOMIC_RELEASE);
+        // Claim the slot against a waiter's cancel: exactly one of
+        // our Armed->Free CAS and its Armed->Cancelled CAS wins. A
+        // cancelled slot is consumed WITHOUT running fn or touching
+        // the completion word, whose stack frame may already be gone.
+        // Either way the slot goes Free BEFORE tail moves, so a future
+        // producer sees an in-bounds slot in Free state.
+        bool claimed = false;
+        if (SlotStateOf(k) == SlotState::Armed)
+        {
+            claimed = __atomic_compare_exchange_n(&slot.kind, &k, SlotWord(0, SlotState::Free), /*weak=*/false,
+                                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        }
+        if (!claimed)
+        {
+            // Cancelled (observed directly, or the cancel won the CAS).
+            __atomic_store_n(&slot.kind, SlotWord(0, SlotState::Free), __ATOMIC_RELEASE);
+        }
         ++t;
         __atomic_store_n(&self.tail, t, __ATOMIC_RELEASE);
+        if (!claimed)
+        {
+            continue;
+        }
         // Run the callable. Any panic / fault inside fn will trap
         // through the IPI vector's normal exception path — same
         // recovery shape as a faulty timer handler.
@@ -291,34 +357,22 @@ void IpiCallVectorHandler()
     g_in_drain[cpu_id] = false;
 }
 
-// Wait for `done` to flip to 1. Bounded by `kWaitSpinSoftCap` to
-// the soft cap; beyond it we keep waiting but bump the timeout
-// counter and emit a one-shot WARN. (Hard-panicking on a slow
-// peer is more harmful than continuing.)
-//
-// While waiting, service our own mailbox (ServiceOwnMailboxIfSafe) so
-// two CPUs cross-calling with IF=0 cannot deadlock waiting on each
-// other's vector handler.
-void SpinForCompletion(u32 target_cpu_id, volatile u32* done, const char* tag)
+// Withdraw the posting `ticket` from `slot` if the consumer has not
+// claimed it yet. True means the target CPU will never run that call
+// nor write its completion word, so the waiter may return. False means
+// the consumer won: fn is running (or ran) and completion WILL be
+// posted. A ticket repeats on the same slot only after 2^30 / kRingSlots
+// further postings to that CPU, which cannot happen while this waiter
+// still has an unclaimed posting there.
+bool TryCancelSlot(Slot& slot, u32 ticket)
 {
-    u64 spins = 0;
-    while (__atomic_load_n(done, __ATOMIC_ACQUIRE) == 0u)
-    {
-        asm volatile("pause" ::: "memory");
-        ServiceOwnMailboxIfSafe();
-        ++spins;
-        if (spins == kWaitSpinSoftCap)
-        {
-            __atomic_fetch_add(&g_wait_timeout_count, 1, __ATOMIC_RELAXED);
-            KLOG_WARN("cpu/ipi-call", "wait-completion spin exceeded soft cap");
-            (void)tag;
-            SendIpiToCpu(target_cpu_id);
-        }
-        else if (spins > kWaitSpinSoftCap && (spins % kWaitSpinSoftCap) == 0u)
-        {
-            SendIpiToCpu(target_cpu_id);
-        }
-    }
+    u32 expected = SlotWord(ticket, SlotState::Armed);
+    return __atomic_compare_exchange_n(&slot.kind, &expected, SlotWord(ticket, SlotState::Cancelled),
+                                       /*weak=*/false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+void NoteWaitSpins(u64 spins)
+{
     // Track the deepest observed wait, monotonic.
     u64 prev = __atomic_load_n(&g_wait_spin_max_loops, __ATOMIC_RELAXED);
     while (spins > prev)
@@ -329,6 +383,52 @@ void SpinForCompletion(u32 target_cpu_id, volatile u32* done, const char* tag)
             break;
         }
     }
+}
+
+// Wait for `done` to flip to 1. At the soft cap we bump the timeout
+// counter, emit a one-shot WARN and re-kick the peer; every further
+// soft-cap period re-kicks again. (Hard-panicking on a slow peer is
+// more harmful than continuing.)
+//
+// `cancel_slot == nullptr` waits forever: IpiCallOne's TLB-shootdown
+// callers must not proceed until the peer has really run fn. With a
+// cancel slot (IpiCallEach) the wait is bounded for a peer that went
+// OFFLINE after admission (S3 park, failed resume): once a full period
+// after an unanswered kick passes with the peer not `online`, the
+// still-unclaimed posting is cancelled and false is returned. A posting
+// the peer already claimed is never abandoned — fn is running there.
+//
+// While waiting, service our own mailbox (ServiceOwnMailboxIfSafe) so
+// two CPUs cross-calling with IF=0 cannot deadlock waiting on each
+// other's vector handler.
+bool SpinForCompletion(u32 target_cpu_id, volatile u32* done, Slot* cancel_slot, u32 ticket)
+{
+    u64 spins = 0;
+    while (__atomic_load_n(done, __ATOMIC_ACQUIRE) == 0u)
+    {
+        asm volatile("pause" ::: "memory");
+        ServiceOwnMailboxIfSafe();
+        ++spins;
+        if ((spins % kWaitSpinSoftCap) != 0u)
+        {
+            continue;
+        }
+        if (spins == kWaitSpinSoftCap)
+        {
+            __atomic_fetch_add(&g_wait_timeout_count, 1, __ATOMIC_RELAXED);
+            KLOG_WARN("cpu/ipi-call", "wait-completion spin exceeded soft cap");
+        }
+        else if (cancel_slot != nullptr && !PeerOnline(target_cpu_id) && TryCancelSlot(*cancel_slot, ticket))
+        {
+            __atomic_fetch_add(&g_wait_cancelled_count, 1, __ATOMIC_RELAXED);
+            KLOG_WARN_V("cpu/ipi-call", "peer went offline before running a broadcast call; cancelled", target_cpu_id);
+            NoteWaitSpins(spins);
+            return false;
+        }
+        SendIpiToCpu(target_cpu_id);
+    }
+    NoteWaitSpins(spins);
+    return true;
 }
 
 // Pin execution to the current CPU across a non-atomic local-vs-peer
@@ -403,18 +503,18 @@ bool IpiCallOne(u32 cpu_id, IpiCallFn fn, void* arg, bool wait)
         // captures &done; the target's handler posts a release
         // store; we spin acquire-load until it flips.
         volatile u32 done = 0;
-        if (!MailboxPost(target, fn, arg, &done))
+        if (!MailboxPost(target, fn, arg, &done, nullptr))
         {
             return false;
         }
         SendIpiToCpu(cpu_id);
-        SpinForCompletion(cpu_id, &done, "one");
+        (void)SpinForCompletion(cpu_id, &done, /*cancel_slot=*/nullptr, 0u);
         return true;
     }
 
     // Fire-and-forget. Caller is responsible for `arg` outliving
     // the target's drain; documented on the API.
-    if (!MailboxPost(target, fn, arg, nullptr))
+    if (!MailboxPost(target, fn, arg, nullptr, nullptr))
     {
         return false;
     }
@@ -447,22 +547,25 @@ u32 IpiCallEach(IpiCallFn fn, void* arg, bool wait)
     // stack. Each slot starts at 0; each target's handler sets
     // its own slot to 1; the caller spins until every slot is 1.
     volatile u32 completions[acpi::kMaxCpus] = {};
+    u32 tickets[acpi::kMaxCpus] = {};
     bool posted[acpi::kMaxCpus] = {};
 
-    for (u32 id = 0; id < limit; ++id)
+    for (u32 id = 0; id < limit && id < acpi::kMaxCpus; ++id)
     {
         if (id == self_id)
         {
             continue;
         }
-        PerCpu* peer = arch::SmpGetPercpu(id);
-        if (peer == nullptr)
+        // Admit only peers that will service the vector. A failed S3
+        // resume (or a park in progress) leaves the PerCpu allocated
+        // with `online == false`; posting there would never drain.
+        if (!PeerOnline(id))
         {
             continue;
         }
         Mailbox& target = g_mailboxes[id];
         volatile u32* slot = wait ? &completions[id] : nullptr;
-        if (!MailboxPost(target, fn, arg, slot))
+        if (!MailboxPost(target, fn, arg, slot, &tickets[id]))
         {
             continue;
         }
@@ -473,13 +576,20 @@ u32 IpiCallEach(IpiCallFn fn, void* arg, bool wait)
 
     if (wait)
     {
-        for (u32 id = 0; id < limit; ++id)
+        for (u32 id = 0; id < limit && id < acpi::kMaxCpus; ++id)
         {
             if (id == self_id || !posted[id])
             {
                 continue;
             }
-            SpinForCompletion(id, &completions[id], "each");
+            // A peer that went offline after admission (S3 park race)
+            // gets its unclaimed posting cancelled instead of an endless
+            // spin; it then did not run fn, so it is not counted.
+            Slot& posted_slot = g_mailboxes[id].slots[tickets[id] & kRingMask];
+            if (!SpinForCompletion(id, &completions[id], &posted_slot, tickets[id]))
+            {
+                --dispatched;
+            }
         }
     }
 
@@ -494,6 +604,7 @@ IpiCallStats IpiCallStatsRead()
     out.invocations_received = __atomic_load_n(&g_invocations_received, __ATOMIC_RELAXED);
     out.wait_spin_max_loops = __atomic_load_n(&g_wait_spin_max_loops, __ATOMIC_RELAXED);
     out.wait_timeout_count = __atomic_load_n(&g_wait_timeout_count, __ATOMIC_RELAXED);
+    out.wait_cancelled_count = __atomic_load_n(&g_wait_cancelled_count, __ATOMIC_RELAXED);
     return out;
 }
 
@@ -597,7 +708,9 @@ void IpiCallSelfTest()
             {
                 continue;
             }
-            if (arch::SmpGetPercpu(id) != nullptr)
+            // Only an online peer services the vector; a burned AP slot
+            // (failed bring-up / resume) keeps its PerCpu allocated.
+            if (PeerOnline(id))
             {
                 peer_id = id;
                 have_peer = true;
@@ -621,7 +734,7 @@ void IpiCallSelfTest()
     bool have_peer = false;
     for (u32 id = 0; id < limit; ++id)
     {
-        if (id != self_id && arch::SmpGetPercpu(id) != nullptr)
+        if (id != self_id && PeerOnline(id))
         {
             have_peer = true;
             break;
@@ -656,8 +769,9 @@ void IpiCallSelfTest()
     u32 each_hit_cpus = 0;
     for (u32 id = 0; id < limit; ++id)
     {
-        // CPU `id` was part of the broadcast iff its PerCpu exists.
-        if (arch::SmpGetPercpu(id) == nullptr)
+        // CPU `id` was part of the broadcast iff it is the caller or an
+        // online peer (IpiCallEach's admission rule).
+        if (id != self_id && !PeerOnline(id))
         {
             continue;
         }
