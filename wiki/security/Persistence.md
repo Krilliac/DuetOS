@@ -237,9 +237,15 @@ round-trip coverage on such a boot comes only from the host tests (CI
 smoke boots `-cpu max`, which has RDRAND). A refused seal arms a
 one-shot flag; `PersistenceTakeDeferredSeal()` returns true once the
 pool is seeded. Boot registers a deferred-seal handler
-(`PersistenceSetDeferredSealHandler`) that re-seals the auth and rbac
-stores (`[boot] entropy pool seeded after refused seals; re-sealing
-auth + rbac stores.`) and calls `PersistenceFlushDeferredSeals()` right
+(`PersistenceSetDeferredSealHandler`) that re-seals the boot-time auth
+and rbac stores (`KLOG_INFO` `persistence : entropy pool seeded after
+refused seals; re-sealing auth + rbac stores`; on-demand
+`PersistenceEncode` callers such as `assistant_remote.cpp`'s
+`AssistantSealApiKey` propagate the refusal directly to their caller and
+are not re-sealed by the handler). If either `AuthSyncPersisted()` or
+`RbacSyncPersisted()` returns false, the handler logs a WARN and returns
+false so `PersistenceFlushDeferredSeals()` re-arms the deferred-seal
+marker for retry. Boot calls `PersistenceFlushDeferredSeals()` right
 after `VirtioInit` in `BootBringupDevices`, so TPM or virtio-rng credit
 brings the on-disk stores up to date in the same boot. The only
 `RandomMix` callers are `SeedKernelEntropy` (from `TpmInit`, called once

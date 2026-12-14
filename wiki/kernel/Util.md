@@ -123,13 +123,16 @@ Every DRBG block hashes a fresh RDTSC into both the output and the
 key ratchet, so the state keeps absorbing draw-time jitter, but that
 input is never credited. `RandomIsSeeded()` turns true once
 `kRandomSeedCreditBytes` (32 bytes = 256 bits) of hardware-RNG output
-have been hashed into the DRBG itself: `RandomInit` draws 32 bytes from
-RDSEED/RDRAND when the CPU has them, and `RandomMix` credits TPM2 /
-virtio-rng bytes. The flag is keyed on the DRBG, not on the CPU tier,
-so the DRBG fallback taken when RDSEED/RDRAND exhaust their retries
-later still runs on a hardware-seeded state (a CPU RNG that fails while
-seeding logs `CPU RNG failed while seeding the DRBG` and leaves the pool
-unseeded). `RandomMix` applies a minimal health check, not an SP 800-90B
+have been hashed into the DRBG itself: `RandomInit` draws 32 bytes from RDSEED/RDRAND when the CPU has them,
+hashes them into the DRBG, and applies the same `CreditHealthCheck` used
+by `RandomMix`: a stuck-at CPU RNG (e.g. constant `0xFF` with `CF=1`)
+earns zero credit, logs `CPU RNG seed failed the credit health check;
+demoted to unseeded DRBG`, and demotes the tier to the unseeded DRBG
+until TPM2 / virtio-rng bytes are credited through `RandomMix`. The flag
+is keyed on the DRBG, not on the CPU tier, so the DRBG fallback taken
+when RDSEED/RDRAND exhaust their retries later still runs on a
+hardware-seeded state (a CPU RNG that fails while seeding logs
+`CPU RNG failed while seeding the DRBG` and leaves the pool unseeded). `RandomMix` applies a minimal health check, not an SP 800-90B
 estimator: a single byte, or a buffer whose most common byte value
 covers more than a quarter of it (a stuck-at source, or a virtio-rng
 that writes a few bytes but reports the full length), is mixed but earns

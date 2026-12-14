@@ -365,7 +365,14 @@ bool PersistenceFlushDeferredSeals()
         return false;
     if (!PersistenceTakeDeferredSeal())
         return false;
-    handler();
+    if (!handler())
+    {
+        // Re-arm so a subsequent flush can retry if the failure was transient
+        // (e.g. temporary allocation/write failure).
+        (void)ExchangeRefusedUnseeded(1u);
+        KLOG_WARN("persistence", "deferred seal handler failed; re-armed marker for retry");
+        return false;
+    }
     return true;
 }
 

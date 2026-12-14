@@ -1105,25 +1105,32 @@ void TestDeferredSealTakeBetweenCheckAndArm()
 }
 
 int g_deferred_flush_calls = 0;
+bool g_deferred_flush_force_fail = false;
 
-void DeferredFlushAuthAndRbac()
+bool DeferredFlushAuthAndRbac()
 {
     ++g_deferred_flush_calls;
-    (void)duetos::core::AuthSyncPersisted();
-    (void)duetos::security::RbacSyncPersisted();
+    if (g_deferred_flush_force_fail)
+        return false;
+    const bool auth_ok = duetos::core::AuthSyncPersisted();
+    const bool rbac_ok = duetos::security::RbacSyncPersisted();
+    return auth_ok && rbac_ok;
 }
 
 // Late seeding via a post-boot VirtioInit (drivers/virtio fault-domain
 // restart): if the boot-time flush runs while the pool is still unseeded,
 // it must leave the deferred-seal marker pending so a later flush after
-// seeding invokes the registered handler and re-seals the store.
+// seeding invokes the registered handler and re-seals the store. If the
+// handler reports failure, the marker is re-armed for retry.
 void TestDeferredSealFlushLateSeeding(const std::vector<u8>& store_blob)
 {
     using namespace duetos::core;
 
     g_host_seeded = true;
+    duetos::security::RbacInit();
     (void)duetos::security::PersistenceTakeDeferredSeal(); // start clean
     g_deferred_flush_calls = 0;
+    g_deferred_flush_force_fail = false;
     duetos::security::PersistenceSetDeferredSealHandler(&DeferredFlushAuthAndRbac);
 
     EXPECT_TRUE(AuthChangePassword("admin", nullptr, kAuthBootSelfTestPassword));
@@ -1137,15 +1144,22 @@ void TestDeferredSealFlushLateSeeding(const std::vector<u8>& store_blob)
     EXPECT_EQ(g_deferred_flush_calls, 0);
     EXPECT_TRUE(store_blob == sealed_before);
 
-    // Later drivers/virtio fault-domain restart seeds the pool -> flush runs.
+    // Later drivers/virtio fault-domain restart seeds the pool. If the handler
+    // fails once, the marker must be re-armed so a retry completes the re-seal.
     g_host_seeded = true;
-    EXPECT_TRUE(duetos::security::PersistenceFlushDeferredSeals());
+    g_deferred_flush_force_fail = true;
+    EXPECT_FALSE(duetos::security::PersistenceFlushDeferredSeals());
     EXPECT_EQ(g_deferred_flush_calls, 1);
+    EXPECT_TRUE(store_blob == sealed_before);
+
+    g_deferred_flush_force_fail = false;
+    EXPECT_TRUE(duetos::security::PersistenceFlushDeferredSeals());
+    EXPECT_EQ(g_deferred_flush_calls, 2);
     EXPECT_TRUE(store_blob != sealed_before);
 
     // Subsequent restarts / flushes are no-ops.
     EXPECT_FALSE(duetos::security::PersistenceFlushDeferredSeals());
-    EXPECT_EQ(g_deferred_flush_calls, 1);
+    EXPECT_EQ(g_deferred_flush_calls, 2);
 
     duetos::security::PersistenceSetDeferredSealHandler(nullptr);
     AuthInit(); // restore clean seeded state

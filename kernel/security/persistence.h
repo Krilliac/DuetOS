@@ -120,39 +120,45 @@ bool PersistenceDecode(const u8* in, u32 in_len, const char* password, u32 passw
                        u32 records_out_capacity, u32* records_out_count, u32* record_size_out);
 
 /// True exactly once after `PersistenceEncode` refused at least one seal
-/// on an unseeded pool and the pool has since become seeded; the caller
-/// then re-seals the stores whose saves were dropped (auth + rbac). On a
-/// CPU without RDRAND the boot-time seals always run before TPM /
-/// virtio-rng credit, so without this the store stays at its older
-/// sealed state until the next account mutation. Returns false (and
-/// keeps the pending state) while the pool is still unseeded. Once it
-/// has seen the pool seeded, its claim covers every seal refused so far
-/// and no later encode can refuse, so whichever seeding point succeeds
-/// first (boot bring-up after TPM / VirtioInit, or a later `drivers/virtio`
-/// fault-domain restart) claims it once and later calls are no-ops. An
-/// encode that saw the pool seed mid-check may arm it without refusing
-/// (one redundant re-seal, never a missed one).
+/// on an unseeded pool and the pool has since become seeded; the boot
+/// deferred-seal handler then re-seals the boot-time auth and rbac stores
+/// (`AuthSyncPersisted` + `RbacSyncPersisted`). On-demand `PersistenceEncode`
+/// callers (such as `assistant_remote.cpp`'s `AssistantSealApiKey`) propagate
+/// the `false` return directly to their caller and are not re-sealed by the
+/// deferred handler. On a CPU without RDRAND the boot-time auth/rbac seals
+/// always run before TPM / virtio-rng credit, so without this those stores
+/// stay at their older sealed state until the next account/role mutation.
+/// Returns false (and keeps the pending state) while the pool is still
+/// unseeded. Once it has seen the pool seeded, its claim covers every
+/// boot-time refusal so far and no later encode can refuse, so whichever
+/// seeding point succeeds first (boot bring-up after TPM / VirtioInit, or a
+/// later `drivers/virtio` fault-domain restart) claims it once and later
+/// calls are no-ops. An encode that saw the pool seed mid-check may arm it
+/// without refusing (one redundant re-seal, never a missed one).
 /// Thread-safe: the pending flag is claimed with an atomic exchange.
 bool PersistenceTakeDeferredSeal();
 
-/// Callback invoked by `PersistenceFlushDeferredSeals()` to re-seal any
-/// stores whose boot-time saves were refused before the entropy pool was
-/// seeded. Registered once by boot bring-up (`AuthSyncPersisted` +
-/// `RbacSyncPersisted`) so callers in driver domains (such as the
-/// `drivers/virtio` fault-domain restart path) do not need direct
-/// dependencies on auth/rbac headers.
-using PersistenceDeferredSealHandler = void (*)();
+/// Callback invoked by `PersistenceFlushDeferredSeals()` to re-seal the
+/// boot-time auth and rbac stores (`AuthSyncPersisted` + `RbacSyncPersisted`)
+/// after the entropy pool becomes seeded. Registered once by boot bring-up so
+/// callers in driver domains (such as the `drivers/virtio` fault-domain
+/// restart path) do not need direct dependencies on auth/rbac headers.
+/// Returns true iff every managed store re-sealed cleanly; returning false
+/// causes `PersistenceFlushDeferredSeals()` to re-arm the pending marker and
+/// log a WARN so a later flush can retry.
+using PersistenceDeferredSealHandler = bool (*)();
 
 /// Register (or clear with `nullptr`) the callback invoked by
 /// `PersistenceFlushDeferredSeals()`. Thread-safe (release store).
 void PersistenceSetDeferredSealHandler(PersistenceDeferredSealHandler handler);
 
 /// If a deferred-seal handler is registered and `PersistenceTakeDeferredSeal()`
-/// claims a pending refusal on a now-seeded pool, invoke the handler once and
-/// return true. Returns false (without consuming the pending marker) if no
-/// handler is registered or the pool is still unseeded. Safe to call after
-/// every `VirtioInit` entry point (boot bring-up and `drivers/virtio`
-/// fault-domain restart).
+/// claims a pending refusal on a now-seeded pool, invoke the handler once.
+/// Returns true when the handler succeeded; if the handler returns false,
+/// re-arms the pending marker, logs a WARN, and returns false. Returns false
+/// (without consuming the pending marker) if no handler is registered or the
+/// pool is still unseeded. Safe to call after every `VirtioInit` entry point
+/// (boot bring-up and `drivers/virtio` fault-domain restart).
 bool PersistenceFlushDeferredSeals();
 
 /// Boot self-test: encode a known set of records, decode them

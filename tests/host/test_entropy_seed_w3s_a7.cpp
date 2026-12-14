@@ -60,14 +60,34 @@ namespace
 std::recursive_mutex g_host_lock_mtx;
 std::atomic<duetos::u64> g_fake_clock{4242};
 std::atomic<int> g_warns{0}; // Log runs on the worker threads of the concurrency leg
-#if !defined(W3S_A7_RED_BASELINE) && !defined(W3S_A7_HW_TIER)
+#if !defined(W3S_A7_RED_BASELINE) && !defined(W3S_A7_HW_TIER) && !defined(W3S_A7_STUCK_CPU)
 std::atomic<int> g_flush_handler_calls{0};
-void TestFlushHandler()
+std::atomic<bool> g_flush_handler_result{true};
+bool TestFlushHandler()
 {
     g_flush_handler_calls.fetch_add(1, std::memory_order_relaxed);
+    return g_flush_handler_result.load(std::memory_order_relaxed);
 }
 #endif
 } // namespace
+
+#if defined(W3S_A7_STUCK_CPU)
+namespace duetos::core
+{
+// Simulate a stuck-at-all-ones CPU RNG reporting CF=1 (known Ryzen 3000 /
+// AMD 15h/16h microcode failure mode).
+bool HostStubRdrandStep(u64* out)
+{
+    *out = ~u64{0};
+    return true;
+}
+bool HostStubRdseedStep(u64* out)
+{
+    *out = ~u64{0};
+    return true;
+}
+} // namespace duetos::core
+#endif
 
 namespace duetos::arch
 {
@@ -99,6 +119,11 @@ bool CpuHas(CpuFeature f)
     if (f == kCpuFeatRdseed)
         return HostCpuid(7, r) && (r[1] & (1u << 18)) != 0; // CPUID.7.0:EBX.RDSEED[18]
     return false;
+}
+#elif defined(W3S_A7_STUCK_CPU)
+bool CpuHas(CpuFeature f)
+{
+    return f == kCpuFeatRdrand; // CPU advertises RDRAND, which returns all-ones with CF=1
 }
 #else
 bool CpuHas(CpuFeature)
@@ -215,6 +240,42 @@ int main()
     // Seeded from boot: no seal was ever refused, so nothing to re-seal.
     EXPECT_FALSE(sec::PersistenceTakeDeferredSeal());
     return duetos_host_test::finish_main("entropy_seed_hw_w3s_a7");
+}
+#elif defined(W3S_A7_STUCK_CPU)
+int main()
+{
+    u8 plain[kRecCount * kRecSize];
+    for (u32 i = 0; i < sizeof(plain); ++i)
+        plain[i] = static_cast<u8>(0x40 + i);
+    u8 env[kEnvBytes];
+    u8 env2[kEnvBytes];
+
+    const int warns_before = g_warns.load();
+    core::RandomInit();
+
+    // Stuck-at-all-ones CPU RNG (CF=1, 0xFFFFFFFFFFFFFFFF): must fail
+    // CreditHealthCheck, earn zero credit, demote off raw RDRAND, WARN,
+    // leave RandomIsSeeded() false, and make PersistenceEncode refuse.
+    EXPECT_FALSE(core::RandomIsSeeded());
+    EXPECT_EQ(static_cast<u32>(core::RandomCurrentTier()), static_cast<u32>(core::EntropyTier::Splitmix));
+    EXPECT_TRUE(g_warns.load() > warns_before);
+    EXPECT_FALSE(TryEncode(env, plain));
+
+    // Once 32 healthy hardware-RNG bytes arrive via RandomMix (TPM / virtio-rng),
+    // the pool becomes seeded, deferred seal is owed, and two seals carry
+    // distinct salt + nonce (drawn from the DRBG, never from the stuck RDRAND).
+    u8 hw[32];
+    for (u32 i = 0; i < sizeof(hw); ++i)
+        hw[i] = static_cast<u8>(0x23 + 11 * i);
+    core::RandomMix(hw, sizeof(hw));
+    EXPECT_TRUE(core::RandomIsSeeded());
+    EXPECT_TRUE(sec::PersistenceTakeDeferredSeal());
+    EXPECT_FALSE(sec::PersistenceTakeDeferredSeal());
+    EXPECT_TRUE(TryEncode(env, plain));
+    EXPECT_TRUE(TryEncode(env2, plain));
+    EXPECT_NE(std::memcmp(env + 16, env2 + 16, sec::kPersistenceSaltBytes), 0);
+    EXPECT_NE(std::memcmp(env + 48, env2 + 48, sec::kPersistenceNonceBytes), 0);
+    return duetos_host_test::finish_main("entropy_seed_stuck_cpu_w3s_a7");
 }
 #else
 int main()
@@ -341,13 +402,22 @@ int main()
     EXPECT_TRUE(core::RandomIsSeeded());
     // Flushing with no handler registered must not consume the pending marker.
     EXPECT_FALSE(sec::PersistenceFlushDeferredSeals());
-    // Registering a handler and flushing claims the refused seals once.
+    // If the handler reports failure (e.g. AuthSyncPersisted or RbacSyncPersisted
+    // failed), Flush must re-arm the marker, log a WARN, and return false so a
+    // subsequent flush retries.
     g_flush_handler_calls.store(0, std::memory_order_relaxed);
+    g_flush_handler_result.store(false, std::memory_order_relaxed);
     sec::PersistenceSetDeferredSealHandler(&TestFlushHandler);
-    EXPECT_TRUE(sec::PersistenceFlushDeferredSeals());
-    EXPECT_EQ(g_flush_handler_calls.load(std::memory_order_relaxed), 1);
+    const int warns_before_fail_flush = g_warns.load();
     EXPECT_FALSE(sec::PersistenceFlushDeferredSeals());
     EXPECT_EQ(g_flush_handler_calls.load(std::memory_order_relaxed), 1);
+    EXPECT_EQ(g_warns.load(), warns_before_fail_flush + 1);
+    // Retry with succeeding handler: claims and clears the re-armed marker.
+    g_flush_handler_result.store(true, std::memory_order_relaxed);
+    EXPECT_TRUE(sec::PersistenceFlushDeferredSeals());
+    EXPECT_EQ(g_flush_handler_calls.load(std::memory_order_relaxed), 2);
+    EXPECT_FALSE(sec::PersistenceFlushDeferredSeals());
+    EXPECT_EQ(g_flush_handler_calls.load(std::memory_order_relaxed), 2);
     EXPECT_FALSE(sec::PersistenceTakeDeferredSeal());
     sec::PersistenceSetDeferredSealHandler(nullptr);
 #endif

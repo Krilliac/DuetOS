@@ -2504,13 +2504,18 @@ void BootBringupDevices(bool force_net_smoke)
     // VirtioRngProbe -> PullEntropy) can flush boot-time seals that were
     // refused while the entropy pool was unseeded.
     duetos::security::PersistenceSetDeferredSealHandler(
-        []()
+        []() -> bool
         {
             KLOG_INFO("persistence", "entropy pool seeded after refused seals; re-sealing auth + rbac stores");
-            duetos::arch::SerialWrite(
-                "[boot] entropy pool seeded after refused seals; re-sealing auth + rbac stores.\n");
-            (void)duetos::core::AuthSyncPersisted();
-            (void)duetos::security::RbacSyncPersisted();
+            const bool auth_ok = duetos::core::AuthSyncPersisted();
+            const bool rbac_ok = duetos::security::RbacSyncPersisted();
+            if (!auth_ok || !rbac_ok)
+            {
+                KLOG_WARN_2V("persistence", "deferred re-seal incomplete", "auth_ok", auth_ok ? 1u : 0u, "rbac_ok",
+                             rbac_ok ? 1u : 0u);
+                return false;
+            }
+            return true;
         });
     duetos::drivers::virtio::VirtioInit();
     DUETOS_BOOT_SELFTEST(duetos::drivers::virtio::VirtioInputSelfTest());

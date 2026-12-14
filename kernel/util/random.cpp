@@ -30,6 +30,13 @@ extern "C" char _kernel_end_phys[];
 namespace duetos::core
 {
 
+#if defined(DUETOS_HOST_TEST) && defined(DUETOS_RANDOM_HOST_CPU_STUB)
+// Host-test seam for simulating a stuck-at-constant CPU RNG (e.g. Ryzen 3000 /
+// AMD 15h/16h returning all-ones with CF=1). Never compiled into the kernel.
+bool HostStubRdrandStep(u64* out);
+bool HostStubRdseedStep(u64* out);
+#endif
+
 namespace
 {
 
@@ -201,7 +208,14 @@ u64 DrbgU64Locked()
     ++g_stats.rdrand_calls;
     for (u32 i = 0; i < 10; ++i)
     {
-#if defined(_MSC_VER)
+#if defined(DUETOS_HOST_TEST) && defined(DUETOS_RANDOM_HOST_CPU_STUB)
+        u64 val = 0;
+        if (HostStubRdrandStep(&val))
+        {
+            ++g_stats.rdrand_successes;
+            return val;
+        }
+#elif defined(_MSC_VER)
 #if defined(_M_X64)
         unsigned long long val = 0;
         if (_rdrand64_step(&val) != 0)
@@ -234,7 +248,14 @@ u64 DrbgU64Locked()
     ++g_stats.rdseed_calls;
     for (u32 i = 0; i < 32; ++i)
     {
-#if defined(_MSC_VER)
+#if defined(DUETOS_HOST_TEST) && defined(DUETOS_RANDOM_HOST_CPU_STUB)
+        u64 val = 0;
+        if (HostStubRdseedStep(&val))
+        {
+            ++g_stats.rdseed_successes;
+            return val;
+        }
+#elif defined(_MSC_VER)
 #if defined(_M_X64)
         unsigned long long val = 0;
         if (_rdseed64_step(&val) != 0)
@@ -306,12 +327,16 @@ bool CreditHealthCheck(const u8* bytes, u64 len)
 }
 
 // Hash kRandomSeedCreditBytes of CPU RNG output into the DRBG key and
-// credit exactly the bytes actually drawn. Without this the DRBG that
-// GenU64Locked falls back to on RDSEED/RDRAND retry exhaustion would hold
-// only the TSC seed on a box that reports a hardware tier. Returns the
-// bytes credited (short only if the CPU source failed mid-draw).
-u64 SeedDrbgFromCpuLocked(bool has_rdrand)
+// credit the drawn bytes ONLY if they pass CreditHealthCheck (same gate as
+// RandomMix). A CPU RNG that reports CF=1 while returning a constant (known
+// Ryzen 3000 / AMD 15h/16h microcode failure mode) is still hashed in (cannot
+// worsen the state) but earns zero credit and sets `*out_health_failed` so
+// RandomInit demotes the tier to the unseeded DRBG. Without this the DRBG
+// fallback would look seeded and raw RDRAND draws would reuse nonces/salts.
+u64 SeedDrbgFromCpuLocked(bool has_rdrand, bool* out_health_failed)
 {
+    if (out_health_failed != nullptr)
+        *out_health_failed = false;
     u8 hw_seed[kRandomSeedCreditBytes];
     crypto::ScopeWipe wipe_hw{hw_seed, sizeof(hw_seed)};
     u64 got = 0;
@@ -343,6 +368,12 @@ u64 SeedDrbgFromCpuLocked(bool has_rdrand)
     if (got > 0)
     {
         DrbgMixBytesLocked(hw_seed, got);
+        if (!CreditHealthCheck(hw_seed, got))
+        {
+            if (out_health_failed != nullptr)
+                *out_health_failed = true;
+            return 0;
+        }
         CreditLocked(got);
     }
     return got;
@@ -376,6 +407,7 @@ void RandomInit()
 
     EntropyTier chosen_tier = EntropyTier::Splitmix;
     u64 cpu_seed_bytes = 0;
+    bool cpu_health_failed = false;
     {
         sync::SpinLockGuard guard{g_rng_lock};
         DrbgMixBytesLocked(boot_seed, sizeof(boot_seed));
@@ -390,7 +422,16 @@ void RandomInit()
                 g_tier = EntropyTier::Rdrand;
         }
         if (g_tier != EntropyTier::Splitmix)
-            cpu_seed_bytes = SeedDrbgFromCpuLocked(has_rdrand);
+        {
+            cpu_seed_bytes = SeedDrbgFromCpuLocked(has_rdrand, &cpu_health_failed);
+            if (cpu_health_failed)
+            {
+                // Stuck-at CPU RNG (e.g. constant 0xFF with CF=1): demote off
+                // raw CPU RNG draws so GenU64Locked uses the SHA-256 DRBG and
+                // RandomIsSeeded stays false until TPM / virtio-rng credit.
+                g_tier = EntropyTier::Splitmix;
+            }
+        }
         chosen_tier = g_tier;
     }
 
@@ -410,7 +451,11 @@ void RandomInit()
         break;
     }
     arch::SerialWrite("\n");
-    if (chosen_tier != EntropyTier::Splitmix && cpu_seed_bytes < kRandomSeedCreditBytes)
+    if (cpu_health_failed)
+    {
+        KLOG_WARN("core/random", "CPU RNG seed failed the credit health check; demoted to unseeded DRBG");
+    }
+    else if (chosen_tier != EntropyTier::Splitmix && cpu_seed_bytes < kRandomSeedCreditBytes)
     {
         // CPU RNG advertised and answered the probe, then failed while
         // seeding: the pool stays unseeded until TPM / virtio-rng credit.
