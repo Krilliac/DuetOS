@@ -248,7 +248,7 @@ struct MockNetStack
             {
                 events |= kFdClose;
             }
-            else if ((state.shutdown_flags & 0x2u) == 0 && SendFreeBytes(state.tcb) > 0)
+            if ((state.shutdown_flags & 0x2u) == 0 && SendFreeBytes(state.tcb) > 0)
             {
                 events |= kFdWrite;
             }
@@ -319,9 +319,13 @@ void TestWireTcpSocketPollEvents()
     EXPECT_FALSE(net.PeerClosed(3));
     EXPECT_EQ(net.SocketPollEvents(1), kFdRead | kFdWrite);
 
-    // Drain RX buffer -> PeerClosed flips true and FD_CLOSE asserts.
+    // Drain RX buffer -> PeerClosed flips true and FD_CLOSE asserts while
+    // FD_WRITE remains set in CloseWait (local send half still open).
     net.tcbs[2].rcvbuf_count = 0;
     EXPECT_TRUE(net.PeerClosed(3));
+    EXPECT_EQ(net.SocketPollEvents(1), kFdClose | kFdWrite);
+    // Once TCB transitions to Closed (RST / full close), FD_WRITE drops.
+    net.tcbs[2].state = TcpState::Closed;
     EXPECT_EQ(net.SocketPollEvents(1), kFdClose);
 
     // Local SHUT_WR on an established socket clears FD_WRITE.

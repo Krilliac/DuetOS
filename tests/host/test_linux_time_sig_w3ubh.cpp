@@ -28,6 +28,7 @@
 #include "host_test_helper.h"
 
 #include "arch/x86_64/serial.h"
+#include "fs/duetfs.h"
 #include "fs/fat32.h"
 #include "proc/process.h"
 #include "sched/sched.h"
@@ -117,6 +118,15 @@ bool g_fd_open = true;
 bool g_fs_write_cap = true;
 u32 g_fsync_calls = 0;
 i64 g_fsync_rc = 0;
+u32 g_duetfs_mounts = 2;
+u32 g_duetfs_flushes = 0;
+u32 g_duetfs_flushed_mask = 0;
+u32 g_poll_calls = 0;
+i64 g_poll_rc = 0;
+i64 g_poll_last_timeout = 0;
+u32 g_select_calls = 0;
+i64 g_select_rc = 0;
+i64 g_select_last_timeout = 0;
 
 void ResetAll()
 {
@@ -175,6 +185,15 @@ void ResetAll()
     g_fs_write_cap = true;
     g_fsync_calls = 0;
     g_fsync_rc = 0;
+    g_duetfs_mounts = 2;
+    g_duetfs_flushes = 0;
+    g_duetfs_flushed_mask = 0;
+    g_poll_calls = 0;
+    g_poll_rc = 0;
+    g_poll_last_timeout = 0;
+    g_select_calls = 0;
+    g_select_rc = 0;
+    g_select_last_timeout = 0;
 }
 
 constexpr u64 Bit(u32 sig)
@@ -424,6 +443,22 @@ void Fat32EndBestEffortForVolume(const Volume* v)
 }
 } // namespace duetos::fs::fat32
 
+namespace duetos::fs::duetfs
+{
+u32 DiskMountCount()
+{
+    return g_duetfs_mounts;
+}
+bool DiskMountFlush(u32 index)
+{
+    if (index >= g_duetfs_mounts)
+        return false;
+    ++g_duetfs_flushes;
+    g_duetfs_flushed_mask |= (1u << index);
+    return true;
+}
+} // namespace duetos::fs::duetfs
+
 namespace duetos::sync
 {
 IrqFlags SpinLockAcquire(SpinLock&)
@@ -510,6 +545,18 @@ i64 DoEpollWait(u64, u64, u64, u64)
     ++g_epoll_calls;
     return g_epoll_rc;
 }
+i64 DoPoll(u64, u64, i64 timeout_ms)
+{
+    ++g_poll_calls;
+    g_poll_last_timeout = timeout_ms;
+    return g_poll_rc;
+}
+i64 DoSelectCommon(u64, u64, u64, u64, i64 timeout_ms)
+{
+    ++g_select_calls;
+    g_select_last_timeout = timeout_ms;
+    return g_select_rc;
+}
 bool LinuxSignalUpdateMask(core::Process*, u64, bool apply_new, u64 set, u64* old_mask_out)
 {
     ++g_update_mask_calls;
@@ -563,6 +610,8 @@ void LinuxAlarmCheckAndRaise(core::Process*)
 #include "bh_acct.inc"
 #include "bh_sync.inc"
 #include "bh_syncfs.inc"
+#include "bh_ppoll.inc"
+#include "bh_pselect6.inc"
 
 // signal_deliver.cpp's return-path pick and interruptible-wait check,
 // verbatim, in a nested namespace: the cases above drive the waits through
@@ -1210,11 +1259,14 @@ void TestStubs()
 void TestSync()
 {
     // Every writable FAT32 volume, through the fs layer's flush; not the empty
-    // slot 1, not the read-only slot 2. The fake flush fails: sync still 0.
+    // slot 1, not the read-only slot 2. Also flushes every registered on-disk
+    // DuetFS mount through DiskMountFlush. The fake flush fails: sync still 0.
     ResetAll();
     EXPECT_EQ(DoSync(), 0);
     EXPECT_EQ(g_synced_mask, (1u << 0) | (1u << 3));
     EXPECT_EQ(g_volume_syncs, 2u);
+    EXPECT_EQ(g_duetfs_flushes, 2u);
+    EXPECT_EQ(g_duetfs_flushed_mask, (1u << 0) | (1u << 1));
     // Each flush runs under that volume's lock, and every lock is released.
     EXPECT_EQ(g_unlocked_flushes, 0u);
     EXPECT_EQ(g_lock_begins, g_lock_ends);
@@ -1238,6 +1290,7 @@ void TestSync()
     g_fs_write_cap = false;
     EXPECT_EQ(DoSync(), 0);
     EXPECT_EQ(g_volume_syncs, 0u);
+    EXPECT_EQ(g_duetfs_flushes, 0u);
 
     ResetAll();
     EXPECT_EQ(DoSyncfs(3), 0);
@@ -1248,6 +1301,89 @@ void TestSync()
     EXPECT_EQ(DoSyncfs(3), kEIO);
     g_fsync_rc = kEBADF;
     EXPECT_EQ(DoSyncfs(99), kEBADF);
+}
+
+// Held patch w3u-bh (U17 sibling): ppoll / pselect6 honour user_sigmask.
+void TestPpollAndPselect6Sigmask()
+{
+    // ppoll: bad sigsetsize -> -EINVAL before calling DoPoll.
+    ResetAll();
+    u64 mask = Bit(10);
+    EXPECT_EQ(DoPpoll(0, 0, 0, U(&mask), 4), kEINVAL);
+    EXPECT_EQ(g_poll_calls, 0u);
+
+    // ppoll: unreadable mask -> -EFAULT.
+    ResetAll();
+    EXPECT_EQ(DoPpoll(0, 0, 0, U(kBadUser), kLinuxSigsetBytes), kEFAULT);
+    EXPECT_EQ(g_poll_calls, 0u);
+
+    // ppoll: valid mask installs sigsuspend and restores when rc != -EINTR.
+    ResetAll();
+    g_poll_rc = 1;
+    EXPECT_EQ(DoPpoll(0, 0, 0, U(&mask), kLinuxSigsetBytes), 1);
+    EXPECT_EQ(g_poll_calls, 1u);
+    EXPECT_EQ(g_suspend_begins, 1u);
+    EXPECT_EQ(g_suspend_mask, mask);
+    EXPECT_EQ(g_suspend_restores, 1u);
+
+    // ppoll: on -EINTR, leaves saved mask armed for the return-to-user path.
+    ResetAll();
+    g_poll_rc = kEINTR;
+    EXPECT_EQ(DoPpoll(0, 0, 0, U(&mask), kLinuxSigsetBytes), kEINTR);
+    EXPECT_EQ(g_suspend_begins, 1u);
+    EXPECT_EQ(g_suspend_restores, 0u);
+
+    // ppoll: if another thread already holds the saved-mask slot, -EINTR immediately.
+    ResetAll();
+    g_suspend_ok = false;
+    EXPECT_EQ(DoPpoll(0, 0, 0, U(&mask), kLinuxSigsetBytes), kEINTR);
+    EXPECT_EQ(g_poll_calls, 0u);
+
+    // pselect6: unreadable 6th arg struct -> -EFAULT.
+    ResetAll();
+    EXPECT_EQ(DoPselect6(0, 0, 0, 0, 0, U(kBadUser)), kEFAULT);
+    EXPECT_EQ(g_select_calls, 0u);
+
+    // pselect6: ss == 0 skips sigmask (even if ss_len != 8).
+    ResetAll();
+    struct
+    {
+        u64 ss;
+        u64 ss_len;
+    } sigarg{0, 0};
+    EXPECT_EQ(DoPselect6(0, 0, 0, 0, 0, U(&sigarg)), 0);
+    EXPECT_EQ(g_select_calls, 1u);
+    EXPECT_EQ(g_suspend_begins, 0u);
+
+    // pselect6: ss != 0 with wrong ss_len -> -EINVAL.
+    ResetAll();
+    sigarg = {U(&mask), 4};
+    EXPECT_EQ(DoPselect6(0, 0, 0, 0, 0, U(&sigarg)), kEINVAL);
+    EXPECT_EQ(g_select_calls, 0u);
+
+    // pselect6: unreadable ss -> -EFAULT.
+    ResetAll();
+    sigarg = {U(kBadUser), kLinuxSigsetBytes};
+    EXPECT_EQ(DoPselect6(0, 0, 0, 0, 0, U(&sigarg)), kEFAULT);
+    EXPECT_EQ(g_select_calls, 0u);
+
+    // pselect6: valid ss installs mask and restores when rc != -EINTR.
+    ResetAll();
+    sigarg = {U(&mask), kLinuxSigsetBytes};
+    g_select_rc = 2;
+    EXPECT_EQ(DoPselect6(0, 0, 0, 0, 0, U(&sigarg)), 2);
+    EXPECT_EQ(g_select_calls, 1u);
+    EXPECT_EQ(g_suspend_begins, 1u);
+    EXPECT_EQ(g_suspend_mask, mask);
+    EXPECT_EQ(g_suspend_restores, 1u);
+
+    // pselect6: on -EINTR, leaves saved mask armed for the return path.
+    ResetAll();
+    sigarg = {U(&mask), kLinuxSigsetBytes};
+    g_select_rc = kEINTR;
+    EXPECT_EQ(DoPselect6(0, 0, 0, 0, 0, U(&sigarg)), kEINTR);
+    EXPECT_EQ(g_suspend_begins, 1u);
+    EXPECT_EQ(g_suspend_restores, 0u);
 }
 
 } // namespace
@@ -1268,5 +1404,6 @@ int main()
     TestEpollPwait();
     TestStubs();
     TestSync();
+    TestPpollAndPselect6Sigmask();
     return duetos_host_test::finish_main("linux_time_sig_w3ubh");
 }

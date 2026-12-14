@@ -41,7 +41,7 @@ The dispatch handler is `DispatchMenuAction` in
 | Band      | Use                                              |
 |-----------|--------------------------------------------------|
 | `1..39`   | Misc commands (1=ABOUT, 2=CYCLE, 5=TTY, 6=HELP, 10/11=RAISE/CLOSE, 20-25=system menu, 30-33=Files context). |
-| `40..49`  | Power / session: 40=REBOOT, 41=SHUT DOWN, 42=LOCK, 43=LOG OUT. |
+| `40..49`  | Power / session: 40=REBOOT (local admin), 41=SHUT DOWN (local admin), 42=LOCK, 43=LOG OUT. |
 | `50..59`  | System shortcuts: 50=SCREENSHOT.                 |
 | `60..69`  | Bespoke viewer windows (no ThemeRole today): 60=NETWORK STATUS, 61=DEVICE MANAGER, 62=FIREWALL. |
 | `100..199`| Open app by ThemeRole (id = 100 + role index).   |
@@ -85,4 +85,5 @@ The dispatch handler is `DispatchMenuAction` in
   opened at the local console — see
   [Auth-and-Login](../security/Auth-and-Login.md)).
 - `kernel/power/reboot.{h,cpp}` — `KernelReboot` (action 40)
-  and `KernelHalt` (action 41).
+  and `KernelHalt` (action 41), gated by `AuthLocalConsoleIsAdmin`
+  in `kernel/core/menu_dispatch.cpp` (`MenuReboot` / `MenuShutdown`).

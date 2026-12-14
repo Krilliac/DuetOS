@@ -286,6 +286,18 @@ def verify_boot_log(
 
         if line == completion_bytes:
             _record_unique("completion", completion_records, completion_sentinel, line_number)
+        elif completion_bytes in line and EXIT_PREFIX not in line:
+            # Still fail closed, but say why: another CPU's unguarded
+            # partial line ran into the sentinel (CI run 49286388108:
+            # "0x...dac[smoke] profile=ring3 complete"). Reporting
+            # "missing_completion" for that sent triage after a hang.
+            # A host exit record glued onto an unterminated sentinel is
+            # left to the exit-record check below (malformed_exit_record).
+            raise VerdictError(
+                "malformed_completion",
+                "completion sentinel is not alone on its line (interleaved serial output)",
+                line=line_number,
+            )
         elif expected_is_smoke_completion:
             other_completion = SMOKE_COMPLETION_RE.fullmatch(line)
             if other_completion is not None:

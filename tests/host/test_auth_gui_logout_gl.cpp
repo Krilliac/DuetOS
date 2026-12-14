@@ -127,10 +127,15 @@ namespace duetos::core
 {
 u32 g_gl_session_saves = 0;
 u32 g_gl_gate_raises = 0;
+u32 g_gl_history_wipes = 0;
 LoginMode g_gl_gate_mode = LoginMode::Tty;
 void SessionRestoreSave()
 {
     ++g_gl_session_saves;
+}
+void ShellHistorySecureWipe()
+{
+    ++g_gl_history_wipes;
 }
 void LoginStart(LoginMode mode)
 {
@@ -226,6 +231,7 @@ void ResetWithAccounts()
     EXPECT_TRUE(AuthAddUser("gl_admin", kAdminPw, AuthRole::Admin));
     EXPECT_TRUE(AuthAddUser("gl_user", kUserPw, AuthRole::User));
     g_gl_gate_raises = 0;
+    g_gl_history_wipes = 0;
     g_gl_gate_mode = LoginMode::Tty;
     g_gl_session_saves = 0;
     gl_shim::g_login = {}; // no gate shown yet: stored mode is the zero value, Tty
@@ -255,6 +261,7 @@ void ExpectSettingsLogoutRefused(AuthChannel console)
 
     EXPECT_TRUE(SameSession(AuthCurrentSession(), before));
     EXPECT_EQ(g_gl_gate_raises, 0u);
+    EXPECT_EQ(g_gl_history_wipes, 0u);
     EXPECT_EQ(g_gl_session_saves, 1u);
     EXPECT_EQ(duetos::drivers::video::g_gl_toasts, 1u);
     EXPECT_TRUE(duetos::drivers::video::g_gl_toast_kind == duetos::drivers::video::NotifyKind::Warning);
@@ -296,6 +303,7 @@ void ExpectSettingsLogoutEndsLocalSession(const LoginMode* last_gate)
     EXPECT_FALSE(after.active);
     EXPECT_TRUE(after.generation > before.generation);
     EXPECT_EQ(g_gl_gate_raises, 1u);
+    EXPECT_EQ(g_gl_history_wipes, 1u);
     EXPECT_TRUE(g_gl_gate_mode == LoginMode::Gui);
     EXPECT_EQ(duetos::drivers::video::g_gl_toasts, 0u);
 }
@@ -321,6 +329,7 @@ void TestSettingsLogoutWithNoSessionRaisesGuiGateOnly()
 
     EXPECT_TRUE(SameSession(AuthCurrentSession(), before));
     EXPECT_EQ(g_gl_gate_raises, 1u);
+    EXPECT_EQ(g_gl_history_wipes, 0u);
     EXPECT_TRUE(g_gl_gate_mode == LoginMode::Gui);
     EXPECT_EQ(duetos::drivers::video::g_gl_toasts, 0u);
 }
@@ -360,6 +369,7 @@ void ExpectSessionOpenedAfterCheckSurvives(void (*inject)(), AuthChannel landed_
     EXPECT_TRUE(after.channel == landed_on);
     EXPECT_TRUE(after.role == AuthRole::User);
     EXPECT_EQ(g_gl_gate_raises, 0u);
+    EXPECT_EQ(g_gl_history_wipes, 0u);
 }
 
 void TestSessionOpenedAfterCheckSurvives()
@@ -380,6 +390,7 @@ void TestNoSessionCheckNeverEndsALateLogin()
     EXPECT_TRUE(after.active);
     EXPECT_TRUE(after.channel == AuthChannel::Serial);
     EXPECT_EQ(g_gl_gate_raises, 1u);
+    EXPECT_EQ(g_gl_history_wipes, 0u);
     EXPECT_TRUE(g_gl_gate_mode == LoginMode::Gui);
 }
 
@@ -448,6 +459,7 @@ void TestSwitchUserEndsLocalSessionInTheLockedGatesMode()
         EXPECT_FALSE(after.active);
         EXPECT_TRUE(after.generation > before.generation);
         EXPECT_EQ(g_gl_gate_raises, 1u);
+        EXPECT_EQ(g_gl_history_wipes, 1u);
         EXPECT_TRUE(g_gl_gate_mode == locked_mode);
         EXPECT_FALSE(gl_shim::g_login.locked);
         EXPECT_EQ(gl_shim::g_login.locked_user[0], '\0');
@@ -464,6 +476,7 @@ void TestSwitchUserRefusedForCom1Session()
 
     EXPECT_TRUE(SameSession(AuthCurrentSession(), before));
     EXPECT_EQ(g_gl_gate_raises, 0u);
+    EXPECT_EQ(g_gl_history_wipes, 0u);
     EXPECT_TRUE(gl_shim::g_login.locked);
     EXPECT_TRUE(std::strcmp(gl_shim::g_login.locked_user, "gl_admin") == 0);
     EXPECT_TRUE(gl_shim::g_login.status != nullptr);

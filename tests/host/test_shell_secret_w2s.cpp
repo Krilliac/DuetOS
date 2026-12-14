@@ -29,6 +29,15 @@ namespace
 std::string g_out;
 } // namespace
 
+namespace duetos::sync
+{
+IrqFlags SpinLockAcquire(SpinLock&)
+{
+    return IrqFlags{0};
+}
+void SpinLockRelease(SpinLock&, IrqFlags) {}
+} // namespace duetos::sync
+
 namespace duetos::drivers::video
 {
 void ConsoleWriteChar(char c)

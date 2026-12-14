@@ -6231,6 +6231,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_boot.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_key.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_store.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
@@ -6945,16 +6946,25 @@ endif()
 # w3s-a5: the ISO's default GRUB entry never carries autologin=1 (A-S6); run.sh/screenshot.sh select autologin boots explicitly.
 add_test(NAME grub_default_entry_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-grub-default-entry-contract.py")
 add_test(NAME grub_heap_headroom_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-grub-heap-headroom-contract.py")
-# w3s-e2: G2 shell - E-S4 logout wipes every byte of the live and per-session history rings; E-S24 checkpoint list/verify are admin-only (verify forges service-control auth).
+# w3s-e2: G2 shell - E-S4 logout wipes every byte of the live and per-session history rings under g_history_lock; E-S24 checkpoint list/verify are admin-only (verify forges service-control auth).
 add_host_test(w3s_e2_shell)
 target_compile_definitions(test_w3s_e2_shell PRIVATE DUETOS_HOST_TEST=1)
-target_sources(test_w3s_e2_shell PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_mux.cpp")
+target_sources(test_w3s_e2_shell PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_mux.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_state.cpp")
+if(NOT MSVC)
+    target_compile_options(test_w3s_e2_shell PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+target_link_libraries(test_w3s_e2_shell PRIVATE Threads::Threads)
 host_kernel_function(w3s_e2_shell shell/shell_live_update.cpp "bool ParseU32" w3s_e2_parse_u32)
 host_kernel_function(w3s_e2_shell shell/shell_live_update.cpp "const char* CheckpointStateName" w3s_e2_checkpoint_state_name)
 host_kernel_function(w3s_e2_shell shell/shell_live_update.cpp "void SubcmdCheckpointList" w3s_e2_checkpoint_list)
 host_kernel_function(w3s_e2_shell shell/shell_live_update.cpp "void SubcmdCheckpointVerify" w3s_e2_checkpoint_verify)
 host_kernel_function(w3s_e2_shell shell/shell.cpp "ShellSessionLiveView LiveSessionView" w3s_e2_live_session_view)
 host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellHistorySecureWipe" w3s_e2_history_secure_wipe)
+host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellHistoryPrev" w3s_e2_history_prev)
+host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellHistoryNext" w3s_e2_history_next)
+host_kernel_function(w3s_e2_shell shell/shell.cpp "void LoadFallbackOriginLocked" w3s_e2_load_fallback_origin)
+host_kernel_function(w3s_e2_shell shell/shell.cpp "duetos::drivers::video::ConsoleSessionId ShellActiveSession" w3s_e2_active_session)
+host_kernel_function(w3s_e2_shell shell/shell.cpp "bool ShellSwitchSession" w3s_e2_switch_session)
 # w3s-e3: desktop authority + per-user teardown (E-S6 Settings power, E-S13 RTC/NTP, E-S8 Files FAT, E-S7 Notes per-user file + session-bound desktop state (gate + shell su), E-S18 per-task SPKI record).
 add_host_test(w3s_e3_desktop_authz)
 target_include_directories(test_w3s_e3_desktop_authz PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
@@ -6990,6 +7000,8 @@ host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "bool BrowserCertVeri
 host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "void ResetVerifiedSpki" w3s_e3_browser_reset_spki)
 host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "bool TakeVerifiedSpki" w3s_e3_browser_take_spki)
 host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "void OnSetCookie" w3s_e3_browser_on_set_cookie)
+host_kernel_function(w3s_e3_desktop_authz core/menu_dispatch.cpp "void MenuReboot" w3s_e3_menu_reboot)
+host_kernel_function(w3s_e3_desktop_authz core/menu_dispatch.cpp "void MenuShutdown" w3s_e3_menu_shutdown)
 # w3s-e6: netd serve policy (half-closed wire-TCP peer still gets its echo within a send budget that cannot block; idle timeout; 4-slot cap); header included verbatim.
 add_host_test(netd_serve_policy_w3s_e6)
 target_include_directories(test_netd_serve_policy_w3s_e6 PRIVATE "${CMAKE_SOURCE_DIR}/../../userland/native-apps/netd")
@@ -7129,6 +7141,11 @@ host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut
 host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "bool StatIsFat32Node" fuchmod_stat_is_fat32_node)
 host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "bool ResolveModelessFatForMutation" fuchmod_resolve_modeless_fat)
 host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "bool ModelessFatFd" fuchmod_modeless_fat_fd)
+host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "bool StatIsReadOnlyTier" c6_stat_is_ro_tier)
+host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "bool ReadOnlyTierFd" c6_ro_tier_fd)
+# C3: the real ResolveRamVolForMutation (virtual paths never map into a pivoted RamVol root);
+# it calls CopyMutPath, extracted once below as fumodes_copy_mut_path.
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "bool ResolveRamVolForMutation" w3ubd_resolve_ramvol_for_mutation)
 # fu-modes (owner decision 2026-12-13): DuetFS stores permission bits. The DuetFS
 # chmod / mknod decision and its helpers, extracted verbatim (optional, so the RED
 # build against the pre-decision syscall_fs_mut.cpp still configures).
@@ -7223,6 +7240,8 @@ host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_stub.cpp "i64
 host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_stub.cpp "i64 DoAcct" bh_acct)
 host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_stub.cpp "i64 DoSync" bh_sync)
 host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_stub.cpp "i64 DoSyncfs" bh_syncfs)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_misc.cpp "i64 DoPpoll" bh_ppoll)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_misc.cpp "i64 DoPselect6" bh_pselect6)
 # w3s-b4: G4 Linux syscall policy - B-S8 read/write on socket fds need kCapNet (DoWrite arm in linux_tty_serial_cap_deep, DoRead arm in linux_pipe_try_callsites), B-S20 openat2 validates struct open_how + RESOLVE_BENEATH/IN_ROOT/NO_SYMLINKS/NO_MAGICLINKS walk, B-S26 readlink of filesystem links needs kCapFsRead, B-S28 chdir resolves and requires a directory.
 host_kernel_function(linux_tty_serial_cap_deep subsystems/linux/syscall_io.cpp "bool LinuxSocketFdIoAllowed" lts_socket_fd_gate)
 host_kernel_function(linux_pipe_try_callsites subsystems/linux/syscall_io.cpp "bool LinuxSocketFdIoAllowed" lptc_socket_fd_gate)
@@ -7248,6 +7267,9 @@ host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_path.cpp "i
 host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "u8 MatchVirtualDev" lpp_match_virtual_dev)
 host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "u8 MatchVirtualProcFile" lpp_match_virtual_proc_file)
 host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "bool MatchVirtualDir" lpp_match_virtual_dir)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_misc.cpp "bool MatchProcSelfOrPidExe" lpp_match_proc_self_or_pid_exe)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_misc.cpp "i64 DoReadlink" lpp_do_readlink)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_misc.cpp "i64 DoReadlinkat" lpp_do_readlinkat)
 
 # w3u-d2: socket layer (triage-D H2: BS13 IPv6 wire TCP, BS14 bound source port, BS15 UDP dst, BS16 connected UDP peer filter, BS17 IPv6 UDP source/MAC, BS19 EMSGSIZE); real net stack + IPv6 wire hook, helper thread for blocking connects.
 if(NOT MSVC)
@@ -7275,6 +7297,44 @@ host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio.cpp "bool VirtioPciDeta
 host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio.cpp "::duetos::core::Result<void> VirtioShutdown" w3uc2_virtio_shutdown)
 host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_balloon.cpp "void VirtioBalloonQuiesce" w3uc2_balloon_quiesce)
 host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_vsock.cpp "void VirtioVsockQuiesce" w3uc2_vsock_quiesce)
+host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_rng.cpp "void VirtioRngQuiesce" w3uc2_rng_quiesce)
 # w3s-cf: PCI ECAM planner refuses non-zero segment groups (S21) so the 64 MiB ECAM budget goes to reachable buses.
 add_host_test(pci_ecam_segment_w3scf)
 target_compile_definitions(test_pci_ecam_segment_w3scf PRIVATE DUETOS_HOST_TEST=1)
+# w3s-a7: entropy readiness (S12): persistence seal fails closed until RDRAND/RDSEED or 32 credited hardware-RNG bytes seed the pool.
+add_host_test(entropy_seed_w3s_a7)
+target_compile_definitions(test_entropy_seed_w3s_a7 PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1)
+target_link_libraries(test_entropy_seed_w3s_a7 PRIVATE Threads::Threads)
+target_sources(test_entropy_seed_w3s_a7 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/util/random.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp")
+add_executable(test_entropy_seed_hw_w3s_a7 test_entropy_seed_w3s_a7.cpp "${CMAKE_SOURCE_DIR}/../../kernel/util/random.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp")
+target_compile_definitions(test_entropy_seed_hw_w3s_a7 PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1 W3S_A7_HW_TIER=1)
+target_link_libraries(test_entropy_seed_hw_w3s_a7 PRIVATE host_test_helper Threads::Threads)
+add_test(NAME entropy_seed_hw_w3s_a7 COMMAND test_entropy_seed_hw_w3s_a7)
+set_tests_properties(entropy_seed_hw_w3s_a7 PROPERTIES SKIP_RETURN_CODE 77)
+add_executable(test_entropy_seed_stuck_cpu_w3s_a7 test_entropy_seed_w3s_a7.cpp "${CMAKE_SOURCE_DIR}/../../kernel/util/random.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp")
+target_compile_definitions(test_entropy_seed_stuck_cpu_w3s_a7 PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1 DUETOS_RANDOM_HOST_CPU_STUB=1 W3S_A7_STUCK_CPU=1)
+target_link_libraries(test_entropy_seed_stuck_cpu_w3s_a7 PRIVATE host_test_helper Threads::Threads)
+add_test(NAME entropy_seed_stuck_cpu_w3s_a7 COMMAND test_entropy_seed_stuck_cpu_w3s_a7)
+add_executable(test_entropy_seed_repeat_word_cpu_w3s_a7 test_entropy_seed_w3s_a7.cpp "${CMAKE_SOURCE_DIR}/../../kernel/util/random.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp")
+target_compile_definitions(test_entropy_seed_repeat_word_cpu_w3s_a7 PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1 DUETOS_RANDOM_HOST_CPU_STUB=1 W3S_A7_REPEAT_WORD_CPU=1)
+target_link_libraries(test_entropy_seed_repeat_word_cpu_w3s_a7 PRIVATE host_test_helper Threads::Threads)
+add_test(NAME entropy_seed_repeat_word_cpu_w3s_a7 COMMAND test_entropy_seed_repeat_word_cpu_w3s_a7)
+add_test(NAME entropy_deferred_seal_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-entropy-deferred-seal-contract.py")
+# w3u-bd held wiring: Linux stat/fstat report stored RamVol mode; Linux O_CREAT|O_EXCL and Win32 SYS_FILE_CREATE use RamVolCreateExclusive.
+add_host_test(w3u_bd_ramvol_wiring)
+target_compile_definitions(test_w3u_bd_ramvol_wiring PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "void FillStatRaw" w3ubd_wire_fill_stat_raw)
+host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "u32 LinuxDirFdPerm" w3ubd_wire_dir_fd_perm)
+host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "bool LinuxFillStatFromSnapshot" w3ubd_wire_fill_stat_snap)
+host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "i64 LinuxStatCanonicalPath" w3ubd_wire_stat_canon)
+host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "i64 OpenCanonicalPath" w3ubd_wire_open_canon)
+host_kernel_function(w3u_bd_ramvol_wiring fs/file_route.cpp "u64 CreateForProcess" w3ubd_wire_create_for_process)
+# w3u-bh held patches: clone B36/B37 (CLONE_VM without CLONE_VFORK -> -EINVAL; no parent-side CLONE_CHILD_SETTID write).
+add_host_test(linux_clone_w3ubh)
+target_compile_definitions(test_linux_clone_w3ubh PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(linux_clone_w3ubh subsystems/linux/syscall_clone.cpp "i64 DoClone" bh_do_clone)
+# w3u-d5 held patch (BS41): shell_wget ParseUrl stops host at '?'/'#' and drops fragments.
+add_host_test(shell_wget_url_w3ud5)
+target_compile_definitions(test_shell_wget_url_w3ud5 PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(shell_wget_url_w3ud5 shell/shell_wget.cpp "bool StrCaseEqN" w3ud5_wget_str_case_eq)
+host_kernel_function(shell_wget_url_w3ud5 shell/shell_wget.cpp "bool ParseUrl" w3ud5_wget_parse_url)

@@ -138,6 +138,7 @@ jobs:
       - name: Verify host structural contracts
         run: |
           python3 tools/test/test-verify-boot-verdict.py
+          python3 tools/test/test-serial-sentinel-line-atomicity-contract.py
           python3 tools/test/test-profile-boot-verdict-integration.py
           python3 tools/test/test-smoke-profile-order.py
           python3 tools/test/test-browser-smoke-profile-contract.py
@@ -163,6 +164,7 @@ jobs:
           python3 tools/test/test-process-runtime-access-contract.py
           python3 tools/test/test-process-task-publication-contract.py
           python3 tools/test/test-fat32-empty-write-contract.py
+          python3 tools/test/test-entropy-deferred-seal-contract.py
           python3 tools/test/test-job-member-completion-contract.py
           python3 tools/test/test-job-userland-ingress-contract.py
           python3 tools/test/test-job-scheduler-linearization-contract.py

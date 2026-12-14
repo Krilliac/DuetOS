@@ -191,42 +191,54 @@ class AuthChannelBindingContract(unittest.TestCase):
         # History keeps the origin; a recalled COM1 entry runs as Serial.
         self.assertIn("HistoryRecallInto(line, recalled, sizeof(recalled), &recalled_serial)", fn)
         self.assertIn("line_from_serial = line_from_serial || recalled_serial;", fn)
-        self.assertIn("HistoryPush(line, line_from_serial)", fn)
+        self.assertIn("submit_wipe_gen = g_history_wipe_gen;", fn)
+        self.assertIn("HistoryPush(line, line_from_serial, &submit_wipe_gen)", fn)
 
     def test_history_recall_keeps_origin(self) -> None:
         for name in ("void ShellHistoryPrev()", "void ShellHistoryNext()"):
             fn = body(SHELL, name)
-            self.assertLess(fn.index("HistoryEntryFromSerial(entry)"), fn.rindex("ReplaceLine(entry)"), name)
+            self.assertLess(
+                fn.index("HistoryEntryFromSerial(entry)"),
+                fn.rindex("ReplaceLineIfWipeGen(entry, wipe_gen, &g_line_from_serial, from_serial)"),
+                name,
+            )
+            self.assertIn("wipe_gen = g_history_wipe_gen;", fn, name)
+        rep = body(SHELL_STATE, "bool ReplaceLineIfWipeGen(")
+        self.assertIn("g_history_wipe_gen != expected_wipe_gen", rep)
+        self.assertIn("__atomic_store_n(line_from_serial, true, __ATOMIC_SEQ_CST)", rep)
         start = SHELL_DISPATCH.index("if (line[0] == '!')")
         recall = SHELL_DISPATCH[start : SHELL_DISPATCH.index("        return;\n    }\n", start)]
         bind = recall.index("AuthTaskChannelBind(task_id, duetos::core::AuthChannel::Serial)")
         self.assertIn("&recalled_serial)", recall[:bind])
         self.assertLess(bind, recall.index("Dispatch(recalled);"))
         self.assertLess(recall.index("Dispatch(recalled);"), recall.index("AuthTaskChannelUnbind(task_id)"))
-        push = body(SHELL_STATE, "void HistoryPush(const char* line, bool from_serial)")
-        self.assertIn("g_history_serial", push)
+        push = body(SHELL_STATE, "bool HistoryPush(const char* line, bool from_serial, const u64* expected_wipe_gen)")
+        self.assertIn("g_history_wipe_gen != *expected_wipe_gen", push)
+        push_locked = body(SHELL_STATE, "void HistoryPushLocked(const char* line, bool from_serial)")
+        self.assertIn("g_history_serial", push_locked)
 
     def test_mark_cleared_on_discard_and_parked_per_session(self) -> None:
         intr = body(SHELL, "void ShellInterruptLine()")
         self.assertIn("__atomic_store_n(&g_line_from_serial, false", intr)
         sw = body(SHELL, "bool ShellSwitchSession(")
-        self.assertIn("HistoryOriginSwitch(prev_sid, sid, outgoing)", sw)
+        self.assertIn("HistoryOriginSwitchLocked(prev_sid, sid, outgoing)", sw)
         self.assertIn("__atomic_exchange_n(&g_line_from_serial, false", sw)
+        self.assertEqual(sw.count("SpinLockGuard guard(g_history_lock)"), 1)
         # A session closed externally falls back to session 0: its marks are
-        # reloaded with its ring, the closed session's dropped.
-        # One observation: the resolve's own open-check reports the fallback
-        # (a second check could miss a close from another task).
+        # reloaded with its ring, the closed session's dropped, all under one
+        # g_history_lock hold.
         active = body(SHELL, "duetos::drivers::video::ConsoleSessionId ShellActiveSession()")
         self.assertNotIn("ConsoleMuxIsSessionOpen", active)
+        self.assertEqual(active.count("SpinLockGuard guard(g_history_lock)"), 1)
         resolve = active.index("ShellMuxResolveActive(LiveSessionView(), &fell_back)")
-        self.assertLess(resolve, active.index("LoadFallbackOrigin();"))
+        self.assertLess(resolve, active.index("LoadFallbackOriginLocked();"))
         self.assertIn("ShellMuxSwitchLive(sid, LiveSessionView(), &fell_back)", sw)
         self.assertIn("prev_sid = duetos::drivers::video::kConsoleSessionDefault;", sw)
         # The fallback only raises the live mark (a concurrent COM1 mark stays).
-        load = body(SHELL, "void LoadFallbackOrigin()")
+        load = body(SHELL, "void LoadFallbackOriginLocked()")
         self.assertIn("__atomic_store_n(&g_line_from_serial, true", load)
         self.assertNotIn("false", load)
-        fallback = body(SHELL_STATE, "bool HistoryOriginFallback()")
+        fallback = body(SHELL_STATE, "bool HistoryOriginFallbackLocked()")
         self.assertIn("g_history_serial = g_session_history_serial[0];", fallback)
 
     def test_binding_released_by_reaper(self) -> None:
@@ -485,10 +497,13 @@ class AuthChannelBindingContract(unittest.TestCase):
         not_local = fn.index("return DesktopLogoutResult::NotLocal;", local)
         end = fn.index("if (!AuthLogoutIfGeneration(session.generation, nullptr, 0))")
         changed = fn.index("return DesktopLogoutResult::SessionChanged;", end)
-        gate = fn.index("ReopenGateIn(gate_mode);", changed)
+        wipe = fn.index("ShellHistorySecureWipe();", changed)
+        gate = fn.index("ReopenGateIn(gate_mode);", wipe)
         ended = fn.index("return DesktopLogoutResult::Ended;", gate)
-        order = [snapshot, inactive, no_session, local, not_local, end, changed, gate, ended]
+        order = [snapshot, inactive, no_session, local, not_local, end, changed, wipe, gate, ended]
         self.assertEqual(order, sorted(order))
+        self.assertEqual(fn.count("ShellHistorySecureWipe();"), 1)
+        self.assertNotIn("ShellHistorySecureWipe", fn[:changed])
         # The gate goes up only with nothing to end or after the checked
         # session ended, and always in the caller's mode (never the stored,
         # possibly stale, g_login.mode); a refusal changes nothing and logs
@@ -568,6 +583,9 @@ class AuthChannelBindingContract(unittest.TestCase):
         sas = BOOT_TASKS.index("if (ctrl && alt && (ev.code == 'k' || ev.code == 'K'))")
         sas_body = BOOT_TASKS[sas : BOOT_TASKS.index("continue;", sas)]
         self.assertIn("duetos::core::AuthLogout();", sas_body)
+        self.assertIn("duetos::core::ShellHistorySecureWipe();", sas_body)
+        self.assertLess(sas_body.index("duetos::core::AuthLogout();"),
+                        sas_body.index("duetos::core::ShellHistorySecureWipe();"))
         self.assertIn("secure attention sequence", BOOT_TASKS[sas - 800 : sas])
         broker = (KERNEL_DIR / "security/broker.cpp").read_text(encoding="utf-8")
         tail = broker[broker.index("BrokerSetPromptHook(nullptr);") :]
@@ -607,7 +625,8 @@ class AuthChannelBindingContract(unittest.TestCase):
             # Rescan outcome (granted / refused) to expect.
             "apps/devicemgr.cpp": 3,
             "core/boot_tasks.cpp": 1,
-            "core/menu_dispatch.cpp": 1,
+            # MenuReboot, MenuShutdown (w3s-e3 E-S6), and case 63 DEBUGGER.
+            "core/menu_dispatch.cpp": 3,
             "drivers/video/desktop_icons.cpp": 1,
         }
         for rel, count in sites.items():

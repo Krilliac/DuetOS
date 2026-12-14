@@ -139,11 +139,9 @@ bool PullEntropy(VirtioPciLayout* L, VirtioQueue* q)
             const u32 used_len = g_rng.completed_len;
             const u32 mix_len = (used_len < kBufLen) ? used_len : kBufLen;
             ::duetos::core::RandomMix(buf, mix_len);
-            u64 sample = 0;
-            for (u32 i = 0; i < 8; ++i)
-                sample = (sample << 8) | buf[i];
-            KLOG_INFO_2V("drivers/virtio/rng", "entropy pulled + mixed", "bytes", static_cast<u64>(mix_len),
-                         "sample-u64", sample);
+            // Never log the bytes themselves: they are credited toward the
+            // pool's seed (core::RandomIsSeeded).
+            KLOG_INFO_V("drivers/virtio/rng", "entropy pulled + mixed; bytes", static_cast<u64>(mix_len));
             return true;
         }
         asm volatile("pause" ::: "memory");
@@ -203,12 +201,29 @@ void VirtioRngQuiesce()
     }
     // Disable BME and reset device BEFORE uninstalling the IDT handler or
     // releasing virtqueue ring pages.
-    VirtioPciParkUnclaimed(&g_rng.layout);
-    if (g_rng.irq_vector != 0)
+    const bool quiescent = VirtioPciParkUnclaimed(&g_rng.layout);
+    if (quiescent)
     {
-        duetos::arch::IrqFreeVector(g_rng.irq_vector);
-        g_rng.irq_vector = 0;
+        if (g_rng.irq_vector != 0)
+            duetos::arch::IrqFreeVector(g_rng.irq_vector);
     }
+    else
+    {
+        // Device may still access DMA rings or (in MSI-X mode) signal its
+        // vector: quarantine any vector (field cleared, handler stays bound
+        // and sees q.up == false) and log the bounded leak accurately for
+        // whichever interrupt mode was active.
+        if (g_rng.irq_vector != 0)
+        {
+            KLOG_WARN_V("drivers/virtio/rng", "device stop unconfirmed; DMA and MSI-X vector retained",
+                        static_cast<u64>(g_rng.irq_vector));
+        }
+        else
+        {
+            KLOG_WARN("drivers/virtio/rng", "device stop unconfirmed; DMA retained (polling mode)");
+        }
+    }
+    g_rng.irq_vector = 0;
     // Unpublish under the lock, release the pages after it: freeing a page
     // mapped in a per-device domain unmaps it and waits for the IOTLB flush,
     // which must not run with interrupts off under a spinlock.
@@ -229,6 +244,9 @@ void VirtioRngQuiesce()
     g_rng.completed_len = 0;
     g_rng.entropy_pulled = false;
     sync::SpinLockRelease(g_rng.vq_lock, flags);
+
+    if (!quiescent)
+        return; // keep ring and entropy DMA page allocated (bounded leak)
 
     VirtioQueueTeardown(&dead_q);
     if (dead_buf_phys != 0)

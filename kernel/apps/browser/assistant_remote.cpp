@@ -148,7 +148,7 @@ bool IsHttpsUrl(const char* url)
     {
         const char c = url[i];
         const u8 uc = static_cast<u8>(c);
-        if (uc <= 0x20u || uc >= 0x7Fu)
+        if (uc <= 0x20u || uc >= 0x7Fu || c == '#')
             return false;
         if (inAuthority)
         {
@@ -440,6 +440,11 @@ bool AssistantBuildHttpsPostRequest(const char* host, const char* path, const ch
         return false;
     if (!IsHostSafe(host, hostLen) || !IsHeaderSafe(path, pathLen) || path[0] != '/' || !IsHeaderSafe(apiKey, keyLen))
         return false;
+    for (u32 i = 0u; i < pathLen; ++i)
+    {
+        if (path[i] == '#')
+            return false;
+    }
     if (bodyLen == 0u || bodyJson == nullptr)
         return false;
 

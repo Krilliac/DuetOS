@@ -13,6 +13,7 @@
 #include "security/event_ring.h"
 #include "security/password_hash.h"
 #include "security/persistence.h"
+#include "security/rbac.h"
 #include "sync/spinlock.h"
 #include "time/timekeeper.h"
 #include "util/random.h"
@@ -68,6 +69,26 @@ EntropyTier g_host_entropy_tier = EntropyTier::Rdrand;
 EntropyTier RandomCurrentTier()
 {
     return g_host_entropy_tier;
+}
+
+// Persistence seal gate (kernel/security/persistence.cpp): these suites
+// model a seeded pool except where a test flips g_host_seeded off;
+// test_entropy_seed_w3s_a7 covers the real random.cpp seeding contract.
+bool g_host_seeded = true;
+// One-shot hook run inside the next RandomIsSeeded call, after the value
+// that call returns has been read: models the pool seeding (and other work)
+// landing between an encoder's seeded check and the rest of its encode.
+void (*g_host_seeded_hook)() = nullptr;
+bool RandomIsSeeded()
+{
+    const bool seeded = g_host_seeded;
+    if (g_host_seeded_hook != nullptr)
+    {
+        void (*hook)() = g_host_seeded_hook;
+        g_host_seeded_hook = nullptr;
+        hook();
+    }
+    return seeded;
 }
 
 void RandomFillBytes(void* buf, u64 len)
@@ -1034,6 +1055,116 @@ void TestStoreMigrationUnreadableAndChangeRules()
     AuthClearPersistedForTest();
 }
 
+// Take/refuse interleaving (w3s-a7): an encoder reads "unseeded", then the
+// pool seeds and boot's one PersistenceTakeDeferredSeal call runs before the
+// encoder finishes. That encoder must not refuse afterwards: nothing would
+// ever re-seal its dropped data. Arming before the deciding re-check makes
+// it seal instead (and leaves one redundant re-seal pending).
+int g_interleave_take = -1;
+
+void InterleaveSeedThenTake()
+{
+    duetos::core::g_host_seeded = true; // TPM / virtio-rng credit lands
+    g_interleave_take = duetos::security::PersistenceTakeDeferredSeal() ? 1 : 0;
+}
+
+void TestDeferredSealTakeBetweenCheckAndArm()
+{
+    using duetos::core::g_host_seeded;
+    using duetos::core::g_host_seeded_hook;
+
+    g_host_seeded = true;
+    (void)duetos::security::PersistenceTakeDeferredSeal(); // start with nothing pending
+    g_host_seeded = false;
+
+    constexpr u32 kRecBytes = 16;
+    u8 records[kRecBytes] = {};
+    for (u32 i = 0; i < kRecBytes; ++i)
+        records[i] = static_cast<u8>(0xA0u + i);
+    duetos::security::PersistenceParams params{};
+    params.memory_kib = 16;
+    params.time_cost = 1;
+    params.parallelism = 1;
+    const u32 cap = duetos::security::PersistenceEncodedSize(1, kRecBytes);
+    std::vector<u8> envelope(cap);
+    u32 written = 0;
+
+    g_interleave_take = -1;
+    g_host_seeded_hook = InterleaveSeedThenTake;
+    const bool sealed = duetos::security::PersistenceEncode(records, 1, kRecBytes, "interleave-pw", 13, params,
+                                                            envelope.data(), cap, &written);
+    EXPECT_TRUE(g_host_seeded_hook == nullptr);
+    EXPECT_TRUE(g_interleave_take == 0); // nothing refused yet when the boot Take ran
+    EXPECT_TRUE(sealed);                 // no refusal after the only Take
+    EXPECT_TRUE(written == cap);
+    // The early arming is conservative: one redundant re-seal, then clear.
+    EXPECT_TRUE(duetos::security::PersistenceTakeDeferredSeal());
+    EXPECT_FALSE(duetos::security::PersistenceTakeDeferredSeal());
+    g_host_seeded_hook = nullptr;
+    g_host_seeded = true;
+}
+
+int g_deferred_flush_calls = 0;
+bool g_deferred_flush_force_fail = false;
+
+bool DeferredFlushAuthAndRbac()
+{
+    ++g_deferred_flush_calls;
+    if (g_deferred_flush_force_fail)
+        return false;
+    const bool auth_ok = duetos::core::AuthSyncPersisted();
+    const bool rbac_ok = duetos::security::RbacSyncPersisted();
+    return auth_ok && rbac_ok;
+}
+
+// Late seeding via a post-boot VirtioInit (drivers/virtio fault-domain
+// restart): if the boot-time flush runs while the pool is still unseeded,
+// it must leave the deferred-seal marker pending so a later flush after
+// seeding invokes the registered handler and re-seals the store. If the
+// handler reports failure, the marker is re-armed for retry.
+void TestDeferredSealFlushLateSeeding(const std::vector<u8>& store_blob)
+{
+    using namespace duetos::core;
+
+    g_host_seeded = true;
+    duetos::security::RbacInit();
+    (void)duetos::security::PersistenceTakeDeferredSeal(); // start clean
+    g_deferred_flush_calls = 0;
+    g_deferred_flush_force_fail = false;
+    duetos::security::PersistenceSetDeferredSealHandler(&DeferredFlushAuthAndRbac);
+
+    EXPECT_TRUE(AuthChangePassword("admin", nullptr, kAuthBootSelfTestPassword));
+    const std::vector<u8> sealed_before = store_blob;
+    g_host_seeded = false;
+    AuthInit(); // rotates OTP admin; seal refused while unseeded
+    EXPECT_TRUE(store_blob == sealed_before);
+
+    // Boot-time VirtioInit failed/timed out -> pool still unseeded -> no-op.
+    EXPECT_FALSE(duetos::security::PersistenceFlushDeferredSeals());
+    EXPECT_EQ(g_deferred_flush_calls, 0);
+    EXPECT_TRUE(store_blob == sealed_before);
+
+    // Later drivers/virtio fault-domain restart seeds the pool. If the handler
+    // fails once, the marker must be re-armed so a retry completes the re-seal.
+    g_host_seeded = true;
+    g_deferred_flush_force_fail = true;
+    EXPECT_FALSE(duetos::security::PersistenceFlushDeferredSeals());
+    EXPECT_EQ(g_deferred_flush_calls, 1);
+    EXPECT_TRUE(store_blob == sealed_before);
+
+    g_deferred_flush_force_fail = false;
+    EXPECT_TRUE(duetos::security::PersistenceFlushDeferredSeals());
+    EXPECT_EQ(g_deferred_flush_calls, 2);
+    EXPECT_TRUE(store_blob != sealed_before);
+
+    // Subsequent restarts / flushes are no-ops.
+    EXPECT_FALSE(duetos::security::PersistenceFlushDeferredSeals());
+    EXPECT_EQ(g_deferred_flush_calls, 2);
+
+    duetos::security::PersistenceSetDeferredSealHandler(nullptr);
+    AuthInit(); // restore clean seeded state
+}
+
 void TestNoWellKnownDefaultCredential()
 {
     using namespace duetos::core;
@@ -1106,10 +1237,19 @@ void TestNoWellKnownDefaultCredential()
     }
     AuthLogout();
 
-    // Without hardware entropy the one-time password is flagged weak.
-    g_host_entropy_tier = EntropyTier::Splitmix;
+    // The weak flag follows the seeded pool (RandomIsSeeded), not the CPU
+    // tier: a CPU RNG that answers the probe but fails while seeding
+    // leaves an unseeded DRBG -> weak ...
+    g_host_entropy_tier = EntropyTier::Rdrand;
+    g_host_seeded = false;
     ResetCleanAuth();
     EXPECT_TRUE(AuthFirstBootPasswordWeak());
+    // ... and a Splitmix-tier CPU whose pool was seeded by TPM /
+    // virtio-rng credit draws a strong one.
+    g_host_entropy_tier = EntropyTier::Splitmix;
+    g_host_seeded = true;
+    ResetCleanAuth();
+    EXPECT_FALSE(AuthFirstBootPasswordWeak());
     g_host_entropy_tier = EntropyTier::Rdrand;
     ResetCleanAuth();
     EXPECT_FALSE(AuthFirstBootPasswordWeak());
@@ -1152,14 +1292,28 @@ void TestNoWellKnownDefaultCredential()
     }
     // The weak-entropy flag is sealed with the one-time password, and a
     // restored unchanged one-time password is re-issued with a fresh flag.
-    g_host_entropy_tier = EntropyTier::Splitmix;
+    // A weak password is only ever drawn on an unseeded pool, where the
+    // seal is refused; the deferred re-seal (PersistenceTakeDeferredSeal,
+    // run by boot once TPM / virtio-rng credit seeds the pool) is what
+    // writes it out.
     EXPECT_TRUE(AuthChangePassword("admin", nullptr, kAuthBootSelfTestPassword));
-    AuthInit(); // rotates the self-test credential; drawn without hardware entropy
+    (void)duetos::security::PersistenceTakeDeferredSeal(); // drop any earlier refusal
+    const std::vector<u8> sealed_before = store.blob;
+    g_host_seeded = false;
+    AuthInit(); // rotates the self-test credential; drawn from an unseeded pool
     EXPECT_TRUE(AuthFirstBootPasswordWeak());
-    g_host_entropy_tier = EntropyTier::Rdrand;
-    AuthInit(); // restored flagged admin -> fresh one-time password, hardware entropy
+    EXPECT_TRUE(store.blob == sealed_before);                      // seal refused: store untouched
+    EXPECT_FALSE(duetos::security::PersistenceTakeDeferredSeal()); // still unseeded: keep pending
+    g_host_seeded = true;                                          // TPM / virtio-rng credit arrives
+    EXPECT_TRUE(duetos::security::PersistenceTakeDeferredSeal());
+    EXPECT_FALSE(duetos::security::PersistenceTakeDeferredSeal()); // one-shot
+    EXPECT_TRUE(AuthSyncPersisted());                              // the deferred re-seal
+    EXPECT_TRUE(store.blob != sealed_before);                      // weak-flagged OTP admin now sealed
+    AuthInit(); // restored flagged admin -> fresh one-time password, seeded pool
     EXPECT_TRUE(AuthPasswordChangeRequired("admin"));
     EXPECT_FALSE(AuthFirstBootPasswordWeak());
+    TestDeferredSealTakeBetweenCheckAndArm();
+    TestDeferredSealFlushLateSeeding(store.blob);
 
     // A restored store with a passwordless guest (older builds) is adopted
     // with the guest disabled.
@@ -1200,6 +1354,27 @@ void TestSelfTestsAndLockContract()
     AuthSelfTest();
     AuthSnapshotSelfTest();
     AuthLazyMigrationSelfTest();
+
+    // Unseeded entropy pool (no CPU RNG, no TPM / virtio-rng credit): sealing
+    // fails closed, so the seal-dependent boot self-tests must SKIP instead
+    // of panicking (KASSERT on export) or reporting FAIL (reload legs).
+    g_host_seeded = false;
+    ResetCleanAuth();
+    {
+        std::vector<u8> env(64u * 1024u);
+        u32 written = 0;
+        AuthSnapshotParams sp{16u, 1u, 1u};
+        EXPECT_FALSE(AuthExportSnapshot("seal-pass-1", sp, env.data(), static_cast<u32>(env.size()), &written));
+    }
+    g_crypto_serial.clear();
+    AuthPersistSelfTest();
+    AuthSnapshotSelfTest();
+    duetos::security::RbacSnapshotSelfTest();
+    EXPECT_NE(g_crypto_serial.find("[auth-persist-selftest] SKIP ("), std::string::npos);
+    EXPECT_NE(g_crypto_serial.find("[auth-snapshot-selftest] SKIP ("), std::string::npos);
+    EXPECT_NE(g_crypto_serial.find("[rbac-snapshot] self-test: SKIP ("), std::string::npos);
+    EXPECT_EQ(g_crypto_serial.find("FAIL"), std::string::npos);
+    g_host_seeded = true;
 
     // Verify ZERO lock-contract violations (no alloc/IO/log/event/re-entry under g_auth_lock).
     EXPECT_EQ(g_lock_contract_violations.load(std::memory_order_relaxed), 0ULL);

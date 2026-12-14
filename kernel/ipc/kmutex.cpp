@@ -349,7 +349,7 @@ void KMutexSelfTest()
     // holds it (refcount drops 2 -> 1, kept alive strictly by the holder ref
     // until abandonment releases and destroys it).
     KObjectRelease(&orphan_km->base);
-    if (sched::SchedKillByPid(owner.tid) != sched::KillResult::Protected)
+    if (sched::SchedKillByTid(owner.tid) != sched::KillResult::Protected)
     {
         core::Panic("ipc/kmutex", "self-test: public kill accepted a kernel Task");
     }

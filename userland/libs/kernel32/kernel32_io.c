@@ -3909,9 +3909,16 @@ __declspec(dllexport) BOOL SetFilePointerEx(HANDLE h, long long liDistance, long
                      : "a"((long long)23), /* SYS_FILE_SEEK */
                        "D"((long long)h), "S"((long long)liDistance), "d"((long long)dwMoveMethod)
                      : "memory");
+    /* A seek past EOF succeeds; a negative (or overflowing) result fails
+     * with the file pointer and *lpNewPosition left unchanged. */
+    if (rv < 0)
+    {
+        SetLastError(131 /* ERROR_NEGATIVE_SEEK */);
+        return 0;
+    }
     if (lpNewPosition != (long long*)0)
         *lpNewPosition = rv;
-    return rv >= 0 ? 1 : 0;
+    return 1;
 }
 
 __declspec(dllexport) BOOL GetFileSizeEx(HANDLE h, long long* lpFileSize)

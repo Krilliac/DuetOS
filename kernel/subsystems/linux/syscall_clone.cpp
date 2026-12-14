@@ -18,7 +18,8 @@
  * a single-AS / single-fd-table model already implements.
  *
  * fork() uses a separate copy-on-write address space (mm/cow.h; vfork and
- * CLONE_VM without CLONE_THREAD take the same COW fork). execve() performs an in-place transactional image
+ * CLONE_VM|CLONE_VFORK take the same COW fork; CLONE_VM alone, or CLONE_THREAD
+ * without CLONE_VM, is -EINVAL). execve() performs an in-place transactional image
  * replacement through the shared loader path.
  *
  * Threading model: the new Task shares the calling Process —
@@ -64,6 +65,7 @@ constexpr u64 kCloneVm = 0x00000100;
 constexpr u64 kCloneFs = 0x00000200;
 constexpr u64 kCloneFiles = 0x00000400;
 constexpr u64 kCloneSighand = 0x00000800;
+constexpr u64 kCloneVfork = 0x00004000;
 constexpr u64 kCloneThread = 0x00010000;
 constexpr u64 kCloneSettls = 0x00080000;
 constexpr u64 kCloneParentSettid = 0x00100000;
@@ -523,6 +525,18 @@ i64 DoClone(u64 flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 tls)
     // new AS, new process. Route through DoFork honoring ptid/ctid/tls/stack.
     if ((flags & (kCloneThread | kCloneVm)) != (kCloneThread | kCloneVm))
     {
+        // CLONE_THREAD needs CLONE_SIGHAND, which needs CLONE_VM (Linux
+        // copy_process): CLONE_THREAD without CLONE_VM is -EINVAL.
+        if ((flags & kCloneThread) != 0)
+            return kEINVAL;
+        // CLONE_VM without CLONE_THREAD asks for a separate process sharing
+        // the caller's address space. Only the vfork shape (CLONE_VM |
+        // CLONE_VFORK: posix_spawn, Go forkExec) is emulated, as a COW fork;
+        // anything else would silently get a private copy (triage B36).
+        // GAP: vfork's parent suspension and shared memory are not modelled
+        // (COW fork) — revisit with a shared-address-space process.
+        if ((flags & kCloneVm) != 0 && (flags & kCloneVfork) == 0)
+            return kEINVAL;
         return DoFork(flags, child_stack, ptid_user, ctid_user, tls);
     }
     if (!LinuxValidateCloneStack(child_stack))
@@ -607,14 +621,11 @@ i64 DoClone(u64 flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 tls)
         u32 tid_u32 = static_cast<u32>(child_tid);
         (void)mm::CopyToUser(reinterpret_cast<void*>(ptid_user), &tid_u32, sizeof(tid_u32));
     }
-    // CLONE_CHILD_SETTID — also write from parent so the parent immediately
-    // observes *ctid even before the child task is scheduled (child entry
-    // performs the same idempotent write before iretq).
-    if ((flags & kCloneChildSettid) != 0 && ctid_user != 0 && ctid_user != ptid_user)
-    {
-        u32 tid_u32 = static_cast<u32>(child_tid);
-        (void)mm::CopyToUser(reinterpret_cast<void*>(ctid_user), &tid_u32, sizeof(tid_u32));
-    }
+    // CLONE_CHILD_SETTID is stored by the child itself (LinuxCloneEntry)
+    // before it can run user code or exit, as Linux does in schedule_tail.
+    // A parent-side store could land after a fast child exited and
+    // CLONE_CHILD_CLEARTID zeroed the word, so pthread_join would wait
+    // forever (triage B37).
 
     arch::SerialWrite("[linux/clone] parent pid=");
     arch::SerialWriteHex(proc->pid);

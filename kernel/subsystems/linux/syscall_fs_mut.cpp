@@ -101,6 +101,12 @@ bool ResolveRamVolForMutation(const core::Process* p, const char* canon, char (&
         *out_private_denied = false;
     if (p == nullptr || canon == nullptr)
         return false;
+    // Virtual /dev, /proc, /dev/pts and cgroup paths take precedence over any
+    // process root (LinuxStatCanonicalPath steps 1-2). Never map them into a
+    // custom or pivoted RamVol root: chmod("/dev/null") must answer EPERM (via
+    // ChmodUnstoredError), not ENOENT from a missing RamVol entry.
+    if (LinuxIsVirtualPath(p, canon))
+        return false;
     fs::VfsBackendTarget mapped{};
     if (fs::VfsMapPathForProcess(p, canon, 256, &mapped) && mapped.backend == fs::VfsBackend::RamVol)
     {
@@ -924,8 +930,33 @@ bool ModelessFatFd(core::Process* p, const core::Process::LinuxFd& snap, bool* o
     return false;
 }
 
-// Store `mode` on the RamVol node `rv_abs` (the only backend that keeps
-// permission bits). EPERM for a sealed node, ENOENT if it went away.
+// Ext4 and NTFS are read-only tiers through the Linux ABI (st_dev 6 and 7
+// from LinuxStatCanonicalPath). Like Linux's mnt_want_write, any chmod or
+// chown on them answers EROFS (even for the same mode or unchanged owner).
+bool StatIsReadOnlyTier(const u8* st)
+{
+    constexpr u64 kStatDevExt4 = 6;
+    constexpr u64 kStatDevNtfs = 7;
+    if (st == nullptr)
+        return false;
+    const u64 dev = StatU64At(st, 0);
+    return dev == kStatDevExt4 || dev == kStatDevNtfs;
+}
+
+bool ReadOnlyTierFd(core::Process* p, const core::Process::LinuxFd& snap)
+{
+    if (snap.state == 11)
+    {
+        u8 st[144];
+        return LinuxStatCanonicalPath(p, snap.path, true, st) == 0 && StatIsReadOnlyTier(st);
+    }
+    return snap.state == 2 && (snap.vfs_backing == core::Process::kLinuxFdBackingExt4 ||
+                               snap.vfs_backing == core::Process::kLinuxFdBackingNtfs);
+}
+
+// Store `mode` on the RamVol node `rv_abs` (RamVol and DuetFS keep permission
+// bits; DuetFS goes through DuetFsChmodPath). EPERM for a sealed node, ENOENT
+// if it went away.
 i64 RamVolChmodErrno(const char* rv_abs, u64 mode)
 {
     if (::duetos::security::CanaryCheck(rv_abs, "chmod"))
@@ -1044,9 +1075,10 @@ i64 ChmodCanonical(core::Process* p, const char* canon, u64 mode, bool follow_fi
     // fchmodat2(AT_SYMLINK_NOFOLLOW) on a symlink: Linux has no symlink modes.
     if ((reported & kStatIfmt) == kStatIflnk)
         return kEOPNOTSUPP;
+    constexpr u64 kStatDevRamVol = 3;
     bool denied = false;
     char rv_abs[256];
-    if (ResolveRamVolForMutation(p, canon, rv_abs, &denied))
+    if (StatU64At(sbuf, 0) == kStatDevRamVol && ResolveRamVolForMutation(p, canon, rv_abs, &denied))
         return denied ? kEACCES : RamVolChmodErrno(rv_abs, mode);
     bool read_only = false;
     u32 duet_handle = 0;
@@ -1055,6 +1087,8 @@ i64 ChmodCanonical(core::Process* p, const char* canon, u64 mode, bool follow_fi
         return read_only ? kEROFS : DuetFsChmodPath(duet_handle, duet_sub, mode);
     if (ResolveModelessFatForMutation(p, canon, sbuf, &read_only))
         return read_only ? kEROFS : 0;
+    if (StatIsReadOnlyTier(sbuf))
+        return kEROFS;
     // GAP: chmod through a /proc/self/fd/N link to a DuetFS file is judged
     // by the mode stat reports for it (only that mode succeeds) -- revisit
     // if magic links gain a backend target the chmod path can follow.
@@ -1125,8 +1159,9 @@ i64 MknodCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, u64 mode)
 }
 
 // chown by path: the target must exist (stat); FAT32 / exFAT accept any
-// owner and keep none (ResolveModelessFatForMutation), everything else
-// follows ChownRequestError.
+// owner and keep none (ResolveModelessFatForMutation), the read-only ext4 /
+// NTFS tiers answer EROFS (StatIsReadOnlyTier), everything else follows
+// ChownRequestError.
 i64 ChownCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, u64 uid, u64 gid, bool follow_final)
 {
     if (!RequireFsWrite(p))
@@ -1142,6 +1177,8 @@ i64 ChownCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, u64 uid, u64 gi
     bool read_only = false;
     if (ResolveModelessFatForMutation(p, canon, sbuf, &read_only))
         return read_only ? kEROFS : 0;
+    if (StatIsReadOnlyTier(sbuf))
+        return kEROFS;
     return ChownRequestError(uid, gid);
 }
 
@@ -1166,10 +1203,12 @@ i64 TouchCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, bool follow_fin
 } // namespace
 
 // chmod / fchmod / chown / fchown / lchown: a request takes effect (RamVol
-// stores permission bits), is a silent no-op (FAT32 / exFAT, vfat `quiet`;
-// see ResolveModelessFatForMutation), or fails rather than report success
-// for a change stat would contradict. Mutating metadata needs kCapFsWrite
-// and an existing target, like every other FS-mutation handler here.
+// and DuetFS store permission bits; DuetFS answers EROFS on a read-only
+// mount or device), is a silent no-op (FAT32 / exFAT, vfat `quiet`; see
+// ResolveModelessFatForMutation), answers EROFS (the read-only ext4 / NTFS
+// tiers, StatIsReadOnlyTier), or fails rather than report success for a
+// change stat would contradict. Mutating metadata needs kCapFsWrite and an
+// existing target, like every other FS-mutation handler here.
 i64 DoChmod(u64 user_path, u64 mode)
 {
     return ChmodCanonicalAt(core::CurrentProcess(), kAtFdCwd, user_path, mode, true);
@@ -1223,6 +1262,10 @@ i64 DoFchmod(u64 fd, u64 mode)
     {
         rc = read_only ? kEROFS : 0;
     }
+    else if (ReadOnlyTierFd(p, snap))
+    {
+        rc = kEROFS;
+    }
     else
     {
         // Every other object reports a fixed mode (fstat); only that one.
@@ -1254,9 +1297,12 @@ i64 DoFchown(u64 fd, u64 uid, u64 gid)
     }
     bool read_only = false;
     const bool quiet = ModelessFatFd(p, acquired.snapshot, &read_only);
+    const bool ro_tier = !quiet && ReadOnlyTierFd(p, acquired.snapshot);
     core::LinuxFdAcquiredRelease(&acquired);
     if (quiet)
         return read_only ? kEROFS : 0;
+    if (ro_tier)
+        return kEROFS;
     return ChownRequestError(uid, gid);
 }
 

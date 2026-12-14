@@ -194,7 +194,7 @@ LiveSlot* GetOrAllocSlot(const char* name)
 // the scheduler retires the tasks asynchronously. `last_pid` is the
 // PROCESS pid SpawnElfFile/SpawnPeFile returned; process PIDs and
 // task TIDs are independent counters, so this must go through the
-// process-kill API (SchedKillByPid takes a TID and would signal an
+// process-kill API (SchedKillByTid takes a TID and would signal an
 // unrelated task that happens to share the number). Prints how many
 // tasks accepted the request; 0 means the process already exited.
 void RetirePriorPid(LiveSlot* slot)

@@ -523,7 +523,7 @@ class TaskCancellationContractTests(unittest.TestCase):
                     f"{name} advances lifecycle before last-Task reap",
                 )
 
-        individual = function_body(self.sched_cpp, r"KillResult\s+SchedKillByPid")
+        individual = function_body(self.sched_cpp, r"KillResult\s+SchedKillByTid")
         reject_pattern(
             individual,
             r"ProcessTerminationClose",

@@ -114,6 +114,41 @@ generation in bits 12..30) and routes through
 are preallocated with synthetic handles; `fwrite` / `fputs` route to
 `SYS_WRITE(fd=1)`.
 
+Win32 handle semantics in `file_route.cpp` (deep pass, 2026-12-13):
+
+- **EOF and size come from the live file**, not from a size cached in
+  the handle: a reader parked at EOF reads bytes another handle (or a
+  Linux fd) appended. Reads let each backend clamp to its live end;
+  seek-from-end and `GetFileSizeEx` re-read the FAT32 directory record,
+  NTFS MFT record, or DuetFS node (`duetfs_node_size`; RamVol and ramfs are
+  always live).
+- **Writes past EOF extend without ever shrinking; positional writes past
+  live EOF refuse.** Sequential cursor writes after `SetFilePointerEx`
+  past EOF zero-extend safely: NTFS lets `NtfsWriteFile` extend and
+  zero-fill under the driver lock (no pre-truncate to the cursor from a
+  stale size); FAT32 re-reads the live size and zero-extends under one
+  hold of the volume lock. Positional writes (`SYS_FILE_WRITE_AT` /
+  `WriteAtForProcess`) whose start exceeds the live EOF are refused
+  (no zero-filled holes; pinned by
+  `tools/test/test-positional-file-io-contract.py`).
+- **`SetFilePointerEx` past EOF is legal** (the next write zero-fills the
+  gap); a result below 0 or above `INT64_MAX` fails and leaves the cursor
+  unchanged (`ERROR_NEGATIVE_SEEK`).
+- **`SetEndOfFile`** resizes NTFS, FAT32, RamVol and DuetFS handles.
+- **`SYS_FILE_CREATE` is create-new on every backend**: an existing RamVol
+  name fails and is left untouched, and a failed create rolls back only
+  the node it created. `// GAP:` the RamVol check is check-then-create
+  until RamVol has an exclusive create.
+- **Inherited handles start at the parent's position.** `// GAP:` the
+  position is copied, not shared (Windows shares one file-object offset).
+- **Seeking a pipe handle** reports position 0 and leaves it alone (a pipe
+  is a non-seeking device; its I/O ignores the cursor).
+- **Boot self-tests** cover these through the routing API:
+  `[fs/route-selftest] fat32 handle semantics` (four handles on
+  `/disk/0/HELLO.TXT`; runs under emulation too, skipped only with
+  `no-disk-write=1`), `[fs/route-duetfs-selftest]` (`SetEndOfFile` on
+  `/duetfs`), `[fs/route-ramvol-selftest]` and `[fs/route-ntfs-selftest]`.
+
 ## Capability Surface
 
 - `kCapFsRead` — `SYS_FILE_OPEN` (RO), `SYS_FILE_READ`, `SYS_STAT`
@@ -131,10 +166,13 @@ already run. See [Capabilities](../security/Capabilities.md).
 
 - **FAT32 growth is bounded, not sparse.** In-place writes, offset
   writes with cluster-chain growth, append, and file
-  create/delete/rename are live. A write with `offset > current_size`,
-  a range beyond the 32-bit FAT file-size ceiling, or overflowing
-  `offset + len` rejects with `-1` before metadata mutation. See
-  [FAT32](FAT32.md).
+  create/delete/rename are live. At the backend, a write with
+  `offset > current_size`, a range beyond the 32-bit FAT file-size
+  ceiling, or overflowing `offset + len` rejects with `-1` before
+  metadata mutation; a sequential Win32 handle write after seeking past
+  EOF zero-extends to the offset first (allocated zeros, not a sparse
+  hole), while positional writes (`SYS_FILE_WRITE_AT`) starting past live
+  EOF are refused. See [FAT32](FAT32.md).
 - **ext4 and NTFS are read-only.** Write paths for either are
   separate multi-slice efforts.
 - **DuetFS symlinks/hard links live; on FAT32 / ext4 / NTFS they

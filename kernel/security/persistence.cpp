@@ -18,6 +18,10 @@
 #include "util/string.h"
 #include "util/types.h"
 
+#if defined(_MSC_VER)
+#include <atomic>
+#endif
+
 namespace duetos::security
 {
 
@@ -31,6 +35,59 @@ constexpr u32 kKekBytes = kChaCha20KeyBytes; // 32
 constexpr u32 kPersistenceMaxMemKib = 512;
 constexpr u32 kPersistenceMaxTimeCost = 16;
 constexpr u32 kPersistenceMaxParallelism = 4;
+
+// Set (atomically) when PersistenceEncode refuses on an unseeded pool or
+// PersistenceArmDeferredSeal() is called; serves purely as the "a seal was
+// dropped" marker that PersistenceTakeDeferredSeal claims after seeding.
+// Encoders run concurrently (auth and rbac re-seal on every mutation), so a
+// plain bool would be a data race.
+constinit u32 g_refused_unseeded = 0;
+
+// Dedicated once-per-boot WARN latch for PersistenceEncode's first refusal
+// (kept separate from g_refused_unseeded so a seal-side
+// PersistenceArmDeferredSeal() never suppresses PersistenceEncode's WARN).
+constinit u32 g_warned_unseeded = 0;
+
+// Atomic exchange on g_refused_unseeded. GCC/Clang builtin in the kernel;
+// std::atomic_ref under MSVC (host tests), the rcu.h pattern. acq_rel: the
+// arming store must be visible to the claim in PersistenceTakeDeferredSeal.
+u32 ExchangeRefusedUnseeded(u32 value)
+{
+#if defined(_MSC_VER)
+    return std::atomic_ref<u32>(g_refused_unseeded).exchange(value, std::memory_order_acq_rel);
+#else
+    return __atomic_exchange_n(&g_refused_unseeded, value, __ATOMIC_ACQ_REL);
+#endif
+}
+
+u32 ExchangeWarnedUnseeded(u32 value)
+{
+#if defined(_MSC_VER)
+    return std::atomic_ref<u32>(g_warned_unseeded).exchange(value, std::memory_order_acq_rel);
+#else
+    return __atomic_exchange_n(&g_warned_unseeded, value, __ATOMIC_ACQ_REL);
+#endif
+}
+
+constinit PersistenceDeferredSealHandler g_deferred_seal_handler = nullptr;
+
+void StoreDeferredSealHandler(PersistenceDeferredSealHandler handler)
+{
+#if defined(_MSC_VER)
+    std::atomic_ref<PersistenceDeferredSealHandler>(g_deferred_seal_handler).store(handler, std::memory_order_release);
+#else
+    __atomic_store_n(&g_deferred_seal_handler, handler, __ATOMIC_RELEASE);
+#endif
+}
+
+PersistenceDeferredSealHandler LoadDeferredSealHandler()
+{
+#if defined(_MSC_VER)
+    return std::atomic_ref<PersistenceDeferredSealHandler>(g_deferred_seal_handler).load(std::memory_order_acquire);
+#else
+    return __atomic_load_n(&g_deferred_seal_handler, __ATOMIC_ACQUIRE);
+#endif
+}
 
 bool ValidatePersistenceParams(const PersistenceParams& p)
 {
@@ -132,6 +189,36 @@ bool DeriveKek(const char* password, u32 password_len, const u8 salt[kPersistenc
                           nullptr, 0, ap, kek);
 }
 
+// Seal with caller-supplied salt + nonce. Arguments are already
+// validated by the caller (PersistenceEncode, or the boot self-test's
+// fixed-vector leg). `total` = header + payload + MAC bytes.
+bool EncodeWithMaterial(const u8* records, u32 record_count, u32 record_size, const char* password, u32 password_len,
+                        const PersistenceParams& kdf_params, const u8 salt[kPersistenceSaltBytes],
+                        const u8 nonce[kPersistenceNonceBytes], u8* out, u32 total, u32* out_len)
+{
+    const u32 payload_bytes = record_count * record_size;
+    PackHeader(out, record_count, record_size, salt, kdf_params, nonce);
+
+    u8 kek[kKekBytes];
+    if (!DeriveKek(password, password_len, salt, kdf_params, kek))
+    {
+        KLOG_WARN("persistence", "encode: KEK derivation failed");
+        return false;
+    }
+
+    u8* ct = out + kPersistenceHeaderBytes;
+    u8* mac = ct + payload_bytes;
+    ChaCha20Poly1305Encrypt(kek, nonce, out, kPersistenceHeaderBytes, records, payload_bytes, ct, mac);
+
+    // Wipe KEK from stack.
+    for (u32 i = 0; i < kKekBytes; ++i)
+        kek[i] = 0;
+
+    if (out_len != nullptr)
+        *out_len = total;
+    return true;
+}
+
 } // namespace
 
 u32 PersistenceEncodedSize(u32 record_count, u32 record_size)
@@ -158,31 +245,53 @@ bool PersistenceEncode(const u8* records, u32 record_count, u32 record_size, con
     if (out_capacity < total)
         return false;
 
+    // Fail closed while the entropy pool is unseeded (Splitmix-tier CPU
+    // with no TPM / virtio-rng credit yet). A TSC-only seed makes the
+    // salt and nonce modelable, and a repeated (salt, nonce) pair under
+    // one password reuses the ChaCha20 keystream across envelopes.
+    // Callers (auth / rbac re-seal on every mutation) discard the result,
+    // so the WARN names the operator-visible consequence: changes stay
+    // RAM-only until a re-seal after seeding (PersistenceTakeDeferredSeal);
+    // with no hardware RNG at all the next boot reloads whatever older
+    // sealed store is on disk. WARN once per boot (every mutation
+    // retries); repeats DEBUG.
+    //
+    // Arm the deferred-seal marker BEFORE the deciding seeded check. Both
+    // checks take g_rng_lock, as does the credit that seeds the pool, so a
+    // refusal here (second check still unseeded) is ordered before the
+    // seeding, and the seeding before any PersistenceTakeDeferredSeal that
+    // saw the pool seeded: that claim always observes this arming. Arming
+    // after the check instead would let a Take that ran between the check
+    // and the arming miss a dropped seal. When the pool seeds between the
+    // two checks the encode proceeds and the marker costs at most one
+    // redundant re-seal.
+    if (!duetos::core::RandomIsSeeded())
+    {
+        (void)ExchangeRefusedUnseeded(1u);
+        if (!duetos::core::RandomIsSeeded())
+        {
+            if (ExchangeWarnedUnseeded(1u) == 0u)
+            {
+                KLOG_WARN("persistence",
+                          "encode refused: entropy pool not seeded (no CPU RNG, no TPM/virtio-rng credit "
+                          "yet); secret-store changes stay RAM-only until a hardware RNG seeds the pool "
+                          "and the stores are re-sealed");
+            }
+            else
+            {
+                KLOG_DEBUG("persistence", "encode refused: entropy pool not seeded");
+            }
+            return false;
+        }
+    }
+
     u8 salt[kPersistenceSaltBytes];
     duetos::core::RandomFillBytes(salt, kPersistenceSaltBytes);
     u8 nonce[kPersistenceNonceBytes];
     duetos::core::RandomFillBytes(nonce, kPersistenceNonceBytes);
 
-    PackHeader(out, record_count, record_size, salt, kdf_params, nonce);
-
-    u8 kek[kKekBytes];
-    if (!DeriveKek(password, password_len, salt, kdf_params, kek))
-    {
-        KLOG_WARN("persistence", "encode: KEK derivation failed");
-        return false;
-    }
-
-    u8* ct = out + kPersistenceHeaderBytes;
-    u8* mac = ct + payload_bytes;
-    ChaCha20Poly1305Encrypt(kek, nonce, out, kPersistenceHeaderBytes, records, payload_bytes, ct, mac);
-
-    // Wipe KEK from stack.
-    for (u32 i = 0; i < kKekBytes; ++i)
-        kek[i] = 0;
-
-    if (out_len != nullptr)
-        *out_len = total;
-    return true;
+    return EncodeWithMaterial(records, record_count, record_size, password, password_len, kdf_params, salt, nonce, out,
+                              total, out_len);
 }
 
 bool PersistenceDecode(const u8* in, u32 in_len, const char* password, u32 password_len, u8* records_out,
@@ -247,6 +356,45 @@ bool BytesEq(const u8* a, const u8* b, u32 n)
 
 } // namespace
 
+void PersistenceArmDeferredSeal()
+{
+    (void)ExchangeRefusedUnseeded(1u);
+}
+
+bool PersistenceTakeDeferredSeal()
+{
+    // Seeded is monotonic (credit never decreases). Every refusal armed the
+    // marker before a seeded check that came before the seeding (see
+    // PersistenceEncode), so once this has seen the pool seeded its claim
+    // covers every seal dropped so far, and no later encode can refuse.
+    if (!duetos::core::RandomIsSeeded())
+        return false;
+    return ExchangeRefusedUnseeded(0u) != 0u;
+}
+
+void PersistenceSetDeferredSealHandler(PersistenceDeferredSealHandler handler)
+{
+    StoreDeferredSealHandler(handler);
+}
+
+bool PersistenceFlushDeferredSeals()
+{
+    const PersistenceDeferredSealHandler handler = LoadDeferredSealHandler();
+    if (handler == nullptr)
+        return false;
+    if (!PersistenceTakeDeferredSeal())
+        return false;
+    if (!handler())
+    {
+        // Re-arm so a subsequent flush can retry if the failure was transient
+        // (e.g. temporary allocation/write failure).
+        (void)ExchangeRefusedUnseeded(1u);
+        KLOG_WARN("persistence", "deferred seal handler failed; re-armed marker for retry");
+        return false;
+    }
+    return true;
+}
+
 void PersistenceSelfTest()
 {
     arch::SerialWrite("[persistence] self-test: envelope round-trip + tamper rejection\n");
@@ -276,8 +424,29 @@ void PersistenceSelfTest()
     KASSERT(cap == kEnvelopeBytes, "security/persistence", "envelope size mismatch (header math broke)");
 
     u32 written = 0;
-    KASSERT(PersistenceEncode(plaintext, kRecCount, kRecSize, pw, pw_len, p, envelope, kEnvelopeBytes, &written),
-            "security/persistence", "encode failed");
+    const bool seeded = duetos::core::RandomIsSeeded();
+    if (seeded)
+    {
+        KASSERT(PersistenceEncode(plaintext, kRecCount, kRecSize, pw, pw_len, p, envelope, kEnvelopeBytes, &written),
+                "security/persistence", "encode failed");
+    }
+    else
+    {
+        // Unseeded pool: the public encoder must refuse, and the
+        // envelope format is still exercised through a fixed test
+        // salt + nonce (never used for real secrets).
+        KASSERT(!PersistenceEncode(plaintext, kRecCount, kRecSize, pw, pw_len, p, envelope, kEnvelopeBytes, &written),
+                "security/persistence", "encode accepted an unseeded entropy pool");
+        u8 test_salt[kPersistenceSaltBytes];
+        u8 test_nonce[kPersistenceNonceBytes];
+        for (u32 i = 0; i < kPersistenceSaltBytes; ++i)
+            test_salt[i] = static_cast<u8>(0x5A ^ i);
+        for (u32 i = 0; i < kPersistenceNonceBytes; ++i)
+            test_nonce[i] = static_cast<u8>(0xC3 ^ i);
+        KASSERT(EncodeWithMaterial(plaintext, kRecCount, kRecSize, pw, pw_len, p, test_salt, test_nonce, envelope,
+                                   kEnvelopeBytes, &written),
+                "security/persistence", "fixed-vector encode failed");
+    }
     KASSERT(written == kEnvelopeBytes, "security/persistence", "encode wrote wrong number of bytes");
 
     // Sanity: ciphertext != plaintext (otherwise the AEAD is a
@@ -347,7 +516,8 @@ void PersistenceSelfTest()
                 "security/persistence", "truncated input accepted");
     }
 
-    arch::SerialWrite("[persistence] self-test: PASS\n");
+    arch::SerialWrite(seeded ? "[persistence] self-test: PASS (seeded)\n"
+                             : "[persistence] self-test: PASS (unseeded pool: public encode refused)\n");
 }
 
 } // namespace duetos::security

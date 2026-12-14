@@ -203,10 +203,8 @@ Create, write and mode rules:
   `g_ram_lock`, so of two racing creators exactly one gets `Created` (with
   the new node id, the identity a rollback must check before unlinking)
   and the other `Exists`. `NotFound` covers a bad name or a missing /
-  non-directory parent. GAP: the Linux `open(O_CREAT|O_EXCL)` path
-  (`syscall_file.cpp`) and the Win32 `SYS_FILE_CREATE` RamVol arm
-  (`file_route.cpp`) still check, then call `RamVolCreate`, until they
-  switch to it.
+  non-directory parent. Both Linux `open(O_CREAT|O_EXCL)` (`syscall_file.cpp`)
+  and Win32 `SYS_FILE_CREATE` (`file_route.cpp`) call it directly.
 - **Failed writes roll back.** A write or grow that runs out of frames
   part-way frees the frames it took, so the file keeps exactly its old
   frames and quota charge (`RamEnsureFrames`). A `RamVolWrite` /
@@ -216,12 +214,11 @@ Create, write and mode rules:
 - **Permission bits.** Every node stores `mode & 07777`: 0644 for a new
   file, 0755 for a directory, 0777 for a symlink (`RamVolDefaultMode`).
   `RamVolChmod` changes it (refused for a sealed node or a symlink);
-  `RamVolMode` reads it. The bits are stored only: access to RamVol is
-  gated by capabilities and namespaces, never by mode bits. Linux
-  `chmod` / `fchmod` / `fchmodat2` on RamVol store through it and publish
-  `IN_ATTRIB`. GAP: Linux `stat` still reports the fixed 0644 / 0755 for
-  RamVol until `LinuxStatCanonicalPath` / `LinuxFillStatFromSnapshot`
-  read `RamVolMode`. Other backends: FAT32 and exFAT take Linux `chmod` and
+  `RamVolMode` reads it, and Linux `stat` / `fstat` (`LinuxStatCanonicalPath`
+  and `LinuxFillStatFromSnapshot`) report it. The bits are stored only:
+  access to RamVol is gated by capabilities and namespaces, never by mode
+  bits. Linux `chmod` / `fchmod` / `fchmodat2` on RamVol store through it
+  and publish `IN_ATTRIB`. Other backends: FAT32 and exFAT take Linux `chmod` and
   `chown` as a silent no-op (vfat `quiet`, `EROFS` on a read-only volume;
   see [FAT32](FAT32.md#known-limits--gaps)); DuetFS, ext4, NTFS, the
   embedded ramfs and the virtual `/dev`, `/proc` and cgroup objects keep no

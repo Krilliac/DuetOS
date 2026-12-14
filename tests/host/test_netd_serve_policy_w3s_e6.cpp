@@ -26,6 +26,11 @@ void TestHalfClosedPeerStillGetsItsEcho()
     EXPECT_EQ(NetdChooseStep(NETD_FD_CLOSE, NETD_BUFSZ, kBannerLen), NETD_STEP_SEND);
     // Exactly at the budget edge: pushed + pending == budget can't block.
     EXPECT_EQ(NetdChooseStep(NETD_FD_CLOSE, 100, NETD_HALF_CLOSE_SEND_BUDGET - 100), NETD_STEP_SEND);
+    // With kernel SocketPollEvents reporting FD_WRITE independently of FD_CLOSE
+    // on wire-TCP CloseWait, a half-closed peer gets its echo even past the
+    // fallback budget.
+    EXPECT_EQ(NetdChooseStep(NETD_FD_CLOSE | NETD_FD_WRITE, NETD_BUFSZ, NETD_HALF_CLOSE_SEND_BUDGET * 10),
+              NETD_STEP_SEND);
 }
 
 void TestHalfClosedPeerPastBudgetIsClosed()

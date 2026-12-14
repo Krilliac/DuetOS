@@ -89,6 +89,13 @@ EntropyTier RandomCurrentTier()
     return g_host_entropy_tier;
 }
 
+// Persistence seal gate (kernel/security/persistence.cpp): these suites
+// model a seeded pool; test_entropy_seed_w3s_a7 covers the unseeded leg.
+bool RandomIsSeeded()
+{
+    return true;
+}
+
 void RandomFillBytes(void* buf, u64 len)
 {
     if (buf == nullptr)

@@ -92,16 +92,23 @@ bool StrCaseEqN(const char* a, const char* b, u32 n)
     return true;
 }
 
-// Tiny URL parser. Accepts:
-//   http://host/path
-//   http://host:port/path
-//   https://host/path  (passed through; HTTPS execution rejects)
-// Path defaults to "/". Port defaults to 80 (http) / 443 (https).
+// Tiny URL parser (RFC 3986 / BS41). Accepts:
+//   http[s]://host[:port][/path][?query][#fragment]
+// Host stops at ':' / '/' / '?' / '#' (rejects '@' and '\\' and control/space).
+// `out->path` receives the request target ("/" when path is absent) plus any
+// "?query"; the fragment never leaves the client (RFC 9110 §4.2.4).
+// Port defaults to 80 (http) / 443 (https).
 bool ParseUrl(const char* url, ParsedUrl* out)
 {
     *out = ParsedUrl{};
     if (url == nullptr)
         return false;
+    for (u32 i = 0; url[i] != '\0'; ++i)
+    {
+        const u8 uc = static_cast<u8>(url[i]);
+        if (uc <= 0x20u || uc >= 0x7Fu)
+            return false;
+    }
     u32 cur = 0;
     if (StrCaseEqN(url, "http://", 7))
     {
@@ -119,10 +126,12 @@ bool ParseUrl(const char* url, ParsedUrl* out)
     {
         return false;
     }
-    // Host: read until ':' or '/' or end.
+    // Host: read until ':', '/', '?', '#', or end.
     u32 host_len = 0;
-    while (url[cur] != '\0' && url[cur] != ':' && url[cur] != '/')
+    while (url[cur] != '\0' && url[cur] != ':' && url[cur] != '/' && url[cur] != '?' && url[cur] != '#')
     {
+        if (url[cur] == '@' || url[cur] == '\\')
+            return false;
         if (host_len + 1 >= sizeof(out->host))
             return false;
         out->host[host_len++] = url[cur++];
@@ -135,27 +144,26 @@ bool ParseUrl(const char* url, ParsedUrl* out)
     {
         ++cur;
         u32 port = 0;
+        u32 digits = 0;
         while (url[cur] >= '0' && url[cur] <= '9')
         {
             port = port * 10 + u32(url[cur++] - '0');
-            if (port > 65535)
+            ++digits;
+            if (port > 65535 || digits > 5)
                 return false;
         }
-        if (port == 0)
+        if (digits == 0 || port == 0)
             return false;
         out->port = static_cast<u16>(port);
     }
-    // Path
-    if (url[cur] == '\0')
-    {
-        out->path[0] = '/';
-        out->path[1] = '\0';
-        return true;
-    }
-    if (url[cur] != '/')
+    // Request target: path (default "/") plus any "?query", stopping before
+    // any "#fragment" (RFC 9110 §4.2.4).
+    if (url[cur] != '\0' && url[cur] != '/' && url[cur] != '?' && url[cur] != '#')
         return false;
     u32 path_len = 0;
-    while (url[cur] != '\0')
+    if (url[cur] != '/')
+        out->path[path_len++] = '/';
+    while (url[cur] != '\0' && url[cur] != '#')
     {
         if (path_len + 1 >= sizeof(out->path))
             return false;

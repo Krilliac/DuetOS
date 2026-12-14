@@ -287,6 +287,14 @@ inline constexpr LockClass kLockClassPaging = 0x16;
 /// across VFS/Linux syscall execution, frame allocation/free, CopyFrom/ToUser,
 /// wait-queue blocks, or logging.
 inline constexpr LockClass kLockClassIoUring = 0x17;
+/// Kernel shell command-history spinlock (`shell/shell_state.cpp::g_history_lock`).
+/// Leaf lock guarding the live history ring, recall/wipe updates to the live
+/// edit buffer, per-session saved rings/edit buffers accessed via `ShellMux*`,
+/// serial-origin marks, and `g_history_wipe_gen`. Acquire ordering: strictly
+/// BELOW `kLockClassCompositor` (`CompositorLock -> g_history_lock` on GUI
+/// logout / Ctrl+Alt+K). Never held across `ConsoleWrite*`, `KLOG_*`,
+/// `SerialWrite`, `Auth*`, or sleeping calls.
+inline constexpr LockClass kLockClassShellHistory = 0x18;
 
 static_assert(kLockClassGuiSendService != kLockClassGuiSendTransaction);
 static_assert(kLockClassGuiSendService != kLockClassUnclassified);
@@ -301,6 +309,9 @@ static_assert(kLockClassFat32Mount != kLockClassFat32);
 static_assert(kLockClassPaging != kLockClassUnclassified);
 static_assert(kLockClassIoUring != kLockClassUnclassified);
 static_assert(kLockClassIoUring != kLockClassPaging);
+static_assert(kLockClassShellHistory != kLockClassUnclassified);
+static_assert(kLockClassShellHistory != kLockClassIoUring);
+static_assert(kLockClassShellHistory != kLockClassCompositor);
 static_assert(kLockClassNetSocket != kLockClassNetTcb);
 static_assert(kLockClassNetTcb != kLockClassNetInterface);
 static_assert(kLockClassNetInterface != kLockClassNetArp);

@@ -100,7 +100,7 @@ gone) the device may still DMA or act on buffers it fetched, so every caller
 keeps its rings, buffers and MSI-X vector allocated (bounded leak, one WARN;
 a kept vector is quarantined: its field is cleared, its handler stays bound):
 virtio-blk (quiesce, detach, failed probe), console, input (quiesce and the
-probe's poll-worker failure path), scsi, vsock and balloon. vsock still
+probe's poll-worker failure path), scsi, vsock, balloon and rng. vsock still
 resets its stream table, guest CID and TX flag on that path. The DMA identity
 is still released fail-closed, so an isolating IOMMU blocks whatever the
 device attempts. virtio-blk latches the result in `reset_unconfirmed` (set by
@@ -112,8 +112,7 @@ up, so `VirtioQueueSetup` refuses every later virtio-blk probe and the disk
 cannot re-attach until reboot (fail-safe; `GAP` marker in `VirtioBlkDetach`;
 vsock behaves the same way). A failed request
 still returns its caller's buffer after an unconfirmed quiesce (GAP marker
-in `VirtioBlkSubmitAndWait`). virtio-rng's quiesce does not yet act on the
-result.
+in `VirtioBlkSubmitAndWait`).
 
 **Device config window.** Every class driver reads a `device_cfg` field only
 when `VirtioDeviceCfgCovers(device_cfg_length, offset, bytes)` holds; a
@@ -300,8 +299,21 @@ PCI class 5 (Balloon).
 - **Queues**: single `requestq` bound to MSI-X entry 0 via
   `VirtioBindQueuesMsix` with self-healing used-ring drain and polling
   fallback.
-- **Sink**: `core::RandomMix` — every batch is XOR-folded into the
-  kernel PRNG pool ([`kernel/util/random.h`](../../kernel/util/random.h)).
+- **Sink**: `core::RandomMix` — every batch is hashed into the kernel
+  DRBG key and credited ([`kernel/util/random.h`](../../kernel/util/random.h));
+  the first 64-byte pull seeds the pool (`RandomIsSeeded`) on a CPU
+  without RDRAND. That pull happens in `BootBringupDevices`, after the
+  boot-time auth/rbac seals were already refused; boot registers a
+  deferred-seal handler (`PersistenceSetDeferredSealHandler`) and both
+  `VirtioInit` call sites (`BootBringupDevices` and the `drivers/virtio`
+  fault-domain restart callback in `kernel/drivers/virtio/virtio.cpp`)
+  call `PersistenceFlushDeferredSeals()` (see
+  [Persistence](../security/Persistence.md)), so sealing works for the
+  rest of that boot and late seeding after a boot-time timeout or
+  health-check rejection also flushes the refused seals.
+  The driver logs only the byte count, never the bytes; a pull that
+  fails the pool's health check (e.g. the device wrote fewer bytes than
+  its `used_len` claims into the zeroed buffer) earns no credit.
 
 This is the only virtio device that's "live" in the sense that it
 matters even when no other device of its class is in use — the

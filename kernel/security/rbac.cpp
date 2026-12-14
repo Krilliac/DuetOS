@@ -19,6 +19,7 @@
 #include "security/persistence.h"
 #include "sync/lockdep.h"
 #include "sync/spinlock.h"
+#include "util/random.h"
 #include "util/string.h"
 #include "util/types.h"
 
@@ -1044,6 +1045,12 @@ bool RbacImportSnapshot(const char* password, const u8* in, u32 in_len)
 void RbacSnapshotSelfTest()
 {
     arch::SerialWrite("[rbac-snapshot] self-test: role + membership round-trip\n");
+    // Sealing fails closed on an unseeded entropy pool (persistence.cpp).
+    if (!::duetos::core::RandomIsSeeded())
+    {
+        arch::SerialWrite("[rbac-snapshot] self-test: SKIP (entropy pool not seeded; sealing fails closed)\n");
+        return;
+    }
 
     // Add a probe membership we can revert later. Pick a known
     // account ("guest") and the developer role (already seeded).

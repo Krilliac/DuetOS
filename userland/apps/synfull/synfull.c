@@ -276,10 +276,73 @@ static void exit_group_threads_probe(void)
 // valid args per-syscall — synfull's role is broader: prove
 // every dispatch case is reachable + returns SOMETHING.
 
+// B37: pthread_join pattern — clone a thread with CLONE_CHILD_SETTID and
+// CLONE_CHILD_CLEARTID (distinct ptid/ctid addresses) whose body immediately
+// calls SYS_exit(0). The child stores *ctid before entering ring 3 and the
+// exit path zeroes *ctid and wakes futex waiters. If the parent also wrote
+// *ctid after publication, a fast child's zero could be overwritten with
+// child_tid and the join loop would time out.
+static i64 clone_fast_exit_thread(void* stack_top, unsigned int* ptid, unsigned int* ctid)
+{
+    // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
+    // CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID
+    const u64 flags = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x100000 | 0x200000 | 0x1000000;
+    i64 r;
+    register u64 r10 __asm__("r10") = (u64)ctid;
+    register u64 r8 __asm__("r8") = 0;
+    __asm__ volatile("syscall\n\t"
+                     "test %%rax, %%rax\n\t"
+                     "jnz 1f\n\t"
+                     "mov $60, %%rax\n\t" /* SYS_exit */
+                     "xor %%rdi, %%rdi\n\t"
+                     "syscall\n\t"
+                     "ud2\n\t"
+                     "1:\n\t"
+                     : "=a"(r)
+                     : "a"(56L /*clone*/), "D"(flags), "S"((u64)stack_top), "d"((u64)ptid), "r"(r10), "r"(r8)
+                     : "rcx", "r11", "memory");
+    return r;
+}
+
+static void clone_fast_exit_cleartid_probe(void)
+{
+    static unsigned char child_stack[4096] __attribute__((aligned(16)));
+    for (int iter = 0; iter < 8; ++iter)
+    {
+        unsigned int ptid = 0;
+        unsigned int ctid = 1u;
+        const i64 tid = clone_fast_exit_thread(child_stack + sizeof(child_stack), &ptid, &ctid);
+        if (tid <= 0)
+        {
+            puts_raw("[full] clone-fast-exit-join: FAIL (clone)\n");
+            return;
+        }
+        struct
+        {
+            i64 sec;
+            i64 nsec;
+        } ts = {2, 0};
+        for (int tries = 0; tries < 20; ++tries)
+        {
+            const unsigned int v = __atomic_load_n(&ctid, __ATOMIC_ACQUIRE);
+            if (v == 0)
+                break;
+            (void)sc6(202 /*futex*/, (u64)&ctid, 0 /*FUTEX_WAIT*/, (u64)v, (u64)&ts, 0, 0);
+        }
+        if (__atomic_load_n(&ctid, __ATOMIC_ACQUIRE) != 0)
+        {
+            puts_raw("[full] clone-fast-exit-join: FAIL (ctid-nonzero)\n");
+            return;
+        }
+    }
+    puts_raw("[full] clone-fast-exit-join: PASS\n");
+}
+
 void _start(void)
 {
     puts_raw("[full] start\n");
     exit_group_threads_probe();
+    clone_fast_exit_cleartid_probe();
     // Walk the entire 0..462 spec range. Most numbers ARE valid
     // syscalls; gaps in the CSV (deprecated/never-used) get
     // -ENOSYS via the kSysEnosys_* dispatch case. Either way,

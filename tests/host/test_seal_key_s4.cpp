@@ -6,7 +6,8 @@
 // MAC, binding, the AUTH.DUE envelope, the epoch / NV-counter acceptance
 // matrix, every crash window of the stage -> increment -> rename save, the
 // passphrase attempt bound, the TPM anchor that keeps a counter-bound
-// install from reading as unbound or fresh, and key wiping),
+// install from reading as unbound or fresh, key wiping, and the fail-closed
+// refusal when the platform has no seeded randomness),
 // over a fake system volume and a fake TPM (PCR policy + NV counter).
 // Known-answer vectors: RFC 5869 A.1 (HKDF-SHA256), RFC 8439 2.8.2
 // (ChaCha20-Poly1305), RFC 9106 5.3 (Argon2id); the subkey and AUTH.DUE
@@ -843,6 +844,92 @@ void TestWipe()
     EXPECT_TRUE(AllZero(&u, sizeof(u)));
 }
 
+// No seeded randomness (SealPlatform::random false): no root key, salt,
+// wrap nonce or store nonce is made from it. Provisioning writes nothing and
+// leaves the TPM counter undefined; a save stages nothing, leaves the counter
+// and AUTH.DUE alone and keeps the epoch, so a later seeded save commits.
+void TestNoEntropyFailsClosed()
+{
+    const seal::SealBinding b = Binding(11);
+    {
+        Fake f;
+        g_fake = &f;
+        f.random_draws_left = 0;
+        seal::SealUnlocked u{};
+        std::memset(&u, 0xCD, sizeof(u));
+        EXPECT_EQ(seal::SealKeyProvision(Platform(), seal::SealMode::Tpm, nullptr, 0, b, &u),
+                  seal::SealProvisionResult::NoEntropy);
+        EXPECT_TRUE(f.files.empty());
+        EXPECT_EQ(f.writes, 0u);
+        EXPECT_FALSE(f.counter_defined); // refused before NV_DefineSpace: the retry is no CounterExists
+        EXPECT_TRUE(AllZero(&u, sizeof(u)));
+    }
+    // Passphrase mode: the IRK, salt and nonce draws each fail closed.
+    for (int ok_draws = 0; ok_draws < 3; ++ok_draws)
+    {
+        Fake f;
+        g_fake = &f;
+        f.tpm_present = false;
+        f.random_draws_left = ok_draws;
+        seal::SealUnlocked u{};
+        EXPECT_EQ(seal::SealKeyProvision(Platform(), seal::SealMode::Passphrase, kPass, sizeof(kPass) - 1, b, &u),
+                  seal::SealProvisionResult::NoEntropy);
+        EXPECT_TRUE(f.files.empty());
+        EXPECT_EQ(f.writes, 0u);
+        EXPECT_EQ(f.random_draws, static_cast<u32>(ok_draws));
+    }
+    // Fail ONLY one draw at a time (0 = IRK, 1 = salt, 2 = wrap nonce) while
+    // all other draws succeed, so an ignored failure on an earlier draw (e.g.
+    // salt at fail_idx == 1) cannot be masked by a later draw failing too.
+    for (int fail_idx = 0; fail_idx < 3; ++fail_idx)
+    {
+        Fake f;
+        g_fake = &f;
+        f.tpm_present = false;
+        f.random_draws_left = -1;
+        f.fail_random_at = fail_idx;
+        seal::SealUnlocked u{};
+        std::memset(&u, 0xCD, sizeof(u));
+        EXPECT_EQ(seal::SealKeyProvision(Platform(), seal::SealMode::Passphrase, kPass, sizeof(kPass) - 1, b, &u),
+                  seal::SealProvisionResult::NoEntropy);
+        EXPECT_TRUE(f.files.empty());
+        EXPECT_EQ(f.writes, 0u);
+        EXPECT_TRUE(AllZero(&u, sizeof(u)));
+    }
+    // A bad passphrase still reports NoTpmNoPassphrase, before any draw.
+    {
+        Fake f;
+        g_fake = &f;
+        f.tpm_present = false;
+        f.random_draws_left = 0;
+        seal::SealUnlocked u{};
+        EXPECT_EQ(seal::SealKeyProvision(Platform(), seal::SealMode::Passphrase, "short", 5, b, &u),
+                  seal::SealProvisionResult::NoTpmNoPassphrase);
+    }
+
+    Fake f;
+    seal::SealUnlocked u{};
+    ProvisionTpm(f, b, &u);
+    EXPECT_EQ(Save(&u, "v1"), seal::SealStoreSaveResult::Saved);
+    const Bytes v1 = f.files[seal::kStorePath];
+    const u64 counter = f.counter;
+    const u32 writes = f.writes;
+    f.random_draws_left = 0;
+    EXPECT_EQ(Save(&u, "v2"), seal::SealStoreSaveResult::NoEntropy);
+    EXPECT_EQ(f.counter, counter);
+    EXPECT_EQ(f.writes, writes);
+    EXPECT_EQ(f.files.count(seal::kStoreStaging), 0u);
+    EXPECT_TRUE(f.files[seal::kStorePath] == v1);
+    EXPECT_TRUE(u.epoch_known);
+    EXPECT_EQ(u.epoch, counter);
+    f.random_draws_left = -1; // a hardware RNG seeded the pool later this boot
+    EXPECT_EQ(Save(&u, "v2"), seal::SealStoreSaveResult::Saved);
+    EXPECT_EQ(f.counter, counter + 1);
+    std::string text;
+    EXPECT_EQ(Reboot(b, &u, &text), seal::SealStoreLoadResult::Ok);
+    EXPECT_EQ(text, std::string("v2"));
+}
+
 } // namespace
 
 int main()
@@ -858,5 +945,6 @@ int main()
     TestPassphrase();
     TestTpmAnchor();
     TestWipe();
+    TestNoEntropyFailsClosed();
     return finish_main("seal_key_s4");
 }

@@ -120,20 +120,26 @@ void ShellRedrawRearm();
 /// (seq, sort, grep, find) check this to allow user abort.
 bool ShellInterruptRequested();
 
-/// Read access to the command history ring — the `history`
-/// command + `!N` recall both enumerate entries by index.
-/// n = 1 is the most recent entry; n = ShellHistoryCount()
-/// is the oldest. Returns nullptr on out-of-range. Length
-/// cap matches the internal ring capacity.
+/// Number of entries currently stored in the active session's command
+/// history ring (bounded by `kMuxHistoryDepth`).
 u32 ShellHistoryCount();
-const char* ShellHistoryGet(u32 n);
 
-/// Zero every byte of the shell command history, the live ring and the
-/// saved ring of every open console session, and reset their counters.
-/// Called when a session ends (shell `logout`) so the next user's
-/// `history` / `!N` / arrow-up recall cannot read the previous user's
-/// command lines. Shell-task context: the rings are owned by the task
-/// that runs Dispatch and take no lock.
+/// Zero every byte of the live shell command history ring, the live edit
+/// buffer (`g_input`), and every open console session's saved history ring
+/// and saved `edit_buf`; reset their lengths/counters and serial-origin
+/// marks (`g_line_from_serial` and per-session parked marks); and advance
+/// `g_history_wipe_gen` so an in-flight `ShellHistoryPrev`/`Next` recall
+/// cannot reinstate a pre-wipe entry. Called when a session ends (shell
+/// `logout`, desktop and switch-user logout via `LoginDesktopLogout`, and
+/// Ctrl+Alt+K) so the next user cannot read the previous user's command
+/// lines. Acquires the leaf history spinlock (`g_history_lock`, lockdep
+/// class `kLockClassShellHistory`, order `CompositorLock -> g_history_lock`),
+/// which synchronizes history ring operations, recalls, session switches,
+/// and wipes; live keystroke writers (`ShellFeedChar`, `ShellBackspace`,
+/// `ShellSubmit`) still touch `g_input`/`g_len` outside `g_history_lock`,
+/// and closed mux slots are skipped (unreachable via recall because
+/// `ResetSlot` clears counts and first bytes, though prior bytes remain as
+/// memory residue until the slot is reused).
 void ShellHistorySecureWipe();
 
 /// klog post-emit hook — register at boot via
@@ -321,11 +327,15 @@ inline bool ShellMuxSwitchLive(duetos::drivers::video::ConsoleSessionId sid, con
 }
 
 /// The body of ShellHistorySecureWipe over an explicit live view (host
-/// tests drive it against the real console_mux). Wipes through a
-/// volatile store so the zeroing is never dead-store eliminated, then
-/// resets head / count / cursor; the live edit buffer is left alone.
-/// Closed mux slots are unreachable (ConsoleMuxGetSession returns null)
-/// and ConsoleMuxCreateSession resets a slot before reuse.
+/// tests drive it against the real console_mux). Caller must hold
+/// `g_history_lock`. Zeroes every byte of the live history ring, the live
+/// edit buffer (`view.input`), and every open console session's saved
+/// history ring and saved `edit_buf` through volatile stores so the zeroing
+/// is never dead-store eliminated, then resets their lengths and counters.
+/// Closed mux slots are skipped because `ConsoleMuxGetSession` returns null
+/// for closed slots; `ResetSlot` NUL-terminates only the first byte and
+/// resets counts so closed slots are unreachable via recall, while prior
+/// bytes remain as memory residue until the slot is reused.
 inline void ShellMuxWipeAllHistory(const ShellSessionLiveView& view) noexcept
 {
     using namespace duetos::drivers::video;
@@ -333,6 +343,8 @@ inline void ShellMuxWipeAllHistory(const ShellSessionLiveView& view) noexcept
     *view.history_head = 0u;
     *view.history_count = 0u;
     *view.history_cursor = 0u;
+    duetos::crypto::VolatileZero(view.input, kMuxLineEditCap);
+    *view.len = 0u;
     for (ConsoleSessionId sid = 0u; sid < kMaxMuxSessions; ++sid)
     {
         ConsoleMuxSession* sess = ConsoleMuxGetSession(sid);
@@ -344,6 +356,8 @@ inline void ShellMuxWipeAllHistory(const ShellSessionLiveView& view) noexcept
         sess->history_head = 0u;
         sess->history_count = 0u;
         sess->history_cursor = 0u;
+        duetos::crypto::VolatileZero(sess->edit_buf, sizeof(sess->edit_buf));
+        sess->edit_len = 0u;
     }
 }
 

@@ -43,6 +43,10 @@ struct Fake
     TpmNvError read_error_code = TpmNvError::None;
     int increment_mode = 0; // 1: fail without incrementing; 2: increment, then report failure
     u64 rng = 0x1234;
+    int random_draws_left = -1; // >= 0: draws that still succeed, then the pool reads as unseeded
+    int fail_random_at = -1;    // >= 0: fail ONLY this 0-based draw attempt (other draws still succeed)
+    u32 random_attempts = 0;    // total FakeRandom attempts (succeeded + failed)
+    u32 random_draws = 0;       // successful draws
     u32 writes = 0;
     u32 renames = 0;
 };
@@ -175,13 +179,22 @@ TpmNvError FakeIncrement(void*, u64* out)
     return TpmNvError::None;
 }
 
-void FakeRandom(void*, u8* out, u32 len)
+bool FakeRandom(void*, u8* out, u32 len)
 {
+    const u32 attempt = g_fake->random_attempts++;
+    if (g_fake->fail_random_at >= 0 && attempt == static_cast<u32>(g_fake->fail_random_at))
+        return false; // single-draw fault injection: other draws still succeed
+    if (g_fake->random_draws_left == 0)
+        return false; // unseeded: the seal core must refuse, `out` untouched
+    if (g_fake->random_draws_left > 0)
+        --g_fake->random_draws_left;
+    ++g_fake->random_draws;
     for (u32 i = 0; i < len; ++i)
     {
         g_fake->rng = g_fake->rng * 6364136223846793005ULL + 1442695040888963407ULL;
         out[i] = static_cast<u8>(g_fake->rng >> 56);
     }
+    return true;
 }
 
 seal::SealPlatform Platform()

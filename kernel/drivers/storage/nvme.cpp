@@ -32,6 +32,7 @@
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/hpet.h"
 #include "arch/x86_64/hypervisor.h"
+#include "arch/x86_64/ioapic.h"
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/traps.h"
@@ -2616,13 +2617,25 @@ bool ReattachController(Controller& ctrl)
 
         if (ctrl.irq_vector != 0u && ctrl.msix_route.table_base != nullptr)
         {
-            const u8 bsp_id = static_cast<u8>(arch::LapicRead(arch::kLapicRegId) >> 24u);
-            pci::PciMsixSetEntry(ctrl.msix_route.table_base, ctrl.msix_route.table_size, ctrl.msix_route.entry_index,
-                                 bsp_id, ctrl.irq_vector);
-            pci::PciMsixUnmaskEntry(ctrl.msix_route.table_base, ctrl.msix_route.table_size,
-                                    ctrl.msix_route.entry_index);
-            pci::PciMsixEnable(ctrl.pci_addr);
-            pci::PciMsixFunctionUnmask(ctrl.pci_addr);
+            // xAPIC-format MSI-X carries an 8-bit destination; LapicCurrentId()
+            // is x2APIC-aware and an ID above 0xFF leaves MSI-X masked (WaitForCqe
+            // polls via 1-tick WaitQueueBlockTimeout while ctrl.irq_vector keeps
+            // IDT vector ownership for TeardownController).
+            u8 bsp_id = 0;
+            if (arch::ApicIdToDestination8(arch::LapicCurrentId(), &bsp_id))
+            {
+                pci::PciMsixSetEntry(ctrl.msix_route.table_base, ctrl.msix_route.table_size,
+                                     ctrl.msix_route.entry_index, bsp_id, ctrl.irq_vector);
+                pci::PciMsixUnmaskEntry(ctrl.msix_route.table_base, ctrl.msix_route.table_size,
+                                        ctrl.msix_route.entry_index);
+                pci::PciMsixEnable(ctrl.pci_addr);
+                pci::PciMsixFunctionUnmask(ctrl.pci_addr);
+            }
+            else
+            {
+                KLOG_WARN_V("drivers/nvme", "BSP APIC ID does not fit an MSI-X destination; MSI-X left masked",
+                            arch::LapicCurrentId());
+            }
         }
     }
 
@@ -2855,12 +2868,23 @@ void ResumeController(Controller& ctrl)
 
     if (ctrl.irq_vector != 0u && ctrl.msix_route.table_base != nullptr)
     {
-        const u8 bsp_id = static_cast<u8>(arch::LapicRead(arch::kLapicRegId) >> 24u);
-        pci::PciMsixSetEntry(ctrl.msix_route.table_base, ctrl.msix_route.table_size, ctrl.msix_route.entry_index,
-                             bsp_id, ctrl.irq_vector);
-        pci::PciMsixUnmaskEntry(ctrl.msix_route.table_base, ctrl.msix_route.table_size, ctrl.msix_route.entry_index);
-        pci::PciMsixEnable(ctrl.pci_addr);
-        pci::PciMsixFunctionUnmask(ctrl.pci_addr);
+        // xAPIC-format MSI-X carries an 8-bit destination; see resume path above
+        // for the 1-tick polling fallback when MSI-X stays masked.
+        u8 bsp_id = 0;
+        if (arch::ApicIdToDestination8(arch::LapicCurrentId(), &bsp_id))
+        {
+            pci::PciMsixSetEntry(ctrl.msix_route.table_base, ctrl.msix_route.table_size, ctrl.msix_route.entry_index,
+                                 bsp_id, ctrl.irq_vector);
+            pci::PciMsixUnmaskEntry(ctrl.msix_route.table_base, ctrl.msix_route.table_size,
+                                    ctrl.msix_route.entry_index);
+            pci::PciMsixEnable(ctrl.pci_addr);
+            pci::PciMsixFunctionUnmask(ctrl.pci_addr);
+        }
+        else
+        {
+            KLOG_WARN_V("drivers/nvme", "BSP APIC ID does not fit an MSI-X destination; MSI-X left masked",
+                        arch::LapicCurrentId());
+        }
     }
 
     bool io_queues_created = false;

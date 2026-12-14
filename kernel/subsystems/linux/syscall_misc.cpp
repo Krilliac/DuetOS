@@ -18,6 +18,7 @@
 #include "subsystems/linux/devpts_linux.h"
 #include "subsystems/linux/linux_caps.h"
 #include "subsystems/linux/syscall_async_io.h"
+#include "subsystems/linux/signal_deliver.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "subsystems/linux/linux_exit_work.h"
 
@@ -291,6 +292,15 @@ i64 DoSetTidAddress(u64 user_tid_ptr)
 // symlinks to LinuxResolveReadlink (syscall_file.cpp).
 i64 DoReadlink(u64 user_path, u64 user_buf, u64 bufsiz)
 {
+    // Linux SYSCALL_DEFINE3(readlink, ..., int, bufsiz) / do_readlinkat:
+    // narrow the register to 32-bit signed `int`, reject <= 0 with -EINVAL
+    // before copying the path or touching the filesystem, and bound the copy
+    // by the narrowed count.
+    const i32 bufsiz32 = static_cast<i32>(bufsiz);
+    if (bufsiz32 <= 0)
+        return kEINVAL;
+    const u64 cap = static_cast<u64>(bufsiz32);
+
     char path[256];
     const auto copy = mm::CopyUserCString(path, sizeof(path), reinterpret_cast<const void*>(user_path));
     if (copy.status == mm::UserStringCopyStatus::Fault || copy.status == mm::UserStringCopyStatus::BadArgument)
@@ -323,9 +333,7 @@ i64 DoReadlink(u64 user_path, u64 user_buf, u64 bufsiz)
         out_len = static_cast<u64>(resolved);
     }
 
-    if (bufsiz == 0)
-        return 0;
-    const u64 to_copy = (out_len < bufsiz) ? out_len : bufsiz;
+    const u64 to_copy = (out_len < cap) ? out_len : cap;
     if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), out, to_copy))
         return kEFAULT;
     return static_cast<i64>(to_copy);
@@ -1450,8 +1458,6 @@ i64 DoGetcpu(u64 user_cpu, u64 user_node, u64 user_tcache)
 // ppoll / pselect6: poll/select with a sigmask + timespec timeout.
 i64 DoPpoll(u64 user_fds, u64 nfds, u64 user_ts, u64 user_sigmask, u64 sigsetsize)
 {
-    (void)user_sigmask;
-    (void)sigsetsize;
     i64 timeout_ms = -1;
     if (user_ts != 0)
     {
@@ -1471,12 +1477,27 @@ i64 DoPpoll(u64 user_fds, u64 nfds, u64 user_ts, u64 user_sigmask, u64 sigsetsiz
         else
             timeout_ms = ts.sec * 1000 + (ts.nsec + 999'999LL) / 1'000'000LL;
     }
-    return DoPoll(user_fds, nfds, timeout_ms);
+    if (user_sigmask == 0)
+        return DoPoll(user_fds, nfds, timeout_ms);
+    if (sigsetsize != kLinuxSigsetBytes)
+        return kEINVAL;
+    u64 mask = 0;
+    if (!mm::CopyFromUser(&mask, reinterpret_cast<const void*>(user_sigmask), sizeof(mask)))
+        return kEFAULT;
+    core::Process* p = core::CurrentProcess();
+    const u64 tid = sched::CurrentTaskId();
+    if (p == nullptr)
+        return DoPoll(user_fds, nfds, timeout_ms);
+    if (!LinuxSigsuspendBegin(p, tid, mask))
+        return kEINTR;
+    const i64 rc = DoPoll(user_fds, nfds, timeout_ms);
+    if (rc != kEINTR)
+        LinuxSigsuspendRestoreIfPending(p, tid);
+    return rc;
 }
 
 i64 DoPselect6(u64 nfds, u64 r, u64 w, u64 e, u64 user_ts, u64 user_sigmask)
 {
-    (void)user_sigmask;
     i64 timeout_ms = -1;
     if (user_ts != 0)
     {
@@ -1496,7 +1517,32 @@ i64 DoPselect6(u64 nfds, u64 r, u64 w, u64 e, u64 user_ts, u64 user_sigmask)
         else
             timeout_ms = ts.sec * 1000 + (ts.nsec + 999'999LL) / 1'000'000LL;
     }
-    return DoSelectCommon(nfds, r, w, e, timeout_ms);
+    if (user_sigmask == 0)
+        return DoSelectCommon(nfds, r, w, e, timeout_ms);
+    struct
+    {
+        u64 ss;
+        u64 ss_len;
+    } sigarg{};
+    if (!mm::CopyFromUser(&sigarg, reinterpret_cast<const void*>(user_sigmask), sizeof(sigarg)))
+        return kEFAULT;
+    if (sigarg.ss == 0)
+        return DoSelectCommon(nfds, r, w, e, timeout_ms);
+    if (sigarg.ss_len != kLinuxSigsetBytes)
+        return kEINVAL;
+    u64 mask = 0;
+    if (!mm::CopyFromUser(&mask, reinterpret_cast<const void*>(sigarg.ss), sizeof(mask)))
+        return kEFAULT;
+    core::Process* p = core::CurrentProcess();
+    const u64 tid = sched::CurrentTaskId();
+    if (p == nullptr)
+        return DoSelectCommon(nfds, r, w, e, timeout_ms);
+    if (!LinuxSigsuspendBegin(p, tid, mask))
+        return kEINTR;
+    const i64 rc = DoSelectCommon(nfds, r, w, e, timeout_ms);
+    if (rc != kEINTR)
+        LinuxSigsuspendRestoreIfPending(p, tid);
+    return rc;
 }
 
 // prctl(option, arg2, arg3, arg4, arg5): wide multiplexed call.
@@ -1704,6 +1750,15 @@ i64 DoPrctl(u64 option, u64 arg2, u64 arg3, u64 arg4, u64 arg5)
 // a real open directory fd when dirfd != AT_FDCWD.
 i64 DoReadlinkat(i64 dirfd, u64 user_path, u64 user_buf, u64 bufsiz)
 {
+    // Linux SYSCALL_DEFINE4(readlinkat, ..., int, bufsiz) / do_readlinkat:
+    // narrow the register to 32-bit signed `int` (matching dirfd below),
+    // reject <= 0 with -EINVAL before copying the path or resolving dirfd,
+    // and bound the copy by the narrowed count.
+    const i32 bufsiz32 = static_cast<i32>(bufsiz);
+    if (bufsiz32 <= 0)
+        return kEINVAL;
+    const u64 cap = static_cast<u64>(bufsiz32);
+
     dirfd = static_cast<i64>(static_cast<i32>(dirfd));
     if (dirfd == kAtFdCwd)
         return DoReadlink(user_path, user_buf, bufsiz);
@@ -1763,9 +1818,7 @@ i64 DoReadlinkat(i64 dirfd, u64 user_path, u64 user_buf, u64 bufsiz)
         out_len = static_cast<u64>(resolved);
     }
 
-    if (bufsiz == 0)
-        return 0;
-    const u64 to_copy = (out_len < bufsiz) ? out_len : bufsiz;
+    const u64 to_copy = (out_len < cap) ? out_len : cap;
     if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), out, to_copy))
         return kEFAULT;
     return static_cast<i64>(to_copy);

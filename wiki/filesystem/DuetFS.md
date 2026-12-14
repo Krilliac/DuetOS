@@ -73,7 +73,7 @@ path.)
   - `src/ops_dir.rs` — directory + extent helpers (`find_in_dir / dir_add_child / dir_remove_child / grow_file`).
   - `src/path.rs` — path iterator (same shape as `kernel/fs/vfs.h`).
   - `src/mkfs.rs` — formats an empty image with a root dir.
-  - `src/ffi.rs` — C ABI surface (`duetfs_probe / duetfs_mkfs / duetfs_lookup / duetfs_lookup_follow / duetfs_read_file / duetfs_readdir / duetfs_write_at / duetfs_create_path / duetfs_unlink_path / duetfs_truncate`).
+  - `src/ffi.rs` — C ABI surface (`duetfs_probe / duetfs_mkfs / duetfs_lookup / duetfs_lookup_follow / duetfs_read_file / duetfs_readdir / duetfs_write_at / duetfs_write_at_no_hole / duetfs_write_in_place / duetfs_node_size / duetfs_create_path / duetfs_unlink_path / duetfs_truncate`).
   - `include/duetfs.h` — hand-written C header (mirrored against `ffi.rs`).
 - `kernel/fs/duetfs.{h,cpp}` — kernel-side adapter, `DuetFsBoot`, `DuetFsSelfTest`.
 - `kernel/fs/duetfs_block_dev.cpp` — `Device` builder helpers (memory + block-handle backed).
@@ -370,6 +370,9 @@ side reads `src/ffi.rs`.
 | `duetfs_read_file(dev, node_id, off, dst, dst_max, out_copied)` | Copy file bytes into `dst`. |
 | `duetfs_readdir(dev, dir_node_id, start_index, out, out_max, out_count)` | Page a directory's children into `DirEntry[]{node_id, kind, size_bytes, name_len, name}`. Advance `start_index` by `out_count` until it returns 0. |
 | `duetfs_write_at(dev, node_id, off, src, src_max, out_written)` | Write bytes; auto-grow file if needed. |
+| `duetfs_write_at_no_hole(dev, node_id, off, src, src_max, out_written)` | Like `duetfs_write_at`, but checks `off <= node.size_bytes` under the same metadata lock hold and returns `kStatusInvalid` without modifying the file if `off` lies past live EOF (Win32 `SYS_FILE_WRITE_AT` positional write). |
+| `duetfs_write_in_place(dev, node_id, off, src, src_max, out_written)` | Like `duetfs_write_at`, but never extends past live `node.size_bytes` (`*out_written` reports the short count, 0 at/after EOF), checked under the same metadata lock hold (Linux page-cache writeback). |
+| `duetfs_node_size(dev, node_id, out_size_bytes)` | Return the live logical `size_bytes` of `node_id` (`kStatusNotFound` for an unused node). |
 | `duetfs_create_path(dev, path, path_max, kind, out_node_id)` | Create a file or directory. Parent must exist. |
 | `duetfs_create_path_mode(dev, path, path_max, kind, mode, out_node_id)` | As `duetfs_create_path`, the node carrying `mode` (0..=0o7777) from the start. |
 | `duetfs_node_mode(dev, node_id, out_mode)` | Permission bits of a node: the stored mode, else the kind's default. |

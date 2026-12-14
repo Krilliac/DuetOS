@@ -893,6 +893,18 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     }
 
     pub fn write_at(&mut self, node_id: u32, offset: u32, src: &[u8]) -> FsResult<u32> {
+        self.write_at_inner(node_id, offset, src, true)
+    }
+
+    /// Write `src` at `offset` without ever creating a zero-filled hole past
+    /// live EOF: if `offset > node.size_bytes` under the current `Fs` open /
+    /// metadata lock hold, returns `Err(FsError::Invalid)` without modifying
+    /// the file.
+    pub fn write_at_no_hole(&mut self, node_id: u32, offset: u32, src: &[u8]) -> FsResult<u32> {
+        self.write_at_inner(node_id, offset, src, false)
+    }
+
+    fn write_at_inner(&mut self, node_id: u32, offset: u32, src: &[u8], allow_hole: bool) -> FsResult<u32> {
         if self.dev.is_read_only() {
             return Err(FsError::ReadOnly);
         }
@@ -903,6 +915,9 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         let src_len = u32::try_from(src.len()).map_err(|_| FsError::Invalid)?;
         let need_size = offset.checked_add(src_len).ok_or(FsError::Invalid)?;
         let old_size = node.size_bytes;
+        if !allow_hole && offset > old_size {
+            return Err(FsError::Invalid);
+        }
         if src_len == 0 && offset <= old_size {
             return Ok(0);
         }
@@ -932,6 +947,28 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             },
         )?;
         Ok(src_len)
+    }
+
+    /// `write_at` that never extends the file: bytes at or past the node's
+    /// live size are dropped (a short write; 0 when `offset` is at or past
+    /// EOF). Page-cache writeback uses it so a truncate that completed after
+    /// the page was dirtied is never undone. The size check and the write
+    /// run inside one `Fs` (one FFI call under the metadata lock), so no
+    /// truncate can land between them.
+    pub fn write_in_place(&mut self, node_id: u32, offset: u32, src: &[u8]) -> FsResult<u32> {
+        if self.dev.is_read_only() {
+            return Err(FsError::ReadOnly);
+        }
+        let node = self.read_node(node_id)?;
+        if node.kind != NODE_KIND_FILE {
+            return Err(FsError::NotAFile);
+        }
+        if offset >= node.size_bytes {
+            return Ok(0);
+        }
+        let room = (node.size_bytes - offset) as usize;
+        let len = src.len().min(room);
+        self.write_at(node_id, offset, &src[..len])
     }
 
     pub fn create_file(&mut self, parent_id: u32, name: &[u8]) -> FsResult<u32> {

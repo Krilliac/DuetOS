@@ -10,7 +10,7 @@
 // E-S5 / E-S5b: Task Manager and live-update both hold a PROCESS pid
 // (Row::owner_pid, SpawnElfFile's return value). Process PIDs and task
 // TIDs are independent counters, so handing that number to
-// SchedKillByPid (which resolves a TID) signals whichever unrelated task
+// SchedKillByTid (which resolves a TID) signals whichever unrelated task
 // carries the same number while the intended process survives. The
 // scheduler model below gives a pid and an unrelated tid the same value
 // and checks the right tasks die.
@@ -57,7 +57,7 @@ std::vector<ModelTask> g_tasks;
 u32 g_tid_kill_calls = 0;
 u32 g_pid_kill_calls = 0;
 
-KillResult SchedKillByPid(u64 tid, u32 = 1)
+KillResult SchedKillByTid(u64 tid, u32 = 1)
 {
     ++g_tid_kill_calls;
     for (auto& t : g_tasks)

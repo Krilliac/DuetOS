@@ -170,7 +170,7 @@ The implementation is a slim wrapper around the same `SpawnElfFile`
 source path of the most recent spawn. When a `reload` lands a new
 pid for a name, every task of the old process is signalled for kill
 via `SchedKillProcessByPid` first, so two generations of the same
-image never run in parallel. (`SchedKillByPid` takes a task TID,
+image never run in parallel. (`SchedKillByTid` takes a task TID,
 which is a different number space from process PIDs, and must not be
 used here.)
 

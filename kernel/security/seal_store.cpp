@@ -223,7 +223,8 @@ SealStoreSaveResult SealStoreSave(const SealPlatform& p, SealUnlocked* s, SealSc
         next = counter + 1;
     }
     u8 nonce[kNonceBytes];
-    p.random(p.ctx, nonce, kNonceBytes);
+    if (!p.random(p.ctx, nonce, kNonceBytes))
+        return SealStoreSaveResult::NoEntropy; // nothing staged, counter untouched, epoch kept
     u32 file_len = 0;
     if (!SealStoreEncode(s->k_auth, next, nonce, plain, len, scratch->file, sizeof(scratch->file), &file_len))
         return SealStoreSaveResult::WriteFailed;

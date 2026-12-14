@@ -1229,7 +1229,9 @@ bool LinuxFillStatFromSnapshot(core::Process* p, const core::Process::LinuxFd& s
             bool is_dir = false;
             bool sealed = false;
             (void)fs::RamVolStat(snap.path, &live_size, &is_dir, &sealed);
-            FillStatRaw(out_stat_144, 0x300ull, is_dir ? 0x41EDu : 0x81A4u, live_size, 0, 3);
+            u32 perm = fs::RamVolDefaultMode(is_dir, false);
+            (void)fs::RamVolMode(snap.path, &perm);
+            FillStatRaw(out_stat_144, 0x300ull, (is_dir ? 0x4000u : 0x8000u) | perm, live_size, 0, 3);
             return true;
         }
         case core::Process::kLinuxFdBackingRamfs:
@@ -1310,6 +1312,30 @@ bool LinuxFillStatFromSnapshot(core::Process* p, const core::Process::LinuxFd& s
     default:
         return false;
     }
+}
+
+bool LinuxIsVirtualPath(const core::Process* p, const char* canon)
+{
+    if (canon == nullptr)
+        return false;
+    if (MatchVirtualDev(canon) != 0)
+        return true;
+    if (StrEq(canon, "/dev/stdin") || StrEq(canon, "/dev/stdout") || StrEq(canon, "/dev/stderr"))
+        return true;
+    if (StrEq(canon, "/proc/self"))
+        return true;
+    const char* proc_tail = MatchProcSelfTail(p, canon);
+    if (proc_tail != nullptr && StrEq(proc_tail, "exe"))
+        return true;
+    if (MatchProcFdIndex(p, canon, nullptr))
+        return true;
+    if (MatchVirtualProcFile(p, canon) != 0)
+        return true;
+    if (MatchVirtualDir(p, canon))
+        return true;
+    if (LinuxDevPtsIsPath(canon) || LinuxCgroupIsPath(canon))
+        return true;
+    return false;
 }
 
 i64 LinuxStatCanonicalPath(core::Process* p, const char* canon, bool follow_final_symlink, u8* out_stat_144)
@@ -1420,7 +1446,9 @@ i64 LinuxStatCanonicalPath(core::Process* p, const char* canon, bool follow_fina
             bool sealed = false;
             if (!fs::RamVolStat(mapped.backend_path, &sz, &is_dir, &sealed))
                 return kENOENT;
-            FillStatRaw(out_stat_144, 0x300ull, is_dir ? 0x41EDu : 0x81A4u, sz, 0, 3);
+            u32 perm = fs::RamVolDefaultMode(is_dir, false);
+            (void)fs::RamVolMode(mapped.backend_path, &perm);
+            FillStatRaw(out_stat_144, 0x300ull, (is_dir ? 0x4000u : 0x8000u) | perm, sz, 0, 3);
             return 0;
         }
         if (mapped.backend == fs::VfsBackend::Fat32)
@@ -1677,8 +1705,22 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                     return kEACCES;
                 if (::duetos::security::PersistenceCheck(mapped.backend_path, "open-O_CREAT"))
                     return kEACCES;
-                if (!fs::RamVolCreate(mapped.backend_path))
+                if ((flags & kO_EXCL) != 0)
+                {
+                    // One RamVol lock hold: a file another task created since
+                    // the RamVolStat above is EEXIST, never adopted.
+                    const fs::RamVolCreateStatus cst = fs::RamVolCreateExclusive(mapped.backend_path, nullptr);
+                    if (cst == fs::RamVolCreateStatus::Exists)
+                        return kEEXIST;
+                    if (cst == fs::RamVolCreateStatus::NotFound)
+                        return kENOENT;
+                    if (cst != fs::RamVolCreateStatus::Created)
+                        return kENOMEM;
+                }
+                else if (!fs::RamVolCreate(mapped.backend_path))
+                {
                     return kEIO;
+                }
                 sz = 0;
                 is_dir = false;
                 sealed = false;

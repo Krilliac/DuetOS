@@ -510,7 +510,7 @@ class ProcessTaskPublicationContractTests(unittest.TestCase):
                     f"{name} advances lifecycle before last-Task reap",
                 )
 
-        individual = function_body(self.sched_cpp, r"KillResult\s+SchedKillByPid")
+        individual = function_body(self.sched_cpp, r"KillResult\s+SchedKillByTid")
         self.assertNotIn("ProcessTerminationClose", individual, "individual TID kill closes its whole Process")
 
     def test_closed_task_publication_preserves_full_private_rollback(self) -> None:

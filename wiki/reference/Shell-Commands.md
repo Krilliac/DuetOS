@@ -229,7 +229,7 @@ All write-side FAT operations are admin-gated.
 | `loadavg` | Task counts (total / ready) + CPUs | Instantaneous |
 | `nproc` | Online CPU count | |
 | `yield` | Force a scheduler yield | |
-| `kill <pid>`, `terminate <pid>` | Terminate a task by ID (admin) | |
+| `kill <tid>`, `terminate <tid>` | Terminate a task by ID (admin) | |
 | `resmon` | One-shot CPU + memory + box utilisation snapshot | |
 | `suspend <tid>` | Bump a task's NT-style suspend count (admin) | Lazy park at next schedule |
 | `resume <tid>` | Drop a task's suspend count; re-ready at zero (admin) | |
@@ -374,7 +374,7 @@ All write-side FAT operations are admin-gated.
 | `passwd <user> <new> --force` | Admin force-reset | |
 | `su <user> <pw>` | Switch session to another user | |
 | `login <u> <p>` | Log in non-interactively | |
-| `logout` | End session + reopen login gate | A successful logout zeroes the command history of every console session (`ShellHistorySecureWipe`), so the next user's `history` / `!N` / arrow-up cannot recall it |
+| `logout` | End session + reopen login gate | Shell `logout`, desktop/switch-user logout (`LoginDesktopLogout`), and `Ctrl+Alt+K` all call `ShellHistorySecureWipe`, zeroing the live history ring, live edit buffer (`g_input`), every open console session's saved history ring and saved `edit_buf`, and serial-origin marks (plus bumping `g_history_wipe_gen` so in-flight arrow recalls and `ShellSubmit` pushes cannot reinstate a pre-wipe line) |
 | `unlock <user>` / `unlock --auth-store <password>` | Clear failed-login lockout on an account (admin); `--auth-store` replaces an unreadable durable auth store after re-entering the caller's password on the console the session logged in on | The `--auth-store` password is masked in echo and kept out of history; wrong passwords count toward lockout |
 | `idlelock [secs\|off]` | Configure or inspect idle session auto-lock timeout | |
 | `roles`, `roleadd`, `roledel` | Inspect or modify RBAC role definitions (admin for mutations) | |

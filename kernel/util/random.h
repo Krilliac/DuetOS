@@ -16,10 +16,13 @@
  *      from RDSEED inside the CPU. Faster, always succeeds. Used
  *      as the workhorse for bulk fills.
  *
- *   3. Splitmix64(TSC)  — pure software fallback. Seeded from a
- *      mix of RDTSC + HPET counter + boot uptime at init time.
- *      Used on CPUs without RDRAND (ancient boxes, QEMU TCG
- *      without -cpu host). NOT cryptographic; flagged as such.
+ *   3. SHA-256 CTR-DRBG — software fallback (tier still named
+ *      Splitmix). Seeded at init from RDTSC + HPET + tick count
+ *      (both 0 that early) + a stack address, and every output
+ *      block hashes a fresh RDTSC. Used on CPUs without RDRAND
+ *      (pre-Ivy Bridge, QEMU `-cpu qemu64`). Its output is only
+ *      unpredictable once a hardware RNG (TPM, virtio-rng) has
+ *      been credited through RandomMix — see RandomIsSeeded.
  *
  * Init logs the tier actually in use so a reader of the boot log
  * can tell at a glance whether ASLR/canaries have hardware
@@ -38,17 +41,42 @@ enum class EntropyTier : u8
     Rdseed,       // CPU TRNG available (strictly stronger than Rdrand)
 };
 
-/// Seed the pool from TSC + HPET + uptime, probe RDRAND/RDSEED,
-/// log the chosen tier. Safe single-init.
+/// Seed the pool from TSC + HPET + uptime, probe RDRAND/RDSEED, hash
+/// `kRandomSeedCreditBytes` of CPU RNG output into the DRBG when one is
+/// present, log the chosen tier. Safe single-init.
 void RandomInit();
 
-/// The tier the pool is currently operating at. Callers that
-/// require hardware backing (kcrypto, key derivation) check this
-/// before proceeding.
+/// The CPU tier the pool is currently operating at. Diagnostic: a
+/// Splitmix tier says nothing about whether TPM / virtio-rng bytes
+/// were credited later. Consumers that need unpredictable output
+/// gate on `RandomIsSeeded()`, not on this.
 EntropyTier RandomCurrentTier();
 
+/// Credited hardware-RNG bytes hashed into the DRBG that make the pool
+/// seeded: 32 bytes = 256 bits, the SHA-256 DRBG's security strength.
+inline constexpr u64 kRandomSeedCreditBytes = 32;
+
+/// True when the pool's output is unpredictable to an attacker who
+/// knows the boot clock: at least `kRandomSeedCreditBytes` of
+/// hardware-RNG bytes have been hashed into the DRBG, drawn from CPU
+/// RDSEED/RDRAND in `RandomInit` or credited from TPM2 GetRandom /
+/// virtio-rng through `RandomMix`. Keyed on the DRBG, not the CPU tier,
+/// so the DRBG fallback taken when RDSEED/RDRAND exhaust their retries
+/// later still runs on a hardware-seeded state.
+/// Key and nonce consumers (persistence AEAD envelope) MUST refuse to
+/// run while this is false: a TSC-only seed is modelable and a
+/// repeated salt+nonce pair under one password reuses the
+/// ChaCha20 keystream.
+///
+/// GAP: no jitter-entropy collector credits interrupt / TSC timing,
+/// so a pre-RDRAND CPU with no TPM and no virtio-rng never becomes
+/// seeded — revisit with an SP 800-90B health-tested jitter source
+/// or a boot-loader RNG handoff (EFI_RNG_PROTOCOL via the direct UEFI
+/// loader; Multiboot2 defines no entropy tag).
+bool RandomIsSeeded();
+
 /// Fill `buf` with `len` random bytes. Always succeeds — falls back
-/// to splitmix on RDRAND/RDSEED retry-exhaustion.
+/// to the SHA-256 CTR-DRBG on RDRAND/RDSEED retry-exhaustion.
 void RandomFillBytes(void* buf, u64 len);
 
 /// 64 bits of randomness.
@@ -62,7 +90,7 @@ struct RandomStats
     u64 rdseed_successes;
     u64 rdrand_calls;
     u64 rdrand_successes;
-    u64 splitmix_calls;
+    u64 splitmix_calls; // DRBG draws (historical name: the fallback was SplitMix64)
     u64 bytes_produced;
 };
 RandomStats RandomStatsRead();
@@ -71,19 +99,21 @@ RandomStats RandomStatsRead();
 /// isn't all-zeros / all-0xFF / trivially monotonic. Logs result.
 void RandomSelfTest();
 
-/// Mix `len` bytes of caller-supplied entropy into the pool. Used by
-/// external entropy sources (virtio-rng, hardware HWRNG drivers, the
-/// future early-boot interrupt-jitter collector) to push their bytes
-/// through to RandomU64 / RandomFillBytes consumers without
-/// replacing the existing TSC/HPET seed path. Cheap; bounded by
-/// `len` (the implementation mixes byte-by-byte). Calling with
+/// Mix `len` bytes from a HARDWARE RNG (TPM2 GetRandom, virtio-rng)
+/// into the pool and credit them toward `RandomIsSeeded()`. Only
+/// true entropy sources may call this: every byte counts as one byte
+/// of credit. Timing jitter is folded in separately (each DRBG block
+/// hashes a fresh RDTSC) and is never credited. Calling with
 /// `len == 0` or `buf == nullptr` is a safe no-op so callers don't
 /// need to guard.
 ///
-/// Bytes coming from an untrusted source (e.g. a misbehaving
-/// virtio-rng QEMU device that returns all zeros) cannot WORSEN
-/// the pool — they only ever XOR-mix in, so the post-mix state
-/// remains at least as random as it was before.
+/// Bytes from an untrusted source cannot WORSEN the pool — they are
+/// hashed into the DRBG key, so the post-mix state is at least as
+/// unpredictable as before. A minimal health check (not an SP 800-90B
+/// estimator) withholds credit from a single byte and from any buffer
+/// whose most common byte value covers more than a quarter of it: a
+/// stuck-at source, or a virtio-rng device that writes a few bytes but
+/// reports the full length. Such buffers are still mixed in.
 void RandomMix(const void* buf, u64 len);
 
 // -------------------------------------------------------------------

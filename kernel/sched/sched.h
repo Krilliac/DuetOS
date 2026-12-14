@@ -1244,9 +1244,9 @@ enum class KillResult : u8
 };
 const char* KillResultName(KillResult r);
 
-/// Flag one non-current Task by TID for termination. The historical
-/// function name says PID, but Process PIDs and Task TIDs are independent
-/// monotonic namespaces and are not required to match. For Running
+/// Flag one non-current Task by TID for termination. Process PIDs and
+/// Task TIDs are independent monotonic namespaces and are not required
+/// to match; use `SchedKillByProcess` to terminate a whole Process. For Running
 /// / Ready targets, the kill activates the next time Schedule()
 /// runs. For Sleeping targets, the task is lifted off the sleep
 /// queue and re-queued Ready so it can observe the request. Suspended
@@ -1255,7 +1255,7 @@ const char* KillResultName(KillResult r);
 /// non-cancellable wait keeps its live kernel call frame queued and returns
 /// Blocked; it observes the request after a natural wake and caller unwind.
 /// Blocked also covers the defensive malformed state with no owner queue.
-KillResult SchedKillByPid(u64 tid, u32 exit_code = 1);
+KillResult SchedKillByTid(u64 tid, u32 exit_code = 1);
 
 /// Resolve `process_pid` to one scheduler-owned Process identity and signal
 /// every published live Task belonging to it, all under g_sched_lock. No

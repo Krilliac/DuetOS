@@ -121,7 +121,14 @@ syscalls stay **dynamic** rows in `abi/native_syscalls.json` (no
   100-denial sandbox kill threshold: capture APIs poll, and a counted
   denial per poll killed ordinary capless apps within seconds. That is
   also why the row is not a static `SyscallGate` row (the gate counts
-  every refusal). Playback is ungated. GAP: the microphone shares
+  every refusal). An authorized caller reads the shared capture ring
+  through its own per-process cursor
+  (`kernel/subsystems/audio/audio_capture_readers.h`), so one recorder
+  cannot drain another; the cursor is released, and the microphone
+  stopped with the last recorder, at process exit. Playback is ungated
+  by design: each process mixes only through its own producer cursor and
+  the per-process mixer volume / mute can silence it. GAP: the microphone
+  shares
   `kCapInput`; a dedicated capture cap is pending, so every role that
   holds input polling can also record.
 - **Linux tty / COM1 output -> `kCapSerialConsole`.** Linux writes that

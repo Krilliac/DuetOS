@@ -1590,18 +1590,18 @@ __declspec(dllexport) DWORD GetFileAttributesW(const wchar_t16* path)
     return GetFileAttributesA(ascii);
 }
 
-/* SetFileAttributes — no attribute-set syscall exists; pretend
- * success (TRUE). Callers that care check GetFileAttributes
- * afterward and see the attributes unchanged — they proceed
- * on the assumption we lost the write; same observable as
- * "read-only FS". The reg-fattr smoke test in hello_winapi
- * pins this at TRUE. GetFileAttributes does report
- * FILE_ATTRIBUTE_READONLY for a DuetFS file without owner-write. */
+/* SetFileAttributes — writable filesystems exist (FAT32, RamVol, DuetFS),
+ * but there is no kernel attribute-mutation syscall yet, so both exports
+ * pretend success (TRUE) without storing attributes. Callers that inspect
+ * GetFileAttributes afterward observe the unchanged attributes. The
+ * reg-fattr smoke test in hello_winapi pins this at TRUE. GetFileAttributes
+ * does report FILE_ATTRIBUTE_READONLY for a DuetFS file without owner-write. */
 // STUB: nothing is stored; setting or clearing FILE_ATTRIBUTE_READONLY does not reach the DuetFS mode (0200).
 __declspec(dllexport) BOOL SetFileAttributesA(const char* path, DWORD attrs)
 {
     (void)path;
     (void)attrs;
+    // STUB: no kernel file-attribute write syscall; always returns TRUE without persisting attributes.
     return 1;
 }
 
@@ -1609,6 +1609,7 @@ __declspec(dllexport) BOOL SetFileAttributesW(const wchar_t16* path, DWORD attrs
 {
     (void)path;
     (void)attrs;
+    // STUB: no kernel file-attribute write syscall; always returns TRUE without persisting attributes.
     return 1;
 }
 

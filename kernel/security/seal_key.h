@@ -195,7 +195,12 @@ struct SealPlatform
     drivers::tpm::TpmNvError (*counter_ensure)(void* ctx, u64* out_value);
     drivers::tpm::TpmNvError (*counter_read)(void* ctx, u64* out_value);
     drivers::tpm::TpmNvError (*counter_increment)(void* ctx, u64* out_value);
-    void (*random)(void* ctx, u8* out, u32 len);
+    /// Fill `out` with `len` bytes from a CSPRNG seeded from a hardware
+    /// source. Returns false, leaving `out` unspecified, when no seeded
+    /// randomness is available: the caller then refuses to make a root
+    /// key, salt or nonce (a TSC-seeded DRBG is modelable, and a repeated
+    /// nonce under one key reuses the ChaCha20 keystream).
+    bool (*random)(void* ctx, u8* out, u32 len);
 };
 
 // --- Key derivation -------------------------------------------------------
@@ -222,6 +227,7 @@ enum class SealProvisionResult : u8
     CounterUnavailable, // TPM counter failed transiently / foreign Index: retry next boot
     SealFailed,         // TPM2_Seal or the passphrase KDF failed
     WriteFailed,        // SEALKEY.DAT could not be written + verified
+    NoEntropy,          // no seeded randomness for the IRK / salt / nonce: nothing written
 };
 
 /// Generate a fresh IRK and write SEALKEY.DAT, only when SEALKEY.DAT is
@@ -233,8 +239,11 @@ enum class SealProvisionResult : u8
 /// that cannot be read refuses (CounterUnavailable). Tpm mode then ensures
 /// the counter; AuthFailed or NvSpaceExhausted (the TPM refuses
 /// NV_DefineSpace) provisions with counter_bound = false, any other error
-/// refuses. Passphrase mode is always counter_bound = false. On Provisioned,
-/// `out` holds the unlocked state (epoch unknown until SealStoreLoad).
+/// refuses. Passphrase mode is always counter_bound = false. Every random
+/// draw (IRK, passphrase salt and wrap nonce) happens before the counter is
+/// ensured and must succeed, or nothing is written and the TPM is untouched
+/// (NoEntropy; the next boot tries again). On Provisioned, `out` holds the
+/// unlocked state (epoch unknown until SealStoreLoad).
 SealProvisionResult SealKeyProvision(const SealPlatform& p, SealMode mode, const char* passphrase, u32 passphrase_len,
                                      const SealBinding& binding, SealUnlocked* out, bool reprovision = false);
 
@@ -344,9 +353,12 @@ enum class SealStoreSaveResult : u8
     EpochUnknown, // SealStoreLoad has not decided the epoch (or failed)
     CounterError, // counter_bound: read/increment failed or moved unexpectedly
     WriteFailed,  // staging write or the final rename failed
+    NoEntropy,    // no seeded randomness for the nonce: nothing written, epoch kept
 };
 
-/// Seal `plain` and commit it with the rollback order above.
+/// Seal `plain` and commit it with the rollback order above. The nonce is
+/// drawn before anything is staged; NoEntropy touches no file and no
+/// counter, so a later save (after a hardware RNG seeds the pool) works.
 SealStoreSaveResult SealStoreSave(const SealPlatform& p, SealUnlocked* s, SealScratch* scratch, const u8* plain,
                                   u32 len);
 

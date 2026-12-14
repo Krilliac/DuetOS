@@ -1534,7 +1534,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = kStatusInvalidHandle;
             return;
         }
-        const sched::KillResult r = sched::SchedKillByPid(target_tid, exit_code);
+        const sched::KillResult r = sched::SchedKillByTid(target_tid, exit_code);
         if (r == sched::KillResult::Signaled)
         {
             frame->rax = kStatusSuccess;
@@ -1543,7 +1543,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         if (r == sched::KillResult::Blocked)
         {
             // The kernel could only MARK this thread. It sits on a
-            // WaitQueue and SchedKillByPid has no safe cross-queue
+            // WaitQueue and SchedKillByTid has no safe cross-queue
             // detach primitive (see its comment), so it dies on its
             // next wake — which, for an UNTIMED wait whose producer
             // never fires, may be never.

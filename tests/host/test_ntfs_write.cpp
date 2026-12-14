@@ -761,6 +761,56 @@ void TestLogFileJournalAndRollbackOnErrors()
     ReadAndAssertFileEquals(*v, fref, {'J', 'O', 'U', 'R', 'N', 'A', 'L', '-', 'O', 'K'});
 }
 
+void TestWriteFileNoHoleRefusesPastLiveEof()
+{
+    ResetHostEnv();
+    auto r = NtfsCreateOwnedVolumeInRam("nohole", 256, 512, 1, 1024, 1024);
+    EXPECT_TRUE(static_cast<bool>(r));
+    const u32 h = r.value();
+    Volume* v = NtfsVolumeByHandleMutable(h);
+    EXPECT_TRUE(v != nullptr);
+
+    u64 fref = 0;
+    EXPECT_TRUE(static_cast<bool>(NtfsCreateFile(*v, "/nohole.bin", false, &fref)));
+
+    u64 nw = 99;
+    EXPECT_TRUE(static_cast<bool>(NtfsWriteFileNoHole(*v, fref, 0, "abcdef", 6, &nw)));
+    EXPECT_EQ(nw, 6u);
+
+    // Exact-EOF append is permitted (no hole).
+    EXPECT_TRUE(static_cast<bool>(NtfsWriteFileNoHole(*v, fref, 6, "GH", 2, &nw)));
+    EXPECT_EQ(nw, 2u);
+    ReadAndAssertFileEquals(*v, fref, {'a', 'b', 'c', 'd', 'e', 'f', 'G', 'H'});
+
+    // Past live EOF (non-empty and zero-length): refused with InvalidArgument, no hole.
+    nw = 99;
+    auto past = NtfsWriteFileNoHole(*v, fref, 10, "Z", 1, &nw);
+    EXPECT_FALSE(static_cast<bool>(past));
+    if (!static_cast<bool>(past))
+        EXPECT_EQ(past.error(), core::ErrorCode::InvalidArgument);
+    EXPECT_EQ(nw, 0u);
+    auto past_zero = NtfsWriteFileNoHole(*v, fref, 10, nullptr, 0, &nw);
+    EXPECT_FALSE(static_cast<bool>(past_zero));
+    if (!static_cast<bool>(past_zero))
+        EXPECT_EQ(past_zero.error(), core::ErrorCode::InvalidArgument);
+    ReadAndAssertFileEquals(*v, fref, {'a', 'b', 'c', 'd', 'e', 'f', 'G', 'H'});
+
+    // Shrink to 3, then positional write at old offset 5 must fail without creating a hole.
+    EXPECT_TRUE(static_cast<bool>(NtfsTruncateFile(*v, fref, 3)));
+    nw = 99;
+    auto after_shrink = NtfsWriteFileNoHole(*v, fref, 5, "Q", 1, &nw);
+    EXPECT_FALSE(static_cast<bool>(after_shrink));
+    if (!static_cast<bool>(after_shrink))
+        EXPECT_EQ(after_shrink.error(), core::ErrorCode::InvalidArgument);
+    EXPECT_EQ(nw, 0u);
+    ReadAndAssertFileEquals(*v, fref, {'a', 'b', 'c'});
+
+    // Exact new EOF (offset 3) still succeeds.
+    EXPECT_TRUE(static_cast<bool>(NtfsWriteFileNoHole(*v, fref, 3, "X", 1, &nw)));
+    EXPECT_EQ(nw, 1u);
+    ReadAndAssertFileEquals(*v, fref, {'a', 'b', 'c', 'X'});
+}
+
 } // namespace
 
 // =========================================================================
@@ -929,6 +979,7 @@ int main()
     TestRenameCrossDirCaseOverwriteAndCycleRefusal();
     TestDirectoryI30SpillToIndxBlocksAndDeleteReclaim();
     TestLogFileJournalAndRollbackOnErrors();
+    TestWriteFileNoHoleRefusesPastLiveEof();
 
     EXPECT_FALSE(g_dma_on_stack_detected);
     return duetos_host_test::finish_main("ntfs_write");

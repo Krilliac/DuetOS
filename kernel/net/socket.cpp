@@ -1266,6 +1266,11 @@ bool SocketListen(u32 idx, u32 backlog)
             return false;
     }
 
+    // Register the post-unlock accept-wake hook before creating wire listener
+    // TCBs so dual-stack accept() and poll/select/epoll wake immediately when
+    // either an IPv4 or IPv6 child completes its handshake.
+    tcp::SetAcceptWakeCallback(&SocketNotifyActivity);
+
     // IPv6 half (pure IPv6 listeners and dual-stack `[::]`) on the native
     // IPv6 TCP path (D-BS13). With no interface up the listener still serves
     // `::1` through the loopback short-circuit; with one up, a failed
@@ -1662,16 +1667,15 @@ i32 SocketAccept(u32 listener_idx, Ipv4Address* out_peer_ip, u16* out_peer_port)
         return -1;
     while (true)
     {
+        const u64 poll_seq = SocketPollSequence();
         const i32 accepted = SocketAcceptNonblocking(listener_idx, out_peer_ip, out_peer_port);
         if (accepted != -11)
             return accepted;
 
-        // Nothing ready. Block on the TCB's accept wait queue with
-        // a short timeout — the TCP RX path wakes it via
-        // NotifyParentAccept when a wire child hits ESTABLISHED;
-        // the timeout lets loopback wakers (which fire on the
-        // socket-layer accept_wq, not the TCB's) still make progress
-        // without a busy loop.
+        // Nothing ready. Block on the TCB's accept wait queue (or on
+        // SocketPollWaitQueue for a dual-stack listener with both halves live,
+        // woken after g_tcb_lock release via tcp::SetAcceptWakeCallback) with
+        // a short timeout as a backstop for loopback wakers.
         auto flags = sync::SpinLockAcquire(g_sock_lock);
         Socket& l = g_pool[listener_idx];
         if (!l.in_use || l.closing || l.type != kSocketTypeStream || !l.listening)
@@ -1679,13 +1683,7 @@ i32 SocketAccept(u32 listener_idx, Ipv4Address* out_peer_ip, u16* out_peer_port)
             sync::SpinLockRelease(g_sock_lock, flags);
             return -1;
         }
-        // Park on the primary TCB's queue, or on the IPv6 half's when a
-        // dual-stack listener has no IPv4 TCB (nothing in TCP wakes the
-        // socket-layer accept_wq).
-        // GAP: with both halves live only the IPv4 queue is parked on, so an
-        // IPv6 child waits for the 5-tick timeout poll — revisit when the
-        // scheduler can wait on two queues or NotifyParentAccept wakes the
-        // socket layer.
+        const bool dual_wire = (l.tcb != tcp::kInvalidTcbId && l.tcb6 != tcp::kInvalidTcbId);
         const tcp::TcbId listener_tcb = (l.tcb != tcp::kInvalidTcbId) ? l.tcb : l.tcb6;
         const bool local_only =
             (l.family == kSocketDomainUnix || l.family == kSocketDomainInet6 || l.local_ip.octets[0] == 127);
@@ -1703,6 +1701,16 @@ i32 SocketAccept(u32 listener_idx, Ipv4Address* out_peer_ip, u16* out_peer_port)
             continue;
         }
         sync::SpinLockRelease(g_sock_lock, flags);
+        if (dual_wire)
+        {
+            flags = sync::SpinLockAcquire(g_sock_lock);
+            const bool park = g_pool[listener_idx].in_use && g_pool[listener_idx].loopback_pending_accept_idx == -1 &&
+                              SocketPollSequence() == poll_seq;
+            sync::SpinLockRelease(g_sock_lock, flags);
+            if (park)
+                sched::WaitQueueBlockTimeout(SocketPollWaitQueue(), /*ticks=*/5);
+            continue;
+        }
         sched::WaitQueue* wq = tcp::AcceptWaitQueue(listener_tcb);
         if (wq != nullptr)
         {
@@ -2264,11 +2272,15 @@ u32 SocketPollEvents(u32 idx)
     else if (state.connected && state.tcb != tcp::kInvalidTcbId)
     {
         // Wire-TCP RX / TX / peer-FIN probes — g_sock_lock is not held.
+        // Report kFdWrite independently of kFdClose: after the peer's FIN
+        // arrives (CloseWait) the local send half is still open, and
+        // tcp::SendFreeBytes already returns 0 outside Established/CloseWait
+        // or once tx_closed is set.
         if (tcp::RecvPendingBytes(state.tcb) > 0)
             events |= kFdRead;
         if (tcp::PeerClosed(state.tcb))
             events |= kFdClose;
-        else if ((state.shutdown_flags & 0x2) == 0 && tcp::SendFreeBytes(state.tcb) > 0)
+        if ((state.shutdown_flags & 0x2) == 0 && tcp::SendFreeBytes(state.tcb) > 0)
             events |= kFdWrite;
     }
 

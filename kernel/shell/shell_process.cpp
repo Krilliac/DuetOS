@@ -251,45 +251,45 @@ void CmdKill(u32 argc, char** argv)
 {
     if (argc < 2)
     {
-        ConsoleWriteln("KILL: USAGE: KILL PID");
+        ConsoleWriteln("KILL: USAGE: KILL TID");
         return;
     }
-    u64 pid = 0;
+    u64 tid = 0;
     for (u32 i = 0; argv[1][i] != '\0'; ++i)
     {
         if (argv[1][i] < '0' || argv[1][i] > '9')
         {
-            ConsoleWriteln("KILL: BAD PID");
+            ConsoleWriteln("KILL: BAD TID");
             return;
         }
-        pid = pid * 10 + static_cast<u64>(argv[1][i] - '0');
+        tid = tid * 10 + static_cast<u64>(argv[1][i] - '0');
     }
-    const auto r = duetos::sched::SchedKillByPid(pid);
+    const auto r = duetos::sched::SchedKillByTid(tid);
     switch (r)
     {
     case duetos::sched::KillResult::Signaled:
-        ConsoleWrite("KILL: SIGNALED PID ");
-        WriteU64Dec(pid);
+        ConsoleWrite("KILL: SIGNALED TID ");
+        WriteU64Dec(tid);
         ConsoleWriteln(" (WILL DIE ON NEXT SCHEDULE)");
         break;
     case duetos::sched::KillResult::NotFound:
-        ConsoleWrite("KILL: NO SUCH PID: ");
-        WriteU64Dec(pid);
+        ConsoleWrite("KILL: NO SUCH TID: ");
+        WriteU64Dec(tid);
         ConsoleWriteChar('\n');
         break;
     case duetos::sched::KillResult::Protected:
-        ConsoleWrite("KILL: PID ");
-        WriteU64Dec(pid);
+        ConsoleWrite("KILL: TID ");
+        WriteU64Dec(tid);
         ConsoleWriteln(" IS PROTECTED (idle/reaper/boot)");
         break;
     case duetos::sched::KillResult::AlreadyDead:
-        ConsoleWrite("KILL: PID ");
-        WriteU64Dec(pid);
+        ConsoleWrite("KILL: TID ");
+        WriteU64Dec(tid);
         ConsoleWriteln(" IS ALREADY DEAD");
         break;
     case duetos::sched::KillResult::Blocked:
-        ConsoleWrite("KILL: PID ");
-        WriteU64Dec(pid);
+        ConsoleWrite("KILL: TID ");
+        WriteU64Dec(tid);
         ConsoleWriteln(" IS BLOCKED — FLAGGED, WILL DIE WHEN WOKEN");
         break;
     default:

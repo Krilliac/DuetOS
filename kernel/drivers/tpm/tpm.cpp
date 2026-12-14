@@ -101,8 +101,14 @@ constinit TpmTransport g_transport = TpmTransport::None;
 /// satisfies in one shot.
 constexpr u16 kRandomChunk = 32;
 
-/// Bytes pulled at init to seed the kernel entropy pool.
-constexpr u32 kSeedBytes = 32;
+/// Bytes pulled at init to seed the kernel entropy pool: twice the
+/// pool's 32-byte credit threshold (core::kRandomSeedCreditBytes) so a
+/// pull that loses its credit to the health check is not the only one.
+constexpr u32 kSeedBytes = 64;
+
+/// SeedKernelEntropy runs once per boot; on a CPU without RDRAND it may
+/// be the only hardware RNG, so a transient transport error gets retries.
+constexpr u32 kSeedAttempts = 3;
 
 // TCG ACPI Specification, "Start Method" field for FIFO interfaces.
 constexpr u32 kStartMethodTis12Fifo = 2;
@@ -713,15 +719,17 @@ void SeedKernelEntropy()
 {
     u8 seed[kSeedBytes];
     BufferScrubGuard scrub_seed{seed, sizeof(seed)};
-    const Result<void> pulled = TpmGetRandom(seed, sizeof(seed));
-    if (!pulled.has_value())
+    for (u32 attempt = 0; attempt < kSeedAttempts; ++attempt)
     {
-        KLOG_WARN("drivers/tpm", "hardware RNG read failed; kernel pool keeps its existing seed");
-        return;
+        if (TpmGetRandom(seed, sizeof(seed)).has_value())
+        {
+            ::duetos::core::RandomMix(seed, sizeof(seed));
+            KLOG_INFO_V("drivers/tpm", "mixed hardware RNG bytes into the kernel entropy pool", sizeof(seed));
+            return;
+        }
     }
-
-    ::duetos::core::RandomMix(seed, sizeof(seed));
-    KLOG_INFO_V("drivers/tpm", "mixed hardware RNG bytes into the kernel entropy pool", sizeof(seed));
+    KLOG_WARN_V("drivers/tpm", "hardware RNG read failed; kernel pool keeps its existing seed; attempts",
+                kSeedAttempts);
 }
 
 #endif // !defined(DUETOS_HOST_TEST)

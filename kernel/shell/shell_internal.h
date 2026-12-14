@@ -12,6 +12,7 @@
 // so the existing if/else dispatch chain keeps reading like the
 // in-TU layout the file used to have.
 
+#include "sync/spinlock.h"
 #include "util/string.h"
 #include "util/types.h"
 #ifndef DUETOS_HOST_TEST
@@ -184,6 +185,11 @@ inline constexpr u32 kMaxArgs = 8;
 inline constexpr u32 kHistoryCap = 8;
 
 // NOLINTBEGIN(bugprone-dynamic-static-initializers) — see g_env note above
+// Leaf spinlock guarding g_history, g_history_{head,count,cursor,serial},
+// per-session serial origin bits, and the saved history rings accessed via
+// ShellMux*. Never hold across ConsoleWrite*, ReplaceLine, KLOG_*, SerialWrite,
+// CompositorLock, or Auth* calls (lock order: CompositorLock -> g_history_lock).
+extern constinit duetos::sync::SpinLock g_history_lock;
 extern constinit char g_history[kHistoryCap][kInputMax];
 extern constinit u32 g_history_head;
 extern constinit u32 g_history_count;
@@ -193,28 +199,42 @@ extern constinit u32 g_history_cursor;
 // (arrows, `!!`, `!N`) runs as Serial input. Slot-aligned, so a console
 // session switch parks it with the ring (shell.cpp ShellSwitchSession).
 extern constinit u8 g_history_serial;
+// Monotonic generation incremented under `g_history_lock` by every
+// `ShellHistorySecureWipe()`. Arrow-key recall (`ShellHistoryPrev`/`Next`)
+// snapshots this generation while copying the entry and re-checks it under
+// `g_history_lock` in `ReplaceLineIfWipeGen` so a recall that raced a wipe
+// never lands in `g_input` or raises `g_line_from_serial`.
+extern constinit u64 g_history_wipe_gen;
 // NOLINTEND(bugprone-dynamic-static-initializers)
 static_assert(kHistoryCap <= 8, "g_history_serial holds one bit per history slot");
 
-/// Record a submitted line. `from_serial`: COM1 edited it. A duplicate of the
-/// newest entry is not stored again but keeps the lower trust of the two.
-void HistoryPush(const char* line, bool from_serial = false);
+/// Record a submitted line (acquires g_history_lock). `from_serial`: COM1
+/// edited it. A duplicate of the newest entry is not stored again but keeps
+/// the lower trust of the two.
+void HistoryPushLocked(const char* line, bool from_serial);
+bool HistoryPush(const char* line, bool from_serial = false, const u64* expected_wipe_gen = nullptr);
+/// Reset g_history_cursor to 0 under g_history_lock.
+void HistoryResetCursor();
+/// Caller must hold g_history_lock (or be in a single-threaded host test).
 const char* HistoryAt(u32 n);
 /// True when `entry` (a pointer HistoryAt / HistoryExpand returned) came
-/// from a serial line. False for any other pointer.
+/// from a serial line. False for any other pointer. Caller must hold
+/// g_history_lock (or be in a single-threaded host test).
 bool HistoryEntryFromSerial(const char* entry);
 
 /// Origin marks (the live line's serial mark, g_history_serial) parked per
 /// console session; session ids are mux slots < kOriginSessions.
-/// HistoryOriginSwitch parks `outgoing_line` and g_history_serial for
-/// `from_sid`, loads `to_sid`'s history bits and returns its line mark.
-/// HistoryOriginFallback: the active session was closed and session 0's
-/// line and ring were reloaded; loads session 0's history bits (dropping
-/// the closed session's) and returns its line mark. A slot a closed session
-/// left set only over-marks (fails safe). Same thread rules as g_history.
+/// HistoryOriginSwitchLocked / HistoryOriginFallbackLocked require
+/// `g_history_lock` to already be held so callers (`ShellSwitchSession`,
+/// `ShellActiveSession`) swap the mux ring and origin bits atomically in one
+/// critical section.
+/// HistoryOriginWipeAllLocked: clears g_history_serial, all parked session
+/// history origin bits, and all parked `g_session_line_serial` marks while
+/// g_history_lock is already held (called from ShellHistorySecureWipe).
 inline constexpr u32 kOriginSessions = 8;
-bool HistoryOriginSwitch(u32 from_sid, u32 to_sid, bool outgoing_line);
-bool HistoryOriginFallback();
+bool HistoryOriginSwitchLocked(u32 from_sid, u32 to_sid, bool outgoing_line);
+bool HistoryOriginFallbackLocked();
+void HistoryOriginWipeAllLocked();
 const char* HistoryExpand(const char* line);
 
 // `!!` / `!N` recall into a caller-owned buffer. `line` is never
@@ -264,6 +284,12 @@ extern constinit bool g_interrupt;
 // NOLINTEND(bugprone-dynamic-static-initializers)
 
 void ReplaceLine(const char* text);
+/// Replace `g_input` / `g_len` under `g_history_lock` iff `g_history_wipe_gen
+/// == expected_wipe_gen` (optionally raising `*line_from_serial` atomically
+/// inside the same lock hold when `set_serial` is true), then echo outside
+/// `g_history_lock`. Returns false without mutating `g_input`, `g_len`,
+/// `*line_from_serial`, or the console when a wipe intervened.
+bool ReplaceLineIfWipeGen(const char* text, u64 expected_wipe_gen, bool* line_from_serial, bool set_serial);
 
 // ---------------------------------------------------------------
 // Exit code of the most recently dispatched command. Surfaced to

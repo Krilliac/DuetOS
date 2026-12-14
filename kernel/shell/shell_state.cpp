@@ -18,6 +18,7 @@
 #include "shell/shell_internal.h"
 #include "shell/shell_secret_line.h"
 
+#include "crypto/wipe.h"
 #include "drivers/video/console.h"
 
 namespace duetos::core::shell::internal
@@ -186,23 +187,21 @@ bool AliasUnset(const char* name)
     return true;
 }
 
+constinit duetos::sync::SpinLock g_history_lock = {
+    .next_ticket = 0,
+    .now_serving = 0,
+    .owner_cpu = 0xFFFFFFFFu,
+    .class_id = duetos::sync::kLockClassShellHistory,
+};
 constinit char g_history[kHistoryCap][kInputMax] = {};
 constinit u32 g_history_head = 0;
 constinit u32 g_history_count = 0;
 constinit u32 g_history_cursor = 0;
 constinit u8 g_history_serial = 0;
+constinit u64 g_history_wipe_gen = 0;
 
-void HistoryPush(const char* line, bool from_serial)
+void HistoryPushLocked(const char* line, bool from_serial)
 {
-    // Skip empty submissions and duplicates of the newest entry —
-    // matches every shell users are used to. A `!` history
-    // reference is never recorded: ShellSubmit records the line it
-    // expands to, and a stored "!!" would make `!!` recall itself
-    // (unbounded Dispatch recursion).
-    if (line[0] == '\0' || line[0] == '!')
-    {
-        return;
-    }
     if (g_history_count > 0)
     {
         const u32 newest = (g_history_head + kHistoryCap - 1) % kHistoryCap;
@@ -228,6 +227,32 @@ void HistoryPush(const char* line, bool from_serial)
     }
 }
 
+bool HistoryPush(const char* line, bool from_serial, const u64* expected_wipe_gen)
+{
+    // Skip empty submissions and duplicates of the newest entry —
+    // matches every shell users are used to. A `!` history
+    // reference is never recorded: ShellSubmit records the line it
+    // expands to, and a stored "!!" would make `!!` recall itself
+    // (unbounded Dispatch recursion).
+    if (line[0] == '\0' || line[0] == '!')
+    {
+        return false;
+    }
+    duetos::sync::SpinLockGuard guard(g_history_lock);
+    if (expected_wipe_gen != nullptr && g_history_wipe_gen != *expected_wipe_gen)
+    {
+        return false;
+    }
+    HistoryPushLocked(line, from_serial);
+    return true;
+}
+
+void HistoryResetCursor()
+{
+    duetos::sync::SpinLockGuard guard(g_history_lock);
+    g_history_cursor = 0;
+}
+
 // Look up the `n`th most-recent entry (n=1 newest, n=history_count
 // oldest). Returns nullptr if n is out of range.
 const char* HistoryAt(u32 n)
@@ -246,7 +271,7 @@ constinit bool g_session_line_serial[kOriginSessions] = {};
 constinit u8 g_session_history_serial[kOriginSessions] = {};
 } // namespace
 
-bool HistoryOriginSwitch(u32 from_sid, u32 to_sid, bool outgoing_line)
+bool HistoryOriginSwitchLocked(u32 from_sid, u32 to_sid, bool outgoing_line)
 {
     if (from_sid < kOriginSessions)
     {
@@ -258,10 +283,20 @@ bool HistoryOriginSwitch(u32 from_sid, u32 to_sid, bool outgoing_line)
     return to_sid >= kOriginSessions || g_session_line_serial[to_sid];
 }
 
-bool HistoryOriginFallback()
+bool HistoryOriginFallbackLocked()
 {
     g_history_serial = g_session_history_serial[0];
     return g_session_line_serial[0];
+}
+
+void HistoryOriginWipeAllLocked()
+{
+    g_history_serial = 0;
+    for (u32 i = 0; i < kOriginSessions; ++i)
+    {
+        g_session_history_serial[i] = 0;
+        g_session_line_serial[i] = false;
+    }
 }
 
 bool HistoryEntryFromSerial(const char* entry)
@@ -364,30 +399,94 @@ void ShellWriteMaskedLine(const char* line)
 // secret arguments like typed input does: history never stores a secret
 // line, but an alias or env var defined after an entry was stored can
 // turn it into one.
-void ReplaceLine(const char* text)
+namespace
+{
+
+// Swap `g_input` / `g_len` while `g_history_lock` is held and stage a local
+// copy for console echo after the lock drops, so `ConsoleWriteChar` never
+// runs under `g_history_lock` and concurrent `ShellHistorySecureWipe` cannot
+// race `g_input`/`g_len`.
+u32 SwapLiveInputLocked(const char* text, char* echo_buf, u32* echo_len)
+{
+    const u32 old_len = g_len;
+    g_len = 0;
+    *echo_len = 0;
+    echo_buf[0] = '\0';
+    if (text == nullptr)
+    {
+        duetos::crypto::VolatileZero(g_input, kInputMax);
+        return old_len;
+    }
+    u32 n = 0;
+    for (; text[n] != '\0' && n + 1 < kInputMax; ++n)
+    {
+        g_input[n] = text[n];
+        echo_buf[n] = text[n];
+    }
+    g_input[n] = '\0';
+    echo_buf[n] = '\0';
+    if (n + 1 < kInputMax)
+    {
+        duetos::crypto::VolatileZero(g_input + n + 1, kInputMax - (n + 1));
+    }
+    g_len = n;
+    *echo_len = n;
+    return old_len;
+}
+
+void EchoReplacedLine(u32 old_len, const char* echo_buf, u32 echo_len)
 {
     using duetos::drivers::video::ConsoleWriteChar;
-    while (g_len > 0)
+    for (u32 i = 0; i < old_len; ++i)
     {
         ConsoleWriteChar('\b');
-        --g_len;
     }
-    g_input[0] = '\0';
-    if (text == nullptr)
+    if (echo_len == 0)
     {
         return;
     }
-    for (u32 i = 0; text[i] != '\0' && g_len + 1 < kInputMax; ++i)
+    const u32 secret_from = ShellSecretArgsStart(echo_buf, echo_len, &ShellSecretLookup);
+    for (u32 i = 0; i < echo_len; ++i)
     {
-        g_input[g_len] = text[i];
-        ++g_len;
+        ConsoleWriteChar(i >= secret_from ? '*' : echo_buf[i]);
     }
-    g_input[g_len] = '\0';
-    const u32 secret_from = ShellSecretArgsStart(g_input, g_len, &ShellSecretLookup);
-    for (u32 i = 0; i < g_len; ++i)
+}
+
+} // namespace
+
+void ReplaceLine(const char* text)
+{
+    char echo_buf[kInputMax];
+    u32 old_len = 0;
+    u32 echo_len = 0;
     {
-        ConsoleWriteChar(i >= secret_from ? '*' : g_input[i]);
+        duetos::sync::SpinLockGuard guard(g_history_lock);
+        old_len = SwapLiveInputLocked(text, echo_buf, &echo_len);
     }
+    EchoReplacedLine(old_len, echo_buf, echo_len);
+    duetos::crypto::VolatileZero(echo_buf, sizeof(echo_buf));
+}
+
+bool ReplaceLineIfWipeGen(const char* text, u64 expected_wipe_gen, bool* line_from_serial, bool set_serial)
+{
+    char echo_buf[kInputMax];
+    u32 old_len = 0;
+    u32 echo_len = 0;
+    {
+        duetos::sync::SpinLockGuard guard(g_history_lock);
+        if (g_history_wipe_gen != expected_wipe_gen)
+        {
+            return false;
+        }
+        old_len = SwapLiveInputLocked(text, echo_buf, &echo_len);
+        if (set_serial && line_from_serial != nullptr)
+        {
+            __atomic_store_n(line_from_serial, true, __ATOMIC_SEQ_CST);
+        }
+    }
+    EchoReplacedLine(old_len, echo_buf, echo_len);
+    duetos::crypto::VolatileZero(echo_buf, sizeof(echo_buf));
+    return true;
 }
 
 // Resolve a `!` history-expansion token. Returns the string to
@@ -467,6 +566,7 @@ HistoryRecallResult HistoryRecallInto(const char* line, char* out, u32 out_cap, 
     {
         return HistoryRecallResult::TooLong;
     }
+    duetos::sync::SpinLockGuard guard(g_history_lock);
     const char* recalled = HistoryExpand(line);
     if (recalled == nullptr)
     {

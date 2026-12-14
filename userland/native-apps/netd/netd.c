@@ -63,14 +63,6 @@
 // poll/select (or a ServiceEndpoint event wait) exists.
 #define NETD_POLL_MS 10UL
 
-/* SYS_SOCKET_OP readiness probe: kernel/syscall/syscall.h kSockOpPollEvents.
- * Returns the FD_* bitmask (NETD_FD_* in netd_serve_policy.h) of
- * kernel/net/socket.cpp SocketPollEvents, or 0 for a dead index or one this
- * process does not own. */
-#ifndef DUET_SOCKOP_POLL_EVENTS
-#define DUET_SOCKOP_POLL_EVENTS 14
-#endif
-
 #define NETD_STR2(x) #x
 #define NETD_STR(x) NETD_STR2(x)
 

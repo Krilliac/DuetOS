@@ -99,6 +99,18 @@ else
     fail "native syscall IDL validation failed"
 fi
 
+section "GATE 4: no open-coded LAPIC ID shift outside lapic.cpp"
+lapic_hits="$({ grep -rnE 'LapicRead\((arch::)?(kLapicRegId|0x20)\)' kernel --include='*.cpp' --include='*.h' 2>/dev/null || true; } \
+    | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(//|\*)' \
+    | grep -v '^kernel/arch/x86_64/lapic\.' \
+    | grep -v '^kernel/shell/shell_hardware\.cpp:' || true)"
+if [[ -n "${lapic_hits}" ]]; then
+    fail "raw LAPIC ID reads (use LapicCurrentId + ApicIdToDestination8):"
+    printf '%s\n' "${lapic_hits}"
+else
+    ok "every APIC ID read goes through LapicCurrentId()"
+fi
+
 # ---------------------------------------------------------------------------
 # INFO — STUB/GAP inventory. CLAUDE.md treats this as the live gap audit
 # list. Not a gate (markers are expected to exist); surfaced so a run of

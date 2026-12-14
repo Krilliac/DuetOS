@@ -650,6 +650,99 @@ pub unsafe extern "C" fn duetfs_write_at(
 /// Raw pointer arguments must satisfy the C ABI contract in `include/duetfs.h`
 /// for the duration of the call; DuetFS never retains them after returning.
 #[no_mangle]
+pub unsafe extern "C" fn duetfs_write_at_no_hole(
+    desc: *const DuetFsDevice,
+    node_id: u32,
+    offset: u32,
+    src: *const c_void,
+    src_max: usize,
+    out_written: *mut usize,
+) -> c_uint {
+    // Same ingress bounds as duetfs_write_at, plus atomic offset <= size_bytes
+    // enforcement under the metadata lock so no zero-filled hole can ever be
+    // allocated even if another task truncates concurrently.
+    let Some(write_end) = (offset as usize).checked_add(src_max) else {
+        return STATUS_INVALID;
+    };
+    if (src.is_null() && src_max != 0) || src_max > FFI_MAX_IO_BYTES || write_end > FFI_MAX_FILE_BYTES {
+        return STATUS_INVALID;
+    }
+    if !ffi_output_ranges_disjoint(&[ffi_range(desc, 1), ffi_optional_range(out_written, 1)])
+        || (!out_written.is_null() && ffi_ranges_overlap(src as *const u8, src_max, out_written, 1) != Some(false))
+        || !unsafe { ffi_write_optional(out_written, 0) }
+    {
+        return STATUS_INVALID;
+    }
+    let Some(mut dev) = (unsafe { make_dev(desc) }) else {
+        return STATUS_INVALID;
+    };
+    let mut fs = match Fs::open(&mut dev) {
+        Ok(f) => f,
+        Err(e) => return err_to_status(e),
+    };
+    let src_scope = ();
+    let Some(buf) = (unsafe { ffi_slice(src as *const u8, src_max, &src_scope) }) else {
+        return STATUS_INVALID;
+    };
+    match fs.write_at_no_hole(node_id, offset, buf) {
+        Ok(n) => {
+            if !unsafe { ffi_write_optional(out_written, n as usize) } {
+                return STATUS_INVALID;
+            }
+            STATUS_OK
+        }
+        Err(e) => err_to_status(e),
+    }
+}
+
+/// # Safety
+/// Raw pointer arguments must satisfy the C ABI contract in `include/duetfs.h`
+/// for the duration of the call; DuetFS never retains them after returning.
+#[no_mangle]
+pub unsafe extern "C" fn duetfs_write_in_place(
+    desc: *const DuetFsDevice,
+    node_id: u32,
+    offset: u32,
+    src: *const c_void,
+    src_max: usize,
+    out_written: *mut usize,
+) -> c_uint {
+    // Never extends the file, so no hole fill: bounded by FFI_MAX_IO_BYTES.
+    if (src.is_null() && src_max != 0) || src_max > FFI_MAX_IO_BYTES {
+        return STATUS_INVALID;
+    }
+    if !ffi_output_ranges_disjoint(&[ffi_range(desc, 1), ffi_optional_range(out_written, 1)])
+        || (!out_written.is_null() && ffi_ranges_overlap(src as *const u8, src_max, out_written, 1) != Some(false))
+        || !unsafe { ffi_write_optional(out_written, 0) }
+    {
+        return STATUS_INVALID;
+    }
+    let Some(mut dev) = (unsafe { make_dev(desc) }) else {
+        return STATUS_INVALID;
+    };
+    let mut fs = match Fs::open(&mut dev) {
+        Ok(f) => f,
+        Err(e) => return err_to_status(e),
+    };
+    let src_scope = ();
+    let Some(buf) = (unsafe { ffi_slice(src as *const u8, src_max, &src_scope) }) else {
+        return STATUS_INVALID;
+    };
+    match fs.write_in_place(node_id, offset, buf) {
+        Ok(n) => {
+            if !unsafe { ffi_write_optional(out_written, n as usize) } {
+                return STATUS_INVALID;
+            }
+            STATUS_OK
+        }
+        Err(e) => err_to_status(e),
+    }
+}
+
+/// # Safety
+/// Raw pointer arguments must satisfy the C ABI contract in `include/duetfs.h`
+/// for the duration of the call; DuetFS never retains them after returning.
+#[no_mangle]
 pub unsafe extern "C" fn duetfs_create_path(
     desc: *const DuetFsDevice,
     path: *const c_uchar,
@@ -896,6 +989,42 @@ pub unsafe extern "C" fn duetfs_node_link_count(
                 node.link_count
             };
             if !unsafe { ffi_write_optional(out_link_count, count) } {
+                return STATUS_INVALID;
+            }
+            STATUS_OK
+        }
+        Err(e) => err_to_status(e),
+    }
+}
+
+/// Logical size in bytes of `node_id` (`STATUS_NOT_FOUND` for an unused node).
+/// Lets callers check live EOF without walking a path (including after
+/// another handle shrinks or grows the file).
+///
+/// # Safety
+/// Raw pointer arguments must satisfy the C ABI contract in `include/duetfs.h`
+/// for the duration of the call; DuetFS never retains them after returning.
+#[no_mangle]
+pub unsafe extern "C" fn duetfs_node_size(desc: *const DuetFsDevice, node_id: u32, out_size_bytes: *mut u32) -> c_uint {
+    if out_size_bytes.is_null()
+        || !ffi_output_ranges_disjoint(&[ffi_range(desc, 1), ffi_optional_range(out_size_bytes, 1)])
+        || !unsafe { ffi_write_optional(out_size_bytes, 0) }
+    {
+        return STATUS_INVALID;
+    }
+    let Some(mut dev) = (unsafe { make_dev(desc) }) else {
+        return STATUS_INVALID;
+    };
+    let fs = match Fs::open(&mut dev) {
+        Ok(f) => f,
+        Err(e) => return err_to_status(e),
+    };
+    match fs.read_node(node_id) {
+        Ok(node) => {
+            if node.kind == NODE_KIND_UNUSED {
+                return STATUS_NOT_FOUND;
+            }
+            if !unsafe { ffi_write_optional(out_size_bytes, node.size_bytes) } {
                 return STATUS_INVALID;
             }
             STATUS_OK

@@ -160,6 +160,10 @@ __attribute__((no_stack_protector, noinline)) void RandomizeStackCanary()
     {
         // Non-CSPRNG CPU fallback (e.g. QEMU TCG without RDRAND/RDSEED): start
         // primary at 0 so MixCanaryEntropy runs SplitMix64 diffusion over RDTSC.
+        // GAP: this canary carries only RDTSC entropy — it is set before any
+        // TPM / virtio-rng exists and cannot be re-rotated once live frames
+        // hold it; revisit with a boot-loader entropy handoff (EFI_RNG_PROTOCOL
+        // from the direct UEFI loader; Multiboot2 defines no entropy tag).
         fresh = 0;
         source = CanaryEntropySource::kTscMixed;
     }

@@ -34,6 +34,7 @@
 
 #include "host_test_helper.h"
 
+#include "arch/x86_64/ioapic.h"
 #include "arch/x86_64/lapic.h"
 #include "diag/fma/ereport.h"
 #include "drivers/pci/pci.h"
@@ -58,6 +59,9 @@ namespace
 {
 int g_mutex_depth = 0;
 int g_mutex_acquires = 0;
+int g_msix_set_calls = 0;
+int g_msix_unmask_calls = 0;
+duetos::u8 g_msix_last_apic_id = 0;
 bool g_panic_in_progress = false;
 std::vector<duetos::u64> g_freed_frames;
 // Mutexes another (frozen / preempted) task holds. MutexLock on one of them
@@ -176,8 +180,15 @@ void PciConfigWrite32(DeviceAddress, u8 offset, u32 value)
     if (offset == 0x04)
         g_pci_cmd = value;
 }
-void PciMsixSetEntry(volatile void*, u16, u16, u8, u8) {}
-void PciMsixUnmaskEntry(volatile void*, u16, u16) {}
+void PciMsixSetEntry(volatile void*, u16, u16, u8 apic_id, u8)
+{
+    ++g_msix_set_calls;
+    g_msix_last_apic_id = apic_id;
+}
+void PciMsixUnmaskEntry(volatile void*, u16, u16)
+{
+    ++g_msix_unmask_calls;
+}
 void PciMsixEnable(DeviceAddress) {}
 void PciMsixFunctionUnmask(DeviceAddress) {}
 void PciMsixFunctionMask(DeviceAddress) {}
@@ -1356,12 +1367,63 @@ void TestRing3DumpSkipsPersistWhenQueueBusy()
     EXPECT_TRUE(TSubmit(C().io, ReadCmd(5, g_buf_b)));
     EXPECT_EQ(g_mutex_acquires, 1);
 }
+// D-a6+c3: S3 resume must use LapicCurrentId + ApicIdToDestination8 for MSI-X
+// programming; an x2APIC ID > 0xFF leaves MSI-X masked instead of truncating.
+void TestResumeMsixX2ApicDestination()
+{
+    auto prep = [](Controller& c, void* msix_table)
+    {
+        c.admin.sq_phys = reinterpret_cast<u64>(g_admin_sq);
+        c.admin.cq_phys = reinterpret_cast<u64>(g_admin_cq);
+        c.io.sq_phys = reinterpret_cast<u64>(g_io_sq);
+        c.io.cq_phys = reinterpret_cast<u64>(g_io_cq);
+        c.admin_queue_entries = 8;
+        c.io_queue_entries = 64;
+        c.has_pci_addr = true;
+        c.online = false;
+        c.suspended = true;
+        c.suspended_online = true;
+        c.irq_vector = 0x52u;
+        c.msix_route.table_base = msix_table;
+        c.msix_route.table_size = 4u;
+        c.msix_route.entry_index = 0u;
+    };
+
+    u8 fake_msix_table[64] = {};
+
+    // 1. x2APIC ID > 0xFF: refuse to program or unmask MSI-X (leave masked).
+    Setup(512);
+    prep(C(), fake_msix_table);
+    duetos::arch::g_fake_apic_id = 0x105u;
+    g_msix_set_calls = 0;
+    g_msix_unmask_calls = 0;
+    g_msix_last_apic_id = 0xFFu;
+    TResume();
+    EXPECT_EQ(g_msix_set_calls, 0);
+    EXPECT_EQ(g_msix_unmask_calls, 0);
+    EXPECT_TRUE(C().online);
+
+    // 2. Compat APIC ID <= 0xFF: program exact ID and unmask.
+    Setup(512);
+    prep(C(), fake_msix_table);
+    duetos::arch::g_fake_apic_id = 0x42u;
+    g_msix_set_calls = 0;
+    g_msix_unmask_calls = 0;
+    g_msix_last_apic_id = 0u;
+    TResume();
+    EXPECT_EQ(g_msix_set_calls, 1);
+    EXPECT_EQ(g_msix_unmask_calls, 1);
+    EXPECT_EQ(g_msix_last_apic_id, 0x42u);
+    EXPECT_TRUE(C().online);
+    duetos::arch::g_fake_apic_id = 0u;
+}
 } // namespace
 
 int main()
 {
     TestS3ResumeTakesNoQueueMutex();
     TestResumeKeepsSuspendedAndScopesBypass();
+    TestResumeMsixX2ApicDestination();
     TestDetachRefusesSuspendedController();
     TestSmartReadChecksOnlineInsideFlightScope();
     TestRing3DumpSkipsPersistWhenStagingBusy();

@@ -267,6 +267,22 @@ extern "C"
     // the u32 offsets of duetfs_read_file / write_at / truncate with it.
     u32 duetfs_write_at(const Device* dev, u32 node_id, u32 offset, const void* src, usize src_max, usize* out_written);
 
+    /// Like `duetfs_write_at`, but checks `offset <= node.size_bytes` under
+    /// the same metadata lock hold as the write and returns `kStatusInvalid`
+    /// without modifying the file if `offset` lies past live EOF (no
+    /// zero-filled hole and no check-then-write race against truncate).
+    u32 duetfs_write_at_no_hole(const Device* dev, u32 node_id, u32 offset, const void* src, usize src_max,
+                                usize* out_written);
+
+    /// duetfs_write_at that never extends the file: bytes at or past the
+    /// node's live size are not written (`*out_written` reports the short
+    /// count, 0 at/after EOF). The size check and the write happen under
+    /// one hold of the metadata lock, so a concurrent truncate is never
+    /// undone. Page-cache writeback entry (subsystems/linux/
+    /// linux_file_mmap.cpp).
+    u32 duetfs_write_in_place(const Device* dev, u32 node_id, u32 offset, const void* src, usize src_max,
+                              usize* out_written);
+
     /// Create a file (kind=kKindFile) or directory (kind=kKindDir)
     /// at `path`. The parent must already exist. On success writes
     /// the new node id to `*out_node_id`.
@@ -302,6 +318,10 @@ extern "C"
     /// Hard-link count of `node_id` into `*out_link_count` (0 for an unused
     /// node). `out_link_count` must be non-null.
     u32 duetfs_node_link_count(const Device* dev, u32 node_id, u32* out_link_count);
+
+    /// Live logical size in bytes of `node_id` into `*out_size_bytes`
+    /// (`kStatusNotFound` for an unused node). `out_size_bytes` must be non-null.
+    u32 duetfs_node_size(const Device* dev, u32 node_id, u32* out_size_bytes);
 
     /// Set a file's logical size to `new_size`, growing or shrinking
     /// the underlying extents as needed. Grow allocates zeroed blocks;

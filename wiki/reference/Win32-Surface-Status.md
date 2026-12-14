@@ -541,7 +541,13 @@ syscall routing shows up immediately.
 - `SetFilePointer` and `SetFilePointerEx` use `SYS_FILE_SEEK`. The former accepts a
   signed high/low offset or sign-extends the low word alone. Success updates the
   optional high word, clears last error and returns the low word. Failure sets
-  `ERROR_NEGATIVE_SEEK` and returns `INVALID_SET_FILE_POINTER`.
+  `ERROR_NEGATIVE_SEEK` and returns `INVALID_SET_FILE_POINTER`. A position past
+  EOF is legal for both (the next sequential write zero-fills the gap; positional
+  `SYS_FILE_WRITE_AT` starting past live EOF is refused); a result below 0 or
+  above `INT64_MAX` fails instead of clamping. `SetFilePointerEx` failure returns
+  FALSE with `ERROR_NEGATIVE_SEEK` and leaves `*lpNewPosition` untouched.
+  `SetEndOfFile` resizes NTFS, FAT32, RamVol and DuetFS handles. A pipe handle
+  seeks to 0 without effect.
 - `CreateFileMappingW` allocates 64-KiB-aligned `VirtualAlloc` backing outside the
   Win32 heap, capped at 4 MiB, rejects `PAGE_EXECUTE*` protections (W^X), and
   rejects `PAGE_READWRITE` on handles opened read-only. File-backed mappings copy

@@ -32,10 +32,11 @@ FILES = (
     "kernel/subsystems/linux/syscall_io.cpp",
     "kernel/subsystems/linux/syscall_file.cpp",
     "kernel/subsystems/linux/syscall_fs_mut.cpp",
+    "kernel/subsystems/linux/linux_file_mmap.cpp",
     "kernel/fs/file_route.cpp",
 )
 
-CALL_RE = re.compile(r"\bduetfs_(read_file|write_at|truncate)\s*\(")
+CALL_RE = re.compile(r"\bduetfs_(read_file|write_at|write_at_no_hole|write_in_place|truncate)\s*\(")
 CAST_RE = re.compile(r"static_cast<u32>\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\)")
 GATES = ("LinuxRegularWriteClamp", "LinuxTruncateLengthError")
 
@@ -81,6 +82,25 @@ def check(root: Path) -> list[str]:
                     findings.append(f"{rel}:{line}: duetfs_{m.group(1)} narrows unchecked `{expr}` to u32")
     if calls == 0:
         findings.append("no duetfs_read_file / write_at / truncate calls found: the contract checked nothing")
+    # Pin deep-pass A-B8: Linux page-cache writeback (FileCtxWrite DuetFS arm)
+    # must route through duetfs_write_in_place so a concurrent truncate is
+    # never undone by re-extending the file.
+    mmap_text = (root / "kernel/subsystems/linux/linux_file_mmap.cpp").read_text(encoding="utf-8")
+    fcw_pos = mmap_text.find("i64 FileCtxWrite(")
+    if fcw_pos < 0:
+        findings.append("kernel/subsystems/linux/linux_file_mmap.cpp: missing FileCtxWrite")
+    else:
+        fcw_end = mmap_text.find("\nvoid FileCtxDestroy(", fcw_pos)
+        fcw_body = mmap_text[fcw_pos : fcw_end if fcw_end > 0 else len(mmap_text)]
+        duet_pos = fcw_body.find("kLinuxFdBackingDuetFs:")
+        if duet_pos < 0:
+            findings.append("kernel/subsystems/linux/linux_file_mmap.cpp: missing kLinuxFdBackingDuetFs arm in FileCtxWrite")
+        else:
+            duet_arm = fcw_body[duet_pos:]
+            if "duetfs_write_in_place(" not in duet_arm:
+                findings.append("kernel/subsystems/linux/linux_file_mmap.cpp: FileCtxWrite DuetFS arm must call duetfs_write_in_place")
+            if "duetfs_write_at(" in duet_arm:
+                findings.append("kernel/subsystems/linux/linux_file_mmap.cpp: FileCtxWrite DuetFS arm must not call extending duetfs_write_at")
     return findings
 
 

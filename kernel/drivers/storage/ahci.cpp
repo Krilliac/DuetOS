@@ -15,6 +15,7 @@
 
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/hpet.h"
+#include "arch/x86_64/ioapic.h"
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
@@ -798,7 +799,13 @@ bool ProgramControllerMsi(CachedCtrl& cc, u8 vector)
     const bool is_64 = (msg_ctrl & (1u << 7u)) != 0u;
     cc.msi_64bit = is_64;
 
-    const u8 bsp_id = static_cast<u8>((arch::LapicRead(arch::kLapicRegId) >> 24u) & 0xFFu);
+    // xAPIC-format MSI address carries an 8-bit destination; LapicCurrentId()
+    // is x2APIC-correct and an ID above 0xFF is refused, never truncated.
+    u8 bsp_id = 0;
+    if (!arch::ApicIdToDestination8(arch::LapicCurrentId(), &bsp_id))
+    {
+        return false;
+    }
     const u32 msg_addr_lo = 0xFEE00000u | (static_cast<u32>(bsp_id) << 12u);
     pci::PciConfigWrite32(cc.addr, static_cast<u8>(cap + 0x04u), msg_addr_lo);
     if (is_64)

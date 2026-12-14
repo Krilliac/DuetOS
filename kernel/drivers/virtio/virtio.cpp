@@ -10,6 +10,7 @@
 #include "log/klog.h"
 #include "sched/sched.h"
 #include "security/driver_domain.h"
+#include "security/persistence.h"
 
 namespace duetos::drivers::virtio
 {
@@ -217,6 +218,10 @@ namespace
         []() -> ::duetos::core::Result<void>
         {
             ::duetos::drivers::virtio::VirtioInit();
+            // If the boot-time virtio-rng pull timed out or lost its credit to
+            // the health check on a non-RDRAND CPU, a later domain restart may
+            // be the first seeding point: flush any deferred secret-store seals.
+            (void)::duetos::security::PersistenceFlushDeferredSeals();
             return {};
         },
         []() -> ::duetos::core::Result<void> { return ::duetos::drivers::virtio::VirtioShutdown(); });

@@ -413,14 +413,17 @@ constinit bool g_selftest_window_closed = false;
 constinit bool g_selftest_rotating = false;
 
 // Fill `out[0..n)` with random alphabet symbols and NUL-terminate at out[n].
-// Returns true when the RNG had hardware backing (RDRAND/RDSEED). On the
-// software fallback the pool is seeded only from TSC/HPET/uptime, which a
-// local attacker can partly model: the caller marks the credential weak.
-// There is no other entropy source to wait for at this point of boot, so
-// we still draw it; the forced change at first login replaces it.
+// Returns true when the pool is seeded from hardware (core::RandomIsSeeded:
+// >= 32 credited RDSEED/RDRAND/TPM/virtio-rng bytes), the same predicate
+// the persistence seal gate uses. Keyed on the DRBG, not the CPU tier: a
+// CPU RNG that answers the probe but fails while seeding leaves only a
+// TSC seed, which a local attacker can partly model, so the caller marks
+// the credential weak. AuthInit runs before TPM / virtio-rng bring-up, so
+// there is no other entropy source to wait for; we still draw it and the
+// forced change at first login replaces it.
 bool RandomPasswordInto(char* out, u32 n)
 {
-    const bool hardware = duetos::core::RandomCurrentTier() != duetos::core::EntropyTier::Splitmix;
+    const bool hardware = duetos::core::RandomIsSeeded();
     u8 raw[kDisabledPasswordChars];
     if (n > kDisabledPasswordChars)
     {
@@ -449,7 +452,7 @@ void AnnounceFirstBootPassword(const char* pw, bool weak)
     duetos::arch::SerialWrite("\n[auth] log in as admin with it; the login gate then requires a new password\n");
     if (weak)
     {
-        KLOG_WARN("auth", "first-boot admin password drawn WITHOUT hardware entropy (software RNG fallback): "
+        KLOG_WARN("auth", "first-boot admin password drawn WITHOUT hardware entropy (entropy pool not seeded): "
                           "treat it as weak and change it at first login");
     }
 }
@@ -2959,6 +2962,13 @@ void AuthClearPersistedForTest()
 
 void AuthPersistSelfTest()
 {
+    // The reload legs need a sealed /system/secrets/auth.duet, and sealing
+    // fails closed on an unseeded entropy pool (persistence.cpp).
+    if (!duetos::core::RandomIsSeeded())
+    {
+        duetos::arch::SerialWrite("[auth-persist-selftest] SKIP (entropy pool not seeded; sealing fails closed)\n");
+        return;
+    }
     char admin_pw[kFirstBootPasswordChars + 8];
     if (!SelfTestAdminPassword(admin_pw, sizeof(admin_pw)))
     {
@@ -3129,6 +3139,14 @@ void AuthPersistSelfTest()
 
 void AuthSnapshotSelfTest()
 {
+    // Sealing fails closed on an unseeded entropy pool (persistence.cpp);
+    // PersistenceSelfTest covers that refusal, so there is nothing to
+    // round-trip here until RDRAND/RDSEED or a credited hardware RNG.
+    if (!duetos::core::RandomIsSeeded())
+    {
+        duetos::arch::SerialWrite("[auth-snapshot-selftest] SKIP (entropy pool not seeded; sealing fails closed)\n");
+        return;
+    }
     // Seed-state has admin/guest already (AuthInit ran). Add a
     // probe slot so we can tell whether import reverted a runtime
     // mutation.

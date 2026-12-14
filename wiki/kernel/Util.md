@@ -113,7 +113,40 @@ unless the call is genuinely about integrity-without-authentication.
 
 | File | Purpose |
 |------|---------|
-| [`random.h`](../../kernel/util/random.h) + `.cpp` | Kernel PRNG seeded from RDRAND, HPET reads, IRQ-timing jitter, and virtio-rng if present. Pool-backed; `RandomU32`/`U64` are spinlock-guarded. `RandomMix` accepts external entropy (e.g. virtio-rng output). |
+| [`random.h`](../../kernel/util/random.h) + `.cpp` | Kernel RNG: RDSEED / RDRAND when the CPU has them, else a forward-secure SHA-256 CTR-DRBG. Spinlock-guarded; `RandomU64` / `RandomFillBytes`. `RandomMix` takes hardware-RNG bytes (TPM2 GetRandom, virtio-rng) and credits them; `RandomIsSeeded()` is the readiness gate for key and nonce consumers. |
+
+**Seeding and readiness.** `RandomInit` runs before HPET and the timer
+are up, so on a CPU without RDRAND/RDSEED its seed is effectively one
+RDTSC reading (HPET and tick read 0 then; `_kernel_start_phys` is a
+link-time constant because the kernel is linked at a fixed 1 MiB base).
+Every DRBG block hashes a fresh RDTSC into both the output and the
+key ratchet, so the state keeps absorbing draw-time jitter, but that
+input is never credited. `RandomIsSeeded()` turns true once
+`kRandomSeedCreditBytes` (32 bytes = 256 bits) of hardware-RNG output
+have been hashed into the DRBG itself: `RandomInit` draws 32 bytes from RDSEED/RDRAND when the CPU has them,
+hashes them into the DRBG, and applies the same `CreditHealthCheck` used
+by `RandomMix`: a stuck-at CPU RNG (e.g. constant `0xFF` with `CF=1`)
+earns zero credit, logs `CPU RNG seed failed the credit health check;
+demoted to unseeded DRBG`, and demotes the tier to the unseeded DRBG
+until TPM2 / virtio-rng bytes are credited through `RandomMix`. The flag
+is keyed on the DRBG, not on the CPU tier, so the DRBG fallback taken
+when RDSEED/RDRAND exhaust their retries later still runs on a
+hardware-seeded state (a CPU RNG that fails while seeding logs
+`CPU RNG failed while seeding the DRBG` and leaves the pool unseeded). `RandomMix` applies a minimal health check, not an SP 800-90B
+estimator: a single byte, or a buffer whose most common byte value
+covers more than a quarter of it (a stuck-at source, or a virtio-rng
+that writes a few bytes but reports the full length), is mixed but earns
+no credit, with one WARN per boot. The boot log shows the transition as
+`core/random : pool seeded from hardware RNG` (TPM / virtio-rng path).
+TPM init pulls 64 bytes with up to three attempts; neither driver logs
+the credited bytes. `RandomCurrentTier()` is
+diagnostic only. Known limit (`// GAP:` in `random.h`): no
+jitter-entropy collector credits timing, and Multiboot2 has no entropy
+tag, so a pre-RDRAND box with no TPM and no virtio-rng stays unseeded
+and cannot seal secrets (see [Persistence](../security/Persistence.md)).
+The early stack canary (`security/stack_canary.cpp`) has the same
+limit: on such a CPU it carries only RDTSC entropy and cannot be
+re-rotated once live frames hold it.
 
 `util/random` is the **only** PRNG in the tree. Subsystems that want
 randomness pull from it; the security tree's nonce + salt generators
