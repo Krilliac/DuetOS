@@ -28,6 +28,7 @@
 #include "arch/x86_64/serial.h"
 #include "core/boot_safety_policy.h"
 #include "core/panic.h"
+#include "debug/probes.h"
 #include "fs/disk_path_policy.h"
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
@@ -360,7 +361,10 @@ bool RefreshFat32HandleEntry(const fat32::Volume* vol, ::duetos::core::Process::
     return true;
 }
 
-bool ResolveNtfsFileSize(const duetos::fs::ntfs::Volume& vol, u64 mft_ref, u64* out_size)
+// Live $DATA length of MFT record `mft_ref`, read from the record itself
+// (one MFT read). `expect_sequence` != 0: fail if the record now holds
+// another file (a different incarnation), like NtfsHandleRecordIsLive.
+bool ResolveNtfsFileSize(const duetos::fs::ntfs::Volume& vol, u64 mft_ref, u64* out_size, u16 expect_sequence = 0)
 {
     if (out_size == nullptr || vol.mft_record_size == 0 || vol.mft_record_size > duetos::fs::ntfs::kMaxMftRecordSize)
         return false;
@@ -368,6 +372,9 @@ bool ResolveNtfsFileSize(const duetos::fs::ntfs::Volume& vol, u64 mft_ref, u64* 
     if (rec.data() == nullptr)
         return false;
     if (!duetos::fs::ntfs::NtfsReadMftRecord(vol, mft_ref, rec.data()))
+        return false;
+    if (expect_sequence != 0 &&
+        static_cast<u16>(rec.data()[0x10] | (static_cast<u16>(rec.data()[0x11]) << 8)) != expect_sequence)
         return false;
     duetos::fs::ntfs::DataLocation data{};
     if (!duetos::fs::ntfs::NtfsResolveData(vol, rec.data(), &data) || !data.valid)
@@ -574,18 +581,42 @@ class HandleReservation final
     bool m_held;
 };
 
-// Per-handle byte size accessor — every backing knows it.
-u64 HandleSize(const ::duetos::core::Process::Win32FileHandle& h)
+// Per-handle byte size (seek-from-end, fstat), read from the live file
+// wherever the backend can say: another handle (or a Linux fd) may have
+// grown or shrunk the file since this handle cached its size. FAT32 re-reads
+// the directory record by identity, NTFS the MFT record (incarnation-
+// checked); the refreshed value is stored into `h` (a snapshot copy). If the
+// refresh fails (file gone) the cached value is returned and the I/O paths,
+// which re-check identity themselves, fail closed.
+u64 HandleSize(::duetos::core::Process::Win32FileHandle& h)
 {
     using ::duetos::core::Process;
     if (h.kind == Process::FsBackingKind::Ramfs && h.ramfs_node != nullptr)
         return duetos::fs::RamfsFileSize(h.ramfs_node);
     if (h.kind == Process::FsBackingKind::Fat32)
+    {
+        const fat32::Volume* vol = fat32::Fat32Volume(h.fat32_volume_idx);
+        if (vol != nullptr)
+            (void)RefreshFat32HandleEntry(vol, h);
         return h.fat32_entry.size_bytes;
+    }
     if (h.kind == Process::FsBackingKind::DuetFs)
+    {
+        // GAP: no node-id size query in the DuetFS C ABI (duetfs.h), so seek-
+        // from-end and fstat use this handle's cached size (refreshed by its
+        // own writes / truncates / reads past it); reads and writes never
+        // trust it (the backend clamps to the live node) — revisit when
+        // DuetFS grows a duetfs_node_size(dev, node_id) export.
         return h.duetfs_size_bytes;
+    }
     if (h.kind == Process::FsBackingKind::Ntfs)
+    {
+        const ntfs::Volume* vol = ntfs::NtfsVolumeByHandle(h.ntfs_block_handle);
+        u64 live = 0;
+        if (vol != nullptr && ResolveNtfsFileSize(*vol, h.ntfs_mft_ref, &live, h.ntfs_sequence))
+            h.ntfs_size_bytes = live;
         return h.ntfs_size_bytes;
+    }
     if (h.kind == Process::FsBackingKind::RamVol)
     {
         u64 sz = 0;
@@ -594,19 +625,32 @@ u64 HandleSize(const ::duetos::core::Process::Win32FileHandle& h)
     return 0;
 }
 
-// Apply an i64 seek delta without ever evaluating signed base + offset.
-// The negative magnitude formula is defined even for INT64_MIN.
-u64 ClampSeekPosition(u64 base, u64 size, i64 offset)
+// Largest Win32 file position: LARGE_INTEGER is signed, and SYS_FILE_SEEK
+// reports failure as a negative return.
+constexpr u64 kMaxWin32FilePosition = 0x7FFFFFFFFFFFFFFFULL;
+
+// SetFilePointerEx arithmetic: apply an i64 delta to `base` without ever
+// evaluating signed base + offset (the magnitude formula is defined even for
+// INT64_MIN). A position past EOF is legal (the next write zero-fills the
+// gap; a read there returns 0 bytes); a result below 0 (ERROR_NEGATIVE_SEEK)
+// or above kMaxWin32FilePosition fails and the cursor is left unchanged.
+bool ComputeSeekPosition(u64 base, i64 offset, u64* out)
 {
-    if (base > size)
-        base = size;
+    if (base > kMaxWin32FilePosition)
+        return false;
     if (offset >= 0)
     {
         const u64 delta = static_cast<u64>(offset);
-        return delta >= (size - base) ? size : base + delta;
+        if (delta > kMaxWin32FilePosition - base)
+            return false;
+        *out = base + delta;
+        return true;
     }
     const u64 magnitude = static_cast<u64>(-(offset + 1)) + 1;
-    return magnitude >= base ? 0 : base - magnitude;
+    if (magnitude > base)
+        return false;
+    *out = base - magnitude;
+    return true;
 }
 
 u64 DeliverRegularRead(HandleOperation& operation, ::duetos::core::Process::Win32FileHandle& handle,
@@ -959,10 +1003,10 @@ static u64 ReadForProcessImpl(::duetos::core::Process* proc, u64 handle, void* d
         return static_cast<u64>(got);
     }
 
-    const u64 size = HandleSize(h);
-    if (h.cursor >= size)
-        return 0; // EOF
-
+    // EOF is decided by each backend against the LIVE file, never against a
+    // size cached in the handle: another handle (or a Linux fd) may have
+    // appended since this one last looked. Every reader below returns 0 at
+    // or past the live end, and a cursor past EOF (a legal seek) reads 0.
     if (h.kind == Process::FsBackingKind::Ramfs)
     {
         // Synchronised copy-out protects dynamic /proc/* snapshots against
@@ -973,9 +1017,7 @@ static u64 ReadForProcessImpl(::duetos::core::Process* proc, u64 handle, void* d
 
     if (h.kind == Process::FsBackingKind::RamVol)
     {
-        const u64 remaining = size - h.cursor;
-        const u64 take = (len < remaining) ? len : remaining;
-        const duetos::i64 got = duetos::fs::RamVolRead(h.ramvol_path, h.cursor, dst, take);
+        const duetos::i64 got = duetos::fs::RamVolRead(h.ramvol_path, h.cursor, dst, len);
         if (got < 0)
             return u64(-1);
         return DeliverRegularRead(operation, h, dst, user_dst, static_cast<u64>(got));
@@ -984,16 +1026,18 @@ static u64 ReadForProcessImpl(::duetos::core::Process* proc, u64 handle, void* d
     if (h.kind == Process::FsBackingKind::DuetFs)
     {
         const auto dev = DuetFsDeviceFor(h.duetfs_block_handle);
-        const u64 remaining = size - h.cursor;
-        const u64 take = (len < remaining) ? len : remaining;
         usize got = 0;
         if (!DuetFsHandleNodeIsLive(h))
             return u64(-1); // node id reused by another file
         if (h.cursor > 0xFFFFFFFFull)
             return 0; // past any DuetFS EOF (u32 sizes); never narrow the cursor
-        const u32 st = duetfs_read_file(&dev, h.duetfs_node_id, static_cast<u32>(h.cursor), dst, take, &got);
+        const u32 st = duetfs_read_file(&dev, h.duetfs_node_id, static_cast<u32>(h.cursor), dst, len, &got);
         if (st != duetos::fs::duetfs::kStatusOk)
             return u64(-1);
+        // Bytes past the cached size prove the file grew elsewhere: keep the
+        // cached size (seek-from-end / fstat, see HandleSize) at least that.
+        if (h.cursor + got > h.duetfs_size_bytes)
+            h.duetfs_size_bytes = h.cursor + got;
         return DeliverRegularRead(operation, h, dst, user_dst, static_cast<u64>(got));
     }
 
@@ -1013,7 +1057,10 @@ static u64 ReadForProcessImpl(::duetos::core::Process* proc, u64 handle, void* d
         ntfs::DataLocation data{};
         if (!ntfs::NtfsResolveData(*vol, rec.data(), &data) || !data.valid)
             return u64(-1);
-        const u64 remaining = size - h.cursor;
+        h.ntfs_size_bytes = data.size_bytes; // live size from the record just read
+        if (h.cursor >= data.size_bytes)
+            return DeliverRegularRead(operation, h, dst, user_dst, 0);
+        const u64 remaining = data.size_bytes - h.cursor;
         const u64 take = (len < remaining) ? len : remaining;
         u64 got = 0;
         if (!ntfs::NtfsReadFile(*vol, rec.data(), data, h.cursor, dst, take, &got))
@@ -1058,7 +1105,8 @@ u64 ReadToUserAtForProcess(::duetos::core::Process* proc, u64 handle, void* user
 }
 
 // `position` non-null: positional write at *position (no further than the
-// current end of file); the handle cursor is neither used nor moved.
+// current end of file: no zero-filled holes); the handle cursor is neither
+// used nor moved.
 static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const void* src, u64 len, const u64* position)
 {
     using ::duetos::core::Process;
@@ -1072,17 +1120,18 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         return u64(-1); // handle not opened for write (S5)
     if (len == 0)
         return 0;
-    // Positional write starting past EOF (Windows WriteFile with an
-    // OVERLAPPED offset > file size): the file is extended and the gap reads
-    // as zeros. RamVol and DuetFS writes zero-fill a sparse gap themselves;
-    // NTFS and FAT32 are zero-extended to `*position` below, before the write.
-    bool extend_past_eof = false;
+    // Positional writes (`position != nullptr`, SYS_FILE_WRITE_AT) starting
+    // past the live EOF are refused so there are no zero-filled holes (owner
+    // decision 2026-12-13, pinned by test-positional-file-io-contract.py).
+    // Sequential cursor writes after SetFilePointerEx past EOF zero-extend
+    // safely inside each backend's write/extend path against its live size.
     if (position != nullptr)
     {
         // Pipes have no position.
         if (h.kind == Process::FsBackingKind::Pipe)
             return u64(-1);
-        extend_past_eof = *position > HandleSize(h);
+        if (*position > HandleSize(h))
+            return u64(-1);
         operation.KeepCursor();
         h.cursor = *position;
     }
@@ -1167,22 +1216,30 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
     if (h.kind == Process::FsBackingKind::Ntfs)
     {
         ntfs::Volume* vol = ntfs::NtfsVolumeByHandleMutable(h.ntfs_block_handle);
-        if (vol == nullptr || !ntfs::NtfsVolumeIsWritable(vol) || !NtfsHandleRecordIsLive(*vol, h))
+        // Live size + incarnation check from one MFT read.
+        u64 live_size = 0;
+        if (vol == nullptr || !ntfs::NtfsVolumeIsWritable(vol) ||
+            !ResolveNtfsFileSize(*vol, h.ntfs_mft_ref, &live_size, h.ntfs_sequence))
             return u64(-1);
-        if (extend_past_eof)
-        {
-            if (!ntfs::NtfsTruncateFile(*vol, h.ntfs_mft_ref, h.cursor))
-                return u64(-1);
-            PageCacheNoteBackingTruncate(HandleNtfsIdentity(h), nullptr, h.cursor);
-            h.ntfs_size_bytes = h.cursor;
-        }
+        if (position != nullptr && h.cursor > live_size)
+            return u64(-1); // positional writes never create a hole past live EOF
+        // Never pre-extend with NtfsTruncateFile(cursor): that sets the size
+        // from a value read before the call, so a grow through another handle
+        // in between would be cut back to the cursor. NtfsWriteFile extends
+        // and zero-fills a gap past the live EOF itself, under the driver lock.
         u64 wrote = 0;
         if (!ntfs::NtfsWriteFile(*vol, h.ntfs_mft_ref, h.cursor, src, len, &wrote))
             return u64(-1);
+        // Cached pages past the old end must read as zeros (bytes a mapping
+        // stored there never became file data). GAP: this note and the write
+        // above are separate steps, so a grow through another handle landing
+        // between them can be zeroed in the page cache (never on disk) —
+        // revisit when the page cache gains a grow-only size note.
+        if (h.cursor > live_size)
+            PageCacheNoteBackingTruncate(HandleNtfsIdentity(h), nullptr, h.cursor);
         PageCacheNoteBackingWrite(HandleNtfsIdentity(h), nullptr, h.cursor, src, wrote);
         h.cursor += wrote;
-        if (h.cursor > h.ntfs_size_bytes)
-            h.ntfs_size_bytes = h.cursor;
+        h.ntfs_size_bytes = (h.cursor > live_size) ? h.cursor : live_size;
         if (!operation.CommitMutable(h))
             return u64(-1);
         ::duetos::core::RecordFsWrite(proc, wrote);
@@ -1195,20 +1252,39 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
     if (!RefreshFat32HandleEntry(vol, h))
         return u64(-1); // the path names another file now: never write it
 
-    if (extend_past_eof && h.cursor > h.fat32_entry.size_bytes)
+    if (h.cursor > h.fat32_entry.size_bytes)
     {
-        // Zero-extend to the write position first (FAT32 writers never
-        // leave a hole). Identity-checked so a racing replace of the path
-        // is never extended through this handle.
+        if (position != nullptr)
+            return u64(-1); // positional writes never create a hole past live EOF
+        // Past EOF (cursor write after SetFilePointerEx past EOF): zero-extend to the write position first (FAT32 writers
+        // never leave a hole). Identity-checked so a racing replace of the
+        // path is never extended through this handle. The live size is
+        // re-read and the extend applied under ONE hold of the volume lock
+        // (every nested Fat32 call re-enters it): a size read earlier could
+        // be stale, and resizing to the cursor from it would cut back a grow
+        // another handle made in between.
+        // GAP: the zero-fill runs inside that one lock hold, so a plain write
+        // far past EOF keeps the volume locked for the whole fill (bounded by
+        // free space) — revisit if FAT32 gains a lazy / chunked extend.
         if (h.fat32_entry.slot_pos == 0)
             return u64(-1);
-        const BackingFileIdentity ext_id = BackingIdentityFat32(h.fat32_volume_idx, h.fat32_entry);
-        fat32::DirEntry extended{};
-        if (fat32::Fat32TruncateAtSlot(vol, h.fat32_entry.slot_pos, h.fat32_entry.slot_gen, h.cursor) < 0 ||
-            !fat32::Fat32EntryAtSlot(vol, h.fat32_entry.slot_pos, h.fat32_entry.slot_gen, &extended))
+        constexpr u64 kExtendLockTicks = 1000; // 10 s at 100 Hz, as apps/trash.cpp
+        if (!fat32::Fat32BeginBestEffortForVolume(vol, kExtendLockTicks))
             return u64(-1);
-        PageCacheNoteBackingTruncate(ext_id, h.fat32_path, h.cursor);
-        CopyDirEntry(h.fat32_entry, extended);
+        fat32::DirEntry live{};
+        bool extend_ok = fat32::Fat32EntryAtSlot(vol, h.fat32_entry.slot_pos, h.fat32_entry.slot_gen, &live);
+        const bool grew = extend_ok && h.cursor > live.size_bytes;
+        if (grew)
+            extend_ok =
+                fat32::Fat32TruncateAtSlot(vol, h.fat32_entry.slot_pos, h.fat32_entry.slot_gen, h.cursor) >= 0 &&
+                fat32::Fat32EntryAtSlot(vol, h.fat32_entry.slot_pos, h.fat32_entry.slot_gen, &live);
+        fat32::Fat32EndBestEffortForVolume(vol);
+        if (!extend_ok)
+            return u64(-1);
+        if (grew)
+            PageCacheNoteBackingTruncate(BackingIdentityFat32(h.fat32_volume_idx, h.fat32_entry), h.fat32_path,
+                                         h.cursor);
+        CopyDirEntry(h.fat32_entry, live);
     }
 
     const u64 size = h.fat32_entry.size_bytes;
@@ -1356,6 +1432,39 @@ u64 TruncateForProcess(::duetos::core::Process* proc, u64 handle, i64 new_size)
             return u64(-1);
         PageCacheNoteBackingTruncate(HandleNtfsIdentity(h), nullptr, target_size);
         h.ntfs_size_bytes = target_size;
+        if (!operation.CommitMutable(h))
+            return u64(-1);
+        return 0;
+    }
+
+    if (h.kind == Process::FsBackingKind::RamVol)
+    {
+        if (IsKernelPrivateRamVolPath(h.ramvol_path))
+            return u64(-1);
+        const u64 target_size = (new_size < 0) ? h.cursor : static_cast<u64>(new_size);
+        // Shrinks free frames, grows zero-fill against the quota; a sealed
+        // file refuses. Noted by the node the truncate reached, as writes are.
+        duetos::u64 ram_node = 0;
+        if (!duetos::fs::RamVolTruncate(h.ramvol_path, target_size, &ram_node))
+            return u64(-1);
+        PageCacheNoteBackingTruncate(BackingIdentityOf(Process::kLinuxFdBackingRamVol, 0, ram_node, 0), h.ramvol_path,
+                                     target_size);
+        return 0;
+    }
+
+    if (h.kind == Process::FsBackingKind::DuetFs)
+    {
+        if (!DuetFsHandleNodeIsLive(h))
+            return u64(-1); // node id reused by another file: never resize it
+        const u64 target_size = (new_size < 0) ? h.cursor : static_cast<u64>(new_size);
+        // DuetFS sizes end at kMaxFileBytes (u32): never narrow a larger one.
+        if (target_size > duetos::fs::duetfs::kMaxFileBytes)
+            return u64(-1);
+        const auto dev = DuetFsDeviceFor(h.duetfs_block_handle);
+        if (duetfs_truncate(&dev, h.duetfs_node_id, static_cast<u32>(target_size)) != duetos::fs::duetfs::kStatusOk)
+            return u64(-1);
+        PageCacheNoteBackingTruncate(HandleDuetFsIdentity(h), nullptr, target_size);
+        h.duetfs_size_bytes = target_size;
         if (!operation.CommitMutable(h))
             return u64(-1);
         return 0;
@@ -1535,17 +1644,37 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
         HandleReservation reservation(proc);
         if (!reservation.IsValid())
             return u64(-1);
+        // SYS_FILE_CREATE is create-new (kernel32 CreateFile unlinks first
+        // for CREATE_ALWAYS), like the NTFS and DuetFS arms above. RamVolCreate
+        // itself succeeds on an existing file, so refuse any existing name
+        // here: never write init bytes into, or roll back (unlink), a file
+        // this call did not create.
+        // GAP: check-then-create — a file created under the same name by
+        // another task between this check and RamVolCreate is adopted as
+        // ours (the node-id check below still never unlinks a different
+        // node) — revisit when RamVol grows an exclusive create (shared with
+        // Linux O_CREAT|O_EXCL).
+        if (duetos::fs::RamVolStat(rv_abs, nullptr, nullptr, nullptr))
+            return u64(-1);
         if (!duetos::fs::RamVolCreate(rv_abs))
+            return u64(-1);
+        const duetos::u64 created_node = duetos::fs::RamVolNodeIdOf(rv_abs);
+        // Roll back only the node this call created, never whatever holds
+        // the name by now.
+        auto rollback_create = [&]()
+        {
+            if (created_node != 0 && duetos::fs::RamVolNodeIdOf(rv_abs) == created_node)
+                (void)duetos::fs::RamVolUnlink(rv_abs);
+        };
+        if (created_node == 0)
             return u64(-1);
         if (init_len > 0 && init_bytes != nullptr)
         {
-            // RamVolCreate keeps an existing file, which may be mmapped:
-            // note the write by the node it reached.
             duetos::u64 ram_node = 0;
             const i64 wrote = duetos::fs::RamVolWrite(rv_abs, 0, init_bytes, init_len, &ram_node);
-            if (wrote < 0 || static_cast<u64>(wrote) != init_len)
+            if (wrote < 0 || static_cast<u64>(wrote) != init_len || ram_node != created_node)
             {
-                (void)duetos::fs::RamVolUnlink(rv_abs);
+                rollback_create();
                 return u64(-1);
             }
             PageCacheNoteBackingWrite(BackingIdentityOf(Process::kLinuxFdBackingRamVol, 0, ram_node, 0), rv_abs, 0,
@@ -1564,7 +1693,7 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
         const u64 handle = reservation.Publish(rh);
         if (handle == u64(-1))
         {
-            (void)duetos::fs::RamVolUnlink(rv_abs);
+            rollback_create();
             return u64(-1);
         }
         if (init_len > 0)
@@ -1702,7 +1831,10 @@ u64 SeekForProcess(::duetos::core::Process* proc, u64 handle, i64 offset, u32 wh
     if (!operation.IsValid())
         return u64(-1);
     Process::Win32FileHandle h = operation.Snapshot();
-    const u64 size = HandleSize(h);
+    // A pipe is a non-seeking device: its I/O ignores the cursor. Report
+    // position 0 and leave the handle alone, as before the past-EOF change.
+    if (h.kind == Process::FsBackingKind::Pipe)
+        return 0;
     u64 base = 0;
     switch (whence)
     {
@@ -1713,12 +1845,15 @@ u64 SeekForProcess(::duetos::core::Process* proc, u64 handle, i64 offset, u32 wh
         base = h.cursor;
         break;
     case 2:
-        base = size;
+        base = HandleSize(h); // live size, not this handle's cached one
         break;
     default:
         return u64(-1);
     }
-    h.cursor = ClampSeekPosition(base, size, offset);
+    u64 target = 0;
+    if (!ComputeSeekPosition(base, offset, &target))
+        return u64(-1); // negative / overflowing result: cursor unchanged
+    h.cursor = target;
     if (!operation.CommitMutable(h))
         return u64(-1);
     return h.cursor;
@@ -1732,7 +1867,7 @@ u64 FstatForProcess(::duetos::core::Process* proc, u64 handle, u64* out_size)
     HandleOperation operation(proc, handle);
     if (!operation.IsValid())
         return u64(-1);
-    const Process::Win32FileHandle& h = operation.Snapshot();
+    Process::Win32FileHandle h = operation.Snapshot(); // HandleSize refreshes a copy
     *out_size = HandleSize(h);
     return 0;
 }
@@ -1879,10 +2014,14 @@ u64 DuplicateForChild(::duetos::core::Process* parent, u64 parent_handle, ::duet
         return 0;
     }
 
-    // Inheritance duplicates the backing but not the open-file cursor in this
-    // v0 ABI. Named-pipe registry ownership stays exclusively with the
-    // original server handle; the child owns only one ordinary pipe end.
-    candidate.cursor = 0;
+    // The child starts at the parent's file position (Windows: an inherited
+    // handle names the same file object, so a child writing to a log the
+    // parent already wrote to appends instead of overwriting from 0).
+    // GAP: the position is copied, not shared — later moves by either side
+    // are private (Windows shares one FILE_OBJECT offset) — revisit with a
+    // kernel-owned, refcounted open-file object behind Win32FileHandle.
+    // Named-pipe registry ownership stays exclusively with the original
+    // server handle; the child owns only one ordinary pipe end.
     candidate.named_pipe_registry_slot = -1;
     candidate.named_pipe_registry_gen = 0;
 
@@ -2451,6 +2590,109 @@ u64 ReadlinkForProcess(::duetos::core::Process* proc, const char* path, char* ds
     return static_cast<u64>(copied);
 }
 
+namespace
+{
+
+// FAT32 handle semantics on the existing file `path` (`vol_path` on `vol`),
+// through four handles opened at the same size:
+//  - B24: after B appends, C's seek-from-end and A's fstat see the live size,
+//    and A, parked at the old EOF, reads the appended bytes;
+//  - B2: a positional write by D inside the live file but past D's cached
+//    size never shrinks the file;
+//  - B25: a seek past EOF then a plain write lands at the cursor, and the gap
+//    reads as zeros.
+// Every check runs and reports on its own; returns the number that failed.
+// Restores the file to its starting size.
+u32 Fat32HandleSemanticsFailures(::duetos::core::Process& p, const char* path, const fat32::Volume* vol,
+                                 const char* vol_path)
+{
+    using arch::SerialWrite;
+    u32 failures = 0;
+    auto check = [&](bool ok, const char* what, u64 code)
+    {
+        if (ok)
+            return;
+        ++failures;
+        SerialWrite("[fs/route-selftest] FAIL (fat32 ");
+        SerialWrite(what);
+        SerialWrite(")\n");
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0x4F00u | code);
+    };
+    auto live_size = [&]() -> u64
+    {
+        fat32::DirEntry e{};
+        return fat32::Fat32LookupPath(vol, vol_path, &e) ? e.size_bytes : ~0ULL;
+    };
+
+    const u64 base = live_size();
+    const u64 a = OpenForProcess(&p, path, Win32FileAccessLegacy());
+    const u64 b = OpenForProcess(&p, path, Win32FileAccessLegacy());
+    const u64 c = OpenForProcess(&p, path, Win32FileAccessLegacy());
+    const u64 d = OpenForProcess(&p, path, Win32FileAccessLegacy());
+    const bool opened = base != ~0ULL && a != u64(-1) && b != u64(-1) && c != u64(-1) && d != u64(-1);
+    check(opened, "semantics open", 1);
+
+    if (opened)
+    {
+        // B24: one append through B; A, C and D still cache `base`.
+        constexpr char kTail[] = "+tail";
+        constexpr u64 kTailLen = sizeof(kTail) - 1;
+        const bool a_parked = SeekForProcess(&p, a, 0, 2) == base;
+        const bool appended =
+            SeekForProcess(&p, b, 0, 2) == base && WriteForProcess(&p, b, kTail, kTailLen) == kTailLen;
+        check(appended && SeekForProcess(&p, c, -static_cast<i64>(kTailLen), 2) == base,
+              "seek-from-end uses the live size", 2);
+        u64 a_size = 0;
+        check(appended && FstatForProcess(&p, a, &a_size) == 0 && a_size == base + kTailLen,
+              "fstat returns the live size", 3);
+        char tail[8] = {};
+        check(a_parked && appended && ReadForProcess(&p, a, tail, sizeof(tail)) == kTailLen && tail[0] == '+' &&
+                  tail[4] == 'l',
+              "reader at EOF sees another handle's append", 4);
+
+        // B2: D writes at base+2 (inside the live file, past D's cached size).
+        // Verified straight from the volume, independent of the handle code.
+        char mid[4] = {};
+        fat32::DirEntry e{};
+        check(appended && WriteAtForProcess(&p, d, "!", 1, base + 2) == 1 &&
+                  fat32::Fat32LookupPath(vol, vol_path, &e) && e.size_bytes == base + kTailLen &&
+                  fat32::Fat32ReadAt(vol, &e, base + 2, mid, 3) == 3 && mid[0] == '!' && mid[2] == 'l',
+              "positional write past a stale size shrank the file", 5);
+
+        // Positional write starting past live EOF is refused (no holes).
+        check(appended && WriteAtForProcess(&p, d, "X", 1, base + kTailLen + 4) == u64(-1) &&
+                  live_size() == base + kTailLen,
+              "positional write past live EOF refused", 8);
+
+        // B25: B seeks kGap bytes past the live EOF and writes one byte.
+        constexpr u64 kGap = 7;
+        const u64 old_end = base + kTailLen;
+        char gap[kGap + 1];
+        for (u64 i = 0; i < sizeof(gap); ++i)
+            gap[i] = 'q';
+        bool gap_zero = true;
+        const bool landed = SeekForProcess(&p, b, static_cast<i64>(old_end + kGap), 0) == old_end + kGap &&
+                            WriteForProcess(&p, b, "Z", 1) == 1 && live_size() == old_end + kGap + 1 &&
+                            SeekForProcess(&p, c, static_cast<i64>(old_end), 0) == old_end &&
+                            ReadForProcess(&p, c, gap, sizeof(gap)) == sizeof(gap) && gap[kGap] == 'Z';
+        for (u64 i = 0; i < kGap; ++i)
+            gap_zero = gap_zero && gap[i] == 0;
+        check(landed && gap_zero, "seek past EOF then write", 6);
+    }
+
+    const u64 handles[] = {a, b, c, d};
+    for (const u64 h : handles)
+    {
+        if (h != u64(-1))
+            CloseForProcess(&p, h);
+    }
+    if (base != ~0ULL)
+        check(fat32::Fat32TruncateAtPath(vol, vol_path, base) == static_cast<i64>(base), "restore size", 7);
+    return failures;
+}
+
+} // namespace
+
 // ---------------------------------------------------------------
 // SelfTest: open /disk/0/HELLO.TXT through the routing facade,
 // verify the bytes match what the FAT32 image builder seeded.
@@ -2471,31 +2713,25 @@ void SelfTest()
     constexpr i64 kI64Min = (-9223372036854775807LL - 1);
     constexpr i64 kI64Max = 9223372036854775807LL;
     constexpr u64 kU64Max = ~0ULL;
-    if (ClampSeekPosition(0, 100, kI64Min) != 0 || ClampSeekPosition(50, 100, kI64Min) != 0 ||
-        ClampSeekPosition(50, 100, kI64Max) != 100 || ClampSeekPosition(kU64Max, kU64Max, -1) != kU64Max - 1 ||
-        ClampSeekPosition(kU64Max, kU64Max, kI64Min) != 0x7FFFFFFFFFFFFFFFULL ||
-        ClampSeekPosition(0, kU64Max, kI64Max) != static_cast<u64>(kI64Max))
+    // SetFilePointerEx arithmetic: past EOF is legal, below 0 or past
+    // INT64_MAX fails; no extreme input may wrap.
     {
-        ::duetos::core::Panic("fs/route", "Seek clamp extreme-value regression");
+        const u64 kPosMax = static_cast<u64>(kI64Max);
+        u64 pos = 0;
+        const bool ok = ComputeSeekPosition(10, 90, &pos) && pos == 100 && ComputeSeekPosition(100, -100, &pos) &&
+                        pos == 0 && ComputeSeekPosition(0, kI64Max, &pos) && pos == kPosMax &&
+                        ComputeSeekPosition(kPosMax, -kI64Max, &pos) && pos == 0 &&
+                        !ComputeSeekPosition(0, kI64Min, &pos) && !ComputeSeekPosition(50, kI64Min, &pos) &&
+                        !ComputeSeekPosition(100, -101, &pos) && !ComputeSeekPosition(50, kI64Max, &pos) &&
+                        !ComputeSeekPosition(kPosMax, kI64Min, &pos) && !ComputeSeekPosition(kU64Max, -1, &pos) &&
+                        !ComputeSeekPosition(kU64Max, kI64Min, &pos);
+        if (!ok)
+            ::duetos::core::Panic("fs/route", "Seek arithmetic extreme-value regression");
     }
 
     if (fat32::Fat32VolumeCount() == 0)
     {
         SerialWrite("[fs/route-selftest] SKIP (no fat32 volumes registered)\n");
-        return;
-    }
-
-    // Under a hypervisor, the routing self-test's open / read /
-    // seek / write / close cycles each round-trip through the
-    // emulated NVMe / AHCI front-end and dominate the boot smoke
-    // wall clock. The ownership self-test already covers FAT32
-    // read/write on a RAM-backed format fixture; the full physical-
-    // disk route remains a bare-metal-only diagnostic.
-    if (::duetos::arch::IsEmulator() || ::duetos::core::BootNoDiskWrite())
-    {
-        SerialWrite(::duetos::core::BootNoDiskWrite()
-                        ? "[fs/route-selftest] no-disk-write=1 active — skipping read/write phases (probe only)\n"
-                        : "[fs/route-selftest] emulator detected — skipping read/write phases (probe only)\n");
         return;
     }
 
@@ -2511,6 +2747,32 @@ void SelfTest()
         s_test_proc.win32_handles[i].ramfs_node = nullptr;
         s_test_proc.win32_handles[i].fat32_volume_idx = 0;
         s_test_proc.win32_handles[i].cursor = 0;
+    }
+
+    // Multi-handle EOF semantics (B2 / B24 / B25) on HELLO.TXT. Unlike the
+    // phases below this runs under emulation too: it is a dozen small
+    // transfers, and the only route-level coverage of the FAT32 extend path
+    // and live-size refresh a QEMU boot gets. It restores the file's size.
+    if (!::duetos::core::BootNoDiskWrite())
+    {
+        if (Fat32HandleSemanticsFailures(s_test_proc, "/disk/0/HELLO.TXT", fat32::Fat32Volume(0), "/HELLO.TXT") != 0)
+            return; // each failed check printed its own FAIL line + fired a probe
+        SerialWrite("[fs/route-selftest] fat32 handle semantics PASS (live size, positional write past a stale "
+                    "size, seek past EOF + zero gap)\n");
+    }
+
+    // Under a hypervisor, the routing self-test's open / read /
+    // seek / write / close cycles each round-trip through the
+    // emulated NVMe / AHCI front-end and dominate the boot smoke
+    // wall clock. The ownership self-test already covers FAT32
+    // read/write on a RAM-backed format fixture; the full physical-
+    // disk route remains a bare-metal-only diagnostic.
+    if (::duetos::arch::IsEmulator() || ::duetos::core::BootNoDiskWrite())
+    {
+        SerialWrite(::duetos::core::BootNoDiskWrite()
+                        ? "[fs/route-selftest] no-disk-write=1 active — skipping read/write phases (probe only)\n"
+                        : "[fs/route-selftest] emulator detected — skipping read/write phases (probe only)\n");
+        return;
     }
 
     const u64 handle = OpenForProcess(&s_test_proc, "/disk/0/HELLO.TXT", Win32FileAccessLegacy());
@@ -2734,6 +2996,157 @@ void SelfTest()
                 "on /disk/0/HELLO.TXT and /disk/0/RTNEW.TXT)\n");
 }
 
+namespace
+{
+
+// Handle semantics on the RamVol file `path` (holding `body`, `body_len`
+// bytes): create-new over an existing name (B22), live size across handles
+// (B24), seeks past EOF / below 0 (B25), SetEndOfFile (B26) and the inherited
+// file position (B27). Every check runs and reports on its own; returns the
+// number that failed. Leaves the file truncated to 10 bytes.
+u32 RamVolFdHandleSemanticsFailures(::duetos::core::Process& p, const char* path, const char* body, u64 body_len)
+{
+    using arch::SerialWrite;
+    using ::duetos::core::Process;
+    u32 failures = 0;
+    auto check = [&](bool ok, const char* what, u64 code)
+    {
+        if (ok)
+            return;
+        ++failures;
+        SerialWrite("[fs/route-ramvol-selftest] FAIL (");
+        SerialWrite(what);
+        SerialWrite(")\n");
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0x4E00u | code);
+    };
+
+    // B22: SYS_FILE_CREATE is create-new; the existing file stays intact.
+    const u64 dup = CreateForProcess(&p, path, "X", 1);
+    if (dup != u64(-1))
+        CloseForProcess(&p, dup);
+    u64 sz = 0;
+    char first = 0;
+    check(dup == u64(-1) && duetos::fs::RamVolStat(path, &sz, nullptr, nullptr) && sz == body_len &&
+              duetos::fs::RamVolRead(path, 0, &first, 1) == 1 && first == body[0],
+          "create-new over an existing file", 1);
+
+    const u64 r = OpenForProcess(&p, path, Win32FileAccessLegacy());
+    const u64 w = OpenForProcess(&p, path, Win32FileAccessLegacy());
+    if (r == u64(-1) || w == u64(-1))
+    {
+        check(false, "semantics open", 2);
+        if (r != u64(-1))
+            CloseForProcess(&p, r);
+        if (w != u64(-1))
+            CloseForProcess(&p, w);
+        return failures;
+    }
+
+    // B24: a reader parked at EOF sees bytes appended through another handle.
+    const bool r_at_end = SeekForProcess(&p, r, 0, 2) == body_len;
+    const bool appended = SeekForProcess(&p, w, 0, 2) == body_len && WriteForProcess(&p, w, "+tail", 5) == 5;
+    char tail[8] = {};
+    check(r_at_end && appended && ReadForProcess(&p, r, tail, sizeof(tail)) == 5 && tail[0] == '+' && tail[4] == 'l',
+          "reader sees another handle's append", 3);
+
+    // B25: a seek past EOF lands there; the next write zero-fills the gap.
+    // Positional write starting past live EOF is still refused (no holes).
+    const u64 grown = body_len + 5;
+    check(WriteAtForProcess(&p, w, "X", 1, grown + 4) == u64(-1) &&
+              duetos::fs::RamVolStat(path, &sz, nullptr, nullptr) && sz == grown,
+          "positional write past live EOF refused", 8);
+    char gap = 'q';
+    u64 now = 0;
+    check(SeekForProcess(&p, w, static_cast<i64>(grown + 20), 0) == grown + 20 && WriteForProcess(&p, w, "Z", 1) == 1 &&
+              FstatForProcess(&p, w, &now) == 0 && now == grown + 21 &&
+              duetos::fs::RamVolRead(path, grown + 3, &gap, 1) == 1 && gap == 0,
+          "seek past EOF then write", 4);
+    // ...and a seek below 0 fails, leaving the cursor where it was.
+    check(SeekForProcess(&p, w, 0, 0) == 0 && SeekForProcess(&p, w, 7, 0) == 7 &&
+              SeekForProcess(&p, w, -8, 1) == u64(-1) && SeekForProcess(&p, w, 0, 1) == 7,
+          "negative seek fails, cursor kept", 5);
+
+    // B26: SetEndOfFile (new_size -1 = the cursor) resizes a RamVol file.
+    check(SeekForProcess(&p, w, 10, 0) == 10 && TruncateForProcess(&p, w, -1) == 0 &&
+              duetos::fs::RamVolStat(path, &sz, nullptr, nullptr) && sz == 10,
+          "SetEndOfFile on RamVol", 6);
+
+    // B27: an inherited handle starts at the parent's file position.
+    static Process child = {};
+    child.pid = 0xFEEDFU;
+    child.root = RamfsTrustedRoot();
+    for (u32 i = 0; i < Process::kWin32HandleCap; ++i)
+    {
+        child.win32_handles[i].kind = Process::FsBackingKind::None;
+        child.win32_handles[i].ramfs_node = nullptr;
+        child.win32_handles[i].fat32_volume_idx = 0;
+        child.win32_handles[i].cursor = 0;
+    }
+    const bool parent_at_4 = SeekForProcess(&p, r, 4, 0) == 4;
+    const u64 inherited = DuplicateForChild(&p, r, &child);
+    check(parent_at_4 && inherited != 0 && SeekForProcess(&child, inherited, 0, 1) == 4,
+          "inherited handle keeps the file position", 7);
+    if (inherited != 0)
+        CloseForProcess(&child, inherited);
+
+    CloseForProcess(&p, r);
+    CloseForProcess(&p, w);
+    return failures;
+}
+
+// B26 on DuetFS: SetEndOfFile through a /duetfs handle shrinks the file to the
+// cursor and grows it with a zero-filled tail, and fstat follows. Prints its
+// own PASS / SKIP / FAIL lines and removes its file.
+void DuetFsSetEndOfFileSelfTest(::duetos::core::Process& p)
+{
+    using arch::SerialWrite;
+    if (VfsMountFind("/duetfs") == nullptr)
+    {
+        SerialWrite("[fs/route-duetfs-selftest] SKIP (/duetfs not mounted)\n");
+        return;
+    }
+    u32 failures = 0;
+    auto check = [&](bool ok, const char* what, u64 code)
+    {
+        if (ok)
+            return;
+        ++failures;
+        SerialWrite("[fs/route-duetfs-selftest] FAIL (");
+        SerialWrite(what);
+        SerialWrite(")\n");
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0x4D00u | code);
+    };
+
+    constexpr const char* kPath = "/duetfs/RTSIZE.BIN";
+    constexpr char kSeed[] = "duetfs-seed";
+    const u64 h = CreateForProcess(&p, kPath, kSeed, sizeof(kSeed) - 1);
+    check(h != u64(-1), "create", 1);
+    if (h != u64(-1))
+    {
+        u64 sz = 0;
+        u64 fsz = 0;
+        bool is_dir = true;
+        check(SeekForProcess(&p, h, 4, 0) == 4 && TruncateForProcess(&p, h, -1) == 0 &&
+                  StatPathForProcess(&p, kPath, &sz, &is_dir) && !is_dir && sz == 4 &&
+                  FstatForProcess(&p, h, &fsz) == 0 && fsz == 4,
+              "SetEndOfFile shrinks to the cursor", 2);
+        char buf[16];
+        for (u64 i = 0; i < sizeof(buf); ++i)
+            buf[i] = 'q';
+        check(TruncateForProcess(&p, h, 12) == 0 && StatPathForProcess(&p, kPath, &sz, nullptr) && sz == 12 &&
+                  FstatForProcess(&p, h, &fsz) == 0 && fsz == 12 && SeekForProcess(&p, h, 0, 0) == 0 &&
+                  ReadForProcess(&p, h, buf, sizeof(buf)) == 12 && buf[0] == 'd' && buf[3] == 't' && buf[4] == 0 &&
+                  buf[11] == 0,
+              "SetEndOfFile grows with a zero tail", 3);
+        CloseForProcess(&p, h);
+        check(UnlinkForProcess(&p, kPath), "cleanup unlink", 4);
+    }
+    if (failures == 0)
+        SerialWrite("[fs/route-duetfs-selftest] PASS (SetEndOfFile shrink to cursor + zero-filled grow)\n");
+}
+
+} // namespace
+
 void RamVolFdSelfTest()
 {
     using arch::SerialWrite;
@@ -2762,6 +3175,9 @@ void RamVolFdSelfTest()
         p.win32_handles[i].fat32_volume_idx = 0;
         p.win32_handles[i].cursor = 0;
     }
+
+    // Shares this test process (one static ~73 KB Process instead of two).
+    DuetFsSetEndOfFileSelfTest(p);
 
     const char msg[] = "ramvol-fd-roundtrip";
     const u64 mlen = sizeof(msg) - 1;
@@ -2832,8 +3248,15 @@ void RamVolFdSelfTest()
     }
     CloseForProcess(&p, h);
 
+    if (RamVolFdHandleSemanticsFailures(p, "/run/fdtest", msg, mlen) != 0)
+    {
+        (void)duetos::fs::RamVolUnlink("/run/fdtest");
+        return;
+    }
+
     (void)duetos::fs::RamVolUnlink("/run/fdtest");
-    SerialWrite("[fs/route-ramvol-selftest] PASS\n");
+    SerialWrite("[fs/route-ramvol-selftest] PASS (incl. create-new, live size, seek past EOF, SetEndOfFile, "
+                "inherited position)\n");
 }
 
 void NtfsFdSelfTest()
@@ -2928,6 +3351,52 @@ void NtfsFdSelfTest()
     {
         CloseForProcess(&p, wh);
         return fail("rw-readback");
+    }
+
+    // Three handles on one file, B and C opened at size 13, then A appends.
+    // B24: B reads what A appended. B2: a positional write by C past C's
+    // old idea of EOF (but inside the live file) never shrinks the file A
+    // grew. Both checks run and report before the panic.
+    const u64 bh = OpenForProcess(&p, "/mnt/ntfs-rw-selftest/rdir/a.txt", Win32FileAccessLegacy());
+    const u64 chh = OpenForProcess(&p, "/mnt/ntfs-rw-selftest/rdir/a.txt", Win32FileAccessLegacy());
+    if (bh == u64(-1) || chh == u64(-1))
+    {
+        CloseForProcess(&p, wh);
+        return fail("rw-second-open");
+    }
+    static constexpr char kGrow[] = "-grown-by-wh"; // file becomes 25 bytes
+    const u64 kGrowLen = sizeof(kGrow) - 1;
+    const bool grew = SeekForProcess(&p, bh, static_cast<i64>(kSeedLen), 0) == kSeedLen &&
+                      SeekForProcess(&p, wh, 0, 2) == kSeedLen && WriteForProcess(&p, wh, kGrow, kGrowLen) == kGrowLen;
+    char grown_buf[16]{};
+    const bool b_read_append = grew && ReadForProcess(&p, bh, grown_buf, sizeof(grown_buf)) == kGrowLen &&
+                               grown_buf[0] == '-' && grown_buf[kGrowLen - 1] == 'h';
+    if (!b_read_append)
+        SerialWrite("[fs/route-ntfs-selftest] FAIL (rw-reader-sees-append)\n");
+    char tail_buf[8]{};
+    const bool c_write_kept_size =
+        grew && WriteAtForProcess(&p, chh, "!", 1, kSeedLen + 7) == 1 &&
+        StatPathForProcess(&p, "/mnt/ntfs-rw-selftest/rdir/a.txt", &sz, nullptr) && sz == kSeedLen + kGrowLen &&
+        SeekForProcess(&p, wh, static_cast<i64>(kSeedLen + 7), 0) == kSeedLen + 7 &&
+        ReadForProcess(&p, wh, tail_buf, sizeof(tail_buf)) == 5 && tail_buf[0] == '!' && tail_buf[4] == 'h';
+    if (!c_write_kept_size)
+        SerialWrite("[fs/route-ntfs-selftest] FAIL (rw-positional-write-shrank-file)\n");
+    const bool c_past_eof_refused = grew && WriteAtForProcess(&p, chh, "X", 1, kSeedLen + kGrowLen + 4) == u64(-1) &&
+                                    StatPathForProcess(&p, "/mnt/ntfs-rw-selftest/rdir/a.txt", &sz, nullptr) &&
+                                    sz == kSeedLen + kGrowLen;
+    if (!c_past_eof_refused)
+        SerialWrite("[fs/route-ntfs-selftest] FAIL (rw-positional-write-past-eof-accepted)\n");
+    CloseForProcess(&p, bh);
+    CloseForProcess(&p, chh);
+    if (!b_read_append || !c_write_kept_size || !c_past_eof_refused)
+    {
+        CloseForProcess(&p, wh);
+        return fail("rw-multi-handle");
+    }
+    if (TruncateForProcess(&p, wh, static_cast<i64>(kSeedLen)) != 0)
+    {
+        CloseForProcess(&p, wh);
+        return fail("rw-restore-truncate");
     }
     CloseForProcess(&p, wh);
 

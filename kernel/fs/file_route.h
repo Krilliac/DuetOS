@@ -133,9 +133,9 @@ u64 ReadToUserAtForProcess(::duetos::core::Process* proc, u64 handle, void* user
 u64 WriteForProcess(::duetos::core::Process* proc, u64 handle, const void* src, u64 len);
 
 /// Positional WriteForProcess (SYS_FILE_WRITE_AT): writes at `position`
-/// (which may equal, but not exceed, the current file size: no holes) and
-/// never moves the cursor; may still grow the file past its end. Pipes and a
-/// position past EOF fail (u64(-1)). NO capability check, like
+/// (which may equal, but not exceed, the current live file size: no holes)
+/// and never moves the cursor; may still grow the file past its end. Pipes
+/// and a position past live EOF fail (u64(-1)). NO capability check, like
 /// WriteForProcess.
 u64 WriteAtForProcess(::duetos::core::Process* proc, u64 handle, const void* src, u64 len, u64 position);
 
@@ -143,6 +143,8 @@ u64 WriteAtForProcess(::duetos::core::Process* proc, u64 handle, const void* src
 /// initial content (`init_bytes` may be nullptr iff init_len==0).
 /// On success allocates a handle slot pointing at the freshly-
 /// created file and returns its id; on failure returns u64(-1).
+/// Create-new: an existing name fails and is left untouched (kernel32
+/// CreateFile unlinks first for CREATE_ALWAYS / TRUNCATE_EXISTING).
 /// Ramfs paths always fail (read-only). Fat32 paths route through
 /// `Fat32CreateAtPath` then `Fat32LookupPath` to obtain the new
 /// `DirEntry` snapshot. Performs NO capability check.
@@ -150,9 +152,10 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
 
 /// Move the cursor. `whence`: 0 = SET (offset is absolute),
 /// 1 = CUR (offset is signed delta from current), 2 = END
-/// (offset is signed delta from end-of-file). Result is clamped
-/// to [0, file_size]. Returns the new cursor value or u64(-1)
-/// on bad handle / bad whence.
+/// (offset is signed delta from the live end-of-file). A result
+/// past EOF is legal (SetFilePointerEx); a result below 0 or above
+/// INT64_MAX fails and leaves the cursor unchanged. Returns the new
+/// cursor value or u64(-1) on bad handle / bad whence / bad result.
 u64 SeekForProcess(::duetos::core::Process* proc, u64 handle, i64 offset, u32 whence);
 
 /// Write the current file size of the handle's backing object

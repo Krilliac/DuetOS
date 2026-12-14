@@ -7574,10 +7574,11 @@ doc helps future readers audit the trail.
     attribute list pointer; v0 ignores it. Same precedent as
     `lpDesktop / lpReserved` — recorded in user space, not
     consulted by the kernel.
-  - Cursor-share inheritance. Child gets a fresh `cursor = 0`
-    on each duplicated handle. Real Windows shares the open
-    file description's cursor — that's a separate slice
-    once a workload exercises shared offsets across processes.
+  - Cursor-share inheritance. Each duplicated handle starts at
+    the parent's cursor (copied by `DuplicateForChild`, 2026-12-13,
+    w3u-bb), but the position is not shared afterwards. Real Windows
+    shares one file-object offset; that needs a kernel-owned,
+    refcounted open-file object behind `Win32FileHandle`.
   - Job-object propagation, environment-block parsing,
     duplicate-handle ACL gating. All ride later.
 - **Revisit when:** a workload depends on shared cursors,
@@ -16913,3 +16914,6 @@ A boot with no TPMBASE.DAT gives StoreMissing when the baseline NV counter `nv::
 
 ### The sealed auth store draws no key material from an unseeded pool, and draws before any TPM mutation (2026-12-13, lane fu-seal-rng)
 `SealPlatform::random` returns false while `core::RandomIsSeeded()` is false (no RDSEED/RDRAND, TPM2 GetRandom or virtio-rng credit), and the seal core then refuses: `SealProvisionResult::NoEntropy` for the install root key, passphrase salt or wrap nonce, and `SealStoreSaveResult::NoEntropy` for an AUTH.DUE nonce. Accounts stay RAM-only. This is the same rule as `PersistenceEncode`. `SealKeyProvision` makes every draw before `counter_ensure`, so a refusal leaves the TPM untouched and the next seeded boot provisions, never `CounterExists`. A confirmed re-provision checks the pool before removing the old store. A refused save stages nothing, leaves the counter alone and keeps the epoch, so a save after the pool is seeded later in the boot commits. Ruled out: falling back to the TSC-seeded DRBG with a WARN (its output is modelable, and a repeated salt+nonce reuses the ChaCha20 keystream); drawing after the counter is defined (a refusal would then lock the next boot into CounterExists until an operator re-provision); latching saves off for the boot on NoEntropy (the pool can become seeded later, e.g. once virtio-rng is up).
+
+### Win32 file handles decide EOF from the live file; positional writes past EOF stay refused (2026-12-13, lane w3u-bb, owner decision)
+`file_route` never trusts a handle's cached size for EOF or for extend-past-EOF decisions: reads let the backend clamp, sequential writes after `SetFilePointerEx` past EOF extend inside the backend's own lock (`NtfsWriteFile`; FAT32 under one `Fat32BeginBestEffortForVolume` hold), and `SetFilePointerEx` past EOF is legal. Per owner decision (2026-12-13), positional writes (`WriteAtForProcess` / `SYS_FILE_WRITE_AT`) whose start exceeds the live EOF remain refused (`*position > HandleSize(h)` plus backend live-size recheck) so there are no zero-filled holes on positional writes, keeping `tools/test/test-positional-file-io-contract.py` intact. Rejected: pre-extending with a truncate to the cursor from a size read earlier (cuts back a concurrent grow, B2), clamping seeks to EOF (B25), and allowing positional writes to create sparse holes past EOF. Inherited handles copy the parent's position; a shared `FILE_OBJECT`-style offset is still open (needs a kernel-owned refcounted open-file object). The FAT32 multi-handle route self-test runs under emulation too (ahead of the physical-disk emulator gate), because it is the only QEMU coverage of the extend path.
