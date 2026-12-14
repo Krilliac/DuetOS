@@ -221,7 +221,13 @@ Create, write and mode rules:
   `chmod` / `fchmod` / `fchmodat2` on RamVol store through it and publish
   `IN_ATTRIB`. GAP: Linux `stat` still reports the fixed 0644 / 0755 for
   RamVol until `LinuxStatCanonicalPath` / `LinuxFillStatFromSnapshot`
-  read `RamVolMode`.
+  read `RamVolMode`. Other backends: FAT32 and exFAT take Linux `chmod` and
+  `chown` as a silent no-op (vfat `quiet`, `EROFS` on a read-only volume;
+  see [FAT32](FAT32.md#known-limits--gaps)); DuetFS, ext4, NTFS, the
+  embedded ramfs and the virtual `/dev`, `/proc` and cgroup objects keep no
+  mode either, so there a request for exactly the
+  mode `stat` reports succeeds and anything else is `EPERM` (chown: only
+  uid/gid 0 or -1).
 
 ## Threading & Locking Model
 

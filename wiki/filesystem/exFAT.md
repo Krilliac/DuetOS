@@ -171,6 +171,11 @@ clear.
 
 ## Known Limits / GAPs
 
+- **No POSIX mode or owner.** Linux `chmod` / `chown` on an exFAT object
+  follow the FAT32 rule (silent no-op, see
+  [FAT32](FAT32.md#known-limits--gaps)), but the Linux ABI maps every exFAT
+  target read-only, so today they answer `EROFS`, as Linux does for a
+  read-only mount.
 - **Root-directory listing snapshot cap (`kMaxDirEntries = 32`).**
   Multi-cluster root directory walking, slot-granular RMW across sector
   and cluster boundaries (up to 255-char / 19-slot dirent sets), and

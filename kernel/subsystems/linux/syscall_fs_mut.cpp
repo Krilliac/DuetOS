@@ -688,13 +688,13 @@ u32 StatModeOf(const u8* st)
            (static_cast<u32>(st[27]) << 24);
 }
 
-// chmod of a file whose backend stores no permission bits: stat reports a
-// fixed mode for it, so only a request for exactly that mode can succeed.
-// Any other request is EPERM, like Linux vfat without `quiet` -- never a
-// success that stat then contradicts.
-// GAP: only RamVol stores permission bits; FAT32 / DuetFS / ext4 / NTFS /
-// exFAT and the virtual / pipe / socket / memfd objects do not -- revisit
-// when a backend's on-disk format carries a mode.
+// chmod of a file whose backend stores no permission bits (and is not
+// FAT32 / exFAT, see ResolveModelessFatForMutation): stat reports a fixed
+// mode for it, so only a request for exactly that mode can succeed. Any
+// other request is EPERM -- never a success that stat then contradicts.
+// GAP: only RamVol stores permission bits; DuetFS / ext4 / NTFS and the
+// virtual / pipe / socket / memfd objects do not -- revisit when a
+// backend's on-disk format carries a mode.
 i64 ChmodUnstoredError(u32 reported_mode, u64 mode)
 {
     const u32 want = static_cast<u32>(mode) & fs::kRamVolModePermMask;
@@ -753,6 +753,119 @@ i64 UtimesTimevalError(u64 user_times)
     return 0;
 }
 
+// Little-endian u64 field of a 144-byte Linux struct stat: st_dev at 0,
+// st_ino at 8 (as syscall_file.cpp FillStatRaw writes them).
+u64 StatU64At(const u8* st, u32 off)
+{
+    u64 v = 0;
+    for (u32 i = 0; i < 8; ++i)
+        v |= static_cast<u64>(st[off + i]) << (i * 8);
+    return v;
+}
+
+// True when the stat answer `st` is FAT32 volume `vol_idx`'s node at `leaf`
+// (volume-relative, no leading '/'): the identity syscall_file.cpp
+// StatFat32Path writes for it. A volume root reports st_dev vol_idx + 1 and
+// st_ino root_cluster; any other entry st_dev 1 and st_ino its first cluster
+// (FillStatFromEntry). LinuxStatCanonicalPath answers the virtual /dev,
+// /proc, /dev/pts and cgroup paths before any mount lookup, with st_dev 0,
+// 2, 5 / 9 or 10, or the fstat of the fd behind a /proc/self/fd/N-style
+// link; this check is what keeps those paths off the FAT32 quiet rule.
+bool StatIsFat32Node(const fs::fat32::Volume* v, u32 vol_idx, const char* leaf, const u8* st)
+{
+    constexpr u64 kStatDevFat32Entry = 1;
+    if (v == nullptr || leaf == nullptr)
+        return false;
+    const u64 dev = StatU64At(st, 0);
+    const u64 ino = StatU64At(st, 8);
+    if (leaf[0] == '\0' || (leaf[0] == '/' && leaf[1] == '\0'))
+        return dev == static_cast<u64>(vol_idx) + 1 && ino == v->root_cluster;
+    if (dev != kStatDevFat32Entry)
+        return false;
+    fs::fat32::DirEntry entry{};
+    return fs::fat32::Fat32LookupPath(v, leaf, &entry) && ino == entry.first_cluster;
+}
+
+// FAT32 and exFAT have no field for a POSIX owner or permission bits, so
+// chmod and chown on them succeed and change nothing, as Linux vfat / exfat
+// mounted with `quiet` do (owner decision 2026-12-13): `install -m755`,
+// `cp -p`, pip script installs and tar run as root treat EPERM there as a
+// hard error. stat keeps reporting the fixed 0644 / 0755 and owner 0:0. A
+// read-only volume is EROFS first, as Linux checks the mount before the
+// filesystem. True when `st`, the LinuxStatCanonicalPath answer for
+// `canon`, came from FAT32 / exFAT; *out_read_only then says whether that
+// volume refuses writes. The backend is the one stat's step 3 / 5 would
+// pick (a mapped FAT32 / exFAT target, else the legacy /disk/0 view), and
+// the stat identity must match it, so a path stat answered itself (the
+// virtual /dev, /proc, /dev/pts and cgroup objects) or from another
+// backend (RamVol, ramfs, DuetFS, ext4, NTFS) is never quiet. Every exFAT
+// target is read-only through the Linux ABI (VfsMapPath* marks it so; open
+// refuses write access).
+bool ResolveModelessFatForMutation(const core::Process* p, const char* canon, const u8* st, bool* out_read_only)
+{
+    constexpr u64 kStatDevExfat = 8;
+    *out_read_only = false;
+    if (p == nullptr || canon == nullptr || st == nullptr)
+        return false;
+    fs::VfsBackendTarget mapped{};
+    if (fs::VfsMapPathForProcess(p, canon, 256, &mapped) && mapped.backend != fs::VfsBackend::Ramfs)
+    {
+        if (mapped.backend == fs::VfsBackend::Fat32)
+        {
+            const fs::fat32::Volume* v = fs::fat32::Fat32Volume(mapped.handle);
+            const char* leaf = (mapped.backend_path[0] == '/') ? (mapped.backend_path + 1) : mapped.backend_path;
+            if (!StatIsFat32Node(v, mapped.handle, leaf, st))
+                return false;
+            *out_read_only = mapped.read_only || fs::fat32::Fat32VolumeIsReadOnly(v);
+            return true;
+        }
+        if (mapped.backend == fs::VfsBackend::Exfat && StatU64At(st, 0) == kStatDevExfat)
+        {
+            *out_read_only = mapped.read_only;
+            return true;
+        }
+        return false;
+    }
+    if (!LinuxFat32MountVisible(p))
+        return false;
+    const fs::fat32::Volume* v0 = fs::fat32::Fat32Volume(0);
+    if (!StatIsFat32Node(v0, 0, StripFatPrefix(canon), st))
+        return false;
+    *out_read_only = fs::fat32::Fat32VolumeIsReadOnly(v0);
+    return true;
+}
+
+// fd twin of ResolveModelessFatForMutation: a regular file opened on FAT32 /
+// exFAT, or a directory fd whose path stats as a FAT32 / exFAT node. A
+// FAT32 fd whose volume has gone away is refused as read-only
+// (Fat32VolumeIsReadOnly(nullptr) is true, as for every FAT32 mutator).
+// GAP: a directory fd is resolved by the path it was opened with (directory
+// snapshot fds carry no backend), so a directory renamed since is judged by
+// whatever now holds that path -- revisit if directory fds gain a backend tag.
+bool ModelessFatFd(core::Process* p, const core::Process::LinuxFd& snap, bool* out_read_only)
+{
+    *out_read_only = false;
+    if (snap.state == 11) // directory snapshot (OpenDirSnapshotFd)
+    {
+        u8 st[144];
+        return LinuxStatCanonicalPath(p, snap.path, true, st) == 0 &&
+               ResolveModelessFatForMutation(p, snap.path, st, out_read_only);
+    }
+    if (snap.state != 2)
+        return false;
+    if (snap.vfs_backing == core::Process::kLinuxFdBackingFat32)
+    {
+        *out_read_only = fs::fat32::Fat32VolumeIsReadOnly(fs::fat32::Fat32Volume(snap.vfs_volume));
+        return true;
+    }
+    if (snap.vfs_backing == core::Process::kLinuxFdBackingExfat)
+    {
+        *out_read_only = true;
+        return true;
+    }
+    return false;
+}
+
 // Store `mode` on the RamVol node `rv_abs` (the only backend that keeps
 // permission bits). EPERM for a sealed node, ENOENT if it went away.
 i64 RamVolChmodErrno(const char* rv_abs, u64 mode)
@@ -768,8 +881,8 @@ i64 RamVolChmodErrno(const char* rv_abs, u64 mode)
 }
 
 // chmod by path, after the *at() flags are decoded. The target must exist
-// (stat), RamVol stores the bits, every other backend takes only its
-// reported mode.
+// (stat), RamVol stores the bits, FAT32 / exFAT accept anything and keep
+// nothing, every other backend takes only its reported mode.
 i64 ChmodCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, u64 mode, bool follow_final)
 {
     if (!RequireFsWrite(p))
@@ -790,10 +903,15 @@ i64 ChmodCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, u64 mode, bool 
     char rv_abs[256];
     if (ResolveRamVolForMutation(p, canon, rv_abs, &denied))
         return denied ? kEACCES : RamVolChmodErrno(rv_abs, mode);
+    bool read_only = false;
+    if (ResolveModelessFatForMutation(p, canon, sbuf, &read_only))
+        return read_only ? kEROFS : 0;
     return ChmodUnstoredError(reported, mode);
 }
 
-// chown by path: the target must exist (stat); see ChownRequestError.
+// chown by path: the target must exist (stat); FAT32 / exFAT accept any
+// owner and keep none (ResolveModelessFatForMutation), everything else
+// follows ChownRequestError.
 i64 ChownCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, u64 uid, u64 gid, bool follow_final)
 {
     if (!RequireFsWrite(p))
@@ -806,6 +924,9 @@ i64 ChownCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, u64 uid, u64 gi
     const i64 src = LinuxStatCanonicalPath(p, canon, follow_final, sbuf);
     if (src < 0)
         return src;
+    bool read_only = false;
+    if (ResolveModelessFatForMutation(p, canon, sbuf, &read_only))
+        return read_only ? kEROFS : 0;
     return ChownRequestError(uid, gid);
 }
 
@@ -829,10 +950,11 @@ i64 TouchCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, bool follow_fin
 
 } // namespace
 
-// chmod / fchmod / chown / fchown / lchown: a request either takes effect
-// (RamVol stores permission bits) or fails; it never reports success for a
-// change stat would contradict. Mutating metadata needs kCapFsWrite and an
-// existing target, like every other FS-mutation handler here.
+// chmod / fchmod / chown / fchown / lchown: a request takes effect (RamVol
+// stores permission bits), is a silent no-op (FAT32 / exFAT, vfat `quiet`;
+// see ResolveModelessFatForMutation), or fails rather than report success
+// for a change stat would contradict. Mutating metadata needs kCapFsWrite
+// and an existing target, like every other FS-mutation handler here.
 i64 DoChmod(u64 user_path, u64 mode)
 {
     return ChmodCanonicalAt(core::CurrentProcess(), kAtFdCwd, user_path, mode, true);
@@ -851,6 +973,7 @@ i64 DoFchmod(u64 fd, u64 mode)
     i64 rc = 0;
     const core::Process::LinuxFd& snap = acquired.snapshot;
     u8 sbuf[144];
+    bool read_only = false;
     if (!RequireFsWrite(p))
     {
         rc = kEACCES;
@@ -861,6 +984,10 @@ i64 DoFchmod(u64 fd, u64 mode)
         // no node handle), so a file renamed or replaced since is missed or
         // hit in its place — revisit with RamVol fd node handles.
         rc = fs::routing::IsKernelPrivateRamVolPath(snap.path) ? kEACCES : RamVolChmodErrno(snap.path, mode);
+    }
+    else if (ModelessFatFd(p, snap, &read_only))
+    {
+        rc = read_only ? kEROFS : 0;
     }
     else
     {
@@ -886,9 +1013,16 @@ i64 DoFchown(u64 fd, u64 uid, u64 gid)
     core::LinuxFdAcquired acquired{};
     if (!core::LinuxFdAcquire(p, static_cast<u32>(fd), 0, &acquired))
         return kEBADF;
-    core::LinuxFdAcquiredRelease(&acquired);
     if (!RequireFsWrite(p))
+    {
+        core::LinuxFdAcquiredRelease(&acquired);
         return kEACCES;
+    }
+    bool read_only = false;
+    const bool quiet = ModelessFatFd(p, acquired.snapshot, &read_only);
+    core::LinuxFdAcquiredRelease(&acquired);
+    if (quiet)
+        return read_only ? kEROFS : 0;
     return ChownRequestError(uid, gid);
 }
 

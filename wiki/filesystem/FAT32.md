@@ -335,6 +335,20 @@ sticks), use the explicit opt-in read-only helpers:
   [System-volume selection](#system-volume-selection-install-record)). A Linux caller refused by the reserved-path gate sees the mutator's
   generic errno (`ENOENT` / `EIO`), not `EACCES`, unless the
   persistence detector runs in Deny mode.
+- **No POSIX mode or owner.** FAT32 has no field for permission bits or an
+  owner, so Linux `chmod` / `fchmod` / `fchmodat(2)` and the `chown` family
+  succeed and change nothing (`ResolveModelessFatForMutation` /
+  `ModelessFatFd` in `kernel/subsystems/linux/syscall_fs_mut.cpp`), like
+  Linux vfat mounted with `quiet`: `install -m755`, `cp -p`, pip script
+  installs and tar run as root treat an error there as fatal. `stat` keeps
+  reporting 0644 (files) / 0755 (directories) and owner 0:0. A read-only
+  volume or mount answers `EROFS`; the target must exist and `kCapFsWrite`
+  is still required. The rule applies only when the `stat` answer itself
+  came from FAT32 (`StatIsFat32Node`: st_dev / st_ino of the mapped volume's
+  entry or of the legacy `/disk/0` entry), so `/dev/null`, `/proc/...`,
+  cgroup files, a `/proc/self/fd/N` link and ramfs nodes keep the `EPERM`
+  rule even when volume 0 holds a file of the same name. Host test:
+  `test_w3u_bd_fs_metadata` (`TestFatChmodChownQuiet`, `TestQuietIsFatOnly`).
 - **No FAT16 / FAT12 fallback.** FAT32 only.
 - **exFAT lives in [`kernel/fs/exfat.{h,cpp}`](../../kernel/fs/exfat.h)**
   as a sibling backend — probe + root-directory walk are wired
