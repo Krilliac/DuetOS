@@ -61,6 +61,24 @@ inline constexpr i64 kENOTSOCK = -88;
 inline constexpr i64 kECONNREFUSED = -111;
 inline constexpr i64 kEINPROGRESS = -115;
 
+// File-mode creation mask of every Linux process: umask(2) reports 022.
+// GAP: umask(2) does not store a new mask (no per-process umask yet), so a
+// process that sets 077 still creates with 022 — revisit with a per-process
+// umask field inherited across fork / exec.
+inline constexpr u32 kLinuxUmask = 022;
+
+// Permission bits a filesystem that stores modes gives a node the Linux ABI
+// creates: the requested mode masked as Linux does (S_IALLUGO 07777 for
+// open(O_CREAT) / mknod; S_IRWXUGO | S_ISVTX 01777 for mkdir, which drops
+// setuid / setgid) and by the umask.
+inline constexpr u32 LinuxCreateModeBits(u64 requested_mode, bool is_dir)
+{
+    const u32 allowed = is_dir ? 01777u : 07777u;
+    return static_cast<u32>(requested_mode) & allowed & ~kLinuxUmask;
+}
+static_assert(LinuxCreateModeBits(0100666, false) == 0644);
+static_assert(LinuxCreateModeBits(07777, true) == 01755);
+
 // SysV IPC identifiers retain Linux's positive signed-int ABI while binding a
 // public id to one exact static-pool incarnation. All three v0 pools have eight
 // slots, so bits [2:0] hold the index, [4:3] hold a nonzero family tag, and

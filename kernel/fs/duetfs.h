@@ -550,6 +550,12 @@ Device DeviceForMountHandle(u32 block_handle);
 /// Current generation of `node_id` on mount `mount_handle`.
 u64 DuetFsNodeGeneration(u32 mount_handle, u32 node_id);
 
+/// Permission bits (0..=kModePermMask) of `node_id` on mount `mount_handle`
+/// (duetfs_node_mode: the stored mode, else the kind's default), or
+/// `fallback` when the volume or node cannot be read. Takes the DuetFS
+/// metadata lock, so it may sleep: process context only.
+u32 DuetFsNodeModeOr(u32 mount_handle, u32 node_id, u32 fallback);
+
 /// `duetfs_unlink_path` that first retires the unlinked node's identity.
 u32 DuetFsUnlinkPathTracked(const Device* dev, u32 mount_handle, const u8* path, usize path_max);
 

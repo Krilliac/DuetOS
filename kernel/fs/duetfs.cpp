@@ -1172,6 +1172,17 @@ u64 DuetFsNodeGeneration(u32 mount_handle, u32 node_id)
     return gen;
 }
 
+u32 DuetFsNodeModeOr(u32 mount_handle, u32 node_id, u32 fallback)
+{
+    const Device dev = DeviceForMountHandle(mount_handle);
+    if (dev.read == nullptr)
+        return fallback;
+    u32 mode = 0;
+    if (duetfs_node_mode(&dev, node_id, &mode) != kStatusOk)
+        return fallback;
+    return mode;
+}
+
 u32 DuetFsUnlinkPathTracked(const Device* dev, u32 mount_handle, const u8* path, usize path_max)
 {
     sched::MutexLock(&g_tracked_unlink_lock);

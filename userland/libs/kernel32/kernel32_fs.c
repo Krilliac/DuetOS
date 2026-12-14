@@ -1590,12 +1590,14 @@ __declspec(dllexport) DWORD GetFileAttributesW(const wchar_t16* path)
     return GetFileAttributesA(ascii);
 }
 
-/* SetFileAttributes — v0 has no writable FS backend; pretend
+/* SetFileAttributes — no attribute-set syscall exists; pretend
  * success (TRUE). Callers that care check GetFileAttributes
  * afterward and see the attributes unchanged — they proceed
  * on the assumption we lost the write; same observable as
  * "read-only FS". The reg-fattr smoke test in hello_winapi
- * pins this at TRUE. */
+ * pins this at TRUE. GetFileAttributes does report
+ * FILE_ATTRIBUTE_READONLY for a DuetFS file without owner-write. */
+// STUB: nothing is stored; setting or clearing FILE_ATTRIBUTE_READONLY does not reach the DuetFS mode (0200).
 __declspec(dllexport) BOOL SetFileAttributesA(const char* path, DWORD attrs)
 {
     (void)path;

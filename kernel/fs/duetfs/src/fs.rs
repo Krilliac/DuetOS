@@ -176,7 +176,8 @@ fn node_semantics_are_valid(
                 .all(|extent| extent.block == 0 && extent.blocks == 0)
             && node.xattr_extent.block == 0
             && node.xattr_extent.blocks == 0
-            && node.indirect_extent_block == 0;
+            && node.indirect_extent_block == 0
+            && node.mode_word == 0;
     }
 
     if !matches!(node.kind, NODE_KIND_FILE | NODE_KIND_DIR | NODE_KIND_SYMLINK)
@@ -186,6 +187,7 @@ fn node_semantics_are_valid(
         || (id != root_node && node.name_len == 0)
         || (node.kind != NODE_KIND_DIR && node.child_count != 0)
         || (!matches!(node.kind, NODE_KIND_FILE | NODE_KIND_DIR) && node.indirect_extent_block != 0)
+        || !node.mode_word_is_valid()
     {
         return false;
     }

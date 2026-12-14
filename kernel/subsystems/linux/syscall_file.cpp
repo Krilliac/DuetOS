@@ -1178,9 +1178,31 @@ i64 LinuxWriteVirtualFile(core::Process* p, const core::Process::LinuxFd& snap, 
     }
 }
 
+namespace
+{
+// Permission bits fstat reports for a directory snapshot fd (state 11): a
+// DuetFS directory's stored mode (owner decision 2026-12-13), else 0755.
+// GAP: judged by the path the fd was opened with (directory snapshot fds
+// carry no backend node), so a directory renamed since reports whatever now
+// holds that path -- revisit if directory fds gain a backend tag.
+u32 LinuxDirFdPerm(const core::Process* p, const char* dir_path)
+{
+    constexpr u32 kDirDefault = 0755;
+    if (p == nullptr || dir_path == nullptr || dir_path[0] != '/')
+        return kDirDefault;
+    fs::VfsBackendTarget mapped{};
+    if (!fs::VfsMapPathForProcess(p, dir_path, 256, &mapped) || mapped.backend != fs::VfsBackend::DuetFs)
+        return kDirDefault;
+    const fs::VfsNode vnode = fs::VfsResolveForProcess(p, dir_path, 256);
+    if (vnode.backend != fs::VfsBackend::DuetFs || vnode.duetfs_kind != fs::duetfs::kKindDir)
+        return kDirDefault;
+    return fs::duetfs::DuetFsNodeModeOr(vnode.duetfs_block_handle, vnode.duetfs_node_id, kDirDefault) &
+           fs::duetfs::kModePermMask;
+}
+} // namespace
+
 bool LinuxFillStatFromSnapshot(core::Process* p, const core::Process::LinuxFd& snap, u8* out_stat_144)
 {
-    (void)p;
     if (out_stat_144 == nullptr)
         return false;
     switch (snap.state)
@@ -1211,8 +1233,20 @@ bool LinuxFillStatFromSnapshot(core::Process* p, const core::Process::LinuxFd& s
             FillStatRaw(out_stat_144, 0x400ull, 0x816Du /* S_IFREG | 0555 */, snap.size, 0, 4);
             return true;
         case core::Process::kLinuxFdBackingDuetFs:
-            FillStatRaw(out_stat_144, snap.first_cluster, 0x81A4u, snap.size, 0, 5);
+        {
+            // The node's stored mode while the fd's node is still that file.
+            // GAP: an fd whose file was unlinked (its node id retired)
+            // reports the default 0644 -- DuetFS frees the node, so the mode
+            // is gone; revisit with open-unlinked node retention.
+            const bool live =
+                fs::duetfs::DuetFsNodeGeneration(snap.vfs_volume, snap.first_cluster) == snap.vfs_generation;
+            const u32 perm =
+                live ? fs::duetfs::DuetFsNodeModeOr(snap.vfs_volume, snap.first_cluster, fs::duetfs::kModeDefaultFile)
+                     : fs::duetfs::kModeDefaultFile;
+            FillStatRaw(out_stat_144, snap.first_cluster, 0x8000u | (perm & fs::duetfs::kModePermMask), snap.size, 0,
+                        5);
             return true;
+        }
         case core::Process::kLinuxFdBackingExt4:
             FillStatRaw(out_stat_144, snap.first_cluster, 0x8124u, snap.size, 0, 6);
             return true;
@@ -1254,7 +1288,7 @@ bool LinuxFillStatFromSnapshot(core::Process* p, const core::Process::LinuxFd& s
         FillStatRaw(out_stat_144, 0x6000ull + snap.first_cluster, 0xC1FFu /* S_IFSOCK | 0777 */, 0, 0, 0);
         return true;
     case 11:
-        FillStatRaw(out_stat_144, 0xB000ull + snap.first_cluster, 0x41EDu /* S_IFDIR | 0755 */, 4096, 0, 0);
+        FillStatRaw(out_stat_144, 0xB000ull + snap.first_cluster, 0x4000u | LinuxDirFdPerm(p, snap.path), 4096, 0, 0);
         return true;
     case 14:
         FillStatRaw(out_stat_144, 0xE000ull + snap.first_cluster, 0x81A4u /* S_IFREG | 0644 */,
@@ -1396,7 +1430,13 @@ i64 LinuxStatCanonicalPath(core::Process* p, const char* canon, bool follow_fina
             const fs::VfsNode vnode = fs::VfsResolveForProcess(p, canon, 256);
             if (vnode.backend == fs::VfsBackend::DuetFs)
             {
-                const u32 mode = (vnode.duetfs_kind == fs::duetfs::kKindDir) ? 0x41EDu : 0x81A4u;
+                // DuetFS stores permission bits (owner decision 2026-12-13);
+                // a node that never had one reports its kind's default.
+                const bool is_dir = vnode.duetfs_kind == fs::duetfs::kKindDir;
+                const u32 perm =
+                    fs::duetfs::DuetFsNodeModeOr(vnode.duetfs_block_handle, vnode.duetfs_node_id,
+                                                 is_dir ? fs::duetfs::kModeDefaultDir : fs::duetfs::kModeDefaultFile);
+                const u32 mode = (is_dir ? 0x4000u : 0x8000u) | (perm & fs::duetfs::kModePermMask);
                 if (!follow_final_symlink && vnode.duetfs_kind == fs::duetfs::kKindSymlink)
                 {
                     fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(vnode.duetfs_block_handle);
@@ -1485,7 +1525,7 @@ namespace
 // openat2). `canon` is a kernel buffer: openat2 validates its RESOLVE_*
 // policy on exactly the string opened here, so there is no second fetch of
 // the user path between the check and the open.
-i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follow_final)
+i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follow_final, u64 mode)
 {
     // 1. Virtual /dev/* devices.
     const u8 dev_kind = MatchVirtualDev(canon);
@@ -1671,12 +1711,18 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                         return kEIO;
                     u32 new_id = 0;
                     const u64 blen = StrLen(mapped.backend_path);
-                    if (fs::duetfs::duetfs_create_path(&dev, reinterpret_cast<const u8*>(mapped.backend_path),
-                                                       static_cast<usize>(blen + 1), fs::duetfs::kKindFile,
-                                                       &new_id) != fs::duetfs::kStatusOk)
-                    {
+                    // DuetFS stores the create mode (owner decision
+                    // 2026-12-13): mode & 07777 & ~umask, set in the node
+                    // before the name is published.
+                    const u32 cst = fs::duetfs::duetfs_create_path_mode(
+                        &dev, reinterpret_cast<const u8*>(mapped.backend_path), static_cast<usize>(blen + 1),
+                        fs::duetfs::kKindFile, LinuxCreateModeBits(mode, false), &new_id);
+                    if (cst == fs::duetfs::kStatusReadOnly)
+                        return kEROFS;
+                    if (cst == fs::duetfs::kStatusNotFound)
+                        return kENOENT;
+                    if (cst != fs::duetfs::kStatusOk)
                         return kEIO;
-                    }
                     vnode.backend = fs::VfsBackend::DuetFs;
                     vnode.duetfs_block_handle = mapped.handle;
                     vnode.duetfs_node_id = new_id;
@@ -1862,7 +1908,6 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
 
 i64 DoOpenat(i64 dirfd, u64 user_path, u64 flags, u64 mode)
 {
-    (void)mode;
     dirfd = static_cast<i64>(static_cast<i32>(dirfd));
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
@@ -1873,7 +1918,7 @@ i64 DoOpenat(i64 dirfd, u64 user_path, u64 flags, u64 mode)
     const i64 path_rc = CopyAndCanonicalizeLinuxPathAt(p, dirfd, user_path, canon, follow_final);
     if (path_rc < 0)
         return path_rc;
-    return OpenCanonicalPath(p, canon, flags, follow_final);
+    return OpenCanonicalPath(p, canon, flags, follow_final, mode);
 }
 
 i64 DoOpen(u64 user_path, u64 flags, u64 mode)
@@ -2317,7 +2362,7 @@ i64 DoOpenat2(i64 dirfd, u64 user_path, u64 user_how, u64 how_size)
     const i64 walk_rc = Openat2Walk(p, base, raw, how.resolve, follow_final, canon);
     if (walk_rc < 0)
         return walk_rc;
-    return OpenCanonicalPath(p, canon, how.flags, follow_final);
+    return OpenCanonicalPath(p, canon, how.flags, follow_final, how.mode);
 }
 
 } // namespace duetos::subsystems::linux::internal

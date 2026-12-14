@@ -21,6 +21,16 @@
  *    LinuxFat32MountVisible, StripFatPrefix) is extracted verbatim; the
  *    fakes sit at the VFS mount map, the FAT32 lookup and the stat seam,
  *    which reports the real st_dev / st_ino identities.
+ *  - fu-modes (owner decision 2026-12-13, supersedes the DuetFS part of
+ *    B45): DuetFS stores permission bits. chmod / fchmod / fchmodat(2) on
+ *    DuetFS store mode & 07777 (path form through duetfs_set_mode_path, fd
+ *    form by node id after the generation check, directory fds by path),
+ *    EROFS on a read-only mount or device, IN_ATTRIB published; mknod of a
+ *    regular file on DuetFS creates it with mode & ~umask. The DuetFS
+ *    decision (ResolveDuetFsForMutation, ResolveDuetFsChmodTarget,
+ *    DuetFsChmodPath / Fd, ChmodCanonical, MknodCanonicalAt) is extracted
+ *    verbatim; the DuetFS FFI is faked over a node table that stores the
+ *    mode word the way the on-disk format does.
  *
  * W3UBD_RED_HEAD=1 is the RED build against the pre-fix tmpfs.cpp and
  * syscall_fs_mut.cpp: the tests that need the new RamVol APIs are skipped
@@ -31,6 +41,7 @@
 
 #include "host_test_helper.h"
 
+#include "fs/duetfs.h"
 #include "fs/fat32.h"
 #include "fs/file_route.h"
 #include "fs/fs_watch.h"
@@ -101,8 +112,39 @@ struct WatchEvent
 };
 std::vector<WatchEvent> g_events;
 
-// Objects on DuetFS (/duet), which stores no permission bits: path -> is_dir.
-std::map<std::string, bool> g_duet_nodes;
+// DuetFS volume (block handle 1), mounted writable at /duet and read-only at
+// /duetro: volume-relative path -> node. `mode_word` follows the on-disk
+// format: 0 = never set (the kind's default), else 0x80000000 | perm.
+struct DuetNode
+{
+    bool dir;
+    u32 id;
+    u32 mode_word;
+};
+std::map<std::string, DuetNode> g_duet_nodes;
+bool g_duet_device_ro = false; // the volume's device refuses writes
+u32 g_duet_set_mode_calls = 0; // duetfs_set_mode / duetfs_set_mode_path calls
+u32 g_duet_next_id = 20;
+
+u32 DuetPerm(const DuetNode& n)
+{
+    return (n.mode_word & 0x80000000u) != 0 ? (n.mode_word & 07777u) : (n.dir ? 0755u : 0644u);
+}
+
+DuetNode* DuetById(u32 id)
+{
+    for (auto& kv : g_duet_nodes)
+    {
+        if (kv.second.id == id)
+            return &kv.second;
+    }
+    return nullptr;
+}
+
+i32 FakeDuetRead(void*, u32, u8*)
+{
+    return 0;
+}
 // exFAT objects (/mnt/ex read-only, /mnt/exrw writable): path -> is_dir.
 std::map<std::string, bool> g_exfat_nodes;
 
@@ -274,10 +316,10 @@ bool VfsMapPathForProcess(const core::Process*, const char* path, u64, VfsBacken
         bool read_only;
     };
     static const Mount kMounts[] = {
-        {"/tmp", VfsBackend::RamVol, 0, false},       {"/duet", VfsBackend::DuetFs, 1, false},
-        {"/mnt/usb", VfsBackend::Fat32, 1, false},    {"/mnt/ro", VfsBackend::Fat32, 2, false},
-        {"/mnt/romount", VfsBackend::Fat32, 1, true}, {"/mnt/ex", VfsBackend::Exfat, 0, true},
-        {"/mnt/exrw", VfsBackend::Exfat, 0, false},
+        {"/tmp", VfsBackend::RamVol, 0, false},   {"/duet", VfsBackend::DuetFs, 1, false},
+        {"/duetro", VfsBackend::DuetFs, 1, true}, {"/mnt/usb", VfsBackend::Fat32, 1, false},
+        {"/mnt/ro", VfsBackend::Fat32, 2, false}, {"/mnt/romount", VfsBackend::Fat32, 1, true},
+        {"/mnt/ex", VfsBackend::Exfat, 0, true},  {"/mnt/exrw", VfsBackend::Exfat, 0, false},
     };
     *out = VfsBackendTarget{};
     for (const Mount& m : kMounts)
@@ -323,6 +365,69 @@ VfsNode VfsResolveForProcess(const core::Process*, const char* path, u64)
 }
 #endif
 } // namespace duetos::fs
+
+// The DuetFS FFI over g_duet_nodes. Paths are volume-relative.
+namespace duetos::fs::duetfs
+{
+Device DeviceForMountHandle(u32 block_handle)
+{
+    if (block_handle != 1)
+        return Device{nullptr, 0, 1, nullptr, nullptr};
+    return Device{&g_duet_nodes, 64, g_duet_device_ro ? 1u : 0u, &FakeDuetRead, nullptr};
+}
+u64 DuetFsNodeGeneration(u32, u32)
+{
+    return 0; // the fds the tests open carry generation 0 while live
+}
+extern "C" u32 duetfs_lookup_follow(const Device*, const u8* path, usize, LookupResult* out)
+{
+    auto it = g_duet_nodes.find(reinterpret_cast<const char*>(path));
+    if (it == g_duet_nodes.end())
+        return kStatusNotFound;
+    out->kind = it->second.dir ? kKindDir : kKindFile;
+    out->node_id = it->second.id;
+    out->size_bytes = 0;
+    out->child_count = 0;
+    return kStatusOk;
+}
+u32 FakeSetMode(const Device* dev, DuetNode* node, u32 mode)
+{
+    ++g_duet_set_mode_calls;
+    if (dev->read_only != 0)
+        return kStatusReadOnly;
+    if ((mode & ~kModePermMask) != 0)
+        return kStatusInvalid;
+    if (node == nullptr)
+        return kStatusNotFound;
+    node->mode_word = 0x80000000u | mode;
+    return kStatusOk;
+}
+extern "C" u32 duetfs_set_mode_path(const Device* dev, const u8* path, usize, u32 mode)
+{
+    auto it = g_duet_nodes.find(reinterpret_cast<const char*>(path));
+    return FakeSetMode(dev, it == g_duet_nodes.end() ? nullptr : &it->second, mode);
+}
+extern "C" u32 duetfs_set_mode(const Device* dev, u32 node_id, u32 mode)
+{
+    return FakeSetMode(dev, DuetById(node_id), mode);
+}
+extern "C" u32 duetfs_create_path_mode(const Device* dev, const u8* path, usize, u32 kind, u32 mode, u32* out_node_id)
+{
+    const std::string p = reinterpret_cast<const char*>(path);
+    if (dev->read_only != 0)
+        return kStatusReadOnly;
+    if ((mode & ~kModePermMask) != 0 || (kind != kKindFile && kind != kKindDir))
+        return kStatusInvalid;
+    if (g_duet_nodes.count(p) != 0)
+        return kStatusNameExists;
+    const std::size_t slash = p.rfind('/');
+    if (slash != 0 && g_duet_nodes.count(p.substr(0, slash)) == 0)
+        return kStatusNotFound;
+    g_duet_nodes[p] = DuetNode{kind == kKindDir, g_duet_next_id++, 0x80000000u | mode};
+    *out_node_id = g_duet_nodes[p].id;
+    return kStatusOk;
+}
+} // namespace duetos::fs::duetfs
 
 namespace duetos::fs::fat32
 {
@@ -393,8 +498,8 @@ void PutStat(u8* st, u32 mode, u64 dev, u64 ino)
 
 // fstat as syscall_file.cpp LinuxFillStatFromSnapshot reports the fd kinds
 // the tests open: a FAT32 file 0644 (st_dev 1, st_ino its first cluster), a
-// DuetFS file 0644 (st_dev 5), a directory 0755 and a pipe end 0600
-// (st_dev 0).
+// DuetFS file with its node's stored mode (st_dev 5, st_ino its node id), a
+// directory 0755 and a pipe end 0600 (st_dev 0).
 bool LinuxFillStatFromSnapshot(core::Process*, const core::Process::LinuxFd& snap, u8* st)
 {
     if (snap.state == 2 && snap.vfs_backing == core::Process::kLinuxFdBackingFat32)
@@ -404,7 +509,10 @@ bool LinuxFillStatFromSnapshot(core::Process*, const core::Process::LinuxFd& sna
     }
     if (snap.state == 2 && snap.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
     {
-        PutStat(st, 0100644u, 5, snap.first_cluster);
+        // The node's stored mode while the fd still owns the node id
+        // (generation 0 here), else the default.
+        const DuetNode* node = snap.vfs_generation == 0 ? DuetById(snap.first_cluster) : nullptr;
+        PutStat(st, 0100000u | (node != nullptr ? DuetPerm(*node) : 0644u), 5, snap.first_cluster);
         return true;
     }
     if (snap.state == 11)
@@ -442,8 +550,9 @@ i64 StatFat32(u32 vol, const char* leaf, u8* st)
 // LinuxStatCanonicalPath in the real order: the virtual /dev, /proc and
 // cgroup objects first (before any mount lookup), then the mapped backends,
 // then the embedded ramfs, then the legacy /disk/0 view. Modes and stat
-// identities are the real ones: RamVol / FAT32 / DuetFS files 0644 and
-// directories 0755, an unfollowed symlink 0777.
+// identities are the real ones: RamVol / FAT32 files 0644 and directories
+// 0755, an unfollowed symlink 0777, DuetFS nodes their stored mode (st_dev
+// 5, st_ino the node id).
 i64 LinuxStatCanonicalPath(core::Process* p, const char* canon, bool follow_final, u8* st)
 {
     if (std::strcmp(canon, "/dev/null") == 0)
@@ -488,12 +597,18 @@ i64 LinuxStatCanonicalPath(core::Process* p, const char* canon, bool follow_fina
     {
         if (mapped.backend == fs::VfsBackend::Fat32)
             return StatFat32(mapped.handle, mapped.backend_path + 1, st);
-        const bool duet = mapped.backend == fs::VfsBackend::DuetFs;
-        const std::map<std::string, bool>& nodes = duet ? g_duet_nodes : g_exfat_nodes;
-        auto it = nodes.find(canon);
-        if (it == nodes.end())
+        if (mapped.backend == fs::VfsBackend::DuetFs)
+        {
+            auto it = g_duet_nodes.find(mapped.backend_path);
+            if (it == g_duet_nodes.end())
+                return kENOENT;
+            PutStat(st, (it->second.dir ? 040000u : 0100000u) | DuetPerm(it->second), 5, it->second.id);
+            return 0;
+        }
+        auto it = g_exfat_nodes.find(canon);
+        if (it == g_exfat_nodes.end())
             return kENOENT;
-        PutStat(st, it->second ? 040755u : (duet ? 0100644u : 0100444u), duet ? 5 : 8, 7);
+        PutStat(st, it->second ? 040755u : 0100444u, 8, 7);
         return 0;
     }
     if (std::strcmp(canon, "/") == 0 || std::strcmp(canon, "/proc/dumps") == 0)
@@ -537,6 +652,10 @@ bool ResolveRamVolForMutation(const core::Process*, const char* canon, char (&ou
 
 #include "w3ubd_require_fs_write.inc"
 #include "w3ubd_publish_ramvol.inc"
+#include "fumodes_mut_path_len.inc"
+#include "fumodes_copy_mut_path.inc"
+#include "fumodes_resolve_duetfs_for_mutation.inc"
+#include "fumodes_publish_duetfs.inc"
 #include "w3ubd_stat_mode_of.inc"
 #include "w3ubd_chmod_unstored_error.inc"
 #include "w3ubd_chown_request_error.inc"
@@ -548,7 +667,13 @@ bool ResolveRamVolForMutation(const core::Process*, const char* canon, char (&ou
 #include "fuchmod_stat_is_fat32_node.inc"
 #include "fuchmod_resolve_modeless_fat.inc"
 #include "fuchmod_modeless_fat_fd.inc"
+#include "fumodes_resolve_duetfs_chmod_target.inc"
+#include "fumodes_duetfs_chmod_errno.inc"
+#include "fumodes_duetfs_chmod_path.inc"
+#include "fumodes_duetfs_chmod_fd.inc"
+#include "fumodes_chmod_canonical.inc"
 #include "w3ubd_chmod_canonical_at.inc"
+#include "fumodes_mknod_canonical_at.inc"
 #include "w3ubd_chown_canonical_at.inc"
 #include "w3ubd_touch_canonical_at.inc"
 } // namespace
@@ -565,6 +690,8 @@ bool ResolveRamVolForMutation(const core::Process*, const char* canon, char (&ou
 #include "w3ubd_do_futimesat.inc"
 #include "w3ubd_do_utimes.inc"
 #include "w3ubd_do_utime.inc"
+#include "fumodes_do_mknod.inc"
+#include "fumodes_do_mknodat.inc"
 } // namespace duetos::subsystems::linux::internal
 
 // ------------------------------------------------------------------ tests
@@ -737,37 +864,167 @@ void TestRamVolChmodStores()
 }
 #endif
 
-// B45: a backend that stores no permission bits (DuetFS here; FAT32 and
-// exFAT are the quiet exception below) takes only the mode stat reports (the
-// file-type bits are ignored); anything else is EPERM.
-void TestUnstoredChmodRefusesChanges()
+// st_mode LinuxStatCanonicalPath reports for `path` (0 when it fails).
+u32 StatModeAt(const char* path)
 {
+    u8 st[144];
+    return LinuxStatCanonicalPath(&g_proc, path, true, st) == 0 ? StatModeOf(st) : 0u;
+}
+
+// Back to the image as mkfs left it: no stored modes, no extra nodes.
+void ResetDuetVolume()
+{
+    g_duet_nodes.clear();
+    g_duet_nodes["/"] = DuetNode{true, 0, 0};
+    g_duet_nodes["/f"] = DuetNode{false, 7, 0};
+    g_duet_nodes["/d"] = DuetNode{true, 8, 0};
+    g_duet_device_ro = false;
+    g_duet_set_mode_calls = 0;
+}
+
+// fu-modes (owner decision 2026-12-13): DuetFS stores permission bits, so
+// chmod there stores mode & 07777 and stat reports it. This test used to
+// pin B45's rule for DuetFS (only the reported mode succeeds, anything else
+// EPERM); every expectation marked "was EPERM" flipped with that decision.
+// Objects that store nothing (a pipe here) keep the B45 rule.
+void TestDuetFsChmodStores()
+{
+    ResetDuetVolume();
+    g_events.clear();
+    // Unchanged: the reported mode (file-type bits ignored) succeeds.
     EXPECT_EQ(DoChmod(P("/duet/f"), 0644), 0);
     EXPECT_EQ(DoChmod(P("/duet/f"), 0100644), 0);
-    EXPECT_EQ(DoChmod(P("/duet/f"), 0600), kEPERM);
-    EXPECT_EQ(DoChmod(P("/duet/f"), 0755), kEPERM);
-    EXPECT_EQ(DoFchmodat(kAtFdCwd, P("/duet/f"), 04644, 0), kEPERM);
+    // Was EPERM: a new mode is stored and stat reports it.
+    EXPECT_EQ(DoChmod(P("/duet/f"), 0755), 0); // install -m755, pip scripts
+    EXPECT_EQ(StatModeAt("/duet/f"), 0100755u);
+    EXPECT_EQ(DoChmod(P("/duet/f"), 0600), 0);
+    EXPECT_EQ(StatModeAt("/duet/f"), 0100600u);
+    // Was EPERM: setuid / setgid / sticky are stored too.
+    EXPECT_EQ(DoFchmodat(kAtFdCwd, P("/duet/f"), 04644, 0), 0);
+    EXPECT_EQ(StatModeAt("/duet/f"), 0104644u);
+    // The file type never changes: only mode & 07777 reaches the node.
+    EXPECT_EQ(DoChmod(P("/duet/f"), 0170755), 0);
+    EXPECT_EQ(StatModeAt("/duet/f"), 0100755u);
+    // Directories: 0755 unchanged; was EPERM: 0700 and the sticky bit.
     EXPECT_EQ(DoFchmodat2(kAtFdCwd, P("/duet/d"), 0755, 0), 0);
-    EXPECT_EQ(DoFchmodat2(kAtFdCwd, P("/duet/d"), 0700, 0), kEPERM);
-    EXPECT_EQ(DoChmod(P("/duet/none"), 0644), kENOENT);
-    // fd form: the fstat mode of the object.
+    EXPECT_EQ(DoFchmodat2(kAtFdCwd, P("/duet/d"), 0700, 0), 0);
+    EXPECT_EQ(StatModeAt("/duet/d"), 040700u);
+    EXPECT_EQ(DoChmod(P("/duet/d"), 01777), 0);
+    EXPECT_EQ(StatModeAt("/duet/d"), 041777u);
+    EXPECT_EQ(DoChmod(P("/duet/none"), 0644), kENOENT); // unchanged
+    // Every store published IN_ATTRIB on the volume-relative path.
+    u32 attrib_f = 0;
+    u32 attrib_d = 0;
+    for (const WatchEvent& e : g_events)
+    {
+        EXPECT_EQ(e.mask, fs::FsWatchMask::kAttrib);
+        attrib_f += e.path == "/f" ? 1u : 0u;
+        attrib_d += e.path == "/d" ? 1u : 0u;
+    }
+    EXPECT_EQ(attrib_f, 6u);
+    EXPECT_EQ(attrib_d, 3u);
+    // kCapFsWrite is still required; nothing is stored without it.
+    g_has_fs_write = false;
+    EXPECT_EQ(DoChmod(P("/duet/f"), 0700), kEACCES);
+    g_has_fs_write = true;
+    EXPECT_EQ(StatModeAt("/duet/f"), 0100755u);
+    // New: a read-only mount or a read-only device is EROFS, nothing stored.
+    EXPECT_EQ(DoChmod(P("/duetro/f"), 0700), kEROFS);
+    g_duet_device_ro = true;
+    EXPECT_EQ(DoChmod(P("/duet/f"), 0700), kEROFS);
+    g_duet_device_ro = false;
+    EXPECT_EQ(StatModeAt("/duet/f"), 0100755u);
+    // fd form: the fd names its node by id (st_ino 7).
     g_fd = core::Process::LinuxFd{};
     g_fd.state = 2;
     g_fd.vfs_backing = core::Process::kLinuxFdBackingDuetFs;
-    EXPECT_EQ(DoFchmod(3, 0644), 0);
-    EXPECT_EQ(DoFchmod(3, 0600), kEPERM);
+    g_fd.vfs_volume = 1;
+    g_fd.first_cluster = 7;
+    std::strcpy(g_fd.path, "/duet/f");
+    EXPECT_EQ(DoFchmod(3, 0755), 0); // the reported mode, unchanged
+    EXPECT_EQ(DoFchmod(3, 0640), 0); // was EPERM
+    EXPECT_EQ(StatModeAt("/duet/f"), 0100640u);
+    // A node id the fd no longer owns (file unlinked, id retired) is never
+    // touched.
+    const u32 calls = g_duet_set_mode_calls;
+    g_fd.vfs_generation = 1;
+    EXPECT_EQ(DoFchmod(3, 0700), kEIO);
+    EXPECT_EQ(g_duet_set_mode_calls, calls);
+    EXPECT_EQ(StatModeAt("/duet/f"), 0100640u);
+    // Directory fd on DuetFS: judged by its path; was EPERM.
     g_fd = core::Process::LinuxFd{};
-    g_fd.state = 11; // directory fd on DuetFS, reported 0755
+    g_fd.state = 11;
     std::strcpy(g_fd.path, "/duet/d");
-    EXPECT_EQ(DoFchmod(3, 0755), 0);
-    EXPECT_EQ(DoFchmod(3, 0700), kEPERM);
+    EXPECT_EQ(DoFchmod(3, 0711), 0);
+    EXPECT_EQ(StatModeAt("/duet/d"), 040711u);
+    std::strcpy(g_fd.path, "/duetro/d");
+    EXPECT_EQ(DoFchmod(3, 0700), kEROFS);
+    // A pipe stores nothing: B45 unchanged (only its reported 0600).
     g_fd = core::Process::LinuxFd{};
-    g_fd.state = 3; // pipe read end, reported 0600
+    g_fd.state = 3;
     EXPECT_EQ(DoFchmod(3, 0600), 0);
     EXPECT_EQ(DoFchmod(3, 0644), kEPERM);
     g_fd = core::Process::LinuxFd{};
     EXPECT_EQ(DoFchmod(3, 0644), kEBADF);
     EXPECT_EQ(DoFchmod(16, 0644), kEBADF);
+    ResetDuetVolume();
+}
+
+// fu-modes: mknod of a regular file (type S_IFREG or 0) on DuetFS creates it
+// with mode & 07777 & ~umask (022) stored. Special files and other backends
+// stay EPERM, as before.
+void TestMknodRegularOnDuetFs()
+{
+    ResetDuetVolume();
+    g_events.clear();
+    EXPECT_EQ(DoMknod(P("/duet/n1"), 0100666, 0), 0);
+    EXPECT_EQ(StatModeAt("/duet/n1"), 0100644u);
+    EXPECT_EQ(DoMknodat(kAtFdCwd, P("/duet/n2"), 0751, 0), 0); // type 0 = regular
+    EXPECT_EQ(StatModeAt("/duet/n2"), 0100751u);
+    EXPECT_EQ(DoMknod(P("/duet/d/n3"), 0104777, 0), 0);
+    EXPECT_EQ(StatModeAt("/duet/d/n3"), 0104755u);
+    EXPECT_EQ(g_events.size(), 3u);
+    if (!g_events.empty())
+    {
+        EXPECT_STREQ(g_events[0].path.c_str(), "/n1");
+        EXPECT_EQ(g_events[0].mask, fs::FsWatchMask::kCreate);
+    }
+    EXPECT_EQ(DoMknod(P("/duet/n1"), 0100644, 0), kEEXIST);
+    EXPECT_EQ(DoMknod(P("/duet/nodir/x"), 0100644, 0), kENOENT);
+    EXPECT_EQ(DoMknod(P("/duetro/n4"), 0100644, 0), kEROFS);
+    g_duet_device_ro = true;
+    EXPECT_EQ(DoMknod(P("/duet/n4"), 0100644, 0), kEROFS);
+    g_duet_device_ro = false;
+    // FIFO, block device and directory types are refused before any lookup.
+    EXPECT_EQ(DoMknod(P("/duet/fifo"), 010644, 0), kEPERM);
+    EXPECT_EQ(DoMknodat(kAtFdCwd, P("/duet/blk"), 060660, 0x0801), kEPERM);
+    EXPECT_EQ(DoMknod(P("/duet/dir"), 040755, 0), kEPERM);
+    // Regular files elsewhere: no mknod path (RamVol, FAT32).
+    EXPECT_EQ(DoMknod(P("/tmp/n"), 0100644, 0), kEPERM);
+    EXPECT_EQ(DoMknod(P("/fat/n"), 0100644, 0), kEPERM);
+    g_has_fs_write = false;
+    EXPECT_EQ(DoMknod(P("/duet/n5"), 0100644, 0), kEACCES);
+    g_has_fs_write = true;
+    EXPECT_EQ(DoMknod(kBadUser, 0100644, 0), kEFAULT);
+    EXPECT_EQ(g_duet_nodes.count("/fifo") + g_duet_nodes.count("/blk") + g_duet_nodes.count("/dir") +
+                  g_duet_nodes.count("/n4") + g_duet_nodes.count("/n5"),
+              0u);
+    ResetDuetVolume();
+}
+
+// fu-modes: the permission bits the Linux create paths give a node on a
+// filesystem that stores modes (open(O_CREAT) / mknod / mkdir): the request
+// masked by S_IALLUGO (mkdir: S_IRWXUGO | S_ISVTX) and by umask 022.
+void TestCreateModeBits()
+{
+    EXPECT_EQ(LinuxCreateModeBits(0666, false), 0644u);
+    EXPECT_EQ(LinuxCreateModeBits(0767, false), 0745u);
+    EXPECT_EQ(LinuxCreateModeBits(0100644, false), 0644u);
+    EXPECT_EQ(LinuxCreateModeBits(07777, false), 07755u);
+    EXPECT_EQ(LinuxCreateModeBits(07777, true), 01755u);
+    EXPECT_EQ(LinuxCreateModeBits(0700, true), 0700u);
+    EXPECT_EQ(LinuxCreateModeBits(0, false), 0u);
+    EXPECT_EQ(kLinuxUmask, 022u);
 }
 
 // fu-chmod: FAT32 / exFAT keep no mode or owner, so chmod and chown there
@@ -852,11 +1109,13 @@ void TestFatChmodChownQuiet()
 
 // fu-chmod review: the quiet rule covers FAT32 / exFAT objects only. The
 // virtual objects stat answers before any mount lookup (/dev/null, /dev,
-// cgroup files, /proc/self/fd/N links), the embedded ramfs and DuetFS keep
-// the B45 rule (only the reported mode; chown only 0 / -1), even where the
-// legacy /disk/0 volume holds a file of the same name.
+// cgroup files, /proc/self/fd/N links) and the embedded ramfs keep the B45
+// rule (only the reported mode; chown only 0 / -1), even where the legacy
+// /disk/0 volume holds a file of the same name. DuetFS stores modes since
+// fu-modes and is not quiet either.
 void TestQuietIsFatOnly()
 {
+    ResetDuetVolume();
     EXPECT_EQ(DoChmod(P("/dev/null"), 0600), kEPERM); // vol 0 also holds dev/null
     EXPECT_EQ(DoChmod(P("/dev/null"), 0666), 0);
     EXPECT_EQ(DoChown(P("/dev/null"), 1000, 1000), kEPERM);
@@ -866,7 +1125,10 @@ void TestQuietIsFatOnly()
     EXPECT_EQ(DoChmod(P("/sys/fs/cgroup/x"), 0700), kEPERM);
     EXPECT_EQ(DoChmod(P("/proc/dumps"), 0600), kEPERM); // ramfs; vol 0 holds proc/dumps too
     EXPECT_EQ(DoChmod(P("/proc/dumps"), 0555), 0);
-    EXPECT_EQ(DoChmod(P("/duet/f"), 0755), kEPERM);
+    // fu-modes: DuetFS stores modes (was EPERM here), but it is never
+    // quiet: chown keeps the owner rule.
+    EXPECT_EQ(DoChmod(P("/duet/f"), 0755), 0);
+    EXPECT_EQ(StatModeAt("/duet/f"), 0100755u);
     EXPECT_EQ(DoChown(P("/duet/f"), 1000, 0), kEPERM);
     // /proc/self/fd/3 naming a FAT32 file (the same cluster as vol 0 "f"),
     // a DuetFS file, a pipe.
@@ -877,6 +1139,8 @@ void TestQuietIsFatOnly()
     EXPECT_EQ(DoChmod(P("/proc/self/fd/3"), 0755), kEPERM);
     EXPECT_EQ(DoChmod(P("/proc/self/fd/3"), 0644), 0);
     EXPECT_EQ(DoChown(P("/proc/self/fd/3"), 1000, 1000), kEPERM);
+    // A /proc/self/fd/N link to a DuetFS file is judged by the mode stat
+    // reports for it (GAP in ChmodCanonical): only that mode succeeds.
     g_fd.vfs_backing = core::Process::kLinuxFdBackingDuetFs;
     EXPECT_EQ(DoChmod(P("/proc/self/fd/3"), 0600), kEPERM);
     g_fd = core::Process::LinuxFd{};
@@ -972,8 +1236,7 @@ void SetUpVolumes()
     AddFatEntry(2, "b.txt", false, 30);
     g_exfat_nodes["/mnt/ex/f"] = false;
     g_exfat_nodes["/mnt/exrw/f"] = false;
-    g_duet_nodes["/duet/f"] = false;
-    g_duet_nodes["/duet/d"] = true;
+    ResetDuetVolume();
 }
 } // namespace
 
@@ -988,7 +1251,9 @@ int main()
     TestExclusiveCreateRace();
     TestRamVolChmodStores();
 #endif
-    TestUnstoredChmodRefusesChanges();
+    TestDuetFsChmodStores();
+    TestMknodRegularOnDuetFs();
+    TestCreateModeBits();
     TestFatChmodChownQuiet();
     TestQuietIsFatOnly();
     TestChownOnlyReportedOwner();

@@ -73,6 +73,7 @@ struct FakeNode
     bool dir = false;
     u64 slot = 0;
     u64 size = 0;
+    u32 mode = 0; // stored permission bits (duetfs_create_path_mode), 0 = default
 };
 using FakeTree = std::map<std::string, FakeNode>;
 FakeTree g_duet[3]; // DuetFS block handles 1 and 2
@@ -336,6 +337,18 @@ extern "C" u32 duetfs_create_path(const Device* dev, const u8* path, usize, u32 
     if (t.count(p) != 0)
         return kStatusNameExists;
     t[p] = FakeNode{kind == kKindDir, g_next_slot++, 0};
+    *out_node_id = static_cast<u32>(t[p].slot);
+    return kStatusOk;
+}
+extern "C" u32 duetfs_create_path_mode(const Device* dev, const u8* path, usize, u32 kind, u32 mode, u32* out_node_id)
+{
+    if ((mode & ~kModePermMask) != 0)
+        return kStatusInvalid;
+    FakeTree& t = DuetTree(dev);
+    const std::string p = DuetPath(path);
+    if (t.count(p) != 0)
+        return kStatusNameExists;
+    t[p] = FakeNode{kind == kKindDir, g_next_slot++, 0, mode};
     *out_node_id = static_cast<u32>(t[p].slot);
     return kStatusOk;
 }
@@ -927,7 +940,7 @@ void TestWatchVolumeScopingDuetFs()
     ExpectScoped(va, vb, "/x");
 
     Reset();
-    EXPECT_EQ(MkdirCanonical(&g_proc, "/da/d"), 0);
+    EXPECT_EQ(MkdirCanonical(&g_proc, "/da/d", 0777), 0);
     ExpectScoped(va, vb, "/d");
     g_events.clear();
     EXPECT_EQ(RmdirCanonical(&g_proc, "/da/d"), 0);
@@ -938,6 +951,24 @@ void TestWatchVolumeScopingDuetFs()
     EXPECT_EQ(Rename("/da/x", "/da/y", 0), 0);
     ExpectScoped(va, vb, "/x");
     ExpectScoped(va, vb, "/y");
+}
+
+// DuetFS stores the mkdir mode (owner decision 2026-12-13): the requested
+// mode masked by S_IRWXUGO | S_ISVTX (mkdir drops setuid / setgid) and by
+// the umask (022), written by the create call itself.
+void TestMkdirStoresDuetFsMode()
+{
+    Reset();
+    EXPECT_EQ(MkdirCanonical(&g_proc, "/da/m777", 0777), 0);
+    EXPECT_EQ(MkdirCanonical(&g_proc, "/da/m700", 0700), 0);
+    EXPECT_EQ(MkdirCanonical(&g_proc, "/da/msticky", 07777), 0);
+    EXPECT_EQ(MkdirCanonical(&g_proc, "/da/mtyped", 040750), 0);
+    EXPECT_EQ(g_duet[1]["/m777"].mode, 0755u);
+    EXPECT_EQ(g_duet[1]["/m700"].mode, 0700u);
+    EXPECT_EQ(g_duet[1]["/msticky"].mode, 01755u);
+    EXPECT_EQ(g_duet[1]["/mtyped"].mode, 0750u);
+    EXPECT_TRUE(g_duet[1]["/m777"].dir);
+    EXPECT_EQ(MkdirCanonical(&g_proc, "/da/m700", 0700), kEEXIST);
 }
 
 void TestWatchVolumeScopingFat32()
@@ -951,7 +982,7 @@ void TestWatchVolumeScopingFat32()
     ExpectScoped(va, vb, "/x"); // watch keys carry the leading '/'
 
     Reset();
-    EXPECT_EQ(MkdirCanonical(&g_proc, "/fa/d"), 0);
+    EXPECT_EQ(MkdirCanonical(&g_proc, "/fa/d", 0777), 0);
     ExpectScoped(va, vb, "/d");
     g_events.clear();
     EXPECT_EQ(RmdirCanonical(&g_proc, "/fa/d"), 0);
@@ -995,6 +1026,7 @@ int main()
     TestWatchVolumeScopingDuetFs();
     TestWatchVolumeScopingFat32();
     TestWatchVolumeScopingRamVol();
+    TestMkdirStoresDuetFsMode();
     // The sealed /tmp/s cannot be unlinked; release every frame still backing
     // a RamVol file so LeakSanitizer sees a clean exit.
     for (auto& kv : g_frames)

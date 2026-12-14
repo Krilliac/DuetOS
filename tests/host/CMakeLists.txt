@@ -7124,6 +7124,21 @@ host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut
 host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "bool StatIsFat32Node" fuchmod_stat_is_fat32_node)
 host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "bool ResolveModelessFatForMutation" fuchmod_resolve_modeless_fat)
 host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "bool ModelessFatFd" fuchmod_modeless_fat_fd)
+# fu-modes (owner decision 2026-12-13): DuetFS stores permission bits. The DuetFS
+# chmod / mknod decision and its helpers, extracted verbatim (optional, so the RED
+# build against the pre-decision syscall_fs_mut.cpp still configures).
+host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "u64 MutPathLen" fumodes_mut_path_len)
+host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "bool CopyMutPath" fumodes_copy_mut_path)
+host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "bool ResolveDuetFsForMutation" fumodes_resolve_duetfs_for_mutation)
+host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "void PublishDuetFsEvent" fumodes_publish_duetfs)
+host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "bool ResolveDuetFsChmodTarget" fumodes_resolve_duetfs_chmod_target)
+host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DuetFsChmodErrno" fumodes_duetfs_chmod_errno)
+host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DuetFsChmodPath" fumodes_duetfs_chmod_path)
+host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DuetFsChmodFd" fumodes_duetfs_chmod_fd)
+host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 ChmodCanonical" fumodes_chmod_canonical)
+host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 MknodCanonicalAt" fumodes_mknod_canonical_at)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DoMknod" fumodes_do_mknod)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DoMknodat" fumodes_do_mknodat)
 # w3u-bc: Linux file I/O (triage group C): append section, DuetFS/FAT32 live end, writev units,
 # RWF_* flags, fsync (files, directories, kCapFsWrite gate), sendfile position.
 add_host_test(linux_file_io_w3ubc)

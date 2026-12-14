@@ -591,11 +591,11 @@ fn create_child_rejects_a_target_on_a_non_symlink() {
     crate::mkfs::format(&mut dev).expect("mkfs");
     let mut fs = Fs::open(&mut dev).expect("open");
     assert!(matches!(
-        fs.create_child(ROOT_NODE_ID, b"f", crate::format::NODE_KIND_FILE, b"x"),
+        fs.create_child(ROOT_NODE_ID, b"f", crate::format::NODE_KIND_FILE, b"x", None),
         Err(FsError::Invalid)
     ));
     assert!(matches!(
-        fs.create_child(ROOT_NODE_ID, b"d", NODE_KIND_DIR, b"x"),
+        fs.create_child(ROOT_NODE_ID, b"d", NODE_KIND_DIR, b"x", None),
         Err(FsError::Invalid)
     ));
     assert!(matches!(fs.lookup_path(b"/f"), Err(FsError::NotFound)));

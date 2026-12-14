@@ -1116,13 +1116,16 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     /// are committed, so a failure at any step never leaves a published,
     /// empty symlink. Publish order: data block, node, dirent: a crash
     /// between steps leaves at worst an unreferenced node (leak), never a
-    /// name pointing at an unfinished node.
+    /// name pointing at an unfinished node. `mode` (files and directories
+    /// only) is stored in the node before it is published, so the node
+    /// never appears with another mode; `None` leaves the kind's default.
     pub(crate) fn create_child(
         &mut self,
         parent_id: u32,
         name: &[u8],
         kind: u32,
         symlink_target: &[u8],
+        mode: Option<u32>,
     ) -> FsResult<u32> {
         if self.dev.is_read_only() {
             return Err(FsError::ReadOnly);
@@ -1135,7 +1138,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         } else {
             symlink_target.is_empty()
         };
-        if !target_ok {
+        if !target_ok || (mode.is_some() && kind == NODE_KIND_SYMLINK) {
             return Err(FsError::Invalid);
         }
         let parent = self.read_node(parent_id)?;
@@ -1153,6 +1156,9 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         node.parent_id = parent_id;
         node.link_count = 1;
         node.set_name(name);
+        if let Some(m) = mode {
+            node.set_mode(m);
+        }
         // Allocate one initial block — files (write_at grows as needed),
         // dirs (initialized as an empty DDIR block, grows across extents),
         // symlinks (target stored in this block).
