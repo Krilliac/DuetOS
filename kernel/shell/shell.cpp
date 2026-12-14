@@ -544,14 +544,28 @@ void ShellInterruptLine()
     // behaviour. Also latches g_interrupt so a command that happens
     // to start executing in the same tick also sees the signal.
     g_interrupt = true;
-    // Erase the typed characters from the console by backspacing over
-    // each one (ReplaceLine does this, then accepts new text; passing
-    // nullptr clears without writing new input).
-    ReplaceLine(nullptr);
+    // Drop the line AND its origin mark in one g_history_lock hold, as
+    // ShellSubmit does. Clearing the mark after the hold let a complete COM1
+    // edit land in the fresh buffer in between; the late clear then erased its
+    // mark and a local Enter ran COM1-typed text as Local. Now an edit either
+    // belongs to the dropped line (its mark goes with it) or lands after the
+    // hold and ShellSerialEditEnd re-marks the new line. An edit still open
+    // across the hold also re-marks: over-marking fails safe.
+    u32 erased = 0;
+    {
+        duetos::sync::SpinLockGuard guard(g_history_lock);
+        erased = g_len;
+        g_len = 0;
+        duetos::crypto::VolatileZero(g_input, kInputMax);
+        __atomic_store_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
+    }
+    // Erase the typed characters from the console by backspacing over each
+    // one, outside the lock (never hold g_history_lock across ConsoleWrite*).
+    for (u32 i = 0; i < erased; ++i)
+    {
+        ConsoleWriteChar('\b');
+    }
     ConsoleWriteln("^C");
-    g_len = 0;
-    g_input[0] = '\0';
-    __atomic_store_n(&g_line_from_serial, false, __ATOMIC_RELEASE); // the line is gone
     g_redraw_suppressed = false;
     Prompt();
 }

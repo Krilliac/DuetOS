@@ -16942,3 +16942,9 @@ Rejected:
 Rejected:
 - Holding `g_history_lock` across `Dispatch`. Commands sleep, log and take other locks; the spinlock would invert with the serial lock and stall every history reader.
 - Re-checking only in `HistoryPush`. That kept stale lines out of the ring but still ran them in the next user's session.
+
+### Ctrl+C drops a line and its serial mark in one lock hold (2026-12-14, W2 shell-interrupt-serial-mark)
+`ShellInterruptLine` zeroes `g_input` / `g_len` and stores `g_line_from_serial = false` inside one `g_history_lock` hold, then backspaces the old length and prints `^C` after the release. It used `ReplaceLine(nullptr)` (its own hold) and cleared the mark unlocked afterwards, so a complete COM1 edit (`ShellSerialEditBegin` / `ShellFeedChar` / `ShellSerialEditEnd`) landing between the two lost its mark and a local Enter ran it as Local. The rule now holds for every writer that clears the mark (submit, Ctrl+C, wipe, session switch): the clear shares the hold that takes or drops the line it marks; an edit after the hold is re-marked by `ShellSerialEditEnd`. `ShellFeedChar` / `ShellBackspace` stay unlocked because they never clear the mark. `tests/host/test_w3s_e2_shell.cpp` injects a COM1 edit at every lock release inside `ShellInterruptLine`; `tools/test/test-auth-channel-binding-contract.py` pins the ordering.
+
+Rejected:
+- Reusing `ReplaceLine(nullptr)` and clearing the mark in a separate step. Clearing after it is the bug; clearing before it fails safe (an edit in between is dropped with the line and leaves only an over-mark) but splits one invariant across two holds that the contract cannot pin as one, and widens the over-mark window from "edit open across the hold" to "any edit between the holds".

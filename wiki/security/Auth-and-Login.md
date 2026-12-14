@@ -359,8 +359,14 @@ login:
   It runs a
   marked line bound as Serial even when a local Enter submits it: a mixed
   line takes the lower trust. The mark is parked with its console session
-  on a session switch and cleared when the line is submitted or discarded
-  (Ctrl+C).
+  on a session switch. Every clear of the mark (submit, Ctrl+C discard,
+  history wipe, session switch) happens in the same `g_history_lock` hold
+  that takes or drops the line it marks. A COM1 edit therefore either
+  leaves with that line or lands after the hold and re-marks the next one;
+  an edit still open across the hold over-marks, which fails safe. Ctrl+C
+  (`ShellInterruptLine`) used to clear the mark after the buffer's hold, so
+  a COM1 edit landing in between lost its mark and a local Enter ran it as
+  Local.
 - History entries keep their origin (`g_history_serial`, one bit per
   slot, parked per session). Recalling a COM1-typed entry with the arrows,
   `!!` or `!N` runs it as Serial again. That holds in `ShellSubmit` and for

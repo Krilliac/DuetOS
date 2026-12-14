@@ -19,9 +19,12 @@ WHY
         mark under that lock, so it cannot land between them), and drops a
         line whose session was wiped after the snapshot instead of
         dispatching it: a marked line runs bound as Serial whoever submits it (a
-        mixed line takes the lower trust), with no window between mark and
-        edit; the mark follows its console session and is cleared when the
-        line is submitted or discarded,
+        mixed line takes the lower trust); every clear of the mark (submit,
+        Ctrl+C discard, history wipe, session switch) runs in the same
+        g_history_lock hold that takes or drops the line it marks, so a COM1
+        edit either leaves with that line or lands after the hold and
+        re-marks the next one (an edit open across the hold over-marks,
+        which fails safe); the mark follows its console session,
       - history entries keep their origin: a recall of a COM1-typed entry
         (arrows, `!!`, `!N`, in ShellSubmit or nested in Dispatch) runs as
         Serial again,
@@ -241,8 +244,27 @@ class AuthChannelBindingContract(unittest.TestCase):
         self.assertIn("g_history_serial", push_locked)
 
     def test_mark_cleared_on_discard_and_parked_per_session(self) -> None:
+        # Ctrl+C drops the line and its mark in ONE g_history_lock hold.
+        # Clearing the mark after the buffer's hold let a complete COM1 edit
+        # land in the fresh line in between; the late clear erased its mark
+        # and a local Enter then ran COM1-typed text as Local.
         intr = body(SHELL, "void ShellInterruptLine()")
-        self.assertIn("__atomic_store_n(&g_line_from_serial, false", intr)
+        self.assertEqual(intr.count("SpinLockGuard guard(g_history_lock)"), 1)
+        self.assertNotIn("ReplaceLine(", intr)  # its own hold would split the two
+        hold = intr.index("SpinLockGuard guard(g_history_lock);")
+        hold_end = intr.index("\n    }\n", hold)
+        self.assertLess(hold, intr.index("g_len = 0;"))
+        self.assertLess(intr.index("VolatileZero(g_input, kInputMax);"), hold_end)
+        clear_mark = intr.index("__atomic_store_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);")
+        self.assertLess(hold, clear_mark)
+        self.assertLess(clear_mark, hold_end)
+        # No unlocked re-clear of the buffer or the mark after the hold.
+        self.assertEqual(intr.count("g_len = 0;"), 1)
+        self.assertEqual(intr.count("g_line_from_serial"), 1)
+        self.assertNotIn("g_input[0]", intr)
+        # Keystroke writers outside the lock never clear the mark.
+        for name in ("void ShellFeedChar(char c)", "void ShellBackspace()"):
+            self.assertNotIn("g_line_from_serial", body(SHELL, name), name)
         sw = body(SHELL, "bool ShellSwitchSession(")
         self.assertIn("HistoryOriginSwitchLocked(prev_sid, sid, outgoing)", sw)
         self.assertIn("__atomic_exchange_n(&g_line_from_serial, false", sw)

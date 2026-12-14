@@ -68,9 +68,10 @@ void ShellSubmit();
 /// open edit and marks the line before the edit; End marks it again after
 /// (the edit may have landed in the next line) and closes the count. A
 /// submit that snapshots the buffer while an edit is open, or after it,
-/// therefore always sees the mark: there is no window between mark and
-/// edit. The mark is cleared when a line is submitted or discarded. Any
-/// task context; lock-free (seq_cst atomics).
+/// therefore always sees the mark. The mark is cleared only in the same
+/// g_history_lock hold that takes or drops its line (submit, Ctrl+C
+/// discard, wipe, session switch), so an edit landing after that hold is
+/// re-marked by End. Any task context; lock-free (seq_cst atomics).
 void ShellSerialEditBegin();
 void ShellSerialEditEnd();
 struct ShellSerialEditScope
@@ -135,11 +136,13 @@ u32 ShellHistoryCount();
 /// lines. Acquires the leaf history spinlock (`g_history_lock`, lockdep
 /// class `kLockClassShellHistory`, order `CompositorLock -> g_history_lock`),
 /// which synchronizes history ring operations, recalls, session switches,
-/// and wipes; live keystroke writers (`ShellFeedChar`, `ShellBackspace`,
-/// `ShellSubmit`) still touch `g_input`/`g_len` outside `g_history_lock`,
-/// and closed mux slots are skipped (unreachable via recall because
-/// `ResetSlot` clears counts and first bytes, though prior bytes remain as
-/// memory residue until the slot is reused).
+/// and wipes; `ShellSubmit` and `ShellInterruptLine` take or drop the line
+/// together with its serial mark under it, while live keystroke writers
+/// (`ShellFeedChar`, `ShellBackspace`) still touch `g_input`/`g_len` outside
+/// `g_history_lock` (they never clear the mark), and closed mux slots are
+/// skipped (unreachable via recall because `ResetSlot` clears counts and
+/// first bytes, though prior bytes remain as memory residue until the slot
+/// is reused).
 void ShellHistorySecureWipe();
 
 /// klog post-emit hook — register at boot via

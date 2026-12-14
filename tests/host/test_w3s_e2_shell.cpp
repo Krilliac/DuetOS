@@ -6,7 +6,9 @@
 //                                      ShellHistoryPrev, ShellHistoryNext,
 //                                      LoadFallbackOriginLocked,
 //                                      ShellActiveSession, ShellSwitchSession,
-//                                      ShellSubmit
+//                                      ShellSubmit, ShellFeedChar,
+//                                      ShellSerialEditBegin/End,
+//                                      ShellInterruptLine
 //   kernel/shell/shell_live_update.cpp SubcmdCheckpointList,
 //                                      SubcmdCheckpointVerify (+ ParseU32,
 //                                      CheckpointStateName)
@@ -270,6 +272,10 @@ u32 g_serial_edits = 0;
 #include "w3s_e2_active_session.inc"
 #include "w3s_e2_switch_session.inc"
 #include "w3s_e2_submit.inc"
+#include "w3s_e2_feed_char.inc"
+#include "w3s_e2_serial_edit_begin.inc"
+#include "w3s_e2_serial_edit_end.inc"
+#include "w3s_e2_interrupt_line.inc"
 } // namespace duetos::core
 
 namespace
@@ -588,6 +594,86 @@ void TestSerialSubmitRacingWipeNeverRunsLocal()
     duetos::sync::g_w3_unlock_skip.store(0u, std::memory_order_release);
 }
 
+// A complete COM1 edit (what serial_input.cpp's HandleByte does for each
+// printable byte under ShellSerialEditScope).
+constexpr const char* kW3SerialAfterIntr = "echo com1-after-intr";
+void InjectSerialEdit()
+{
+    using namespace duetos::core;
+    ShellSerialEditBegin();
+    for (const char* c = kW3SerialAfterIntr; *c != '\0'; ++c)
+    {
+        ShellFeedChar(*c);
+    }
+    ShellSerialEditEnd();
+}
+
+// Ctrl+C (ShellInterruptLine) racing a complete COM1 edit at EVERY lock
+// release inside it: the edit lands in the fresh line, its serial mark
+// survives, and a later local Enter runs it bound as Serial, never as Local.
+// Old code cleared the mark unlocked after ReplaceLine's hold, so an edit in
+// that gap lost its mark and the local Enter dispatched it as Local.
+void TestInterruptRacingSerialEditKeepsMark()
+{
+    using namespace duetos::core;
+    video::ConsoleMuxReset();
+    g_shell_session = video::kConsoleSessionDefault;
+    ShellHistorySecureWipe();
+
+    // Count the lock releases of an un-raced Ctrl+C on a local line.
+    std::strcpy(g_input, "echo local-typed");
+    g_len = 16u;
+    const u32 before = duetos::sync::g_w3_lock_releases.load(std::memory_order_relaxed);
+    ShellInterruptLine();
+    const u32 releases = duetos::sync::g_w3_lock_releases.load(std::memory_order_relaxed) - before;
+    EXPECT_TRUE(releases >= 1u);
+    EXPECT_EQ(g_len, 0u);
+    EXPECT_TRUE(AllZero(g_input, sizeof(g_input)));
+    EXPECT_TRUE(g_interrupt);
+    g_interrupt = false;
+
+    for (u32 k = 0; k < releases; ++k)
+    {
+        ShellHistorySecureWipe();
+        sh::g_w3_dispatch_calls = 0;
+        sh::g_w3_local_dispatches = 0;
+        sh::g_w3_last_dispatched.clear();
+        std::strcpy(g_input, "echo local-typed");
+        g_len = 16u;
+        duetos::sync::g_w3_unlock_skip.store(k, std::memory_order_release);
+        duetos::sync::g_w3_unlock_once.store(&InjectSerialEdit, std::memory_order_release);
+        ShellInterruptLine();
+        EXPECT_EQ(duetos::sync::g_w3_unlock_once.load(std::memory_order_acquire), nullptr); // the edit ran
+        g_interrupt = false;
+        // The line now holds COM1 text: it must still carry the serial mark.
+        EXPECT_TRUE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
+        // A local Enter (unbound task) submits it: Serial, never Local.
+        EXPECT_FALSE(g_w3_bound);
+        ShellSubmit();
+        EXPECT_EQ(sh::g_w3_local_dispatches, 0u);
+        if (sh::g_w3_dispatch_calls != 0u)
+        {
+            EXPECT_TRUE(sh::g_w3_last_dispatch_channel == AuthChannel::Serial);
+            EXPECT_TRUE(sh::g_w3_last_dispatched == kW3SerialAfterIntr);
+        }
+        EXPECT_FALSE(g_w3_bound);
+        EXPECT_FALSE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
+    }
+    duetos::sync::g_w3_unlock_skip.store(0u, std::memory_order_release);
+
+    // An edit still open across Ctrl+C re-marks the new line when it ends:
+    // over-marking fails safe.
+    ShellHistorySecureWipe();
+    ShellSerialEditBegin();
+    ShellInterruptLine();
+    g_interrupt = false;
+    ShellSerialEditEnd();
+    EXPECT_TRUE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
+    EXPECT_EQ(g_serial_edits, 0u);
+    ShellHistorySecureWipe();
+    EXPECT_FALSE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
+}
+
 // Deterministic recall-vs-wipe race proof: when ShellHistorySecureWipe runs
 // right after ShellHistoryPrev or ShellHistoryNext copies an entry out of
 // g_history (triggered on the exact lock release between copy and apply),
@@ -841,6 +927,7 @@ int main()
     TestHistorySecureWipeAllSessions();
     TestSubmitRacingWipeDoesNotPush();
     TestSerialSubmitRacingWipeNeverRunsLocal();
+    TestInterruptRacingSerialEditKeepsMark();
     TestRecallRacingWipeDoesNotLand();
     TestMergedSwitchAndFallbackSingleLock();
     TestConcurrentSwitchPreservesSerialOrigin();
