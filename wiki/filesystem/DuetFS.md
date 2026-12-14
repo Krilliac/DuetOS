@@ -194,11 +194,89 @@ struct FsckReport {
 ```
 
 With `repair = 1`, fsck rewrites the bitmap to match the recomputed
-should-be bitmap and rewrites the SB with a fresh `free_blocks` count
+should-be bitmap, sets each named node's `link_count` to the number of
+dirents naming it (it lowers a count only when the dirent walk read every
+directory block and slot, with `bad_extents == 0`; otherwise it only
+raises), and rewrites the SB with a fresh `free_blocks` count
 and CRC. Orphan nodes and `parent_id` cycles are reported but not
 automatically recycled yet; until node clearing is journaled, repair
 keeps their extents pinned instead of risking reuse behind a live
 node-table entry.
+
+### Crash ordering and read-only mounts
+
+A journal transaction carries at most 7 blocks, so operations that touch
+two directories or a directory and a separate inode commit as several
+transactions. Their order keeps every commit boundary safe:
+
+- **`link_count` covers every name.** `link` raises the target's
+  `link_count` before adding the dirent; a cross-directory `rename`
+  raises the source's count, adds the new dirent, removes the old one,
+  then restores the count (with the `parent_id` update) and frees or
+  decrements a replaced inode last. A power loss at any point leaves at
+  worst an over-count or an unnamed node (a leak: fsck reports it, repair
+  fixes an over-count on a named node), never a second name the count
+  does not cover, whose unlink would free an inode the other name still
+  points at.
+- **Error paths lower a count only on a settled answer.** A dirent update
+  can return an error after its journal transaction committed, so on
+  failure `link`, `rename` and `create_*` re-read the name
+  (`settled_dirent_target`): a raised `link_count` drops back, or a new
+  node is rolled back, only when the journal is clear and the name is
+  known not to point at the node. An unknown answer keeps the over-count
+  or the node (a leak). If a `rename`'s old-name removal reports an error,
+  the old name is re-read the same way: gone means the move is finished,
+  still naming the source means the new name is taken back, and unknown
+  (a pending transaction or a failed read) keeps both names under the
+  raised count, so the source never ends up with no name.
+- **A node gives up its block only once it is known unused.** `write_node`
+  can fail after its transaction committed, so `create_*` frees the new
+  node's block after a failed node write only when the journal is clear
+  and the node re-reads as unused. A rollback clears the node first and
+  frees the block only after that write succeeded. Otherwise the node
+  keeps the block (a leak), and no node ever owns a block the bitmap
+  calls free.
+- **A failed re-sync stops metadata writes.** After a failed commit
+  (`write_node` included) the `Fs` replays a committed transaction and
+  reloads its in-memory CRC table (and bitmap) from disk. If that replay
+  or reload fails, the in-memory copies may still hold the failed
+  transaction's CRCs or frees, so `Fs::meta_stale` is set and every later
+  metadata write (node writes, commits, block allocation and frees, data
+  block writes, `sync`) refuses with `kStatusIo` until the next mount.
+  Each FFI call opens a fresh `Fs`, so this lasts one call.
+- **A pending committed transaction blocks new ones.** `journal::apply`
+  reads the descriptor first and refuses (`kStatusIo`) while a COMMITTED
+  transaction is still pending (an earlier apply failed after its commit
+  and the replay attempt failed too). Staging new payloads would destroy
+  the only copy of that transaction's unwritten targets; the next mount
+  replays it with fresh in-memory state.
+- **Nodes are complete before they are named.** `create_symlink` writes
+  the target block and size before the node and the dirent commit, so a
+  crash or I/O error never publishes an empty symlink.
+- **Read-only devices never read a half-applied transaction.** A
+  read-only device cannot replay the journal. Every FFI call wraps its
+  device in `journal::ReplayView`, which on a read-only device overlays a
+  committed-but-unapplied transaction (validated exactly as replay
+  validates it) so reads see the post-replay volume; the descriptor stays
+  COMMITTED for the next read-write mount. `Fs::open` on a read-only
+  device refuses the mount (`kStatusCorrupt`) when a committed
+  transaction is not visible at its targets, so a bare device or a view
+  that could not load its overlay fails closed. Like a read-write mount,
+  it also refuses (`kStatusCorrupt`) a COMMITTED descriptor that fails
+  its CRC or its target checks; before this change a read-only mount
+  ignored the descriptor. `duetfs_probe` reads only the superblock and
+  skips the overlay (no journal reads, no allocation).
+
+`src/crash_order_tests.rs` rebuilds the image at every crash point of
+`link`, three cross-directory `rename` shapes and `create_symlink`, runs
+`link`, `rename`, `create_file` and `create_symlink` under every transient
+write-fault window (up to 16 consecutive failed writes, dropped or
+landed) and under one failed write followed by read faults (one failed
+read, or every read, after skipping up to 24), checking that counts cover
+names, that every node named before the operation is still named, and
+that no node owns a free or shared block. It also covers the read-only
+cases, the fsck rule above, and the stale-metadata refusal; the boot self-test checks the read-only view
+of an injected committed transaction.
 
 **Known limits (v8):**
 

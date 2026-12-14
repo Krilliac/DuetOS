@@ -28,7 +28,7 @@
 //   4. Clear: write descriptor with state == EMPTY. Marks the txn
 //      done; subsequent mounts skip replay.
 //
-// Replay (run on every Fs::open):
+// Replay (run on every read-write Fs::open):
 //
 //   - Read descriptor. If magic doesn't match, treat as EMPTY.
 //   - If state == COMMITTED and descriptor CRC verifies:
@@ -39,6 +39,18 @@
 //       Otherwise copy each slot to its target and clear.
 //   - Else: clear if state != EMPTY (sanitises a spurious magic).
 //
+// Read-only devices cannot be replayed (the write would be refused), and
+// a committed txn whose apply was cut short leaves its targets
+// half-updated. Two pieces keep a read-only mount honest:
+//
+//   - `ReplayView` wraps a read-only device and serves each committed
+//     target LBA from its journal slot, so reads see the post-replay
+//     volume without writing anything (the FFI wraps every device in it).
+//   - `Fs::open` on a read-only device calls `committed_txn_visible` and
+//     refuses the mount (Corrupt) when a committed txn is not visible at
+//     its targets, so no caller (a bare device, or a view that could not
+//     load the overlay) ever reads a half-applied transaction.
+//
 // Bounds:
 //   - MAX_JOURNAL_OPS == JOURNAL_BLOCKS - 1. Caller batches at most
 //     this many writes per txn; larger batches split into multiple
@@ -46,13 +58,15 @@
 //     for v5 — every internal caller writes <= 1 metadata block per
 //     mutation).
 
-use crate::block_dev::{BlockBuf, BlockDevice};
+use alloc::vec::Vec;
+
+use crate::block_dev::{BlockBuf, BlockDevice, BlockError, BlockResult};
 use crate::crc32::crc32;
 use crate::format::{
     DiskLayout, BLOCK_SIZE, JOURNAL_DESCRIPTOR_MAGIC, JOURNAL_STATE_COMMITTED, JOURNAL_STATE_EMPTY, MAX_JOURNAL_OPS,
     SUPERBLOCK_LBA,
 };
-use crate::fs::{FsError, FsResult};
+use crate::fs::{read_validated_superblock, FsError, FsResult};
 
 /// Validate that a journal target LBA lies inside the volume
 /// (`total_blocks`, already clamped to the device by the caller) and
@@ -115,7 +129,7 @@ impl JournalDescriptor {
     }
 }
 
-fn read_descriptor<D: BlockDevice + ?Sized>(dev: &mut D, jlba: u32) -> FsResult<JournalDescriptor> {
+fn read_descriptor<D: BlockDevice + ?Sized>(dev: &D, jlba: u32) -> FsResult<JournalDescriptor> {
     let mut block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
     dev.read_block(jlba, &mut *block).map_err(|_| FsError::Io)?;
     let mut d = JournalDescriptor::empty();
@@ -180,6 +194,19 @@ pub fn apply<D: BlockDevice + ?Sized>(
             return Err(FsError::Invalid);
         }
     }
+    // 0. Never stage over a pending COMMITTED txn. One is left behind when
+    // an earlier apply failed after its commit and the caller's replay
+    // attempt failed too; its slots are then the only copy of targets it
+    // may not have written. Staging new payloads would destroy them and
+    // leave that txn half-applied for good. Refuse rather than replay
+    // here: the caller built these ops from in-memory state (bitmap, CRC
+    // table) that may predate the pending txn, so the next mount, which
+    // replays with fresh state, is the only safe place to finish it.
+    // Cost: one descriptor read per transaction.
+    let pending = read_descriptor(dev, jlba)?;
+    if pending.magic == JOURNAL_DESCRIPTOR_MAGIC && pending.state == JOURNAL_STATE_COMMITTED {
+        return Err(FsError::Io);
+    }
     // 1. Stage payloads to journal slots.
     let mut targets = [0u32; MAX_JOURNAL_OPS];
     let mut crcs = [0u32; MAX_JOURNAL_OPS];
@@ -232,37 +259,9 @@ pub fn replay<D: BlockDevice + ?Sized>(dev: &mut D, layout: &DiskLayout) -> FsRe
         }
         return Ok(next);
     }
-    // COMMITTED — verify descriptor CRC.
-    let want = d.descriptor_crc;
-    let got = compute_descriptor_crc(&d);
-    if want != got {
-        // Torn descriptor: leave alone for fsck. Don't clear — clearing
-        // would lose the only evidence the txn started.
-        return Err(FsError::Corrupt);
-    }
-    if (d.op_count as usize) > MAX_JOURNAL_OPS {
-        return Err(FsError::Corrupt);
-    }
-    let Some(effective_blocks) = journal_bound(dev, layout) else {
-        return Err(FsError::Corrupt);
-    };
-    // Verify EVERY target LBA and payload CRC before applying ANY write so a
-    // hostile committed descriptor can never overwrite the superblock, the
-    // journal itself, the snapshot slot, or out-of-range blocks.
+    // COMMITTED: verify everything before applying ANY write.
     let mut buf = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
-    for i in 0..d.op_count as usize {
-        if !is_valid_journal_target(d.targets[i], layout, effective_blocks) {
-            return Err(FsError::Corrupt);
-        }
-        let slot_lba = jlba + 1 + i as u32;
-        dev.read_block(slot_lba, &mut *buf).map_err(|_| FsError::Io)?;
-        if crc32(&*buf) != d.payload_crcs[i] {
-            // Torn payload — abort replay; leave descriptor as
-            // COMMITTED so fsck (or a subsequent mount with intact
-            // payloads) can finish the apply.
-            return Err(FsError::Corrupt);
-        }
-    }
+    validate_committed(dev, layout, &d, &mut buf)?;
     // Apply.
     for i in 0..d.op_count as usize {
         let slot_lba = jlba + 1 + i as u32;
@@ -273,6 +272,187 @@ pub fn replay<D: BlockDevice + ?Sized>(dev: &mut D, layout: &DiskLayout) -> FsRe
     let cleared = JournalDescriptor::empty();
     write_descriptor(dev, jlba, &cleared)?;
     Ok(d.txn_id.saturating_add(1).max(1))
+}
+
+/// Verify a COMMITTED descriptor before anything acts on it: descriptor
+/// CRC, op_count, EVERY target LBA and EVERY payload CRC, so a hostile
+/// committed descriptor can never overwrite (or, through `ReplayView`,
+/// shadow) the superblock, the journal itself, the snapshot slot, or
+/// out-of-range blocks. Shared by `replay`, `committed_txn_visible` and
+/// `ReplayView::new` so all three accept exactly the same transactions.
+/// `buf` is scratch for the payload reads.
+fn validate_committed<D: BlockDevice + ?Sized>(
+    dev: &D,
+    layout: &DiskLayout,
+    d: &JournalDescriptor,
+    buf: &mut [u8; BLOCK_SIZE],
+) -> FsResult<()> {
+    if d.descriptor_crc != compute_descriptor_crc(d) {
+        // Torn descriptor: leave alone for fsck. Don't clear — clearing
+        // would lose the only evidence the txn started.
+        return Err(FsError::Corrupt);
+    }
+    if (d.op_count as usize) > MAX_JOURNAL_OPS {
+        return Err(FsError::Corrupt);
+    }
+    let Some(effective_blocks) = journal_bound(dev, layout) else {
+        return Err(FsError::Corrupt);
+    };
+    for i in 0..d.op_count as usize {
+        if !is_valid_journal_target(d.targets[i], layout, effective_blocks) {
+            return Err(FsError::Corrupt);
+        }
+        let slot_lba = layout.journal_lba + 1 + i as u32;
+        dev.read_block(slot_lba, &mut buf[..]).map_err(|_| FsError::Io)?;
+        if crc32(&buf[..]) != d.payload_crcs[i] {
+            // Torn payload — leave the descriptor as COMMITTED so fsck
+            // (or a later mount with intact payloads) can finish it.
+            return Err(FsError::Corrupt);
+        }
+    }
+    Ok(())
+}
+
+/// Read the descriptor and return it only when it holds a validated
+/// COMMITTED transaction. `Ok(None)` = nothing to replay (EMPTY or an
+/// unrecognised magic, which replay would sanitise to EMPTY).
+fn read_committed<D: BlockDevice + ?Sized>(
+    dev: &D,
+    layout: &DiskLayout,
+    buf: &mut [u8; BLOCK_SIZE],
+) -> FsResult<Option<JournalDescriptor>> {
+    if journal_bound(dev, layout).is_none() {
+        return Err(FsError::Corrupt);
+    }
+    let d = read_descriptor(dev, layout.journal_lba)?;
+    if d.magic != JOURNAL_DESCRIPTOR_MAGIC || d.state != JOURNAL_STATE_COMMITTED {
+        return Ok(None);
+    }
+    validate_committed(dev, layout, &d, buf)?;
+    Ok(Some(d))
+}
+
+/// Read-only mount gate. `Ok(true)` when the journal holds no committed
+/// transaction, or when every target of the committed one already reads
+/// back its payload (the apply finished but the clear did not, or a
+/// `ReplayView` presents the replayed blocks). `Ok(false)` when some
+/// target still holds pre-transaction bytes: the volume is half-updated
+/// and needs a read-write replay first. A committed descriptor that
+/// replay would reject is `Err(Corrupt)`, exactly as on a read-write
+/// mount.
+pub(crate) fn committed_txn_visible<D: BlockDevice + ?Sized>(dev: &D, layout: &DiskLayout) -> FsResult<bool> {
+    let mut buf = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+    let Some(d) = read_committed(dev, layout, &mut buf)? else {
+        return Ok(true);
+    };
+    for i in 0..d.op_count as usize {
+        dev.read_block(d.targets[i], &mut *buf).map_err(|_| FsError::Io)?;
+        if crc32(&*buf) != d.payload_crcs[i] {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Read-only view of a device with its committed-but-unapplied journal
+/// transaction overlaid: a read of a target LBA returns the payload the
+/// replay would have written there; every other read (including the
+/// descriptor, which stays COMMITTED) passes through, as do writes.
+///
+/// The overlay is loaded only when the wrapped device is read-only (a
+/// read-write mount replays for real in `Fs::open`), its superblock
+/// validates, and the journal holds a transaction `replay` would accept.
+/// Any failure (including allocation) leaves the overlay empty, and
+/// `Fs::open`'s `committed_txn_visible` gate then refuses the mount:
+/// fail closed, never a half-applied read.
+///
+/// Ownership: owns the wrapped device and up to MAX_JOURNAL_OPS heap
+/// payload blocks (allocated only when a committed txn exists). Lives for
+/// one FFI call; not shared across threads.
+pub(crate) struct ReplayView<D: BlockDevice> {
+    inner: D,
+    overlay_targets: [u32; MAX_JOURNAL_OPS],
+    overlay: Vec<BlockBuf>,
+}
+
+impl<D: BlockDevice> ReplayView<D> {
+    /// Wrap `inner` with no overlay: every read and write passes through.
+    /// For callers that read only blocks a journal txn can never target
+    /// (`duetfs_probe` reads the superblock alone), so they skip the
+    /// journal reads and allocations of `new`.
+    pub(crate) fn passthrough(inner: D) -> Self {
+        Self {
+            inner,
+            overlay_targets: [0; MAX_JOURNAL_OPS],
+            overlay: Vec::new(),
+        }
+    }
+
+    pub(crate) fn new(inner: D) -> Self {
+        let mut view = Self::passthrough(inner);
+        if view.inner.is_read_only() && view.load_overlay().is_err() {
+            view.overlay.clear();
+        }
+        view
+    }
+
+    fn load_overlay(&mut self) -> FsResult<()> {
+        let (_, layout) = read_validated_superblock(&self.inner)?;
+        let mut buf = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        let Some(d) = read_committed(&self.inner, &layout, &mut buf)? else {
+            return Ok(());
+        };
+        let count = d.op_count as usize;
+        self.overlay.try_reserve_exact(count).map_err(|_| FsError::Io)?;
+        for i in 0..count {
+            let mut payload = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+            let slot_lba = layout.journal_lba + 1 + i as u32;
+            self.inner
+                .read_block(slot_lba, &mut *payload)
+                .map_err(|_| FsError::Io)?;
+            // Re-check against the descriptor: the slot was validated a
+            // moment ago, but a second read of a device is a second read.
+            if crc32(&*payload) != d.payload_crcs[i] {
+                return Err(FsError::Corrupt);
+            }
+            self.overlay_targets[i] = d.targets[i];
+            self.overlay.push(payload);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overlaid_blocks(&self) -> usize {
+        self.overlay.len()
+    }
+}
+
+impl<D: BlockDevice> BlockDevice for ReplayView<D> {
+    fn block_count(&self) -> u32 {
+        self.inner.block_count()
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.inner.is_read_only()
+    }
+
+    fn read_block(&self, lba: u32, dst: &mut [u8]) -> BlockResult<()> {
+        // Replay applies ops in order, so a later op for the same LBA
+        // wins: search from the end.
+        let count = self.overlay.len();
+        if let Some(i) = self.overlay_targets[..count].iter().rposition(|&t| t == lba) {
+            if dst.len() != BLOCK_SIZE {
+                return Err(BlockError::OutOfRange);
+            }
+            dst.copy_from_slice(&*self.overlay[i]);
+            return Ok(());
+        }
+        self.inner.read_block(lba, dst)
+    }
+
+    fn write_block(&mut self, lba: u32, src: &[u8]) -> BlockResult<()> {
+        self.inner.write_block(lba, src)
+    }
 }
 
 /// Read the on-disk descriptor without replaying. Used by fsck and

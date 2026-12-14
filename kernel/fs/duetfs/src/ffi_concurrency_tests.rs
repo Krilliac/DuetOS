@@ -248,7 +248,11 @@ fn per_call_cap_bounds_work_not_file_size() {
     assert_eq!(lookup(&desc, f).1.size_bytes, 5 * MIB + 4096);
 
     // Truncate to 100 MiB works while the volume has room.
-    assert_eq!(unsafe { duetfs_truncate(&desc, id, 100 * MIB) }, STATUS_OK, "truncate to 100 MiB");
+    assert_eq!(
+        unsafe { duetfs_truncate(&desc, id, 100 * MIB) },
+        STATUS_OK,
+        "truncate to 100 MiB"
+    );
     assert_eq!(lookup(&desc, f).1.size_bytes, 100 * MIB);
 
     // An end offset past the u32 format limit is refused (no wrap).

@@ -7,7 +7,8 @@
 //      tables; flag mismatches.
 //   3. Read every metadata + data block back, recompute its CRC,
 //      and compare to the stored CRC table entry.
-//   4. Optionally repair (rewrite the bitmap + CRC table + SB).
+//   4. Optionally repair (rewrite the bitmap + CRC table + SB, and set
+//      each named node's link_count to its derived dirent count).
 
 use alloc::vec::Vec;
 
@@ -67,6 +68,9 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         // their extents as pinned. The signal is explicit in
         // report.orphan_nodes until a future repair slice can clear
         // those nodes safely.
+        // GAP: repair leaves orphan nodes (a crash mid create / unlink /
+        // rename can strand one, by design a leak) allocated — revisit
+        // when node clearing is journaled.
         let mut reachable = [false; NODE_COUNT as usize];
         let mut stack = [0u32; NODE_COUNT as usize];
         let mut top: usize = 0;
@@ -377,6 +381,14 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             }
         }
 
+        // Repair may LOWER a link_count to the derived name count only when
+        // the walk counted every dirent: a skipped block or slot (any
+        // bad_extents, which also covers a directory whose extents could
+        // not be loaded) may hold a name the count still has to cover, and
+        // lowering under a live name lets one unlink free an inode another
+        // name points at. Raising is always safe.
+        let dirent_walk_complete = report.bad_extents == 0;
+
         // Re-walk: compare derived ref_count to each node's
         // link_count and flag nodes that are either unreachable from
         // root or whose parent_id chain never reaches root (cycle,
@@ -394,6 +406,22 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             let derived = ref_count[id as usize];
             if derived != node.link_count {
                 report.link_count_mismatch += 1;
+                // link / cross-dir rename raise link_count before adding
+                // the second name (ops.rs), so a crash mid-operation leaves
+                // an over-count. Repair sets the count to the names that
+                // exist (lowering only after a complete walk, see above).
+                // derived == 0 is an orphan (not recycled yet, see the
+                // reachability note above); a node whose other fields fail
+                // validation (write_node: Invalid) is left alone.
+                let may_set = derived > node.link_count || dirent_walk_complete;
+                if repair && derived > 0 && may_set && !self.dev.is_read_only() {
+                    let mut fixed = node;
+                    fixed.link_count = derived;
+                    match self.write_node(id, &fixed) {
+                        Ok(()) | Err(FsError::Invalid) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
             }
 
             let mut parent_ok = false;

@@ -48,6 +48,8 @@ mod xattr;
 #[cfg(test)]
 mod cow_tests;
 #[cfg(test)]
+mod crash_order_tests;
+#[cfg(test)]
 mod dirent_tests;
 #[cfg(test)]
 mod ffi_concurrency_tests;

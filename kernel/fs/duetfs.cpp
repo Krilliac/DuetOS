@@ -512,6 +512,28 @@ bool EnsureRootFile(const Device& dev, const char* path, usize path_with_nul, co
         Expect(duetfs_probe(&scratch) == 1, "probe failed pre-replay");
         Expect(duetfs_journal_state(&scratch) == 1, "read-only probe unexpectedly cleared journal");
 
+        // A read-only device cannot replay: its FFI view overlays the
+        // committed txn, so it reads the post-replay block, mounts, and
+        // leaves the descriptor COMMITTED (triage B7).
+        {
+            Device read_only_view = scratch;
+            read_only_view.read_only = 1;
+            u8* ro_read = buf.buf_b;
+            ExpectStatus(duetfs_block_read(&read_only_view, tail_lba, ro_read), kStatusOk,
+                         "read-only block_read failed with a committed txn");
+            for (u32 i = 0; i < kBlockSize; ++i)
+            {
+                if (ro_read[i] != torn_payload[i])
+                {
+                    duetos::core::PanicWithValue("duetfs/selftest", "read-only view missed the committed txn", i);
+                }
+            }
+            LookupResult ro_res{};
+            ExpectStatus(duetfs_lookup(&read_only_view, reinterpret_cast<const u8*>("/"), 2, &ro_res), kStatusOk,
+                         "read-only mount refused a replayable committed txn");
+            Expect(duetfs_journal_state(&scratch) == 1, "read-only mount cleared the journal");
+        }
+
         // Trigger Fs::open via duetfs_lookup — replays the committed journal txn.
         LookupResult replay_res{};
         ExpectStatus(duetfs_lookup(&scratch, reinterpret_cast<const u8*>("/"), 2, &replay_res), kStatusOk,

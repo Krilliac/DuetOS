@@ -28,7 +28,7 @@ use crate::format::{
     SYMLINK_TARGET_MAX, XATTR_NAME_MAX, XATTR_VALUE_MAX,
 };
 use crate::fs::{read_validated_superblock, Fs, FsError};
-use crate::journal;
+use crate::journal::{self, ReplayView};
 use crate::meta_lock::MetaLockGuard;
 use crate::mkfs;
 use crate::path::split_parent_and_name;
@@ -233,7 +233,7 @@ unsafe fn ffi_write_optional<T: Copy>(out: *mut T, value: T) -> bool {
 // with respect to every other FFI call. `Fs` values are declared after
 // the device, so they drop (and finish any write-back) before the lock.
 unsafe fn make_dev(desc: *const DuetFsDevice) -> Option<FfiDev> {
-    match unsafe { make_dev_or_refused(desc) } {
+    match unsafe { make_dev_or_refused(desc, true) } {
         DevOpen::Ready(dev) => Some(dev),
         DevOpen::BadDescriptor | DevOpen::LockRefused => None,
     }
@@ -248,8 +248,10 @@ enum DevOpen {
 
 /// make_dev, telling a refused lock apart from a bad descriptor (probe
 /// must not report a real volume as "not DuetFS" just because it could
-/// not look).
-unsafe fn make_dev_or_refused(desc: *const DuetFsDevice) -> DevOpen {
+/// not look). `replay_overlay` = wrap the device in `ReplayView::new` (on
+/// a read-only device it reads the journal and overlays a committed txn);
+/// false = `ReplayView::passthrough` (no journal reads, no allocation).
+unsafe fn make_dev_or_refused(desc: *const DuetFsDevice, replay_overlay: bool) -> DevOpen {
     if ffi_range(desc, 1).is_none() {
         return DevOpen::BadDescriptor;
     }
@@ -264,17 +266,27 @@ unsafe fn make_dev_or_refused(desc: *const DuetFsDevice) -> DevOpen {
         read_only: d.read_only != 0,
     };
     // A refused lock (caller in a critical section) fails the call closed.
+    // The ReplayView is built under the lock: on a read-only device it
+    // reads the journal to overlay a committed-but-unapplied txn.
     match MetaLockGuard::acquire() {
-        Some(meta) => DevOpen::Ready(FfiDev { _meta: meta, dev }),
+        Some(meta) => DevOpen::Ready(FfiDev {
+            _meta: meta,
+            dev: if replay_overlay {
+                ReplayView::new(dev)
+            } else {
+                ReplayView::passthrough(dev)
+            },
+        }),
         None => DevOpen::LockRefused,
     }
 }
 
 /// Device of one FFI call plus its hold of the metadata lock. Owned by
-/// the FFI function's stack frame; never retained across calls.
+/// the FFI function's stack frame; never retained across calls. Field
+/// order matters: `dev` (and its overlay) drops before `_meta` releases.
 struct FfiDev {
+    dev: ReplayView<ExternBlockDevice>,
     _meta: MetaLockGuard,
-    dev: ExternBlockDevice,
 }
 
 impl BlockDevice for FfiDev {
@@ -309,7 +321,10 @@ unsafe fn cstr_to_slice(p: *const c_uchar, max: usize, _scope: &()) -> Option<&[
 /// for the duration of the call; DuetFS never retains them after returning.
 #[no_mangle]
 pub unsafe extern "C" fn duetfs_probe(desc: *const DuetFsDevice) -> c_uint {
-    let dev = match unsafe { make_dev_or_refused(desc) } {
+    // No replay overlay: probe reads only the superblock, which no journal
+    // txn may target (is_valid_journal_target), so the overlay could never
+    // change its answer and would cost journal reads and heap blocks.
+    let dev = match unsafe { make_dev_or_refused(desc, false) } {
         DevOpen::Ready(dev) => dev,
         DevOpen::BadDescriptor => return 0,
         DevOpen::LockRefused => return PROBE_REFUSED,

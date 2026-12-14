@@ -116,6 +116,16 @@ pub struct Fs<'d, D: BlockDevice + ?Sized + 'd> {
     /// machine runs off the descriptor's `state` field), so a
     /// saturating increment is fine.
     pub(crate) next_txn_id: u32,
+    /// Set when re-syncing with the disk after a failed commit itself
+    /// fails (`resync_after_failed_commit`): the replay of a committed txn
+    /// failed, or reloading `bitmap` / `crc_table` failed. The in-memory
+    /// copies may then hold the failed txn's uncommitted frees and CRCs
+    /// (or a half-applied txn's state), and any later write of them (a
+    /// bitmap or CRC-table flush, or a txn carrying those blocks) would
+    /// persist state that never committed. Every metadata write refuses
+    /// with Io while it is set (`refuse_if_meta_stale`); the next mount
+    /// reloads from disk (each FFI call opens a fresh `Fs`).
+    pub(crate) meta_stale: bool,
 }
 
 pub(crate) fn extent_is_valid(extent: Extent, data_lba: u32, total_blocks: u32) -> bool {
@@ -280,11 +290,16 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         sb.total_blocks = layout.total_blocks;
         // Replay any committed-but-unfinished journal txn. Must run
         // BEFORE we load the bitmap / crc_table so a torn write to
-        // either of those structures gets rolled forward first. On a
-        // read-only mount the journal can still hold a committed txn;
-        // skip replay (the dev refuses writes anyway) and accept that
-        // structural integrity matches whatever's on disk.
+        // either of those structures gets rolled forward first. A
+        // read-only device cannot be replayed (it refuses writes), so
+        // mount it only when any committed txn is already visible at
+        // its targets: applied-but-not-cleared, or presented by a
+        // journal::ReplayView overlay (the FFI wraps every device in
+        // one). Otherwise the volume would read half-updated: refuse.
         let next_txn_id = if dev.is_read_only() {
+            if !journal::committed_txn_visible(&*dev, &layout)? {
+                return Err(FsError::Corrupt);
+            }
             1
         } else {
             journal::replay(dev, &layout)?
@@ -298,7 +313,40 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             bitmap,
             crc_table,
             next_txn_id,
+            meta_stale: false,
         })
+    }
+
+    /// Io while `meta_stale` is set. Called first by every path that
+    /// persists the in-memory bitmap or CRC table.
+    pub(crate) fn refuse_if_meta_stale(&self) -> FsResult<()> {
+        if self.meta_stale {
+            return Err(FsError::Io);
+        }
+        Ok(())
+    }
+
+    /// Re-sync the in-memory metadata with the disk after a failed commit:
+    /// replay any committed-but-unapplied txn first (so the reload sees the
+    /// post-commit state, not a half-applied one), then reload the CRC
+    /// table and, with `reload_bitmap`, the bitmap. A failed replay or
+    /// reload sets `meta_stale`.
+    pub(crate) fn resync_after_failed_commit(&mut self, reload_bitmap: bool) {
+        if !self.dev.is_read_only() {
+            match journal::replay(self.dev, &self.layout) {
+                Ok(next) => self.next_txn_id = next,
+                Err(_) => self.meta_stale = true,
+            }
+        }
+        if reload_bitmap {
+            match BitmapAllocator::load(self.dev, self.sb.total_blocks) {
+                Ok(reloaded) => self.bitmap = reloaded,
+                Err(_) => self.meta_stale = true,
+            }
+        }
+        if self.crc_table.reload_from_disk(self.dev).is_err() {
+            self.meta_stale = true;
+        }
     }
 
     #[allow(dead_code)]
@@ -318,6 +366,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
 
     #[allow(dead_code)]
     pub fn sync(&mut self) -> FsResult<()> {
+        self.refuse_if_meta_stale()?;
         self.bitmap.flush(self.dev).map_err(|_| FsError::Io)?;
         self.crc_table.flush(self.dev).map_err(|_| FsError::Io)?;
         Ok(())
@@ -355,6 +404,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     }
 
     pub(crate) fn write_node(&mut self, id: u32, node: &Node) -> FsResult<()> {
+        self.refuse_if_meta_stale()?;
         if id >= self.sb.node_count {
             return Err(FsError::Invalid);
         }
@@ -400,7 +450,14 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             .crc_table
             .materialise_dirty(&mut ops[1..])
             .ok_or(FsError::Invalid)?;
-        journal::apply(self.dev, &self.layout, txn_id, &ops[..1 + crc_ops])?;
+        if let Err(e) = journal::apply(self.dev, &self.layout, txn_id, &ops[..1 + crc_ops]) {
+            // Same recovery as the other commit paths: finish a txn that
+            // committed before the failure, and drop the CRC staged above
+            // (a later flush would otherwise persist a CRC for a node block
+            // that never changed).
+            self.resync_after_failed_commit(false);
+            return Err(e);
+        }
         self.crc_table.mark_clean();
         Ok(())
     }
@@ -423,23 +480,15 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     /// or any live block's CRC), a power loss before the final commit still
     /// leaves the pre-write filesystem 100% consistent and `fsck`-clean.
     pub(crate) fn commit_node_and_bitmap(&mut self, id: u32, node: &Node) -> FsResult<()> {
+        self.refuse_if_meta_stale()?;
         let res = self.commit_node_and_bitmap_inner(id, node);
         if res.is_err() {
-            // Replay any committed-but-unapplied journal transaction first so
-            // the reloaded bitmap and CRC table match the post-commit disk
-            // state rather than a partially applied transaction.
-            if !self.dev.is_read_only() {
-                if let Ok(next) = journal::replay(self.dev, &self.layout) {
-                    self.next_txn_id = next;
-                }
-            }
-            // Reload on-disk bitmap and CRC table in place so a failed commit
-            // never leaves live `Fs` with uncommitted bitmap frees or dirty
-            // CRC entries that a later mutation could act on or flush.
-            if let Ok(reloaded_bm) = BitmapAllocator::load(self.dev, self.sb.total_blocks) {
-                self.bitmap = reloaded_bm;
-            }
-            let _ = self.crc_table.reload_from_disk(self.dev);
+            // Reload the on-disk bitmap and CRC table (after replaying a
+            // committed txn) so a failed commit never leaves live `Fs` with
+            // uncommitted bitmap frees or dirty CRC entries that a later
+            // mutation could act on or flush. If that fails, `meta_stale`
+            // stops every later metadata write.
+            self.resync_after_failed_commit(true);
         }
         res
     }
@@ -538,14 +587,10 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         node: &Node,
         data_writes: &[(u32, &[u8; BLOCK_SIZE])],
     ) -> FsResult<()> {
+        self.refuse_if_meta_stale()?;
         let res = self.commit_blocks_and_node_inner(id, node, data_writes);
         if res.is_err() {
-            if !self.dev.is_read_only() {
-                if let Ok(next) = journal::replay(self.dev, &self.layout) {
-                    self.next_txn_id = next;
-                }
-            }
-            let _ = self.crc_table.reload_from_disk(self.dev);
+            self.resync_after_failed_commit(false);
         }
         res
     }
@@ -674,6 +719,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     // -------- Block allocation --------
 
     pub(crate) fn alloc_run(&mut self, n: u32) -> FsResult<u32> {
+        self.refuse_if_meta_stale()?;
         // When a snapshot is present, its bitmap copy pins every
         // block the snapshot references. The live allocator skips
         // those blocks so a future restore retains every byte the
@@ -705,6 +751,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     }
 
     pub(crate) fn free_run(&mut self, lba: u32, n: u32) -> FsResult<()> {
+        self.refuse_if_meta_stale()?;
         self.bitmap.free_run(lba, n);
         self.bitmap.flush(self.dev).map_err(|_| FsError::Io)?;
         self.crc_table.set(BITMAP_LBA, crc32(self.bitmap.as_bytes()));
@@ -910,6 +957,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         if lba < self.sb.data_lba || lba >= self.sb.total_blocks || src.len() != BLOCK_SIZE {
             return Err(FsError::Invalid);
         }
+        self.refuse_if_meta_stale()?;
         self.dev.write_block(lba, src).map_err(|_| FsError::Io)?;
         self.crc_table.set(lba, crc32(src));
         self.crc_table.flush(self.dev).map_err(|_| FsError::Io)?;

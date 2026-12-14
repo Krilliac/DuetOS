@@ -7197,3 +7197,4 @@ host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "v
 host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "i64 Openat2Walk" lpp_openat2_walk)
 host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "i64 DoOpenat2" lpp_do_openat2)
 host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_path.cpp "i64 DoChdir" lpp_do_chdir)
+

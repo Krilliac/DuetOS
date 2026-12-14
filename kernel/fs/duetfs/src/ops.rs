@@ -21,10 +21,12 @@ use crate::alloc_bitmap::BitmapAllocator;
 use crate::block_dev::{BlockBuf, BlockDevice};
 use crate::crc32::crc32;
 use crate::format::{
-    blocks_for_bytes, Extent, IndirectExtentBlock, Node, BLOCK_SIZE, MAX_INLINE_EXTENTS, MAX_TOTAL_EXTENTS,
-    NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_SYMLINK, ROOT_NODE_ID, SYMLINK_TARGET_MAX,
+    blocks_for_bytes, Extent, IndirectExtentBlock, Node, BLOCK_SIZE, JOURNAL_DESCRIPTOR_MAGIC, JOURNAL_STATE_COMMITTED,
+    MAX_INLINE_EXTENTS, MAX_TOTAL_EXTENTS, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_SYMLINK, ROOT_NODE_ID,
+    SYMLINK_TARGET_MAX,
 };
 use crate::fs::{Fs, FsError, FsResult};
+use crate::journal;
 
 #[derive(Clone, Copy)]
 pub struct Resolved {
@@ -933,11 +935,11 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     }
 
     pub fn create_file(&mut self, parent_id: u32, name: &[u8]) -> FsResult<u32> {
-        self.create_child(parent_id, name, NODE_KIND_FILE)
+        self.create_child(parent_id, name, NODE_KIND_FILE, &[])
     }
 
     pub fn create_dir(&mut self, parent_id: u32, name: &[u8]) -> FsResult<u32> {
-        self.create_child(parent_id, name, NODE_KIND_DIR)
+        self.create_child(parent_id, name, NODE_KIND_DIR, &[])
     }
 
     /// Create a symbolic link at parent/name pointing at `target`.
@@ -947,16 +949,9 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         if target.is_empty() || target.len() as u32 > SYMLINK_TARGET_MAX {
             return Err(FsError::Invalid);
         }
-        let id = self.create_child(parent_id, name, NODE_KIND_SYMLINK)?;
-        // create_child set up one block of headroom; write the target in place.
-        let mut node = self.read_node(id)?;
-        let lba = node.extents[0].block;
-        let mut buf = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
-        buf[..target.len()].copy_from_slice(target);
-        self.write_data_block(lba, &*buf)?;
-        node.size_bytes = target.len() as u32;
-        self.write_node(id, &node)?;
-        Ok(id)
+        // create_child writes the target block and size before it publishes
+        // the node and the dirent, so no failure leaves an empty symlink.
+        self.create_child(parent_id, name, NODE_KIND_SYMLINK, target)
     }
 
     /// Read the target of a symlink into `dst`. Returns bytes copied.
@@ -974,6 +969,13 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     /// cycles). Inserts a distinct dirent `(target_id, new_name)` into `parent`
     /// without mutating `target.name` and increments `link_count`; the inode is
     /// reclaimed only when `link_count` reaches 0.
+    ///
+    /// Crash ordering: the dirent and the inode live in different blocks and
+    /// commit as separate journal transactions, so `link_count` is raised
+    /// FIRST. Every commit boundary keeps `link_count >= names`: a crash
+    /// between the two leaves one extra count (a leaked inode that fsck
+    /// repair corrects), never a second name the count does not cover (whose
+    /// unlink would free an inode the other name still points at).
     pub fn link(&mut self, target_id: u32, parent_id: u32, new_name: &[u8]) -> FsResult<()> {
         if self.dev.is_read_only() {
             return Err(FsError::ReadOnly);
@@ -992,14 +994,58 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         if target.kind != NODE_KIND_FILE && target.kind != NODE_KIND_SYMLINK {
             return Err(FsError::Invalid);
         }
-        let next_links = target.link_count.checked_add(1).ok_or(FsError::Invalid)?;
-        self.dir_add_child(parent_id, target_id, new_name)?;
-        target.link_count = next_links;
-        if let Err(e) = self.write_node(target_id, &target) {
-            let _ = self.dir_remove_child_by_name(parent_id, new_name);
+        let old_links = target.link_count;
+        target.link_count = old_links.checked_add(1).ok_or(FsError::Invalid)?;
+        self.write_node(target_id, &target)?;
+        if let Err(e) = self.dir_add_child(parent_id, target_id, new_name) {
+            // The error does not say whether the dirent landed (see
+            // `settled_dirent_target`). Lower the count only when the new
+            // name is known not to name the target; otherwise keep the
+            // over-count (a leak fsck repair corrects). A failed restore
+            // write also only leaves the over-count.
+            if matches!(self.settled_dirent_target(parent_id, new_name), Some(t) if t != Some(target_id)) {
+                target.link_count = old_links;
+                let _ = self.write_node(target_id, &target);
+            }
             return Err(e);
         }
         Ok(())
+    }
+
+    /// What `(parent_id, name)` names on disk after a failed directory
+    /// update, reported only when that answer is final: `Some(None)` =
+    /// absent, `Some(Some(id))` = names node `id`, `None` = unknown.
+    ///
+    /// A dirent update can return Err after its journal txn committed
+    /// (`journal::apply` fails on a target write or the clear after the
+    /// COMMITTED descriptor is down). The commit paths then try a replay;
+    /// if the descriptor is still COMMITTED, the next mount's replay may
+    /// yet roll the dirent forward, so the answer is unknown. Once the
+    /// journal is clear, the on-disk dirent is the truth. A failed read is
+    /// unknown too. Callers undo a `link_count` raise only on a known
+    /// answer that does not name the node: lowering the count under a name
+    /// that exists (or may appear on replay) would let one unlink free an
+    /// inode another name still points at.
+    pub(crate) fn settled_dirent_target(&mut self, parent_id: u32, name: &[u8]) -> Option<Option<u32>> {
+        if self.journal_txn_may_be_pending() {
+            return None;
+        }
+        let parent = self.read_node(parent_id).ok()?;
+        match self.find_in_dir(&parent, name) {
+            Ok(r) => Some(Some(r.node_id)),
+            Err(FsError::NotFound) => Some(None),
+            Err(_) => None,
+        }
+    }
+
+    /// True when the journal holds a COMMITTED txn (the next replay may
+    /// still write its targets) or its descriptor cannot be read. Only a
+    /// false answer means the on-disk metadata is final.
+    pub(crate) fn journal_txn_may_be_pending(&mut self) -> bool {
+        match journal::peek_descriptor(self.dev, self.layout.journal_lba) {
+            Ok(desc) => desc.magic == JOURNAL_DESCRIPTOR_MAGIC && desc.state == JOURNAL_STATE_COMMITTED,
+            Err(_) => true,
+        }
     }
 
     pub fn unlink(&mut self, parent_id: u32, name: &[u8]) -> FsResult<()> {
@@ -1182,43 +1228,84 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             return Ok(());
         }
 
-        // Cross-directory rename.
-        match dst_opt {
-            None => {
-                self.dir_add_child(new_parent_id, src.node_id, new_name)?;
-                if let Err(e) = self.dir_remove_child_by_name(old_parent_id, old_name) {
-                    let _ = self.dir_remove_child_by_name(new_parent_id, new_name);
-                    return Err(e);
-                }
-                if src.node.kind == NODE_KIND_DIR || src.node.parent_id == old_parent_id {
-                    let mut snode = self.read_node(src.node_id)?;
-                    snode.parent_id = new_parent_id;
-                    self.write_node(src.node_id, &snode)?;
-                }
+        // Cross-directory rename. The new and old dirents sit in different
+        // directories, so they commit as separate journal transactions and
+        // the source is briefly named twice. Raise its link_count first and
+        // drop it (with the parent_id update) last, so every commit boundary
+        // keeps `link_count >= names` (see `link`): a crash leaves at worst
+        // an over-count, never a name whose unlink frees a still-named inode.
+        let mut snode = src.node;
+        let src_links = snode.link_count;
+        snode.link_count = src_links.checked_add(1).ok_or(FsError::Invalid)?;
+        self.write_node(src.node_id, &snode)?;
+        // Error-path undo of the raise above. Of the two names this rename
+        // touches, the old one was already covered by `src_links`, so the
+        // count may drop back only when the new name is KNOWN not to name
+        // the source (`settled_dirent_target`). An unknown or still-present
+        // new name keeps the over-count (a leak fsck repair corrects); so
+        // does a failed restore write.
+        let undo_src_raise = |fs: &mut Self, mut node: Node| {
+            if matches!(fs.settled_dirent_target(new_parent_id, new_name), Some(t) if t != Some(src.node_id)) {
+                node.link_count = src_links;
+                let _ = fs.write_node(src.node_id, &node);
             }
-            Some(dst) => {
-                self.dir_replace_entry_target(new_parent_id, new_name, src.node_id)?;
-                if let Err(e) = self.dir_remove_child_by_name(old_parent_id, old_name) {
-                    let _ = self.dir_replace_entry_target(new_parent_id, new_name, dst.node_id);
+        };
+        let new_entry = match dst_opt {
+            None => self.dir_add_child(new_parent_id, src.node_id, new_name),
+            Some(_) => self.dir_replace_entry_target(new_parent_id, new_name, src.node_id),
+        };
+        if let Err(e) = new_entry {
+            undo_src_raise(self, snode);
+            return Err(e);
+        }
+        if let Err(e) = self.dir_remove_child_by_name(old_parent_id, old_name) {
+            match self.settled_dirent_target(old_parent_id, old_name) {
+                // The old name is gone despite the error (its txn committed
+                // and the commit path's replay finished it): the move is
+                // done on disk. Finish it below; taking the new name back
+                // now would leave the source with no name at all.
+                Some(None) => {}
+                // The old name is known to still name the source: take the
+                // new name back (or point it back at the replaced inode).
+                // That only touches the new name, so the source keeps the
+                // old one whatever happens. Its result is not trusted
+                // either way; undo_src_raise re-reads what the new name
+                // names.
+                Some(Some(id)) if id == src.node_id => {
+                    let _ = match dst_opt {
+                        None => self.dir_remove_child_by_name(new_parent_id, new_name).map(|_| ()),
+                        Some(dst) => self.dir_replace_entry_target(new_parent_id, new_name, dst.node_id),
+                    };
+                    undo_src_raise(self, snode);
                     return Err(e);
                 }
-                if src.node.kind == NODE_KIND_DIR || src.node.parent_id == old_parent_id {
-                    let mut snode = self.read_node(src.node_id)?;
-                    snode.parent_id = new_parent_id;
-                    self.write_node(src.node_id, &snode)?;
-                }
-                if let Some(exts) = dst_exts_to_free {
-                    self.free_node_and_extents(dst.node_id, &dst.node, &exts)?;
-                } else {
-                    let mut dnode = dst.node;
-                    dnode.link_count -= 1;
-                    if dnode.parent_id == new_parent_id {
-                        if let Some(live_parent) = self.find_any_parent_dir_for(dst.node_id, new_parent_id)? {
-                            dnode.parent_id = live_parent;
-                        }
+                // Unknown (a committed txn is pending, or the re-read
+                // failed): the old name may be gone, so the new name may be
+                // the only one left. Keep both names and the raised count,
+                // which covers two; the worst case is an over-count (a leak
+                // fsck repair corrects), never a source with no name.
+                _ => return Err(e),
+            }
+        }
+        snode.link_count = src_links;
+        if src.node.kind == NODE_KIND_DIR || src.node.parent_id == old_parent_id {
+            snode.parent_id = new_parent_id;
+        }
+        self.write_node(src.node_id, &snode)?;
+        // The replaced inode lost its name above; its count drops last (a
+        // crash before this point only leaks it).
+        if let Some(dst) = dst_opt {
+            if let Some(exts) = dst_exts_to_free {
+                self.free_node_and_extents(dst.node_id, &dst.node, &exts)?;
+            } else {
+                let mut dnode = dst.node;
+                dnode.link_count -= 1;
+                if dnode.parent_id == new_parent_id {
+                    if let Some(live_parent) = self.find_any_parent_dir_for(dst.node_id, new_parent_id)? {
+                        dnode.parent_id = live_parent;
                     }
-                    self.write_node(dst.node_id, &dnode)?;
                 }
+                self.write_node(dst.node_id, &dnode)?;
             }
         }
         Ok(())
@@ -1459,8 +1546,10 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             }
             if crc_ok {
                 self.crc_table.mark_clean();
-            } else {
-                let _ = self.crc_table.reload_from_disk(self.dev);
+            } else if self.crc_table.reload_from_disk(self.dev).is_err() {
+                // The table may still hold the rolled-back CRCs: stop
+                // every later metadata write (see `Fs::meta_stale`).
+                self.meta_stale = true;
             }
             return Err(e);
         }
