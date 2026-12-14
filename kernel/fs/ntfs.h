@@ -304,6 +304,13 @@ void NtfsResetRegistry();
 ::duetos::core::Result<void> NtfsWriteFile(Volume& v, u64 mft_ref, u64 offset, const void* buf, u64 len,
                                            u64* out_written);
 
+/// Like `NtfsWriteFile`, but enforces `offset <= old_data.size_bytes` under
+/// the NTFS driver lock (`NtfsGuard`) and returns `ErrorCode::InvalidArgument`
+/// without modifying the file if `offset` lies past live EOF (no zero-filled
+/// hole and no check-then-write race against a concurrent `NtfsTruncateFile`).
+::duetos::core::Result<void> NtfsWriteFileNoHole(Volume& v, u64 mft_ref, u64 offset, const void* buf, u64 len,
+                                                 u64* out_written);
+
 /// Resize regular file `mft_ref` to `new_size` bytes. Shrinking frees tail
 /// clusters back to `$Bitmap` (and demotes back to resident `$DATA` when
 /// `new_size` fits cleanly inside the MFT record); growing zero-fills

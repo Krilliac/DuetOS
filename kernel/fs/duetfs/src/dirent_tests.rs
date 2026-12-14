@@ -20,8 +20,8 @@ use crate::block_dev::{BlockDevice, BlockError, BlockResult};
 use crate::crc32::crc32;
 use crate::ffi::{
     duetfs_create_path, duetfs_fsck, duetfs_link, duetfs_lookup, duetfs_mkfs, duetfs_node_link_count, duetfs_node_size,
-    duetfs_readdir, duetfs_rename, duetfs_truncate, duetfs_unlink_path, duetfs_write_at, DuetFsDevice, DuetFsDirEntry,
-    DuetFsFsckReport, DuetFsLookupResult,
+    duetfs_readdir, duetfs_rename, duetfs_truncate, duetfs_unlink_path, duetfs_write_at, duetfs_write_at_no_hole,
+    DuetFsDevice, DuetFsDirEntry, DuetFsFsckReport, DuetFsLookupResult,
 };
 use crate::format::{
     DirentBlock, DiskLayout, Extent, IndirectExtentBlock, Node, BLOCK_SIZE, CRC_ENTRIES_PER_BLOCK, CRC_TABLE_LBA,
@@ -518,6 +518,86 @@ fn duetfs_node_size_tracks_live_writes_and_truncates() {
 
         assert_eq!(duetfs_unlink_path(&desc, path.as_ptr(), path.len()), 0);
         assert_eq!(duetfs_node_size(&desc, fid, &mut sz), 2); // NotFound (unused node)
+    }
+}
+
+#[test]
+fn duetfs_write_at_no_hole_refuses_past_live_eof_atomically() {
+    // 1) Fs::write_at_no_hole directly: refuses offset > size_bytes (both
+    //    non-empty and zero-length), permits offset == size_bytes (append).
+    let mut dev = VecBlockDev::new(128);
+    crate::mkfs::format(&mut dev).expect("mkfs");
+    {
+        let mut fs = Fs::open(&mut dev).expect("open");
+        let fid = fs.create_file(ROOT_NODE_ID, b"nohole.bin").expect("create");
+        assert_eq!(fs.write_at_no_hole(fid, 0, b"0123456789").expect("initial"), 10);
+        assert_eq!(fs.write_at_no_hole(fid, 10, b"ABCD").expect("append at eof"), 4);
+        assert!(matches!(fs.write_at_no_hole(fid, 15, b"X"), Err(FsError::Invalid)));
+        assert!(matches!(fs.write_at_no_hole(fid, 15, b""), Err(FsError::Invalid)));
+        assert_eq!(fs.read_node(fid).expect("node").size_bytes, 14);
+
+        // Shrink to 4, then prove a positional write at old offset 6 is refused
+        // without creating a zero-filled hole.
+        fs.truncate(fid, 4).expect("shrink");
+        assert!(matches!(fs.write_at_no_hole(fid, 6, b"ZZ"), Err(FsError::Invalid)));
+        assert_eq!(fs.read_node(fid).expect("node after refused").size_bytes, 4);
+        assert_eq!(fs.write_at_no_hole(fid, 4, b"EF").expect("append at shrunk eof"), 2);
+        let mut buf = [0u8; 16];
+        let got = fs.read_at(fid, 0, &mut buf).expect("read");
+        assert_eq!(&buf[..got as usize], b"0123EF");
+    }
+
+    // 2) FFI duetfs_write_at_no_hole: STATUS_INVALID past live EOF, STATUS_OK at/within EOF.
+    let mut backing = VecBlockDev::new(128);
+    let desc = DuetFsDevice {
+        cookie: (&mut backing as *mut VecBlockDev).cast::<c_void>(),
+        block_count: 128,
+        read_only: 0,
+        read: Some(vec_read_cb),
+        write: Some(vec_write_cb),
+    };
+    unsafe {
+        assert_eq!(duetfs_mkfs(&desc), 0);
+        let path = b"/ffi_nohole.bin\0";
+        let mut fid = 0u32;
+        assert_eq!(
+            duetfs_create_path(&desc, path.as_ptr(), path.len(), NODE_KIND_FILE, &mut fid),
+            0
+        );
+        let mut wrote = 99usize;
+        assert_eq!(
+            duetfs_write_at_no_hole(&desc, fid, 0, b"hello!".as_ptr().cast(), 6, &mut wrote),
+            0
+        );
+        assert_eq!(wrote, 6);
+
+        // Past EOF (offset 8 > size 6): refused with STATUS_INVALID and wrote=0.
+        wrote = 99;
+        assert_eq!(
+            duetfs_write_at_no_hole(&desc, fid, 8, b"XY".as_ptr().cast(), 2, &mut wrote),
+            1 // STATUS_INVALID
+        );
+        assert_eq!(wrote, 0);
+        let mut sz = 0u32;
+        assert_eq!(duetfs_node_size(&desc, fid, &mut sz), 0);
+        assert_eq!(sz, 6);
+
+        // Shrink to 3, then old offset 5 must fail with STATUS_INVALID (no hole).
+        assert_eq!(duetfs_truncate(&desc, fid, 3), 0);
+        wrote = 99;
+        assert_eq!(
+            duetfs_write_at_no_hole(&desc, fid, 5, b"Q".as_ptr().cast(), 1, &mut wrote),
+            1 // STATUS_INVALID
+        );
+        assert_eq!(wrote, 0);
+        assert_eq!(duetfs_node_size(&desc, fid, &mut sz), 0);
+        assert_eq!(sz, 3);
+
+        // Regular duetfs_write_at still permits zero-filling past EOF for sequential seeks / POSIX pwrite.
+        assert_eq!(duetfs_write_at(&desc, fid, 5, b"Q".as_ptr().cast(), 1, &mut wrote), 0);
+        assert_eq!(wrote, 1);
+        assert_eq!(duetfs_node_size(&desc, fid, &mut sz), 0);
+        assert_eq!(sz, 6);
     }
 }
 

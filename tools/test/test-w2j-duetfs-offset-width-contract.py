@@ -35,7 +35,7 @@ FILES = (
     "kernel/fs/file_route.cpp",
 )
 
-CALL_RE = re.compile(r"\bduetfs_(read_file|write_at|truncate)\s*\(")
+CALL_RE = re.compile(r"\bduetfs_(read_file|write_at|write_at_no_hole|truncate)\s*\(")
 CAST_RE = re.compile(r"static_cast<u32>\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\)")
 GATES = ("LinuxRegularWriteClamp", "LinuxTruncateLengthError")
 

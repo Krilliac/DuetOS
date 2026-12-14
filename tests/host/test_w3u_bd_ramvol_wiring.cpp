@@ -334,6 +334,10 @@ bool NtfsVolumeIsWritable(const Volume*)
 {
     return ::duetos::core::Err{::duetos::core::ErrorCode::IoError};
 }
+::duetos::core::Result<void> NtfsWriteFileNoHole(Volume&, u64, u64, const void*, u64, u64*)
+{
+    return ::duetos::core::Err{::duetos::core::ErrorCode::IoError};
+}
 ::duetos::core::Result<void> NtfsDeleteFile(Volume&, const char*)
 {
     return ::duetos::core::Err{::duetos::core::ErrorCode::IoError};
@@ -361,6 +365,10 @@ extern "C"
         return 1;
     }
     u32 duetfs_write_at(const Device*, u32, u32, const void*, usize, usize*)
+    {
+        return 1;
+    }
+    u32 duetfs_write_at_no_hole(const Device*, u32, u32, const void*, usize, usize*)
     {
         return 1;
     }

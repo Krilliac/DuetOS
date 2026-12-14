@@ -1194,27 +1194,22 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
     if (h.kind == Process::FsBackingKind::DuetFs)
     {
         const auto dev = DuetFsDeviceFor(h.duetfs_block_handle);
-        if (!DuetFsHandleNodeIsLive(h))
-            return u64(-1); // node id reused by another file: never write it
-        if (position != nullptr)
-        {
-            // Positional writes never create a zero-filled hole past live EOF
-            // (owner decision 2026-12-13), even if another handle shrunk the
-            // file after this handle cached an older size. Fail closed if the
-            // live size cannot be queried.
-            u32 live_size = 0;
-            if (dev.read == nullptr ||
-                duetfs_node_size(&dev, h.duetfs_node_id, &live_size) != duetos::fs::duetfs::kStatusOk ||
-                h.cursor > live_size)
-                return u64(-1);
-            h.duetfs_size_bytes = live_size;
-        }
+        if (dev.read == nullptr || !DuetFsHandleNodeIsLive(h))
+            return u64(-1); // unavailable device or reused node id: never write it
         // DuetFS files end at kMaxFileBytes (u32 on-disk size): a cursor at
         // or past 4 GiB narrowed to u32 would write at cursor - 4 GiB.
         if (h.cursor > duetos::fs::duetfs::kMaxFileBytes || len > duetos::fs::duetfs::kMaxFileBytes - h.cursor)
             return u64(-1);
+        // Positional writes never create a zero-filled hole past live EOF
+        // (owner decision 2026-12-13). duetfs_write_at_no_hole verifies
+        // offset <= node.size_bytes and performs the write under the same
+        // DuetFS metadata lock hold, closing the check-then-write race against
+        // a concurrent truncate.
         usize wrote = 0;
-        const u32 st = duetfs_write_at(&dev, h.duetfs_node_id, static_cast<u32>(h.cursor), src, len, &wrote);
+        const u32 st =
+            (position != nullptr)
+                ? duetfs_write_at_no_hole(&dev, h.duetfs_node_id, static_cast<u32>(h.cursor), src, len, &wrote)
+                : duetfs_write_at(&dev, h.duetfs_node_id, static_cast<u32>(h.cursor), src, len, &wrote);
         if (st != duetos::fs::duetfs::kStatusOk)
             return u64(-1);
         PageCacheNoteBackingWrite(HandleDuetFsIdentity(h), nullptr, h.cursor, src, static_cast<u64>(wrote));
@@ -1237,21 +1232,25 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         if (vol == nullptr || !ntfs::NtfsVolumeIsWritable(vol) ||
             !ResolveNtfsFileSize(*vol, h.ntfs_mft_ref, &live_size, h.ntfs_sequence))
             return u64(-1);
-        if (position != nullptr && h.cursor > live_size)
-            return u64(-1); // positional writes never create a hole past live EOF
         // Never pre-extend with NtfsTruncateFile(cursor): that sets the size
         // from a value read before the call, so a grow through another handle
-        // in between would be cut back to the cursor. NtfsWriteFile extends
-        // and zero-fills a gap past the live EOF itself, under the driver lock.
+        // in between would be cut back to the cursor. For sequential writes
+        // NtfsWriteFile extends and zero-fills a gap past live EOF under the
+        // driver lock; for positional writes NtfsWriteFileNoHole checks
+        // offset <= live EOF and writes atomically under NtfsGuard so a
+        // concurrent truncate cannot open a zero-filled hole.
         u64 wrote = 0;
-        if (!ntfs::NtfsWriteFile(*vol, h.ntfs_mft_ref, h.cursor, src, len, &wrote))
+        const auto wr = (position != nullptr)
+                            ? ntfs::NtfsWriteFileNoHole(*vol, h.ntfs_mft_ref, h.cursor, src, len, &wrote)
+                            : ntfs::NtfsWriteFile(*vol, h.ntfs_mft_ref, h.cursor, src, len, &wrote);
+        if (!wr)
             return u64(-1);
         // Cached pages past the old end must read as zeros (bytes a mapping
         // stored there never became file data). GAP: this note and the write
         // above are separate steps, so a grow through another handle landing
         // between them can be zeroed in the page cache (never on disk) —
         // revisit when the page cache gains a grow-only size note.
-        if (h.cursor > live_size)
+        if (position == nullptr && h.cursor > live_size)
             PageCacheNoteBackingTruncate(HandleNtfsIdentity(h), nullptr, h.cursor);
         PageCacheNoteBackingWrite(HandleNtfsIdentity(h), nullptr, h.cursor, src, wrote);
         h.cursor += wrote;

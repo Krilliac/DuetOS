@@ -256,6 +256,13 @@ extern "C"
     // the u32 offsets of duetfs_read_file / write_at / truncate with it.
     u32 duetfs_write_at(const Device* dev, u32 node_id, u32 offset, const void* src, usize src_max, usize* out_written);
 
+    /// Like `duetfs_write_at`, but checks `offset <= node.size_bytes` under
+    /// the same metadata lock hold as the write and returns `kStatusInvalid`
+    /// without modifying the file if `offset` lies past live EOF (no
+    /// zero-filled hole and no check-then-write race against truncate).
+    u32 duetfs_write_at_no_hole(const Device* dev, u32 node_id, u32 offset, const void* src, usize src_max,
+                                usize* out_written);
+
     /// Create a file (kind=kKindFile) or directory (kind=kKindDir)
     /// at `path`. The parent must already exist. On success writes
     /// the new node id to `*out_node_id`.
