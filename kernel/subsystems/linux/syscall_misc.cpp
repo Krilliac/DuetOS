@@ -299,7 +299,7 @@ i64 DoReadlink(u64 user_path, u64 user_buf, u64 bufsiz)
     const i32 bufsiz32 = static_cast<i32>(bufsiz);
     if (bufsiz32 <= 0)
         return kEINVAL;
-    const u64 cap = static_cast<u64>(bufsiz32);
+    const u64 max_bytes = static_cast<u64>(bufsiz32);
 
     char path[256];
     const auto copy = mm::CopyUserCString(path, sizeof(path), reinterpret_cast<const void*>(user_path));
@@ -333,7 +333,7 @@ i64 DoReadlink(u64 user_path, u64 user_buf, u64 bufsiz)
         out_len = static_cast<u64>(resolved);
     }
 
-    const u64 to_copy = (out_len < cap) ? out_len : cap;
+    const u64 to_copy = (out_len < max_bytes) ? out_len : max_bytes;
     if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), out, to_copy))
         return kEFAULT;
     return static_cast<i64>(to_copy);
@@ -1757,7 +1757,7 @@ i64 DoReadlinkat(i64 dirfd, u64 user_path, u64 user_buf, u64 bufsiz)
     const i32 bufsiz32 = static_cast<i32>(bufsiz);
     if (bufsiz32 <= 0)
         return kEINVAL;
-    const u64 cap = static_cast<u64>(bufsiz32);
+    const u64 max_bytes = static_cast<u64>(bufsiz32);
 
     dirfd = static_cast<i64>(static_cast<i32>(dirfd));
     if (dirfd == kAtFdCwd)
@@ -1818,7 +1818,7 @@ i64 DoReadlinkat(i64 dirfd, u64 user_path, u64 user_buf, u64 bufsiz)
         out_len = static_cast<u64>(resolved);
     }
 
-    const u64 to_copy = (out_len < cap) ? out_len : cap;
+    const u64 to_copy = (out_len < max_bytes) ? out_len : max_bytes;
     if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), out, to_copy))
         return kEFAULT;
     return static_cast<i64>(to_copy);

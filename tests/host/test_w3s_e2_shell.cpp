@@ -5,7 +5,8 @@
 //   kernel/shell/shell.cpp             LiveSessionView, ShellHistorySecureWipe,
 //                                      ShellHistoryPrev, ShellHistoryNext,
 //                                      LoadFallbackOriginLocked,
-//                                      ShellActiveSession, ShellSwitchSession
+//                                      ShellActiveSession, ShellSwitchSession,
+//                                      ShellSubmit
 //   kernel/shell/shell_live_update.cpp SubcmdCheckpointList,
 //                                      SubcmdCheckpointVerify (+ ParseU32,
 //                                      CheckpointStateName)
@@ -29,8 +30,10 @@
 #include "core/sys_checkpoint_livepatch.h"
 #include "drivers/video/console_mux.h"
 #include "proc/checkpoint_io.h"
+#include "security/auth.h"
 #include "shell/shell.h"
 #include "shell/shell_internal.h"
+#include "shell/shell_secret_line.h"
 #include "sync/spinlock.h"
 
 #include <atomic>
@@ -72,6 +75,14 @@ void SpinLockRelease(SpinLock&, IrqFlags)
     }
 }
 } // namespace duetos::sync
+
+namespace duetos::sched
+{
+u64 CurrentTaskId()
+{
+    return 1u;
+}
+} // namespace duetos::sched
 
 namespace duetos::drivers::video
 {
@@ -128,6 +139,16 @@ i64 SysCheckpointOpExecute(CheckpointOp, SyscallCallerAuth* auth, CheckpointOpRe
     req->target_pid = 77u;
     return 0;
 }
+
+AuthChannel AuthTaskChannelOr(u64, AuthChannel fallback)
+{
+    return fallback;
+}
+bool AuthTaskChannelBind(u64, AuthChannel)
+{
+    return true;
+}
+void AuthTaskChannelUnbind(u64) {}
 } // namespace duetos::core
 
 namespace duetos::proc::checkpoint
@@ -147,6 +168,8 @@ std::string g_w3_console;
 bool g_w3_admin = false;
 u32 g_w3_admin_checks = 0;
 i32 g_w3_exit = 0;
+u32 g_w3_dispatch_calls = 0;
+std::string g_w3_last_dispatched;
 
 void ConsoleWrite(const char* s)
 {
@@ -169,6 +192,12 @@ void WriteU64Hex(u64 v, u32)
 {
     g_w3_console += std::to_string(v);
 }
+void Dispatch(char* line)
+{
+    ++g_w3_dispatch_calls;
+    g_w3_last_dispatched = (line != nullptr) ? line : "";
+}
+void Prompt() {}
 // RequireAdmin's contract (shell_security.cpp): false + a DENIED line for a
 // non-admin line, true for an admin one.
 bool RequireAdmin(const char* cmd)
@@ -199,6 +228,7 @@ using namespace shell::internal;
 duetos::drivers::video::ConsoleSessionId g_shell_session = duetos::drivers::video::kConsoleSessionDefault;
 bool g_redraw_suppressed = false;
 bool g_line_from_serial = false;
+u32 g_serial_edits = 0;
 
 #include "w3s_e2_live_session_view.inc"
 #include "w3s_e2_history_secure_wipe.inc"
@@ -207,6 +237,7 @@ bool g_line_from_serial = false;
 #include "w3s_e2_load_fallback_origin.inc"
 #include "w3s_e2_active_session.inc"
 #include "w3s_e2_switch_session.inc"
+#include "w3s_e2_submit.inc"
 } // namespace duetos::core
 
 namespace
@@ -420,6 +451,44 @@ void TestSubmitRacingWipeDoesNotPush()
     ShellHistorySecureWipe();
     EXPECT_EQ(g_history_count, 0u);
     EXPECT_FALSE(HistoryPush("echo stale-pre-wipe", /*from_serial=*/true, &captured_gen));
+    EXPECT_EQ(g_history_count, 0u);
+    EXPECT_EQ(g_history_serial, 0u);
+    EXPECT_TRUE(AllZero(g_history, sizeof(g_history)));
+
+    // Drive the real ShellSubmit() path:
+    // (1) Without an intervening wipe, ShellSubmit snapshots g_input, clears it,
+    //     pushes the line to history, and dispatches it.
+    sh::g_w3_dispatch_calls = 0;
+    sh::g_w3_last_dispatched.clear();
+    std::strcpy(g_input, "echo live-submit");
+    g_len = 16u;
+    __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
+    ShellSubmit();
+    EXPECT_EQ(sh::g_w3_dispatch_calls, 1u);
+    EXPECT_TRUE(sh::g_w3_last_dispatched == "echo live-submit");
+    EXPECT_EQ(g_len, 0u);
+    EXPECT_TRUE(AllZero(g_input, sizeof(g_input)));
+    EXPECT_EQ(g_history_count, 1u);
+    EXPECT_EQ(g_history_serial, 1u);
+    {
+        duetos::sync::SpinLockGuard guard(g_history_lock);
+        const char* newest = HistoryAt(1);
+        EXPECT_TRUE(newest != nullptr && std::strcmp(newest, "echo live-submit") == 0);
+    }
+
+    // (2) Inject ShellHistorySecureWipe() on the exact g_history_lock release
+    //     after ShellSubmit() snapshots g_input and submit_wipe_gen, BEFORE
+    //     ShellSubmit() calls HistoryPush(..., &submit_wipe_gen). The stale
+    //     pre-wipe line must NOT be pushed into the wiped ring (catches passing
+    //     nullptr instead of &submit_wipe_gen in shell.cpp).
+    std::strcpy(g_input, "echo pre-wipe-real-submit");
+    g_len = 25u;
+    __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
+    duetos::sync::g_w3_unlock_once.store(&ShellHistorySecureWipe, std::memory_order_release);
+    ShellSubmit();
+    EXPECT_EQ(duetos::sync::g_w3_unlock_once.load(std::memory_order_acquire), nullptr);
+    EXPECT_EQ(g_len, 0u);
+    EXPECT_TRUE(AllZero(g_input, sizeof(g_input)));
     EXPECT_EQ(g_history_count, 0u);
     EXPECT_EQ(g_history_serial, 0u);
     EXPECT_TRUE(AllZero(g_history, sizeof(g_history)));
