@@ -215,6 +215,8 @@ set timeout=0
 set default=0
 menuentry "DuetOS — IOMMU intremap smoke" {
     multiboot2 /boot/duetos-kernel.elf ${INTREMAP_CMDLINE}
+    # GRUB 2.12 EFI heap headroom before boot; see boot/grub/grub.cfg.
+    set duetos_heap_pad="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; for duetos_heap_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do set duetos_heap_pad="\${duetos_heap_pad}\${duetos_heap_pad}"; done; unset duetos_heap_pad; unset duetos_heap_i
     boot
 }
 EOF
