@@ -95,7 +95,22 @@ threshold. When fd 1/2 have been redirected (pipe, regular file),
 `write` and `sendfile` follow the fd's real target. The Linux boot smoke
 workloads that print their results hold `kCapSerialConsole`
 (`ring3_smoke.cpp`); `linux-devtty-deny` / `linux-devtty-allow` exercise
-the `/dev/tty` path with and without it. Linux `prctl` security-narrowing controls (`PR_CAPBSET_READ`,
+the `/dev/tty` path with and without it.
+
+**Socket fd data is cap-gated.** Every socket-family syscall number needs `kCapNet` at the dispatcher, and so do `read` / `write` on a socket fd. `readv` / `writev` and io_uring `READ` / `WRITE` use the same `DoRead` / `DoWrite` arms, so they are covered (`LinuxSocketFdIoAllowed`, `syscall_io.cpp`). A socket fd carries no authority of its own: one opened under an expired lease, or received over `SCM_RIGHTS`, moves no data without the live cap. A denial returns `-EACCES` and logs `[linux] denied socket-fd-io`.
+
+**Path policy.** `readlink` / `readlinkat` of a real filesystem symlink needs `kCapFsRead` (non-symlinks return `-EINVAL` regardless of caps so glibc `realpath` works capless; a capless caller also gets `-EINVAL` for missing paths without probing the backing store); the process's own virtual links (`/proc/self`, `/proc/self/exe`, `/proc/self/fd/N`, `/dev/std*`) do not need `kCapFsRead`. `chdir` resolves its argument the way `open` does, stats it through the same `kCapFsRead` gate (`-ENOENT` / `-ENOTDIR` / `-EACCES`; `chdir("/")` is ungated), and stores the canonical absolute path. `openat2` checks every field of `struct open_how`:
+- `size < 24` gives `-EINVAL`; `size > 4096`, or any nonzero byte past byte 24, gives `-E2BIG`.
+- Unknown `O_*` bits, unknown `RESOLVE_*` bits, `BENEATH|IN_ROOT` together, or a `mode` without `O_CREAT` / `O_TMPFILE` give `-EINVAL`.
+- `RESOLVE_CACHED` always gives `-EAGAIN`, meaning "retry without it".
+
+Scoped resolution walks the path one component at a time on a single kernel copy (`Openat2Walk`, `syscall_file.cpp`). `..` follows the real directory, not the text of the path.
+- `RESOLVE_BENEATH`: an absolute path or symlink, or `..` at the dirfd, gives `-EXDEV`.
+- `RESOLVE_IN_ROOT`: the dirfd acts as `/`.
+- `RESOLVE_NO_SYMLINKS`: any symlink gives `-ELOOP`.
+- Magic links (fd / exe) give `-ELOOP` under `NO_MAGICLINKS`, `NO_SYMLINKS`, `BENEATH` and `IN_ROOT`.
+
+Linux `prctl` security-narrowing controls (`PR_CAPBSET_READ`,
 `PR_CAPBSET_DROP`, `PR_GET/SET_SECUREBITS`, `PR_SET/GET_NO_NEW_PRIVS`,
 `PR_CAP_AMBIENT`) are **kernel-authoritative** (`kernel/subsystems/linux/linux_caps.h`,
 `kernel/proc/process.{h,cpp}`, `kernel/security/broker.cpp`): `no_new_privs`
@@ -310,6 +325,7 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   `tests/host/test_linux_cgroup_rt_wave22.cpp`) cleanly through the Linux
   FD layer. Full mount-table routing for arbitrary disk filesystems
   remains a follow-on.
+- **cgroup v2 controllers** — `pids.max` counts tasks: a `CLONE_THREAD` thread is admitted like a fork child (`LinuxCgroupReserveThreadCharge` before `SchedCreateUserPrepared`, the tid bound to its ledger row in the private-Task initializer, released by `LinuxSchedOnTaskExit`, rolled back by `LinuxCgroupCancelThreadCharge` when creation fails, refusals counted in `pids.events`). Process detach and `cgroup.procs` migration move the process together with every charged thread (`CgroupPidEntry::extra_tasks`). `getdents64` on a cgroup directory lists `memory.events`, `pids.events` and `io.max` alongside the 12 core control files. Still `GAP:`-marked: `cpu.max`/`cpu.weight` (no scheduler charge or throttle), `memory.max`/`memory.high` (no mm charge), `io.max` (no I/O path evaluates it), `cgroup.subtree_control` (read back only), threads that existed before a process's first `cgroup.procs` attach, `SCHED_FIFO`/`RR` priority ordering (one MLFQ band), and the per-process Linux signal mask (`process.h`).
 - **Dynamic linking** — the kernel honours `PT_INTERP`: spawn loads the
   interpreter from the guest filesystem and maps it with `AT_BASE` set
   (`kernel/proc/spawn.cpp`, `ElfLoadEx` in `kernel/loader/elf_loader.cpp`).
@@ -341,6 +357,7 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   (`tests/host/test_linux_security_hardening.cpp`). GAP: `membarrier` supports
   only `QUERY`; musl falls back.
 - **Clocks, sleeps, signal waits (w3u-bh)** — clock ids are classified once (`linux_time_rules.h`, `LinuxClassifyPosixClock`): ids 10, 12 and up, clock fds and the alarm clocks (8, 9; no RTC wake alarm) are `-EINVAL` for `clock_gettime` / `clock_getres`; `CLOCK_TAI` reads `CLOCK_REALTIME` plus the adjtimex TAI offset; per-thread CPU clocks work only inside the caller's thread group (a foreign tid is `-EINVAL`, like a missing one). `clock_nanosleep` follows upstream: no nsleep op (`MONOTONIC_RAW`, the `COARSE` clocks, `THREAD_CPUTIME_ID`, clock fds, the alarm clocks) is `-EOPNOTSUPP` before the request is read; a dynamic per-thread clock naming pid 0 or the caller's own tid is `-EINVAL`. GAP: sleeping on `PROCESS_CPUTIME_ID` or a valid process / sibling-thread CPU clock is `-EOPNOTSUPP`, and a forward `CLOCK_REALTIME` step during an absolute sleep is seen only when the current tick step ends. `TIMER_ABSTIME` is honoured (a passed deadline returns 0 at once, `rem` is never written). Requests saturate instead of wrapping. `rt_sigaction` / `rt_sigprocmask` / `rt_sigsuspend` / `epoll_pwait` / `ppoll` / `pselect6` need sigsetsize 8; `rt_sigpending` copies up to 8 bytes. `rt_sigtimedwait` takes one pending signal of the set (thread set first, never `SIGKILL` / `SIGSTOP`) with its siginfo, `-EAGAIN` on timeout, `-EINTR` for a handled signal outside the set. `epoll_pwait` / `epoll_pwait2` / `ppoll` / `pselect6` install the sigmask for the wait (GAP: one saved-mask slot per process); `epoll_wait` returns `-EINTR` for a pending handled signal, and a sent signal wakes poll / select / epoll waiters at once. `syslog` is `-EPERM` (`dmesg_restrict` model; GAP: no privileged reader), `acct` is `-ENOSYS`, `seccomp(GET_ACTION_AVAIL)` is `-EOPNOTSUPP` (no filter engine). Host tests: `test_linux_time_sig_w3ubh`, `test_linux_clone_w3ubh`.
+- **openat2 `RESOLVE_NO_XDEV`** (`GAP:` in `syscall_file.cpp` `DoOpenat2`): refused with `-EINVAL`, the answer of a kernel that predates the flag, until the VFS exposes a mount identity per path component. The `RESOLVE_*` walk expands the same symlink set as the VFS resolver (RamVol and DuetFS).
 - Re-derive the live per-handler inventory with
   `git grep -nE "// (STUB|GAP):" kernel/subsystems/linux`.
 

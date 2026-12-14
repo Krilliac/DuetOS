@@ -5320,6 +5320,9 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // — useful for headless screenshot captures + CI boot smoke
     // tests where the runner can't drive a keyboard. The default
     // remains "login required."
+    // GAP: honoured in every build flavour, release kernels included; only the
+    // ISO's default GRUB entry is login-gated — revisit when lab-only autologin
+    // gets a build flag (release CI smoke and gui-fuzz boot release kernels with it).
     const bool autologin = CmdlineMatches(cmdline, "autologin", "1");
     if (!autologin)
     {
