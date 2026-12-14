@@ -7131,3 +7131,11 @@ host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 Do
 host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 DoPwritev2" lfio_do_pwritev2)
 host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 DoSendfile" lfio_do_sendfile)
 host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 DoSyncFileRange" lfio_do_sync_file_range)
+# w3u-d5: triage-D H5 HTTP/cookies - ParseUrl query/fragment split (http + browser), Host: with non-default port, interim 1xx skipped, per-hop Cookie provider across redirects, cookie Path=/dir/ prefix match + query-free path, malformed Max-Age ignored, staged COOKIES.TXT replace + COOKIES.TMP recovery/promotion, no wedge after a retained/recovery staging copy, empty-jar save wipes both names, browser hop cookies follow the auth session (E-S7), If-None-Match not forwarded across redirects, pool POST never replayed on stale EOF, cache skips Vary / honours Age / never stores redirected or bare-304 responses; real http.cpp, http_pool.cpp, cookies.cpp, browser.cpp ParseUrl / OnSetCookie / BuildHopCookies.
+add_host_test(net_http_cookies_w3u_d5)
+target_compile_definitions(test_net_http_cookies_w3u_d5 PRIVATE DUETOS_HOST_TEST=1)
+target_include_directories(test_net_http_cookies_w3u_d5 BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+target_sources(test_net_http_cookies_w3u_d5 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/http.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/http_pool.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/cookies.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp")
+host_kernel_function(net_http_cookies_w3u_d5 apps/browser.cpp "ParsedUrl ParseUrl" w3u_d5_browser_parse_url)
+host_kernel_function(net_http_cookies_w3u_d5 apps/browser.cpp "void OnSetCookie" w3u_d5_browser_on_set_cookie)
+host_kernel_function(net_http_cookies_w3u_d5 apps/browser.cpp "u32 BuildHopCookies" w3u_d5_browser_build_hop_cookies)

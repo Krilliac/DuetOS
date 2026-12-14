@@ -305,6 +305,46 @@ bool IsCacheableStatusCode(u32 code)
     }
 }
 
+// RFC 9111 §5.1 Age: delta-seconds the response already spent in upstream
+// caches. A list value uses its first member; an invalid value (anything
+// but a non-negative integer) is ignored (0). Saturates at u32 max, the
+// widest a max-age comparison needs.
+u64 ParseAgeSeconds(const char* value)
+{
+    if (value == nullptr)
+    {
+        return 0u;
+    }
+    const char* p = value;
+    while (IsWsAscii(*p))
+    {
+        ++p;
+    }
+    u64 age = 0u;
+    const char* digits = p;
+    while (IsDigitAscii(*p))
+    {
+        if (age < 0xFFFFFFFFull)
+        {
+            age = age * 10u + static_cast<u64>(*p - '0');
+        }
+        ++p;
+    }
+    if (age > 0xFFFFFFFFull)
+    {
+        age = 0xFFFFFFFFull;
+    }
+    while (IsWsAscii(*p))
+    {
+        ++p;
+    }
+    if (p == digits || (*p != '\0' && *p != ','))
+    {
+        return 0u;
+    }
+    return age;
+}
+
 void CloseTransportIfHooked(HttpClose cb, void* ctx, HttpTransport* tr)
 {
     if (cb != nullptr && tr != nullptr)
@@ -910,8 +950,13 @@ bool HttpPooledRequest(HttpConnectionPool* pool, const HttpRequestSpec& spec, Ht
 
     bool ok = HttpRequest(req_spec, &tr, out);
 
-    // Transparent single retry on stale EOF for a reused idle pooled transport.
-    if (!ok && from_pool && out->stale_eof_before_status)
+    // Transparent single retry on stale EOF for a reused idle pooled
+    // transport. Only an idempotent method may be replayed (RFC 9110
+    // §9.2.2): the server can have acted on a POST whose response was
+    // lost, and only the first hop's failure means the reused
+    // connection itself was stale.
+    if (!ok && from_pool && out->stale_eof_before_status && req_spec.method == HttpMethod::Get &&
+        out->redirect_count == 0u)
     {
         if (on_close != nullptr)
         {
@@ -990,6 +1035,15 @@ bool HttpResponseCache::IsCacheableResponse(HttpMethod method, const HttpResult&
     {
         return false;
     }
+    // RFC 9111 §4.1: a stored response with Vary may only be reused for a
+    // request whose nominated header fields match the original request.
+    // The cache keeps no request headers to compare against, so a Vary
+    // response is not stored at all (storing is optional, §3).
+    // GAP: no Vary secondary keys - Vary responses always go to the network.
+    if (res.FindHeader("Vary") != nullptr)
+    {
+        return false;
+    }
     const char* etag = res.FindHeader("ETag");
     if (!cc.has_max_age && !cc.no_cache && (etag == nullptr || etag[0] == '\0'))
     {
@@ -1033,7 +1087,10 @@ HttpCacheLookupStatus HttpResponseCache::Lookup(HttpMethod method, const char* c
         {
             return HttpCacheLookupStatus::NeedsRevalidation;
         }
-        const u64 age = (now_sec >= e.stored_at_sec) ? (now_sec - e.stored_at_sec) : 0u;
+        // RFC 9111 §4.2.3 current_age = corrected initial age (the Age
+        // the response arrived with) + resident time in this cache.
+        const u64 resident = (now_sec >= e.stored_at_sec) ? (now_sec - e.stored_at_sec) : 0u;
+        const u64 age = e.initial_age_secs + resident;
         if (e.has_max_age && age < static_cast<u64>(e.max_age_secs))
         {
             ++stats.fresh_hits;
@@ -1147,6 +1204,7 @@ bool HttpResponseCache::Store(HttpMethod method, const char* canonical_url, cons
     dst.must_revalidate = cc.must_revalidate;
     dst.has_max_age = cc.has_max_age;
     dst.max_age_secs = cc.max_age_secs;
+    dst.initial_age_secs = ParseAgeSeconds(res.FindHeader("Age"));
     dst.stored_at_sec = now_sec;
     dst.last_accessed_seq = ++seq;
     ++stats.stores;
@@ -1211,6 +1269,9 @@ bool HttpResponseCache::RefreshOn304(const char* canonical_url, const HttpResult
                 CopyStrLocal(slot.value, sizeof(slot.value), res_304.headers[h].value);
             }
         }
+        // The 304 re-validated the entry just now: its age restarts from
+        // whatever Age the 304 itself carries.
+        e.initial_age_secs = ParseAgeSeconds(res_304.FindHeader("Age"));
         e.stored_at_sec = now_sec;
         e.last_accessed_seq = ++seq;
         ++stats.not_modified_304;
@@ -1326,13 +1387,15 @@ bool HttpCachedPooledRequest(HttpConnectionPool* pool, HttpResponseCache* cache,
         cache->RecordRevalidation();
     }
 
-    const bool ok = HttpPooledRequest(pool, net_spec, on_connect, on_close, conn_ctx, now_sec, out);
+    bool ok = HttpPooledRequest(pool, net_spec, on_connect, on_close, conn_ctx, now_sec, out);
     if (!ok)
     {
         return false;
     }
 
-    if (sent_conditional && out->status_code == 304u && cache != nullptr && have_canon)
+    // redirect_count == 0: our If-None-Match went only to the first hop
+    // (http.cpp drops it on a redirect), so only that hop's 304 answers it.
+    if (sent_conditional && out->redirect_count == 0 && out->status_code == 304u && cache != nullptr && have_canon)
     {
         const HttpCacheEntry* refreshed = nullptr;
         if (cache->RefreshOn304(canonical_url, *out, now_sec, &refreshed) && refreshed != nullptr)
@@ -1343,10 +1406,26 @@ bool HttpCachedPooledRequest(HttpConnectionPool* pool, HttpResponseCache* cache,
             }
             return MaterializeCachedResponse(*refreshed, spec, out);
         }
-        return true;
+        // The 304 could not be folded into the entry: it carried no-store
+        // (which dropped the entry), or the entry was evicted between the
+        // lookup and the 304. The caller never asked for a conditional
+        // response, so a bare 304 would read as an empty page: re-issue
+        // the request as the caller wrote it, once.
+        if (spec.if_none_match == nullptr || spec.if_none_match[0] == '\0')
+        {
+            ok = HttpPooledRequest(pool, spec, on_connect, on_close, conn_ctx, now_sec, out);
+            if (!ok)
+            {
+                return false;
+            }
+        }
     }
 
-    if (cache != nullptr && have_canon)
+    // A redirected response belongs to the final URL, not the one asked
+    // for: storing it under canonical_url would answer later requests for
+    // the original URL with another resource's body. Only an unredirected
+    // response is stored.
+    if (cache != nullptr && have_canon && out->redirect_count == 0u)
     {
         (void)cache->Store(spec.method, canonical_url, *out, spec.body_buf, out->body_len, now_sec);
     }

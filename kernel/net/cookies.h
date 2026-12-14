@@ -171,8 +171,11 @@ duetos::u32 CookieBuildHeader(const char* host, const char* path, bool secure, d
 // kCookieFilePath.  Both are no-ops when no FAT32 volume is
 // mounted; callers must not treat a no-op as an error.
 //
-// Load replaces the in-memory jar with whatever was on disk.
-// Save serialises the current in-memory jar to disk.
+// Load replaces the in-memory jar with whatever was on disk (COOKIES.TXT,
+// or the COOKIES.TMP recovery copy when it is the only one, which Load then
+// promotes). Save serialises the current in-memory jar to disk through a
+// verified COOKIES.TMP staging copy; saving an empty jar removes both
+// names, so CookieJarClear() + CookieJarSave() wipes the on-disk jar.
 //
 // Both are no-ops when no FAT32 volume is mounted. The boot self-test
 // round-trips the on-disk text format through a memory buffer (it never

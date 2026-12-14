@@ -239,12 +239,31 @@ static bool DomainMatches(const char* cookie_domain, bool host_only, const char*
     return StrEqualCaseInsensitive(host, cookie_domain) || HostHasDomainSuffix(host, cookie_domain);
 }
 
-// Returns true if `cookie_path` is a prefix of `request_path`
-// per RFC 6265 §5.1.4.
+// Length of the uri-path part of a request target: callers pass the
+// HTTP request target, which can carry "?query" (and a stray
+// "#fragment"); RFC 6265 §5.1.4 matches on the path alone.
+static duetos::u32 UriPathLen(const char* request_path)
+{
+    duetos::u32 n = 0;
+    while (request_path[n] != '\0' && request_path[n] != '?' && request_path[n] != '#')
+    {
+        ++n;
+    }
+    return n;
+}
+
+// RFC 6265 §5.1.4 path-match: the paths are identical, or the cookie
+// path is a prefix of the request path and either ends in '/' itself
+// (Path=/app/ matches /app/page) or is followed by '/' in the request
+// path (Path=/app matches /app/page but not /application).
 static bool PathMatches(const char* cookie_path, const char* request_path)
 {
     const auto cplen = static_cast<duetos::u32>(StrLen(cookie_path));
-    const auto rplen = static_cast<duetos::u32>(StrLen(request_path));
+    const duetos::u32 rplen = UriPathLen(request_path);
+    if (cplen > rplen)
+    {
+        return false;
+    }
     for (duetos::u32 i = 0; i < cplen; ++i)
     {
         if (request_path[i] != cookie_path[i])
@@ -252,18 +271,20 @@ static bool PathMatches(const char* cookie_path, const char* request_path)
             return false;
         }
     }
-    if (cplen == 1 && cookie_path[0] == '/')
+    if (rplen == cplen)
     {
         return true;
     }
-    return rplen == cplen || request_path[cplen] == '/';
+    return (cplen > 0 && cookie_path[cplen - 1] == '/') || request_path[cplen] == '/';
 }
 
-// Derive the default Path from the request path per RFC 6265 §5.1.4.
+// Derive the default Path from the request path per RFC 6265 §5.1.4
+// (directory of the uri-path; any query is ignored).
 static void DefaultPath(const char* req_path, char* out, duetos::u32 cap)
 {
     const char* last_slash = nullptr;
-    for (const char* p = req_path; *p != '\0'; ++p)
+    const duetos::u32 path_len = UriPathLen(req_path);
+    for (const char* p = req_path; p < req_path + path_len; ++p)
     {
         if (*p == '/')
         {
@@ -1000,7 +1021,21 @@ void CookieSetFromHeader(const char* host, const char* req_path, const char* set
         }
         else if (StartsWithI(attr_key, "Max-Age") && StrLen(attr_key) == 7)
         {
-            const duetos::i64 age = ParseDecimal(attr_val, nullptr);
+            // RFC 6265 §5.2.2: the value must be an optional '-' and one
+            // or more DIGITs, else the attribute is ignored. ParseDecimal
+            // reads "abc" / "" as 0, which used to delete the cookie.
+            const char* mv = TrimWs(attr_val);
+            const char* digits = (*mv == '-') ? mv + 1 : mv;
+            const char* digits_end = digits;
+            while (*digits_end >= '0' && *digits_end <= '9')
+            {
+                ++digits_end;
+            }
+            if (digits_end == digits || *TrimWs(digits_end) != '\0')
+            {
+                continue;
+            }
+            const duetos::i64 age = ParseDecimal(mv, nullptr);
             constexpr duetos::i64 kMaxExpiry = 0x7FFFFFFFFFFFFFFFLL;
             if (age <= 0)
             {
@@ -1326,7 +1361,12 @@ duetos::u32 CookieBuildHeader(const char* host, const char* path, bool secure, d
 // File format: one cookie per line, fields tab-separated:
 //   name\tvalue\tdomain\tpath\texpiry_unix\tsecure\thost_only\thttp_only
 //
-// Load/Save are no-ops when no FAT32 volume is mounted. The text format
+// Load/Save are no-ops when no FAT32 volume is mounted. Save writes
+// COOKIES.TXT through a verified COOKIES.TMP staging copy; an empty jar is
+// stored as no file at all (both names removed), so a logout wipe never
+// depends on a write succeeding. Load prefers COOKIES.TXT (dropping a
+// stale COOKIES.TMP) and promotes COOKIES.TMP when it is the only copy,
+// mirroring SessionRestoreApply. The text format
 // itself lives in SerializeJarLocked / DeserializeJarLocked, which the
 // boot self-test round-trips through a memory buffer ("persist-*" phases);
 // the FAT32 calls around them are covered by the hosted cookie tests
@@ -1334,6 +1374,8 @@ duetos::u32 CookieBuildHeader(const char* host, const char* path, bool secure, d
 // user's COOKIES.TXT).
 
 static constexpr const char kCookieFilePath[] = "COOKIES.TXT";
+// Verified staging copy for the replace in CookieJarSave (see Fat32ReplaceAtPathPreservingOld).
+static constexpr const char kCookieStagingPath[] = "COOKIES.TMP";
 
 namespace
 {
@@ -1379,6 +1421,18 @@ static void AppendCh(char* buf, duetos::u32* pos, duetos::u32 cap, char c)
     {
         buf[(*pos)++] = c;
     }
+}
+
+// True when `path` is absent on return: it was not there, or it was a
+// regular file and the delete succeeded. A directory is never removed.
+static bool DeleteIfPresent(const fs::fat32::Volume* v, const char* path)
+{
+    fs::fat32::DirEntry e;
+    if (!fs::fat32::Fat32LookupPath(v, path, &e))
+    {
+        return true;
+    }
+    return (e.attributes & 0x10) == 0 && fs::fat32::Fat32DeleteAtPath(v, path);
 }
 
 } // namespace
@@ -1427,6 +1481,17 @@ static duetos::u32 SerializeJarLocked(char* buf, duetos::u32 cap)
     return pos;
 }
 
+// Saving an empty jar removes both names.
+static void RemoveJarFiles(const fs::fat32::Volume* v)
+{
+    const bool final_gone = DeleteIfPresent(v, kCookieFilePath);
+    const bool staging_gone = DeleteIfPresent(v, kCookieStagingPath);
+    if (!final_gone || !staging_gone)
+    {
+        KLOG_WARN("net/cookies", "jar wipe: an on-disk jar could not be removed; it may be loaded back");
+    }
+}
+
 void CookieJarSave()
 {
     namespace fat = fs::fat32;
@@ -1436,11 +1501,31 @@ void CookieJarSave()
         return;
     }
 
+    // An empty jar is persisted as "no jar file". The CookieJarClear() +
+    // CookieJarSave() wipe at logout / su (login.cpp ScrubDesktopState)
+    // must remove the previous user's jar even when a staged write could
+    // not run (no buffer, full disk), so it never goes through one.
+    bool jar_empty = true;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_jar_lock);
+        for (duetos::u32 i = 0; i < kCookieJarCap && jar_empty; ++i)
+        {
+            jar_empty = (g_jar[i].m_slot_seq == 0);
+        }
+        sync::SpinLockRelease(g_jar_lock, flags);
+    }
+    if (jar_empty)
+    {
+        RemoveJarFiles(v);
+        return;
+    }
+
     // Max ~150 KiB: 128 cookies × (name+value+domain+path+overhead).
     constexpr duetos::u32 kBufSize = 160 * 1024;
     char* buf = static_cast<char*>(mm::KMalloc(kBufSize));
     if (buf == nullptr)
     {
+        KLOG_WARN("net/cookies", "jar save skipped (no buffer); COOKIES.TXT keeps the previous jar");
         return;
     }
 
@@ -1450,16 +1535,58 @@ void CookieJarSave()
         pos = SerializeJarLocked(buf, kBufSize);
         sync::SpinLockRelease(g_jar_lock, flags);
     }
-
-    fat::DirEntry probe;
-    if (fat::Fat32LookupPath(v, kCookieFilePath, &probe))
+    if (pos == 0)
     {
-        fat::Fat32DeleteAtPath(v, kCookieFilePath);
+        // Every live entry was unpersistable (or the jar emptied meanwhile).
+        mm::KFree(buf);
+        RemoveJarFiles(v);
+        return;
     }
-    fat::Fat32CreateAtPath(v, kCookieFilePath, buf, pos);
+
+    // Memory is authoritative at save time. A COOKIES.TMP left by an
+    // earlier save (CommittedStagingRetained repeats the old final;
+    // RecoveryStaged holds an older jar) never matches the new bytes, and
+    // Fat32ReplaceAtPathPreservingOld refuses to overwrite a non-matching
+    // staging file - so a leftover would refuse every later save.
+    if (!DeleteIfPresent(v, kCookieStagingPath))
+    {
+        KLOG_WARN("net/cookies", "stale COOKIES.TMP could not be removed before the save");
+    }
+
+    // Staged replace: the new jar is written and verified at
+    // kCookieStagingPath before COOKIES.TXT is touched, so a failed
+    // create can never leave the jar deleted (the old delete-then-create
+    // lost every cookie when the create failed).
+    const fat::Fat32ReplaceStatus st =
+        fat::Fat32ReplaceAtPathPreservingOld(v, kCookieFilePath, kCookieStagingPath, buf, pos);
     mm::KFree(buf);
 
-    KLOG_DEBUG_S("net/cookies", "jar saved", "path", kCookieFilePath);
+    switch (st)
+    {
+    case fat::Fat32ReplaceStatus::Committed:
+        KLOG_DEBUG_S("net/cookies", "jar saved", "path", kCookieFilePath);
+        return;
+    case fat::Fat32ReplaceStatus::CommittedStagingRetained:
+        // COOKIES.TMP repeats the verified final; the next save or load drops it.
+        KLOG_WARN("net/cookies", "jar saved; COOKIES.TMP cleanup deferred");
+        return;
+    case fat::Fat32ReplaceStatus::RecoveryStaged:
+        // COOKIES.TMP is the verified new jar. COOKIES.TXT may still hold the
+        // previous jar (its delete failed) or a partial copy: remove it so the
+        // next CookieJarLoad takes the staging copy and promotes it.
+        KLOG_WARN("net/cookies", "jar commit failed; COOKIES.TMP recovery copy retained");
+        if (!DeleteIfPresent(v, kCookieFilePath))
+        {
+            KLOG_WARN("net/cookies", "previous COOKIES.TXT could not be removed; it may be loaded back");
+        }
+        return;
+    case fat::Fat32ReplaceStatus::OldPreserved:
+    case fat::Fat32ReplaceStatus::Invalid:
+        // Nothing new reached the disk; the live jar stays in memory and the
+        // next save retries from a clean staging name.
+        KLOG_WARN("net/cookies", "jar save not staged; COOKIES.TXT keeps the previous jar");
+        return;
+    }
 }
 
 // Replace the jar with the entries parsed from buf[0..nn) (COOKIES.TXT
@@ -1595,10 +1722,20 @@ void CookieJarLoad()
         return;
     }
 
+    // Same recovery rule as SessionRestoreApply: COOKIES.TXT is
+    // authoritative while it exists (a COOKIES.TMP beside it is a duplicate
+    // left by CommittedStagingRetained, or an unfinished save that never
+    // crossed the delete-old commit). COOKIES.TMP is the source only when
+    // the final is absent - a save that ended RecoveryStaged.
     fat::DirEntry e;
+    bool from_staging = false;
     if (!fat::Fat32LookupPath(v, kCookieFilePath, &e) || (e.attributes & 0x10) != 0)
     {
-        return;
+        if (!fat::Fat32LookupPath(v, kCookieStagingPath, &e) || (e.attributes & 0x10) != 0)
+        {
+            return;
+        }
+        from_staging = true;
     }
 
     constexpr duetos::u32 kBufSize = 160 * 1024;
@@ -1609,21 +1746,43 @@ void CookieJarLoad()
     }
 
     const duetos::u64 readcap = (e.size_bytes < kBufSize) ? e.size_bytes : kBufSize;
-    const duetos::i64 n = fat::Fat32ReadFile(v, &e, buf, readcap);
-    if (n <= 0)
+    const duetos::i64 n = (readcap == 0) ? 0 : fat::Fat32ReadFile(v, &e, buf, readcap);
+    if (n < 0 || static_cast<duetos::u64>(n) != readcap)
     {
+        KLOG_WARN("net/cookies", "jar file short read; in-memory jar kept");
         mm::KFree(buf);
         return;
     }
 
+    // An empty file (written by older saves of an empty jar) is an empty jar.
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_jar_lock);
         DeserializeJarLocked(buf, static_cast<duetos::u32>(n));
         sync::SpinLockRelease(g_jar_lock, flags);
     }
 
+    if (from_staging)
+    {
+        // Promote the recovery copy so the next save starts from a clean
+        // root (the replace resumes from the matching staging file).
+        const fat::Fat32ReplaceStatus promoted = fat::Fat32ReplaceAtPathPreservingOld(
+            v, kCookieFilePath, kCookieStagingPath, buf, static_cast<duetos::u64>(n));
+        if (promoted == fat::Fat32ReplaceStatus::Committed ||
+            promoted == fat::Fat32ReplaceStatus::CommittedStagingRetained)
+        {
+            KLOG_WARN("net/cookies", "COOKIES.TXT missing; jar loaded and promoted from COOKIES.TMP");
+        }
+        else
+        {
+            KLOG_WARN("net/cookies", "COOKIES.TXT missing; jar loaded from COOKIES.TMP, promotion deferred");
+        }
+    }
+    else if (!DeleteIfPresent(v, kCookieStagingPath))
+    {
+        KLOG_WARN("net/cookies", "stale COOKIES.TMP cleanup deferred");
+    }
     mm::KFree(buf);
-    KLOG_DEBUG_S("net/cookies", "jar loaded", "path", kCookieFilePath);
+    KLOG_DEBUG_S("net/cookies", "jar loaded", "path", from_staging ? kCookieStagingPath : kCookieFilePath);
 }
 
 // -----------------------------------------------------------------

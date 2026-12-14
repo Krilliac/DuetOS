@@ -306,10 +306,10 @@ void CopyName(char* dst, const char* src, u32 cap)
 // and the desktop clipboard, still pass to the next user; the cookie jar
 // file is one shared file, so clearing it also ends cookie persistence
 // across boots and across logout - revisit with per-user browser profiles
-// and a per-user cookie jar path in net/cookies.cpp. CookieJarSave
-// returns nothing, so a save that could not run (no FAT volume, no
-// memory) leaves the previous jar on disk unreported - revisit when
-// net/cookies.cpp reports the save.
+// and a per-user cookie jar path in net/cookies.cpp. Saving the
+// cleared (empty) jar removes COOKIES.TXT and COOKIES.TMP without any
+// write or allocation; only a failed FAT delete (WARNed by cookies.cpp)
+// can leave the previous jar on disk.
 void ScrubDesktopState()
 {
     duetos::net::CookieJarClear();

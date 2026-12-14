@@ -372,12 +372,27 @@ bool HasHeaderCtl(const char* s)
 
 } // namespace
 
+namespace
+{
+
+// RFC 3986 §3.2: the authority ends at the first '/', '?', '#' or end;
+// ':' additionally ends the host part (port follows).
+bool EndsHost(char c)
+{
+    return c == '\0' || c == ':' || c == '/' || c == '?' || c == '#';
+}
+
+} // namespace
+
 // -----------------------------------------------------------------
-// ParseUrl — "http[s]://host[:port][/path]" or "host[:port][/path]".
+// ParseUrl — "http[s]://host[:port][/path][?query][#fragment]" or the
+// same without the scheme. `path` receives the request target: the
+// path ("/" when absent) plus any "?query"; the fragment never leaves
+// the client (RFC 9110 §4.2.4) so it is dropped.
 // -----------------------------------------------------------------
 bool ParseUrl(const char* url, bool* scheme_https, char* host, u32 host_cap, u16* port, char* path, u32 path_cap)
 {
-    if (url == nullptr || host == nullptr || path == nullptr || host_cap == 0 || path_cap == 0)
+    if (url == nullptr || host == nullptr || path == nullptr || host_cap == 0 || path_cap < 2)
     {
         return false;
     }
@@ -415,14 +430,14 @@ bool ParseUrl(const char* url, bool* scheme_https, char* host, u32 host_cap, u16
         }
         host[hi++] = *p++;
         host[hi] = '\0';
-        if (*p != '\0' && *p != ':' && *p != '/')
+        if (!EndsHost(*p))
         {
             return false;
         }
     }
     else
     {
-        while (*p != '\0' && *p != ':' && *p != '/' && hi + 1 < host_cap)
+        while (!EndsHost(*p) && hi + 1 < host_cap)
         {
             host[hi++] = *p++;
         }
@@ -432,7 +447,7 @@ bool ParseUrl(const char* url, bool* scheme_https, char* host, u32 host_cap, u16
             return false;
         }
         // If host field overflowed (next char is still a host char), reject.
-        if (*p != '\0' && *p != ':' && *p != '/')
+        if (!EndsHost(*p))
         {
             return false;
         }
@@ -462,26 +477,24 @@ bool ParseUrl(const char* url, bool* scheme_https, char* host, u32 host_cap, u16
         prt = static_cast<u16>(v);
     }
 
-    // Path: rest (default "/").
+    // Request target: path (default "/") plus any query, up to the
+    // fragment or the end.
     u32 pi = 0;
-    if (*p == '/')
-    {
-        while (*p != '\0' && pi + 1 < path_cap)
-        {
-            path[pi++] = *p++;
-        }
-        if (*p != '\0')
-        {
-            return false; // path overflow
-        }
-    }
-    else if (*p == '\0')
-    {
-        path[pi++] = '/';
-    }
-    else
+    if (*p != '\0' && *p != '/' && *p != '?' && *p != '#')
     {
         return false; // garbage after host/port
+    }
+    if (*p != '/')
+    {
+        path[pi++] = '/'; // empty path ("host", "host?q", "host#f")
+    }
+    while (*p != '\0' && *p != '#' && pi + 1 < path_cap)
+    {
+        path[pi++] = *p++;
+    }
+    if (*p != '\0' && *p != '#')
+    {
+        return false; // path overflow
     }
     path[pi] = '\0';
 
@@ -541,15 +554,37 @@ bool ResolveLocation(bool base_https, const char* base_host, u16 base_port, cons
     }
     else
     {
-        // Relative path: replace the last segment of base_path.
+        // Relative reference (RFC 3986 §5.2.2). base_path is a request
+        // target that may carry "?query": only its path part is a
+        // directory. "?q" keeps the whole base path, "#f" the whole
+        // base target; anything else replaces the last path segment.
         char dir[kMaxPathLen];
         CopyStr(dir, sizeof(dir), base_path != nullptr ? base_path : "/");
-        u32 cut = 0;
-        for (u32 i = 0; dir[i] != '\0'; ++i)
+        u32 query_at = 0;
+        while (dir[query_at] != '\0' && dir[query_at] != '?')
         {
-            if (dir[i] == '/')
+            ++query_at;
+        }
+        u32 cut = 0;
+        if (location[0] == '#')
+        {
+            // Same document: ParseUrl drops the fragment again, so a server
+            // answering with Location "#x" redirects to the same target and
+            // the loop ends at max_redirects (TooManyRedirects), not forever.
+            cut = static_cast<u32>(StrLen(dir));
+        }
+        else if (location[0] == '?')
+        {
+            cut = query_at;
+        }
+        else
+        {
+            for (u32 i = 0; i < query_at; ++i)
             {
-                cut = i + 1;
+                if (dir[i] == '/')
+                {
+                    cut = i + 1;
+                }
             }
         }
         dir[cut] = '\0';
@@ -575,7 +610,8 @@ namespace
 // Build the request bytes into buf[cap]. Returns the byte count, or
 // 0 on overflow.
 // -----------------------------------------------------------------
-u32 BuildRequest(const HttpRequestSpec& spec, const char* host, const char* path, char* buf, u32 cap)
+u32 BuildRequest(const HttpRequestSpec& spec, bool https, const char* host, u16 port, const char* path, char* buf,
+                 u32 cap)
 {
     if (HasBadUrlChar(host) || HasBadUrlChar(path) || HasHeaderCtl(spec.user_agent) || HasHeaderCtl(spec.accept) ||
         HasHeaderCtl(spec.cookie_header) || HasHeaderCtl(spec.if_none_match) || HasHeaderCtl(spec.content_type))
@@ -586,7 +622,14 @@ u32 BuildRequest(const HttpRequestSpec& spec, const char* host, const char* path
     Append(buf, &pos, cap, spec.method == HttpMethod::Post ? "POST " : "GET ");
     Append(buf, &pos, cap, path);
     Append(buf, &pos, cap, " HTTP/1.1\r\nHost: ");
+    // RFC 9110 §7.2: Host carries the authority, so a non-default port is
+    // part of it. An IPv6 literal keeps its brackets (ParseUrl retains them).
     Append(buf, &pos, cap, host);
+    if ((https && port != 443) || (!https && port != 80))
+    {
+        Append(buf, &pos, cap, ":");
+        AppendU32(buf, &pos, cap, port);
+    }
     Append(buf, &pos, cap, "\r\nUser-Agent: ");
     Append(buf, &pos, cap, spec.user_agent != nullptr ? spec.user_agent : "DuetOS/1.0");
     Append(buf, &pos, cap, "\r\nAccept: ");
@@ -798,9 +841,11 @@ bool ParseStatusLine(const char* line, u32* code, char* reason, u32 reason_cap)
 }
 
 // Split "Name: value" into out. Fires the Set-Cookie hook here so we
-// don't have to retain duplicate headers. Returns false on malformed
-// (including embedded NUL bytes).
-bool ParseHeaderLine(const char* line, u32 line_len, const HttpRequestSpec& spec, HttpResult* out)
+// don't have to retain duplicate headers; `final_response` is false for
+// an interim 1xx block, whose Set-Cookie is not honoured (only the final
+// response's header section establishes state). Returns false on
+// malformed (including embedded NUL bytes).
+bool ParseHeaderLine(const char* line, u32 line_len, const HttpRequestSpec& spec, bool final_response, HttpResult* out)
 {
     if (line == nullptr || static_cast<u32>(StrLen(line)) != line_len)
     {
@@ -827,7 +872,7 @@ bool ParseHeaderLine(const char* line, u32 line_len, const HttpRequestSpec& spec
     // storing it in the bounded map — callers consume via the hook.
     if (StrEqualCaseInsensitive(name, "Set-Cookie"))
     {
-        if (spec.on_set_cookie != nullptr)
+        if (final_response && spec.on_set_cookie != nullptr)
         {
             spec.on_set_cookie(value, spec.cookie_ctx);
         }
@@ -1115,14 +1160,14 @@ HttpError ReadChunkedBody(Reader& r, const HttpRequestSpec& spec, HttpResult* ou
 // Drive ONE request/response over `transport`. Fills *out. Returns
 // the parsed error (None on success). Redirect handling lives in the
 // caller (HttpRequest).
-HttpError DoOne(const HttpRequestSpec& spec, const char* host, const char* path, HttpTransport* transport,
-                HttpResult* out)
+HttpError DoOne(const HttpRequestSpec& spec, bool https, const char* host, u16 port, const char* path,
+                HttpTransport* transport, HttpResult* out)
 {
     out->body_framing_complete = false;
     out->stale_eof_before_status = false;
 
     char req[kRequestBufCap];
-    const u32 req_len = BuildRequest(spec, host, path, req, sizeof(req));
+    const u32 req_len = BuildRequest(spec, https, host, port, path, req, sizeof(req));
     if (req_len == 0)
     {
         return HttpError::BadUrl; // request didn't fit
@@ -1143,54 +1188,74 @@ HttpError DoOne(const HttpRequestSpec& spec, const char* host, const char* path,
     Reader r;
     r.t = transport;
 
-    // Status line.
+    // Status line + header block. RFC 9110 §15.2: a 1xx is an interim
+    // response (100 Continue, 103 Early Hints, ...) that precedes the
+    // final one on the same connection, so it is consumed and the next
+    // block read. 101 Switching Protocols is final: the connection then
+    // speaks another protocol (we never ask for one). The interim count
+    // is capped so a hostile server cannot stall us with endless 1xx.
     char line[kMaxHeaderValueLen];
-    const int sl = ReadLine(r, line, sizeof(line));
-    if (sl < 0)
+    for (u32 interim = 0;; ++interim)
     {
-        if (r.total_bytes_read == 0u)
+        const int sl = ReadLine(r, line, sizeof(line));
+        if (sl < 0)
         {
-            out->stale_eof_before_status = true;
+            if (r.total_bytes_read == 0u)
+            {
+                out->stale_eof_before_status = true;
+            }
+            return r.err ? HttpError::TransportRead : HttpError::MalformedStatus;
         }
-        return r.err ? HttpError::TransportRead : HttpError::MalformedStatus;
-    }
-    if (static_cast<u32>(StrLen(line)) != static_cast<u32>(sl) ||
-        !ParseStatusLine(line, &out->status_code, out->reason, sizeof(out->reason)))
-    {
-        return HttpError::MalformedStatus;
+        if (static_cast<u32>(StrLen(line)) != static_cast<u32>(sl) ||
+            !ParseStatusLine(line, &out->status_code, out->reason, sizeof(out->reason)))
+        {
+            return HttpError::MalformedStatus;
+        }
+        const bool is_interim = out->status_code >= 100 && out->status_code < 200 && out->status_code != 101;
+        if (is_interim && interim >= kMaxInterimResponses)
+        {
+            return HttpError::MalformedStatus;
+        }
+
+        // Header block until a blank line.
+        out->header_count = 0;
+        out->trailer_count = 0;
+        u32 header_lines = 0;
+        for (;;)
+        {
+            const int n = ReadLine(r, line, sizeof(line));
+            if (n < 0)
+            {
+                return HttpError::HeadersTooLarge; // EOF/overflow mid-headers
+            }
+            if (n == 0)
+            {
+                break; // end of header block
+            }
+            if (++header_lines > kMaxHeaders * 4)
+            {
+                return HttpError::HeadersTooLarge; // hostile flood
+            }
+            if (!ParseHeaderLine(line, static_cast<u32>(n), spec, /*final_response=*/!is_interim, out))
+            {
+                return HttpError::HeadersTooLarge; // malformed header
+            }
+        }
+        if (!is_interim)
+        {
+            break;
+        }
     }
 
-    // Header block until a blank line.
-    out->header_count = 0;
-    out->trailer_count = 0;
-    u32 header_lines = 0;
-    for (;;)
-    {
-        const int n = ReadLine(r, line, sizeof(line));
-        if (n < 0)
-        {
-            return HttpError::HeadersTooLarge; // EOF/overflow mid-headers
-        }
-        if (n == 0)
-        {
-            break; // end of header block
-        }
-        if (++header_lines > kMaxHeaders * 4)
-        {
-            return HttpError::HeadersTooLarge; // hostile flood
-        }
-        if (!ParseHeaderLine(line, static_cast<u32>(n), spec, out))
-        {
-            return HttpError::HeadersTooLarge; // malformed header
-        }
-    }
-
-    // RFC 9112 §6.3 rule 1: 1xx, 204, and 304 responses MUST NOT contain a
-    // message body and are always terminated by the blank line after headers,
-    // even when representation metadata headers like Content-Length are present.
+    // RFC 9112 §6.3 rule 1: 1xx (here only 101), 204, and 304 responses
+    // MUST NOT contain a message body and are always terminated by the
+    // blank line after headers, even when representation metadata headers
+    // like Content-Length are present.
     if (out->status_code == 204 || out->status_code == 304 || (out->status_code >= 100 && out->status_code < 200))
     {
-        out->body_framing_complete = (r.head == r.tail && !r.eof && !r.err);
+        // After a 101 the connection no longer speaks HTTP/1.1, so it is
+        // never "cleanly framed" for keep-alive reuse.
+        out->body_framing_complete = out->status_code != 101 && (r.head == r.tail && !r.eof && !r.err);
         return HttpError::None;
     }
 
@@ -1310,10 +1375,23 @@ bool HttpRequest(const HttpRequestSpec& spec, HttpTransport* transport, HttpResu
     const u32 max_redirects = spec.max_redirects;
     HttpRequestSpec hop_spec = spec;
     HttpTransport* cur = transport;
-    HttpTransport owned{}; // transport opened by on_connect for a redirect
+    HttpTransport owned{};                // transport opened by on_connect for a redirect
+    char hop_cookie[kMaxCookieHeaderLen]; // provider-built Cookie: value for the current hop
 
     for (u32 hop = 0;; ++hop)
     {
+        // Rebuild the Cookie header for this hop's target: a redirect can
+        // change the path (other cookies apply) and the previous hop may
+        // just have set a cookie this one needs.
+        if (hop_spec.cookie_provider != nullptr)
+        {
+            hop_cookie[0] = '\0';
+            const u32 cn =
+                hop_spec.cookie_provider(https, host, path, hop_cookie, sizeof(hop_cookie), hop_spec.cookie_ctx);
+            hop_cookie[sizeof(hop_cookie) - 1] = '\0';
+            hop_spec.cookie_header = (cn > 0 && hop_cookie[0] != '\0') ? hop_cookie : nullptr;
+        }
+
         // Reset per-response fields (keep redirect_count).
         out->status_code = 0;
         out->reason[0] = '\0';
@@ -1338,7 +1416,7 @@ bool HttpRequest(const HttpRequestSpec& spec, HttpTransport* transport, HttpResu
         Append(out->final_url, &fp, sizeof(out->final_url), path);
         out->final_url[(fp < sizeof(out->final_url)) ? fp : (sizeof(out->final_url) - 1u)] = '\0';
 
-        const HttpError e = DoOne(hop_spec, host, path, cur, out);
+        const HttpError e = DoOne(hop_spec, https, host, port, path, cur, out);
         if (e != HttpError::None)
         {
             out->error = e;
@@ -1395,9 +1473,17 @@ bool HttpRequest(const HttpRequestSpec& spec, HttpTransport* transport, HttpResu
         {
             // Never forward the previous origin's Cookie header or attribute
             // the new origin's Set-Cookie headers back to the original origin.
+            // GAP: the cross-origin target's OWN cookies are not sent and its
+            // Set-Cookie is not stored either - revisit when the provider
+            // carries a SameSite-aware redirect-chain context.
             hop_spec.cookie_header = nullptr;
             hop_spec.on_set_cookie = nullptr;
+            hop_spec.cookie_provider = nullptr;
         }
+        // A validator names one resource: the caller's If-None-Match is for
+        // the URL it asked for, never for the redirect target, so a 304 from
+        // the target cannot be mistaken for "the caller's copy is fresh".
+        hop_spec.if_none_match = nullptr;
 
         if (hop_spec.method == HttpMethod::Post)
         {

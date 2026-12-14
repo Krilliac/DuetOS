@@ -16804,3 +16804,12 @@ O_APPEND and pwritev2 RWF_APPEND writes probe the live end of file, write and co
 
 ### Linux fsync flushes only for callers holding kCapFsWrite (2026-12-13, lane w3u-bc U3)
 fsync / fdatasync / sync_file_range / RWF_[D]SYNC issue a device flush (Fat32SyncStatus or BlockDeviceFlush) only when the caller holds kCapFsWrite, and never for ext4 / NTFS / exFAT fds (read-only through the Linux ABI). Without the cap the call returns 0. Every Linux file write is gated on kCapFsWrite, so such a caller has nothing of its own in the device cache, and no native or Win32 path lets an unprivileged process issue device flushes. This rules out gating on the fd's access mode, because fsync(dirfd) for a durable rename is issued on an O_RDONLY directory fd. A directory fd flushes the FAT32 / DuetFS volume its path maps to in the caller's namespace (it records no volume of its own).
+
+### HTTP cookies are rebuilt per redirect hop (2026-12-13, lane w3u-d5)
+A redirect-following HttpRequest takes its Cookie header from `HttpCookieProvider`, called before each same-origin hop, not from a header precomputed by the caller. A precomputed header left out cookies the previous hop set and was matched against the first hop's path. The provider's host/path also re-key Set-Cookie to the hop, and the browser's provider applies the E-S7 session-generation check. Rejected: precomputing per request in the caller. Cross-origin hops still carry no cookies until there is a SameSite-aware redirect-chain context.
+
+### The on-disk cookie jar mirrors memory; an empty jar is no file (2026-12-13, lane w3u-d5)
+`CookieJarSave` treats the in-memory jar as authoritative: it drops a leftover COOKIES.TMP before the staged replace, and saves an empty jar by deleting both names. Rejected: writing an empty file through the staged replace. A failed write (full disk, no buffer) would then leave the previous user's jar on disk after the logout scrub. A failed write of a non-empty jar keeps the old COOKIES.TXT.
+
+### HTTP response cache does not store Vary responses (2026-12-13, lane w3u-d5)
+`HttpResponseCache` keeps no request headers, so a response with Vary is not cacheable (RFC 9111 allows not storing). Redirected final responses are not stored under the requested URL, and If-None-Match is never forwarded to a redirect target.

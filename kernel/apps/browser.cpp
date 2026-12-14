@@ -981,9 +981,10 @@ ParsedUrl ParseUrl(const char* url)
     }
     // else: bare "host[:port]/path" — keep p where it is.
 
-    // Host (and optional :port). Stop at '/' or end-of-string.
+    // Host (and optional :port). The authority ends at '/', '?', '#' or
+    // end-of-string (RFC 3986 §3.2), so "h?q=1" is host "h", not "h?q=1".
     u32 hi = 0;
-    while (*p != '\0' && *p != '/' && hi + 1 < sizeof(out.host))
+    while (*p != '\0' && *p != '/' && *p != '?' && *p != '#' && hi + 1 < sizeof(out.host))
     {
         out.host[hi++] = *p++;
     }
@@ -1024,10 +1025,10 @@ ParsedUrl ParseUrl(const char* url)
     if (out.host[0] == '\0')
         return out;
 
-    // Path. Default "/". Skip past any '?' fragment until end so
-    // the request line is well-formed (the kernel TCP buffer
-    // doesn't care, but echo of the URL stays clean).
-    if (*p == '\0')
+    // Request target: path (default "/") plus any "?query". The
+    // "#fragment" never goes on the wire (RFC 9110 §4.2.4) and must not
+    // reach cookie path matching, so it stops the copy.
+    if (*p == '\0' || *p == '#')
     {
         out.path[0] = '/';
         out.path[1] = '\0';
@@ -1035,7 +1036,11 @@ ParsedUrl ParseUrl(const char* url)
     else
     {
         u32 pi = 0;
-        while (*p != '\0' && pi + 1 < sizeof(out.path))
+        if (*p == '?')
+        {
+            out.path[pi++] = '/'; // "host?q" -> "/?q"
+        }
+        while (*p != '\0' && *p != '#' && pi + 1 < sizeof(out.path))
         {
             out.path[pi++] = *p++;
         }
@@ -2240,7 +2245,9 @@ bool RedirectConnect(bool scheme_https, const char* host, u16 port, net::http::H
 // request's transport security and SameSite context (D-S4, D-S8).
 // Every hop that reaches this hook is same-origin with the first
 // (http.cpp clears on_set_cookie on a cross-origin or scheme-changing
-// redirect), so the first hop's context holds for all of them.
+// redirect), so the first hop's security and SameSite context hold for
+// all of them; host/path are re-pointed at each hop's target by
+// BuildHopCookies before that hop's request goes out.
 struct CookieCtx
 {
     const char* host;
@@ -2266,6 +2273,29 @@ void OnSetCookie(const char* header_value, void* ctx)
     if (core::AuthCurrentSession().generation != cc->session_generation)
         return;
     net::CookieSetFromHeader(cc->host, cc->path, header_value, cc->now, cc->https, cc->same_site, cc->top_level_nav);
+}
+
+// Per-hop Cookie provider (http.h HttpCookieProvider). HttpRequest calls
+// it before the first request and before every followed same-origin
+// redirect hop, so each hop carries the jar's cookies for ITS path,
+// including one the previous hop just set (a login 302 that sets the
+// session cookie the landing page needs). It also re-keys OnSetCookie to
+// the hop: `host` / `path` stay valid until the next hop starts, and the
+// ctx is not read after HttpRequest returns.
+u32 BuildHopCookies(bool scheme_https, const char* host, const char* path, char* buf, u32 cap, void* ctx)
+{
+    CookieCtx* cc = static_cast<CookieCtx*>(ctx);
+    cc->host = host;
+    cc->path = path;
+    cc->https = scheme_https;
+    // Same E-S7 rule as OnSetCookie: a redirect hop that runs after the
+    // desktop changed hands (gate admission, shell `su` / `login`) must not
+    // send the next session's jar in a request the previous session started.
+    // GAP: the check and the jar read are not one step - same window, same
+    // revisit as OnSetCookie.
+    if (core::AuthCurrentSession().generation != cc->session_generation)
+        return 0;
+    return net::CookieBuildHeader(host, path, scheme_https, cc->now, cc->same_site, cc->top_level_nav, buf, cap);
 }
 
 // SameSite request context for FetchUrl (RFC 6265bis section 5.2, D-S8).
@@ -2352,14 +2382,11 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
             return st;
     }
 
-    // Build the Cookie request header from the jar. Secure cookies ride
-    // only over TLS; Strict/Lax cookies only same-site (Lax also on a
-    // cross-site top-level navigation).
+    // The Cookie request header is built from the jar per hop by
+    // BuildHopCookies. Secure cookies ride only over TLS; Strict/Lax
+    // cookies only same-site (Lax also on a cross-site top-level
+    // navigation).
     const bool same_site = FetchIsSameSite(site, p);
-    char cookie_hdr[768];
-    const u32 cookie_n = net::CookieBuildHeader(p.host, p.path, p.scheme_https, now, same_site, site.top_level_nav,
-                                                cookie_hdr, sizeof(cookie_hdr));
-
     CookieCtx cookie_ctx{p.host, p.path, now, p.scheme_https, same_site, site.top_level_nav, session_generation};
     RedirectTracker redirects{};
 
@@ -2371,7 +2398,7 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
     StrCopyCap(spec.path, sizeof(spec.path), p.path);
     spec.user_agent = "DuetOS-Browser/0.2";
     spec.accept = "text/html,*/*";
-    spec.cookie_header = (cookie_n > 0) ? cookie_hdr : nullptr;
+    spec.cookie_provider = BuildHopCookies;
     // The self-test injects a canned redirect harness; production
     // uses the socket-opening RedirectConnect + tracker.
     spec.on_connect = (injected_connect != nullptr) ? injected_connect : RedirectConnect;
@@ -6358,6 +6385,9 @@ struct SelfTestRedirectHarness
     const char* responses[4];
     CannedResp canned[4];
     u32 next;
+    // When non-null (2048 B, NUL-terminated by the caller), every redirect
+    // hop's request bytes are appended here.
+    char* capture;
 };
 
 bool SelfTestRedirect(bool /*https*/, const char* /*host*/, u16 /*port*/, net::http::HttpTransport* out, void* ctx)
@@ -6369,6 +6399,19 @@ bool SelfTestRedirect(bool /*https*/, const char* /*host*/, u16 /*port*/, net::h
     h->canned[i].data = h->responses[i];
     h->canned[i].len = StrLen(h->responses[i]);
     h->canned[i].pos = 0;
+    if (h->capture != nullptr)
+    {
+        // Hops run one after another, so the newest canned slot is live.
+        out->read = [](void* c, u8* buf, u32 len) -> i64
+        {
+            auto* hh = static_cast<SelfTestRedirectHarness*>(c);
+            return CannedRespRead(&hh->canned[hh->next - 1], buf, len);
+        };
+        out->write = [](void* c, const u8* buf, u32 len) -> i64
+        { return CannedRespCaptureWrite(static_cast<SelfTestRedirectHarness*>(c)->capture, buf, len); };
+        out->ctx = h;
+        return true;
+    }
     out->read = CannedRespRead;
     out->write = CannedRespWrite;
     out->ctx = &h->canned[i];
@@ -7494,6 +7537,9 @@ void BrowserSelfTest()
 
         SelfTestRedirectHarness harness{};
         harness.responses[0] = kResp200;
+        char hop2_req[2048];
+        hop2_req[0] = '\0';
+        harness.capture = hop2_req;
 
         char urlbuf[64];
         StrCopyCap(urlbuf, sizeof(urlbuf), "http://");
@@ -7517,6 +7563,15 @@ void BrowserSelfTest()
         }
         if (!found_final)
             pass = false;
+
+        // BS32: the redirect hop's request is built after hop 1's
+        // Set-Cookie landed, so it carries "Cookie: sid=abc" (the header
+        // used to be frozen at the pre-redirect jar state, i.e. empty).
+        if (!StrContainsI(hop2_req, "get /final ") || !StrContainsI(hop2_req, "\r\ncookie: sid=abc"))
+        {
+            SerialWrite("[browser] redirect hop did not carry the cookie hop 1 set (BS32)\n");
+            pass = false;
+        }
 
         // The Set-Cookie must now be retrievable from the jar.
         char ckout[256];
