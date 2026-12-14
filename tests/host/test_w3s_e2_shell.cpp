@@ -1048,7 +1048,7 @@ void TestSwitchInHoldSerialEdit()
     g_w3_hold_seen.store(0u, std::memory_order_relaxed);
     EXPECT_TRUE(ShellSwitchSession(s1));
     const u32 all = HoldBit(ShellHoldPoint::SwitchMarkTaken) | HoldBit(ShellHoldPoint::SwitchRingSwapped) |
-                    HoldBit(ShellHoldPoint::SwitchMarkRetaken);
+                    HoldBit(ShellHoldPoint::SwitchEditsRead) | HoldBit(ShellHoldPoint::SwitchMarkRetaken);
     EXPECT_EQ(g_w3_hold_seen.load(std::memory_order_relaxed), all);
     EXPECT_FALSE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST)); // an un-raced local switch stays Local
 
@@ -1068,6 +1068,11 @@ void TestSwitchInHoldSerialEdit()
         // After the swap: the edit is the incoming line and must be marked;
         // the outgoing local line over-marks.
         {ShellHoldPoint::SwitchRingSwapped, kW3SerialAfterIntr, true, kW3LocalLine, true},
+        // After the open count was read but before the second take: the edit
+        // is complete, so the count read 0 and only the second take's own
+        // exchange sees the mark. It must still mark BOTH sides; taking the
+        // mark before reading the count would leave the outgoing line Local.
+        {ShellHoldPoint::SwitchEditsRead, kW3SerialAfterIntr, true, kW3LocalLine, true},
         // After the second take: End's own mark marks the incoming line; the
         // outgoing local line stays Local.
         {ShellHoldPoint::SwitchMarkRetaken, kW3SerialAfterIntr, true, kW3LocalLine, false},
@@ -1130,6 +1135,69 @@ void TestSwitchSplitSerialEditParksMarked()
         EXPECT_TRUE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
         ExpectLocalEnterRuns(kW3SerialSplit, true);
         NoteCaseFailures(failures_before, "ShellSwitchSession (split)", point);
+    }
+}
+
+// The no-swap legs of ShellSwitchSession: a switch to a session that is not
+// open fails, and a switch to the current session swaps nothing. In both the
+// `before || during` restore must put the taken mark back on the live line,
+// or a COM1 edit landing in the hold is run as Local by the next local Enter.
+void TestSwitchWithoutSwapKeepsSerialMark()
+{
+    using namespace duetos::core;
+    enum class Target
+    {
+        NotOpen,
+        Current,
+    };
+    const Target targets[] = {Target::NotOpen, Target::Current};
+    const ShellHoldPoint points[] = {ShellHoldPoint::SwitchMarkTaken, ShellHoldPoint::SwitchRingSwapped};
+    for (const Target target : targets)
+    {
+        const bool not_open = target == Target::NotOpen;
+        const char* name = not_open ? "ShellSwitchSession (not open)" : "ShellSwitchSession (same session)";
+        for (int injected = 0; injected < 2; ++injected)
+        {
+            for (const ShellHoldPoint point : points)
+            {
+                if (injected == 0 && point != points[0])
+                {
+                    continue; // one clean run per target
+                }
+                const int failures_before = duetos_host_test::failure_count();
+                ResetLocalLine();
+                video::ConsoleSessionId sid = video::kConsoleSessionDefault;
+                if (not_open)
+                {
+                    sid = video::ConsoleMuxCreateSession("gone");
+                    EXPECT_NE(sid, video::kConsoleSessionInvalid);
+                    EXPECT_TRUE(video::ConsoleMuxCloseSession(sid));
+                    EXPECT_FALSE(video::ConsoleMuxIsSessionOpen(sid));
+                }
+                g_w3_hold_seen.store(0u, std::memory_order_relaxed);
+                if (injected != 0)
+                {
+                    ArmHold(point);
+                }
+                EXPECT_EQ(ShellSwitchSession(sid), !not_open);
+                EXPECT_EQ(g_serial_edits, 0u);
+                if (injected == 0)
+                {
+                    // A clean local line stays Local through the switch.
+                    EXPECT_TRUE(std::strcmp(g_input, kW3LocalLine) == 0);
+                    EXPECT_FALSE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
+                    ExpectLocalEnterRuns(kW3LocalLine, false);
+                }
+                else
+                {
+                    EXPECT_EQ(g_w3_hold_fn.load(std::memory_order_acquire), nullptr); // the edit ran
+                    EXPECT_EQ(g_len, kW3LocalLen + kW3SerialLen);
+                    EXPECT_TRUE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
+                    ExpectLocalEnterRuns("echo local-typedecho com1-after-intr", true);
+                }
+                NoteCaseFailures(failures_before, name, point);
+            }
+        }
     }
 }
 
@@ -1393,6 +1461,7 @@ int main()
     TestSubmitSplitSerialEditAcrossClear();
     TestSwitchInHoldSerialEdit();
     TestSwitchSplitSerialEditParksMarked();
+    TestSwitchWithoutSwapKeepsSerialMark();
     TestRecallRacingWipeDoesNotLand();
     TestMergedSwitchAndFallbackSingleLock();
     TestConcurrentSwitchPreservesSerialOrigin();

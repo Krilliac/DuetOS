@@ -234,6 +234,7 @@ enum class ShellHoldPoint : u32
     WipeBuffersZeroed,
     SwitchMarkTaken,
     SwitchRingSwapped,
+    SwitchEditsRead,
     SwitchMarkRetaken,
 };
 #ifndef DUETOS_HOST_TEST

@@ -252,10 +252,12 @@ void ShellRedrawRearm()
 
 // GAP: no atomics or barriers on g_len / g_input in this lock-free feeder
 // (ShellFeedChar, ShellBackspace); the serial-mark ordering argument in the
-// ShellSubmit / ShellInterruptLine / ShellHistorySecureWipe holds relies on
-// x86-64 TSO, where these plain stores are not reordered past the feeder's
-// later seq_cst ShellSerialEditEnd store — the ARM64 tier needs real atomics
-// or barriers on g_len before it can use this path.
+// ShellSubmit / ShellInterruptLine / ShellHistorySecureWipe holds, and the
+// plain g_input / g_len accesses in ShellSwitchSession (ShellMuxSaveLive /
+// ShellMuxLoadLive), rely on x86-64 TSO, where these plain stores are not
+// reordered past the feeder's later seq_cst ShellSerialEditEnd store — the
+// ARM64 tier needs real atomics or barriers on g_len before it can use this
+// path.
 void ShellFeedChar(char c)
 {
     if (c < 0x20 || c > 0x7E)
@@ -700,6 +702,7 @@ bool ShellSwitchSession(duetos::drivers::video::ConsoleSessionId sid)
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SwitchRingSwapped);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         const bool edit_open = __atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u;
+        DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SwitchEditsRead);
         const bool during = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SwitchMarkRetaken);
         if (switched && sid != prev_sid)
