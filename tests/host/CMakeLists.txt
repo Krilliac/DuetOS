@@ -6985,6 +6985,8 @@ host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "bool BrowserCertVeri
 host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "void ResetVerifiedSpki" w3s_e3_browser_reset_spki)
 host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "bool TakeVerifiedSpki" w3s_e3_browser_take_spki)
 host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "void OnSetCookie" w3s_e3_browser_on_set_cookie)
+host_kernel_function(w3s_e3_desktop_authz core/menu_dispatch.cpp "void MenuReboot" w3s_e3_menu_reboot)
+host_kernel_function(w3s_e3_desktop_authz core/menu_dispatch.cpp "void MenuShutdown" w3s_e3_menu_shutdown)
 # w3s-e6: netd serve policy (half-closed wire-TCP peer still gets its echo within a send budget that cannot block; idle timeout; 4-slot cap); header included verbatim.
 add_host_test(netd_serve_policy_w3s_e6)
 target_include_directories(test_netd_serve_policy_w3s_e6 PRIVATE "${CMAKE_SOURCE_DIR}/../../userland/native-apps/netd")

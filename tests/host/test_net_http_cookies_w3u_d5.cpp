@@ -548,31 +548,44 @@ void TestJarWipeAfterRecoveryStates()
             g_staging_delete_fails = true; // CommittedStagingRetained
         else
             g_final_create_fails = true; // RecoveryStaged
-        CookieJarSave();
+        const bool saved = CookieJarSave();
+        if (state == 0)
+            EXPECT_TRUE(saved);
+        else
+            EXPECT_FALSE(saved);
         EXPECT_TRUE(g_staging.exists && g_staging.bytes.find("usera") != std::string::npos);
         g_staging_delete_fails = false;
         g_final_create_fails = false;
 
         CookieJarClear(); // ScrubDesktopState
-        CookieJarSave();
+        EXPECT_TRUE(CookieJarSave());
         EXPECT_FALSE(g_final.exists);
         EXPECT_FALSE(g_staging.exists);
         CookieJarLoad(); // the next user's browser open
         EXPECT_FALSE(JarSends("w.test", "/", "usera="));
     }
 
-    // The wipe does not depend on a write succeeding (a full disk).
+    // The wipe does not depend on a write succeeding (a full disk), and reports
+    // false if a FAT delete fails so ScrubDesktopState can warn.
     ResetMockDisk();
     CookieSetFromHeader("w.test", "/", "usera=secret; Path=/; Max-Age=3600", kNow, false);
-    CookieJarSave();
+    EXPECT_TRUE(CookieJarSave());
     EXPECT_TRUE(g_final.exists);
     g_create_fails = true;
     CookieJarClear();
-    CookieJarSave();
+    EXPECT_TRUE(CookieJarSave());
     EXPECT_FALSE(g_final.exists);
     EXPECT_FALSE(g_staging.exists);
     CookieJarLoad();
     EXPECT_FALSE(JarSends("w.test", "/", "usera="));
+
+    ResetMockDisk();
+    CookieSetFromHeader("w.test", "/", "userb=secret; Path=/; Max-Age=3600", kNow, false);
+    EXPECT_TRUE(CookieJarSave());
+    g_final_delete_fails = true;
+    CookieJarClear();
+    EXPECT_FALSE(CookieJarSave());
+    g_final_delete_fails = false;
     ResetMockDisk();
 }
 

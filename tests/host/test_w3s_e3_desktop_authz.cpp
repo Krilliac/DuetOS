@@ -36,7 +36,9 @@
 #include <string>
 #include <vector>
 
+int g_klog_warns = 0;
 #define KLOG_INFO(...) ((void)0)
+#define KLOG_WARN(...) (++g_klog_warns)
 
 namespace duetos::core
 {
@@ -952,13 +954,15 @@ namespace duetos::net
 {
 int g_jar_clears = 0;
 int g_jar_saves = 0;
+bool g_jar_save_ok = true;
 void CookieJarClear()
 {
     ++g_jar_clears;
 }
-void CookieJarSave()
+bool CookieJarSave()
 {
     ++g_jar_saves;
+    return g_jar_save_ok;
 }
 } // namespace duetos::net
 
@@ -1039,6 +1043,8 @@ void ResetGate()
     duetos::core::g_gate_active = false;
     duetos::net::g_jar_clears = 0;
     duetos::net::g_jar_saves = 0;
+    duetos::net::g_jar_save_ok = true;
+    g_klog_warns = 0;
 }
 
 // The gate comes up (LoginStart): `locked` for the screen lock.
@@ -1376,9 +1382,84 @@ void TestSpkiRecordIsPerTask()
 }
 } // namespace
 
+// ---------------------------------------------------------------
+// E-S6 (menu_dispatch.cpp): Start menu / Aero REBOOT and SHUT DOWN
+// require AuthLocalConsoleIsAdmin.
+// ---------------------------------------------------------------
+namespace duetos::core
+{
+int g_menu_session_saves = 0;
+int g_menu_reboots = 0;
+int g_menu_halts = 0;
+void SessionRestoreSave()
+{
+    ++g_menu_session_saves;
+}
+void KernelReboot()
+{
+    ++g_menu_reboots;
+}
+void KernelHalt()
+{
+    ++g_menu_halts;
+}
+#include "w3s_e3_menu_reboot.inc"
+#include "w3s_e3_menu_shutdown.inc"
+} // namespace duetos::core
+
+namespace
+{
+void TestMenuPowerNeedsAdmin()
+{
+    using namespace duetos::core;
+    ResetCommon();
+    g_menu_session_saves = 0;
+    g_menu_reboots = 0;
+    g_menu_halts = 0;
+
+    AsGuest();
+    MenuReboot();
+    MenuShutdown();
+    EXPECT_EQ(g_menu_session_saves, 0);
+    EXPECT_EQ(g_menu_reboots, 0);
+    EXPECT_EQ(g_menu_halts, 0);
+    EXPECT_EQ(duetos::drivers::video::g_notes_shown.size(), static_cast<size_t>(2));
+
+    // A COM1 admin session grants the desktop menu no power rights.
+    AsSerialAdmin();
+    MenuReboot();
+    MenuShutdown();
+    EXPECT_EQ(g_menu_reboots, 0);
+    EXPECT_EQ(g_menu_halts, 0);
+
+    AsLocalAdmin();
+    MenuReboot();
+    MenuShutdown();
+    EXPECT_EQ(g_menu_session_saves, 2);
+    EXPECT_EQ(g_menu_reboots, 1);
+    EXPECT_EQ(g_menu_halts, 1);
+}
+
+void TestScrubWarnsOnCookieJarSaveFailure()
+{
+    ResetGate();
+    duetos::net::g_jar_save_ok = true;
+    duetos::core::ScrubDesktopState();
+    EXPECT_EQ(duetos::net::g_jar_saves, 1);
+    EXPECT_EQ(g_klog_warns, 0);
+
+    ResetGate();
+    duetos::net::g_jar_save_ok = false;
+    duetos::core::ScrubDesktopState();
+    EXPECT_EQ(duetos::net::g_jar_saves, 1);
+    EXPECT_EQ(g_klog_warns, 1);
+}
+} // namespace
+
 int main()
 {
     TestSettingsPowerNeedsAdmin();
+    TestMenuPowerNeedsAdmin();
     TestRtcSetNeedsAdmin();
     TestClockKeysNeedAdmin();
     TestFilesFatMutationNeedsAdmin();
@@ -1390,6 +1471,7 @@ int main()
     TestSuOutsideTheGateHandsNothingOver();
     TestFollowBindsQuietlyBeforeAnyAdmission();
     TestSerialAdmissionKeepsBinding();
+    TestScrubWarnsOnCookieJarSaveFailure();
     TestLateSetCookieIsDropped();
     TestSpkiRecordIsPerTask();
     return duetos_host_test::finish_main("w3s_e3_desktop_authz");

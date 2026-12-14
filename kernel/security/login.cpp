@@ -313,7 +313,8 @@ void CopyName(char* dst, const char* src, u32 cap)
 void ScrubDesktopState()
 {
     duetos::net::CookieJarClear();
-    duetos::net::CookieJarSave();
+    if (!duetos::net::CookieJarSave())
+        KLOG_WARN("login", "desktop handover: cookie jar file not rewritten; the previous jar may remain on disk");
     duetos::apps::notes::NotesResetForLogout();
 }
 

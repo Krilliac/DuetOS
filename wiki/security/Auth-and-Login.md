@@ -115,8 +115,11 @@ under the previous session is dropped (`OnSetCookie` compares the
 session generation). The first use after an autologin=1 boot binds
 without clearing. GAP: browser tabs, history, bookmarks and the
 clipboard still pass to the next session. The one shared cookie file
-means cookies last one session. A failed `CookieJarSave` is not
-reported.
+means cookies last one session (they do not survive reboot or logout),
+and existing legacy `NOTES.TXT` files are orphaned without automatic
+migration (per-user Notes documents live under `NOTES/<fnv32>.TXT`). A
+failed `CookieJarSave` returns `false` and logs a warning from
+`ScrubDesktopState`.
 
 Known limit: the kernel input queues do not record where an event came
 from. The desktop's keyboard and mouse queues are fed by PS/2, USB and

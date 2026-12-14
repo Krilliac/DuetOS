@@ -106,7 +106,7 @@ inline void EnsureShellProcInitialized()
 constinit u64 g_shell_elevation_owner = 0;
 
 // 1 while an `elevate` (and its broker password prompt) runs on some console.
-// Shell lines run on kernel tasks, which SchedKillByPid refuses (Protected),
+// Shell lines run on kernel tasks, which SchedKillByTid refuses (Protected),
 // and the broker's prompt wait is not cancellable, so the destructor is the
 // normal release. While held, g_shell_elevate_node also sits on the holding
 // task's abandonable-ownership ledger (sched.h): if a holder ever dies with

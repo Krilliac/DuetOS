@@ -1481,24 +1481,27 @@ static duetos::u32 SerializeJarLocked(char* buf, duetos::u32 cap)
     return pos;
 }
 
-// Saving an empty jar removes both names.
-static void RemoveJarFiles(const fs::fat32::Volume* v)
+// Saving an empty jar removes both names. Returns true iff neither file
+// remains on disk.
+static bool RemoveJarFiles(const fs::fat32::Volume* v)
 {
     const bool final_gone = DeleteIfPresent(v, kCookieFilePath);
     const bool staging_gone = DeleteIfPresent(v, kCookieStagingPath);
     if (!final_gone || !staging_gone)
     {
         KLOG_WARN("net/cookies", "jar wipe: an on-disk jar could not be removed; it may be loaded back");
+        return false;
     }
+    return true;
 }
 
-void CookieJarSave()
+bool CookieJarSave()
 {
     namespace fat = fs::fat32;
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
     {
-        return;
+        return false;
     }
 
     // An empty jar is persisted as "no jar file". The CookieJarClear() +
@@ -1516,8 +1519,7 @@ void CookieJarSave()
     }
     if (jar_empty)
     {
-        RemoveJarFiles(v);
-        return;
+        return RemoveJarFiles(v);
     }
 
     // Max ~150 KiB: 128 cookies × (name+value+domain+path+overhead).
@@ -1526,7 +1528,7 @@ void CookieJarSave()
     if (buf == nullptr)
     {
         KLOG_WARN("net/cookies", "jar save skipped (no buffer); COOKIES.TXT keeps the previous jar");
-        return;
+        return false;
     }
 
     duetos::u32 pos = 0;
@@ -1539,8 +1541,7 @@ void CookieJarSave()
     {
         // Every live entry was unpersistable (or the jar emptied meanwhile).
         mm::KFree(buf);
-        RemoveJarFiles(v);
-        return;
+        return RemoveJarFiles(v);
     }
 
     // Memory is authoritative at save time. A COOKIES.TMP left by an
@@ -1565,11 +1566,11 @@ void CookieJarSave()
     {
     case fat::Fat32ReplaceStatus::Committed:
         KLOG_DEBUG_S("net/cookies", "jar saved", "path", kCookieFilePath);
-        return;
+        return true;
     case fat::Fat32ReplaceStatus::CommittedStagingRetained:
         // COOKIES.TMP repeats the verified final; the next save or load drops it.
         KLOG_WARN("net/cookies", "jar saved; COOKIES.TMP cleanup deferred");
-        return;
+        return true;
     case fat::Fat32ReplaceStatus::RecoveryStaged:
         // COOKIES.TMP is the verified new jar. COOKIES.TXT may still hold the
         // previous jar (its delete failed) or a partial copy: remove it so the
@@ -1579,14 +1580,15 @@ void CookieJarSave()
         {
             KLOG_WARN("net/cookies", "previous COOKIES.TXT could not be removed; it may be loaded back");
         }
-        return;
+        return false;
     case fat::Fat32ReplaceStatus::OldPreserved:
     case fat::Fat32ReplaceStatus::Invalid:
         // Nothing new reached the disk; the live jar stays in memory and the
         // next save retries from a clean staging name.
         KLOG_WARN("net/cookies", "jar save not staged; COOKIES.TXT keeps the previous jar");
-        return;
+        return false;
     }
+    return false;
 }
 
 // Replace the jar with the entries parsed from buf[0..nn) (COOKIES.TXT

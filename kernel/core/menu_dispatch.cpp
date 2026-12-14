@@ -79,6 +79,32 @@ namespace duetos::core
 // CapSetUserLaunch() and RamfsSandboxRoot().
 constexpr duetos::u64 kAppsLaunchFrames = 16384;
 
+void MenuReboot()
+{
+    if (!duetos::core::AuthLocalConsoleIsAdmin())
+    {
+        duetos::drivers::video::NotifyShowKind("reboot / shut down requires admin",
+                                               duetos::drivers::video::NotifyKind::Warning);
+        return;
+    }
+    duetos::arch::SerialWrite("[ui] menu fire reboot\n");
+    duetos::core::SessionRestoreSave();
+    duetos::core::KernelReboot();
+}
+
+void MenuShutdown()
+{
+    if (!duetos::core::AuthLocalConsoleIsAdmin())
+    {
+        duetos::drivers::video::NotifyShowKind("reboot / shut down requires admin",
+                                               duetos::drivers::video::NotifyKind::Warning);
+        return;
+    }
+    duetos::arch::SerialWrite("[ui] menu fire shutdown\n");
+    duetos::core::SessionRestoreSave();
+    duetos::core::KernelHalt();
+}
+
 void PrintShortcutHelp()
 {
     using duetos::drivers::video::ConsoleWriteln;
@@ -488,18 +514,12 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
     case 47:
         duetos::apps::files::FilesDispatchContextAction(action, ctx);
         break;
-    // Power / session band (40..49). 40/41 don't return.
+    // Power / session band (40..49). 40/41 don't return when authorized.
     case 40: // REBOOT
-        SerialWrite("[ui] menu fire reboot\n");
-        duetos::core::SessionRestoreSave();
-        duetos::core::KernelReboot();
-        // unreachable
+        MenuReboot();
         break;
     case 41: // SHUT DOWN
-        SerialWrite("[ui] menu fire shutdown\n");
-        duetos::core::SessionRestoreSave();
-        duetos::core::KernelHalt();
-        // unreachable
+        MenuShutdown();
         break;
     case 42: // LOCK
         SerialWrite("[ui] menu fire lock\n");

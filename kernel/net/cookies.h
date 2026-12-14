@@ -183,7 +183,12 @@ duetos::u32 CookieBuildHeader(const char* host, const char* path, bool secure, d
 // are covered by the hosted cookie tests against a mock volume.
 // -----------------------------------------------------------------
 void CookieJarLoad();
-void CookieJarSave();
+/// Persist the live cookie jar to FAT32 (`COOKIES.TXT` via verified staging
+/// replace, or removing both `COOKIES.TXT` and `COOKIES.TMP` when empty).
+/// Returns true iff the on-disk state now reflects memory; returns false when
+/// no FAT32 volume is mounted, buffer allocation fails, or the delete/commit
+/// fails.
+bool CookieJarSave();
 
 // Boot self-test. Emits "[cookie-selftest] PASS (...)" on success;
 // "[cookie-selftest] FAIL (...)" + kBootSelftestFail probe on any

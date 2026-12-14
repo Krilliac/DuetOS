@@ -8463,7 +8463,7 @@ KillResult SignalTaskLocked(Task* target, KillReason reason, u32 exit_code)
 
 } // namespace
 
-KillResult SchedKillByPid(u64 tid, u32 exit_code)
+KillResult SchedKillByTid(u64 tid, u32 exit_code)
 {
     // g_sched_lock (not bare Cli): the walk reads peer CPUs'
     // runqueues, and the Sleeping branch below mutates the sleep

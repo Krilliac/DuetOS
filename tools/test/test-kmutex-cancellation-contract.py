@@ -680,7 +680,7 @@ class KMutexCancellationContractTests(unittest.TestCase):
         )
         protected = require_pattern(
             selftest,
-            r"SchedKillByPid\s*\([^)]*\)\s*!=\s*sched::KillResult::Protected",
+            r"SchedKillByTid\s*\([^)]*\)\s*!=\s*sched::KillResult::Protected",
             "KMutex self-test does not prove process-null tasks are publicly protected",
         )
         release = require_pattern(

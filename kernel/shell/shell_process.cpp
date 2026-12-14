@@ -264,7 +264,7 @@ void CmdKill(u32 argc, char** argv)
         }
         pid = pid * 10 + static_cast<u64>(argv[1][i] - '0');
     }
-    const auto r = duetos::sched::SchedKillByPid(pid);
+    const auto r = duetos::sched::SchedKillByTid(pid);
     switch (r)
     {
     case duetos::sched::KillResult::Signaled:

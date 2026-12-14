@@ -2312,7 +2312,7 @@ SortMode HitTestColHeader(duetos::u32 px, duetos::u32 py, duetos::u32 client_x, 
 // Kill-confirm callback. Fires from the kbd-reader after the
 // user resolves the dialog. On Ok we hand the recorded PROCESS pid
 // (Row::owner_pid) to SchedKillProcessByPid, which signals every task
-// of that process; on Cancel we drop the request. SchedKillByPid is
+// of that process; on Cancel we drop the request. SchedKillByTid is
 // NOT usable here: despite its name it resolves a task TID, and TIDs
 // and process PIDs are independent counters, so it would kill
 // whichever unrelated task happens to carry the same number.
