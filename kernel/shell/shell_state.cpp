@@ -186,6 +186,7 @@ bool AliasUnset(const char* name)
     return true;
 }
 
+constinit duetos::sync::SpinLock g_history_lock = {};
 constinit char g_history[kHistoryCap][kInputMax] = {};
 constinit u32 g_history_head = 0;
 constinit u32 g_history_count = 0;
@@ -203,6 +204,7 @@ void HistoryPush(const char* line, bool from_serial)
     {
         return;
     }
+    duetos::sync::SpinLockGuard guard(g_history_lock);
     if (g_history_count > 0)
     {
         const u32 newest = (g_history_head + kHistoryCap - 1) % kHistoryCap;
@@ -228,6 +230,12 @@ void HistoryPush(const char* line, bool from_serial)
     }
 }
 
+void HistoryResetCursor()
+{
+    duetos::sync::SpinLockGuard guard(g_history_lock);
+    g_history_cursor = 0;
+}
+
 // Look up the `n`th most-recent entry (n=1 newest, n=history_count
 // oldest). Returns nullptr if n is out of range.
 const char* HistoryAt(u32 n)
@@ -248,6 +256,7 @@ constinit u8 g_session_history_serial[kOriginSessions] = {};
 
 bool HistoryOriginSwitch(u32 from_sid, u32 to_sid, bool outgoing_line)
 {
+    duetos::sync::SpinLockGuard guard(g_history_lock);
     if (from_sid < kOriginSessions)
     {
         g_session_line_serial[from_sid] = outgoing_line;
@@ -260,8 +269,18 @@ bool HistoryOriginSwitch(u32 from_sid, u32 to_sid, bool outgoing_line)
 
 bool HistoryOriginFallback()
 {
+    duetos::sync::SpinLockGuard guard(g_history_lock);
     g_history_serial = g_session_history_serial[0];
     return g_session_line_serial[0];
+}
+
+void HistoryOriginWipeAllLocked()
+{
+    g_history_serial = 0;
+    for (u32 i = 0; i < kOriginSessions; ++i)
+    {
+        g_session_history_serial[i] = 0;
+    }
 }
 
 bool HistoryEntryFromSerial(const char* entry)
@@ -467,6 +486,7 @@ HistoryRecallResult HistoryRecallInto(const char* line, char* out, u32 out_cap, 
     {
         return HistoryRecallResult::TooLong;
     }
+    duetos::sync::SpinLockGuard guard(g_history_lock);
     const char* recalled = HistoryExpand(line);
     if (recalled == nullptr)
     {

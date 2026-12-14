@@ -21,6 +21,15 @@
 #define DUETOS_HOST_TEST 1
 #include "shell/shell_internal.h"
 
+namespace duetos::sync
+{
+IrqFlags SpinLockAcquire(SpinLock&)
+{
+    return IrqFlags{0};
+}
+void SpinLockRelease(SpinLock&, IrqFlags) {}
+} // namespace duetos::sync
+
 namespace duetos::drivers::video
 {
 void ConsoleWriteChar(char) {}

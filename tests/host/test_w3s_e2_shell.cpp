@@ -27,11 +27,44 @@
 #include "drivers/video/console_mux.h"
 #include "proc/checkpoint_io.h"
 #include "shell/shell.h"
+#include "shell/shell_internal.h"
+#include "sync/spinlock.h"
 
+#include <atomic>
+#include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 
 #define KLOG_INFO_V(...) ((void)0)
+
+// ---------------------------------------------------------------------------
+// Real mutex-backed spinlock for TSan concurrency testing of g_history_lock.
+// ---------------------------------------------------------------------------
+namespace duetos::sync
+{
+namespace
+{
+std::mutex g_w3_spin_mutex;
+} // namespace
+
+IrqFlags SpinLockAcquire(SpinLock&)
+{
+    g_w3_spin_mutex.lock();
+    return IrqFlags{0};
+}
+
+void SpinLockRelease(SpinLock&, IrqFlags)
+{
+    g_w3_spin_mutex.unlock();
+}
+} // namespace duetos::sync
+
+namespace duetos::drivers::video
+{
+void ConsoleWriteChar(char) {}
+} // namespace duetos::drivers::video
 
 // ---------------------------------------------------------------------------
 // Checkpoint engine stand-ins: a two-slot registry and a recording syscall.
@@ -112,13 +145,9 @@ void WriteU64Dec(u64 v)
 {
     g_w3_console += std::to_string(v);
 }
-void WriteU64Hex(u64 v, u32 = 16)
+void WriteU64Hex(u64 v, u32)
 {
     g_w3_console += std::to_string(v);
-}
-void ShellSetExit(i32 code)
-{
-    g_w3_exit = code;
 }
 // RequireAdmin's contract (shell_security.cpp): false + a DENIED line for a
 // non-admin line, true for an admin one.
@@ -133,10 +162,6 @@ bool RequireAdmin(const char* cmd)
     }
     return g_w3_admin;
 }
-inline bool StrEq(const char* a, const char* b)
-{
-    return std::strcmp(a, b) == 0;
-}
 
 #include "w3s_e2_parse_u32.inc"
 #include "w3s_e2_checkpoint_state_name.inc"
@@ -145,18 +170,12 @@ inline bool StrEq(const char* a, const char* b)
 } // namespace duetos::core::shell::internal
 
 // ---------------------------------------------------------------------------
-// The live shell state ShellHistorySecureWipe reaches through LiveSessionView.
+// The live shell state ShellHistorySecureWipe reaches through LiveSessionView
+// (real g_history*, g_history_lock, and HistoryOrigin* from shell_state.cpp).
 // ---------------------------------------------------------------------------
 namespace duetos::core
 {
-constexpr u32 kInputMax = duetos::drivers::video::kMuxLineEditCap;
-constexpr u32 kHistoryCap = duetos::drivers::video::kMuxHistoryDepth;
-char g_input[kInputMax] = {};
-u32 g_len = 0;
-char g_history[kHistoryCap][kInputMax] = {};
-u32 g_history_head = 0;
-u32 g_history_count = 0;
-u32 g_history_cursor = 0;
+using namespace shell::internal;
 duetos::drivers::video::ConsoleSessionId g_shell_session = duetos::drivers::video::kConsoleSessionDefault;
 bool g_redraw_suppressed = false;
 
@@ -176,7 +195,7 @@ void ResetShell(bool admin)
     sh::g_w3_console.clear();
     sh::g_w3_admin = admin;
     sh::g_w3_admin_checks = 0;
-    sh::g_w3_exit = 0;
+    sh::ShellSetExit(0);
     duetos::core::g_w3_lookups = 0;
     duetos::core::g_w3_summaries = 0;
     duetos::core::g_w3_ops = 0;
@@ -212,7 +231,7 @@ void TestCheckpointListVerifyAdminOnly()
     EXPECT_EQ(duetos::core::g_w3_ops, 0u);
     EXPECT_EQ(duetos::core::g_w3_lookups, 0u);
     EXPECT_FALSE(Has(sh::g_w3_console, "verify OK"));
-    EXPECT_EQ(sh::g_w3_exit, 1);
+    EXPECT_EQ(sh::ShellLastExit(), 1);
 
     ResetShell(true);
     sh::SubcmdCheckpointList();
@@ -264,6 +283,11 @@ void TestHistorySecureWipeAllSessions()
     g_history_head = 3u;
     g_history_count = kHistoryCap;
     g_history_cursor = 2u;
+    g_history_serial = 0x5Au;
+    // Park a non-zero serial-origin mask in session s1 too.
+    (void)HistoryOriginSwitch(video::kConsoleSessionDefault, s1, false);
+    g_history_serial = 0xA5u;
+    (void)HistoryOriginSwitch(s1, video::kConsoleSessionDefault, false);
     std::strcpy(g_input, "kept");
     g_len = 4u;
     for (const video::ConsoleSessionId sid : {video::kConsoleSessionDefault, s1, s2})
@@ -278,6 +302,7 @@ void TestHistorySecureWipeAllSessions()
     EXPECT_EQ(g_history_head, 0u);
     EXPECT_EQ(g_history_count, 0u);
     EXPECT_EQ(g_history_cursor, 0u);
+    EXPECT_EQ(g_history_serial, 0u);
     // The live edit buffer is not history: untouched.
     EXPECT_EQ(g_len, 4u);
     EXPECT_TRUE(std::strcmp(g_input, "kept") == 0);
@@ -296,10 +321,96 @@ void TestHistorySecureWipeAllSessions()
         EXPECT_EQ(video::ConsoleMuxCmdHistoryCount(sid), 0u);
     }
 
-    // A switch after the wipe restores an empty ring, not a stale one.
+    // A switch after the wipe restores an empty ring and cleared origin bits.
     EXPECT_TRUE(ShellMuxSwitchLive(s1, LiveSessionView()));
+    (void)HistoryOriginSwitch(video::kConsoleSessionDefault, s1, false);
     EXPECT_EQ(g_history_count, 0u);
+    EXPECT_EQ(g_history_serial, 0u);
     EXPECT_TRUE(AllZero(g_history, sizeof(g_history)));
+}
+
+// Concurrency proof (run under TSan): ShellHistorySecureWipe called from the
+// UI/compositor task (desktop logout, Ctrl+Alt+K) racing concurrent shell
+// HistoryPush, HistoryRecallInto, and locked session switches must have zero
+// data races and always leave the ring in a valid state.
+void TestConcurrentHistoryPushRecallSwitchAndWipe()
+{
+    using namespace duetos::core;
+    video::ConsoleMuxReset();
+    const video::ConsoleSessionId s1 = video::ConsoleMuxCreateSession("tsan-s1");
+    EXPECT_NE(s1, video::kConsoleSessionInvalid);
+    g_shell_session = video::kConsoleSessionDefault;
+    ShellHistorySecureWipe();
+
+    std::atomic<bool> stop{false};
+    constexpr int kIters = 2000;
+
+    std::thread pusher(
+        [&]()
+        {
+            for (int i = 0; i < kIters; ++i)
+            {
+                char cmd[32];
+                std::snprintf(cmd, sizeof(cmd), "echo job-%d", i);
+                HistoryPush(cmd, (i & 1) != 0);
+                HistoryResetCursor();
+            }
+            stop.store(true, std::memory_order_release);
+        });
+
+    std::thread recaller(
+        [&]()
+        {
+            char out[kInputMax];
+            while (!stop.load(std::memory_order_acquire))
+            {
+                bool from_serial = false;
+                const HistoryRecallResult r = HistoryRecallInto("!!", out, sizeof(out), &from_serial);
+                if (r == HistoryRecallResult::Expanded)
+                {
+                    EXPECT_TRUE(out[0] != '\0');
+                }
+                (void)HistoryRecallInto("!1", out, sizeof(out), &from_serial);
+            }
+        });
+
+    std::thread switcher(
+        [&]()
+        {
+            u32 cur = video::kConsoleSessionDefault;
+            while (!stop.load(std::memory_order_acquire))
+            {
+                const u32 next = (cur == video::kConsoleSessionDefault) ? s1 : video::kConsoleSessionDefault;
+                {
+                    duetos::sync::SpinLockGuard guard(g_history_lock);
+                    (void)ShellMuxSwitchLive(next, LiveSessionView());
+                }
+                (void)HistoryOriginSwitch(cur, next, false);
+                cur = next;
+            }
+        });
+
+    std::thread wiper(
+        [&]()
+        {
+            while (!stop.load(std::memory_order_acquire))
+            {
+                ShellHistorySecureWipe();
+            }
+        });
+
+    pusher.join();
+    recaller.join();
+    switcher.join();
+    wiper.join();
+
+    // Final wipe leaves every byte and counter zeroed.
+    ShellHistorySecureWipe();
+    EXPECT_TRUE(AllZero(g_history, sizeof(g_history)));
+    EXPECT_EQ(g_history_head, 0u);
+    EXPECT_EQ(g_history_count, 0u);
+    EXPECT_EQ(g_history_cursor, 0u);
+    EXPECT_EQ(g_history_serial, 0u);
 }
 
 } // namespace
@@ -308,5 +419,6 @@ int main()
 {
     TestCheckpointListVerifyAdminOnly();
     TestHistorySecureWipeAllSessions();
+    TestConcurrentHistoryPushRecallSwitchAndWipe();
     return duetos_host_test::finish_main("w3s_e2_shell");
 }

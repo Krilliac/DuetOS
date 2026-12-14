@@ -36,6 +36,7 @@
 #include "sched/loadavg.h"
 #include "sched/sched.h"
 #include "security/auth.h"
+#include "sync/spinlock.h"
 
 namespace duetos::core::shell::internal
 {
@@ -493,10 +494,14 @@ void CmdClearhist()
 {
     // Zero the bytes, not just the counters: a cleared ring must not keep
     // the old lines readable to a later recall or memory dump.
-    duetos::crypto::VolatileZero(g_history, sizeof(g_history));
-    g_history_count = 0;
-    g_history_head = 0;
-    g_history_cursor = 0;
+    {
+        duetos::sync::SpinLockGuard guard(g_history_lock);
+        duetos::crypto::VolatileZero(g_history, sizeof(g_history));
+        g_history_count = 0;
+        g_history_head = 0;
+        g_history_cursor = 0;
+        g_history_serial = 0;
+    }
     ConsoleWriteln("HISTORY CLEARED.");
 }
 

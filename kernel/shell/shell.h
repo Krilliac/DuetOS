@@ -129,11 +129,13 @@ u32 ShellHistoryCount();
 const char* ShellHistoryGet(u32 n);
 
 /// Zero every byte of the shell command history, the live ring and the
-/// saved ring of every open console session, and reset their counters.
-/// Called when a session ends (shell `logout`) so the next user's
-/// `history` / `!N` / arrow-up recall cannot read the previous user's
-/// command lines. Shell-task context: the rings are owned by the task
-/// that runs Dispatch and take no lock.
+/// saved ring of every open console session, and reset their counters and
+/// serial-origin marks. Called when a session ends (shell `logout`, desktop
+/// and switch-user logout via `LoginDesktopLogout`, and Ctrl+Alt+K) so the
+/// next user's `history` / `!N` / arrow-up recall cannot read the previous
+/// user's command lines. Acquires the leaf history spinlock (`g_history_lock`),
+/// so it is safe to call from the UI/compositor task (even while holding
+/// `CompositorLock`) concurrently with shell input tasks.
 void ShellHistorySecureWipe();
 
 /// klog post-emit hook — register at boot via

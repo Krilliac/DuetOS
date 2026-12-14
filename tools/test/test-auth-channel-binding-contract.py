@@ -485,10 +485,13 @@ class AuthChannelBindingContract(unittest.TestCase):
         not_local = fn.index("return DesktopLogoutResult::NotLocal;", local)
         end = fn.index("if (!AuthLogoutIfGeneration(session.generation, nullptr, 0))")
         changed = fn.index("return DesktopLogoutResult::SessionChanged;", end)
-        gate = fn.index("ReopenGateIn(gate_mode);", changed)
+        wipe = fn.index("ShellHistorySecureWipe();", changed)
+        gate = fn.index("ReopenGateIn(gate_mode);", wipe)
         ended = fn.index("return DesktopLogoutResult::Ended;", gate)
-        order = [snapshot, inactive, no_session, local, not_local, end, changed, gate, ended]
+        order = [snapshot, inactive, no_session, local, not_local, end, changed, wipe, gate, ended]
         self.assertEqual(order, sorted(order))
+        self.assertEqual(fn.count("ShellHistorySecureWipe();"), 1)
+        self.assertNotIn("ShellHistorySecureWipe", fn[:changed])
         # The gate goes up only with nothing to end or after the checked
         # session ended, and always in the caller's mode (never the stored,
         # possibly stale, g_login.mode); a refusal changes nothing and logs
@@ -568,6 +571,9 @@ class AuthChannelBindingContract(unittest.TestCase):
         sas = BOOT_TASKS.index("if (ctrl && alt && (ev.code == 'k' || ev.code == 'K'))")
         sas_body = BOOT_TASKS[sas : BOOT_TASKS.index("continue;", sas)]
         self.assertIn("duetos::core::AuthLogout();", sas_body)
+        self.assertIn("duetos::core::ShellHistorySecureWipe();", sas_body)
+        self.assertLess(sas_body.index("duetos::core::AuthLogout();"),
+                        sas_body.index("duetos::core::ShellHistorySecureWipe();"))
         self.assertIn("secure attention sequence", BOOT_TASKS[sas - 800 : sas])
         broker = (KERNEL_DIR / "security/broker.cpp").read_text(encoding="utf-8")
         tail = broker[broker.index("BrokerSetPromptHook(nullptr);") :]

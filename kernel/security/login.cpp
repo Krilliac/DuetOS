@@ -41,6 +41,7 @@
 #include "sched/sched.h"
 #include "security/auth.h"
 #include "security/guard_boot_policy.h"
+#include "shell/shell.h"
 #include "time/tick.h"
 #include "util/datetime.h"
 #include "util/string.h"
@@ -1344,6 +1345,8 @@ DesktopLogoutResult LoginDesktopLogout(LoginMode gate_mode)
         KLOG_DEBUG_V("login", "desktop logout refused: session changed since the check", session.generation);
         return DesktopLogoutResult::SessionChanged;
     }
+    // E-S4: the ended session's shell history must not reach the next user.
+    ShellHistorySecureWipe();
     ReopenGateIn(gate_mode);
     return DesktopLogoutResult::Ended;
 }

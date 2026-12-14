@@ -12,6 +12,7 @@
 // so the existing if/else dispatch chain keeps reading like the
 // in-TU layout the file used to have.
 
+#include "sync/spinlock.h"
 #include "util/string.h"
 #include "util/types.h"
 #ifndef DUETOS_HOST_TEST
@@ -184,6 +185,11 @@ inline constexpr u32 kMaxArgs = 8;
 inline constexpr u32 kHistoryCap = 8;
 
 // NOLINTBEGIN(bugprone-dynamic-static-initializers) — see g_env note above
+// Leaf spinlock guarding g_history, g_history_{head,count,cursor,serial},
+// per-session serial origin bits, and the saved history rings accessed via
+// ShellMux*. Never hold across ConsoleWrite*, ReplaceLine, KLOG_*, SerialWrite,
+// CompositorLock, or Auth* calls (lock order: CompositorLock -> g_history_lock).
+extern constinit duetos::sync::SpinLock g_history_lock;
 extern constinit char g_history[kHistoryCap][kInputMax];
 extern constinit u32 g_history_head;
 extern constinit u32 g_history_count;
@@ -196,25 +202,34 @@ extern constinit u8 g_history_serial;
 // NOLINTEND(bugprone-dynamic-static-initializers)
 static_assert(kHistoryCap <= 8, "g_history_serial holds one bit per history slot");
 
-/// Record a submitted line. `from_serial`: COM1 edited it. A duplicate of the
-/// newest entry is not stored again but keeps the lower trust of the two.
+/// Record a submitted line (acquires g_history_lock). `from_serial`: COM1
+/// edited it. A duplicate of the newest entry is not stored again but keeps
+/// the lower trust of the two.
 void HistoryPush(const char* line, bool from_serial = false);
+/// Reset g_history_cursor to 0 under g_history_lock.
+void HistoryResetCursor();
+/// Caller must hold g_history_lock (or be in a single-threaded host test).
 const char* HistoryAt(u32 n);
 /// True when `entry` (a pointer HistoryAt / HistoryExpand returned) came
-/// from a serial line. False for any other pointer.
+/// from a serial line. False for any other pointer. Caller must hold
+/// g_history_lock (or be in a single-threaded host test).
 bool HistoryEntryFromSerial(const char* entry);
 
 /// Origin marks (the live line's serial mark, g_history_serial) parked per
 /// console session; session ids are mux slots < kOriginSessions.
 /// HistoryOriginSwitch parks `outgoing_line` and g_history_serial for
-/// `from_sid`, loads `to_sid`'s history bits and returns its line mark.
+/// `from_sid`, loads `to_sid`'s history bits and returns its line mark
+/// (acquires g_history_lock).
 /// HistoryOriginFallback: the active session was closed and session 0's
 /// line and ring were reloaded; loads session 0's history bits (dropping
-/// the closed session's) and returns its line mark. A slot a closed session
-/// left set only over-marks (fails safe). Same thread rules as g_history.
+/// the closed session's) and returns its line mark (acquires g_history_lock).
+/// HistoryOriginWipeAllLocked: clears g_history_serial and all parked session
+/// history origin bits while g_history_lock is already held (called from
+/// ShellHistorySecureWipe).
 inline constexpr u32 kOriginSessions = 8;
 bool HistoryOriginSwitch(u32 from_sid, u32 to_sid, bool outgoing_line);
 bool HistoryOriginFallback();
+void HistoryOriginWipeAllLocked();
 const char* HistoryExpand(const char* line);
 
 // `!!` / `!N` recall into a caller-owned buffer. `line` is never

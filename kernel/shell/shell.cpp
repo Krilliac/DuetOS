@@ -108,6 +108,7 @@
 #include "shell/shell_internal.h"
 #include "shell/shell_pipe.h"
 #include "shell/shell_secret_line.h"
+#include "sync/spinlock.h"
 
 namespace duetos::core
 {
@@ -327,7 +328,7 @@ void ShellSubmit()
             ShellSetExit(1);
             ConsoleWriteln(rr == HistoryRecallResult::TooLong ? "SHELL: HISTORY ENTRY TOO LONG"
                                                               : "SHELL: NO SUCH HISTORY ENTRY");
-            g_history_cursor = 0;
+            HistoryResetCursor();
             duetos::crypto::VolatileZero(line, sizeof(line));
             Prompt();
             return;
@@ -347,7 +348,7 @@ void ShellSubmit()
     {
         HistoryPush(line, line_from_serial);
     }
-    g_history_cursor = 0;
+    HistoryResetCursor();
     // A line COM1 touched runs as Serial input even when a local Enter (an
     // unbound keyboard / terminal / OSK task) submits it. A task already
     // bound (the serial pump itself) keeps its binding.
@@ -418,6 +419,7 @@ void shell::internal::ShellEchoInputMasked()
 
 u32 ShellHistoryCount()
 {
+    duetos::sync::SpinLockGuard guard(g_history_lock);
     return g_history_count;
 }
 
@@ -428,42 +430,74 @@ const char* ShellHistoryGet(u32 n)
 
 void ShellHistorySecureWipe()
 {
+    duetos::sync::SpinLockGuard guard(g_history_lock);
     ShellMuxWipeAllHistory(LiveSessionView());
+    HistoryOriginWipeAllLocked();
 }
 
 void ShellHistoryPrev()
 {
-    if (g_history_count == 0)
+    char copy[kInputMax];
+    bool from_serial = false;
     {
-        return;
+        duetos::sync::SpinLockGuard guard(g_history_lock);
+        if (g_history_count == 0 || g_history_cursor >= g_history_count)
+        {
+            return; // empty or already at the oldest entry
+        }
+        ++g_history_cursor;
+        const char* entry = HistoryAt(g_history_cursor);
+        if (entry == nullptr)
+        {
+            return;
+        }
+        from_serial = HistoryEntryFromSerial(entry);
+        EnvCopy(copy, entry, sizeof(copy));
     }
-    if (g_history_cursor >= g_history_count)
-    {
-        return; // already at the oldest entry
-    }
-    ++g_history_cursor;
-    const char* entry = HistoryAt(g_history_cursor);
-    if (HistoryEntryFromSerial(entry))
+    if (from_serial)
         __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST); // recalled COM1 text
+    const char* entry = copy;
     ReplaceLine(entry);
+    duetos::crypto::VolatileZero(copy, sizeof(copy));
 }
 
 void ShellHistoryNext()
 {
-    if (g_history_cursor == 0)
+    char copy[kInputMax];
+    bool from_serial = false;
+    bool clear_line = false;
     {
-        return; // already at the live prompt
+        duetos::sync::SpinLockGuard guard(g_history_lock);
+        if (g_history_cursor == 0)
+        {
+            return; // already at the live prompt
+        }
+        --g_history_cursor;
+        if (g_history_cursor == 0)
+        {
+            clear_line = true;
+        }
+        else
+        {
+            const char* entry = HistoryAt(g_history_cursor);
+            if (entry == nullptr)
+            {
+                return;
+            }
+            from_serial = HistoryEntryFromSerial(entry);
+            EnvCopy(copy, entry, sizeof(copy));
+        }
     }
-    --g_history_cursor;
-    if (g_history_cursor == 0)
+    if (clear_line)
     {
         ReplaceLine(nullptr); // back to empty live line
         return;
     }
-    const char* entry = HistoryAt(g_history_cursor);
-    if (HistoryEntryFromSerial(entry))
+    if (from_serial)
         __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST); // recalled COM1 text
+    const char* entry = copy;
     ReplaceLine(entry);
+    duetos::crypto::VolatileZero(copy, sizeof(copy));
 }
 
 // ExtendLine / NamePrefixMatch / CompleteCommandName /
@@ -525,7 +559,11 @@ duetos::drivers::video::ConsoleSessionId ShellActiveSession()
     // could miss a close landing between the two (pty / devpts / terminal
     // close from other tasks).
     bool fell_back = false;
-    const auto sid = ShellMuxResolveActive(LiveSessionView(), &fell_back);
+    duetos::drivers::video::ConsoleSessionId sid = duetos::drivers::video::kConsoleSessionDefault;
+    {
+        duetos::sync::SpinLockGuard guard(g_history_lock);
+        sid = ShellMuxResolveActive(LiveSessionView(), &fell_back);
+    }
     if (fell_back)
         LoadFallbackOrigin();
     (void)duetos::drivers::video::ConsoleSetActiveSession(sid);
@@ -538,7 +576,11 @@ bool ShellSwitchSession(duetos::drivers::video::ConsoleSessionId sid)
     // A close between ShellActiveSession and the switch makes the switch
     // fall back to session 0 first; then session 0 is the outgoing session.
     bool fell_back = false;
-    const bool switched = ShellMuxSwitchLive(sid, LiveSessionView(), &fell_back);
+    bool switched = false;
+    {
+        duetos::sync::SpinLockGuard guard(g_history_lock);
+        switched = ShellMuxSwitchLive(sid, LiveSessionView(), &fell_back);
+    }
     if (fell_back)
     {
         LoadFallbackOrigin();

@@ -2826,6 +2826,8 @@ void KbdReaderTask(void*)
             duetos::core::SessionRestoreSave();
             duetos::drivers::video::CompositorLock();
             duetos::core::AuthLogout();
+            // E-S4: clear the ended session's shell history before the next user logs in.
+            duetos::core::ShellHistorySecureWipe();
             duetos::core::LoginStart(duetos::core::LoginMode::Gui);
             duetos::drivers::video::CompositorUnlock();
             SerialWrite("[ui] screen locked\n");

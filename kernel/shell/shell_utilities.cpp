@@ -36,6 +36,7 @@
 #include "arch/x86_64/cpu_info.h"
 #include "arch/x86_64/rtc.h"
 #include "arch/x86_64/serial.h"
+#include "crypto/wipe.h"
 #include "drivers/audio/pcspk.h"
 #include "drivers/video/console.h"
 #include "drivers/video/widget.h"
@@ -47,6 +48,7 @@
 #include "log/klog_persist.h"
 #include "mm/frame_allocator.h"
 #include "sched/sched.h"
+#include "sync/spinlock.h"
 #include "util/random.h"
 
 #include "shell/shell.h"
@@ -179,23 +181,48 @@ void CmdMode()
 
 void CmdHistory()
 {
-    if (g_history_count == 0)
+    u32 count = 0;
+    {
+        duetos::sync::SpinLockGuard guard(g_history_lock);
+        count = g_history_count;
+    }
+    if (count == 0)
     {
         ConsoleWriteln("(NO HISTORY)");
         return;
     }
     // Display oldest-first so the numbers count in typing order —
     // readers intuit "1 is the first thing I ran" even though
-    // internally `HistoryAt(1)` is the newest entry. Swap the
-    // mapping here; callers of `!N` use the same convention.
-    for (u32 i = g_history_count; i > 0; --i)
+    // internally `HistoryAt(1)` is the newest entry. Copy each slot
+    // out under g_history_lock so ConsoleWrite never runs under the
+    // spinlock and a concurrent ShellHistorySecureWipe cannot race.
+    char line[kInputMax];
+    for (u32 display_num = 1; display_num <= count; ++display_num)
     {
-        const u32 display_num = g_history_count - i + 1;
+        bool have = false;
+        {
+            duetos::sync::SpinLockGuard guard(g_history_lock);
+            if (display_num <= g_history_count)
+            {
+                const u32 inv = g_history_count - display_num + 1;
+                const char* src = HistoryAt(inv);
+                if (src != nullptr)
+                {
+                    EnvCopy(line, src, sizeof(line));
+                    have = true;
+                }
+            }
+        }
+        if (!have)
+        {
+            break;
+        }
         ConsoleWrite("  ");
         WriteU64Dec(display_num);
         ConsoleWrite("  ");
-        ConsoleWriteln(HistoryAt(i));
+        ConsoleWriteln(line);
     }
+    duetos::crypto::VolatileZero(line, sizeof(line));
 }
 
 void CmdSleep(u32 argc, char** argv)
