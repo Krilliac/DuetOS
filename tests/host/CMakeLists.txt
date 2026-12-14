@@ -7035,3 +7035,8 @@ add_host_test(ipi_call_offline_w3u_a6)
 target_compile_definitions(test_ipi_call_offline_w3u_a6 PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_ipi_call_offline_w3u_a6 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/cpu/ipi_call.cpp")
 target_link_libraries(test_ipi_call_offline_w3u_a6 PRIVATE Threads::Threads)
+# w3u-c3: PCI group 3 (C-B10 ECAM base is bus-0 relative, C-B27 MSI-X x2APIC destination, C-U5/B28 failed bind frees its vector, C-B16 rescans log cached BARs instead of re-sizing live ones); real functions extracted verbatim.
+add_host_test(pci_msix_ecam_w3u_c3)
+target_compile_definitions(test_pci_msix_ecam_w3u_c3 PRIVATE DUETOS_HOST_TEST=1 DUETOS_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../kernel")
+host_kernel_function(pci_msix_ecam_w3u_c3 drivers/pci/pci.cpp "::duetos::core::Result<u8> PciMsixBindSimple" w3uc3_msix_bind_simple)
+host_kernel_function(pci_msix_ecam_w3u_c3 drivers/pci/pci.cpp "const Bar* EnumerationBars" w3uc3_enumeration_bars)

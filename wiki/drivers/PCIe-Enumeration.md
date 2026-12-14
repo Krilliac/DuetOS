@@ -31,6 +31,29 @@ type at function 0. Bridges are recorded but not recursively walked
 in v0 — every device the kernel cares about today (NVMe, AHCI, e1000,
 xHCI, virtio-gpu, HDA) is on the root bus or one hop down.
 
+### ECAM base address and rescan BAR sizing
+
+An MCFG entry's base address always corresponds to bus 0 of its
+segment, even when its bus range starts higher (PCI Firmware spec;
+Linux `Documentation/PCI/acpi-info.rst`). `detail::PlanEcamWindow`
+therefore maps from `base + (start_bus << 20)`, and the config
+accessors offset from `start_bus` within that window. Before this a
+host bridge whose range started at bus 0x40 read bus 0's config space
+for bus 0x40.
+
+BAR sizing disables memory/I/O decode for the probe window, and the
+config lock does not stop a live driver's MMIO on another CPU (reads
+return all-ones, doorbell writes are lost). So only the first
+enumeration that sees a function (keyed by address + vendor/device ID)
+sizes its BARs for the `bar<N>=` log tags and caches the set; a rescan
+(Device Manager, the "pci" fault-domain restart) logs the cached set
+without touching the device (`EnumerationBars`; valid because this
+layer never relocates BARs). A function new to the boot is still
+sized. The cache holds 128 functions; past that a new function logs
+`bars=unsized`. The cache and the device table are unlocked, so two
+concurrent `PciEnumerate` callers are not supported (GAP, same class as
+the device-table readers).
+
 ## What Gets Recorded
 
 Per device:
@@ -70,6 +93,12 @@ PCI_REGISTER_DRIVER("nvme", nvme_match, NvmeProbe);
   supported — devices found at boot are the device list forever.
 - **MSI/MSI-X**: capability list is parsed; full programming is
   driver-specific (NVMe and e1000 use MSI-X today).
+  `PciMsixBindSimple` targets the calling CPU's `LapicCurrentId()`
+  (x2APIC-aware) in compatibility format, which carries 8 destination
+  bits: an APIC ID above 0xFF is refused with `Unsupported` before a
+  vector is allocated. Remappable-format MSI through the IOMMU
+  interrupt-remapping table (`IommuAllocIntrRemapEntry`) is not wired
+  yet (GAP in `pci.cpp`); a failed route returns its vector to the pool.
 
 GPU discovery uses class `0x03` (display controller). The probe
 records BAR0 (framebuffer), BAR2 (config / I/O), and the capability

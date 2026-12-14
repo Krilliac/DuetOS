@@ -95,6 +95,25 @@ constinit u32 g_ecam_window_count = 0;
 // clears it so a subsequent enumerate runs the bus walk again.
 constinit bool g_pci_enumerated = false;
 
+// BAR sets the enumeration log has already sized this boot, keyed by
+// function identity (address + vendor/device ID). BAR sizing disables
+// memory/I/O decode for the probe window; the config lock serialises config
+// cycles but not a live driver's MMIO on another CPU, which would read
+// all-ones or lose doorbell writes mid-probe. So a rescan (Device Manager,
+// "pci" fault-domain restart) logs the cached set of a function it has seen
+// before and sizes only functions new to this boot (nothing bound yet).
+// Cached values stay valid because this layer never relocates BARs.
+// Survives PciTeardown by design. 128 * 152 B = 19 KiB of BSS. Same thread
+// affinity as the device table: touched only inside PciEnumerate.
+struct EnumerationBarSet
+{
+    u64 key;
+    Bar bars[6]; // upper half of a 64-bit pair stays Bar{}
+};
+constexpr u32 kMaxEnumerationBarSets = static_cast<u32>(kMaxDevices);
+constinit EnumerationBarSet g_enum_bar_sets[kMaxEnumerationBarSets] = {};
+constinit u32 g_enum_bar_set_count = 0;
+
 inline u32 MakeAddress(DeviceAddress addr, u8 offset)
 {
     // offset must be 4-byte aligned for legacy port IO — the low 2 bits
@@ -533,13 +552,22 @@ void PciMsixFunctionUnmask(DeviceAddress addr)
     if (handler == nullptr)
         return Err{ErrorCode::InvalidArgument};
 
+    // Destination = this CPU's APIC ID, mode-normalised: x2APIC's ID register
+    // is the full 32-bit value, so an open-coded `LapicRead(0x20) >> 24`
+    // would target APIC 0 from every CPU. A compatibility-format MSI address
+    // carries only 8 destination bits (19:12); an ID above 0xFF is not
+    // addressable and truncating it would interrupt a different CPU.
+    // GAP: IDs above 0xFF need a remappable-format route through the IOMMU
+    // interrupt-remapping table (IommuAllocIntrRemapEntry) — revisit when MSI-X
+    // binds allocate IRTEs.
+    const u32 apic_id = ::duetos::arch::LapicCurrentId();
+    if (apic_id > 0xFFu)
+        return Err{ErrorCode::Unsupported};
+    const u8 lapic_id = static_cast<u8>(apic_id);
+
     const u8 vector = ::duetos::arch::IrqAllocVector();
     if (vector == 0)
         return Err{ErrorCode::OutOfMemory};
-
-    // BSP LAPIC ID = LAPIC register 0x20 bits 24..31 (APIC-ID field).
-    const u32 apic_id_reg = ::duetos::arch::LapicRead(0x20);
-    const u8 lapic_id = static_cast<u8>((apic_id_reg >> 24) & 0xFF);
 
     // Register the C handler BEFORE enabling the MSI-X entry so a
     // fast-arriving interrupt finds a real callback instead of the
@@ -912,6 +940,38 @@ const char* PciSubclassDetail(u8 class_code, u8 subclass, u8 prog_if)
 namespace
 {
 
+// The six BAR slots of type-0 function `d` for the enumeration log. The first
+// enumeration this boot that sees `d`'s identity sizes them (PciReadBar) and
+// caches the set; later enumerations get the cached set without touching the
+// device, since a driver may own it by then. nullptr when the cache is full
+// and `d` is new: refusing is the safe answer, the BAR log tags are
+// diagnostic and a decode-off window under a live driver is not.
+const Bar* EnumerationBars(const Device& d)
+{
+    const u64 key = (static_cast<u64>(d.addr.bus) << 48u) | (static_cast<u64>(d.addr.device) << 40u) |
+                    (static_cast<u64>(d.addr.function) << 32u) | (static_cast<u64>(d.vendor_id) << 16u) |
+                    static_cast<u64>(d.device_id);
+    for (u32 i = 0u; i < g_enum_bar_set_count; ++i)
+    {
+        if (g_enum_bar_sets[i].key == key)
+        {
+            return g_enum_bar_sets[i].bars;
+        }
+    }
+    if (g_enum_bar_set_count >= kMaxEnumerationBarSets)
+    {
+        return nullptr;
+    }
+    EnumerationBarSet& set = g_enum_bar_sets[g_enum_bar_set_count++];
+    set.key = key;
+    for (u8 slot = 0u; slot < 6u;)
+    {
+        set.bars[slot] = PciReadBar(d.addr, slot);
+        slot = static_cast<u8>(slot + (set.bars[slot].is_64bit ? 2u : 1u));
+    }
+    return set.bars;
+}
+
 void CacheDevice(DeviceAddress addr, u32 vendor_device, u32 class_reg, u32 header_reg, u32 subsystem_reg,
                  bool subsystem_register_read)
 {
@@ -1215,12 +1275,19 @@ void PciEnumerate()
         // Type-0 endpoints expose up to 6 BAR slots (64-bit BARs consume two
         // adjacent slots). Inspect every slot so >4 GiB 64-bit GPU/ReBAR/NVMe
         // apertures on BAR1/BAR2+ surface cleanly in the boot log while
-        // preserving the exact `bar0=` tag format.
+        // preserving the exact `bar0=` tag format. A rescan logs the set
+        // sized by the first enumeration that saw the function instead of
+        // re-sizing BARs under a live driver (EnumerationBars).
         if ((d.header_type & 0x7F) == 0x00)
         {
-            for (u8 slot = 0u; slot < 6u;)
+            const Bar* bars = EnumerationBars(d);
+            if (bars == nullptr)
             {
-                const Bar bar = PciReadBar(d.addr, slot);
+                arch::SerialWrite(" bars=unsized");
+            }
+            for (u8 slot = 0u; bars != nullptr && slot < 6u;)
+            {
+                const Bar bar = bars[slot];
                 if (bar.size != 0ULL)
                 {
                     arch::SerialWrite(" bar");

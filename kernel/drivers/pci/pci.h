@@ -258,7 +258,7 @@ constexpr bool BarIsAbove4GiB(const Bar& bar)
 
 struct EcamWindowPlan
 {
-    u64 phys_base = 0;
+    u64 phys_base = 0; // physical address of `start_bus`'s config space, not of bus 0
     u64 map_bytes = 0;
     u16 segment_group = 0;
     u8 start_bus = 0;
@@ -285,8 +285,12 @@ constexpr EcamWindowPlan PlanEcamWindow(u64 base_address, u16 segment_group, u8 
     {
         return EcamWindowPlan{};
     }
+    // An MCFG entry's base address always corresponds to bus 0 of its segment,
+    // even when its bus range starts higher (PCI Firmware Spec MCFG table;
+    // Linux Documentation/PCI/acpi-info.rst). The aperture this plan maps
+    // starts at `start_bus`, which is where `EcamByteOffset` measures from.
     return EcamWindowPlan{
-        .phys_base = base_address,
+        .phys_base = base_address + (static_cast<u64>(start_bus) << 20u),
         .map_bytes = mapped_buses << 20u,
         .segment_group = segment_group,
         .start_bus = start_bus,
@@ -806,15 +810,19 @@ struct MsixRoute
 /// One-shot MSI-X setup for a single-vector device. Allocates an
 /// IRQ vector from the kernel pool (`IrqAllocVector`), installs
 /// `handler` on it, calls `PciMsixRouteSimple` to program the
-/// device's MSI-X entry `entry_index` routed to the BSP's LAPIC.
-/// Returns the allocated vector on success so the caller can enable
-/// device-specific interrupt-generation bits (USBCMD.IE, NVMe CQ
-/// IEN, etc.) that live OUTSIDE the PCI capability. The mapped
+/// device's MSI-X entry `entry_index` routed to the calling CPU's LAPIC
+/// (`LapicCurrentId`, x2APIC-aware). Returns the allocated vector on
+/// success so the caller can enable device-specific interrupt-generation
+/// bits (USBCMD.IE, NVMe CQ IEN, etc.) that live OUTSIDE the PCI
+/// capability. The mapped
 /// table base is written into `*out_route` if non-null.
 ///
-/// Failure modes: device lacks MSI-X capability → `Unsupported`;
-/// BAR missing / I/O → `IoError`; vector pool exhausted →
-/// `OutOfMemory`; table map failed → `OutOfMemory`.
+/// Failure modes: device lacks MSI-X capability, or the calling CPU's
+/// APIC ID exceeds the 8-bit compatibility-format destination →
+/// `Unsupported` (no vector consumed); BAR missing / I/O → `IoError`;
+/// vector pool exhausted → `OutOfMemory`; table map failed →
+/// `OutOfMemory`. Every failure after allocation returns the vector to
+/// the pool.
 ::duetos::core::Result<u8> PciMsixBindSimple(DeviceAddress addr, u16 entry_index, ::duetos::arch::IrqHandler handler,
                                              MsixRoute* out_route);
 
