@@ -208,10 +208,19 @@ extern constinit u64 g_history_wipe_gen;
 // NOLINTEND(bugprone-dynamic-static-initializers)
 static_assert(kHistoryCap <= 8, "g_history_serial holds one bit per history slot");
 
-/// Record a submitted line (acquires g_history_lock). `from_serial`: COM1
-/// edited it. A duplicate of the newest entry is not stored again but keeps
-/// the lower trust of the two.
+/// Caller must hold g_history_lock. Record `line` into the history ring; a
+/// duplicate of the newest entry is not stored again, but keeps the lower trust
+/// (`from_serial`) of the two. It does not filter: the caller (HistoryPush)
+/// has already refused empty and '!' lines.
 void HistoryPushLocked(const char* line, bool from_serial);
+/// Record a submitted line. `from_serial`: COM1 edited it. An empty line or a
+/// '!' history reference is refused before g_history_lock is taken. Otherwise
+/// the lock is acquired and, when `expected_wipe_gen != nullptr`, the
+/// submission is dropped if `g_history_wipe_gen != *expected_wipe_gen` (a
+/// logout/session-switch wipe intervened after the line was snapshotted).
+/// Returns false when skipped (empty, starts with '!', or stale
+/// `expected_wipe_gen`), and true when accepted (either appended as a new slot
+/// or deduplicated into the newest slot while preserving the lower trust).
 bool HistoryPush(const char* line, bool from_serial = false, const u64* expected_wipe_gen = nullptr);
 /// Reset g_history_cursor to 0 under g_history_lock.
 void HistoryResetCursor();
