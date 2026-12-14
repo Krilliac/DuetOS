@@ -466,9 +466,13 @@ boot.
 - 65k-invocation cap per dispatch protects against pathological
   `dispatch(1024,1024,1024)` runs.
 - Compute modules whose `LocalSize` has any dimension of 0 or above
-  `kMaxWorkgroupInvocations` (64) now fail at parse, so
-  `vkCreateShaderModule` fails for them; the dispatcher never sees an
-  unrunnable or wrapping workgroup size. The group-count product is
+  `kMaxWorkgroupInvocations` (64) fail `Parse()`. `vkCreateShaderModule`
+  still returns Success with a handle in that case: it only marks the
+  module `build_failed` and bumps `g_spirv_program_build_failures`, so
+  the failure surfaces at dispatch, where there is no Program. `Parse()`
+  checks each dimension on its own, so a module such as 8x8x2 (product
+  128) parses; `ShaderDispatchCompute` rejects it via
+  `ResolveWorkgroupSize`. The group-count product is
   saturated before it can wrap u64, so a huge `gx*gy*gz` still runs
   at most the 65k-invocation cap (test: `TestComputeDispatchGroupCountSaturates`).
 

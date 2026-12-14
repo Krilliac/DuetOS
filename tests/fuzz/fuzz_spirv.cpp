@@ -150,9 +150,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
             // oversized or wrapping size on its own. When the module size is
             // valid the raw triple would just re-run the same (up to 64
             // invocation) workgroup and cost ~100x throughput, so probe the
-            // rejection path with a fixed hostile size instead; an invalid
+            // rejection path with a fixed size whose u64 product wraps to a
+            // small value (only a real product check rejects it); an invalid
             // module size is itself the raw triple under test.
-            const u32 hostile[3] = {0xFFFFFFFFu, 0xFFFFFFFFu, 2u};
+            const u32 hostile[3] = {4294836226u, 17362u, 247385u}; // x*y*z == 4 mod 2^64
             spirv::ResetIO(prog);
             (void)spirv::ExecuteComputeWorkgroup(prog, name, groups, group_id, size_valid ? hostile : ep_local);
 
