@@ -153,21 +153,48 @@ returning another caller's IP. Host tests:
 
 ## HTTP Client
 
-`kernel/net/http.cpp` is the in-kernel HTTP/1.1 client used by the shell
-`wget` path, the browser, and the install fetchers. It drives a TCP (or
-TLS, via the TLS client below) socket, sends the request line + headers,
-and decodes the response body via both `Content-Length` and
-chunked transfer-encoding.
-
-GAP: `http.cpp:718` — chunked trailers are drained off the wire but not
-surfaced to the caller.
+`kernel/net/http.cpp` is the in-kernel HTTP/1.1 client used by the browser
+and the install/revocation fetchers. It drives a TCP (or TLS, via the TLS
+client below) socket and sends the request line and headers; `Host:` carries
+the non-default port, keeping IPv6 brackets. It decodes the response body via
+`Content-Length` or chunked transfer-encoding, and surfaces chunked trailers
+through `HttpResult::trailers`, with forbidden fields filtered. Interim 1xx
+responses (100, 103, ...) are skipped, at most `kMaxInterimResponses`, and
+their `Set-Cookie` is not applied. 101 is final and is never reused.
+`ParseUrl` splits authority, path, query and fragment (RFC 3986): the request
+target is path plus query, and the fragment never goes on the wire (shell
+`wget`'s `ParseUrl` in `kernel/shell/shell_wget.cpp` follows the same rule).
+Redirects follow absolute and relative `Location` values; relative references
+resolve against the base path, not its query. The caller's `If-None-Match`
+goes to the first hop only. Cookies are rebuilt for every same-origin hop
+through `HttpRequestSpec::cookie_provider`, so a login 302 that sets the
+session cookie is carried to the landing page. The browser's
+`BuildHopCookies` also re-keys `Set-Cookie` to the hop's path, and sends
+nothing once the auth session has changed during the chain (E-S7). GAP: a
+cross-origin hop sends none of its own cookies and stores none of its
+`Set-Cookie`. `http_pool.{h,cpp}` (keep-alive pool plus RFC 9111 cache)
+replays only GET on a stale pooled connection. It does not store `Vary`
+responses or redirected responses, counts the `Age` header in freshness,
+refreshes only from a first-hop 304, and re-sends unconditionally when a 304
+cannot refresh its entry. GAP: the pool and cache are not wired into the
+browser (see [Roadmap](../reference/Roadmap.md)).
 
 ## Cookie Jar
 
 `kernel/net/cookies.cpp` is the per-host cookie jar consumed by the HTTP
 client and browser. It parses `Set-Cookie`, honours expiry / `Max-Age` /
-`Path` / domain matching, and persists to a FAT32 volume when one is
-mounted.
+`Path` / domain matching, and persists to a FAT32 volume when one is mounted.
+Path matching follows RFC 6265 §5.1.4 on the path without query or fragment
+(`Path=/app/` matches `/app/page`; `Path=/app` matches `/app/x` but not
+`/application`). A malformed `Max-Age` is ignored rather than expiring the
+cookie. `CookieJarSave` replaces `COOKIES.TXT` through
+`Fat32ReplaceAtPathPreservingOld` with a verified `COOKIES.TMP` staging copy.
+A leftover `COOKIES.TMP` is dropped before each save, so one failed commit
+cannot block later saves. Saving an empty jar removes both names without
+writing, so the logout/su scrub (`CookieJarClear` + `CookieJarSave`) never
+depends on a write succeeding. `CookieJarLoad` prefers `COOKIES.TXT`,
+dropping a stale `COOKIES.TMP`, and loads and promotes `COOKIES.TMP` when it
+is the only copy, the same rule as `SessionRestoreApply`.
 
 Domain= scoping and the schemeful same-site test use the full Mozilla Public
 Suffix List (ICANN + PRIVATE sections, wildcard and exception rules, IDN

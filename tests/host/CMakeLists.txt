@@ -7286,3 +7286,8 @@ host_kernel_function(w3u_bd_ramvol_wiring fs/file_route.cpp "u64 CreateForProces
 add_host_test(linux_clone_w3ubh)
 target_compile_definitions(test_linux_clone_w3ubh PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(linux_clone_w3ubh subsystems/linux/syscall_clone.cpp "i64 DoClone" bh_do_clone)
+# w3u-d5 held patch (BS41): shell_wget ParseUrl stops host at '?'/'#' and drops fragments.
+add_host_test(shell_wget_url_w3ud5)
+target_compile_definitions(test_shell_wget_url_w3ud5 PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(shell_wget_url_w3ud5 shell/shell_wget.cpp "bool StrCaseEqN" w3ud5_wget_str_case_eq)
+host_kernel_function(shell_wget_url_w3ud5 shell/shell_wget.cpp "bool ParseUrl" w3ud5_wget_parse_url)

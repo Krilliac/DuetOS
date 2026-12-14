@@ -1213,6 +1213,9 @@ void TestRemoteLlmSecretStoreAndClient()
                                                 sizeof(wire), &wireLen));
     EXPECT_FALSE(AssistantBuildHttpsPostRequest("api.anthropic.com", "/v1/messages", "sk-key with-space", "{\"a\":1}",
                                                 7u, wire, sizeof(wire), &wireLen));
+    // BS41: fragments must never reach the wire or endpoint URL.
+    EXPECT_FALSE(AssistantBuildHttpsPostRequest("api.anthropic.com", "/v1/messages#frag", key, "{\"a\":1}", 7u, wire,
+                                                sizeof(wire), &wireLen));
 
     AssistantSecretRecord emptyHostRec = rec;
     ::duetos_host_test::CopyZ(emptyHostRec.endpointUrl, static_cast<u32>(sizeof(emptyHostRec.endpointUrl)),
@@ -1222,6 +1225,10 @@ void TestRemoteLlmSecretStoreAndClient()
     ::duetos_host_test::CopyZ(userinfoRec.endpointUrl, static_cast<u32>(sizeof(userinfoRec.endpointUrl)),
                               "https://attacker@api.anthropic.com/v1");
     EXPECT_FALSE(AssistantSealApiKey(userinfoRec, pass, passLen, kdf, env, sizeof(env), &envLen));
+    AssistantSecretRecord fragRec = rec;
+    ::duetos_host_test::CopyZ(fragRec.endpointUrl, static_cast<u32>(sizeof(fragRec.endpointUrl)),
+                              "https://api.anthropic.com/v1#frag");
+    EXPECT_FALSE(AssistantSealApiKey(fragRec, pass, passLen, kdf, env, sizeof(env), &envLen));
 
     const char* badStatusHttp = "HTTP/1.1 2009 OK\r\n\r\n{\"text\":\"ok\"}";
     EXPECT_FALSE(AssistantParseHttpsResponse(badStatusHttp, ::duetos_host_test::StrLen32(badStatusHttp), &status,
