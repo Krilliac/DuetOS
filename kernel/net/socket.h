@@ -52,11 +52,14 @@
  * SocketAlive and the endpoint value accessors are lock-protected;
  * they return snapshots rather than pointers into the pool.
  *
- * RX delivery: NetUdpDispatch in stack.cpp checks the socket pool
- * via SocketUdpDispatch BEFORE the legacy UdpBinding table — once
- * a port is owned by a socket, the legacy callback path doesn't
- * fire for it. TCP RX is fully owned by net/tcp.cpp; the socket
- * layer reads via tcp::RecvNonblocking and writes via tcp::Send.
+ * RX delivery: NetUdpDispatchTo in stack.cpp drops datagrams not
+ * addressed to this host, then checks the socket pool via
+ * SocketUdpDispatch BEFORE the legacy UdpBinding table — once a port
+ * is owned by a socket, the legacy callback path doesn't fire for it.
+ * Local (loopback / AF_UNIX) datagram senders refuse a payload over
+ * kSocketDgramPayloadCap with -EMSGSIZE; nothing is queued truncated.
+ * TCP RX is fully owned by net/tcp.cpp; the socket layer reads via
+ * tcp::RecvNonblocking and writes via tcp::Send.
  */
 
 namespace duetos::net
@@ -169,6 +172,11 @@ struct Socket
     // when the socket is bound but not yet listening / connecting,
     // non-zero once Listen/Connect/Accept has populated a TCB.
     tcp::TcbId tcb;
+    // IPv6 half of a dual-stack wildcard listener (`[::]` without
+    // IPV6_V6ONLY): IPv4 SYNs reach `tcb`, IPv6 SYNs reach `tcb6`. Invalid on
+    // every other socket -- a pure IPv6 listener or connection keeps its
+    // IPv6 TCB in `tcb`. Owned like `tcb` (one reference, dropped at teardown).
+    tcp::TcbId tcb6;
 
     // Loopback short-circuit (T3-01). When a connect() targets
     // 127.x.x.x and a listener is bound to the requested port,
@@ -375,8 +383,10 @@ bool SocketGetIpv6V6Only(u32 idx);
 bool SocketBindV6(u32 idx, const Ipv6Address& local_ip6, u16 local_port);
 
 /// Connect an AF_INET6 socket to a 128-bit peer address and port. Supports
-/// UDP peer binding, `::1` stream loopback short-circuit, and dual-stack
-/// IPv4-mapped `::ffff:a.b.c.d` (when `!ipv6_v6only`).
+/// UDP peer binding, `::1` stream loopback short-circuit, dual-stack
+/// IPv4-mapped `::ffff:a.b.c.d` (when `!ipv6_v6only`), and native IPv6 wire
+/// TCP through tcp::ConnectV6 (blocks up to 10 s for the handshake; a port
+/// picked by bind() is the source port).
 bool SocketConnectV6(u32 idx, const Ipv6Address& peer_ip6, u16 peer_port);
 
 /// Accept on an AF_INET6 listening socket (blocking / nonblocking). Reports
@@ -387,7 +397,10 @@ i32 SocketAcceptNonblockingV6(u32 listener_idx, Ipv6Address* out_peer_ip6, u16* 
 
 /// SOCK_DGRAM send on an AF_INET6 socket. Routes `::1` via IPv6 loopback
 /// short-circuit, `::ffff:a.b.c.d` (when `!ipv6_v6only`) via dual-stack IPv4,
-/// and native IPv6 destinations via `Ipv6SendUdp` on a bound interface.
+/// and native IPv6 destinations via `Ipv6SendUdp` on a bound interface with
+/// an RFC 6724 source address and the neighbour's (or default router's) MAC.
+/// Returns -EHOSTUNREACH (-113) when no next-hop MAC is known, -EMSGSIZE
+/// (-90) for a payload that does not fit one frame / the loopback slot.
 i64 SocketSendtoV6(u32 idx, const Ipv6Address& dst_ip6, u16 dst_port, const u8* data, u32 len);
 
 /// SOCK_DGRAM recv on an AF_INET6 socket. Populates `*out_src_ip6` (mapping
@@ -417,8 +430,11 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port);
 
 /// Mark socket as listening (TCP). Allocates a tcp::TcbId via
 /// tcp::Listen with the requested backlog (clamped to
-/// tcp::kListenBacklogMax). A socket bound to 127/8 (or ::ffff:127/8)
-/// gets no wire TCB: only the in-kernel loopback path can reach it.
+/// tcp::kListenBacklogMax). A pure IPv6 listener (IPV6_V6ONLY, or bound to
+/// a native IPv6 address) gets a tcp::ListenV6 TCB instead; a dual-stack
+/// `[::]` listener gets both (IPv6 half in Socket::tcb6). A socket bound to
+/// 127/8, ::ffff:127/8 or ::1 gets no wire TCB: only the in-kernel
+/// loopback path can reach it.
 bool SocketListen(u32 idx, u32 backlog);
 
 /// Accept the next ready connection. Blocks on the listener's
@@ -484,7 +500,12 @@ void SocketGetPeer(u32 idx, Ipv4Address* out_ip, u16* out_port);
 
 /// L4 RX hook — UDP datagram dispatch. TCP is dispatched directly
 /// from net/stack.cpp's IPv4 path into net/tcp.cpp::OnSegment.
-bool SocketUdpDispatch(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, const void* payload, u64 len);
+/// `dst_ip` is the IPv4 destination stack.cpp already accepted as ours
+/// (unicast, broadcast or multicast): a socket bound to a specific address
+/// takes only datagrams addressed to it, and a connected socket takes only
+/// datagrams from its peer. Returns true iff a socket owns the datagram.
+bool SocketUdpDispatch(u32 iface_index, Ipv4Address src_ip, Ipv4Address dst_ip, u16 src_port, u16 dst_port,
+                       const void* payload, u64 len);
 
 /// Async-IO readiness probe — returns a bitmask of Winsock
 /// `FD_*` events currently active on `idx`. Drives the producer

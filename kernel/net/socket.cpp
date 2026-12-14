@@ -11,6 +11,7 @@
  */
 
 #include "net/socket.h"
+#include "net/ipv6.h"
 #include "net/tcp.h"
 
 #include "core/panic.h"
@@ -164,38 +165,72 @@ u32 FindUdpBoundPort(u16 port)
     return kSocketPoolCap;
 }
 
-// Caller holds g_sock_lock. Prefer an AF_INET socket, then fall back to a
-// dual-stack (non-V6ONLY) AF_INET6 socket bound to `::` or an appropriate
-// IPv4-mapped address (never delivering external wire IPv4 to `::ffff:127/8`).
-u32 FindUdpBoundForIpv4Locked(u16 port, bool is_loopback)
+// Caller holds g_sock_lock. A connected UDP socket takes datagrams only from
+// its peer (connect(2) on SOCK_DGRAM; RFC 768 leaves demux to the host, and
+// every BSD-derived stack filters here). `src_ip6` is the sender in IPv6 form
+// (IPv4 senders as ::ffff:a.b.c.d). An unconnected socket takes any sender.
+bool UdpPeerAcceptsLocked(const Socket& s, const Ipv6Address& src_ip6, u16 src_port)
 {
+    if (!s.connected)
+        return true;
+    if (s.peer_port != src_port)
+        return false;
+    if (s.family == kSocketDomainInet6)
+        return Ipv6AddressEqual(s.peer_ip6, src_ip6);
+    return Ipv6AddressIsV4Mapped(src_ip6) && IpEqual(Ipv6AddressExtractV4Mapped(src_ip6), s.peer_ip);
+}
+
+// Caller holds g_sock_lock. Find the DGRAM socket that receives an IPv4
+// datagram src:src_port -> dst:port. Prefers an AF_INET socket, then a
+// dual-stack (non-V6ONLY) AF_INET6 socket bound to `::` or `::ffff:dst`.
+//  - A socket bound to a specific address only takes datagrams addressed to
+//    that address, so a 127/8-bound socket never sees wire traffic and a
+//    socket bound to one interface address never sees another's (D-BS15).
+//  - A connected socket only takes datagrams from its peer (D-BS16).
+//  - An AF_INET socket bound to exactly `dst` wins over a 0.0.0.0 one, which
+//    wins over a dual-stack AF_INET6 one. bind() refuses two AF_INET sockets
+//    on one port today (UdpSocketsConflictLocked), so the exact-vs-wildcard
+//    order is defence in depth: the pick never depends on pool order.
+u32 FindUdpReceiverForIpv4Locked(u16 port, Ipv4Address dst, Ipv4Address src, u16 src_port)
+{
+    const Ipv6Address src_ip6 = Ipv6AddressFromV4Mapped(src);
+    u32 wildcard_fallback = kSocketPoolCap;
     u32 dual_stack_fallback = kSocketPoolCap;
     for (u32 i = 0; i < kSocketPoolCap; ++i)
     {
         const Socket& s = g_pool[i];
         if (!s.in_use || s.closing || s.type != kSocketTypeDgram || !s.bound || s.local_port != port)
             continue;
+        if (!UdpPeerAcceptsLocked(s, src_ip6, src_port))
+            continue;
         if (s.family == kSocketDomainInet)
         {
-            if (!is_loopback && s.local_ip.octets[0] == 127u)
+            if (IpZero(s.local_ip))
+            {
+                if (wildcard_fallback == kSocketPoolCap)
+                    wildcard_fallback = i;
                 continue;
-            return i;
+            }
+            if (IpEqual(s.local_ip, dst))
+                return i;
+            continue;
         }
-        if (s.family == kSocketDomainInet6 && !s.ipv6_v6only)
+        if (s.family == kSocketDomainInet6 && !s.ipv6_v6only && dual_stack_fallback == kSocketPoolCap)
         {
             const bool v6_wild = Ipv6AddressIsZero(s.local_ip6);
-            const bool v6_mapped = Ipv6AddressIsV4Mapped(s.local_ip6);
-            const bool v6_mapped_lb = v6_mapped && (Ipv6AddressExtractV4Mapped(s.local_ip6).octets[0] == 127u);
-            if ((v6_wild || (v6_mapped && (is_loopback || !v6_mapped_lb))) && dual_stack_fallback == kSocketPoolCap)
+            const bool v6_mapped_dst =
+                Ipv6AddressIsV4Mapped(s.local_ip6) && IpEqual(Ipv6AddressExtractV4Mapped(s.local_ip6), dst);
+            if (v6_wild || v6_mapped_dst)
                 dual_stack_fallback = i;
         }
     }
-    return dual_stack_fallback;
+    return (wildcard_fallback != kSocketPoolCap) ? wildcard_fallback : dual_stack_fallback;
 }
 
-// Caller holds g_sock_lock. Find an AF_INET6 DGRAM socket bound to `port`
-// matching `dst_ip6` (exact address preferred over `::` wildcard).
-u32 FindUdpBoundForIpv6Locked(u16 port, const Ipv6Address& dst_ip6)
+// Caller holds g_sock_lock. Find the AF_INET6 DGRAM socket that receives an
+// IPv6 datagram src_ip6:src_port -> dst_ip6:port (exact local address
+// preferred over the `::` wildcard; a connected socket only takes its peer).
+u32 FindUdpReceiverForIpv6Locked(u16 port, const Ipv6Address& dst_ip6, const Ipv6Address& src_ip6, u16 src_port)
 {
     u32 wildcard_fallback = kSocketPoolCap;
     for (u32 i = 0; i < kSocketPoolCap; ++i)
@@ -204,12 +239,128 @@ u32 FindUdpBoundForIpv6Locked(u16 port, const Ipv6Address& dst_ip6)
         if (!s.in_use || s.closing || s.family != kSocketDomainInet6 || s.type != kSocketTypeDgram || !s.bound ||
             s.local_port != port)
             continue;
+        if (!UdpPeerAcceptsLocked(s, src_ip6, src_port))
+            continue;
         if (Ipv6AddressEqual(s.local_ip6, dst_ip6))
             return i;
         if (Ipv6AddressIsZero(s.local_ip6) && wildcard_fallback == kSocketPoolCap)
             wildcard_fallback = i;
     }
     return wildcard_fallback;
+}
+
+// Caller holds g_sock_lock. Queue one inbound IP datagram on `target`'s RX
+// ring and wake one reader. Returns false (and counts a drop) when the target
+// is closing, read-shut, ring-less or full. Local senders reject a payload
+// over kSocketDgramPayloadCap with -EMSGSIZE before calling; wire datagrams
+// are bounded by one Ethernet frame (<= 1472 bytes), so the clamp below never
+// truncates a datagram that reached here.
+bool PushIpDgramLocked(Socket& target, Ipv4Address src_ip, const Ipv6Address& src_ip6, bool is_ipv6, u16 src_port,
+                       const u8* payload, u64 len)
+{
+    if (target.closing || (target.shutdown_flags & 0x1) != 0 || target.udp_rx == nullptr ||
+        target.udp_count >= kSocketUdpRxQueueCap)
+    {
+        ++g_stats.dgram_dropped;
+        return false;
+    }
+    SocketDgram& d = target.udp_rx[target.udp_head];
+    target.udp_head = (target.udp_head + 1) % kSocketUdpRxQueueCap;
+    ++target.udp_count;
+    d.src_ip = src_ip;
+    d.src_ip6 = src_ip6;
+    d.is_ipv6 = is_ipv6;
+    d.src_port = src_port;
+    d.src_unix_path_len = 0;
+    const u32 to_copy = (len < kSocketDgramPayloadCap) ? static_cast<u32>(len) : kSocketDgramPayloadCap;
+    d.len = to_copy;
+    for (u32 i = 0; i < to_copy; ++i)
+        d.payload[i] = payload[i];
+    sched::WaitQueueWakeOne(&target.read_wq);
+    return true;
+}
+
+// A wire listener has an accept()able child on its primary TCB or on a
+// dual-stack listener's IPv6 half. Called without g_sock_lock (BacklogCount
+// takes g_tcb_lock; the lock order is socket -> never TCP while held).
+bool ListenerBacklogPending(tcp::TcbId tcb, tcp::TcbId tcb6)
+{
+    return (tcb != tcp::kInvalidTcbId && tcp::BacklogCount(tcb) > 0) ||
+           (tcb6 != tcp::kInvalidTcbId && tcp::BacklogCount(tcb6) > 0);
+}
+
+// Caller holds g_sock_lock. A stream socket that already listens, is
+// connected (wire or loopback pair) or holds a TCB must not start a new
+// connect or listen: committing a second TCB would overwrite the first
+// without tcp::Release, pinning its port and table slot forever (EISCONN /
+// EINVAL in POSIX terms). Checked before the TCP call and again before the
+// commit, because the pool lock is dropped across the TCP call.
+bool StreamSocketBusyLocked(const Socket& s)
+{
+    return s.listening || s.connected || s.loopback_paired || s.tcb != tcp::kInvalidTcbId ||
+           s.tcb6 != tcp::kInvalidTcbId;
+}
+
+// Interface for IPv6 wire traffic: the socket's own interface while it is
+// still bound, else the first bound interface. Returns
+// kInvalidNetInterfaceIndex when no interface is up.
+// GAP: no IPv6 routing table (a multi-homed host always sends and listens
+// on its first NIC) — revisit with IPv6 routes.
+u32 SelectIpv6Interface(u32 preferred)
+{
+    if (preferred != kInvalidNetInterfaceIndex && InterfaceIsBound(preferred))
+        return preferred;
+    const u64 count = InterfaceCount();
+    for (u32 i = 0; i < count; ++i)
+    {
+        if (InterfaceIsBound(i))
+            return i;
+    }
+    return kInvalidNetInterfaceIndex;
+}
+
+// Next-hop MAC for an IPv6 unicast destination on `iface_index`: the NDP
+// cache entry for `dst`, else (off-link candidates only -- never for a
+// link-local destination, which is always on-link) the default router's MAC
+// learned from its Router Advertisement. Same order as tcp::ConnectV6.
+// GAP: a cache miss does not send a Neighbor Solicitation, so the first send
+// to an on-link neighbour nobody has talked to fails -EHOSTUNREACH — revisit
+// with an NDP resolve queue in ipv6.cpp.
+bool ResolveIpv6UnicastNextHop(u32 iface_index, const Ipv6Address& dst, MacAddress* out_mac)
+{
+#if (!defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)) || defined(DUETOS_ENABLE_IPV6_WIRE_HOOK)
+    const auto valid_unicast = [](const MacAddress& m)
+    {
+        u8 any = 0;
+        for (u8 b : m.octets)
+            any = static_cast<u8>(any | b);
+        return (m.octets[0] & 0x01u) == 0u && any != 0u;
+    };
+    ipv6::NdpEntry entry{};
+    if (ipv6::GlobalNdpLookup(iface_index, dst, time::TickCount(), &entry) && valid_unicast(entry.mac))
+    {
+        *out_mac = entry.mac;
+        return true;
+    }
+    const bool link_local = dst.octets[0] == 0xFEu && (dst.octets[1] & 0xC0u) == 0x80u;
+    if (link_local)
+        return false;
+    ipv6::SlaacInterfaceState slaac{};
+    if (ipv6::GlobalSlaacGetInterfaceState(iface_index, &slaac) && slaac.has_default_router &&
+        slaac.has_default_router_mac && valid_unicast(slaac.default_router_mac))
+    {
+        *out_mac = slaac.default_router_mac;
+        return true;
+    }
+    return false;
+#else
+    // Hosted builds without the IPv6 wire hook have no NDP cache or SLAAC
+    // state to consult.
+    (void)iface_index;
+    (void)dst;
+    (void)out_mac;
+    return false;
+#endif
 }
 
 u16 g_ephemeral_cursor = 49152;
@@ -233,6 +384,7 @@ struct SocketTeardown
 {
     u32 idx = kSocketPoolCap;
     tcp::TcbId tcb = tcp::kInvalidTcbId;
+    tcp::TcbId tcb6 = tcp::kInvalidTcbId;
     i32 loopback_pipe_recv_idx = -1;
     i32 loopback_pipe_send_idx = -1;
     i32 loopback_pending_accept_idx = -1;
@@ -274,6 +426,7 @@ struct SocketSnapshot
     bool ipv6_v6only = false;
     u16 peer_port = 0;
     tcp::TcbId tcb = tcp::kInvalidTcbId;
+    tcp::TcbId tcb6 = tcp::kInvalidTcbId;
     i32 loopback_pipe_recv_idx = -1;
     i32 loopback_pipe_send_idx = -1;
     i32 loopback_pending_accept_idx = -1;
@@ -305,6 +458,7 @@ SocketSnapshot SnapshotSocketLocked(const Socket& s)
     out.ipv6_v6only = s.ipv6_v6only;
     out.peer_port = s.peer_port;
     out.tcb = s.tcb;
+    out.tcb6 = s.tcb6;
     out.loopback_pipe_recv_idx = s.loopback_pipe_recv_idx;
     out.loopback_pipe_send_idx = s.loopback_pipe_send_idx;
     out.loopback_pending_accept_idx = s.loopback_pending_accept_idx;
@@ -326,23 +480,36 @@ SocketSnapshot SnapshotSocketLocked(const Socket& s)
 // leave it intact until that child is consumed so interface retirement cannot
 // strand the accepted socket. The next API boundary then clears the stale
 // wire listener.
+//
+// A dual-stack listener holds two TCBs (tcb = IPv4, tcb6 = IPv6), possibly on
+// different interfaces. When either one retires the listener stops listening
+// as a whole, and the reference on the surviving half is dropped here so its
+// port and table slot are freed; a later listen() then starts clean instead
+// of failing port-in-use against its own orphan.
 bool ReconcileRetiredStreamTcb(SocketOperationPin& pin)
 {
     tcp::TcbId observed = tcp::kInvalidTcbId;
+    tcp::TcbId observed6 = tcp::kInvalidTcbId;
     auto flags = sync::SpinLockAcquire(g_sock_lock);
     const Socket& snapshot = *pin.socket;
     if (snapshot.in_use && !snapshot.closing && snapshot.type == kSocketTypeStream && !snapshot.loopback_paired)
+    {
         observed = snapshot.tcb;
+        observed6 = snapshot.tcb6;
+    }
     sync::SpinLockRelease(g_sock_lock, flags);
 
-    if (observed == tcp::kInvalidTcbId || tcp::Alive(observed))
+    const bool retired = observed != tcp::kInvalidTcbId && !tcp::Alive(observed);
+    const bool retired6 = observed6 != tcp::kInvalidTcbId && !tcp::Alive(observed6);
+    if (!retired && !retired6)
         return false;
 
     flags = sync::SpinLockAcquire(g_sock_lock);
     Socket& current = pin.mutable_socket();
     bool reconciled = false;
+    tcp::TcbId survivor = tcp::kInvalidTcbId;
     if (current.in_use && !current.closing && current.type == kSocketTypeStream && !current.loopback_paired &&
-        current.tcb == observed)
+        current.tcb == observed && current.tcb6 == observed6)
     {
         if (current.listening && current.loopback_pending_accept_idx != -1)
         {
@@ -353,8 +520,13 @@ bool ReconcileRetiredStreamTcb(SocketOperationPin& pin)
             sync::SpinLockRelease(g_sock_lock, flags);
             return false;
         }
+        if (!retired && observed != tcp::kInvalidTcbId)
+            survivor = observed;
+        else if (!retired6 && observed6 != tcp::kInvalidTcbId)
+            survivor = observed6;
         const bool was_connected = current.connected;
         current.tcb = tcp::kInvalidTcbId;
+        current.tcb6 = tcp::kInvalidTcbId;
         current.connected = false;
         current.listening = false;
         if (was_connected)
@@ -364,6 +536,10 @@ bool ReconcileRetiredStreamTcb(SocketOperationPin& pin)
         reconciled = true;
     }
     sync::SpinLockRelease(g_sock_lock, flags);
+    // The socket's reference on the live half; TCP calls stay outside the
+    // pool lock. A survivor that retired meanwhile makes this a no-op.
+    if (survivor != tcp::kInvalidTcbId)
+        tcp::Release(survivor);
     if (reconciled)
         NotifySocketPollWake();
     return reconciled;
@@ -379,6 +555,7 @@ bool TakeSocketTeardownLocked(Socket& s, SocketTeardown& out)
     sched::WaitQueueWakeAll(&s.accept_wq);
     out.idx = static_cast<u32>(&s - &g_pool[0]);
     out.tcb = s.tcb;
+    out.tcb6 = s.tcb6;
     out.loopback_pipe_recv_idx = s.loopback_pipe_recv_idx;
     out.loopback_pipe_send_idx = s.loopback_pipe_send_idx;
     out.loopback_pending_accept_idx = s.loopback_pending_accept_idx;
@@ -407,6 +584,7 @@ bool TakeSocketTeardownLocked(Socket& s, SocketTeardown& out)
     s.udp_tail = 0;
     s.udp_rx = nullptr;
     s.tcb = tcp::kInvalidTcbId;
+    s.tcb6 = tcp::kInvalidTcbId;
     s.loopback_paired = false;
     s.loopback_pipe_recv_idx = -1;
     s.loopback_pipe_send_idx = -1;
@@ -434,6 +612,8 @@ void FinishSocketTeardown(const SocketTeardown& td)
         mm::KFree(td.udp_rx);
     if (td.tcb != tcp::kInvalidTcbId)
         tcp::Release(td.tcb);
+    if (td.tcb6 != tcp::kInvalidTcbId)
+        tcp::Release(td.tcb6);
     if (td.loopback_pipe_recv_idx >= 0)
         ::duetos::ipc::PipeReleaseRead(static_cast<u32>(td.loopback_pipe_recv_idx));
     if (td.loopback_pipe_send_idx >= 0)
@@ -490,6 +670,7 @@ void PublishSocketLocked(Socket& s, u16 domain, u16 type, SocketDgram* rx)
     s.udp_count = 0;
     s.udp_rx = rx;
     s.tcb = tcp::kInvalidTcbId;
+    s.tcb6 = tcp::kInvalidTcbId;
     s.loopback_paired = false;
     s.loopback_pipe_recv_idx = -1;
     s.loopback_pipe_send_idx = -1;
@@ -1021,25 +1202,31 @@ bool SocketListen(u32 idx, u32 backlog)
         sync::SpinLockRelease(g_sock_lock, flags);
         return true;
     }
+    if (StreamSocketBusyLocked(s))
+    {
+        // Connected, or still holding a TCB: the listener TCBs would
+        // overwrite s.tcb / s.tcb6 and leak the old reference.
+        // Both listen() callers map false to EINVAL, which is what POSIX
+        // and Linux return for listen() on a connected socket.
+        sync::SpinLockRelease(g_sock_lock, flags);
+        return false;
+    }
     const bool is_v6 = s.is_ipv6;
     const bool v6_only = s.ipv6_v6only;
     const Ipv6Address ip6 = s.local_ip6;
-    if (is_v6 && (v6_only || (!Ipv6AddressIsZero(ip6) && !Ipv6AddressIsV4Mapped(ip6))))
+    const bool v6_wild = is_v6 && Ipv6AddressIsZero(ip6);
+    // Pure IPv6 listener: IPV6_V6ONLY, or bound to a native (non-mapped)
+    // IPv6 address. A dual-stack `[::]` listener takes both families; a
+    // `::ffff:a.b.c.d` listener is IPv4-only.
+    const bool pure_v6 = is_v6 && (v6_only || (!v6_wild && !Ipv6AddressIsV4Mapped(ip6)));
+    if ((pure_v6 && Ipv6AddressIsLoopback(ip6)) || (!pure_v6 && s.local_ip.octets[0] == 127))
     {
-        // Pure IPv6 listener (e.g. `::1` or IPV6_V6ONLY `::`): served by IPv6
-        // loopback short-circuit without binding an IPv4 TCB.
-        s.listening = true;
-        sync::SpinLockRelease(g_sock_lock, flags);
-        return true;
-    }
-    if (s.local_ip.octets[0] == 127)
-    {
-        // Loopback-bound listener (127/8, or ::ffff:127/8 on a dual-stack
-        // socket): served only by the in-kernel loopback short-circuit in
-        // SocketConnect. Never register a wire TCB for it -- 127/8 has no
-        // interface of its own, and a TCB on the active NIC would let LAN
-        // peers reach a service that asked for loopback-only exposure
-        // (RFC 1122 3.2.1.3(g)).
+        // Loopback-bound listener (`::1`, 127/8, or ::ffff:127/8 on a
+        // dual-stack socket): served only by the in-kernel loopback
+        // short-circuits in SocketConnect / SocketConnectV6. Never register a
+        // wire TCB for it -- loopback has no interface of its own, and a TCB
+        // on the active NIC would let LAN peers reach a service that asked
+        // for loopback-only exposure (RFC 1122 3.2.1.3(g), RFC 4291 2.5.3).
         s.listening = true;
         sync::SpinLockRelease(g_sock_lock, flags);
         return true;
@@ -1049,37 +1236,88 @@ bool SocketListen(u32 idx, u32 backlog)
     const u32 cap = (backlog > tcp::kListenBacklogMax) ? tcp::kListenBacklogMax : backlog;
     const u16 port = s.local_port;
     const Ipv4Address ip = s.local_ip;
-    u32 iface_index = s.iface_index;
+    const u32 bound_iface = s.iface_index;
     sync::SpinLockRelease(g_sock_lock, flags);
-    if (iface_index == kInvalidNetInterfaceIndex)
+
+    // IPv4 half (every listener except a pure IPv6 one).
+    tcp::TcbId tcb4 = tcp::kInvalidTcbId;
+    u32 iface_index = bound_iface;
+    if (!pure_v6)
     {
-        Ipv4InterfaceConfig config{};
-        if (!InterfaceForLocalAddress(ip, &iface_index) &&
-            !ActiveIpv4ConfigRead(&iface_index, &config, Ipv4ConfigRequirement::AddressOnly))
+        if (iface_index == kInvalidNetInterfaceIndex)
         {
-            // A dual-stack wildcard listener can still serve IPv6 loopback
-            // without an IPv4 interface; an IPv4 listener cannot.
-            if (!is_v6)
+            Ipv4InterfaceConfig config{};
+            if (!InterfaceForLocalAddress(ip, &iface_index) &&
+                !ActiveIpv4ConfigRead(&iface_index, &config, Ipv4ConfigRequirement::AddressOnly))
+            {
+                // A dual-stack wildcard listener can still serve IPv6
+                // without an IPv4 interface; an IPv4 listener cannot.
+                if (!is_v6)
+                    return false;
+                iface_index = 0;
+            }
+        }
+        tcb4 = tcp::Listen(iface_index, ip, port, cap);
+        // With an interface up, a failed Listen is a port conflict or a full
+        // TCB table: refuse (callers report EINVAL) rather than hand back a listener
+        // that silently never sees wire traffic. Only a dual-stack listener
+        // with no IPv4 interface at all goes on without its IPv4 half.
+        if (tcb4 == tcp::kInvalidTcbId && (!is_v6 || InterfaceIsBound(iface_index)))
+            return false;
+    }
+
+    // IPv6 half (pure IPv6 listeners and dual-stack `[::]`) on the native
+    // IPv6 TCP path (D-BS13). With no interface up the listener still serves
+    // `::1` through the loopback short-circuit; with one up, a failed
+    // ListenV6 refuses the listen for the same reason as the IPv4 half.
+    tcp::TcbId tcb6 = tcp::kInvalidTcbId;
+    u32 iface6 = kInvalidNetInterfaceIndex;
+    if (pure_v6 || v6_wild)
+    {
+        iface6 = SelectIpv6Interface(bound_iface);
+        if (iface6 != kInvalidNetInterfaceIndex)
+        {
+            tcb6 = tcp::ListenV6(iface6, pure_v6 ? ip6 : Ipv6Address{}, port, cap);
+            if (tcb6 == tcp::kInvalidTcbId)
+            {
+                KLOG_DEBUG_V("net/socket", "listen: IPv6 wire TCB refused (port)", port);
+                if (tcb4 != tcp::kInvalidTcbId)
+                    tcp::Release(tcb4);
                 return false;
-            iface_index = 0;
+            }
+        }
+        else
+        {
+            KLOG_DEBUG_V("net/socket", "listen: no IPv6 interface, loopback only (port)", port);
         }
     }
-    const tcp::TcbId tcb = tcp::Listen(iface_index, ip, port, cap);
-    if (tcb == tcp::kInvalidTcbId && !is_v6)
-        return false;
+
     flags = sync::SpinLockAcquire(g_sock_lock);
     // The pool lock was dropped across tcp::Listen — a close or a
     // racing listen on another CPU may have landed meanwhile, and
-    // overwriting s.tcb here would strand the other TCB.
-    if (!s.in_use || s.closing || s.listening)
+    // overwriting s.tcb here would strand the other TCB. A connect that
+    // committed meanwhile counts too (StreamSocketBusyLocked).
+    if (!s.in_use || s.closing || StreamSocketBusyLocked(s))
     {
         sync::SpinLockRelease(g_sock_lock, flags);
-        if (tcb != tcp::kInvalidTcbId)
-            tcp::Release(tcb);
+        if (tcb4 != tcp::kInvalidTcbId)
+            tcp::Release(tcb4);
+        if (tcb6 != tcp::kInvalidTcbId)
+            tcp::Release(tcb6);
         return false;
     }
-    s.tcb = tcb;
-    s.iface_index = iface_index;
+    if (pure_v6)
+    {
+        s.tcb = tcb6;
+        if (tcb6 != tcp::kInvalidTcbId)
+            s.iface_index = iface6;
+    }
+    else
+    {
+        s.tcb = tcb4;
+        s.tcb6 = tcb6;
+        s.iface_index = iface_index;
+    }
     s.listening = true;
     sync::SpinLockRelease(g_sock_lock, flags);
     return true;
@@ -1114,11 +1352,26 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
             s.bound = true;
         }
         s.peer_ip = peer_ip;
+        // A dual-stack AF_INET6 socket connected through the IPv4 entry point
+        // filters inbound datagrams on peer_ip6 (UdpPeerAcceptsLocked).
+        if (s.is_ipv6)
+            s.peer_ip6 = Ipv6AddressFromV4Mapped(peer_ip);
         s.peer_port = peer_port;
         s.connected = true;
         ++g_stats.connects;
         sync::SpinLockRelease(g_sock_lock, flags);
         return true;
+    }
+
+    if (StreamSocketBusyLocked(s))
+    {
+        // Listening, connected or holding a TCB (EISCONN): a new TCB would
+        // overwrite s.tcb and leak the old one.
+        // GAP: the bool result cannot say EISCONN/EINVAL, so callers map the
+        // refusal to ENETDOWN/ECONNREFUSED — revisit when SocketConnect
+        // returns an errno.
+        sync::SpinLockRelease(g_sock_lock, flags);
+        return false;
     }
 
     // SOCK_STREAM loopback short-circuit (T3-01).
@@ -1172,11 +1425,13 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
             return false;
         }
         flags = sync::SpinLockAcquire(g_sock_lock);
-        if (!g_pool[idx].in_use || g_pool[idx].closing || !g_pool[listener_idx].in_use ||
-            g_pool[listener_idx].closing || g_pool[listener_idx].loopback_pending_accept_idx != -1)
+        if (!g_pool[idx].in_use || g_pool[idx].closing || StreamSocketBusyLocked(g_pool[idx]) ||
+            !g_pool[listener_idx].in_use || g_pool[listener_idx].closing ||
+            g_pool[listener_idx].loopback_pending_accept_idx != -1)
         {
-            // Either end went away (or another connector won the
-            // listener's single pending slot) while the lock was down.
+            // Either end went away, the connector connected or listened
+            // meanwhile, or another connector won the listener's single
+            // pending slot while the lock was down.
             sync::SpinLockRelease(g_sock_lock, flags);
             ::duetos::ipc::PipeReleaseRead(static_cast<u32>(c2s_pipe));
             ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(c2s_pipe));
@@ -1218,8 +1473,11 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
         return true;
     }
 
-    // On-wire SOCK_STREAM via tcp::Connect.
+    // On-wire SOCK_STREAM via tcp::Connect. A port picked by bind() is the
+    // connection's source port (D-BS14); tcp::Connect refuses it when the
+    // 4-tuple already exists. Unbound (or port-0) sockets get an ephemeral.
     u32 iface_index = s.iface_index;
+    const u16 bound_port = s.bound ? s.local_port : 0;
     sync::SpinLockRelease(g_sock_lock, flags);
     if (iface_index == kInvalidNetInterfaceIndex)
     {
@@ -1227,7 +1485,7 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
         if (!Ipv4ConfigForTargetRead(peer_ip, &iface_index, &config))
             return false;
     }
-    const tcp::TcbId tcb = tcp::Connect(iface_index, peer_ip, peer_port, /*local_port=*/0);
+    const tcp::TcbId tcb = tcp::Connect(iface_index, peer_ip, peer_port, bound_port);
     if (tcb == tcp::kInvalidTcbId)
         return false;
     // Wait up to 10 s for the handshake to complete.
@@ -1236,8 +1494,9 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
     u16 le_port = 0;
     const bool have_local_endpoint = ok && tcp::GetLocalEndpoint(tcb, &le_ip, &le_port);
     flags = sync::SpinLockAcquire(g_sock_lock);
-    // The handshake wait is long; the socket can be closed under us.
-    if (!ok || !s.in_use || s.closing)
+    // The handshake wait is long; the socket can be closed under us, or a
+    // concurrent connect / listen on it can commit first.
+    if (!ok || !s.in_use || s.closing || StreamSocketBusyLocked(s))
     {
         sync::SpinLockRelease(g_sock_lock, flags);
         tcp::Abort(tcb);
@@ -1313,22 +1572,40 @@ i32 SocketAcceptNonblocking(u32 listener_idx, Ipv4Address* out_peer_ip, u16* out
         sync::SpinLockRelease(g_sock_lock, flags);
         return -1;
     }
-    if (l.tcb == tcp::kInvalidTcbId)
+    if (l.tcb == tcp::kInvalidTcbId && l.tcb6 == tcp::kInvalidTcbId)
     {
         const bool local_only =
             (l.family == kSocketDomainUnix || l.family == kSocketDomainInet6 || l.local_ip.octets[0] == 127);
         sync::SpinLockRelease(g_sock_lock, flags);
         return local_only ? -11 : -1;
     }
-    const tcp::TcbId listener_tcb = l.tcb;
+    // Listening TCBs in order: the primary (IPv4, or a pure IPv6 listener's
+    // IPv6 TCB), then a dual-stack listener's IPv6 half. The TCB family picks
+    // the accept call: the IPv4 one would hand back an IPv6 child with a
+    // garbage IPv4 peer.
+    const tcp::TcbId listener_tcbs[2] = {l.tcb, l.tcb6};
     const u16 listener_family = l.family;
     sync::SpinLockRelease(g_sock_lock, flags);
-    Ipv4Address peer_ip;
-    u16 peer_port;
-    const tcp::TcbId child = tcp::AcceptNonblocking(listener_tcb, &peer_ip, &peer_port);
+    Ipv4Address peer_ip{};
+    Ipv6Address peer_ip6{};
+    u16 peer_port = 0;
+    tcp::TcbId child = tcp::kInvalidTcbId;
+    bool child_v6 = false;
+    for (const tcp::TcbId listener_tcb : listener_tcbs)
+    {
+        if (listener_tcb == tcp::kInvalidTcbId)
+            continue;
+        child_v6 = tcp::IsIpv6(listener_tcb);
+        child = child_v6 ? tcp::AcceptNonblockingV6(listener_tcb, &peer_ip6, &peer_port)
+                         : tcp::AcceptNonblocking(listener_tcb, &peer_ip, &peer_port);
+        if (child != tcp::kInvalidTcbId)
+            break;
+    }
     if (child == tcp::kInvalidTcbId)
     {
-        if (!tcp::Alive(listener_tcb))
+        const bool retired = (listener_tcbs[0] != tcp::kInvalidTcbId && !tcp::Alive(listener_tcbs[0])) ||
+                             (listener_tcbs[1] != tcp::kInvalidTcbId && !tcp::Alive(listener_tcbs[1]));
+        if (retired)
         {
             (void)ReconcileRetiredStreamTcb(pin);
             return -1;
@@ -1343,21 +1620,27 @@ i32 SocketAcceptNonblocking(u32 listener_idx, Ipv4Address* out_peer_ip, u16* out
         tcp::Release(child);
         return -1;
     }
-    Ipv4Address le_ip;
-    u16 le_port;
-    const bool have_local_endpoint = tcp::GetLocalEndpoint(child, &le_ip, &le_port);
+    Ipv4Address le_ip{};
+    Ipv6Address le_ip6{};
+    u16 le_port = 0;
+    const bool have_local_endpoint =
+        child_v6 ? tcp::GetLocalEndpointV6(child, &le_ip6, &le_port) : tcp::GetLocalEndpoint(child, &le_ip, &le_port);
     flags = sync::SpinLockAcquire(g_sock_lock);
     Socket& cs = g_pool[new_idx];
     cs.tcb = child;
     cs.peer_ip = peer_ip;
-    if (cs.is_ipv6)
+    if (child_v6)
+        cs.peer_ip6 = peer_ip6;
+    else if (cs.is_ipv6)
         cs.peer_ip6 = Ipv6AddressFromV4Mapped(peer_ip);
     cs.peer_port = peer_port;
     cs.connected = true;
     if (have_local_endpoint)
     {
         cs.local_ip = le_ip;
-        if (cs.is_ipv6)
+        if (child_v6)
+            cs.local_ip6 = le_ip6;
+        else if (cs.is_ipv6)
             cs.local_ip6 = Ipv6AddressFromV4Mapped(le_ip);
         cs.local_port = le_port;
         cs.bound = true;
@@ -1396,7 +1679,14 @@ i32 SocketAccept(u32 listener_idx, Ipv4Address* out_peer_ip, u16* out_peer_port)
             sync::SpinLockRelease(g_sock_lock, flags);
             return -1;
         }
-        const tcp::TcbId listener_tcb = l.tcb;
+        // Park on the primary TCB's queue, or on the IPv6 half's when a
+        // dual-stack listener has no IPv4 TCB (nothing in TCP wakes the
+        // socket-layer accept_wq).
+        // GAP: with both halves live only the IPv4 queue is parked on, so an
+        // IPv6 child waits for the 5-tick timeout poll — revisit when the
+        // scheduler can wait on two queues or NotifyParentAccept wakes the
+        // socket layer.
+        const tcp::TcbId listener_tcb = (l.tcb != tcp::kInvalidTcbId) ? l.tcb : l.tcb6;
         const bool local_only =
             (l.family == kSocketDomainUnix || l.family == kSocketDomainInet6 || l.local_ip.octets[0] == 127);
         if (listener_tcb == tcp::kInvalidTcbId)
@@ -1489,49 +1779,32 @@ i64 SocketSendDgram(u32 idx, Ipv4Address dst_ip, u16 dst_port, const u8* data, u
     // requiring an active physical NIC.
     if (dst.octets[0] == 127)
     {
+        // A datagram is atomic: one that does not fit the receiver's slot
+        // is refused whole, never queued truncated (D-BS19).
+        if (len > kSocketDgramPayloadCap)
+            return -90; // -EMSGSIZE
         bool delivered = false;
         {
             sync::SpinLockGuard guard(g_sock_lock);
             ++g_stats.dgram_tx;
-            const u32 target_idx = FindUdpBoundForIpv4Locked(port, /*is_loopback=*/true);
+            const Ipv4Address src_v4 = IpZero(state.local_ip) ? Ipv4Address{{127, 0, 0, 1}} : state.local_ip;
+            const u32 target_idx = FindUdpReceiverForIpv4Locked(port, dst, src_v4, state.local_port);
             if (target_idx != kSocketPoolCap)
             {
                 Socket& target = g_pool[target_idx];
-                if (target.in_use && !target.closing &&
-                    (target.family == kSocketDomainInet ||
-                     (target.family == kSocketDomainInet6 && !target.ipv6_v6only)) &&
-                    target.type == kSocketTypeDgram && (target.shutdown_flags & 0x1) == 0 && target.udp_rx != nullptr)
-                {
-                    if (target.udp_count < kSocketUdpRxQueueCap)
-                    {
-                        SocketDgram& d = target.udp_rx[target.udp_head];
-                        target.udp_head = (target.udp_head + 1) % kSocketUdpRxQueueCap;
-                        ++target.udp_count;
-                        const Ipv4Address src_v4 =
-                            IpZero(state.local_ip) ? Ipv4Address{{127, 0, 0, 1}} : state.local_ip;
-                        d.src_ip = src_v4;
-                        d.src_ip6 = Ipv6AddressFromV4Mapped(src_v4);
-                        d.is_ipv6 = target.is_ipv6;
-                        d.src_port = state.local_port;
-                        d.src_unix_path_len = 0;
-                        const u32 to_copy = (len < kSocketDgramPayloadCap) ? len : kSocketDgramPayloadCap;
-                        d.len = to_copy;
-                        for (u32 i = 0; i < to_copy; ++i)
-                            d.payload[i] = data[i];
-                        sched::WaitQueueWakeOne(&target.read_wq);
-                        delivered = true;
-                    }
-                    else
-                    {
-                        ++g_stats.dgram_dropped;
-                    }
-                }
+                delivered = PushIpDgramLocked(target, src_v4, Ipv6AddressFromV4Mapped(src_v4), target.is_ipv6,
+                                              state.local_port, data, len);
             }
         }
         if (delivered)
             NotifySocketPollWake();
         return static_cast<i64>(len);
     }
+    // GAP: no IPv4 fragmentation (a datagram must fit one Ethernet frame,
+    // 1472 payload bytes; larger ones get -EMSGSIZE instead of the old
+    // -ENETUNREACH from NetUdpSend) — revisit with IPv4 fragment TX.
+    if (len > kEthFrameMaxBytes - 14u - 20u - 8u)
+        return -90; // -EMSGSIZE
     if (state.iface_index == kInvalidNetInterfaceIndex)
     {
         Ipv4InterfaceConfig config{};
@@ -1834,6 +2107,7 @@ bool SocketShutdown(u32 idx, u32 how)
     if (!pin)
         return false;
     tcp::TcbId half_close = tcp::kInvalidTcbId;
+    tcp::TcbId half_close6 = tcp::kInvalidTcbId; // dual-stack listener's IPv6 half
     i32 drop_recv_pipe = -1;
     i32 drop_send_pipe = -1;
     {
@@ -1854,6 +2128,7 @@ bool SocketShutdown(u32 idx, u32 how)
         {
             s.shutdown_flags |= 0x2;
             half_close = s.tcb;
+            half_close6 = s.tcb6;
             if (s.loopback_paired && s.loopback_pipe_send_idx >= 0)
             {
                 drop_send_pipe = s.loopback_pipe_send_idx;
@@ -1870,6 +2145,8 @@ bool SocketShutdown(u32 idx, u32 how)
     // socket pool locks never nest above g_tcb_lock.
     if (half_close != tcp::kInvalidTcbId)
         tcp::Close(half_close);
+    if (half_close6 != tcp::kInvalidTcbId)
+        tcp::Close(half_close6);
     NotifySocketPollWake();
     return true;
 }
@@ -1900,7 +2177,8 @@ void SocketGetPeer(u32 idx, Ipv4Address* out_ip, u16* out_port)
         *out_port = g_pool[idx].peer_port;
 }
 
-bool SocketUdpDispatch(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, const void* payload, u64 len)
+bool SocketUdpDispatch(u32 iface_index, Ipv4Address src_ip, Ipv4Address dst_ip, u16 src_port, u16 dst_port,
+                       const void* payload, u64 len)
 {
     (void)iface_index;
     if (payload == nullptr && len > 0)
@@ -1909,37 +2187,13 @@ bool SocketUdpDispatch(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 ds
     bool delivered = false;
     {
         sync::SpinLockGuard guard(g_sock_lock);
-        const u32 owner_idx = FindUdpBoundForIpv4Locked(dst_port, /*is_loopback=*/false);
+        const u32 owner_idx = FindUdpReceiverForIpv4Locked(dst_port, dst_ip, src_ip, src_port);
         if (owner_idx != kSocketPoolCap)
         {
             owned = true;
             Socket& s = g_pool[owner_idx];
-            if (s.closing || (s.shutdown_flags & 0x1) != 0 || s.udp_rx == nullptr)
-            {
-                ++g_stats.dgram_dropped;
-            }
-            else if (s.udp_count == kSocketUdpRxQueueCap)
-            {
-                ++g_stats.dgram_dropped;
-            }
-            else
-            {
-                SocketDgram& d = s.udp_rx[s.udp_head];
-                s.udp_head = (s.udp_head + 1) % kSocketUdpRxQueueCap;
-                ++s.udp_count;
-                d.src_ip = src_ip;
-                d.src_ip6 = Ipv6AddressFromV4Mapped(src_ip);
-                d.is_ipv6 = s.is_ipv6;
-                d.src_port = src_port;
-                d.src_unix_path_len = 0;
-                const u32 to_copy = (len < kSocketDgramPayloadCap) ? static_cast<u32>(len) : kSocketDgramPayloadCap;
-                d.len = to_copy;
-                const auto* p = static_cast<const u8*>(payload);
-                for (u32 i = 0; i < to_copy; ++i)
-                    d.payload[i] = p[i];
-                sched::WaitQueueWakeOne(&s.read_wq);
-                delivered = true;
-            }
+            delivered = PushIpDgramLocked(s, src_ip, Ipv6AddressFromV4Mapped(src_ip), s.is_ipv6, src_port,
+                                          static_cast<const u8*>(payload), len);
         }
     }
     if (delivered)
@@ -1993,7 +2247,7 @@ u32 SocketPollEvents(u32 idx)
             events |= kFdAccept;
         // Wire-TCP backlog probe — g_sock_lock is already released above, so
         // acquiring g_tcb_lock inside tcp::BacklogCount preserves lock order.
-        if (state.tcb != tcp::kInvalidTcbId && tcp::BacklogCount(state.tcb) > 0)
+        if (ListenerBacklogPending(state.tcb, state.tcb6))
             events |= kFdAccept;
         return events;
     }
@@ -2042,6 +2296,7 @@ bool SocketHasPendingAccept(u32 idx)
     (void)ReconcileRetiredStreamTcb(pin);
     bool loopback_ready = false;
     tcp::TcbId listener_tcb = tcp::kInvalidTcbId;
+    tcp::TcbId listener_tcb6 = tcp::kInvalidTcbId;
     {
         sync::SpinLockGuard guard(g_sock_lock);
         const Socket& s = *pin.socket;
@@ -2049,10 +2304,11 @@ bool SocketHasPendingAccept(u32 idx)
             return false;
         loopback_ready = (s.loopback_pending_accept_idx != -1);
         listener_tcb = s.tcb;
+        listener_tcb6 = s.tcb6;
     }
     if (loopback_ready)
         return true;
-    return listener_tcb != tcp::kInvalidTcbId && tcp::BacklogCount(listener_tcb) > 0;
+    return ListenerBacklogPending(listener_tcb, listener_tcb6);
 }
 
 bool SocketStreamReadReady(u32 idx)
@@ -2077,7 +2333,7 @@ bool SocketStreamReadReady(u32 idx)
     {
         if (state.loopback_pending_accept_idx != -1)
             return true;
-        return state.tcb != tcp::kInvalidTcbId && tcp::BacklogCount(state.tcb) > 0;
+        return ListenerBacklogPending(state.tcb, state.tcb6);
     }
     if ((state.shutdown_flags & 0x1) != 0)
         return true;
@@ -2374,6 +2630,10 @@ i64 SocketSendUnixDgram(u32 idx, const char* dst_path, u32 dst_path_len, const u
     SocketOperationPin pin(idx);
     if (!pin)
         return -9;
+    // A datagram is atomic: one larger than the receiver's slot is refused
+    // whole (-EMSGSIZE), never queued truncated with `len` reported (D-BS19).
+    if (len > kSocketDgramPayloadCap)
+        return -90;
 
     bool delivered = false;
     {
@@ -2779,6 +3039,16 @@ bool SocketConnectV6(u32 idx, const Ipv6Address& peer_ip6, u16 peer_port)
         return true;
     }
 
+    if (StreamSocketBusyLocked(s))
+    {
+        // Listening, connected or holding a TCB (EISCONN): see SocketConnect.
+        // GAP: the bool result cannot say EISCONN/EINVAL, so callers map the
+        // refusal to ENETDOWN/ECONNREFUSED — revisit when SocketConnectV6
+        // returns an errno.
+        sync::SpinLockRelease(g_sock_lock, flags);
+        return false;
+    }
+
     if (is_v4_mapped)
     {
         const Ipv4Address v4_peer = Ipv6AddressExtractV4Mapped(peer_ip6);
@@ -2831,8 +3101,9 @@ bool SocketConnectV6(u32 idx, const Ipv6Address& peer_ip6, u16 peer_port)
         }
 
         flags = sync::SpinLockAcquire(g_sock_lock);
-        if (!g_pool[idx].in_use || g_pool[idx].closing || !g_pool[listener_idx].in_use ||
-            g_pool[listener_idx].closing || g_pool[listener_idx].loopback_pending_accept_idx != -1)
+        if (!g_pool[idx].in_use || g_pool[idx].closing || StreamSocketBusyLocked(g_pool[idx]) ||
+            !g_pool[listener_idx].in_use || g_pool[listener_idx].closing ||
+            g_pool[listener_idx].loopback_pending_accept_idx != -1)
         {
             sync::SpinLockRelease(g_sock_lock, flags);
             ::duetos::ipc::PipeReleaseRead(static_cast<u32>(c2s_pipe));
@@ -2869,8 +3140,55 @@ bool SocketConnectV6(u32 idx, const Ipv6Address& peer_ip6, u16 peer_port)
         return true;
     }
 
+    // Native IPv6 SOCK_STREAM on the wire via tcp::ConnectV6 (D-BS13). It
+    // resolves the next hop (NDP, else the default router) and selects the
+    // RFC 6724 source; a port picked by bind() is the source port (D-BS14).
+    // GAP: a bind() to a specific IPv6 address does not pin the source
+    // address (tcp::ConnectV6 always selects one) — revisit when ConnectV6
+    // takes a local address.
+    const u32 bound_iface = s.iface_index;
+    const u16 bound_port = s.bound ? s.local_port : 0;
     sync::SpinLockRelease(g_sock_lock, flags);
-    return false;
+    if (Ipv6AddressIsZero(peer_ip6) || peer_ip6.octets[0] == 0xFFu || peer_port == 0)
+        return false;
+    const u32 iface_index = SelectIpv6Interface(bound_iface);
+    if (iface_index == kInvalidNetInterfaceIndex)
+        return false;
+    const tcp::TcbId tcb = tcp::ConnectV6(iface_index, peer_ip6, peer_port, bound_port);
+    if (tcb == tcp::kInvalidTcbId)
+        return false;
+    // Wait up to 10 s for the handshake to complete (same bound as IPv4).
+    const bool ok = tcp::WaitConnected(tcb, /*timeout_ticks=*/1000);
+    Ipv6Address le_ip6{};
+    u16 le_port = 0;
+    const bool have_local_endpoint = ok && tcp::GetLocalEndpointV6(tcb, &le_ip6, &le_port);
+    flags = sync::SpinLockAcquire(g_sock_lock);
+    // The handshake wait is long; the socket can be closed under us, or a
+    // concurrent connect / listen on it can commit first.
+    if (!ok || !s.in_use || s.closing || StreamSocketBusyLocked(s))
+    {
+        sync::SpinLockRelease(g_sock_lock, flags);
+        tcp::Abort(tcb);
+        tcp::Release(tcb);
+        return false;
+    }
+    s.tcb = tcb;
+    s.peer_ip = {};
+    s.peer_ip6 = peer_ip6;
+    s.peer_port = peer_port;
+    s.iface_index = iface_index;
+    s.connected = true;
+    if (have_local_endpoint)
+    {
+        s.local_ip = {};
+        s.local_ip6 = le_ip6;
+        s.local_port = le_port;
+        s.bound = true;
+    }
+    ++g_stats.connects;
+    sync::SpinLockRelease(g_sock_lock, flags);
+    NotifySocketPollWake();
+    return true;
 }
 
 i32 SocketAcceptNonblockingV6(u32 listener_idx, Ipv6Address* out_peer_ip6, u16* out_peer_port)
@@ -2952,65 +3270,39 @@ i64 SocketSendtoV6(u32 idx, const Ipv6Address& dst_ip6, u16 dst_port, const u8* 
     // IPv6 loopback short-circuit (`::1`).
     if (Ipv6AddressIsLoopback(dst))
     {
+        if (len > kSocketDgramPayloadCap)
+            return -90; // -EMSGSIZE (D-BS19): never queue a truncated datagram
         bool delivered = false;
         {
             sync::SpinLockGuard guard(g_sock_lock);
             ++g_stats.dgram_tx;
-            const u32 target_idx = FindUdpBoundForIpv6Locked(port, dst);
+            const Ipv6Address src6 = Ipv6AddressIsZero(state.local_ip6) ? Ipv6AddressLoopback() : state.local_ip6;
+            const u32 target_idx = FindUdpReceiverForIpv6Locked(port, dst, src6, state.local_port);
             if (target_idx != kSocketPoolCap)
-            {
-                Socket& target = g_pool[target_idx];
-                if (target.in_use && !target.closing && target.is_ipv6 && target.type == kSocketTypeDgram &&
-                    (target.shutdown_flags & 0x1) == 0 && target.udp_rx != nullptr)
-                {
-                    if (target.udp_count < kSocketUdpRxQueueCap)
-                    {
-                        SocketDgram& d = target.udp_rx[target.udp_head];
-                        target.udp_head = (target.udp_head + 1) % kSocketUdpRxQueueCap;
-                        ++target.udp_count;
-                        d.src_ip = {};
-                        d.src_ip6 = Ipv6AddressIsZero(state.local_ip6) ? Ipv6AddressLoopback() : state.local_ip6;
-                        d.is_ipv6 = true;
-                        d.src_port = state.local_port;
-                        d.src_unix_path_len = 0;
-                        const u32 to_copy = (len < kSocketDgramPayloadCap) ? len : kSocketDgramPayloadCap;
-                        d.len = to_copy;
-                        for (u32 i = 0; i < to_copy; ++i)
-                            d.payload[i] = data[i];
-                        sched::WaitQueueWakeOne(&target.read_wq);
-                        delivered = true;
-                    }
-                    else
-                    {
-                        ++g_stats.dgram_dropped;
-                    }
-                }
-            }
+                delivered = PushIpDgramLocked(g_pool[target_idx], Ipv4Address{}, src6, /*is_ipv6=*/true,
+                                              state.local_port, data, len);
         }
         if (delivered)
             NotifySocketPollWake();
         return static_cast<i64>(len);
     }
+    // GAP: no IPv6 fragment header on TX (a datagram must fit one Ethernet
+    // frame, 1452 payload bytes) — revisit with IPv6 fragmentation.
+    if (len > kEthFrameMaxBytes - 14u - kIpv6HeaderBytes - 8u)
+        return -90; // -EMSGSIZE
 
     // Real IPv6 wire UDP TX through a bound interface.
-    u32 iface_index = state.iface_index;
-    if (iface_index == kInvalidNetInterfaceIndex || !InterfaceIsBound(iface_index))
-    {
-        iface_index = kInvalidNetInterfaceIndex;
-        const u64 count = InterfaceCount();
-        for (u32 i = 0; i < count; ++i)
-        {
-            if (InterfaceIsBound(i))
-            {
-                iface_index = i;
-                break;
-            }
-        }
-        if (iface_index == kInvalidNetInterfaceIndex)
-            return -100; // -ENETDOWN
-    }
+    const u32 iface_index = SelectIpv6Interface(state.iface_index);
+    if (iface_index == kInvalidNetInterfaceIndex)
+        return -100; // -ENETDOWN
 
-    const Ipv6Address src6 = Ipv6AddressIsZero(state.local_ip6) ? Ipv6InterfaceLinkLocal(iface_index) : state.local_ip6;
+    // RFC 6724 source selection (a live SLAAC global address for a global
+    // destination, the link-local address for a link-local one) unless the
+    // socket is bound to a specific address (D-BS17).
+    const Ipv6Address src6 =
+        Ipv6AddressIsZero(state.local_ip6) ? Ipv6SelectSourceAddress(iface_index, dst) : state.local_ip6;
+    if (Ipv6AddressIsZero(src6))
+        return -99; // -EADDRNOTAVAIL
     MacAddress dst_mac{};
     if (dst.octets[0] == 0xFFu)
     {
@@ -3022,10 +3314,13 @@ i64 SocketSendtoV6(u32 idx, const Ipv6Address& dst_ip6, u16 dst_port, const u8* 
         dst_mac.octets[4] = dst.octets[14];
         dst_mac.octets[5] = dst.octets[15];
     }
-    else
+    else if (!ResolveIpv6UnicastNextHop(iface_index, dst, &dst_mac))
     {
-        for (u8& b : dst_mac.octets)
-            b = 0xFFu;
+        // A unicast frame never goes to ff:ff:ff:ff:ff:ff (RFC 2464 §7 maps
+        // only multicast); without a neighbour or router MAC the
+        // destination is unreachable for now.
+        KLOG_DEBUG_V("net/socket", "IPv6 UDP send: no neighbour/router MAC on iface", iface_index);
+        return -113; // -EHOSTUNREACH
     }
 
     if (!Ipv6SendUdp(iface_index, dst_mac, dst, port, src6, state.local_port, data, len))
@@ -3130,38 +3425,16 @@ bool SocketUdpDispatchV6(u32 iface_index, const Ipv6Address& src_ip6, const Ipv6
     bool delivered = false;
     {
         sync::SpinLockGuard guard(g_sock_lock);
-        // Match only a socket bound specifically to dst_ip6 or wildcard `::`.
-        const u32 owner_idx = FindUdpBoundForIpv6Locked(dst_port, dst_ip6);
+        // Match only a socket bound specifically to dst_ip6 or wildcard `::`
+        // and, when connected, only datagrams from its peer.
+        const u32 owner_idx = FindUdpReceiverForIpv6Locked(dst_port, dst_ip6, src_ip6, src_port);
         if (owner_idx != kSocketPoolCap)
         {
             owned = true;
-            Socket& s = g_pool[owner_idx];
-            if (s.closing || (s.shutdown_flags & 0x1) != 0 || s.udp_rx == nullptr)
-            {
-                ++g_stats.dgram_dropped;
-            }
-            else if (s.udp_count == kSocketUdpRxQueueCap)
-            {
-                ++g_stats.dgram_dropped;
-            }
-            else
-            {
-                SocketDgram& d = s.udp_rx[s.udp_head];
-                s.udp_head = (s.udp_head + 1) % kSocketUdpRxQueueCap;
-                ++s.udp_count;
-                d.src_ip = Ipv6AddressIsV4Mapped(src_ip6) ? Ipv6AddressExtractV4Mapped(src_ip6) : Ipv4Address{};
-                d.src_ip6 = src_ip6;
-                d.is_ipv6 = true;
-                d.src_port = src_port;
-                d.src_unix_path_len = 0;
-                const u32 to_copy = (len < kSocketDgramPayloadCap) ? static_cast<u32>(len) : kSocketDgramPayloadCap;
-                d.len = to_copy;
-                const auto* p = static_cast<const u8*>(payload);
-                for (u32 i = 0; i < to_copy; ++i)
-                    d.payload[i] = p[i];
-                sched::WaitQueueWakeOne(&s.read_wq);
-                delivered = true;
-            }
+            const Ipv4Address src_v4 =
+                Ipv6AddressIsV4Mapped(src_ip6) ? Ipv6AddressExtractV4Mapped(src_ip6) : Ipv4Address{};
+            delivered = PushIpDgramLocked(g_pool[owner_idx], src_v4, src_ip6, /*is_ipv6=*/true, src_port,
+                                          static_cast<const u8*>(payload), len);
         }
     }
     if (delivered)

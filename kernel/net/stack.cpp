@@ -862,6 +862,8 @@ bool NetResolveIpv4Destination(NetInterfaceBinding binding, Ipv4Address target, 
 // namespace above or they'd name different functions than the
 // ones at duetos::net scope.
 void NetUdpDispatch(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, const void* payload, u64 len);
+void NetUdpDispatchTo(u32 iface_index, Ipv4Address src_ip, Ipv4Address dst_ip, u16 src_port, u16 dst_port,
+                      const void* payload, u64 len);
 void DhcpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, const void* payload, u64 len);
 // TCP RX dispatch lives in net/tcp.cpp now; the v0 single-slot
 // state machine that used to be here is gone. Keep the forward
@@ -1903,7 +1905,7 @@ bool Ipv4HandleIncoming(u32 iface_index, const void* frame, u64 len)
             Ipv4StatIncrement(&Ipv4Stats::rx_bad_checksum);
             break;
         }
-        NetUdpDispatch(iface_index, src_ip_hdr, src_port, dst_port, udp + 8, udp_len - 8);
+        NetUdpDispatchTo(iface_index, src_ip_hdr, dst_ip_hdr, src_port, dst_port, udp + 8, udp_len - 8);
         // Honor stack.h's DHCP contract: if THIS frame was a DHCP ACK whose
         // random XID just passed validation and bound the interface IP inside
         // DhcpOnUdp, seed the on-link server's MAC into ARP (one-shot atomic
@@ -2166,7 +2168,22 @@ bool NetUdpPortBoundByKernel(u16 local_port)
     return bound;
 }
 
+// Entry point for a datagram already known to be addressed to this host
+// (hosted tests inject DHCP/DNS replies here): the destination is the
+// interface's own address.
 void NetUdpDispatch(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, const void* payload, u64 len)
+{
+    Ipv4Address dst_ip{};
+    {
+        const InterfaceOperationGuard guard(iface_index);
+        if (guard)
+            dst_ip = guard.operation().ip;
+    }
+    NetUdpDispatchTo(iface_index, src_ip, dst_ip, src_port, dst_port, payload, len);
+}
+
+void NetUdpDispatchTo(u32 iface_index, Ipv4Address src_ip, Ipv4Address dst_ip, u16 src_port, u16 dst_port,
+                      const void* payload, u64 len)
 {
     UdpStatIncrement(g_udp_stats.rx_packets);
     // Drop frames whose iface_index is outside our interface table —
@@ -2187,10 +2204,48 @@ void NetUdpDispatch(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_p
         UdpStatIncrement(g_udp_stats.rx_no_port);
         return;
     }
+    // RFC 1122 3.2.1.3 / 3.3.6 (D-BS15): a host accepts a datagram only when
+    // it is addressed to it -- the interface's unicast address, limited
+    // broadcast, the interface subnet's directed broadcast, or a multicast
+    // group. Until the interface has an address (DHCP in progress) every
+    // destination is accepted: RFC 2131 4.1 lets a server unicast the
+    // OFFER/ACK to the yiaddr we do not own yet. A datagram for some other
+    // host (a promiscuous/flooded frame carrying our MAC) has no local port.
+    {
+        const InterfaceOperationGuard guard(iface_index);
+        if (!guard)
+        {
+            UdpStatIncrement(g_udp_stats.rx_no_port);
+            return;
+        }
+        const InterfaceOperation& op = guard.operation();
+        const bool unconfigured = IsZeroIp(op.ip);
+        const bool limited_broadcast =
+            dst_ip.octets[0] == 255 && dst_ip.octets[1] == 255 && dst_ip.octets[2] == 255 && dst_ip.octets[3] == 255;
+        const bool multicast = (dst_ip.octets[0] & 0xF0u) == 0xE0u;
+        bool directed_broadcast = false;
+        if (!unconfigured && op.prefix_length > 0 && op.prefix_length < 31)
+        {
+            const u32 ip_word = (u32(op.ip.octets[0]) << 24) | (u32(op.ip.octets[1]) << 16) |
+                                (u32(op.ip.octets[2]) << 8) | u32(op.ip.octets[3]);
+            const u32 dst_word = (u32(dst_ip.octets[0]) << 24) | (u32(dst_ip.octets[1]) << 16) |
+                                 (u32(dst_ip.octets[2]) << 8) | u32(dst_ip.octets[3]);
+            const u32 host_mask = 0xFFFFFFFFu >> op.prefix_length;
+            directed_broadcast =
+                (dst_word & ~host_mask) == (ip_word & ~host_mask) && (dst_word & host_mask) == host_mask;
+        }
+        if (!unconfigured && !IpEq(dst_ip, op.ip) && !limited_broadcast && !multicast && !directed_broadcast)
+        {
+            KLOG_DEBUG_V("net/udp", "dropped datagram for a foreign destination (dst port)", dst_port);
+            UdpStatIncrement(g_udp_stats.rx_no_port);
+            return;
+        }
+    }
     // Kernel UDP services (DHCP/DNS/NTP) cannot be hijacked or blackholed by a
     // userland socket binding the same port; only hand off to the socket pool
     // when the destination port is not owned by a kernel UDP binding.
-    if (!NetUdpPortBoundByKernel(dst_port) && SocketUdpDispatch(iface_index, src_ip, src_port, dst_port, payload, len))
+    if (!NetUdpPortBoundByKernel(dst_port) &&
+        SocketUdpDispatch(iface_index, src_ip, dst_ip, src_port, dst_port, payload, len))
         return;
     UdpDispatchSnapshot snapshot{};
     if (!UdpBindingAcquire(dst_port, snapshot))

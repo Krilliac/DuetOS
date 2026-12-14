@@ -365,10 +365,44 @@ throughput display.
   NS/NA Neighbor Cache wired into `Ipv6HandleIncoming`, wire IPv6 TCP/UDP
   pseudo-header demux, `[net-ipv6-wire-selftest] PASS`) and HTTP/1.1 chunked
   trailer + redirect/NUL hardening (`kernel/net/http.{h,cpp}`,
-  `shell_network.cpp`, `tests/host/test_net_ipv6_http_wave22.cpp`). SLAAC
-  (RS/RA/PIO), full IPv6 wire TCP TCB state, HTTP/1.1 persistent keep-alive
-  pooling / RFC 7234 response caching, MLD multicast, and IPv6 fragment
-  reassembly remain deferred.
+  `shell_network.cpp`, `tests/host/test_net_ipv6_http_wave22.cpp`). Wave 23 added
+  SLAAC (RS/RA/PIO), native IPv6 TCP TCBs and the HTTP/1.1 keep-alive pool /
+  RFC 7234 cache; the socket layer drives IPv6 wire TCP since w3u-d2 (next
+  bullet). MLD multicast and IPv6 fragment reassembly remain deferred.
+- **Socket addressing and TCB ownership rules (w3u-d2, triage D-BS13..BS20).**
+  UDP: `NetUdpDispatchTo` (stack.cpp) accepts a datagram only when it is
+  addressed to the interface's unicast address, limited broadcast, the
+  subnet's directed broadcast or multicast (anything while the interface has
+  no address, for DHCP). A socket bound to a specific address takes only
+  datagrams sent to that address, and a connected UDP socket takes only
+  datagrams from its peer, on every path (wire IPv4/IPv6, loopback,
+  IPv4-mapped). Local datagram sends (AF_UNIX, 127/8, ::1) larger than
+  `kSocketDgramPayloadCap` (1500) fail with -EMSGSIZE and queue nothing. Wire
+  sends larger than one frame (1472 bytes IPv4, 1452 IPv6) also get
+  -EMSGSIZE, since there is no fragmentation (GAP). IPv6 wire UDP uses an
+  RFC 6724 source address and the NDP neighbour's MAC, or the RA default
+  router's MAC for off-link destinations; with neither it returns
+  -EHOSTUNREACH (GAP: a cache miss sends no Neighbor Solicitation).
+  TCP: a port picked by bind() is the connection's source port. A pure IPv6
+  listener (IPV6_V6ONLY or a native address) holds a `tcp::ListenV6` TCB; a
+  dual-stack `[::]` listener holds an IPv4 TCB plus `Socket::tcb6`, both
+  released on close and closed by `shutdown(SHUT_WR)`. When either half of a
+  dual-stack listener retires with its interface, the whole listener stops
+  listening and the surviving half is released. With an interface up,
+  `listen()` fails (EINVAL) when either wire TCB is refused instead of
+  returning a loopback-only listener. A stream socket that listens, is
+  connected or holds a TCB refuses a further `connect()` / `listen()`, so no
+  TCB is ever overwritten and leaked; `listen()` reports EINVAL as POSIX
+  does, but the bool `SocketConnect{,V6}` result makes `connect()` report
+  ENETDOWN / ECONNREFUSED instead of EISCONN (GAP). `SocketConnectV6` runs
+  `tcp::ConnectV6` for non-loopback peers (GAP: the bound IPv6 address does
+  not pin the source; IPv6 uses the first bound NIC because there is no IPv6
+  route table). Blocking `accept()` on a dual-stack listener with both
+  halves live parks on the IPv4 queue, so an IPv6 child is picked up by the
+  5-tick poll (GAP). DRSH writes are non-blocking, so a zero-window peer is
+  cut off after `kWriteStallMaxTicks`. Tests:
+  `tests/host/test_net_socket_w3u_d2.cpp`,
+  `tests/host/test_security_pentest_hardening.cpp`.
 - **`WSAEventSelect` / `WSAEnumNetworkEvents` /
   `WSAWaitForMultipleEvents` shipped** with a real producer
   side — `kSockOpPollEvents` (op 14 on `SYS_SOCKET_OP = 153`)

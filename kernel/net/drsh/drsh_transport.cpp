@@ -9,8 +9,12 @@
  *
  * Wraps a kernel TCP socket (post-accept) in the DrshTransport vtable
  * the protocol layer talks to. ReadExact / WriteAll drive SocketRecv-
- * Stream / SocketSendStream in a loop until the requested byte count
- * is delivered or the socket reports EOF / error.
+ * Stream / SocketSendStreamNonblocking in a loop until the requested
+ * byte count is delivered or the socket reports EOF / error. Writes are
+ * non-blocking so a peer that never opens its window costs at most
+ * kWriteStallMaxTicks and a stop request is seen every tick (D-BS20):
+ * the blocking SocketSendStream would park inside the call with no
+ * deadline.
  *
  * Why this lives in its own TU: keeps the framer + auth + channel
  * code free of socket-layer knowledge. When the kernel grows a
@@ -133,7 +137,7 @@ bool SocketWriteAll(void* opaque, const u8* buf, u32 len)
             ctx->closed = true;
             return false;
         }
-        const i64 w = duetos::net::SocketSendStream(ctx->socket_idx, buf + sent, len - sent);
+        const i64 w = duetos::net::SocketSendStreamNonblocking(ctx->socket_idx, buf + sent, len - sent);
         if (w == 0)
         {
             if (++stall_ticks > kWriteStallMaxTicks)
