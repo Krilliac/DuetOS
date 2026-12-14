@@ -41,11 +41,15 @@
  * and the data descriptor's `kVirtqDescWrite` flag (set on read,
  * cleared on write — read is "device writes our buffer", write is
  * "device reads our buffer"). Devices that advertise
- * `VIRTIO_BLK_F_RO` keep the read-only path: `BlockOps.write` is
- * still wired but VirtioBlkBlockRequest fails fast on the RO
- * check. Capacity comes from `device_cfg + 0` (8-byte u64);
- * sector size is 512 unless `VIRTIO_BLK_F_BLK_SIZE` is offered
- * (read from `device_cfg + 20` in that case).
+ * `VIRTIO_BLK_F_RO` register `kBlkOpsRO` (no write op), so the
+ * block layer reports them read-only; VirtioBlkBlockRequest still
+ * refuses a write as a second line. Capacity comes from
+ * `device_cfg + 0` (8-byte u64, always 512-byte sectors); the
+ * registered block size is 512 unless `VIRTIO_BLK_F_BLK_SIZE` is
+ * offered (read from `device_cfg + 20`), and LBAs, counts and
+ * capacity are converted to 512-byte protocol sectors at the
+ * boundary (VirtioBlkLbaToSector and siblings). Detach unregisters
+ * the block handle, so a re-probe always gets a fresh one.
  *
  * Completion + concurrency model:
  *
@@ -311,6 +315,56 @@ constexpr bool VirtioBlkMayReprogramQueue(u32 slots_in_use)
     return slots_in_use == 0u;
 }
 
+// Protocol units (virtio 1.2 §5.2.4 / §5.2.6): `capacity`, the request
+// header's `sector` and a discard range's `sector` / `num_sectors` always
+// count 512-byte sectors, whatever VIRTIO_BLK_F_BLK_SIZE reports. blk_size
+// only picks the logical block size the driver registers with the block
+// layer, so every LBA, block count and capacity crosses that boundary
+// through these helpers. `sector_size` is the registered block size: a
+// power of two in 512..4096 (VirtioBlkProbe accepts nothing else).
+inline constexpr u32 kBlkProtocolSectorBytes = 512u;
+
+constexpr u32 VirtioBlkSectorsPerBlock(u32 sector_size)
+{
+    return (sector_size > kBlkProtocolSectorBytes) ? sector_size / kBlkProtocolSectorBytes : 1u;
+}
+
+// Block-layer LBA -> protocol sector. False when the product does not fit.
+constexpr bool VirtioBlkLbaToSector(u64 lba, u32 sector_size, u64* out_sector)
+{
+    const u64 per_block = VirtioBlkSectorsPerBlock(sector_size);
+    if (out_sector == nullptr || lba > ~u64{0} / per_block)
+        return false;
+    *out_sector = lba * per_block;
+    return true;
+}
+
+// Protocol capacity -> whole logical blocks. A trailing partial block is not
+// addressable, so it is dropped.
+constexpr u64 VirtioBlkCapacityToBlocks(u64 capacity_sectors, u32 sector_size)
+{
+    return capacity_sectors / VirtioBlkSectorsPerBlock(sector_size);
+}
+
+// Discard length in blocks -> the range's u32 num_sectors. False when it
+// does not fit (the caller fails the discard rather than truncate it).
+constexpr bool VirtioBlkDiscardSectors(u32 block_count, u32 sector_size, u32* out_sectors)
+{
+    const u64 sectors = static_cast<u64>(block_count) * VirtioBlkSectorsPerBlock(sector_size);
+    if (out_sectors == nullptr || sectors > 0xFFFFFFFFull)
+        return false;
+    *out_sectors = static_cast<u32>(sectors);
+    return true;
+}
+
+// A device that offers VIRTIO_BLK_F_RO is registered without a write op, so
+// BlockDeviceIsWritable reports it read-only and filesystems mount it RO
+// instead of discovering it on their first failed write.
+constexpr bool VirtioBlkRegisterWriteOp(bool read_only)
+{
+    return !read_only;
+}
+
 #ifndef DUETOS_VIRTIO_BLK_PURE_ONLY
 
 // VIRTIO_BLK_F_* — driver opts into a small set. SEG_MAX +
@@ -343,7 +397,7 @@ constexpr u8 kBlkStatusOk = 0;
 // per-command overhead matters.
 struct BlkDiscardRange
 {
-    u64 sector; // starting LBA in 512-byte units
+    u64 sector; // first 512-byte protocol sector (VirtioBlkLbaToSector)
     u32 num_sectors;
     u32 flags; // bit 0 = unmap, bit 1 = write-zeroes (we leave both clear)
 };
@@ -524,15 +578,17 @@ void VirtioBlkConfigIrqHandler()
     if (handle == duetos::drivers::storage::kBlockHandleInvalid)
         return;
     u64 reread = 0;
-    if (!VirtioReadDeviceCfg64(&g_blk.layout, /*offset=*/0u, &reread))
+    if (!VirtioReadDeviceCfg64(&g_blk.layout, /*offset=*/0u, &reread) || reread == ~u64{0})
         return;
+    // `capacity` counts 512-byte sectors; the block layer counts blocks.
+    const u64 blocks = VirtioBlkCapacityToBlocks(reread, g_blk.sector_size);
     const u64 registered = __atomic_load_n(&g_blk.sector_count, __ATOMIC_ACQUIRE);
-    const auto change = virtio_irq_contract::EvaluateCapacityChange(registered, reread);
+    const auto change = virtio_irq_contract::EvaluateCapacityChange(registered, blocks);
     if (change != virtio_irq_contract::CapacityChange::Grew && change != virtio_irq_contract::CapacityChange::Shrank)
         return;
-    if (duetos::drivers::storage::BlockDeviceUpdateCapacity(handle, reread))
+    if (duetos::drivers::storage::BlockDeviceUpdateCapacity(handle, blocks))
     {
-        __atomic_store_n(&g_blk.sector_count, reread, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_blk.sector_count, blocks, __ATOMIC_RELEASE);
         __atomic_fetch_add(&g_blk.capacity_updates, 1u, __ATOMIC_RELAXED);
     }
 }
@@ -607,11 +663,12 @@ bool ParkKeepingDmaDomain(const VirtioPciLayout& layout)
 // buffer back: clear PCI bus mastering, reset the function
 // (ParkKeepingDmaDomain), mark the device down, and wake every waiter.
 // The first caller does the work. A later caller that is about to release
-// a request buffer passes `wait_for_quiesced` and blocks until `quiesced`
-// is published, because returning earlier would hand back a buffer the
-// device can still reach; that wait makes it task context only. Detach
-// passes false: it releases no request buffer, and it skips the queue
-// teardown while any slot is still in use. Idempotent.
+// a request buffer, or (detach) to read the `reset_unconfirmed` latch and
+// free vectors, rings and pages on it, passes `wait_for_quiesced` and blocks
+// until `quiesced` is published: returning earlier would hand back a buffer
+// the device can still reach, or read the latch before the first caller's
+// park has set it. That wait makes it task context only. The first caller
+// never takes reinit_busy, so detach can wait while holding it. Idempotent.
 void QuiesceDevice(DeviceState* dev, bool wait_for_quiesced)
 {
     if (!__atomic_exchange_n(&dev->quiesce_started, true, __ATOMIC_ACQ_REL))
@@ -738,6 +795,7 @@ bool WaitForSlot(DeviceState* dev, u32 slot, u32 hdr_type)
 // One request, fully described. The middle descriptor is the data
 // buffer for read/write, the range payload for discard, or absent
 // (mid_len == 0) for flush.
+// Every sector field is already in 512-byte protocol units.
 struct BlkSubmit
 {
     u32 hdr_type;
@@ -746,8 +804,8 @@ struct BlkSubmit
     u32 mid_len;
     bool mid_device_writes; // kVirtqDescWrite on the middle descriptor
     bool is_discard;        // payload synthesised into the slot region
-    u64 discard_lba;
-    u32 discard_count;
+    u64 discard_sector;
+    u32 discard_sectors;
 };
 
 // Claim a slot, build its descriptor chain, publish, wait, and
@@ -789,8 +847,8 @@ i32 VirtioBlkSubmitAndWait(DeviceState* dev, const BlkSubmit& sub)
     if (sub.is_discard)
     {
         auto* range = reinterpret_cast<BlkDiscardRange*>(base + kBlkSlotDiscardOff);
-        range->sector = sub.discard_lba;
-        range->num_sectors = sub.discard_count;
+        range->sector = sub.discard_sector;
+        range->num_sectors = sub.discard_sectors;
         range->flags = 0;
         mid_phys = base_phys + kBlkSlotDiscardOff;
         mid_len = sizeof(BlkDiscardRange);
@@ -856,6 +914,12 @@ i32 VirtioBlkSubmitAndWait(DeviceState* dev, const BlkSubmit& sub)
         // The data descriptor still names the caller's buffer. Stop the
         // device before returning it, so a late completion cannot DMA
         // into memory the caller reuses or frees.
+        // GAP: when that stop is unconfirmed (the sticky latch is set) the
+        // caller's buffer is still handed back, since the driver cannot own
+        // it past the return; behind an isolating IOMMU the device reaches
+        // only memory mapped in its domain. Re-init and detach then keep the
+        // rings, scratch page and vectors - revisit with a per-request bounce
+        // the driver can retain.
         QuiesceDevice(dev, /*wait_for_quiesced=*/true);
     }
 
@@ -1003,7 +1067,12 @@ bool VirtioBlkTryReinit(DeviceState* dev)
             // restart the cool-down. The policy gives up at max attempts.
             // An unconfirmed park is final here as in QuiesceDevice: the
             // queue may have been reprogrammed at these ring pages.
-            if (layout.present && !ParkKeepingDmaDomain(layout))
+            // A re-probe whose own reset was never acknowledged comes back
+            // not present with the stuck status (VirtioPciProbe parked it).
+            // A function that reads all-ones (gone) counts as unconfirmed
+            // too, so even one transient all-ones read ends re-init for good.
+            if ((layout.present && !ParkKeepingDmaDomain(layout)) ||
+                (!layout.present && layout.device_status_after_reset != 0u))
                 __atomic_store_n(&dev->reset_unconfirmed, true, __ATOMIC_RELEASE);
             __atomic_store_n(&dev->quiesce_tick, duetos::arch::TimerTicks(), __ATOMIC_RELEASE);
             KLOG_WARN_V("drivers/virtio/blk", "re-init failed; device stays down, attempt",
@@ -1049,7 +1118,8 @@ i32 VirtioBlkBlockRequest(DeviceState* dev, u64 lba, u32 count, void* buf, bool 
 
     BlkSubmit sub = {};
     sub.hdr_type = is_write ? kBlkTypeOut : kBlkTypeIn;
-    sub.sector = lba;
+    if (!VirtioBlkLbaToSector(lba, dev->sector_size, &sub.sector))
+        return -1;
     sub.mid_phys = data_phys;
     sub.mid_len = static_cast<u32>(byte_len);
     // Direction depends on op: device-write for reads (the device
@@ -1120,8 +1190,9 @@ i32 VirtioBlkBlockDiscard(void* cookie, u64 lba, u32 count)
     sub.hdr_type = kBlkTypeDiscard;
     sub.sector = 0; // ignored for discard — range is in the payload
     sub.is_discard = true;
-    sub.discard_lba = lba;
-    sub.discard_count = count;
+    if (!VirtioBlkLbaToSector(lba, dev->sector_size, &sub.discard_sector) ||
+        !VirtioBlkDiscardSectors(count, dev->sector_size, &sub.discard_sectors))
+        return -1;
     return VirtioBlkSubmitAndWait(dev, sub);
 }
 
@@ -1131,6 +1202,39 @@ constinit const duetos::drivers::storage::BlockOps kBlkOps = {
     /*.flush = */ &VirtioBlkBlockFlush,
     /*.discard = */ &VirtioBlkBlockDiscard,
 };
+
+// VIRTIO_BLK_F_RO: no write op, so BlockDeviceIsWritable reports the disk
+// read-only (VirtioBlkRegisterWriteOp). Discard stays wired and refuses on
+// read_only (a dropped discard would read as success).
+constinit const duetos::drivers::storage::BlockOps kBlkOpsRO = {
+    /*.read = */ &VirtioBlkBlockRead,
+    /*.write = */ nullptr,
+    /*.flush = */ &VirtioBlkBlockFlush,
+    /*.discard = */ &VirtioBlkBlockDiscard,
+};
+
+// A probe that fails after VirtioQueueSetup: stop the function first (BME off
+// plus reset; the DMA identity is kept so the frees below can unmap from it),
+// then return the MSI-X vectors and free the ring and scratch pages. If the
+// stop is not confirmed the device may still own a ring, so every page and
+// vector stays allocated (bounded leak, one WARN). VirtioInit parks the
+// function again and releases the DMA identity. Returns true when freed.
+bool UnwindFailedProbe(const VirtioPciLayout& layout, u8 irq_vector, u8 config_vector, mm::PhysAddr hdr_phys)
+{
+    if (!ParkKeepingDmaDomain(layout))
+    {
+        KLOG_WARN("drivers/virtio/blk", "failed probe: device stop unconfirmed; rings and vectors kept allocated");
+        return false;
+    }
+    if (irq_vector != 0u)
+        duetos::arch::IrqFreeVector(irq_vector);
+    if (config_vector != 0u)
+        duetos::arch::IrqFreeVector(config_vector);
+    VirtioQueueTeardown(&g_blk.q);
+    if (hdr_phys != mm::kNullFrame)
+        VirtioDmaFreePage(&layout, hdr_phys);
+    return true;
+}
 
 } // namespace
 
@@ -1147,25 +1251,62 @@ bool VirtioBlkDetach(pci::DeviceAddress addr)
     // this function is about to free.
     while (__atomic_exchange_n(&g_blk.reinit_busy, 1u, __ATOMIC_ACQ_REL) != 0u)
         (void)duetos::sched::WaitQueueBlockTimeout(&g_blk.cq_wait, kBlkWaitChunkTicks);
-    QuiesceDevice(&g_blk, /*wait_for_quiesced=*/false);
+    // Wait for a quiesce already in flight (a failing request won the
+    // election and is still parking): the latch below is final only once
+    // `quiesced` is published.
+    QuiesceDevice(&g_blk, /*wait_for_quiesced=*/true);
     __atomic_store_n(&g_blk.attached, false, __ATOMIC_RELEASE);
-    // QuiesceDevice parked the function, so neither MSI-X entry can fire:
-    // return both vectors to the pool (IrqFreeVector clears the handlers).
-    if (g_blk.irq_vector != 0u)
+    // A park that was never confirmed (BME did not read back clear, or the
+    // reset was not acknowledged: here, in an earlier failed request's
+    // quiesce, or in a failed re-init) leaves a device that may still own a
+    // descriptor and signal either MSI-X entry. Nothing it can reach may be
+    // recycled: both vectors, the rings and the slot scratch page stay
+    // allocated (bounded leak), and only the DMA identity goes, fail-closed.
+    const bool park_unconfirmed = __atomic_load_n(&g_blk.reset_unconfirmed, __ATOMIC_ACQUIRE);
+    // Retire the block handle (and every partition view on it) so an old
+    // handle can never reach a re-probed disk with stale geometry; the next
+    // successful probe registers a fresh one. Before the DMA identity goes away below:
+    // unregistering releases the block layer's bounce buffer for this
+    // device, which is mapped in that domain. That release is safe even
+    // under an unconfirmed park: the persistent bounce exists only for an
+    // isolated domain (block.cpp AcquireBounce uses per-call heap memory
+    // otherwise), and FreeDmaCoherent unmaps it from the domain, waiting for
+    // the IOTLB flush, before the frames are recycled (leaked if that fails).
+    const u32 old_handle =
+        __atomic_exchange_n(&g_blk.block_handle, duetos::drivers::storage::kBlockHandleInvalid, __ATOMIC_ACQ_REL);
+    if (old_handle != duetos::drivers::storage::kBlockHandleInvalid)
+        (void)duetos::drivers::storage::BlockDeviceUnregister(old_handle);
+    if (park_unconfirmed)
     {
-        duetos::arch::IrqFreeVector(g_blk.irq_vector);
+        // Quarantine both vectors: the fields are cleared so no later path
+        // frees them, but the IDT handlers stay bound. A stray completion
+        // only drains g_blk.q (kept allocated) and a stray config change is
+        // ignored while `up` is false.
+        KLOG_WARN_2V("drivers/virtio/blk", "detach: device stop unconfirmed; rings, scratch and MSI-X vectors kept",
+                     "irq", static_cast<u64>(g_blk.irq_vector), "config", static_cast<u64>(g_blk.config_vector));
         g_blk.irq_vector = 0u;
-    }
-    if (g_blk.config_vector != 0u)
-    {
-        duetos::arch::IrqFreeVector(g_blk.config_vector);
         g_blk.config_vector = 0u;
+    }
+    else
+    {
+        // The park was confirmed, so neither MSI-X entry can fire: return
+        // both vectors to the pool (IrqFreeVector clears the handlers).
+        if (g_blk.irq_vector != 0u)
+        {
+            duetos::arch::IrqFreeVector(g_blk.irq_vector);
+            g_blk.irq_vector = 0u;
+        }
+        if (g_blk.config_vector != 0u)
+        {
+            duetos::arch::IrqFreeVector(g_blk.config_vector);
+            g_blk.config_vector = 0u;
+        }
     }
     duetos::sched::WaitQueueWakeAll(&g_blk.cq_wait);
     duetos::sched::WaitQueueWakeAll(&g_blk.slot_free_wait);
 
-    // Tear down virtqueue & scratch page when no waiters still hold active
-    // request slots; if an I/O waiter is still unwinding, retain DMA safely.
+    // Tear down virtqueue & scratch page only for a confirmed park and when
+    // no waiter still holds a request slot; otherwise retain DMA safely.
     bool any_in_use = false;
     {
         auto flags = sync::SpinLockAcquire(g_blk.vq_lock);
@@ -1179,10 +1320,14 @@ bool VirtioBlkDetach(pci::DeviceAddress addr)
         }
         sync::SpinLockRelease(g_blk.vq_lock, flags);
     }
+    // GAP: a retained g_blk.q stays `up`, so VirtioQueueSetup refuses every
+    // later virtio-blk probe and the disk cannot re-attach for the rest of the
+    // boot (fail-safe) — revisit with a quarantine list for retained rings.
+    const bool retain_dma = any_in_use || park_unconfirmed;
     // The frees run outside vq_lock: each one unmaps from the DMA domain and
     // waits for the IOTLB flush (process context only, dma.h). Nothing can
     // claim a slot meanwhile: `up` is false and this task holds reinit_busy.
-    if (!any_in_use)
+    if (!retain_dma)
     {
         VirtioQueueTeardown(&g_blk.q);
         VirtioDmaFreePage(&g_blk.layout, g_blk.hdr_phys);
@@ -1190,14 +1335,15 @@ bool VirtioBlkDetach(pci::DeviceAddress addr)
         g_blk.hdr_virt = nullptr;
     }
     // Release the DMA identity (QuiesceDevice kept it). The domain is
-    // destroyed fail-closed, so pages retained for an unwinding waiter are
-    // unreachable from here on.
+    // destroyed fail-closed, so pages retained for an unwinding waiter or a
+    // device whose stop was never confirmed are unreachable from here on
+    // behind an isolating IOMMU (and never recycled without one).
     if (g_blk.layout.dma_device != nullptr)
     {
         mm::DmaDeviceDetach(g_blk.layout.dma_device);
         __atomic_store_n(&g_blk.layout.dma_device, static_cast<mm::DmaDevice*>(nullptr), __ATOMIC_RELEASE);
     }
-    if (!any_in_use)
+    if (!retain_dma)
     {
         auto flags = sync::SpinLockAcquire(g_blk.vq_lock);
         g_blk.layout = {};
@@ -1232,29 +1378,33 @@ bool VirtioBlkProbe(const VirtioPciLayout& L)
         return false;
     }
 
-    // virtio_blk_config layout (virtio 1.0 §5.2.4):
-    //   u64 capacity (sectors of 512B, or of blk_size if F_BLK_SIZE)
+    // virtio_blk_config layout (virtio 1.2 §5.2.4):
+    //   u64 capacity: ALWAYS in 512-byte sectors, whatever blk_size says
     //   u32 size_max, seg_max, ...
-    //   u32 blk_size at offset 20 (when F_BLK_SIZE negotiated)
-    u64 capacity = 0;
-    u32 sector_size = 512;
-    if (layout.device_cfg != nullptr)
+    //   u32 blk_size at offset 20 (when F_BLK_SIZE negotiated): the logical
+    //       block size this driver registers; the protocol stays in 512-byte
+    //       sectors (VirtioBlkLbaToSector / VirtioBlkCapacityToBlocks)
+    // Each field is read only when the config window covers it.
+    u64 capacity_sectors = 0;
+    u32 sector_size = kBlkProtocolSectorBytes;
+    if (layout.device_cfg != nullptr && VirtioDeviceCfgCovers(layout.device_cfg_length, 0u, 8u))
     {
         // Capacity is 8 bytes at offset 0; do two 32-bit reads to
         // match the 4-byte alignment guarantee.
         const u32 lo = *reinterpret_cast<volatile u32*>(layout.device_cfg + 0);
         const u32 hi = *reinterpret_cast<volatile u32*>(layout.device_cfg + 4);
-        capacity = (static_cast<u64>(hi) << 32) | lo;
-        if ((want & kBlkFeatureBlkSize) != 0)
+        capacity_sectors = (static_cast<u64>(hi) << 32) | lo;
+        if ((want & kBlkFeatureBlkSize) != 0 && VirtioDeviceCfgCovers(layout.device_cfg_length, 20u, 4u))
         {
             const u32 bs = *reinterpret_cast<volatile u32*>(layout.device_cfg + 20);
             if (bs >= 512 && bs <= 4096 && (bs & (bs - 1)) == 0)
                 sector_size = bs;
         }
     }
-    if (capacity == 0)
+    const u64 capacity = VirtioBlkCapacityToBlocks(capacity_sectors, sector_size);
+    if (capacity == 0 || capacity_sectors == ~u64{0})
     {
-        KLOG_WARN("drivers/virtio/blk", "device reports zero capacity; skipping registration");
+        KLOG_WARN("drivers/virtio/blk", "device reports no usable capacity; skipping registration");
         return false;
     }
 
@@ -1274,6 +1424,7 @@ bool VirtioBlkProbe(const VirtioPciLayout& L)
     {
         KLOG_WARN_V("drivers/virtio/blk", "queue too small for one request chain; size",
                     static_cast<u64>(g_blk.q.queue_size));
+        (void)UnwindFailedProbe(layout, /*irq_vector=*/0u, /*config_vector=*/0u, mm::kNullFrame);
         return false;
     }
 
@@ -1317,6 +1468,7 @@ bool VirtioBlkProbe(const VirtioPciLayout& L)
     if (!VirtioDmaAllocPage(&layout, &hdr_phys, &hdr_virt))
     {
         KLOG_WARN("drivers/virtio/blk", "header page alloc failed");
+        (void)UnwindFailedProbe(layout, irq_vector, config_vector, mm::kNullFrame);
         return false;
     }
     g_blk.hdr_phys = hdr_phys;
@@ -1345,7 +1497,7 @@ bool VirtioBlkProbe(const VirtioPciLayout& L)
 
     duetos::drivers::storage::BlockDesc desc{};
     desc.name = "vblk0";
-    desc.ops = &kBlkOps;
+    desc.ops = VirtioBlkRegisterWriteOp(g_blk.read_only) ? &kBlkOps : &kBlkOpsRO;
     desc.cookie = &g_blk;
     desc.sector_size = sector_size;
     desc.sector_count = capacity;
@@ -1357,6 +1509,16 @@ bool VirtioBlkProbe(const VirtioPciLayout& L)
         KLOG_WARN("drivers/virtio/blk", "BlockDeviceRegister failed");
         __atomic_store_n(&g_blk.up, false, __ATOMIC_RELEASE);
         __atomic_store_n(&g_blk.attached, false, __ATOMIC_RELEASE);
+        // No handle was published, so no request can own a slot: unwind now.
+        if (UnwindFailedProbe(layout, irq_vector, config_vector, hdr_phys))
+        {
+            g_blk.irq_vector = 0u;
+            g_blk.config_vector = 0u;
+            g_blk.hdr_phys = mm::kNullFrame;
+            g_blk.hdr_virt = nullptr;
+        }
+        // VirtioInit releases the DMA identity for this failed probe.
+        g_blk.layout.dma_device = nullptr;
         return false;
     }
     __atomic_store_n(&g_blk.block_handle, h, __ATOMIC_RELEASE);

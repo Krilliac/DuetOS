@@ -515,10 +515,16 @@ void VirtioConsoleQuiesce()
 
     // Stop hardware (clear BME + reset device) BEFORE removing the IDT
     // handler or freeing virtqueue / scratch pages.
-    VirtioPciParkUnclaimed(&g_console.layout);
+    // An unconfirmed stop (BME still set or no reset ack) means the device
+    // may still write an RX buffer or signal the vector: keep both.
+    const bool quiescent = VirtioPciParkUnclaimed(&g_console.layout);
     if (g_console.irq_vector != 0u)
     {
-        duetos::arch::IrqFreeVector(g_console.irq_vector);
+        if (quiescent)
+            duetos::arch::IrqFreeVector(g_console.irq_vector);
+        else
+            KLOG_WARN_V("drivers/virtio/console", "device stop unconfirmed; MSI-X vector quarantined",
+                        static_cast<u64>(g_console.irq_vector));
         g_console.irq_vector = 0u;
     }
 
@@ -527,6 +533,11 @@ void VirtioConsoleQuiesce()
     if (!worker_joined)
     {
         KLOG_ERROR("drivers/virtio/console", "RX worker join timed out; DMA retained");
+        return;
+    }
+    if (!quiescent)
+    {
+        KLOG_WARN("drivers/virtio/console", "device stop unconfirmed; DMA retained");
         return;
     }
 
@@ -671,6 +682,9 @@ bool VirtioConsolePollBytePort(u32 port_id, u8* out)
     return true;
 }
 
+// GAP: no in-kernel caller yet (RX feeds the keyboard; nothing routes klog
+// or a ConsoleMux session out here) — revisit when the console mux picks an
+// output policy for the paravirtual console.
 bool VirtioConsoleWrite(const char* buf, u32 len)
 {
     return VirtioConsoleWritePort(/*port_id=*/0u, buf, len);

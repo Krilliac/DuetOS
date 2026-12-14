@@ -540,7 +540,12 @@ bool ReadActivation(NetState& state, u64 negotiated_features, VirtioNetActivatio
     const bool read_status = (negotiated_features & kNetFeatureStatus) != 0;
     if (read_mac || read_status)
     {
-        if (state.layout.device_cfg == nullptr)
+        // virtio_net_config: mac[6] at 0, u16 status at 6. A config window
+        // shorter than a negotiated field fails activation (no read past it).
+        if (state.layout.device_cfg == nullptr ||
+            (read_mac && !VirtioDeviceCfgCovers(state.layout.device_cfg_length, 0u, 6u)) ||
+            (read_status && !VirtioDeviceCfgCovers(state.layout.device_cfg_length, static_cast<u32>(kNetStatusOffset),
+                                                   static_cast<u32>(sizeof(u16)))))
             return false;
         bool stable = false;
         for (u32 attempt = 0; attempt < 8 && !stable; ++attempt)
@@ -1240,6 +1245,12 @@ void VirtioNetSuspendResume()
     {
         g_net.rx_posted_mask = 0u;
         g_net.dma_published = true;
+        // The reset dropped the RX queue's MSI-X route; restore it before
+        // DRIVER_OK (the device latches it then). A refused route leaves RX on
+        // the worker's timed poll (it already wakes every kRxPollSleepTicks).
+        if (g_net.irq_vector != 0u && !VirtioQueueMsixVectorSet(&g_net.layout, &g_net.rxq, /*msix_entry=*/0u))
+            KLOG_WARN_V("drivers/virtio/net", "resume: RX MSI-X route refused; polling, vector",
+                        static_cast<u64>(g_net.irq_vector));
         if (SetBusMaster(g_net, true))
         {
             VirtioMarkDriverOk(&g_net.layout);

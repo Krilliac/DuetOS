@@ -160,14 +160,15 @@ PfnSubmit SubmitPfnBatch(VirtioQueue* q, u32 count)
 
 void WriteActualPages(u32 actual)
 {
-    if (g_balloon.layout.device_cfg != nullptr)
+    if (g_balloon.layout.device_cfg != nullptr && VirtioDeviceCfgCovers(g_balloon.layout.device_cfg_length, 4u, 4u))
         *reinterpret_cast<volatile u32*>(g_balloon.layout.device_cfg + 4) = actual;
 }
 } // namespace
 
 u32 VirtioBalloonReconcile()
 {
-    if (!g_balloon.up || g_balloon.layout.device_cfg == nullptr)
+    if (!g_balloon.up || g_balloon.layout.device_cfg == nullptr ||
+        !VirtioDeviceCfgCovers(g_balloon.layout.device_cfg_length, 0u, 4u))
         return g_balloon.held_count;
     if (VirtioPciDeviceGone(&g_balloon.layout))
     {
@@ -278,7 +279,7 @@ bool VirtioBalloonProbe(const VirtioPciLayout& L)
     //   u32 actual       driver's currently-reported count
     u32 num_pages = 0;
     u32 actual = 0;
-    if (layout.device_cfg != nullptr)
+    if (layout.device_cfg != nullptr && VirtioDeviceCfgCovers(layout.device_cfg_length, 0u, 8u))
     {
         num_pages = *reinterpret_cast<volatile u32*>(layout.device_cfg + 0);
         actual = *reinterpret_cast<volatile u32*>(layout.device_cfg + 4);
@@ -350,10 +351,18 @@ void VirtioBalloonQuiesce()
     }
     // Disable BME and reset device BEFORE clearing the IDT slot or freeing
     // queue/scratch DMA frames.
+    // An unconfirmed stop means the device may still signal its MSI-X entry:
+    // quarantine the vector (field cleared, handler stays bound and only
+    // drains rings that are no longer `up`) instead of returning it to the
+    // pool, where another driver could be handed it.
     const bool reset_acked = VirtioPciParkUnclaimed(&g_balloon.layout);
     if (g_balloon.irq_vector != 0)
     {
-        duetos::arch::IrqFreeVector(g_balloon.irq_vector);
+        if (reset_acked)
+            duetos::arch::IrqFreeVector(g_balloon.irq_vector);
+        else
+            KLOG_WARN_V("drivers/virtio/balloon", "device stop unconfirmed; MSI-X vector quarantined",
+                        static_cast<u64>(g_balloon.irq_vector));
         g_balloon.irq_vector = 0;
     }
     auto flags = sync::SpinLockAcquire(g_balloon.vq_lock);

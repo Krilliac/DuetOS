@@ -142,9 +142,13 @@ void VirtioInit()
     return {};
 }
 
+// Single-function detach. The module generation is NOT bumped here: it is the
+// whole-module exit signal (VirtioShutdown) that every virtio-input and
+// virtio-console worker polls, so bumping it on one eject would stop the
+// workers of every other attached function. Each class Detach retires only
+// the matched function's worker through its own DriverWorkerLease.
 bool VirtioPciDetachDevice(pci::DeviceAddress addr)
 {
-    __atomic_fetch_add(&g_module_generation, 1u, __ATOMIC_ACQ_REL);
     bool detached = false;
     detached = VirtioConsoleDetach(addr) || detached;
     detached = VirtioInputDetach(addr) || detached;
@@ -156,7 +160,9 @@ bool VirtioPciDetachDevice(pci::DeviceAddress addr)
     detached = VirtioNetDetach(addr) || detached;
     if (detached)
     {
-        KLOG_INFO_V("drivers/virtio", "detached PCI function; generation", static_cast<u64>(VirtioModuleGeneration()));
+        KLOG_INFO_V("drivers/virtio", "detached PCI function; bdf",
+                    (static_cast<u64>(addr.bus) << 8) | (static_cast<u64>(addr.device) << 3) |
+                        static_cast<u64>(addr.function));
     }
     return detached;
 }

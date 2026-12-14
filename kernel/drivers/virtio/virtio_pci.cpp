@@ -4,6 +4,7 @@
 #include "log/klog.h"
 #include "mm/dma.h"
 #include "mm/paging.h"
+#include "time/timekeeper.h"
 
 namespace duetos::drivers::virtio
 {
@@ -33,6 +34,13 @@ constexpr u64 kCcDeviceStatus = 0x14;
 // mastering.
 constexpr u16 kPciCmdMmio = 1U << 1;
 constexpr u16 kPciCmdBusMaster = 1U << 2;
+
+// How long a reset (device_status <- 0) may take to read back 0. The virtio
+// spec has the driver wait for device_status to read 0 but sets no bound;
+// hardware and vDPA functions can take milliseconds, so a fixed pause count
+// is not a time bound. A time::SpinDeadline also ends with no
+// clocksource (TSC budget), so this never spins forever.
+constexpr u64 kResetAckTimeoutNs = 100'000'000ULL; // 100 ms
 
 struct CachedCapMapping
 {
@@ -112,8 +120,71 @@ const char* VirtioDmaTag(VirtioClass c)
     }
 }
 
-// Clear BME, reset and mark FAILED (body of VirtioPciParkUnclaimed).
-bool ParkUnclaimedDevice(VirtioPciLayout* L);
+// Clear BME (verified by readback), reset and mark FAILED (body of
+// VirtioPciParkUnclaimed; the header documents the return value).
+bool ParkUnclaimedDevice(VirtioPciLayout* L)
+{
+    // W1C-safe PCI Command write FIRST: clear Bus Master Enable without
+    // echoing upper-word Status W1C bits, stopping any further inbound DMA
+    // or MSI-X memory writes before resetting the function or removing an ISR.
+    const u16 raw_cmd = pci::PciConfigRead16(L->addr, 0x04);
+    if (VirtioMmioGone16(raw_cmd))
+        return false;
+    const u16 cmd = static_cast<u16>(raw_cmd & ~kPciCmdBusMaster);
+    pci::PciConfigWrite32(L->addr, 0x04, static_cast<u32>(cmd));
+    // Read the write back: a config write that did not land (a function that
+    // stopped answering mid-park, a bridge that dropped it) leaves the device
+    // able to DMA, and the caller must then keep its pages.
+    const u16 cmd_after = pci::PciConfigRead16(L->addr, 0x04);
+    const bool bme_off = !VirtioMmioGone16(cmd_after) && (cmd_after & kPciCmdBusMaster) == 0u;
+    if (L->common_cfg == nullptr)
+        return false; // no reset register: BME cleared, reset unconfirmed
+    if (VirtioStatusGone(RdStatus(L)))
+        return false;
+    WrStatus(L, 0);
+    bool reset_acked = false;
+    const auto deadline = duetos::time::SpinDeadlineAfterNs(kResetAckTimeoutNs);
+    for (;;)
+    {
+        const u8 st = RdStatus(L);
+        if (st == 0)
+        {
+            reset_acked = true;
+            break;
+        }
+        if (VirtioStatusGone(st) || duetos::time::SpinDeadlineExpired(deadline))
+            break;
+        asm volatile("pause" ::: "memory");
+    }
+    if (!VirtioStatusGone(RdStatus(L)))
+        WrStatus(L, kStatusFailed);
+    return reset_acked && bme_off;
+}
+
+// Probe-time reset (virtio 1.0 §3.1.1 step 1): write status 0 and poll until
+// the device reads back 0, for up to kResetAckTimeoutNs. Stores the last
+// status read in L->device_status_after_reset. Returns true only for a
+// confirmed reset; false on timeout or when the function reads as gone.
+bool ResetDevice(VirtioPciLayout* L)
+{
+    L->device_status_after_reset = RdStatus(L);
+    if (VirtioStatusGone(L->device_status_after_reset))
+        return false;
+    WrStatus(L, 0);
+    const auto deadline = duetos::time::SpinDeadlineAfterNs(kResetAckTimeoutNs);
+    for (;;)
+    {
+        const u8 st = RdStatus(L);
+        L->device_status_after_reset = st;
+        if (VirtioStatusGone(st))
+            return false;
+        if (st == 0)
+            return true;
+        if (duetos::time::SpinDeadlineExpired(deadline))
+            return false;
+        asm volatile("pause" ::: "memory");
+    }
+}
 
 // VirtioPciProbe bail-out after DmaDeviceAttach (the device vanished mid-probe):
 // the caller skips a non-present layout without parking it, so release the
@@ -298,22 +369,22 @@ VirtioPciLayout VirtioPciProbe(pci::DeviceAddress addr)
         pci::PciConfigWrite32(addr, 0x04, static_cast<u32>(cmd));
     }
 
-    // Reset → wait for status to clear → ACK + DRIVER.
-    if (VirtioStatusGone(RdStatus(&L)))
-        return ReleaseProbeDma(L, dma_created);
-    WrStatus(&L, 0);
-    for (u32 i = 0; i < 1000; ++i)
+    // Reset → wait for status to clear → ACK + DRIVER. A device that never
+    // reads back 0 has not dropped the rings and buffers it held before this
+    // probe (firmware, a previous boot stage, a driver that detached without
+    // confirming its reset): driving it further would hand it new rings on
+    // top of old ones. Stop it (BME off, FAILED) and fail the probe; the
+    // non-zero status stays in device_status_after_reset for the caller.
+    if (!ResetDevice(&L))
     {
-        const u8 st = RdStatus(&L);
-        if (VirtioStatusGone(st))
-            return ReleaseProbeDma(L, dma_created);
-        if (st == 0)
-            break;
-        asm volatile("pause" ::: "memory");
-    }
-    L.device_status_after_reset = RdStatus(&L);
-    if (VirtioStatusGone(L.device_status_after_reset))
+        if (!VirtioStatusGone(L.device_status_after_reset))
+        {
+            KLOG_WARN_V("drivers/virtio", "device reset not acknowledged; function parked, status",
+                        static_cast<u64>(L.device_status_after_reset));
+            (void)ParkUnclaimedDevice(&L);
+        }
         return ReleaseProbeDma(L, dma_created);
+    }
     WrStatus(&L, kStatusAck);
     WrStatus(&L, kStatusAck | kStatusDriver);
     if (VirtioStatusGone(RdStatus(&L)))
@@ -409,7 +480,7 @@ bool VirtioPciParkUnclaimed(VirtioPciLayout* L)
 {
     if (L == nullptr)
         return false;
-    const bool reset_acked = ParkUnclaimedDevice(L);
+    const bool quiescent = ParkUnclaimedDevice(L);
     // Release the DMA identity whatever the reset outcome: the domain is
     // destroyed fail-closed, so a device that ignored the reset is blocked.
     // Unpublish first (atomic: virtio-blk's I/O path reads the pointer
@@ -418,45 +489,7 @@ bool VirtioPciParkUnclaimed(VirtioPciLayout* L)
         __atomic_exchange_n(&L->dma_device, static_cast<mm::DmaDevice*>(nullptr), __ATOMIC_ACQ_REL);
     if (dma != nullptr)
         mm::DmaDeviceDetach(dma);
-    return reset_acked;
+    return quiescent;
 }
-
-namespace
-{
-
-bool ParkUnclaimedDevice(VirtioPciLayout* L)
-{
-    // W1C-safe PCI Command write FIRST: clear Bus Master Enable without
-    // echoing upper-word Status W1C bits, stopping any further inbound DMA
-    // or MSI-X memory writes before resetting the function or removing an ISR.
-    const u16 raw_cmd = pci::PciConfigRead16(L->addr, 0x04);
-    if (VirtioMmioGone16(raw_cmd))
-        return false;
-    const u16 cmd = static_cast<u16>(raw_cmd & ~kPciCmdBusMaster);
-    pci::PciConfigWrite32(L->addr, 0x04, static_cast<u32>(cmd));
-    if (L->common_cfg == nullptr)
-        return false; // no reset register: BME cleared, reset unconfirmed
-    if (VirtioStatusGone(RdStatus(L)))
-        return false;
-    WrStatus(L, 0);
-    bool reset_acked = false;
-    for (u32 i = 0; i < 10000; ++i)
-    {
-        const u8 st = RdStatus(L);
-        if (st == 0)
-        {
-            reset_acked = true;
-            break;
-        }
-        if (VirtioStatusGone(st))
-            break;
-        asm volatile("pause" ::: "memory");
-    }
-    if (!VirtioStatusGone(RdStatus(L)))
-        WrStatus(L, kStatusFailed);
-    return reset_acked;
-}
-
-} // namespace
 
 } // namespace duetos::drivers::virtio

@@ -234,8 +234,34 @@ void VirtioVsockQuiesce()
     // still mapped. They are unmapped first, then the domain goes.
     mm::DmaDevice* const dma_device = g_vsock.layout.dma_device;
     g_vsock.layout.dma_device = nullptr;
-    VirtioPciParkUnclaimed(&g_vsock.layout);
+    const bool quiescent = VirtioPciParkUnclaimed(&g_vsock.layout);
     g_vsock.layout.dma_device = dma_device;
+    // An unconfirmed stop (BME still set or no reset ack) means the device
+    // may still write a ring or buffer, or signal the vector: keep all of
+    // them allocated (bounded leak) and release only the DMA identity,
+    // fail-closed, so an isolating IOMMU blocks whatever it still attempts.
+    // The old device's stream table, CID and TX flag are reset all the same,
+    // and the buffer pointers are forgotten (the pages are leaked, never
+    // freed), so nothing outlives the device whatever gates on `up`.
+    if (!quiescent)
+    {
+        KLOG_WARN_V("drivers/virtio/vsock", "device stop unconfirmed; DMA and MSI-X vector retained",
+                    static_cast<u64>(g_vsock.irq_vector));
+        g_vsock.irq_vector = 0u;
+        if (dma_device != nullptr)
+            mm::DmaDeviceDetach(dma_device); // domain destroyed fail-closed
+        auto flags = sync::SpinLockAcquire(g_vsock.vq_lock);
+        g_vsock.layout.dma_device = nullptr;
+        g_vsock.rx_buf_phys = mm::kNullFrame;
+        g_vsock.rx_buf_virt = nullptr;
+        g_vsock.tx_buf_phys = mm::kNullFrame;
+        g_vsock.tx_buf_virt = nullptr;
+        contract::ResetAllStreams(&g_vsock.streams);
+        g_vsock.guest_cid = 0u;
+        g_vsock.tx_done = 0u;
+        sync::SpinLockRelease(g_vsock.vq_lock, flags);
+        return;
+    }
     if (g_vsock.irq_vector != 0u)
     {
         duetos::arch::IrqFreeVector(g_vsock.irq_vector);

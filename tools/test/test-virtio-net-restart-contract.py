@@ -270,11 +270,11 @@ class VirtioNetRestartContract(unittest.TestCase):
     def test_dma_free_requires_stop_proof_and_releases_every_page(self) -> None:
         free = function_body(SOURCE, "FreeDmaStorage")
         self.assertIn("!state.dma_published", free)
-        self.assertIn("FreeQueueFrames(state.txq)", free)
-        self.assertIn("FreeQueueFrames(state.rxq)", free)
+        self.assertIn("VirtioQueueTeardown(&state.txq)", free)
+        self.assertIn("VirtioQueueTeardown(&state.rxq)", free)
         self.assertIn("state.header_phys", free)
         self.assertIn("state.tx_buffer_phys", free)
-        self.assertIn("state.rx_frame_phys", free)
+        self.assertIn("mm::FreeDmaCoherent(state.rx_dma)", free)
 
     def test_net_shutdown_attempts_every_restart_safe_backend(self) -> None:
         shutdown = function_body(NET_SOURCE, "NetShutdown")

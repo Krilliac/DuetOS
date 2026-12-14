@@ -239,10 +239,28 @@ void VirtioScsiQuiesce()
     // Park (BME off, reset) a copy without the DMA identity: the domain must
     // outlive the frees below so each page is unmapped (IOTLB flush waited
     // for) before it is recycled. The identity is released after them.
+    bool quiescent = false;
     {
         VirtioPciLayout parked = g_scsi.layout;
         parked.dma_device = nullptr;
-        (void)VirtioPciParkUnclaimed(&parked);
+        quiescent = VirtioPciParkUnclaimed(&parked);
+    }
+    // An unconfirmed stop (BME still set or no reset ack) means the device
+    // may still touch a ring or the bounce page, or signal the vector: keep
+    // all of them allocated (bounded leak). The DMA identity is released
+    // fail-closed, as VirtioPciParkUnclaimed does for console and input, so
+    // an isolating IOMMU blocks whatever the device still attempts.
+    if (!quiescent)
+    {
+        KLOG_WARN_V("drivers/virtio/scsi", "device stop unconfirmed; DMA and MSI-X vector retained",
+                    static_cast<u64>(g_scsi.irq_vector));
+        g_scsi.irq_vector = 0u;
+        if (g_scsi.layout.dma_device != nullptr)
+        {
+            mm::DmaDeviceDetach(g_scsi.layout.dma_device); // domain destroyed fail-closed
+            g_scsi.layout.dma_device = nullptr;
+        }
+        return;
     }
     if (g_scsi.irq_vector != 0u)
     {
@@ -289,6 +307,10 @@ bool VirtioScsiPresent()
     return g_scsi.up && !VirtioPciDeviceGone(&g_scsi.layout);
 }
 
+// GAP: every call reuses descriptor chain 0 and the one bounce page with no
+// caller serialisation, and a timed-out command stays in flight on them;
+// safe only for the single boot self-test caller — revisit (a sleeping
+// mutex plus quiesce-on-timeout) before a virtio-scsi block adapter lands.
 bool VirtioScsiExecute(u16 target, u16 lun, const u8* cdb, u8 cdb_len, void* data, u32 data_len,
                        contract::DataDirection dir, contract::CmdResp* out_resp)
 {
@@ -453,7 +475,13 @@ void VirtioScsiSelfTest()
         contract::CmdResp resp{};
         const bool ok = VirtioScsiExecute(0u, 0u, inq_cdb, sizeof(inq_cdb), inq_buf, sizeof(inq_buf),
                                           contract::DataDirection::Read, &resp);
-        KLOG_INFO_V("drivers/virtio/scsi", "selftest live INQUIRY ok", ok ? 1ULL : 0ULL);
+        if (!ok)
+        {
+            KLOG_WARN("drivers/virtio/scsi", "selftest: live INQUIRY failed");
+            KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x5C51u);
+            arch::SerialWrite("[virtio-scsi-selftest] FAIL (live INQUIRY)\n");
+            return;
+        }
         arch::SerialWrite("[virtio-scsi-selftest] PASS (contract + live-device)\n");
     }
     else

@@ -171,6 +171,17 @@ constexpr bool VirtioCapRangeValid(u64 bar_size, u32 offset, u32 length)
     return static_cast<u64>(offset) <= bar_size && static_cast<u64>(length) <= bar_size - static_cast<u64>(offset);
 }
 
+// True when the device-specific config window (`device_cfg_length` bytes,
+// from the VIRTIO_PCI_CAP_DEVICE_CFG capability) holds `bytes` bytes at
+// `offset`. Every class driver checks this before it reads a config field:
+// the window is mapped only `length` bytes long, and a device whose config is
+// shorter than the field (an older device, a hostile one) must fall back to
+// the field's default instead of the driver reading past the capability.
+constexpr bool VirtioDeviceCfgCovers(u32 device_cfg_length, u32 offset, u32 bytes)
+{
+    return bytes != 0u && offset <= device_cfg_length && bytes <= device_cfg_length - offset;
+}
+
 constexpr bool VirtioNotifyOffsetValid(u16 queue_notify_off, u32 notify_off_multiplier, u32 notify_length)
 {
     if (notify_length == 0)
@@ -322,13 +333,16 @@ void VirtioMarkDriverOk(VirtioPciLayout* L);
 /// probe aborted: sets `kStatusFailed` in common_cfg and clears PCI Bus Master
 /// Enable using a W1C-safe command-register write.
 ///
-/// Returns true only when the device acknowledged the reset (device_status
-/// read back 0 within the bounded poll), i.e. it has dropped every queue and
-/// buffer it held. False when `L` is null, the function reads as gone, there
-/// is no common_cfg, or the reset poll timed out: the device may still act on
-/// buffers it already fetched, so a caller that hands the device guest pages
-/// (virtio-balloon) must not return them to the allocator. Callers that only
-/// park may ignore the result.
+/// Returns true only when Bus Master Enable read back clear AND the device
+/// acknowledged the reset (device_status read back 0 within the bounded
+/// poll): it can no longer issue DMA and has dropped every queue and buffer
+/// it held. False when `L` is null, the function reads as gone, BME still
+/// reads set after the write, there is no common_cfg, or the reset poll timed
+/// out: the device may still act on buffers it already fetched. A caller must
+/// then keep every ring, scratch and buffer page it gave the device allocated
+/// (a bounded leak) instead of returning them to the frame allocator. A
+/// function that reads as gone counts as unconfirmed too: a surprise removal
+/// leaks a few pages rather than trusting a device that stopped answering.
 bool VirtioPciParkUnclaimed(VirtioPciLayout* L);
 
 /// Live PCI config + common_cfg surprise-removal check. Returns true when
