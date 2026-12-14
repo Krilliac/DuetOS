@@ -66,8 +66,8 @@ fi
 # this soak always boots a tools/qemu/run.sh sidecar ISO, which carries
 # `boot=desktop autologin=1` plus GRUB `gfxmode=1024x768x32` /
 # `gfxpayload=keep`. Duet is the kernel's default theme
-# (`ThemeId::Duet` in kernel/drivers/video/theme.cpp), so it needs no
-# extra argument (DUETOS_AUTOLOGIN=1); any other theme passes
+# (`ThemeId::Duet` in kernel/drivers/video/theme.cpp), so `theme=duet`
+# needs no extra argument (DUETOS_AUTOLOGIN=1); any other theme passes
 # `DUETOS_EXTRA_CMDLINE="theme=${THEME}"`.
 EXTRA_CMDLINE="${DUETOS_EXTRA_CMDLINE:-}"
 if [[ -z "${EXTRA_CMDLINE}" && "${THEME}" != "duet" ]]

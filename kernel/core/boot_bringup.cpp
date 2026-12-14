@@ -2485,6 +2485,7 @@ void BootBringupDevices(bool force_net_smoke)
 
     SerialWrite("[boot] Enumerating PCI bus.\n");
     duetos::drivers::pci::PciEnumerate();
+    DUETOS_BOOT_SELFTEST(duetos::drivers::pci::PciRescanSelfTest());
     duetos::drivers::pci::SmbusI2cProbe();
     DUETOS_BOOT_SELFTEST(duetos::drivers::pci::SmbusI2cSelfTest());
 

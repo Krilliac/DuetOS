@@ -417,10 +417,12 @@ The same rule covers the other places that act on admin authority:
   `RequireCap` denial hint ("run `elevate ...`") is shown only on a line
   `elevate` would serve.
 - **Desktop gates.** The debugger app and its launchers, Task Manager's
-  End task, Device Manager eject and the Control Center guard toggle are
-  driven by the local keyboard and mouse, so they require a Local admin
-  session (`AuthLocalConsoleIsAdmin`). A COM1 or drsh admin session gives
-  nobody admin rights at the local desktop.
+  End task, Device Manager eject and rescan, and the Control Center guard
+  toggle are driven by the local keyboard and mouse, so they require a
+  Local admin session (`AuthLocalConsoleIsAdmin`). A COM1 or drsh admin
+  session gives nobody admin rights at the local desktop.
+  `tools/test/test-auth-channel-binding-contract.py` ties each Device
+  Manager gate to its toolbar entry point (RSCN, EJECT).
 - **Guard prompt.** It reads one snapshot. It answers only on the session's
   own console (PS/2 for Local, COM1 for Serial), shows no prompt for a drsh
   session (default-deny: the prompt cannot read the network), and at

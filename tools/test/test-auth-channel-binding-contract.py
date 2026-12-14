@@ -101,6 +101,21 @@ def body(src: str, signature: str) -> str:
     return src[start : src.index("\n}", start) + 2]
 
 
+def span(src: str, signature: str) -> tuple[int, int]:
+    start = src.index(signature)
+    return start, src.index("\n}", start) + 2
+
+
+def strip_cpp_comments(src: str) -> str:
+    """Blank // and /* */ comments (newlines kept, string literals untouched)."""
+
+    def blank(m: re.Match[str]) -> str:
+        text = m.group(0)
+        return text if text[0] in "\"'" else re.sub(r"[^\n]", " ", text)
+
+    return re.sub(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|//[^\n]*|/\*.*?\*/', blank, src, flags=re.S)
+
+
 class AuthChannelBindingContract(unittest.TestCase):
     def test_serial_pump_binds_serial_around_submit(self) -> None:
         bind = SERIAL.index("AuthTaskChannelBind(task_id, AuthChannel::Serial)")
@@ -588,7 +603,9 @@ class AuthChannelBindingContract(unittest.TestCase):
             "apps/dbg.cpp": 3,
             "apps/dbg_render.cpp": 1,
             "apps/taskman.cpp": 2,
-            "apps/devicemgr.cpp": 1,
+            # Eject gate, Rescan gate, and DeviceMgrSelfTest choosing which
+            # Rescan outcome (granted / refused) to expect.
+            "apps/devicemgr.cpp": 3,
             "core/boot_tasks.cpp": 1,
             "core/menu_dispatch.cpp": 1,
             "drivers/video/desktop_icons.cpp": 1,
@@ -596,6 +613,98 @@ class AuthChannelBindingContract(unittest.TestCase):
         for rel, count in sites.items():
             src = (KERNEL_DIR / rel).read_text(encoding="utf-8")
             self.assertEqual(src.count("duetos::core::AuthLocalConsoleIsAdmin()"), count, rel)
+
+    def test_devicemgr_eject_and_rescan_are_local_admin_gated(self) -> None:
+        # Device Manager has two privileged entry points, the RSCN and EJECT
+        # toolbar clicks. Each must reach its effect (the PCI re-walk, the
+        # virtio detach) only through its own AuthLocalConsoleIsAdmin gate.
+        # Identifier counts run on comment-stripped code, so a function
+        # pointer, an address-of or a lambda that bypasses a gate is counted.
+        code = strip_cpp_comments((KERNEL_DIR / "apps/devicemgr.cpp").read_text(encoding="utf-8"))
+        bind = span(code, "void BindDevicemgrOnce()\n{")
+        rescan_body = span(code, "void RescanPciBus()\n{")
+        click_rescan = span(code, "void ClickRescan()\n{")
+        click_eject = span(code, "void ClickEject()\n{")
+        selftest = span(code, "void DeviceMgrSelfTest()\n{")
+
+        def sites(pattern: str) -> list[int]:
+            return [m.start() for m in re.finditer(pattern, code)]
+
+        def inside(pos: int, region: tuple[int, int]) -> bool:
+            return region[0] <= pos < region[1]
+
+        # Wiring: a click reaches a handler only through the table that
+        # BindDevicemgrOnce installs, RSCN -> ClickRescan, EJECT -> ClickEject.
+        bind_src = code[bind[0] : bind[1]]
+        self.assertIn('kLabels[kDmActionBtnCount] = {"RSCN", "EJECT"};', bind_src)
+        self.assertIn("kClicks[kDmActionBtnCount] = {ClickRescan, ClickEject};", bind_src)
+        self.assertIn("btn->on_click = kClicks[i];", bind_src)
+        self.assertEqual(len(sites(r"\bon_click\b")), 1, "on_click is set only from the kClicks table")
+
+        # One local-admin read in each click handler, plus the self-test
+        # choosing which RSCN outcome (granted / refused) to expect.
+        admin = sites(r"\bAuthLocalConsoleIsAdmin\s*\(")
+        self.assertEqual(len(admin), 3)
+        for region, name in ((click_rescan, "ClickRescan"), (click_eject, "ClickEject"), (selftest, "self-test")):
+            self.assertEqual(sum(inside(p, region) for p in admin), 1, name)
+
+        # RSCN: the gate is the first statement, its refusal block returns,
+        # and the handler's only effect is the re-walk after it.
+        rescan_src = code[click_rescan[0] : click_rescan[1]]
+        gate = re.match(
+            r"void ClickRescan\(\)\n\{\s*if \(!duetos::core::AuthLocalConsoleIsAdmin\(\)\)\s*\{[^{}]*\breturn;\s*\}",
+            rescan_src)
+        self.assertIsNotNone(gate, "ClickRescan must open with a refusing local-admin gate")
+        self.assertEqual(rescan_src.count("RescanPciBus();"), 1)
+        self.assertGreater(rescan_src.index("RescanPciBus();"), gate.end())
+        self.assertNotIn("PciTeardown", rescan_src)
+        self.assertNotIn("PciEnumerate", rescan_src)
+
+        # The ungated re-walk body: defined once (file-local), called once
+        # from the gated RSCN handler and once from the boot self-test, and
+        # never named any other way (no function pointer, no other caller).
+        uses = sites(r"\bRescanPciBus\b")
+        self.assertEqual(len(uses), 3, "RescanPciBus: definition plus exactly two calls")
+        self.assertEqual(uses[0], rescan_body[0] + len("void "))
+        calls = uses[1:]
+        for pos in calls:
+            self.assertEqual(code[pos : pos + len("RescanPciBus();")], "RescanPciBus();")
+        self.assertEqual(sum(inside(p, click_rescan) for p in calls), 1)
+        self.assertEqual(sum(inside(p, selftest) for p in calls), 1)
+        anon_open = code.index("\nnamespace\n{")
+        anon_close = re.compile(r"\n\} +\n").search(code, anon_open).start()  # "} // namespace", comment blanked
+        self.assertTrue(anon_open < rescan_body[0] < anon_close)
+        for tok in ("PciTeardown", "PciEnumerate"):
+            for pos in sites(r"\b" + tok + r"\b"):
+                self.assertTrue(inside(pos, rescan_body) or inside(pos, selftest), tok + " outside the re-walk")
+        for path in sorted(KERNEL_DIR.rglob("*.cpp")):
+            if path.name != "devicemgr.cpp":
+                self.assertNotIn("RescanPciBus", path.read_text(encoding="utf-8", errors="replace"),
+                                 path.relative_to(KERNEL_DIR).as_posix())
+
+        # EJECT: the request carries the local-admin bit (set once), the
+        # pure gate refuses a non-admin first, and a refusal returns before
+        # the detach. The detach and the detached mark happen nowhere else.
+        eject_src = code[click_eject[0] : click_eject[1]]
+        self.assertEqual(len(re.findall(r"\bcaller_is_admin\s*=", eject_src)), 1)
+        assign = eject_src.index("target.caller_is_admin = duetos::core::AuthLocalConsoleIsAdmin();")
+        evaluate = eject_src.index("const detail::EjectDecision decision = detail::EvaluateEjectRequest(target);")
+        refuse = re.compile(r"if \(decision != detail::EjectDecision::Allow\)\s*\{[^{}]*\breturn;\s*\}").search(
+            eject_src, evaluate)
+        self.assertIsNotNone(refuse, "an Eject refusal must return")
+        self.assertLess(assign, evaluate)
+        self.assertEqual(eject_src.count("EvaluateEjectRequest("), 1)
+        detach = sites(r"\bVirtioPciDetachDevice\s*\(")
+        self.assertEqual(len(detach), 1)
+        self.assertTrue(inside(detach[0], click_eject))
+        self.assertGreater(detach[0] - click_eject[0], refuse.end())
+        marks = sites(r"\bMarkDeviceDetached\s*\(")
+        self.assertEqual(len(marks), 2, "MarkDeviceDetached: definition plus the one Eject call")
+        self.assertTrue(inside(marks[1], click_eject))
+        self.assertGreater(marks[1] - click_eject[0], refuse.end())
+        self.assertRegex(
+            code, r"constexpr EjectDecision EvaluateEjectRequest\(const EjectTarget& t\)\n\{\s*"
+            r"if \(!t\.caller_is_admin\)\s*return EjectDecision::DenyCapability;")
 
     def test_installer_grant_check_is_one_snapshot(self) -> None:
         fn = body(INSTALLER, "bool CallerMaySpendInstallGrant()")

@@ -17,18 +17,25 @@
  * naturally aligned dword, but multi-register transactions such as BAR
  * sizing do: no peer may observe or overwrite a temporary probe value.
  *
- * Scope limits that will be fixed in later commits:
- *   - Bus enumeration is shallow: bus 0..3, device 0..31, function
- *     0..7. Recursive walking into PCI bridges comes when we care
- *     about anything beyond the root bus (q35 hangs everything
- *     interesting on bus 0; bus 1+ is typically empty until we hit
- *     a board with bridges).
+ * Enumeration walks bus 0, descends PCI-to-PCI bridges (secondary bus
+ * numbers as firmware assigned them), then sweeps every mapped segment-0
+ * ECAM bus as a safety net for multi-root layouts.
+ *
+ * Scope limits:
+ *   - Segment group 0 only. MCFG entries for other segments are neither
+ *     mapped nor walked (see `detail::PlanEcamWindow`).
  *   - BAR resource allocation is deferred. Drivers can inspect and size
  *     firmware-assigned type-0 BARs, but this layer does not relocate them.
  *   - No interrupt line / INTx routing (needs ACPI _PRT or MSI).
  *
- * Context: kernel. `PciEnumerate` runs once at boot; accessors are
- * read-only after.
+ * Context: kernel. `PciEnumerate` runs at boot and again after each
+ * `PciTeardown` (Device Manager Rescan, the "pci" fault-domain restart).
+ * GAP: the device table is not locked against readers during a
+ * Teardown/Enumerate cycle (`PciDevice` hands out references), and two
+ * concurrent cycles are not supported (a GUI Rescan racing the "pci"
+ * fault-domain restart: the device table, the enumeration BAR cache and
+ * the ECAM mapping pass are unlocked writers) — revisit when hot-plug
+ * needs rescans while drivers iterate the table.
  */
 
 namespace duetos::drivers::pci
@@ -64,19 +71,25 @@ struct Device
     bool subsystem_known;
 };
 
-/// Walk every (bus, device, function) on bus 0..3; cache and log each
-/// present device. Idempotent: a second call without an intervening
-/// `PciTeardown` returns immediately so the cached device list and
-/// ECAM mapping survive. Used as the driver fault-domain init hook
-/// for the "pci" domain.
+/// Walk bus 0, descend PCI-to-PCI bridges, and sweep every mapped
+/// segment-0 ECAM bus; cache and log each present device. The first call
+/// per boot also maps the MCFG ECAM apertures; later calls reuse them.
+/// Idempotent: a second call without an intervening `PciTeardown`
+/// returns immediately so the cached device list survives. Used as the
+/// driver fault-domain init hook for the "pci" domain.
 void PciEnumerate();
 
-/// Drop the cached device list + ECAM aperture so a subsequent
-/// `PciEnumerate` runs the bus walk again. The MMIO mapping for
-/// the previous ECAM aperture leaks (the arena is a bump
-/// allocator); same caveat the framebuffer teardown documents.
-/// Idempotent.
+/// Drop the cached device list so a subsequent `PciEnumerate` runs the
+/// bus walk again. The ECAM windows are kept (firmware-fixed apertures;
+/// the bump MMIO arena cannot reclaim them), so Teardown/Enumerate cycles
+/// cost no MMIO arena. Idempotent.
 void PciTeardown();
+
+/// Boot self-test, run right after the boot `PciEnumerate` and before any
+/// driver binds: two Teardown/Enumerate cycles must reuse the ECAM windows,
+/// grow the MMIO arena by nothing, and find the same devices. Emits
+/// `[pci-rescan-selftest] PASS|FAIL` and fires `kBootSelftestFail` on failure.
+void PciRescanSelfTest();
 
 /// Number of devices discovered by the most recent `PciEnumerate`.
 u64 PciDeviceCount();
@@ -268,11 +281,17 @@ struct EcamWindowPlan
 
 /// Compute the bounded ECAM MMIO mapping span for one ACPI MCFG entry without
 /// exhausting the kernel MMIO arena.
+///
+/// Only segment group 0 is planned: the enumerator and every config accessor
+/// address segment 0 alone (DeviceAddress has no segment), so mapping another
+/// segment's aperture would spend shared arena budget on buses nothing can
+/// reach — and, when that entry precedes the segment-0 entry in MCFG, starve
+/// the segment-0 window of budget.
 constexpr EcamWindowPlan PlanEcamWindow(u64 base_address, u16 segment_group, u8 start_bus, u8 end_bus, u64 budget_bytes,
                                         u64 per_entry_cap_bytes = kMaxEcamBytesPerEntry)
 {
     constexpr u64 kBytesPerBus = 1ULL << 20u; // 1 MiB per bus (256 funcs * 4 KiB)
-    if (base_address == 0ULL || end_bus < start_bus || budget_bytes < kBytesPerBus ||
+    if (segment_group != 0u || base_address == 0ULL || end_bus < start_bus || budget_bytes < kBytesPerBus ||
         per_entry_cap_bytes < kBytesPerBus)
     {
         return EcamWindowPlan{};
