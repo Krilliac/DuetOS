@@ -106,6 +106,9 @@ std::vector<WatchEvent> g_events;
 std::map<std::string, bool> g_duet_nodes;
 // exFAT objects (/mnt/ex read-only, /mnt/exrw writable): path -> is_dir.
 std::map<std::string, bool> g_exfat_nodes;
+// ext4 and NTFS read-only tier objects: path -> is_dir.
+std::map<std::string, bool> g_ext4_nodes;
+std::map<std::string, bool> g_ntfs_nodes;
 
 // FAT32 volumes: 0 is the legacy /disk/0 view (/fat/..., /HELLO.TXT), 1 is
 // mounted at /mnt/usb (and read-only at /mnt/romount), 2 at /mnt/ro (a
@@ -279,7 +282,8 @@ bool VfsMapPathForProcess(const core::Process*, const char* path, u64, VfsBacken
         {"/tmp", VfsBackend::RamVol, 0, false},       {"/duet", VfsBackend::DuetFs, 1, false},
         {"/mnt/usb", VfsBackend::Fat32, 1, false},    {"/mnt/ro", VfsBackend::Fat32, 2, false},
         {"/mnt/romount", VfsBackend::Fat32, 1, true}, {"/mnt/ex", VfsBackend::Exfat, 0, true},
-        {"/mnt/exrw", VfsBackend::Exfat, 0, false},
+        {"/mnt/exrw", VfsBackend::Exfat, 0, false},   {"/mnt/ext4", VfsBackend::Ext4, 0, true},
+        {"/mnt/ntfs", VfsBackend::Ntfs, 0, true},
     };
     *out = VfsBackendTarget{};
     if (std::strcmp(path, "/tmp/kpriv") == 0)
@@ -432,6 +436,16 @@ bool LinuxFillStatFromSnapshot(core::Process*, const core::Process::LinuxFd& sna
         PutStat(st, 0100644u, 5, snap.first_cluster);
         return true;
     }
+    if (snap.state == 2 && snap.vfs_backing == core::Process::kLinuxFdBackingExt4)
+    {
+        PutStat(st, 0100444u, 6, snap.first_cluster);
+        return true;
+    }
+    if (snap.state == 2 && snap.vfs_backing == core::Process::kLinuxFdBackingNtfs)
+    {
+        PutStat(st, 0100444u, 7, snap.first_cluster);
+        return true;
+    }
     if (snap.state == 11)
     {
         PutStat(st, 040755u, 0, 0xB000ull + snap.first_cluster);
@@ -532,6 +546,16 @@ i64 LinuxStatCanonicalPath(core::Process* p, const char* canon, bool follow_fina
     {
         if (mapped.backend == fs::VfsBackend::Fat32)
             return StatFat32(mapped.handle, mapped.backend_path + 1, st);
+        if (mapped.backend == fs::VfsBackend::Ext4 || mapped.backend == fs::VfsBackend::Ntfs)
+        {
+            const bool is_ext4 = mapped.backend == fs::VfsBackend::Ext4;
+            const std::map<std::string, bool>& nodes = is_ext4 ? g_ext4_nodes : g_ntfs_nodes;
+            auto it = nodes.find(canon);
+            if (it == nodes.end())
+                return kENOENT;
+            PutStat(st, it->second ? 040755u : 0100444u, is_ext4 ? 6 : 7, 7);
+            return 0;
+        }
         const bool duet = mapped.backend == fs::VfsBackend::DuetFs;
         const std::map<std::string, bool>& nodes = duet ? g_duet_nodes : g_exfat_nodes;
         auto it = nodes.find(canon);
@@ -579,6 +603,8 @@ namespace
 #include "fuchmod_stat_is_fat32_node.inc"
 #include "fuchmod_resolve_modeless_fat.inc"
 #include "fuchmod_modeless_fat_fd.inc"
+#include "c6_stat_is_ro_tier.inc"
+#include "c6_ro_tier_fd.inc"
 #include "w3ubd_chmod_canonical_at.inc"
 #include "w3ubd_chown_canonical_at.inc"
 #include "w3ubd_touch_canonical_at.inc"
@@ -1031,6 +1057,49 @@ void TestPivotedRamVolVirtualPaths()
     g_pivot_ramvol_root = false;
 }
 
+// C6: ext4 and NTFS are read-only tiers through the Linux ABI; chmod/chown
+// and fchmod/fchown must answer EROFS (even for the reported mode or 0/-1).
+void TestReadOnlyTiersReturnErofs()
+{
+    for (const char* path : {"/mnt/ext4/f", "/mnt/ext4/d", "/mnt/ntfs/f", "/mnt/ntfs/d"})
+    {
+        const u64 reported = (path[std::strlen(path) - 1] == 'd') ? 0755u : 0444u;
+        EXPECT_EQ(DoChmod(P(path), reported), kEROFS);
+        EXPECT_EQ(DoChmod(P(path), 0700), kEROFS);
+        EXPECT_EQ(DoChown(P(path), 0, 0), kEROFS);
+        EXPECT_EQ(DoChown(P(path), kOwnerUnchanged, kOwnerUnchanged), kEROFS);
+        EXPECT_EQ(DoChown(P(path), 1000, 1000), kEROFS);
+        EXPECT_EQ(DoLchown(P(path), 0, 0), kEROFS);
+    }
+
+    // File fds on ext4 and NTFS.
+    for (const u8 backing : {core::Process::kLinuxFdBackingExt4, core::Process::kLinuxFdBackingNtfs})
+    {
+        g_fd = core::Process::LinuxFd{};
+        g_fd.state = 2;
+        g_fd.vfs_backing = backing;
+        g_fd.first_cluster = 42;
+        EXPECT_EQ(DoFchmod(3, 0444), kEROFS);
+        EXPECT_EQ(DoFchmod(3, 0755), kEROFS);
+        EXPECT_EQ(DoFchown(3, 0, 0), kEROFS);
+        EXPECT_EQ(DoFchown(3, kOwnerUnchanged, kOwnerUnchanged), kEROFS);
+        EXPECT_EQ(DoFchown(3, 1000, 1000), kEROFS);
+    }
+
+    // Directory snapshot fds on ext4 and NTFS.
+    for (const char* dir : {"/mnt/ext4/d", "/mnt/ntfs/d"})
+    {
+        g_fd = core::Process::LinuxFd{};
+        g_fd.state = 11;
+        std::strncpy(g_fd.path, dir, sizeof(g_fd.path) - 1);
+        EXPECT_EQ(DoFchmod(3, 0755), kEROFS);
+        EXPECT_EQ(DoFchmod(3, 0700), kEROFS);
+        EXPECT_EQ(DoFchown(3, 0, 0), kEROFS);
+        EXPECT_EQ(DoFchown(3, 1000, 1000), kEROFS);
+    }
+    g_fd = core::Process::LinuxFd{};
+}
+
 void SetUpVolumes()
 {
     for (fs::fat32::Volume& v : g_fat_volumes)
@@ -1048,6 +1117,10 @@ void SetUpVolumes()
     g_exfat_nodes["/mnt/exrw/f"] = false;
     g_duet_nodes["/duet/f"] = false;
     g_duet_nodes["/duet/d"] = true;
+    g_ext4_nodes["/mnt/ext4/f"] = false;
+    g_ext4_nodes["/mnt/ext4/d"] = true;
+    g_ntfs_nodes["/mnt/ntfs/f"] = false;
+    g_ntfs_nodes["/mnt/ntfs/d"] = true;
 }
 } // namespace
 
@@ -1066,6 +1139,7 @@ int main()
     TestFatChmodChownQuiet();
     TestQuietIsFatOnly();
     TestPivotedRamVolVirtualPaths();
+    TestReadOnlyTiersReturnErofs();
     TestChownOnlyReportedOwner();
     TestUtimensValidates();
     return duetos_host_test::finish_main("w3u_bd_fs_metadata");
