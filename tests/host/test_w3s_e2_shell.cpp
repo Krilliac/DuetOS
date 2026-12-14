@@ -720,9 +720,10 @@ void TestInterruptRacingSerialEditKeepsMark()
 // COM1 edits never take g_history_lock, so a complete edit can land between
 // any two statements INSIDE the holds that drop / take the line and clear its
 // mark. The lock-release hook above cannot reach those points; the in-hold
-// hook (DUETOS_SHELL_HOLD_POINT) injects InjectSerialEdit at each one. Every
-// interleaving must over-mark, never under-mark: COM1 text left in the buffer
-// always carries the mark, and no local Enter ever runs it as Local.
+// hook (DUETOS_SHELL_HOLD_POINT) injects InjectSerialEdit (or the End of an
+// edit already open across the hold) at each one. In every case COM1 text
+// left in the buffer carries the mark, and no local Enter ever runs it as
+// Local; a local line may over-mark as Serial, which fails safe.
 // ---------------------------------------------------------------------------
 using duetos::core::shell::internal::ShellHoldPoint;
 
@@ -753,9 +754,9 @@ void ResetLocalLine()
     EXPECT_FALSE(g_w3_bound);
 }
 
-void ArmHold(ShellHoldPoint p)
+void ArmHold(ShellHoldPoint p, HoldHookFn fn = &InjectSerialEdit)
 {
-    g_w3_hold_fn.store(&InjectSerialEdit, std::memory_order_release);
+    g_w3_hold_fn.store(fn, std::memory_order_release);
     g_w3_hold_arm.store(static_cast<u32>(p), std::memory_order_release);
 }
 
@@ -867,7 +868,7 @@ void TestSubmitInHoldSerialEdit()
     ShellSubmit();
     const u32 all = HoldBit(ShellHoldPoint::SubmitHoldStart) | HoldBit(ShellHoldPoint::SubmitLineCopied) |
                     HoldBit(ShellHoldPoint::SubmitLenDropped) | HoldBit(ShellHoldPoint::SubmitLineZeroed) |
-                    HoldBit(ShellHoldPoint::SubmitMarkTaken) | HoldBit(ShellHoldPoint::SubmitEditsRead) |
+                    HoldBit(ShellHoldPoint::SubmitEditsRead) | HoldBit(ShellHoldPoint::SubmitMarkTaken) |
                     HoldBit(ShellHoldPoint::SubmitReMarkChecked);
     EXPECT_EQ(g_w3_hold_seen.load(std::memory_order_relaxed), all);
     EXPECT_TRUE(sh::g_w3_last_dispatch_channel == AuthChannel::Local); // un-raced local line stays Local
@@ -891,10 +892,11 @@ void TestSubmitInHoldSerialEdit()
         // After the zero, before the take: the take consumes End's mark, the
         // re-check re-marks the COM1 text it left.
         {ShellHoldPoint::SubmitLineZeroed, true, kW3LocalLine, {kW3SerialLen, true, true}},
+        // After the count read, before the take: the same as above.
+        {ShellHoldPoint::SubmitEditsRead, true, kW3LocalLine, {kW3SerialLen, true, true}},
         // After the take: the local line stays Local; End (and the re-check)
         // mark the COM1 text.
         {ShellHoldPoint::SubmitMarkTaken, false, kW3LocalLine, {kW3SerialLen, true, true}},
-        {ShellHoldPoint::SubmitEditsRead, false, kW3LocalLine, {kW3SerialLen, true, true}},
         {ShellHoldPoint::SubmitReMarkChecked, false, kW3LocalLine, {kW3SerialLen, true, true}},
     };
     for (const Case& c : cases)
@@ -953,6 +955,181 @@ void TestWipeInHoldSerialEdit()
         ExpectLineAfter(c.after);
         ExpectLocalEnterSafe(c.after.com1_text);
         NoteCaseFailures(failures_before, "ShellHistorySecureWipe", c.point);
+    }
+}
+
+// An edit split across a clear: ShellSerialEditBegin runs, then a Ctrl+C or a
+// history wipe clears the mark, then the edit's chars land and a local Enter
+// submits them while the edit is still open; its End lands at each hold
+// point inside ShellSubmit. The line holds only COM1 text, so it must run as
+// Serial at every point. Taking the mark before reading the open count lost
+// the End at SubmitMarkTaken: End marked and decremented between the two, the
+// take saw the cleared mark and the count read 0, and the line ran Local.
+constexpr const char* kW3SerialSplit = "echo com1-split";
+
+void FeedSerialSplitChars()
+{
+    using namespace duetos::core;
+    for (const char* c = kW3SerialSplit; *c != '\0'; ++c)
+    {
+        ShellFeedChar(*c);
+    }
+}
+
+void TestSubmitSplitSerialEditAcrossClear()
+{
+    using namespace duetos::core;
+    const ShellHoldPoint points[] = {
+        ShellHoldPoint::SubmitHoldStart,     ShellHoldPoint::SubmitLineCopied, ShellHoldPoint::SubmitLenDropped,
+        ShellHoldPoint::SubmitLineZeroed,    ShellHoldPoint::SubmitEditsRead,  ShellHoldPoint::SubmitMarkTaken,
+        ShellHoldPoint::SubmitReMarkChecked,
+    };
+    for (int clear_by_wipe = 0; clear_by_wipe < 2; ++clear_by_wipe)
+    {
+        for (const ShellHoldPoint point : points)
+        {
+            const int failures_before = duetos_host_test::failure_count();
+            ResetLocalLine();
+            ShellSerialEditBegin();
+            if (clear_by_wipe != 0)
+            {
+                ShellHistorySecureWipe();
+            }
+            else
+            {
+                ShellInterruptLine();
+                g_interrupt = false;
+            }
+            EXPECT_FALSE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST)); // the clear ran
+            EXPECT_EQ(g_serial_edits, 1u);                                        // the edit is still open
+            FeedSerialSplitChars();
+            ArmHold(point, &ShellSerialEditEnd);
+            ShellSubmit();
+            EXPECT_EQ(g_w3_hold_fn.load(std::memory_order_acquire), nullptr); // End ran inside the hold
+            EXPECT_EQ(g_serial_edits, 0u);
+            EXPECT_EQ(sh::g_w3_dispatch_calls, 1u);
+            EXPECT_TRUE(sh::g_w3_last_dispatched == kW3SerialSplit);
+            EXPECT_TRUE(sh::g_w3_last_dispatch_channel == AuthChannel::Serial);
+            EXPECT_EQ(sh::g_w3_local_com1_dispatches, 0u);
+            ExpectLocalEnterSafe(false);
+            NoteCaseFailures(failures_before,
+                             clear_by_wipe != 0 ? "ShellSubmit (split, wipe)" : "ShellSubmit (split, Ctrl+C)", point);
+        }
+    }
+}
+
+// A local Enter (unbound task) on the live line: it must submit `want`, bound
+// as Serial when `serial`, and never run COM1 text as Local.
+void ExpectLocalEnterRuns(const char* want, bool serial)
+{
+    using namespace duetos::core;
+    EXPECT_FALSE(g_w3_bound);
+    sh::g_w3_dispatch_calls = 0;
+    ShellSubmit();
+    EXPECT_EQ(sh::g_w3_dispatch_calls, 1u);
+    EXPECT_TRUE(sh::g_w3_last_dispatched == want);
+    EXPECT_TRUE(sh::g_w3_last_dispatch_channel == (serial ? AuthChannel::Serial : AuthChannel::Local));
+    EXPECT_EQ(sh::g_w3_local_com1_dispatches, 0u);
+    EXPECT_FALSE(g_w3_bound);
+}
+
+// ShellSwitchSession swaps the live line for the incoming session's inside
+// its g_history_lock hold; a complete COM1 edit can land at any point of it.
+// A mark taken before the swap parks with the outgoing line only; a mark
+// raised during the swap marks both lines. One take after the swap parked a
+// mark raised at SwitchRingSwapped on the outgoing session while the COM1
+// text sat in the incoming line, and the next local Enter ran it as Local.
+void TestSwitchInHoldSerialEdit()
+{
+    using namespace duetos::core;
+    ResetLocalLine();
+    video::ConsoleSessionId s1 = video::ConsoleMuxCreateSession("s1");
+    EXPECT_NE(s1, video::kConsoleSessionInvalid);
+    g_w3_hold_seen.store(0u, std::memory_order_relaxed);
+    EXPECT_TRUE(ShellSwitchSession(s1));
+    const u32 all = HoldBit(ShellHoldPoint::SwitchMarkTaken) | HoldBit(ShellHoldPoint::SwitchRingSwapped) |
+                    HoldBit(ShellHoldPoint::SwitchMarkRetaken);
+    EXPECT_EQ(g_w3_hold_seen.load(std::memory_order_relaxed), all);
+    EXPECT_FALSE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST)); // an un-raced local switch stays Local
+
+    struct Case
+    {
+        ShellHoldPoint point;
+        const char* incoming; // the live line once the switch returns
+        bool incoming_serial;
+        const char* outgoing; // the parked line, back after switching back
+        bool outgoing_serial;
+    };
+    const Case cases[] = {
+        // Before the swap: the edit joins the outgoing line, which parks
+        // marked; the mark is raised during the hold, so the (empty)
+        // incoming line over-marks too.
+        {ShellHoldPoint::SwitchMarkTaken, "", true, "echo local-typedecho com1-after-intr", true},
+        // After the swap: the edit is the incoming line and must be marked;
+        // the outgoing local line over-marks.
+        {ShellHoldPoint::SwitchRingSwapped, kW3SerialAfterIntr, true, kW3LocalLine, true},
+        // After the second take: End's own mark marks the incoming line; the
+        // outgoing local line stays Local.
+        {ShellHoldPoint::SwitchMarkRetaken, kW3SerialAfterIntr, true, kW3LocalLine, false},
+    };
+    for (const Case& c : cases)
+    {
+        const int failures_before = duetos_host_test::failure_count();
+        ResetLocalLine();
+        s1 = video::ConsoleMuxCreateSession("s1");
+        EXPECT_NE(s1, video::kConsoleSessionInvalid);
+        ArmHold(c.point);
+        EXPECT_TRUE(ShellSwitchSession(s1));
+        EXPECT_EQ(g_w3_hold_fn.load(std::memory_order_acquire), nullptr); // the edit ran
+        EXPECT_EQ(g_serial_edits, 0u);
+        EXPECT_TRUE(std::strcmp(g_input, c.incoming) == 0);
+        EXPECT_EQ(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST), c.incoming_serial);
+        ExpectLocalEnterRuns(c.incoming, c.incoming_serial);
+        EXPECT_TRUE(ShellSwitchSession(video::kConsoleSessionDefault));
+        EXPECT_TRUE(std::strcmp(g_input, c.outgoing) == 0);
+        EXPECT_EQ(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST), c.outgoing_serial);
+        ExpectLocalEnterRuns(c.outgoing, c.outgoing_serial);
+        NoteCaseFailures(failures_before, "ShellSwitchSession", c.point);
+    }
+}
+
+// The outgoing side: an edit begun before a Ctrl+C cleared the mark has its
+// chars in the outgoing line when ShellMuxSaveLive parks it, and its End
+// lands at each hold point of the switch. The parked line holds only COM1
+// text and must come back marked. One take after the swap that never read
+// the open count parked it unmarked when End landed after that take.
+void TestSwitchSplitSerialEditParksMarked()
+{
+    using namespace duetos::core;
+    const ShellHoldPoint points[] = {
+        ShellHoldPoint::SwitchMarkTaken,
+        ShellHoldPoint::SwitchRingSwapped,
+        ShellHoldPoint::SwitchMarkRetaken,
+    };
+    for (const ShellHoldPoint point : points)
+    {
+        const int failures_before = duetos_host_test::failure_count();
+        ResetLocalLine();
+        const video::ConsoleSessionId s1 = video::ConsoleMuxCreateSession("s1");
+        EXPECT_NE(s1, video::kConsoleSessionInvalid);
+        ShellSerialEditBegin();
+        ShellInterruptLine();
+        g_interrupt = false;
+        EXPECT_FALSE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST)); // the clear ran
+        FeedSerialSplitChars();
+        ArmHold(point, &ShellSerialEditEnd);
+        EXPECT_TRUE(ShellSwitchSession(s1));
+        EXPECT_EQ(g_w3_hold_fn.load(std::memory_order_acquire), nullptr); // End ran inside the hold
+        EXPECT_EQ(g_serial_edits, 0u);
+        EXPECT_EQ(g_len, 0u); // the incoming line is s1's empty one
+        // Whatever the incoming line's mark, a local Enter on it runs nothing
+        // COM1-typed as Local.
+        ExpectLocalEnterRuns("", __atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
+        EXPECT_TRUE(ShellSwitchSession(video::kConsoleSessionDefault));
+        EXPECT_TRUE(std::strcmp(g_input, kW3SerialSplit) == 0);
+        EXPECT_TRUE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
+        ExpectLocalEnterRuns(kW3SerialSplit, true);
+        NoteCaseFailures(failures_before, "ShellSwitchSession (split)", point);
     }
 }
 
@@ -1213,6 +1390,9 @@ int main()
     TestInterruptInHoldSerialEdit();
     TestSubmitInHoldSerialEdit();
     TestWipeInHoldSerialEdit();
+    TestSubmitSplitSerialEditAcrossClear();
+    TestSwitchInHoldSerialEdit();
+    TestSwitchSplitSerialEditParksMarked();
     TestRecallRacingWipeDoesNotLand();
     TestMergedSwitchAndFallbackSingleLock();
     TestConcurrentSwitchPreservesSerialOrigin();

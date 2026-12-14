@@ -250,6 +250,12 @@ void ShellRedrawRearm()
     g_redraw_suppressed = false;
 }
 
+// GAP: no atomics or barriers on g_len / g_input in this lock-free feeder
+// (ShellFeedChar, ShellBackspace); the serial-mark ordering argument in the
+// ShellSubmit / ShellInterruptLine / ShellHistorySecureWipe holds relies on
+// x86-64 TSO, where these plain stores are not reordered past the feeder's
+// later seq_cst ShellSerialEditEnd store — the ARM64 tier needs real atomics
+// or barriers on g_len before it can use this path.
 void ShellFeedChar(char c)
 {
     if (c < 0x20 || c > 0x7E)
@@ -303,16 +309,24 @@ void ShellSubmit()
     // dropped before Dispatch). Reading the mark after the release let a wipe
     // in the gap clear it, and a COM1-typed line ran with Local authority.
     // COM1 edits never take g_history_lock, so one can land anywhere inside
-    // this hold; every interleaving must over-mark, never under-mark:
-    //  - the line is copied and zeroed before its origin is taken, so an edit
-    //    visible in the copy began (ShellSerialEditBegin) before the take,
-    //    which sees its open count or its mark;
-    //  - an edit landing after the zero and ending before the take has its
-    //    End mark consumed by the take: the submitted line over-marks as
-    //    Serial (safe), and the re-check below re-marks the text it left;
+    // this hold, and an edit may also span it (Begin before, End inside).
+    // The order below is what keeps COM1 text from running as Local:
+    //  - copy and zero, then read the open-edit count, THEN take the mark.
+    //    An edit whose chars are in the copy ran Begin before the count read.
+    //    If its End has not finished, the count is non-zero; if the count is
+    //    0, End's mark store (which precedes its decrement) precedes the read
+    //    and therefore the take, so the take sees it. That holds even when a
+    //    Ctrl+C or wipe cleared the mark between Begin and the chars. Taking
+    //    the mark before the count read lost that case: End could mark and
+    //    decrement between the two, and the line ran Local;
+    //  - an edit that begins after the count read and ends before the take has
+    //    its End mark consumed by the take: the submitted line over-marks as
+    //    Serial, and the re-check below re-marks any text it left;
     //  - after the take, any text or open edit left in the buffer re-marks the
     //    next line; an edit whose chars land after the re-check is marked by
     //    its own End. A local keystroke racing this only over-marks.
+    // The plain g_len / g_input accesses rely on x86-64 TSO (see the GAP at
+    // ShellFeedChar).
     char line[kInputMax];
     u64 submit_wipe_gen = 0;
     bool line_from_serial = false;
@@ -332,10 +346,11 @@ void ShellSubmit()
         duetos::crypto::VolatileZero(g_input, kInputMax);
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitLineZeroed);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        line_from_serial = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
-        DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitMarkTaken);
-        line_from_serial = line_from_serial || __atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u;
+        const bool edit_was_open = __atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u;
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitEditsRead);
+        const bool exchanged = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
+        DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitMarkTaken);
+        line_from_serial = exchanged || edit_was_open;
         const u32 left_len = __atomic_load_n(&g_len, __ATOMIC_SEQ_CST);
         if (left_len != 0u || __atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u)
         {
@@ -664,6 +679,17 @@ bool ShellSwitchSession(duetos::drivers::video::ConsoleSessionId sid)
         if (resolved_fallback)
             LoadFallbackOriginLocked();
 
+        // COM1 edits never take g_history_lock, so one can land (or end)
+        // anywhere inside this hold, including between the ring swap and the
+        // origin switch. Take the mark twice: `before` is set by text already
+        // in the outgoing line when ShellMuxSaveLive parks it, so it goes to
+        // the outgoing session only. A mark raised during the swap, or an
+        // edit still open after it, cannot be attributed to either side, so
+        // it marks BOTH the parked outgoing line and the incoming live line.
+        // As in ShellSubmit, the open count is read before the second take:
+        // a count of 0 means End's mark store came before the take.
+        const bool before = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
+        DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SwitchMarkTaken);
         bool fell_back = false;
         switched = ShellMuxSwitchLive(sid, LiveSessionView(), &fell_back);
         if (fell_back)
@@ -671,13 +697,22 @@ bool ShellSwitchSession(duetos::drivers::video::ConsoleSessionId sid)
             LoadFallbackOriginLocked();
             prev_sid = duetos::drivers::video::kConsoleSessionDefault;
         }
+        DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SwitchRingSwapped);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        const bool edit_open = __atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u;
+        const bool during = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
+        DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SwitchMarkRetaken);
         if (switched && sid != prev_sid)
         {
             // History bits are slot-aligned with the ring the mux just swapped.
-            // A mark set concurrently is kept (over-marking fails safe).
-            const bool outgoing = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
-            if (HistoryOriginSwitchLocked(prev_sid, sid, outgoing))
+            const bool outgoing = before || during || edit_open;
+            if (HistoryOriginSwitchLocked(prev_sid, sid, outgoing) || during || edit_open)
                 __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
+        }
+        else if (before || during)
+        {
+            // No swap (or the same session): the live line keeps its mark.
+            __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
         }
     }
     if (!switched)

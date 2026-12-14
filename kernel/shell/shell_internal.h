@@ -207,12 +207,13 @@ extern constinit u8 g_history_serial;
 extern constinit u64 g_history_wipe_gen;
 // NOLINTEND(bugprone-dynamic-static-initializers)
 
-// Statement boundaries inside the g_history_lock holds that take or drop the
-// live line and clear its serial mark (ShellInterruptLine, ShellSubmit,
-// ShellHistorySecureWipe). COM1 edits (ShellFeedChar, ShellSerialEdit*) never
-// take g_history_lock, so they can land at any of these points; host tests
-// inject a complete COM1 edit at each one (tests/host/test_w3s_e2_shell.cpp).
-// The kernel build compiles every point to nothing.
+// Statement boundaries inside the g_history_lock holds that take, drop or
+// swap the live line and clear its serial mark (ShellInterruptLine,
+// ShellSubmit, ShellHistorySecureWipe, ShellSwitchSession). COM1 edits
+// (ShellFeedChar, ShellSerialEdit*) never take g_history_lock, so they can
+// land at any of these points; host tests inject a COM1 edit (or the End of
+// one already open) at each one (tests/host/test_w3s_e2_shell.cpp). The
+// kernel build compiles every point to nothing.
 enum class ShellHoldPoint : u32
 {
     InterruptHoldStart,
@@ -223,14 +224,17 @@ enum class ShellHoldPoint : u32
     SubmitLineCopied,
     SubmitLenDropped,
     SubmitLineZeroed,
-    SubmitMarkTaken,
     SubmitEditsRead,
+    SubmitMarkTaken,
     SubmitReMarkChecked,
     WipeHoldStart,
     WipeGenBumped,
     WipeMarksCleared,
     WipeOriginsCleared,
     WipeBuffersZeroed,
+    SwitchMarkTaken,
+    SwitchRingSwapped,
+    SwitchMarkRetaken,
 };
 #ifndef DUETOS_HOST_TEST
 #define DUETOS_SHELL_HOLD_POINT(point) ((void)0)

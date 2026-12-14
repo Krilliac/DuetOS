@@ -67,15 +67,20 @@ void ShellSubmit();
 /// (the lower trust) even when a local Enter submits it. Begin counts an
 /// open edit and marks the line before the edit; End marks it again after
 /// (the edit may have landed in the next line) and closes the count. A
-/// submit that snapshots the buffer while an edit is open, or after it,
-/// therefore always sees the mark. The mark is cleared only in the same
-/// g_history_lock hold that takes or drops its line (submit, Ctrl+C
-/// discard, wipe, session switch). Edits never take that lock, so one can
-/// land anywhere inside the hold: Ctrl+C and the wipe clear the mark before
-/// they drop the line, and submit re-marks the next line after taking the
-/// mark if text or an open edit is left, so every leftover interleaving
-/// over-marks (fails safe) instead of leaving COM1 text unmarked. Any task
-/// context; lock-free (seq_cst atomics).
+/// submit or switch reads the open count BEFORE it takes the mark, so a
+/// count of 0 means End's mark (stored before its decrement) precedes the
+/// take, and a line holding any COM1 byte is seen as Serial. The mark is
+/// cleared only in the same g_history_lock hold that takes, drops or swaps
+/// its line (submit, Ctrl+C discard, wipe, session switch). Edits never
+/// take that lock, so one can land, or end, anywhere inside the hold:
+/// Ctrl+C and the wipe clear the mark before they drop the line; submit
+/// re-marks the next line after the take if text or an open edit is left;
+/// a switch parks a mark taken before the ring swap with the outgoing line
+/// and marks both lines for one raised during it. Those are the
+/// interleavings the host hold-point tests cover; each leaves COM1 text
+/// marked, over-marking a local line at worst. The ordering relies on
+/// x86-64 TSO for the feeder's plain g_len stores (GAP at ShellFeedChar).
+/// Any task context; lock-free (seq_cst atomics).
 void ShellSerialEditBegin();
 void ShellSerialEditEnd();
 struct ShellSerialEditScope

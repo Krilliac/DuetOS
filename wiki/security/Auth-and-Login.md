@@ -361,19 +361,37 @@ login:
   line takes the lower trust. The mark is parked with its console session
   on a session switch. Every clear of the mark (submit, Ctrl+C discard,
   history wipe, session switch) happens in the same `g_history_lock` hold
-  that takes or drops the line it marks. COM1 edits never take that lock,
-  so one can land at any point inside the hold; the order inside the hold
-  makes every such interleaving over-mark (fail safe), never under-mark.
-  Ctrl+C (`ShellInterruptLine`) and the history wipe clear the mark first
-  and drop the line after it, so an edit landing after the clear either
-  loses its text (its End over-marks an empty line) or lands after the
-  drop and its End marks it. `ShellSubmit` copies and zeroes the line,
-  takes the mark, then re-marks the next line when text or an open edit
-  is left in the buffer, so an edit whose End mark the take consumed still
-  leaves its text marked. Ctrl+C used to clear the mark after the buffer's
-  hold, and later last inside it; in both orders a complete COM1 edit
-  landing between the drop and the clear lost its mark and a local Enter
-  ran it as Local.
+  that takes, drops or swaps the line it marks. COM1 edits never take
+  that lock, so one can land, or end, at any point inside the hold, and an
+  edit can span it (begun before, ended inside). The order inside each
+  hold is what keeps COM1 text marked:
+  - Ctrl+C (`ShellInterruptLine`) and the history wipe clear the mark
+    first and drop the line after it, so an edit landing after the clear
+    either loses its text (its End over-marks an empty line) or lands
+    after the drop and its End marks it.
+  - `ShellSubmit` copies and zeroes the line, reads the open-edit count,
+    and only then takes the mark. End stores the mark before it
+    decrements the count, so a count of 0 means End's mark precedes the
+    take; this covers an edit begun before a Ctrl+C or wipe cleared the
+    mark and ended inside the submit. Taking the mark first let End mark
+    and decrement between the two, and the line ran as Local. After the
+    take, `ShellSubmit` re-marks the next line when text or an open edit
+    is left, so an edit whose End mark the take consumed still leaves its
+    text marked.
+  - A session switch takes the mark before the ring swap (that mark goes
+    with the parked outgoing line only), then, after the swap, reads the
+    open count and takes it again. A mark raised during the swap, or an
+    edit still open, cannot be attributed to either side, so it marks both
+    the parked outgoing line and the incoming live line.
+
+  These are the interleavings the host tests drive through hold points in
+  every one of those holds; each leaves COM1 text marked, over-marking a
+  local line at worst. The argument relies on x86-64 TSO for the feeder's
+  plain `g_len` / `g_input` stores (a GAP marker at `ShellFeedChar`); the
+  ARM64 tier needs real atomics or barriers there. Ctrl+C used to clear
+  the mark after the buffer's hold, and later last inside it; in both
+  orders a complete COM1 edit landing between the drop and the clear lost
+  its mark and a local Enter ran it as Local.
 - History entries keep their origin (`g_history_serial`, one bit per
   slot, parked per session). Recalling a COM1-typed entry with the arrows,
   `!!` or `!N` runs it as Serial again. That holds in `ShellSubmit` and for
