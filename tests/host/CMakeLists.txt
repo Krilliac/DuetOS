@@ -7235,6 +7235,9 @@ host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_path.cpp "i
 host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "u8 MatchVirtualDev" lpp_match_virtual_dev)
 host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "u8 MatchVirtualProcFile" lpp_match_virtual_proc_file)
 host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "bool MatchVirtualDir" lpp_match_virtual_dir)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_misc.cpp "bool MatchProcSelfOrPidExe" lpp_match_proc_self_or_pid_exe)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_misc.cpp "i64 DoReadlink" lpp_do_readlink)
+host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_misc.cpp "i64 DoReadlinkat" lpp_do_readlinkat)
 
 # w3u-d2: socket layer (triage-D H2: BS13 IPv6 wire TCP, BS14 bound source port, BS15 UDP dst, BS16 connected UDP peer filter, BS17 IPv6 UDP source/MAC, BS19 EMSGSIZE); real net stack + IPv6 wire hook, helper thread for blocking connects.
 if(NOT MSVC)

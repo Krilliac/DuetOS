@@ -292,6 +292,11 @@ i64 DoSetTidAddress(u64 user_tid_ptr)
 // symlinks to LinuxResolveReadlink (syscall_file.cpp).
 i64 DoReadlink(u64 user_path, u64 user_buf, u64 bufsiz)
 {
+    // Linux readlink(2) / do_readlinkat: bufsiz <= 0 is -EINVAL before
+    // copying the path or touching the filesystem.
+    if (static_cast<i64>(bufsiz) <= 0)
+        return kEINVAL;
+
     char path[256];
     const auto copy = mm::CopyUserCString(path, sizeof(path), reinterpret_cast<const void*>(user_path));
     if (copy.status == mm::UserStringCopyStatus::Fault || copy.status == mm::UserStringCopyStatus::BadArgument)
@@ -324,8 +329,6 @@ i64 DoReadlink(u64 user_path, u64 user_buf, u64 bufsiz)
         out_len = static_cast<u64>(resolved);
     }
 
-    if (bufsiz == 0)
-        return 0;
     const u64 to_copy = (out_len < bufsiz) ? out_len : bufsiz;
     if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), out, to_copy))
         return kEFAULT;
@@ -1743,6 +1746,11 @@ i64 DoPrctl(u64 option, u64 arg2, u64 arg3, u64 arg4, u64 arg5)
 // a real open directory fd when dirfd != AT_FDCWD.
 i64 DoReadlinkat(i64 dirfd, u64 user_path, u64 user_buf, u64 bufsiz)
 {
+    // Linux readlinkat(2) / do_readlinkat: bufsiz <= 0 is -EINVAL before
+    // copying the path or resolving dirfd.
+    if (static_cast<i64>(bufsiz) <= 0)
+        return kEINVAL;
+
     dirfd = static_cast<i64>(static_cast<i32>(dirfd));
     if (dirfd == kAtFdCwd)
         return DoReadlink(user_path, user_buf, bufsiz);
@@ -1802,8 +1810,6 @@ i64 DoReadlinkat(i64 dirfd, u64 user_path, u64 user_buf, u64 bufsiz)
         out_len = static_cast<u64>(resolved);
     }
 
-    if (bufsiz == 0)
-        return 0;
     const u64 to_copy = (out_len < bufsiz) ? out_len : bufsiz;
     if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), out, to_copy))
         return kEFAULT;

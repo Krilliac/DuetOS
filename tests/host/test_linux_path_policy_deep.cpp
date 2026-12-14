@@ -178,6 +178,13 @@ bool CopyFromUser(void* kernel_dst, const void* user_src, u64 len)
     std::memcpy(kernel_dst, user_src, static_cast<std::size_t>(len));
     return true;
 }
+bool CopyToUser(void* user_dst, const void* kernel_src, u64 len)
+{
+    if (user_dst == nullptr || kernel_src == nullptr)
+        return false;
+    std::memcpy(user_dst, kernel_src, static_cast<std::size_t>(len));
+    return true;
+}
 UserStringCopyResult CopyUserCString(char* kernel_dst, u64 dst_cap, const void* user_src)
 {
     if (kernel_dst == nullptr || user_src == nullptr || dst_cap == 0)
@@ -446,6 +453,12 @@ constexpr u32 kOpenat2MaxSymlinkHops = 8;
 } // namespace
 #include "lpp_do_openat2.inc"
 #include "lpp_do_chdir.inc"
+namespace
+{
+#include "lpp_match_proc_self_or_pid_exe.inc"
+} // namespace
+#include "lpp_do_readlink.inc"
+#include "lpp_do_readlinkat.inc"
 } // namespace duetos::subsystems::linux::internal
 
 namespace
@@ -719,6 +732,46 @@ void TestChdirValidates()
     EXPECT_STREQ(g_cwd.c_str(), "/");
 }
 
+// Linux readlink(2) / readlinkat(2) reject bufsiz <= 0 with -EINVAL before
+// copying the path or touching dirfd / the filesystem.
+void TestReadlinkBufsizNonPositive()
+{
+    Reset();
+    g_proc.name = "app";
+    g_proc.linux_task_name[0] = '\0';
+
+    char buf[32];
+    std::memset(buf, 0x5A, sizeof(buf));
+
+    // bufsiz == 0 and negative bufsiz must fail with -EINVAL on DoReadlink.
+    EXPECT_EQ(DoReadlink(Addr("/d/abs"), Addr(buf), 0), kEINVAL);
+    EXPECT_EQ(DoReadlink(Addr("/d/abs"), Addr(buf), static_cast<u64>(-1)), kEINVAL);
+    EXPECT_EQ(DoReadlink(Addr("/d/abs"), Addr(buf), 0x8000000000000000ull), kEINVAL);
+    EXPECT_EQ(DoReadlink(Addr("/proc/self/exe"), Addr(buf), 0), kEINVAL);
+    EXPECT_EQ(DoReadlink(0, 0, 0), kEINVAL); // checked before user_path copy
+    EXPECT_EQ(buf[0], 0x5A);
+
+    // Same for DoReadlinkat (AT_FDCWD, absolute path, relative dirfd, bad dirfd).
+    EXPECT_EQ(DoReadlinkat(kAtFdCwd, Addr("/d/abs"), Addr(buf), 0), kEINVAL);
+    EXPECT_EQ(DoReadlinkat(3, Addr("abs"), Addr(buf), 0), kEINVAL);
+    EXPECT_EQ(DoReadlinkat(3, Addr("abs"), Addr(buf), static_cast<u64>(-1)), kEINVAL);
+    EXPECT_EQ(DoReadlinkat(3, Addr("abs"), Addr(buf), 0x8000000000000000ull), kEINVAL);
+    EXPECT_EQ(DoReadlinkat(99, Addr("abs"), Addr(buf), 0), kEINVAL); // checked before dirfd
+    EXPECT_EQ(buf[0], 0x5A);
+    EXPECT_EQ(g_ramvol_stat_calls, 0u);
+
+    // Positive controls: truncation and full reads still work.
+    std::memset(buf, 0, sizeof(buf));
+    EXPECT_EQ(DoReadlink(Addr("/d/abs"), Addr(buf), 2), 2);
+    EXPECT_EQ(std::string_view(buf, 2), "/e");
+    std::memset(buf, 0, sizeof(buf));
+    EXPECT_EQ(DoReadlinkat(3, Addr("rel"), Addr(buf), sizeof(buf)), 3);
+    EXPECT_EQ(std::string_view(buf, 3), "sub");
+    std::memset(buf, 0, sizeof(buf));
+    EXPECT_EQ(DoReadlink(Addr("/proc/self/exe"), Addr(buf), sizeof(buf)), 4);
+    EXPECT_EQ(std::string_view(buf, 4), "/app");
+}
+
 } // namespace
 
 int main()
@@ -731,5 +784,6 @@ int main()
     TestReadlinkNonLinkIsEinval();
     TestReadlinkBackendArms();
     TestChdirValidates();
+    TestReadlinkBufsizNonPositive();
     return duetos_host_test::finish_main("linux_path_policy_deep");
 }
