@@ -192,6 +192,18 @@ there is **no format-version bump**:
   create modes of `open(O_CREAT)`, `mkdir`, `mknod`; see
   [Linux ABI](../subsystems/Linux-ABI.md)) and the Win32 attribute query
   (`FILE_ATTRIBUTE_READONLY` for a regular file without owner-write).
+- Reads cost no extra volume open: `duetfs_lookup` / `duetfs_lookup_follow`
+  return the mode in `LookupResult`, the VFS resolver keeps it in
+  `VfsNode::duetfs_mode` (`duetfs_mode_known`), and a path `stat` reads it
+  from there, so it is one `Fs::open` (superblock, journal check, bitmap,
+  CRC table), as before modes. `duetfs_node_mode` is asked only where no
+  lookup carried the mode: `fstat` (by node id), a subtree-jailed walk that
+  ends on a file (readdir carries no mode), and a copied jail root.
+  `mode_tests.rs` counts `Fs::open` per stat (2 with lookup + node_mode,
+  1 now).
+- fchmod by node id is `DuetFsSetModeTracked`: the generation check and
+  `duetfs_set_mode` run under the lock every node retirement takes, so the
+  id cannot be retired and reused between them.
 - No owner is stored: `chown` keeps the "uid / gid 0 or -1 only" rule.
 - fsck needs no change: it never read the word, and the node validation
   above is the only consumer of its shape. Host proof: `src/mode_tests.rs`
@@ -354,7 +366,7 @@ side reads `src/ffi.rs`.
 |---|---|
 | `duetfs_probe(dev)` | Return 1 if the device holds a valid v9 superblock (`Fs::open` requires `version == VERSION`, valid `sb_crc32`, and `owner_guid == DUETOS_OWNER_GUID`). |
 | `duetfs_mkfs(dev)` | Format the device. Wipes superblock + bitmap + node table; creates the root dir. |
-| `duetfs_lookup(dev, path, path_max, out)` | Resolve a path; fill `LookupResult{kind, node_id, size_bytes, child_count}`. |
+| `duetfs_lookup(dev, path, path_max, out)` | Resolve a path; fill `LookupResult{kind, node_id, size_bytes, child_count, mode}` (20 bytes; `mode` is `Node::mode()`, 0 on a miss). |
 | `duetfs_read_file(dev, node_id, off, dst, dst_max, out_copied)` | Copy file bytes into `dst`. |
 | `duetfs_readdir(dev, dir_node_id, start_index, out, out_max, out_count)` | Page a directory's children into `DirEntry[]{node_id, kind, size_bytes, name_len, name}`. Advance `start_index` by `out_count` until it returns 0. |
 | `duetfs_write_at(dev, node_id, off, src, src_max, out_written)` | Write bytes; auto-grow file if needed. |

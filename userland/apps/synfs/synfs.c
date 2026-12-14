@@ -154,8 +154,10 @@ static void put_oct(int* i, const char* label, unsigned v)
 
 // DuetFS stores POSIX modes (owner decision 2026-12-13): open(O_CREAT, 0767)
 // stores 0745 (umask 022), fchmod and chmod store their modes, and fstat /
-// stat report them as regular files. One grep-able verdict line, counted by
-// tools/test/boot-log-analyze.sh as a self-test PASS / FAIL.
+// stat report them as regular files; mkdir(0750) stores 0750 & ~022 and a
+// directory stat reports a chmod; mknod(S_IFREG | 0640) stores 0640. One
+// grep-able verdict line, counted by tools/test/boot-log-analyze.sh as a
+// self-test PASS / FAIL.
 static void duetfs_mode_probe(void)
 {
     const char* path = "/duetfs/synfs-mode";
@@ -175,7 +177,39 @@ static void duetfs_mode_probe(void)
         sc1(3, fd);
         report_rc("unlink(/duetfs/synfs-mode)", sc1(87, (u64)path));
     }
-    const int ok = fd >= 0 && created == 0100745 && after_fchmod == 0100700 && chmod_rc == 0 && after_chmod == 0100755;
+
+    // Directory: mkdir stores mode & 01777 & ~umask; stat of the directory
+    // reports the stored mode, before and after a chmod.
+    const char* dir = "/duetfs/synfs-mdir";
+    sc1(84 /*rmdir*/, (u64)dir);
+    const i64 mkdir_rc = sc2(83 /*mkdir*/, (u64)dir, 0750);
+    report_rc("mkdir(/duetfs/synfs-mdir,0750)", mkdir_rc);
+    unsigned dir_created = 0, dir_after_chmod = 0;
+    i64 dir_chmod_rc = -1;
+    if (mkdir_rc == 0)
+    {
+        dir_created = stat_mode(dir);
+        dir_chmod_rc = sc2(90, (u64)dir, 0711);
+        report_rc("chmod(/duetfs/synfs-mdir,0711)", dir_chmod_rc);
+        dir_after_chmod = stat_mode(dir);
+        report_rc("rmdir(/duetfs/synfs-mdir)", sc1(84, (u64)dir));
+    }
+
+    // mknod of a regular file stores its permission bits (0640 & ~022).
+    const char* nod = "/duetfs/synfs-mnod";
+    sc1(87, (u64)nod);
+    const i64 mknod_rc = sc3(133 /*mknod*/, (u64)nod, 0100640 /*S_IFREG|0640*/, 0);
+    report_rc("mknod(/duetfs/synfs-mnod,S_IFREG|0640)", mknod_rc);
+    unsigned nod_mode = 0;
+    if (mknod_rc == 0)
+    {
+        nod_mode = stat_mode(nod);
+        report_rc("unlink(/duetfs/synfs-mnod)", sc1(87, (u64)nod));
+    }
+
+    const int ok = fd >= 0 && created == 0100745 && after_fchmod == 0100700 && chmod_rc == 0 &&
+                   after_chmod == 0100755 && mkdir_rc == 0 && dir_created == 040750 && dir_chmod_rc == 0 &&
+                   dir_after_chmod == 040711 && mknod_rc == 0 && nod_mode == 0100640;
     const char* head = ok ? "[duetfs-mode-selftest] PASS (" : "[duetfs-mode-selftest] FAIL (";
     int i = 0;
     while (*head)
@@ -185,6 +219,12 @@ static void duetfs_mode_probe(void)
     put_oct(&i, "fchmod", after_fchmod);
     fsbuf[i++] = ' ';
     put_oct(&i, "chmod+stat", after_chmod);
+    fsbuf[i++] = ' ';
+    put_oct(&i, "mkdir", dir_created);
+    fsbuf[i++] = ' ';
+    put_oct(&i, "dirchmod+stat", dir_after_chmod);
+    fsbuf[i++] = ' ';
+    put_oct(&i, "mknod", nod_mode);
     fsbuf[i++] = ')';
     fsbuf[i++] = '\n';
     sc3(1, 1, (u64)fsbuf, i);

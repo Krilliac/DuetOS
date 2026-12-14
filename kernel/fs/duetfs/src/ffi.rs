@@ -91,6 +91,10 @@ pub struct DuetFsLookupResult {
     pub node_id: u32,
     pub size_bytes: u32,
     pub child_count: u32,
+    /// Permission bits (`Node::mode`): the stored mode, else the kind's
+    /// default. Carried here so a stat resolves path and mode in one
+    /// `Fs::open` (0 on a miss).
+    pub mode: u32,
 }
 
 const KIND_MISS: u32 = u32::MAX;
@@ -373,6 +377,7 @@ pub unsafe extern "C" fn duetfs_lookup(
         node_id: 0,
         size_bytes: 0,
         child_count: 0,
+        mode: 0,
     };
     if !unsafe { ffi_write_optional(out, miss) } {
         return STATUS_INVALID;
@@ -395,6 +400,7 @@ pub unsafe extern "C" fn duetfs_lookup(
                 node_id: r.node_id,
                 size_bytes: r.node.size_bytes,
                 child_count: r.node.child_count,
+                mode: r.node.mode(),
             };
             if !unsafe { ffi_write_optional(out, result) } {
                 return STATUS_INVALID;
@@ -431,6 +437,7 @@ pub unsafe extern "C" fn duetfs_lookup_follow(
         node_id: 0,
         size_bytes: 0,
         child_count: 0,
+        mode: 0,
     };
     if !unsafe { ffi_write_optional(out, miss) } {
         return STATUS_INVALID;
@@ -453,6 +460,7 @@ pub unsafe extern "C" fn duetfs_lookup_follow(
                 node_id: r.node_id,
                 size_bytes: r.node.size_bytes,
                 child_count: r.node.child_count,
+                mode: r.node.mode(),
             };
             if !unsafe { ffi_write_optional(out, result) } {
                 return STATUS_INVALID;
@@ -930,7 +938,7 @@ pub struct DuetFsFsckReport {
 const _: () = {
     assert!(size_of::<DuetFsDevice>() == 32);
     assert!(align_of::<DuetFsDevice>() == 8);
-    assert!(size_of::<DuetFsLookupResult>() == 16);
+    assert!(size_of::<DuetFsLookupResult>() == 20);
     assert!(align_of::<DuetFsLookupResult>() == 4);
     assert!(size_of::<DuetFsDirEntry>() == 80);
     assert!(align_of::<DuetFsDirEntry>() == 4);

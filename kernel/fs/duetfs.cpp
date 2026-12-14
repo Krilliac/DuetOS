@@ -1223,6 +1223,19 @@ u32 DuetFsRenameTracked(const Device* dev, u32 mount_handle, const u8* old_path,
     return st;
 }
 
+u32 DuetFsSetModeTracked(const Device* dev, u32 mount_handle, u32 node_id, u64 generation, u32 mode)
+{
+    // Every retirement runs under g_tracked_unlink_lock, so holding it across
+    // the generation check and the store keeps the id from being retired (and
+    // reused by another file) in between.
+    sched::MutexLock(&g_tracked_unlink_lock);
+    u32 st = kStatusIo;
+    if (DuetFsNodeGeneration(mount_handle, node_id) == generation)
+        st = duetfs_set_mode(dev, node_id, mode);
+    sched::MutexUnlock(&g_tracked_unlink_lock);
+    return st;
+}
+
 void DuetFsSelfTest()
 {
     ZeroBytes(g_scratch_image, kBootImageBytes);

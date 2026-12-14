@@ -371,6 +371,7 @@ fn b7_ffi_read_only_device_reads_the_committed_state() {
         node_id: 0,
         size_bytes: 0,
         child_count: 0,
+        mode: 0,
     };
     assert_eq!(unsafe { duetfs_lookup(&desc, path.as_ptr(), path.len(), &mut lr) }, 0);
     let mut out = [0u8; 16];

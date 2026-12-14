@@ -1196,8 +1196,11 @@ u32 LinuxDirFdPerm(const core::Process* p, const char* dir_path)
     const fs::VfsNode vnode = fs::VfsResolveForProcess(p, dir_path, 256);
     if (vnode.backend != fs::VfsBackend::DuetFs || vnode.duetfs_kind != fs::duetfs::kKindDir)
         return kDirDefault;
-    return fs::duetfs::DuetFsNodeModeOr(vnode.duetfs_block_handle, vnode.duetfs_node_id, kDirDefault) &
-           fs::duetfs::kModePermMask;
+    // The resolve's lookup carried the mode; ask by node id only when it did not.
+    const u32 perm = vnode.duetfs_mode_known
+                         ? vnode.duetfs_mode
+                         : fs::duetfs::DuetFsNodeModeOr(vnode.duetfs_block_handle, vnode.duetfs_node_id, kDirDefault);
+    return perm & fs::duetfs::kModePermMask;
 }
 } // namespace
 
@@ -1431,11 +1434,16 @@ i64 LinuxStatCanonicalPath(core::Process* p, const char* canon, bool follow_fina
             if (vnode.backend == fs::VfsBackend::DuetFs)
             {
                 // DuetFS stores permission bits (owner decision 2026-12-13);
-                // a node that never had one reports its kind's default.
+                // a node that never had one reports its kind's default. The
+                // resolve's lookup carried the mode, so the stat opens the
+                // volume once; only a node resolved without one (a jailed
+                // walk ending on a file) is asked again by id.
                 const bool is_dir = vnode.duetfs_kind == fs::duetfs::kKindDir;
-                const u32 perm =
-                    fs::duetfs::DuetFsNodeModeOr(vnode.duetfs_block_handle, vnode.duetfs_node_id,
-                                                 is_dir ? fs::duetfs::kModeDefaultDir : fs::duetfs::kModeDefaultFile);
+                const u32 perm = vnode.duetfs_mode_known
+                                     ? vnode.duetfs_mode
+                                     : fs::duetfs::DuetFsNodeModeOr(vnode.duetfs_block_handle, vnode.duetfs_node_id,
+                                                                    is_dir ? fs::duetfs::kModeDefaultDir
+                                                                           : fs::duetfs::kModeDefaultFile);
                 const u32 mode = (is_dir ? 0x4000u : 0x8000u) | (perm & fs::duetfs::kModePermMask);
                 if (!follow_final_symlink && vnode.duetfs_kind == fs::duetfs::kKindSymlink)
                 {
@@ -1520,6 +1528,56 @@ i64 LinuxStatCanonicalPath(core::Process* p, const char* canon, bool follow_fina
 
 namespace
 {
+
+// open(O_CREAT) of a DuetFS name that does not resolve: create it with
+// LinuxCreateModeBits(mode) stored in the node before the name is published
+// (owner decision 2026-12-13) and describe the new node in *vnode. 0 or the
+// errno. Without O_CREAT the miss is ENOENT. A read-only mapping or device
+// fails as lookup_open does: the parent walk's error first, then EROFS.
+i64 LinuxDuetFsOpenCreate(core::Process* p, const fs::VfsBackendTarget& mapped, u64 flags, u64 mode, fs::VfsNode* vnode)
+{
+    if ((flags & kO_CREAT) == 0)
+        return kENOENT;
+    if ((flags & kO_DIRECTORY) != 0)
+        return kENOTDIR;
+    if (!core::ProcessHasCap(p, core::kCapFsWrite))
+    {
+        core::RecordSandboxDenial(core::kCapFsWrite);
+        return kEACCES;
+    }
+    if (const i64 rorc = LinuxDuetFsReadOnlyCreateError(mapped.handle, mapped.backend_path, mapped.read_only, false);
+        rorc != 0)
+        return rorc;
+    if (::duetos::security::CanaryCheck(mapped.backend_path, "open-O_CREAT"))
+        return kEACCES;
+    if (::duetos::security::PersistenceCheck(mapped.backend_path, "open-O_CREAT"))
+        return kEACCES;
+    const auto dev = fs::duetfs::DeviceForMountHandle(mapped.handle);
+    if (dev.read == nullptr)
+        return kEIO;
+    u32 new_id = 0;
+    const u64 blen = StrLen(mapped.backend_path);
+    const u32 create_mode = LinuxCreateModeBits(mode, false);
+    const u32 cst =
+        fs::duetfs::duetfs_create_path_mode(&dev, reinterpret_cast<const u8*>(mapped.backend_path),
+                                            static_cast<usize>(blen + 1), fs::duetfs::kKindFile, create_mode, &new_id);
+    if (cst == fs::duetfs::kStatusReadOnly)
+        return kEROFS;
+    if (cst == fs::duetfs::kStatusNotFound)
+        return kENOENT;
+    if (cst != fs::duetfs::kStatusOk)
+        return kEIO;
+    vnode->backend = fs::VfsBackend::DuetFs;
+    vnode->duetfs_block_handle = mapped.handle;
+    vnode->duetfs_node_id = new_id;
+    vnode->duetfs_kind = fs::duetfs::kKindFile;
+    vnode->duetfs_size_bytes = 0;
+    vnode->duetfs_mode = create_mode;
+    vnode->duetfs_mode_known = true;
+    fs::FsWatchPublishOnVolume(fs::FsWatchVolume{static_cast<u32>(mapped.backend), mapped.handle}, mapped.backend_path,
+                               fs::FsWatchMask::kCreate);
+    return 0;
+}
 
 // Open an already-resolved canonical path (the body shared by openat and
 // openat2). `canon` is a kernel buffer: openat2 validates its RESOLVE_*
@@ -1693,43 +1751,9 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
             {
                 if (vnode.backend != fs::VfsBackend::DuetFs)
                 {
-                    if ((flags & kO_CREAT) == 0)
-                        return kENOENT;
-                    if ((flags & kO_DIRECTORY) != 0)
-                        return kENOTDIR;
-                    if (!core::ProcessHasCap(p, core::kCapFsWrite))
-                    {
-                        core::RecordSandboxDenial(core::kCapFsWrite);
-                        return kEACCES;
-                    }
-                    if (::duetos::security::CanaryCheck(mapped.backend_path, "open-O_CREAT"))
-                        return kEACCES;
-                    if (::duetos::security::PersistenceCheck(mapped.backend_path, "open-O_CREAT"))
-                        return kEACCES;
-                    const auto dev = fs::duetfs::DeviceForMountHandle(mapped.handle);
-                    if (dev.read == nullptr)
-                        return kEIO;
-                    u32 new_id = 0;
-                    const u64 blen = StrLen(mapped.backend_path);
-                    // DuetFS stores the create mode (owner decision
-                    // 2026-12-13): mode & 07777 & ~umask, set in the node
-                    // before the name is published.
-                    const u32 cst = fs::duetfs::duetfs_create_path_mode(
-                        &dev, reinterpret_cast<const u8*>(mapped.backend_path), static_cast<usize>(blen + 1),
-                        fs::duetfs::kKindFile, LinuxCreateModeBits(mode, false), &new_id);
-                    if (cst == fs::duetfs::kStatusReadOnly)
-                        return kEROFS;
-                    if (cst == fs::duetfs::kStatusNotFound)
-                        return kENOENT;
-                    if (cst != fs::duetfs::kStatusOk)
-                        return kEIO;
-                    vnode.backend = fs::VfsBackend::DuetFs;
-                    vnode.duetfs_block_handle = mapped.handle;
-                    vnode.duetfs_node_id = new_id;
-                    vnode.duetfs_kind = fs::duetfs::kKindFile;
-                    vnode.duetfs_size_bytes = 0;
-                    fs::FsWatchPublishOnVolume(fs::FsWatchVolume{static_cast<u32>(mapped.backend), mapped.handle},
-                                               mapped.backend_path, fs::FsWatchMask::kCreate);
+                    const i64 crc = LinuxDuetFsOpenCreate(p, mapped, flags, mode, &vnode);
+                    if (crc != 0)
+                        return crc;
                 }
                 else if ((flags & kO_EXCL) != 0 && (flags & kO_CREAT) != 0)
                 {

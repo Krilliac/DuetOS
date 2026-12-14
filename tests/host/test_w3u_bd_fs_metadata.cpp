@@ -31,6 +31,10 @@
  *    DuetFsChmodPath / Fd, ChmodCanonical, MknodCanonicalAt) is extracted
  *    verbatim; the DuetFS FFI is faked over a node table that stores the
  *    mode word the way the on-disk format does.
+ *  - fu-modes review: mknod and open(O_CREAT) (LinuxDuetFsOpenCreate) on a
+ *    read-only DuetFS mount or device fail in Linux's order (parent walk,
+ *    then EEXIST, then EROFS) and create nothing; fchmod of a removed
+ *    directory's fd succeeds, as on Linux.
  *
  * W3UBD_RED_HEAD=1 is the RED build against the pre-fix tmpfs.cpp and
  * syscall_fs_mut.cpp: the tests that need the new RamVol APIs are skipped
@@ -388,7 +392,13 @@ extern "C" u32 duetfs_lookup_follow(const Device*, const u8* path, usize, Lookup
     out->node_id = it->second.id;
     out->size_bytes = 0;
     out->child_count = 0;
+    out->mode = DuetPerm(it->second);
     return kStatusOk;
+}
+// The volume holds no symlinks, so the lstat-style lookup is the same walk.
+extern "C" u32 duetfs_lookup(const Device* dev, const u8* path, usize path_max, LookupResult* out)
+{
+    return duetfs_lookup_follow(dev, path, path_max, out);
 }
 u32 FakeSetMode(const Device* dev, DuetNode* node, u32 mode)
 {
@@ -410,6 +420,14 @@ extern "C" u32 duetfs_set_mode_path(const Device* dev, const u8* path, usize, u3
 extern "C" u32 duetfs_set_mode(const Device* dev, u32 node_id, u32 mode)
 {
     return FakeSetMode(dev, DuetById(node_id), mode);
+}
+// The generation check and the store are one call in the kernel (under the
+// lock every retirement takes); the fake keeps the same contract.
+u32 DuetFsSetModeTracked(const Device* dev, u32 mount_handle, u32 node_id, u64 generation, u32 mode)
+{
+    if (DuetFsNodeGeneration(mount_handle, node_id) != generation)
+        return kStatusIo;
+    return duetfs_set_mode(dev, node_id, mode);
 }
 extern "C" u32 duetfs_create_path_mode(const Device* dev, const u8* path, usize, u32 kind, u32 mode, u32* out_node_id)
 {
@@ -676,7 +694,14 @@ bool ResolveRamVolForMutation(const core::Process*, const char* canon, char (&ou
 #include "fumodes_mknod_canonical_at.inc"
 #include "w3ubd_chown_canonical_at.inc"
 #include "w3ubd_touch_canonical_at.inc"
+
+// syscall_file.cpp's open(2) flag constants (file-local there, same values).
+[[maybe_unused]] constexpr u64 kO_CREAT = 0x40;
+[[maybe_unused]] constexpr u64 kO_DIRECTORY = 0x10000;
+#include "fumodes_str_len.inc"
+#include "fumodes_duetfs_open_create.inc"
 } // namespace
+#include "fumodes_ro_create_error.inc"
 
 #include "w3ubd_do_fchmodat.inc"
 #include "w3ubd_do_fchmodat2.inc"
@@ -1012,6 +1037,79 @@ void TestMknodRegularOnDuetFs()
     ResetDuetVolume();
 }
 
+// fu-modes review: a create on a read-only DuetFS mapping (/duetro) or a
+// read-only device fails as Linux's filename_create (mknod, mkdir) and
+// lookup_open (open(O_CREAT)) do: the parent walk's error first, then EEXIST
+// for an existing name (mknod; open leaves that to O_EXCL), then EROFS.
+// Nothing is created and nothing is published.
+void TestDuetFsReadOnlyCreateOrder()
+{
+    ResetDuetVolume();
+    g_events.clear();
+    // mknod: an existing name is EEXIST before EROFS (was EROFS).
+    EXPECT_EQ(DoMknod(P("/duetro/f"), 0100644, 0), kEEXIST);
+    EXPECT_EQ(DoMknod(P("/duetro/d"), 0100644, 0), kEEXIST);
+    EXPECT_EQ(DoMknod(P("/duetro/nodir/x"), 0100644, 0), kENOENT);
+    EXPECT_EQ(DoMknod(P("/duetro/f/x"), 0100644, 0), kENOTDIR);
+    EXPECT_EQ(DoMknod(P("/duetro/new"), 0100644, 0), kEROFS);
+    g_duet_device_ro = true;
+    EXPECT_EQ(DoMknod(P("/duet/f"), 0100644, 0), kEEXIST);
+    EXPECT_EQ(DoMknod(P("/duet/d/x"), 0100644, 0), kEROFS);
+    g_duet_device_ro = false;
+
+    // open(O_CREAT) of a name that does not resolve (was: created on the
+    // read-only mapping).
+    constexpr u64 kOWronly = 1;
+    fs::VfsBackendTarget ro{};
+    ro.backend = fs::VfsBackend::DuetFs;
+    ro.handle = 1;
+    ro.read_only = true;
+    fs::VfsNode vnode{};
+    std::strcpy(ro.backend_path, "/new");
+    EXPECT_EQ(LinuxDuetFsOpenCreate(&g_proc, ro, kO_CREAT | kOWronly, 0644, &vnode), kEROFS);
+    std::strcpy(ro.backend_path, "/nodir/x");
+    EXPECT_EQ(LinuxDuetFsOpenCreate(&g_proc, ro, kO_CREAT | kOWronly, 0644, &vnode), kENOENT);
+    std::strcpy(ro.backend_path, "/f/x");
+    EXPECT_EQ(LinuxDuetFsOpenCreate(&g_proc, ro, kO_CREAT | kOWronly, 0644, &vnode), kENOTDIR);
+    std::strcpy(ro.backend_path, "/new");
+    EXPECT_EQ(LinuxDuetFsOpenCreate(&g_proc, ro, kOWronly, 0644, &vnode), kENOENT); // no O_CREAT
+    fs::VfsBackendTarget rw = ro;
+    rw.read_only = false;
+    g_duet_device_ro = true;
+    EXPECT_EQ(LinuxDuetFsOpenCreate(&g_proc, rw, kO_CREAT | kOWronly, 0644, &vnode), kEROFS);
+    g_duet_device_ro = false;
+    EXPECT_TRUE(vnode.backend != fs::VfsBackend::DuetFs);
+    EXPECT_EQ(g_duet_nodes.count("/new") + g_duet_nodes.count("/x") + g_duet_nodes.count("/d/x"), 0u);
+    EXPECT_EQ(g_events.size(), 0u);
+
+    // Writable: created with mode & 07777 & ~022, and the vnode carries the
+    // mode so the open's later stat needs no second volume open.
+    EXPECT_EQ(LinuxDuetFsOpenCreate(&g_proc, rw, kO_CREAT | kOWronly, 04777, &vnode), 0);
+    EXPECT_EQ(StatModeAt("/duet/new"), 0104755u);
+    EXPECT_TRUE(vnode.backend == fs::VfsBackend::DuetFs);
+    EXPECT_TRUE(vnode.duetfs_mode_known);
+    EXPECT_EQ(vnode.duetfs_mode, 04755u);
+    EXPECT_EQ(vnode.duetfs_node_id, g_duet_nodes["/new"].id);
+    EXPECT_EQ(g_events.size(), 1u);
+    ResetDuetVolume();
+}
+
+// fu-modes review: fchmod of a directory fd whose directory was removed
+// succeeds, as on Linux (the inode lives on for the fd); was ENOENT.
+void TestFchmodRemovedDirectoryFd()
+{
+    ResetDuetVolume();
+    g_fd = core::Process::LinuxFd{};
+    g_fd.state = 11;
+    std::strcpy(g_fd.path, "/duet/gone");
+    EXPECT_EQ(DoFchmod(3, 0700), 0);
+    EXPECT_EQ(g_duet_nodes.count("/gone"), 0u);
+    std::strcpy(g_fd.path, "/tmp/gone");
+    EXPECT_EQ(DoFchmod(3, 0700), 0);
+    g_fd = core::Process::LinuxFd{};
+    ResetDuetVolume();
+}
+
 // fu-modes: the permission bits the Linux create paths give a node on a
 // filesystem that stores modes (open(O_CREAT) / mknod / mkdir): the request
 // masked by S_IALLUGO (mkdir: S_IRWXUGO | S_ISVTX) and by umask 022.
@@ -1253,6 +1351,8 @@ int main()
 #endif
     TestDuetFsChmodStores();
     TestMknodRegularOnDuetFs();
+    TestDuetFsReadOnlyCreateOrder();
+    TestFchmodRemovedDirectoryFd();
     TestCreateModeBits();
     TestFatChmodChownQuiet();
     TestQuietIsFatOnly();

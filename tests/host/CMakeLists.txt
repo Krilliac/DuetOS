@@ -5204,6 +5204,8 @@ host_kernel_function_optional(fs_duetfs_link_generation_wave26 fs/duetfs.cpp "u3
 host_kernel_function(fs_duetfs_link_generation_wave26 fs/duetfs.cpp "u64 DuetFsNodeGeneration" dfs_node_generation)
 host_kernel_function(fs_duetfs_link_generation_wave26 fs/duetfs.cpp "u32 DuetFsUnlinkPathTracked" dfs_unlink_path_tracked)
 host_kernel_function(fs_duetfs_link_generation_wave26 fs/duetfs.cpp "u32 DuetFsRenameTracked" dfs_rename_tracked)
+# fu-modes review: fchmod by node id checks the generation and stores in one hold of the retirement lock.
+host_kernel_function(fs_duetfs_link_generation_wave26 fs/duetfs.cpp "u32 DuetFsSetModeTracked" dfs_set_mode_tracked)
 
 # Deep pass C-S2/C-S8 (NVMe): SubmitAndWait matches completions by CID/SQID,
 # discards stale CQEs, reclaims a timed-out command (Abort, else CC.EN=0
@@ -5614,6 +5616,8 @@ host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut
 host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 LinuxTruncateLengthError" w2j_truncate_length_error)
 host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 UnlinkCanonical" w2j_unlink_canonical)
 host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 MkdirCanonical" w2j_mkdir_canonical)
+host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "bool CopyMutPath" w2j_copy_mut_path)
+host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 LinuxDuetFsReadOnlyCreateError" w2j_ro_create_error)
 host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 RmdirCanonical" w2j_rmdir_canonical)
 host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "bool Fat32NoReplaceAllow" w2j_fat32_noreplace_allow)
 host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 RenameFlagsError" w2j_rename_flags_error)
@@ -7140,6 +7144,11 @@ host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut
 host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 MknodCanonicalAt" fumodes_mknod_canonical_at)
 host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DoMknod" fumodes_do_mknod)
 host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DoMknodat" fumodes_do_mknodat)
+# fu-modes review: create on a read-only DuetFS mapping / device fails in Linux's order (parent walk, EEXIST,
+# then EROFS) for mknod and open(O_CREAT); the gate and the O_CREAT create arm are extracted verbatim.
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 LinuxDuetFsReadOnlyCreateError" fumodes_ro_create_error)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_file.cpp "u64 StrLen" fumodes_str_len)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_file.cpp "i64 LinuxDuetFsOpenCreate" fumodes_duetfs_open_create)
 # w3u-bc: Linux file I/O (triage group C): append section, DuetFS/FAT32 live end, writev units,
 # RWF_* flags, fsync (files, directories, kCapFsWrite gate), sendfile position.
 add_host_test(linux_file_io_w3ubc)

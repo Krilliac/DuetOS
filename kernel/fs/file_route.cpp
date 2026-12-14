@@ -2029,10 +2029,14 @@ bool StatPathForProcess(::duetos::core::Process* proc, const char* path, u64* ou
             *out_is_dir = VfsNodeIsDir(node);
         if (out_read_only != nullptr && node.backend == VfsBackend::DuetFs && node.duetfs_kind == duetfs::kKindFile)
         {
+            // The resolve's lookup carried the mode; ask by node id only when
+            // it did not (a jailed walk ending on a file).
             constexpr u32 kOwnerWrite = 0200;
-            *out_read_only =
-                (duetfs::DuetFsNodeModeOr(node.duetfs_block_handle, node.duetfs_node_id, duetfs::kModeDefaultFile) &
-                 kOwnerWrite) == 0;
+            const u32 perm =
+                node.duetfs_mode_known
+                    ? node.duetfs_mode
+                    : duetfs::DuetFsNodeModeOr(node.duetfs_block_handle, node.duetfs_node_id, duetfs::kModeDefaultFile);
+            *out_read_only = (perm & kOwnerWrite) == 0;
         }
         return true;
     }

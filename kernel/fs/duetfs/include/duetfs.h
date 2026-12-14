@@ -161,8 +161,12 @@ struct LookupResult
     u32 node_id;
     u32 size_bytes;
     u32 child_count;
+    // Permission bits (0..=kModePermMask): the stored mode, else the kind's
+    // default. Returned with the lookup so a stat is one volume open; 0 on
+    // a miss.
+    u32 mode;
 };
-static_assert(sizeof(LookupResult) == 16);
+static_assert(sizeof(LookupResult) == 20);
 static_assert(alignof(LookupResult) == 4);
 inline constexpr u32 kKindMiss = 0xFFFFFFFFu;
 

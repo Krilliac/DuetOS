@@ -306,6 +306,15 @@ i64 LinuxWriteVirtualFile(core::Process* p, const core::Process::LinuxFd& snap, 
 bool LinuxFillStatFromSnapshot(core::Process* p, const core::Process::LinuxFd& snap, u8* out_stat_144);
 i64 LinuxStatCanonicalPath(core::Process* p, const char* canon_path, bool follow_final_symlink, u8* out_stat_144);
 
+// Create gate for DuetFS (defined in syscall_fs_mut.cpp, consumed by mkdir /
+// mknod there and open(O_CREAT) in syscall_file.cpp): 0 when the mapping
+// and the device of mount `duet_handle` are writable, else the errno a
+// create of volume-relative `sub` fails with, in Linux's order -- the parent
+// walk's ENOENT / ENOTDIR / ELOOP, then EEXIST for an existing name when
+// `existing_is_eexist` (mkdir / mknod; open(O_CREAT) already knows the name
+// is absent), then EROFS.
+i64 LinuxDuetFsReadOnlyCreateError(u32 duet_handle, const char* sub, bool mapping_read_only, bool existing_is_eexist);
+
 // Memfd backing helpers (defined in extra_syscalls.cpp, consumed by
 // syscall_mm.cpp for MAP_SHARED/MAP_PRIVATE, syscall_io.cpp for read/write,
 // and syscall_fs_mut.cpp for ftruncate).

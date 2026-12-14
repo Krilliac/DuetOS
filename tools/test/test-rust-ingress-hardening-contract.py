@@ -263,7 +263,7 @@ class RustIngressHardeningContract(unittest.TestCase):
     def test_duetfs_layout_and_resource_constants_are_paired(self) -> None:
         pairs = {
             "DuetFsDevice": ("Device", 32, 8),
-            "DuetFsLookupResult": ("LookupResult", 16, 4),
+            "DuetFsLookupResult": ("LookupResult", 20, 4),  # + mode (fu-modes review)
             "DuetFsDirEntry": ("DirEntry", 80, 4),
             "DuetFsFsckReport": ("FsckReport", 32, 4),
         }

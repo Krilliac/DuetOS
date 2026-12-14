@@ -5,20 +5,23 @@
 //     keep the kind and the data, and leave fsck clean;
 //   - symlinks, unused nodes, stray bits and read-only devices are refused;
 //   - a malformed mode word fails node validation (fail closed);
-//   - the FFI surface (create_path_mode, node_mode, set_mode, set_mode_path).
+//   - the FFI surface (create_path_mode, node_mode, set_mode, set_mode_path);
+//   - duetfs_lookup / duetfs_lookup_follow carry the mode, so a stat costs
+//     one Fs::open (it took two when the mode was a separate node_mode call).
 
 use core::ffi::c_void;
 
 use crate::block_dev::BlockDevice;
 use crate::ffi::{
-    duetfs_create_path, duetfs_create_path_mode, duetfs_create_symlink, duetfs_fsck, duetfs_link, duetfs_mkfs,
-    duetfs_node_mode, duetfs_set_mode, duetfs_set_mode_path, DuetFsDevice, DuetFsFsckReport,
+    duetfs_create_path, duetfs_create_path_mode, duetfs_create_symlink, duetfs_fsck, duetfs_link, duetfs_lookup,
+    duetfs_lookup_follow, duetfs_mkfs, duetfs_node_mode, duetfs_set_mode, duetfs_set_mode_path, DuetFsDevice,
+    DuetFsFsckReport, DuetFsLookupResult,
 };
 use crate::format::{
     BLOCK_SIZE, NODES_PER_BLOCK, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_SYMLINK, NODE_MODE_STORED, NODE_SIZE,
     ROOT_NODE_ID,
 };
-use crate::fs::{Fs, FsError};
+use crate::fs::{Fs, FsError, FS_OPENS};
 use crate::test_support::VecBlockDev;
 
 const STATUS_OK: u32 = 0;
@@ -358,5 +361,106 @@ fn ffi_mode_roundtrip() {
         );
         assert_eq!(duetfs_node_mode(&desc, plain_id, &mut mode), STATUS_OK);
         assert_eq!(mode, 0o751);
+    }
+}
+
+fn fs_opens() -> u64 {
+    FS_OPENS.with(|n| n.get())
+}
+
+const MISS: DuetFsLookupResult = DuetFsLookupResult {
+    kind: u32::MAX,
+    node_id: 0,
+    size_bytes: 0,
+    child_count: 0,
+    mode: 0,
+};
+
+#[test]
+fn lookup_carries_the_mode_so_a_stat_is_one_open() {
+    let mut backing = VecBlockDev::new(128);
+    let desc = DuetFsDevice {
+        cookie: (&mut backing as *mut VecBlockDev).cast::<c_void>(),
+        block_count: 128,
+        read_only: 0,
+        read: Some(vec_read_cb),
+        write: Some(vec_write_cb),
+    };
+    let plain = c"/plain".to_bytes_with_nul();
+    let exe = c"/exe".to_bytes_with_nul();
+    let dir = c"/dir".to_bytes_with_nul();
+    let link = c"/link".to_bytes_with_nul();
+    let missing = c"/missing".to_bytes_with_nul();
+    let target = c"/exe".to_bytes();
+    unsafe {
+        assert_eq!(duetfs_mkfs(&desc), STATUS_OK);
+        let (mut plain_id, mut exe_id, mut dir_id, mut link_id) = (0u32, 0u32, 0u32, 0u32);
+        assert_eq!(
+            duetfs_create_path(&desc, plain.as_ptr(), plain.len(), NODE_KIND_FILE, &mut plain_id),
+            STATUS_OK
+        );
+        assert_eq!(
+            duetfs_create_path_mode(&desc, exe.as_ptr(), exe.len(), NODE_KIND_FILE, 0o4750, &mut exe_id),
+            STATUS_OK
+        );
+        assert_eq!(
+            duetfs_create_path_mode(&desc, dir.as_ptr(), dir.len(), NODE_KIND_DIR, 0o700, &mut dir_id),
+            STATUS_OK
+        );
+        assert_eq!(
+            duetfs_create_symlink(
+                &desc,
+                link.as_ptr(),
+                link.len(),
+                target.as_ptr(),
+                target.len(),
+                &mut link_id
+            ),
+            STATUS_OK
+        );
+
+        // The pre-fix stat: lookup, then node_mode -- two opens.
+        let mut lr = MISS;
+        let mut mode = 0u32;
+        let before = fs_opens();
+        assert_eq!(duetfs_lookup(&desc, exe.as_ptr(), exe.len(), &mut lr), STATUS_OK);
+        assert_eq!(duetfs_node_mode(&desc, lr.node_id, &mut mode), STATUS_OK);
+        assert_eq!(fs_opens() - before, 2);
+        assert_eq!(mode, 0o4750);
+
+        // The stat now: the lookup alone, one open, same mode.
+        let before = fs_opens();
+        assert_eq!(duetfs_lookup(&desc, exe.as_ptr(), exe.len(), &mut lr), STATUS_OK);
+        assert_eq!(fs_opens() - before, 1);
+        assert_eq!((lr.node_id, lr.mode), (exe_id, 0o4750));
+
+        for (path, id, want) in [(plain, plain_id, 0o644), (dir, dir_id, 0o700)] {
+            let before = fs_opens();
+            assert_eq!(duetfs_lookup(&desc, path.as_ptr(), path.len(), &mut lr), STATUS_OK);
+            assert_eq!(fs_opens() - before, 1);
+            assert_eq!((lr.node_id, lr.mode), (id, want));
+        }
+
+        // lstat reports the link node's 0777; stat follows it to the target.
+        assert_eq!(duetfs_lookup(&desc, link.as_ptr(), link.len(), &mut lr), STATUS_OK);
+        assert_eq!((lr.node_id, lr.mode), (link_id, 0o777));
+        let before = fs_opens();
+        assert_eq!(
+            duetfs_lookup_follow(&desc, link.as_ptr(), link.len(), &mut lr),
+            STATUS_OK
+        );
+        assert_eq!(fs_opens() - before, 1);
+        assert_eq!((lr.node_id, lr.mode), (exe_id, 0o4750));
+
+        // A chmod shows up in the next lookup; a miss reports mode 0.
+        assert_eq!(duetfs_set_mode(&desc, plain_id, 0o600), STATUS_OK);
+        assert_eq!(duetfs_lookup(&desc, plain.as_ptr(), plain.len(), &mut lr), STATUS_OK);
+        assert_eq!(lr.mode, 0o600);
+        lr.mode = 0o777;
+        assert_eq!(
+            duetfs_lookup(&desc, missing.as_ptr(), missing.len(), &mut lr),
+            STATUS_NOT_FOUND
+        );
+        assert_eq!((lr.kind, lr.mode), (u32::MAX, 0));
     }
 }
