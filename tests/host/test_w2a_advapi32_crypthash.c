@@ -18,6 +18,7 @@
 
 #include <pthread.h>
 #include <sched.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 
 typedef unsigned int W2A_DWORD;
@@ -201,14 +202,17 @@ static void test_duplicate(void)
  * (which may land in the freed slot). Exactly one destroy may succeed and
  * the new object must survive. */
 static unsigned long long g_race_handle;
-static volatile int g_race_go;
-static volatile int g_race_ok[2];
+/* Start gate: the workers spin on it, so it is atomic (release by the
+ * opener, acquire by each worker). g_race_ok / g_race_new are written by
+ * one worker each and read only after pthread_join, which orders them. */
+static atomic_int g_race_go;
+static int g_race_ok[2];
 static unsigned long long g_race_new;
 
 static void* race_destroy(void* arg)
 {
     const int idx = (int)(long)arg;
-    while (!g_race_go)
+    while (!atomic_load_explicit(&g_race_go, memory_order_acquire))
     {
     }
     g_race_ok[idx] = CryptDestroyHash(g_race_handle);
@@ -218,7 +222,7 @@ static void* race_destroy(void* arg)
 static void* race_create(void* arg)
 {
     (void)arg;
-    while (!g_race_go)
+    while (!atomic_load_explicit(&g_race_go, memory_order_acquire))
     {
     }
     unsigned long long h = 0;
@@ -243,15 +247,14 @@ static void test_concurrent_destroy(void)
         W2A_EXPECT(CryptCreateHash(PROV, 0x8004, 0, 0, &g_race_handle) == 1);
         while (nfill < DUET_CAPI_SLOTS - 1 && CryptCreateHash(PROV, 0x8004, 0, 0, &fill[nfill]))
             ++nfill;
-        g_race_go = 0;
+        atomic_store_explicit(&g_race_go, 0, memory_order_relaxed);
         g_race_ok[0] = g_race_ok[1] = 0;
         g_race_new = 0;
         pthread_t t[3];
         pthread_create(&t[0], 0, race_destroy, (void*)0L);
         pthread_create(&t[1], 0, race_destroy, (void*)1L);
         pthread_create(&t[2], 0, race_create, 0);
-        __sync_synchronize();
-        g_race_go = 1;
+        atomic_store_explicit(&g_race_go, 1, memory_order_release);
         for (int i = 0; i < 3; ++i)
             pthread_join(t[i], 0);
         if (g_race_ok[0] + g_race_ok[1] != 1)

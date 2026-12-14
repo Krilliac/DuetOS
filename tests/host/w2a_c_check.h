@@ -93,6 +93,10 @@ static inline void w2a_rng_expected(unsigned char* out, unsigned int len, unsign
 
 /* ---- last-error mock --------------------------------------------------- */
 
-static unsigned int g_w2a_last_error = 0;
+/* Win32 last-error is per thread (the shipping DLLs set it through
+ * SYS_SETLASTERROR into the calling thread's slot), so the recorder is
+ * thread-local too: a test that calls the API from several threads sees
+ * only its own thread's error, and the writes never race. */
+static _Thread_local unsigned int g_w2a_last_error = 0;
 
 #endif /* DUETOS_W2A_C_CHECK_H */

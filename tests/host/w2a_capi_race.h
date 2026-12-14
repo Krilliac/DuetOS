@@ -16,6 +16,7 @@
 
 #include <pthread.h>
 #include <sched.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #define W2A_RACE_ITERS 1500
@@ -23,11 +24,16 @@
 static const unsigned char kW2aSha1Abc[20] = {0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e,
                                               0x25, 0x71, 0x78, 0x50, 0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d};
 
+/* g_w2a_race_handle is set before pthread_create (which orders it for the
+ * worker). destroyed / calls cross threads while both run, so they are
+ * sequentially consistent atomics: a worker that loads destroyed == 1 runs
+ * its next operation after the destroy returned. late_ok / bad_dup are
+ * written only by the worker and read only after pthread_join. */
 static unsigned long long g_w2a_race_handle;
-static volatile int g_w2a_race_destroyed;
-static volatile int g_w2a_race_calls;
-static volatile int g_w2a_race_late_ok;
-static volatile int g_w2a_race_bad_dup;
+static atomic_int g_w2a_race_destroyed;
+static atomic_int g_w2a_race_calls;
+static int g_w2a_race_late_ok;
+static int g_w2a_race_bad_dup;
 static unsigned char g_w2a_race_buf[8192];
 
 /* SHA-1 of the object after appending tail; 1 if it equals SHA-1("abc"). */
@@ -59,10 +65,9 @@ static void* w2a_race_hash_thread(void* arg)
     (void)arg;
     for (;;)
     {
-        const int destroyed_before = g_w2a_race_destroyed;
-        __sync_synchronize();
+        const int destroyed_before = atomic_load(&g_w2a_race_destroyed);
         const unsigned int err = duet_capi_hash_data(g_w2a_race_handle, g_w2a_race_buf, sizeof(g_w2a_race_buf), 0);
-        __sync_fetch_and_add(&g_w2a_race_calls, 1);
+        atomic_fetch_add(&g_w2a_race_calls, 1);
         if (err != 0)
             return 0;
         if (destroyed_before)
@@ -75,11 +80,10 @@ static void* w2a_race_dup_thread(void* arg)
     (void)arg;
     for (;;)
     {
-        const int destroyed_before = g_w2a_race_destroyed;
-        __sync_synchronize();
+        const int destroyed_before = atomic_load(&g_w2a_race_destroyed);
         unsigned long long d = 0;
         const unsigned int err = duet_capi_duplicate(g_w2a_race_handle, 0, 0, &d);
-        __sync_fetch_and_add(&g_w2a_race_calls, 1);
+        atomic_fetch_add(&g_w2a_race_calls, 1);
         if (err == DUET_CAPI_NTE_NO_MEMORY)
             continue;
         if (err != 0)
@@ -105,13 +109,13 @@ static void w2a_race_run(void* (*worker)(void*), int dup_mode, int iter, int* co
         W2A_EXPECT(duet_capi_hash_data(g_w2a_race_handle, (const unsigned char*)"ab", 2, 0) == 0);
     while (nfill < DUET_CAPI_SLOTS - 2 && duet_capi_create(DUET_CAPI_CALG_SHA1, 0, 0, &fill[nfill]) == 0)
         ++nfill;
-    g_w2a_race_destroyed = 0;
-    g_w2a_race_calls = 0;
+    atomic_store(&g_w2a_race_destroyed, 0);
+    atomic_store(&g_w2a_race_calls, 0);
     g_w2a_race_late_ok = 0;
     g_w2a_race_bad_dup = 0;
     pthread_t t;
     pthread_create(&t, 0, worker, 0);
-    while (g_w2a_race_calls < 1 + (iter & 3))
+    while (atomic_load(&g_w2a_race_calls) < 1 + (iter & 3))
     {
     }
     for (volatile int d = 0; d < (iter * 37) % 2000; ++d)
@@ -119,8 +123,7 @@ static void w2a_race_run(void* (*worker)(void*), int dup_mode, int iter, int* co
     }
     if (duet_capi_destroy(g_w2a_race_handle) != 0)
         ++*destroy_failed;
-    __sync_synchronize();
-    g_w2a_race_destroyed = 1;
+    atomic_store(&g_w2a_race_destroyed, 1);
     const unsigned long long nh = w2a_race_create();
     if (nh == 0 || !w2a_race_finish_is_abc(nh, "abc"))
         ++*corrupt;
