@@ -7254,6 +7254,7 @@ host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio.cpp "bool VirtioPciDeta
 host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio.cpp "::duetos::core::Result<void> VirtioShutdown" w3uc2_virtio_shutdown)
 host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_balloon.cpp "void VirtioBalloonQuiesce" w3uc2_balloon_quiesce)
 host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_vsock.cpp "void VirtioVsockQuiesce" w3uc2_vsock_quiesce)
+host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_rng.cpp "void VirtioRngQuiesce" w3uc2_rng_quiesce)
 # w3s-cf: PCI ECAM planner refuses non-zero segment groups (S21) so the 64 MiB ECAM budget goes to reachable buses.
 add_host_test(pci_ecam_segment_w3scf)
 target_compile_definitions(test_pci_ecam_segment_w3scf PRIVATE DUETOS_HOST_TEST=1)

@@ -100,7 +100,7 @@ gone) the device may still DMA or act on buffers it fetched, so every caller
 keeps its rings, buffers and MSI-X vector allocated (bounded leak, one WARN;
 a kept vector is quarantined: its field is cleared, its handler stays bound):
 virtio-blk (quiesce, detach, failed probe), console, input (quiesce and the
-probe's poll-worker failure path), scsi, vsock and balloon. vsock still
+probe's poll-worker failure path), scsi, vsock, balloon and rng. vsock still
 resets its stream table, guest CID and TX flag on that path. The DMA identity
 is still released fail-closed, so an isolating IOMMU blocks whatever the
 device attempts. virtio-blk latches the result in `reset_unconfirmed` (set by
@@ -112,8 +112,7 @@ up, so `VirtioQueueSetup` refuses every later virtio-blk probe and the disk
 cannot re-attach until reboot (fail-safe; `GAP` marker in `VirtioBlkDetach`;
 vsock behaves the same way). A failed request
 still returns its caller's buffer after an unconfirmed quiesce (GAP marker
-in `VirtioBlkSubmitAndWait`). virtio-rng's quiesce does not yet act on the
-result.
+in `VirtioBlkSubmitAndWait`).
 
 **Device config window.** Every class driver reads a `device_cfg` field only
 when `VirtioDeviceCfgCovers(device_cfg_length, offset, bytes)` holds; a

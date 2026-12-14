@@ -375,7 +375,23 @@ void VirtioConsoleQuiesce()
 {
     ++g_quiesces;
 }
-void VirtioRngQuiesce() {}
+struct RngState
+{
+    VirtioPciLayout layout;
+    VirtioQueue q;
+    sync::SpinLock vq_lock;
+    mm::PhysAddr buf_phys;
+    void* buf_virt;
+    mm::DmaDevice* buf_dma;
+    bool req_in_flight;
+    u8 irq_vector;
+    volatile u8 req_done;
+    u32 completed_len;
+    u64 irq_completions;
+    bool entropy_pulled;
+};
+RngState g_rng = {};
+#include "w3uc2_rng_quiesce.inc"
 void VirtioScsiQuiesce() {}
 
 #include "w3uc2_pci_detach_device.inc"
@@ -559,6 +575,11 @@ void TestParkRequiresBmeOffAndResetAck()
     EXPECT_TRUE(Contains(vsock, "const bool quiescent = VirtioPciParkUnclaimed(&g_vsock.layout);"));
     EXPECT_TRUE(vs_check != std::string::npos && vs_check < vsock.find("IrqFreeVector(") &&
                 vs_check < vsock.find("VirtioQueueTeardown("));
+    const std::string rng = FunctionBody(ReadKernel("drivers/virtio/virtio_rng.cpp"), "void VirtioRngQuiesce(");
+    EXPECT_TRUE(Contains(rng, "const bool quiescent = VirtioPciParkUnclaimed(&g_rng.layout);"));
+    EXPECT_TRUE(Contains(rng, "if (!quiescent)"));
+    EXPECT_TRUE(rng.find("if (quiescent)") < rng.find("IrqFreeVector(") &&
+                rng.find("if (!quiescent)") < rng.find("VirtioQueueTeardown("));
 }
 
 // C-B22: a probe-time reset that never reads back 0 is a failure.
@@ -807,6 +828,47 @@ void TestVsockUnconfirmedQuiesceResetsState()
     g_park_ok = true;
 }
 
+// C-U4 in virtio-rng: an unconfirmed stop quarantines the vector and retains
+// the ring and entropy DMA page while still unpublishing state so a quarantined
+// ISR sees q.up == false.
+void TestRngUnconfirmedQuiesceRetainsResources()
+{
+    for (int confirmed = 0; confirmed <= 1; ++confirmed)
+    {
+        g_rng = RngState{};
+        static u8 entropy_page[64];
+        static int dma_token;
+        g_rng.q.up = true;
+        g_rng.irq_vector = 0x52;
+        g_rng.buf_phys = 0xE000;
+        g_rng.buf_virt = entropy_page;
+        g_rng.buf_dma = reinterpret_cast<mm::DmaDevice*>(&dma_token);
+        g_rng.layout.dma_device = reinterpret_cast<mm::DmaDevice*>(&dma_token);
+        g_rng.entropy_pulled = true;
+        g_park_ok = confirmed != 0;
+        g_log.clear();
+        VirtioRngQuiesce();
+        EXPECT_FALSE(g_rng.q.up);
+        EXPECT_EQ(g_rng.irq_vector, 0u);
+        EXPECT_EQ(g_rng.buf_phys, 0u);
+        EXPECT_TRUE(g_rng.buf_virt == nullptr);
+        EXPECT_FALSE(g_rng.entropy_pulled);
+        if (confirmed == 0)
+        {
+            EXPECT_EQ(IndexOf("free-vector-82"), -1);
+            EXPECT_EQ(IndexOf("queue-teardown"), -1);
+            EXPECT_EQ(IndexOf("free-page"), -1);
+        }
+        else
+        {
+            EXPECT_TRUE(IndexOf("free-vector-82") > 0);
+            EXPECT_TRUE(IndexOf("queue-teardown") > 0);
+            EXPECT_TRUE(IndexOf("free-page") > 0);
+        }
+    }
+    g_park_ok = true;
+}
+
 // C-B21: a probe failing after queue setup stops the device, then frees.
 void TestBlkFailedProbeUnwinds()
 {
@@ -906,6 +968,7 @@ int main()
     TestBlkDetachWaitsForInFlightQuiesce();
     TestBalloonQuiesceQuarantinesVector();
     TestVsockUnconfirmedQuiesceResetsState();
+    TestRngUnconfirmedQuiesceRetainsResources();
     TestBlkFailedProbeUnwinds();
     TestSingleDetachKeepsModuleGeneration();
     TestLiveDevicePins();
