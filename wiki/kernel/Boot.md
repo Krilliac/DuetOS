@@ -31,6 +31,24 @@ hardware) from a single image. `boot/grub/grub.cfg` selects the kernel with
 "UEFI boot" in the VM and release documentation describes the firmware profile;
 it does not mean the kernel was loaded by DuetOS's direct UEFI loader.
 
+### GRUB heap headroom (`duetos_heap_headroom`)
+
+Every menu entry calls `duetos_heap_headroom` between `multiboot2` and
+`boot`, and every grub.cfg a `tools/` script generates inlines the same
+line. It builds and frees a 1 MiB string. The reason is a GRUB 2.12
+x86_64-efi defect: the multiboot2 `boot` path calls `ExitBootServices`
+(OVMF then clears `SystemTable->BootServices`) and afterwards allocates the
+relocator's two ~33 KiB scan arrays. If no free heap block is that large,
+GRUB grows its heap through the NULL `BootServices` pointer, the CPU runs
+zero bytes from physical 0, and OVMF prints `#UD` at RIP ~0x2129 with no
+kernel banner. The free block GRUB has left depends on the kernel ELF's
+layout. A release-asserts kernel 2 MiB larger than `main` failed 10 of 10
+local boots (`main`: 10 of 10 booted). The 1 MiB free block made after the
+loader has placed every chunk covers those allocations.
+`tools/test/test-grub-heap-headroom-contract.py` (ctest + CI) fails when an
+entry or generator drops the line. `tools/qemu/firmware-boot-rate.sh`
+measures the pass rate of a kernel ELF across fresh smoke ISOs.
+
 The native `boot/uefi/BOOTX64.EFI` is an **experimental** path that exists
 today through Phase B.3.
 Phase A locked the toolchain (the firmware accepts the image and
