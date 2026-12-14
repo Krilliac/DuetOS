@@ -465,6 +465,12 @@ boot.
   `gl_GlobalInvocationId`, `gl_LocalInvocationIndex`.
 - 65k-invocation cap per dispatch protects against pathological
   `dispatch(1024,1024,1024)` runs.
+- Compute modules whose `LocalSize` has any dimension of 0 or above
+  `kMaxWorkgroupInvocations` (64) now fail at parse, so
+  `vkCreateShaderModule` fails for them; the dispatcher never sees an
+  unrunnable or wrapping workgroup size. The group-count product is
+  saturated before it can wrap u64, so a huge `gx*gy*gz` still runs
+  at most the 65k-invocation cap (test: `TestComputeDispatchGroupCountSaturates`).
 
 **Per-pixel varying interpolation** (v2):
 
