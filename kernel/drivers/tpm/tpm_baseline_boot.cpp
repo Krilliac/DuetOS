@@ -165,12 +165,12 @@ bool GetRandom(void*, u8* out, u32 len)
 // the TPM did not execute the command, so re-issuing it is safe. Retry a few
 // times, kNvBusyRetryTicks apart (100 Hz tick; the boot thread may sleep this
 // late), so a transient busy does not flip the verdict to Error. Worst case
-// adds (kNvBusyAttempts - 1) * kNvBusyRetryTicks ticks per call.
-constexpr u32 kNvBusyAttempts = 5;
-constexpr u64 kNvBusyRetryTicks = 2;
-
+// adds (kNvBusyAttempts - 1) * kNvBusyRetryTicks ticks per call. The
+// constants live in the body so the host test compiles this verbatim.
 template <typename Fn> auto RetryNvBusy(Fn fn) -> decltype(fn())
 {
+    constexpr u32 kNvBusyAttempts = 5;
+    constexpr u64 kNvBusyRetryTicks = 2;
     auto r = fn();
     for (u32 attempt = 1; attempt < kNvBusyAttempts && !r.has_value() && r.error() == TpmNvError::NvBusy; ++attempt)
     {
@@ -180,10 +180,22 @@ template <typename Fn> auto RetryNvBusy(Fn fn) -> decltype(fn())
     return r;
 }
 
-TpmNvError ReadEpoch(void*, u64* out_epoch)
+TpmNvError ReadEpoch(void*, u64* out_epoch, bool* out_anchor_proven)
 {
     *out_epoch = 0u;
-    const auto r = RetryNvBusy([] { return TpmNvCounterRead(nv::kNvIndexBaselineCounter); });
+    // Proof from any attempt stands: NV_ReadPublic matched our written
+    // counter during this boot even if a later NvBusy retry did not get
+    // that far again.
+    bool proven = false;
+    const auto r = RetryNvBusy(
+        [&proven]
+        {
+            bool attempt_proven = false;
+            auto attempt = TpmNvCounterReadAnchored(nv::kNvIndexBaselineCounter, &attempt_proven);
+            proven = proven || attempt_proven;
+            return attempt;
+        });
+    *out_anchor_proven = proven;
     if (!r.has_value())
         return r.error();
     *out_epoch = r.value();
@@ -245,9 +257,10 @@ MappedEventLog MapFirmwareEventLog()
         return {};
     const char* cmdline = ::duetos::core::FindBootCmdline(0);
     const bool provision = ::duetos::core::CmdlineMatches(cmdline, "tpm.baseline", "seal");
-    // tpm.baseline=require: a missing store is Changed even when the NV epoch
-    // counter cannot say the machine was provisioned (counter absent); with
-    // the counter defined a missing store is StoreMissing either way.
+    // tpm.baseline=require: a missing store is StoreMissing (Changed) even
+    // when nothing proves the machine was provisioned. Without it, that case
+    // (counter undefined, foreign, or its ReadPublic failed) is NoStore; a
+    // counter proven to exist makes a missing store StoreMissing either way.
     const bool require = ::duetos::core::CmdlineMatches(cmdline, "tpm.baseline", "require");
 
     const MappedEventLog log = MapFirmwareEventLog();
@@ -309,6 +322,18 @@ MappedEventLog MapFirmwareEventLog()
     else if (outcome == TpmSealedBaselineOutcome::Error && report.epoch_error != TpmNvError::None &&
              !TpmBaselineEpochAbsent(report.epoch_error))
         KLOG_WARN_S("drivers/tpm", "sealed baseline epoch counter unusable", "nv", TpmNvErrorName(report.epoch_error));
+    else if (outcome == TpmSealedBaselineOutcome::StoreMissing && report.anchor_proven &&
+             report.epoch_error != TpmNvError::None)
+        KLOG_WARN_S("drivers/tpm",
+                    "sealed baseline store MISSING: the TPM NV epoch counter exists (ReadPublic matched) but its "
+                    "value could not be read",
+                    "nv", TpmNvErrorName(report.epoch_error));
+    else if (outcome == TpmSealedBaselineOutcome::NoStore && report.epoch_error != TpmNvError::None &&
+             !TpmBaselineEpochAbsent(report.epoch_error))
+        KLOG_WARN_S("drivers/tpm",
+                    "sealed baseline epoch counter foreign or unverifiable and no TPMBASE.DAT: reported as never "
+                    "provisioned (no-store); provisioned machines must boot with tpm.baseline=require",
+                    "nv", TpmNvErrorName(report.epoch_error));
     if (provision && outcome != TpmSealedBaselineOutcome::Provisioned)
         KLOG_WARN("drivers/tpm", "tpm.baseline=seal ignored: a sealed baseline already exists or sealing failed");
 

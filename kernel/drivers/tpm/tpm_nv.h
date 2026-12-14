@@ -193,6 +193,16 @@ struct NvTransport
 ::duetos::core::Result<u64, TpmNvError> NvCounterEnsure(const NvTransport& transport, u32 nv_index);
 /// Verify the Index, then read its value.
 ::duetos::core::Result<u64, TpmNvError> NvCounterRead(const NvTransport& transport, u32 nv_index);
+/// NvCounterRead that also says whether the counter's existence is proven.
+/// `*out_anchor_proven` (may be null) is true iff NV_ReadPublic showed the
+/// Index is exactly the DuetOS template, Name included, with
+/// TPMA_NV_WRITTEN set: the counter was defined AND incremented, so it is
+/// true even when the NV_Read that follows fails (busy, bus, auth,
+/// malformed, or a code that contradicts ReadPublic). False when
+/// ReadPublic failed (existence unknown), the Index is undefined or
+/// foreign (IndexMismatch), or it was never incremented (Uninitialized).
+::duetos::core::Result<u64, TpmNvError> NvCounterReadAnchored(const NvTransport& transport, u32 nv_index,
+                                                              bool* out_anchor_proven);
 /// Verify the Index, increment it, and return the new value.
 ::duetos::core::Result<u64, TpmNvError> NvCounterIncrement(const NvTransport& transport, u32 nv_index);
 

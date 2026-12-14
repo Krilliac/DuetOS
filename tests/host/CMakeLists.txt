@@ -4952,7 +4952,11 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tpm/tpm_nv.cpp"
 )
+# The kernel's epoch-counter read path compiled verbatim (TestEpochRealReadPath).
+host_kernel_function(tpm_sealed_baseline_wave26 drivers/tpm/tpm_baseline_boot.cpp "template <typename Fn> auto RetryNvBusy" tsb_retry_nv_busy)
+host_kernel_function(tpm_sealed_baseline_wave26 drivers/tpm/tpm_baseline_boot.cpp "TpmNvError ReadEpoch" tsb_read_epoch)
 
 # Wave 26: 802.11w SA Query + SAE retransmit timers (same TU set as wpa3_sae_mlme_live_wave25).
 add_host_test(wifi_saquery_sae_retrans_wave26)

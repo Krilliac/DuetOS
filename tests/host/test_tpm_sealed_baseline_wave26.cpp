@@ -16,6 +16,11 @@
 //     defined counter is StoreMissing without `require`, an undefined
 //     counter next to a store never falls back to floor 0, and an
 //     unreadable / un-advanceable counter fails closed.
+//   - fu-tpm-nostore (TestEpochRealReadPath): the check fed by the kernel's
+//     real read path (tpm_baseline_boot.cpp ReadEpoch + RetryNvBusy compiled
+//     verbatim, tpm_nv.cpp NvCounterReadAnchored) over a wire-level fake TPM:
+//     a counter proven by NV_ReadPublic whose value read fails, next to no
+//     store, is StoreMissing; unknown or disproved existence is NoStore.
 // Linked with tpm_measure/tpm_crb_fde/tpm_crb/kcfi/me_psp_guard + crypto, as
 // test_security_tpm_guard_kcfi_wave25.
 
@@ -84,6 +89,163 @@ u32 FwSnapshot(Rule*, u32)
     return 0u;
 }
 } // namespace duetos::net::firewall
+
+// ---------------------------------------------------------------------------
+// The kernel's real epoch-counter read path, minus the bus. ReadEpoch and
+// RetryNvBusy are compiled verbatim from tpm_baseline_boot.cpp
+// (host_kernel_function in tests/host/CMakeLists.txt) and
+// nv::NvCounterReadAnchored from tpm_nv.cpp runs against a wire-level fake
+// TPM that answers NV_ReadPublic / NV_Read with real TPM 2.0 response bytes.
+// Only tpm.cpp's lock + transport binding is replaced: the
+// TpmNvCounterReadAnchored below forwards to the nv code like tpm.cpp does.
+// ---------------------------------------------------------------------------
+namespace duetos::sched
+{
+void SchedSleepTicks(u64 ticks);
+} // namespace duetos::sched
+
+namespace duetos::drivers::tpm
+{
+namespace
+{
+
+constexpr u32 kWireAlways = 0xFFFFFFFFu;
+
+struct WireTpm
+{
+    bool defined;
+    bool written;
+    bool foreign; // attributes differ from the DuetOS counter template
+    u64 value;
+    u32 read_public_rc;        // non-zero: ReadPublic answers this code ...
+    u32 read_public_fail_left; // ... this many times
+    u32 read_public_good_left; // good ReadPublics before read_public_rc applies (0 = at once)
+    bool read_public_bus;      // ReadPublic: no response header at all
+    u32 read_rc;               // non-zero: NV_Read answers this code ...
+    u32 read_fail_left;        // ... this many times
+    bool read_bus;             // NV_Read: no response header at all
+    bool read_malformed;       // NV_Read: a 4-byte buffer instead of 8
+    u32 read_public_calls;
+    u32 read_calls;
+    u32 other_calls; // define / increment / anything else: must stay 0 on a check
+    u32 sleeps;      // SchedSleepTicks calls (RetryNvBusy backoff)
+};
+
+WireTpm g_wire{};
+
+/// Same contract as tpm.cpp NvTransactLocked: an error code comes back as a
+/// bare header with `*out_response_code` set; false = no header at all.
+bool WireTransact(void* ctx, const u8* cmd, u32 len, u8* rsp, u32 cap, u32* out_len, u32* out_rc)
+{
+    WireTpm& t = *static_cast<WireTpm*>(ctx);
+    if (!wire::CommandBytesAllowed(cmd, len))
+        return false;
+    wire::Reader r(cmd, len);
+    (void)r.U16();
+    (void)r.U32();
+    const u32 cc = r.U32();
+    auto fail = [&](u32 rc)
+    {
+        *out_len = wire::kResponseHeaderSize;
+        *out_rc = rc;
+        return true;
+    };
+    *out_rc = wire::kRcSuccess;
+
+    if (cc == wire::kCcNvReadPublic)
+    {
+        ++t.read_public_calls;
+        if (t.read_public_bus)
+            return false;
+        if (t.read_public_good_left > 0u)
+            --t.read_public_good_left;
+        else if (t.read_public_rc != 0u && t.read_public_fail_left > 0u)
+        {
+            if (t.read_public_fail_left != kWireAlways)
+                --t.read_public_fail_left;
+            return fail(t.read_public_rc);
+        }
+        if (!t.defined || r.U32() != nv::kNvIndexBaselineCounter)
+            return fail(0x18Bu); // TPM_RC_HANDLE (handle 1)
+        const u32 attributes = (t.foreign ? (nv::kCounterAttributes & ~nv::kAttrNoDa) : nv::kCounterAttributes) |
+                               (t.written ? nv::kAttrWritten : 0u);
+        u8 pub[nv::kCounterNvPublicBytes] = {};
+        u8 name[nv::kCounterNameBytes] = {};
+        if (nv::MarshalCounterNvPublic(pub, sizeof(pub), nv::kNvIndexBaselineCounter, attributes) != sizeof(pub) ||
+            !nv::ComputeCounterName(nv::kNvIndexBaselineCounter, attributes, name))
+            return false;
+        wire::Writer w(rsp, cap);
+        w.U16(wire::kStNoSessions);
+        w.U32(0u);
+        w.U32(wire::kRcSuccess);
+        w.Buffer2B(pub, static_cast<u16>(sizeof(pub)));
+        w.Buffer2B(name, static_cast<u16>(sizeof(name)));
+        w.PatchU32At(2u, w.Length());
+        *out_len = w.Length();
+        return !w.Overflowed();
+    }
+    if (cc == wire::kCcNvRead)
+    {
+        ++t.read_calls;
+        if (t.read_bus)
+            return false;
+        if (t.read_rc != 0u && t.read_fail_left > 0u)
+        {
+            if (t.read_fail_left != kWireAlways)
+                --t.read_fail_left;
+            return fail(t.read_rc);
+        }
+        if (!t.defined)
+            return fail(0x28Bu); // TPM_RC_HANDLE (handle 2)
+        if (!t.written)
+            return fail(wire::kRcNvUninitialized);
+        u8 params[10] = {0x00, 0x08};
+        for (u32 i = 0u; i < 8u; ++i)
+            params[2u + i] = static_cast<u8>(t.value >> (56u - 8u * i));
+        if (t.read_malformed)
+            params[1] = 0x04;
+        wire::Writer w(rsp, cap);
+        w.U16(wire::kStSessions);
+        w.U32(0u);
+        w.U32(wire::kRcSuccess);
+        w.U32(static_cast<u32>(sizeof(params)));
+        w.Bytes(params, static_cast<u32>(sizeof(params)));
+        w.U16(0u);
+        w.U8(wire::kSessionAttrContinue);
+        w.U16(0u);
+        w.PatchU32At(2u, w.Length());
+        *out_len = w.Length();
+        return !w.Overflowed();
+    }
+    ++t.other_calls;
+    return fail(0x143u); // TPM_RC_COMMAND_CODE
+}
+
+} // namespace
+
+::duetos::core::Result<u64, TpmNvError> TpmNvCounterReadAnchored(u32 nv_index, bool* out_anchor_proven)
+{
+    if (out_anchor_proven != nullptr)
+        *out_anchor_proven = false;
+    const nv::NvTransport transport{&g_wire, &WireTransact};
+    return nv::NvCounterReadAnchored(transport, nv_index, out_anchor_proven);
+}
+
+namespace
+{
+#include "tsb_retry_nv_busy.inc"
+#include "tsb_read_epoch.inc"
+} // namespace
+
+} // namespace duetos::drivers::tpm
+
+namespace duetos::sched
+{
+void SchedSleepTicks(u64)
+{
+    ++::duetos::drivers::tpm::g_wire.sleeps;
+}
+} // namespace duetos::sched
 
 namespace
 {
@@ -354,6 +516,7 @@ struct FakePlatform
     u64 nv_counter;
     u32 nv_advances;
     tpm::TpmNvError nv_read_error;    // forced read failure (None = honest)
+    bool nv_anchor_proven;            // with nv_read_error: ReadPublic proved the counter
     tpm::TpmNvError nv_advance_error; // forced advance failure (None = honest)
 };
 
@@ -432,14 +595,19 @@ bool FakeRandom(void*, u8* out, u32 len)
     return true;
 }
 
-tpm::TpmNvError FakeReadEpoch(void*, u64* out)
+tpm::TpmNvError FakeReadEpoch(void*, u64* out, bool* out_anchor_proven)
 {
     *out = 0u;
+    *out_anchor_proven = false;
     if (g_fp.nv_read_error != tpm::TpmNvError::None)
+    {
+        *out_anchor_proven = g_fp.nv_anchor_proven;
         return g_fp.nv_read_error;
+    }
     if (!g_fp.nv_defined)
         return tpm::TpmNvError::NotDefined;
     *out = g_fp.nv_counter;
+    *out_anchor_proven = true;
     return tpm::TpmNvError::None;
 }
 
@@ -720,15 +888,79 @@ void TestEpochRollback()
     g_fp.nv_defined = true;
     EXPECT_EQ(Run(false), tpm::TpmSealedBaselineOutcome::Verified);
 
-    // Counter unreadable (busy, taken by other software): Error with a store
-    // and without one (cannot tell provisioned from not).
-    g_fp.nv_read_error = tpm::TpmNvError::NvBusy;
-    EXPECT_EQ(Run(false, &rep), tpm::TpmSealedBaselineOutcome::Error);
-    EXPECT_EQ(rep.epoch_error, tpm::TpmNvError::NvBusy);
-    g_fp.nv_read_error = tpm::TpmNvError::IndexMismatch;
-    g_fp.file_present = false;
-    EXPECT_EQ(Run(false), tpm::TpmSealedBaselineOutcome::Error);
+    // Counter unreadable next to a store: Error (a store exists, so the
+    // anchor should; fail closed), whether or not ReadPublic proved the
+    // counter, for every failure the read can report.
+    const tpm::TpmNvError read_failures[] = {
+        tpm::TpmNvError::NvBusy,   tpm::TpmNvError::IndexMismatch, tpm::TpmNvError::AuthFailed,
+        tpm::TpmNvError::Lockout,  tpm::TpmNvError::Transport,     tpm::TpmNvError::Corrupt,
+        tpm::TpmNvError::TpmError, tpm::TpmNvError::NoDevice,
+    };
+    for (tpm::TpmNvError e : read_failures)
+    {
+        for (bool proven : {false, true})
+        {
+            g_fp.nv_read_error = e;
+            g_fp.nv_anchor_proven = proven;
+            EXPECT_EQ(Run(false, &rep), tpm::TpmSealedBaselineOutcome::Error);
+            EXPECT_EQ(rep.epoch_error, e);
+            EXPECT_EQ(rep.anchor_proven, proven);
+            EXPECT_FALSE(rep.anchor_missing);
+        }
+    }
+    // NotDefined / Uninitialized from the value read after ReadPublic proved
+    // the counter is the TPM contradicting itself: Error, not anchor_missing.
+    for (tpm::TpmNvError e : {tpm::TpmNvError::NotDefined, tpm::TpmNvError::Uninitialized})
+    {
+        g_fp.nv_read_error = e;
+        g_fp.nv_anchor_proven = true;
+        EXPECT_EQ(Run(false, &rep), tpm::TpmSealedBaselineOutcome::Error);
+        EXPECT_FALSE(rep.anchor_missing);
+    }
     g_fp.nv_read_error = tpm::TpmNvError::None;
+    g_fp.nv_anchor_proven = false;
+
+    // Owner decision 2026-12-13: no store and no PROVEN anchor (undefined,
+    // foreign, or ReadPublic itself failed) is NoStore, never provisioned as
+    // far as the boot can prove; the cause stays in epoch_error and nothing
+    // is written. `require` still turns it into StoreMissing.
+    ResetPlatform();
+    for (tpm::TpmNvError e : read_failures)
+    {
+        g_fp.nv_read_error = e;
+        g_fp.nv_anchor_proven = false;
+        EXPECT_EQ(Run(false, &rep), tpm::TpmSealedBaselineOutcome::NoStore);
+        EXPECT_EQ(rep.epoch_error, e);
+        EXPECT_FALSE(rep.anchor_missing);
+        EXPECT_FALSE(rep.anchor_proven);
+        EXPECT_EQ(tpm::TpmRunSealedBaselineCheck(Ops(), false, &g_scratch, &rep, /*store_required=*/true),
+                  tpm::TpmSealedBaselineOutcome::StoreMissing);
+
+        // The counter is proven (ReadPublic matched our written counter) but
+        // its value read failed: the store was deleted, not never made.
+        g_fp.nv_anchor_proven = true;
+        EXPECT_EQ(Run(false, &rep), tpm::TpmSealedBaselineOutcome::StoreMissing);
+        EXPECT_EQ(rep.epoch_error, e);
+        EXPECT_TRUE(rep.anchor_proven);
+    }
+    for (tpm::TpmNvError e : {tpm::TpmNvError::NotDefined, tpm::TpmNvError::Uninitialized})
+    {
+        g_fp.nv_read_error = e;
+        g_fp.nv_anchor_proven = true;
+        EXPECT_EQ(Run(false, &rep), tpm::TpmSealedBaselineOutcome::StoreMissing);
+    }
+    EXPECT_EQ(g_fp.saves, 0u);
+    EXPECT_EQ(g_fp.nv_advances, 0u);
+    g_fp.nv_read_error = tpm::TpmNvError::None;
+    g_fp.nv_anchor_proven = false;
+
+    // Anchored-but-missing is unaffected: a provisioned machine whose store
+    // was deleted is StoreMissing without `require`.
+    EXPECT_EQ(Run(true), tpm::TpmSealedBaselineOutcome::Provisioned);
+    g_fp.file_present = false;
+    g_fp.file.clear();
+    EXPECT_EQ(Run(false, &rep), tpm::TpmSealedBaselineOutcome::StoreMissing);
+    EXPECT_EQ(rep.epoch_error, tpm::TpmNvError::None);
 
     // Provisioning whose counter cannot advance writes nothing.
     ResetPlatform();
@@ -778,6 +1010,178 @@ void TestEpochRollback()
     ops = Ops();
     ops.advance_epoch = nullptr;
     EXPECT_EQ(tpm::TpmRunSealedBaselineCheck(ops, true, &g_scratch, &rep), tpm::TpmSealedBaselineOutcome::Error);
+}
+
+// The boot check fed by the REAL kernel read path (tpm_baseline_boot.cpp
+// ReadEpoch + RetryNvBusy, tpm_nv.cpp NvCounterReadAnchored) over a
+// wire-level TPM: "counter proven, value unreadable" next to a deleted store
+// is StoreMissing, "existence unknown or disproved" is NoStore.
+tpm::TpmSealedBaselineOutcome RunReal(tpm::TpmSealedBaselineReport* rep, bool store_required = false)
+{
+    tpm::TpmBaselineBootOps ops = Ops();
+    ops.read_epoch = tpm::ReadEpoch;
+    return tpm::TpmRunSealedBaselineCheck(ops, false, &g_scratch, rep, store_required);
+}
+
+void ResetWire(u64 value = 9u)
+{
+    tpm::g_wire = tpm::WireTpm{};
+    tpm::g_wire.defined = true;
+    tpm::g_wire.written = true;
+    tpm::g_wire.value = value;
+}
+
+void TestEpochRealReadPath()
+{
+    tpm::TpmSealedBaselineReport rep{};
+    const u32 always = tpm::kWireAlways;
+
+    // Readable counter, no store: StoreMissing with the value.
+    ResetPlatform();
+    ResetWire();
+    EXPECT_EQ(RunReal(&rep), tpm::TpmSealedBaselineOutcome::StoreMissing);
+    EXPECT_EQ(rep.epoch_error, tpm::TpmNvError::None);
+    EXPECT_EQ(rep.nv_epoch, 9u);
+    EXPECT_TRUE(rep.anchor_proven);
+    EXPECT_EQ(tpm::g_wire.read_public_calls, 1u);
+    EXPECT_EQ(tpm::g_wire.read_calls, 1u);
+
+    // ReadPublic proves our written counter, then NV_Read fails: StoreMissing
+    // whatever the failure, with the failure kept in epoch_error.
+    struct ReadFailure
+    {
+        u32 rc;
+        bool bus;
+        bool malformed;
+        tpm::TpmNvError expected;
+        u32 reads; // NvBusy is retried by RetryNvBusy (5 attempts)
+    };
+    const ReadFailure read_failures[] = {
+        {0x922u, false, false, tpm::TpmNvError::NvBusy, 5u}, // TPM_RC_RETRY
+        {0x923u, false, false, tpm::TpmNvError::NvBusy, 5u}, // TPM_RC_NV_UNAVAILABLE
+        {0u, true, false, tpm::TpmNvError::Transport, 1u},
+        {0u, false, true, tpm::TpmNvError::Corrupt, 1u},
+        {0x9A2u, false, false, tpm::TpmNvError::AuthFailed, 1u},
+        {0x101u, false, false, tpm::TpmNvError::TpmError, 1u},     // TPM_RC_FAILURE
+        {0x28Bu, false, false, tpm::TpmNvError::NotDefined, 1u},   // contradicts ReadPublic
+        {0x14Au, false, false, tpm::TpmNvError::Uninitialized, 1u} // contradicts ReadPublic
+    };
+    for (const ReadFailure& f : read_failures)
+    {
+        ResetWire();
+        tpm::g_wire.read_rc = f.rc;
+        tpm::g_wire.read_fail_left = always;
+        tpm::g_wire.read_bus = f.bus;
+        tpm::g_wire.read_malformed = f.malformed;
+        EXPECT_EQ(RunReal(&rep), tpm::TpmSealedBaselineOutcome::StoreMissing);
+        EXPECT_EQ(rep.epoch_error, f.expected);
+        EXPECT_TRUE(rep.anchor_proven);
+        EXPECT_FALSE(rep.anchor_missing);
+        EXPECT_EQ(tpm::g_wire.read_calls, f.reads);
+        EXPECT_EQ(tpm::g_wire.sleeps, f.reads - 1u);
+        EXPECT_EQ(tpm::g_wire.other_calls, 0u);
+    }
+
+    // Proof from an earlier attempt stands: attempt 1 proves the counter and
+    // NV_Read is busy, every retry's ReadPublic is busy too.
+    ResetWire();
+    tpm::g_wire.read_rc = 0x922u;
+    tpm::g_wire.read_fail_left = always;
+    tpm::g_wire.read_public_good_left = 1u;
+    tpm::g_wire.read_public_rc = 0x922u;
+    tpm::g_wire.read_public_fail_left = always;
+    EXPECT_EQ(RunReal(&rep), tpm::TpmSealedBaselineOutcome::StoreMissing);
+    EXPECT_EQ(rep.epoch_error, tpm::TpmNvError::NvBusy);
+    EXPECT_TRUE(rep.anchor_proven);
+    EXPECT_EQ(tpm::g_wire.read_public_calls, 5u);
+    EXPECT_EQ(tpm::g_wire.read_calls, 1u);
+
+    // A transient busy value read is retried away: the value is read.
+    ResetWire(11u);
+    tpm::g_wire.read_rc = 0x922u;
+    tpm::g_wire.read_fail_left = 2u;
+    EXPECT_EQ(RunReal(&rep), tpm::TpmSealedBaselineOutcome::StoreMissing);
+    EXPECT_EQ(rep.epoch_error, tpm::TpmNvError::None);
+    EXPECT_EQ(rep.nv_epoch, 11u);
+    EXPECT_EQ(tpm::g_wire.read_calls, 3u);
+
+    // Existence unknown (ReadPublic fails) or disproved (undefined, never
+    // incremented, foreign index): NoStore, NV_Read never sent; `require`
+    // still makes it StoreMissing.
+    struct Unproven
+    {
+        tpm::WireTpm wire;
+        tpm::TpmNvError expected;
+        u32 read_publics;
+    };
+    tpm::WireTpm busy{};
+    busy.defined = busy.written = true;
+    busy.read_public_rc = 0x922u;
+    busy.read_public_fail_left = always;
+    tpm::WireTpm bus{};
+    bus.defined = bus.written = true;
+    bus.read_public_bus = true;
+    tpm::WireTpm failure{};
+    failure.defined = failure.written = true;
+    failure.read_public_rc = 0x101u; // TPM_RC_FAILURE
+    failure.read_public_fail_left = always;
+    tpm::WireTpm undefined{};
+    tpm::WireTpm fresh{};
+    fresh.defined = true;
+    tpm::WireTpm foreign{};
+    foreign.defined = foreign.written = foreign.foreign = true;
+    const Unproven unproven[] = {
+        {busy, tpm::TpmNvError::NvBusy, 5u},         {bus, tpm::TpmNvError::Transport, 1u},
+        {failure, tpm::TpmNvError::TpmError, 1u},    {undefined, tpm::TpmNvError::NotDefined, 1u},
+        {fresh, tpm::TpmNvError::Uninitialized, 1u}, {foreign, tpm::TpmNvError::IndexMismatch, 1u},
+    };
+    for (const Unproven& u : unproven)
+    {
+        tpm::g_wire = u.wire;
+        EXPECT_EQ(RunReal(&rep), tpm::TpmSealedBaselineOutcome::NoStore);
+        EXPECT_EQ(rep.epoch_error, u.expected);
+        EXPECT_FALSE(rep.anchor_proven);
+        EXPECT_EQ(tpm::g_wire.read_public_calls, u.read_publics);
+        EXPECT_EQ(tpm::g_wire.read_calls, 0u);
+        tpm::g_wire = u.wire;
+        EXPECT_EQ(RunReal(&rep, /*store_required=*/true), tpm::TpmSealedBaselineOutcome::StoreMissing);
+    }
+    EXPECT_EQ(g_fp.saves, 0u);
+
+    // With a store (provisioned through the fake advance, epoch 0x101): the
+    // real read verifies it, catches a rollback, flags a removed anchor, and
+    // fails closed on an unreadable value.
+    ResetPlatform();
+    EXPECT_EQ(Run(true), tpm::TpmSealedBaselineOutcome::Provisioned);
+    ResetWire(g_fp.nv_counter);
+    EXPECT_EQ(RunReal(&rep), tpm::TpmSealedBaselineOutcome::Verified);
+    EXPECT_EQ(rep.nv_epoch, g_fp.nv_counter);
+    ResetWire(g_fp.nv_counter + 1u);
+    EXPECT_EQ(RunReal(&rep), tpm::TpmSealedBaselineOutcome::Mismatch);
+    EXPECT_EQ(rep.verify_status, tpm::TpmBaselineVerifyStatus::RollbackRejected);
+    tpm::g_wire = tpm::WireTpm{};
+    EXPECT_EQ(RunReal(&rep), tpm::TpmSealedBaselineOutcome::Mismatch);
+    EXPECT_TRUE(rep.anchor_missing);
+    for (const ReadFailure& f : read_failures)
+    {
+        ResetWire(g_fp.nv_counter);
+        tpm::g_wire.read_rc = f.rc;
+        tpm::g_wire.read_fail_left = always;
+        tpm::g_wire.read_bus = f.bus;
+        tpm::g_wire.read_malformed = f.malformed;
+        EXPECT_EQ(RunReal(&rep), tpm::TpmSealedBaselineOutcome::Error);
+        EXPECT_FALSE(rep.anchor_missing);
+    }
+    for (const Unproven& u : unproven)
+    {
+        tpm::g_wire = u.wire;
+        const bool absent = u.expected == tpm::TpmNvError::NotDefined || u.expected == tpm::TpmNvError::Uninitialized;
+        EXPECT_EQ(RunReal(&rep),
+                  absent ? tpm::TpmSealedBaselineOutcome::Mismatch : tpm::TpmSealedBaselineOutcome::Error);
+        EXPECT_EQ(rep.anchor_missing, absent);
+    }
+    EXPECT_EQ(g_fp.saves, 1u);
+    EXPECT_EQ(tpm::g_wire.other_calls, 0u);
 }
 
 void TestOutcomeFolding()
@@ -916,6 +1320,7 @@ int main()
     TestStoreCodec();
     TestBootCheck();
     TestEpochRollback();
+    TestEpochRealReadPath();
     TestOutcomeFolding();
     TestCmdlineMeasurementPolicy();
     TestLongCmdlineFullyMeasured();

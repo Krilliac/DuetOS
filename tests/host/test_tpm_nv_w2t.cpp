@@ -20,6 +20,7 @@
 #include "drivers/tpm/tpm_nv.h"
 #include "drivers/tpm/tpm_wire.h"
 
+#include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include <vector>
@@ -480,6 +481,8 @@ struct FakeTpm
     bool increment_is_noop = false;  // acks NV_Increment without doing it
     bool define_drops_no_da = false; // stores a different public area than it was sent
     bool bus_fail = false;
+    u32 bus_fail_cc = 0;         // bus failure on this command code only
+    bool malformed_read = false; // NV_Read answers with a 4-byte buffer
     u32 force_rc_cc = 0;
     u32 force_rc = 0;
     u32 gate_refusals = 0;
@@ -522,7 +525,7 @@ bool FakeTransact(void* ctx, const u8* cmd, u32 len, u8* rsp, u32 cap, u32* out_
     (void)r.U32();
     const u32 cc = r.U32();
     t.log.push_back(cc);
-    if (t.bus_fail)
+    if (t.bus_fail || (t.bus_fail_cc != 0 && cc == t.bus_fail_cc))
         return false;
     if (t.force_rc != 0 && cc == t.force_rc_cc)
         return FakeError(rsp, t.force_rc, out_len, out_rc);
@@ -589,6 +592,8 @@ bool FakeTransact(void* ctx, const u8* cmd, u32 len, u8* rsp, u32 cap, u32* out_
         u8 params[10] = {0x00, 0x08};
         for (u32 i = 0; i < 8; ++i)
             params[2 + i] = static_cast<u8>(t.value >> (56 - 8 * i));
+        if (t.malformed_read)
+            params[1] = 0x04; // TPM2B size 4: not a counter value
         *out_len = MakeSessionsRsp(rsp, cap, params, sizeof(params));
         return true;
     }
@@ -769,6 +774,130 @@ void TestTransportAndArgumentFailures()
     EXPECT_EQ(nv::NvCounterEnsure(absent, kIdx).error(), TpmNvError::NoDevice);
 }
 
+// NvCounterReadAnchored (the sealed-baseline check's read, tpm_baseline_store.h):
+// "counter proven, value unreadable" must be distinguishable from "existence
+// unknown or disproved", and the error itself must pass through unchanged.
+void TestReadAnchoredProvesExistence()
+{
+    struct ReadFailure
+    {
+        u32 rc;
+        TpmNvError expected;
+    };
+    const ReadFailure read_failures[] = {
+        {wire::kRcRetry, TpmNvError::NvBusy},
+        {wire::kRcNvUnavailable, TpmNvError::NvBusy},
+        {0x9A2u, TpmNvError::AuthFailed},
+        {wire::kRcFailure, TpmNvError::TpmError},
+        {wire::kRcNvLocked, TpmNvError::IndexMismatch},
+        // Codes that contradict the ReadPublic just before: still proven.
+        {0x28Bu, TpmNvError::NotDefined},
+        {wire::kRcNvUninitialized, TpmNvError::Uninitialized},
+    };
+    for (const ReadFailure& f : read_failures)
+    {
+        FakeTpm t;
+        PresetIndex(t, nv::kCounterAttributes, 8, true, 7);
+        t.force_rc_cc = RD;
+        t.force_rc = f.rc;
+        bool proven = false;
+        auto r = nv::NvCounterReadAnchored(TransportFor(t), kIdx, &proven);
+        REQUIRE(!r.has_value());
+        EXPECT_EQ(r.error(), f.expected);
+        EXPECT_TRUE(proven);
+        EXPECT_TRUE(LogIs(t, {RP, RD}));
+        // The plain read reports the same error.
+        EXPECT_EQ(nv::NvCounterRead(TransportFor(t), kIdx).error(), f.expected);
+    }
+
+    FakeTpm read_bus;
+    PresetIndex(read_bus, nv::kCounterAttributes, 8, true, 7);
+    read_bus.bus_fail_cc = RD;
+    bool proven = false;
+    EXPECT_EQ(nv::NvCounterReadAnchored(TransportFor(read_bus), kIdx, &proven).error(), TpmNvError::Transport);
+    EXPECT_TRUE(proven);
+
+    FakeTpm read_malformed;
+    PresetIndex(read_malformed, nv::kCounterAttributes, 8, true, 7);
+    read_malformed.malformed_read = true;
+    proven = false;
+    EXPECT_EQ(nv::NvCounterReadAnchored(TransportFor(read_malformed), kIdx, &proven).error(), TpmNvError::Corrupt);
+    EXPECT_TRUE(proven);
+
+    FakeTpm good;
+    PresetIndex(good, nv::kCounterAttributes, 8, true, 7);
+    proven = false;
+    auto value = nv::NvCounterReadAnchored(TransportFor(good), kIdx, &proven);
+    REQUIRE(value.has_value());
+    EXPECT_EQ(value.value(), 7u);
+    EXPECT_TRUE(proven);
+    EXPECT_TRUE(nv::NvCounterReadAnchored(TransportFor(good), kIdx, nullptr).has_value());
+
+    // Not proven: every ReadPublic failure, a foreign or never-incremented
+    // Index, and an invalid index. A stale `true` from the caller is cleared.
+    struct Unproven
+    {
+        const char* what;
+        FakeTpm tpm;
+        TpmNvError expected;
+    };
+    std::vector<Unproven> unproven;
+    unproven.push_back({"undefined", FakeTpm{}, TpmNvError::NotDefined});
+    {
+        Unproven u{"uninitialized", FakeTpm{}, TpmNvError::Uninitialized};
+        PresetIndex(u.tpm, nv::kCounterAttributes, 8, false, 0);
+        unproven.push_back(u);
+    }
+    {
+        Unproven u{"foreign attributes", FakeTpm{}, TpmNvError::IndexMismatch};
+        PresetIndex(u.tpm, nv::kCounterAttributes & ~nv::kAttrNoDa, 8, true, 7);
+        unproven.push_back(u);
+    }
+    {
+        Unproven u{"wrong Name", FakeTpm{}, TpmNvError::IndexMismatch};
+        PresetIndex(u.tpm, nv::kCounterAttributes, 8, true, 7);
+        u.tpm.corrupt_name = true;
+        unproven.push_back(u);
+    }
+    {
+        Unproven u{"ReadPublic busy", FakeTpm{}, TpmNvError::NvBusy};
+        PresetIndex(u.tpm, nv::kCounterAttributes, 8, true, 7);
+        u.tpm.force_rc_cc = RP;
+        u.tpm.force_rc = wire::kRcRetry;
+        unproven.push_back(u);
+    }
+    {
+        Unproven u{"ReadPublic bus failure", FakeTpm{}, TpmNvError::Transport};
+        PresetIndex(u.tpm, nv::kCounterAttributes, 8, true, 7);
+        u.tpm.bus_fail_cc = RP;
+        unproven.push_back(u);
+    }
+    {
+        Unproven u{"ReadPublic truncated", FakeTpm{}, TpmNvError::Corrupt};
+        PresetIndex(u.tpm, nv::kCounterAttributes, 8, true, 7);
+        u.tpm.truncate_read_public = true;
+        unproven.push_back(u);
+    }
+    for (Unproven& u : unproven)
+    {
+        proven = true;
+        auto r = nv::NvCounterReadAnchored(TransportFor(u.tpm), kIdx, &proven);
+        REQUIRE(!r.has_value());
+        EXPECT_EQ(r.error(), u.expected);
+        EXPECT_FALSE(proven);
+        // NV_Read is never reached without a matching, written Index.
+        EXPECT_TRUE(LogIs(u.tpm, {RP}));
+        if (proven || r.error() != u.expected)
+            std::printf("  unproven case failed: %s\n", u.what);
+    }
+
+    FakeTpm idx;
+    proven = true;
+    EXPECT_EQ(nv::NvCounterReadAnchored(TransportFor(idx), 0x017FFFFFu, &proven).error(), TpmNvError::InvalidIndex);
+    EXPECT_FALSE(proven);
+    EXPECT_TRUE(idx.log.empty());
+}
+
 } // namespace
 
 int main()
@@ -786,5 +915,6 @@ int main()
     TestTpmRefusalsMapToDistinctErrors();
     TestUninitializedAndUndefined();
     TestTransportAndArgumentFailures();
+    TestReadAnchoredProvesExistence();
     return finish_main("tpm_nv_w2t");
 }

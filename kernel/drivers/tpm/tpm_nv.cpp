@@ -452,6 +452,13 @@ Result<u64, TpmNvError> NvCounterEnsure(const NvTransport& transport, u32 nv_ind
 
 Result<u64, TpmNvError> NvCounterRead(const NvTransport& transport, u32 nv_index)
 {
+    return NvCounterReadAnchored(transport, nv_index, nullptr);
+}
+
+Result<u64, TpmNvError> NvCounterReadAnchored(const NvTransport& transport, u32 nv_index, bool* out_anchor_proven)
+{
+    if (out_anchor_proven != nullptr)
+        *out_anchor_proven = false;
     if (!wire::NvIndexInOwnerRange(nv_index))
         return Err{TpmNvError::InvalidIndex};
     const Result<bool, TpmNvError> written = VerifyCounter(transport, nv_index);
@@ -459,6 +466,10 @@ Result<u64, TpmNvError> NvCounterRead(const NvTransport& transport, u32 nv_index
         return Err{written.error()};
     if (!written.value())
         return Err{TpmNvError::Uninitialized};
+    // NV_ReadPublic matched our template and Name with TPMA_NV_WRITTEN set:
+    // the counter exists and was incremented, whatever NV_Read says next.
+    if (out_anchor_proven != nullptr)
+        *out_anchor_proven = true;
     return ReadCounterValue(transport, nv_index);
 }
 

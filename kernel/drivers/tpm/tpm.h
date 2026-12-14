@@ -309,6 +309,14 @@ void TpmPcrExtendSoftware(u8 pcr[32], const u8 digest[32]);
 /// Uninitialized when Ensure has never run for it.
 ::duetos::core::Result<u64, TpmNvError> TpmNvCounterRead(u32 nv_index);
 
+/// TpmNvCounterRead that also reports `*out_anchor_proven` (may be null):
+/// true iff NV_ReadPublic proved the Index is exactly the DuetOS counter
+/// with TPMA_NV_WRITTEN set, even when the value read that follows fails;
+/// false when existence is unknown (NoDevice, ReadPublic failed) or
+/// disproved (NotDefined, IndexMismatch, Uninitialized). See
+/// nv::NvCounterReadAnchored.
+::duetos::core::Result<u64, TpmNvError> TpmNvCounterReadAnchored(u32 nv_index, bool* out_anchor_proven);
+
 /// Verify the Index, increment it, and return the new value.
 ::duetos::core::Result<u64, TpmNvError> TpmNvCounterIncrement(u32 nv_index);
 

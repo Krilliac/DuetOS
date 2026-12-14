@@ -498,9 +498,9 @@ bool NvTransactLocked(void* /*ctx*/, const u8* command, u32 command_length, u8* 
     return false;
 }
 
-using NvCounterOp = Result<u64, TpmNvError> (*)(const nv::NvTransport&, u32);
-
-Result<u64, TpmNvError> RunNvCounterOp(NvCounterOp op, u32 nv_index)
+/// `op` is any callable `Result<u64, TpmNvError>(const nv::NvTransport&, u32)`
+/// (a plain nv:: function, or a lambda that forwards an out-parameter).
+template <typename NvCounterOp> Result<u64, TpmNvError> RunNvCounterOp(NvCounterOp op, u32 nv_index)
 {
     if (!g_present || !TransportReady())
         return Err{TpmNvError::NoDevice};
@@ -1510,6 +1510,19 @@ Result<u64, TpmNvError> TpmNvCounterRead(u32 nv_index)
     return Err{TpmNvError::NoDevice};
 #else
     return RunNvCounterOp(&nv::NvCounterRead, nv_index);
+#endif
+}
+
+Result<u64, TpmNvError> TpmNvCounterReadAnchored(u32 nv_index, bool* out_anchor_proven)
+{
+    if (out_anchor_proven != nullptr)
+        *out_anchor_proven = false;
+#if defined(DUETOS_HOST_TEST)
+    (void)nv_index;
+    return Err{TpmNvError::NoDevice};
+#else
+    return RunNvCounterOp([out_anchor_proven](const nv::NvTransport& transport, u32 index)
+                          { return nv::NvCounterReadAnchored(transport, index, out_anchor_proven); }, nv_index);
 #endif
 }
 

@@ -303,11 +303,17 @@ TpmSealedBaselineOutcome TpmRunSealedBaselineCheck(const TpmBaselineBootOps& ops
 
     // Read-only: never defines or increments anything on a check.
     u64 floor_epoch = 0u;
-    rep.epoch_error = ops.read_epoch(ops.ctx, &floor_epoch);
+    bool anchor_proven = false;
+    rep.epoch_error = ops.read_epoch(ops.ctx, &floor_epoch, &anchor_proven);
+    rep.anchor_proven = anchor_proven || rep.epoch_error == TpmNvError::None;
     if (rep.epoch_error == TpmNvError::None)
     {
         rep.nv_epoch = floor_epoch;
     }
+    // Absent means no provisioning ever defined + incremented the counter. A
+    // NotDefined / Uninitialized from the value read AFTER ReadPublic proved
+    // our written counter is a TPM contradicting itself: a failure, not absence.
+    const bool epoch_absent = TpmBaselineEpochAbsent(rep.epoch_error) && !rep.anchor_proven;
 
     u32 len = 0u;
     const TpmStoreLoad loaded = ops.load_store(ops.ctx, scratch->store, static_cast<u32>(sizeof(scratch->store)), &len);
@@ -326,13 +332,19 @@ TpmSealedBaselineOutcome TpmRunSealedBaselineCheck(const TpmBaselineBootOps& ops
         if (!provision_requested)
         {
             // The counter is defined only by provisioning: it outlives a
-            // deleted TPMBASE.DAT, so deletion is caught without `require`.
-            if (rep.epoch_error == TpmNvError::None)
+            // deleted TPMBASE.DAT, so deletion is caught without `require`,
+            // including when ReadPublic proved the counter but its value
+            // read failed (busy after retries, bus, auth, malformed).
+            if (rep.anchor_proven)
             {
                 return finish(TpmSealedBaselineOutcome::StoreMissing);
             }
-            return finish(TpmBaselineEpochAbsent(rep.epoch_error) ? TpmSealedBaselineOutcome::NoStore
-                                                                  : TpmSealedBaselineOutcome::Error);
+            // No store and no proven anchor (undefined, foreign index, never
+            // incremented, or ReadPublic itself failed): never provisioned as
+            // far as this boot can prove. Owner decision 2026-12-13: NoStore
+            // (verdict stays Unpinned, loud WARN), not Error. `epoch_error`
+            // keeps the cause; `tpm.baseline=require` makes it StoreMissing.
+            return finish(TpmSealedBaselineOutcome::NoStore);
         }
         // Never seal a boot whose own firmware log contradicts its PCRs.
         if (rep.event_log == TpmEventLogCheck::Divergent)
@@ -364,7 +376,7 @@ TpmSealedBaselineOutcome TpmRunSealedBaselineCheck(const TpmBaselineBootOps& ops
     // A store exists, so provisioning defined the counter. Undefined now means
     // the anchor was removed (owner undefine) or the store predates the
     // anchor (upgrade): never fall back to floor 0.
-    if (TpmBaselineEpochAbsent(rep.epoch_error))
+    if (epoch_absent)
     {
         rep.anchor_missing = true;
         return finish(TpmSealedBaselineOutcome::Mismatch);

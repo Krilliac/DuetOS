@@ -97,7 +97,7 @@ even locally.
 | Measured-boot tripwire | REAL | See below |
 | Seal / unseal | REAL | Big-endian marshalling + response validation (`CreatePrimary`, `Create`, `Load`, `Unseal`, `StartAuthSession`, `PolicyPCR`, `PolicyGetDigest`) in `tpm_wire.h`, software PCR policy digest builder in `tpm_seal.h`, and `TpmSeal` / `TpmUnseal` in `tpm.cpp` (`kObjUserWithAuth` cleared so password auth cannot bypass PCR policy) |
 | CRB interface | REAL | Start method 7 (AMD fTPM / Intel PTT): `TpmCrbTransactHardened` in `tpm.cpp` (locality, Ready/Idle, bounded `CTRL_START` polling with cancel) over the `tpm_crb` register model; same allow-list gate as TIS |
-| NV monotonic counters | REAL | `NV_DefineSpace` / `NV_ReadPublic` / `NV_Increment` / `NV_Read` in `tpm_nv.{h,cpp}`; kernel API `TpmNvCounterEnsure` / `TpmNvCounterRead` / `TpmNvCounterIncrement` in `tpm.h`. Consumed by the auth-store rollback epoch (`security/seal_boot.cpp`) and the sealed-baseline epoch (`tpm_baseline_boot.cpp`). See "NV monotonic counters" below |
+| NV monotonic counters | REAL | `NV_DefineSpace` / `NV_ReadPublic` / `NV_Increment` / `NV_Read` in `tpm_nv.{h,cpp}`; kernel API `TpmNvCounterEnsure` / `TpmNvCounterRead` / `TpmNvCounterReadAnchored` (also reports whether `NV_ReadPublic` proved the counter when the value read fails) / `TpmNvCounterIncrement` in `tpm.h`. Consumed by the auth-store rollback epoch (`security/seal_boot.cpp`) and the sealed-baseline epoch (`tpm_baseline_boot.cpp`). See "NV monotonic counters" below |
 
 Registers are at the architectural window `0xFED40000`. That covers a
 discrete LPC/SPI chip and an fTPM in AMD PSP or Intel PTT identically —
@@ -184,21 +184,41 @@ and requires `policy_epoch >= counter`. An older `TPMBASE.DAT` restored
 together with its older OS image reproduces the old PCRs, so the TPM
 still unseals its key and the MAC still verifies; only the epoch floor
 catches it (`RollbackRejected` -> `MISMATCH`, boot integrity CHANGED).
-A defined counter with no store reads as `STORE-MISSING` even without
-`require`; an undefined counter next to a store is `MISMATCH` (no
-floor-0 fallback); an unreadable counter, or a provisioning whose counter
-cannot advance (owner password set, NV full, index taken), is `error`
-and writes nothing. The boot line shows `nv-epoch=<value>` or the
-`TpmNvError` name.
+A counter proven to exist with no store reads as `STORE-MISSING` even
+without `require`. Proven means the value was read, or `NV_ReadPublic`
+matched our written counter template and Name and only the `NV_Read`
+after it failed (`nv::NvCounterReadAnchored`, `anchor_proven` in the
+report). An undefined counter next to a store is `MISMATCH` (no floor-0
+fallback). An unreadable counter next to a store, or a provisioning
+whose counter cannot advance (owner password set, NV full, index taken),
+is `error` and writes nothing. No store and no proven counter is
+`no-store` (verdict stays UNPINNED). The boot line shows
+`nv-epoch=<value>` or the `TpmNvError` name.
 
 Operational consequences:
 
-- **Unreadable counter on a never-provisioned machine.** Any NV read
-  failure other than "not defined" / "never incremented" (an auth
-  failure, our index taken by other owner software, a transport fault)
-  is `error` -> boot integrity CHANGED, where before the anchor it was
-  `no-store`: without a readable counter DuetOS cannot tell
-  "never provisioned" from "store deleted", so it fails closed. A
+- **Counter existence unknown on a never-provisioned machine.** No
+  `TPMBASE.DAT` and a counter that is undefined, never incremented,
+  replaced by a foreign index (other owner software; DuetOS provisioning
+  refuses such an index, so it was never our anchor), or whose
+  `NV_ReadPublic` itself fails (a transport fault, `NvBusy` that outlasts
+  the retries, a TPM error) is `no-store`: boot integrity stays UNPINNED,
+  not CHANGED (owner decision 2026-12-13: a machine never provisioned
+  must not read as tampered). The boot line keeps the cause
+  (`nv-epoch=<TpmNvError>`) and the WARN "epoch counter foreign or
+  unverifiable and no TPMBASE.DAT" fires. Consequence: a provisioned
+  machine whose store is deleted while `NV_ReadPublic` fails is
+  `no-store` too, so provisioned machines should still boot with
+  `tpm.baseline=require`, which makes it `STORE-MISSING`. Treating
+  *unknown* existence as `no-store` is a fail-open choice the decision
+  text does not spell out; it is the lane's reading and awaits the
+  owner's confirmation.
+- **Counter proven, value unreadable.** When `NV_ReadPublic` proves our
+  written counter and the `NV_Read` that follows fails (busy past the
+  retries, transport, malformed response, auth, or a code that
+  contradicts `NV_ReadPublic`), a missing store is `STORE-MISSING`
+  (WARN "sealed baseline store MISSING: the TPM NV epoch counter exists")
+  and a present store is `error`. Proof from any retry attempt counts. A
   transient `NvBusy` (`TPM_RC_RETRY` / `NV_RATE` / ...) is retried up to
   5 times, 2 ticks apart, before it counts.
 - **Failure after the counter advanced.** Provisioning advances the
@@ -222,9 +242,14 @@ not help, since the same attacker controls the boot config. Closing it
 needs re-provisioning to demand owner authorisation. None of this has
 run against a physical TPM or swtpm yet: in particular, whether a real
 TPM's `NV_ReadPublic` on an undefined index classifies as `NotDefined`
-decides whether an unprovisioned machine reports `no-store` or `error`
-(`tests/host/test_tpm_sealed_baseline_wave26.cpp` covers the logic
-against a fake TPM).
+only changes the logged `nv-epoch=` cause when no store is present
+(both report `no-store` then), but a misclassification next to a store
+decides `MISMATCH` (anchor missing) versus `error`.
+`tests/host/test_tpm_sealed_baseline_wave26.cpp` covers the decision
+logic and, in `TestEpochRealReadPath`, the kernel's real read path
+(`ReadEpoch` + `RetryNvBusy` compiled verbatim, `NvCounterReadAnchored`)
+against a wire-level fake TPM; `tests/host/test_tpm_nv_w2t.cpp` covers
+`NvCounterReadAnchored` itself.
 
 ## NV monotonic counters
 

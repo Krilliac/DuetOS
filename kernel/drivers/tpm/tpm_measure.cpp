@@ -649,14 +649,16 @@ void TpmApplySealedBaselineOutcome(TpmSealedBaselineOutcome outcome)
         arch::SerialWrite("\n");
         return;
     case TpmSealedBaselineOutcome::NoStore:
-        // No TPMBASE.DAT AND no baseline NV epoch counter: this TPM was never
-        // provisioned (a deleted store next to a defined counter is
-        // StoreMissing). Still loud: an owner who undefined the counter as
-        // well looks the same, which `tpm.baseline=require` catches.
-        KLOG_WARN("drivers/tpm", "measured boot: NO sealed baseline (no TPMBASE.DAT, no NV epoch counter); "
+        // No TPMBASE.DAT AND no proven baseline NV epoch counter (undefined,
+        // foreign, never incremented, or its NV_ReadPublic failed): nothing
+        // proves this TPM was ever provisioned (a deleted store next to a
+        // counter proven to exist is StoreMissing). Still loud: an owner who
+        // undefined the counter as well, or a ReadPublic that fails, looks
+        // the same, which `tpm.baseline=require` catches.
+        KLOG_WARN("drivers/tpm", "measured boot: NO sealed baseline (no TPMBASE.DAT, no proven NV epoch counter); "
                                  "verdict stays UNPINNED");
         arch::SerialWrite("[tpm-measure] sealed-baseline=no-store boot-integrity stays UNPINNED: never\n");
-        arch::SerialWrite("[tpm-measure]   provisioned (no TPMBASE.DAT, no NV epoch counter); provisioned\n");
+        arch::SerialWrite("[tpm-measure]   provisioned (no TPMBASE.DAT, no proven NV epoch counter); provisioned\n");
         arch::SerialWrite("[tpm-measure]   machines should boot with tpm.baseline=require\n");
         return;
     case TpmSealedBaselineOutcome::NotChecked:

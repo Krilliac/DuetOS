@@ -32,7 +32,13 @@
  * requires `policy_epoch >= counter`, so an older TPMBASE.DAT restored next
  * to its older OS image (same PCRs, so the TPM still unseals its key) is
  * RollbackRejected -> Mismatch once any newer store was provisioned. A
- * defined counter with no store means the store was deleted (StoreMissing).
+ * counter proven to exist with no store means the store was deleted
+ * (StoreMissing): proven means read, or NV_ReadPublic matched our written
+ * template even though the value read after it failed (`anchor_proven`).
+ * No store and a counter that is undefined, foreign, never incremented, or
+ * whose NV_ReadPublic itself failed is NoStore: nothing proves this TPM was
+ * ever provisioned, so the verdict stays Unpinned instead of Changed (owner
+ * decision 2026-12-13); only `tpm.baseline=require` makes that StoreMissing.
  *
  * Ordering consequence: provisioning advances the counter BEFORE it writes
  * the store, so a provisioning boot that fails after the advance (manifest
@@ -98,7 +104,10 @@ enum class TpmUnsealResult : u8
 /// `read_epoch` reads the baseline NV counter without writing anything
 /// (TpmNvError::None + value, NotDefined / Uninitialized when no provisioning
 /// ever defined it, anything else is a failure; the kernel binding retries a
-/// transient NvBusy a bounded number of times before reporting it);
+/// transient NvBusy a bounded number of times before reporting it) and sets
+/// `*out_anchor_proven` when the counter's existence is proven even though
+/// its value may not be (NV_ReadPublic matched our written template on some
+/// attempt; nv::NvCounterReadAnchored);
 /// `advance_epoch` defines the counter if needed and increments it, returning
 /// the new value (only the provisioning boot calls it).
 struct TpmBaselineBootOps
@@ -110,7 +119,7 @@ struct TpmBaselineBootOps
     TpmUnsealResult (*unseal_key)(void* ctx, const SealedBlob& blob, u8 out_key[kTpmMeasureDigestBytes]);
     bool (*seal_key)(void* ctx, u32 pcr_mask, const u8 key[kTpmMeasureDigestBytes], SealedBlob* out_blob);
     bool (*get_random)(void* ctx, u8* out, u32 len);
-    TpmNvError (*read_epoch)(void* ctx, u64* out_epoch);
+    TpmNvError (*read_epoch)(void* ctx, u64* out_epoch, bool* out_anchor_proven);
     TpmNvError (*advance_epoch)(void* ctx, u64* out_epoch);
     const u8* event_log;
     u32 event_log_len;
@@ -136,6 +145,7 @@ struct TpmSealedBaselineReport
     TpmNvError epoch_error; // last baseline NV counter read/advance result
     u64 nv_epoch;           // counter value when epoch_error == None
     bool anchor_missing;    // a store unsealed but the NV epoch counter is not defined
+    bool anchor_proven;     // read_epoch proved the counter exists (value may be unreadable)
 };
 
 /// "No provisioning ever defined the baseline counter": the only
@@ -169,16 +179,22 @@ struct TpmBaselineScratch
 ///      epoch counter and `TpmVerifySealedBaseline` it with that counter as
 ///      the epoch floor (a store older than the counter is a rollback:
 ///      Mismatch; an undefined counter next to a store is Mismatch too).
-///   4. absent store and the NV epoch counter is defined: the machine was
-///      provisioned, so StoreMissing unless `provision_requested` (the
-///      operator's re-provisioning path); a counter that cannot be read is
-///      Error (cannot tell, fail closed). Provisioning advances the counter
+///   4. absent store and the NV epoch counter is read, or proven to exist
+///      (`anchor_proven`: NV_ReadPublic matched our written counter, the
+///      value read failed): the machine was provisioned, so StoreMissing
+///      unless `provision_requested` (the operator's re-provisioning path).
+///      Absent store and a counter that is undefined, foreign, never
+///      incremented, or whose existence could not be checked (ReadPublic
+///      failed): no anchor proves provisioning, so NoStore (owner decision
+///      2026-12-13; `epoch_error` keeps the cause). A present store next to
+///      a counter that cannot be read is Error. Provisioning advances the counter
 ///      first and seals its new value into the manifest; a failed advance
 ///      is Error and writes nothing, while a failure AFTER the advance is
 ///      Error with the counter already moved (next boot: StoreMissing).
 /// An existing store is never overwritten. Fail closed: a divergent event log
 /// turns a verified manifest into Mismatch; every TPM/storage failure is
-/// Error. Key material is wiped before return. Single caller (boot).
+/// Error, except the one fail-open case above (no store, counter existence
+/// unknown: NoStore). Key material is wiped before return. Single caller (boot).
 TpmSealedBaselineOutcome TpmRunSealedBaselineCheck(const TpmBaselineBootOps& ops, bool provision_requested,
                                                    TpmBaselineScratch* scratch, TpmSealedBaselineReport* out_report,
                                                    bool store_required = false);

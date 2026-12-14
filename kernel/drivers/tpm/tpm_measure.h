@@ -106,14 +106,20 @@ enum class BootIntegrity : u8
 /// manifest's MAC-covered `policy_epoch`; each check requires
 /// `policy_epoch >= counter`, so an older TPMBASE.DAT restored with its older
 /// OS image is RollbackRejected (Mismatch), and a deleted store next to a
-/// defined counter is StoreMissing even without `tpm.baseline=require`.
+/// counter proven to exist (read, or NV_ReadPublic matched our written
+/// counter before the value read failed) is StoreMissing even without
+/// `tpm.baseline=require`.
 /// GAP: deleting TPMBASE.DAT and booting with `tpm.baseline=seal` re-provisions
 /// whatever image is booting (seal is the operator's update path and carries
 /// no owner authorisation beyond control of the boot config), so an attacker
 /// able to restore an old image can restore it, delete the store and seal:
 /// rollback is narrowed by the counter, not closed; an owner who
 /// undefines the counter AND deletes the store reads as never provisioned
-/// (NoStore) unless booted with `require`; the UEFI final-events table
+/// (NoStore) unless booted with `require`, and so does a deleted store next
+/// to a counter whose existence cannot be checked (NV_ReadPublic itself
+/// fails: busy after retries, transport, auth) or whose index was replaced
+/// by a foreign one (owner decision 2026-12-13: unproven anchor + no store
+/// is NoStore, not Error); the UEFI final-events table
 /// (events logged after ExitBootServices) is not read; neither path has run
 /// against a physical TPM or firmware log — revisit with an owner-authorised
 /// re-provision step.
@@ -142,7 +148,7 @@ enum class TpmSealedBaselineOutcome : u8
     Mismatch = 4,     // PCR policy / manifest / event log disagree with this boot
     StoreCorrupt = 5, // TPMBASE.DAT exists but does not decode
     Error = 6,        // TPM or storage I/O failure while checking
-    StoreMissing = 7, // provisioned (tpm.baseline=require or NV epoch counter defined) but TPMBASE.DAT is gone
+    StoreMissing = 7, // provisioned (tpm.baseline=require or NV epoch counter proven) but TPMBASE.DAT is gone
 };
 
 /// Human-readable form of `TpmSealedBaselineOutcome`.
@@ -152,9 +158,9 @@ const char* TpmSealedBaselineOutcomeName(TpmSealedBaselineOutcome outcome);
 /// Mismatch / StoreCorrupt / StoreMissing / Error report Changed (unless no
 /// TPM was ever measured); Verified reports Match unless the cmdline pin
 /// already said Changed; NoStore / Provisioned / NotChecked leave the cmdline
-/// verdict (NoStore additionally warns loudly: no store and no NV epoch
-/// counter reads as never provisioned, so the verdict stays Unpinned rather
-/// than Match).
+/// verdict (NoStore additionally warns loudly: no store and no proven NV
+/// epoch counter reads as never provisioned, so the verdict stays Unpinned
+/// rather than Match).
 void TpmApplySealedBaselineOutcome(TpmSealedBaselineOutcome outcome);
 
 /// Last value passed to `TpmApplySealedBaselineOutcome` (NotChecked if none).
