@@ -46,32 +46,32 @@
       "name": "SHA256SUMS.txt",
       "release_tag": "latest-flavors"
     },
-    "879245735": {
+    "880208889": {
       "count": 0,
       "name": "duetos-debug.iso",
       "release_tag": "latest-debug"
     },
-    "879245736": {
+    "880208895": {
+      "count": 0,
+      "name": "SHA256SUMS.txt",
+      "release_tag": "latest-debug"
+    },
+    "880208897": {
       "count": 0,
       "name": "duetos-kernel-debug.elf",
       "release_tag": "latest-debug"
     },
-    "879245740": {
-      "count": 0,
-      "name": "SHA256SUMS.txt",
-      "release_tag": "latest-debug"
-    },
-    "879246108": {
+    "880209508": {
       "count": 0,
       "name": "SHA256SUMS.txt",
       "release_tag": "latest-release"
     },
-    "879246110": {
+    "880209509": {
       "count": 0,
       "name": "duetos-release.iso",
       "release_tag": "latest-release"
     },
-    "879246111": {
+    "880209511": {
       "count": 0,
       "name": "duetos-kernel-release.elf",
       "release_tag": "latest-release"
@@ -81,5 +81,5 @@
   "lifetime_total": 78,
   "live_assets_total": 20,
   "repo": "Krilliac/DuetOS",
-  "snapshot_at": "2026-12-14T14:11:28+00:00"
+  "snapshot_at": "2026-12-14T16:48:03+00:00"
 }
