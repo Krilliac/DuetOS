@@ -6966,6 +6966,10 @@ host_kernel_function(w3s_e2_shell shell/shell.cpp "void LoadFallbackOriginLocked
 host_kernel_function(w3s_e2_shell shell/shell.cpp "duetos::drivers::video::ConsoleSessionId ShellActiveSession" w3s_e2_active_session)
 host_kernel_function(w3s_e2_shell shell/shell.cpp "bool ShellSwitchSession" w3s_e2_switch_session)
 host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellSubmit" w3s_e2_submit)
+host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellFeedChar" w3s_e2_feed_char)
+host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellSerialEditBegin" w3s_e2_serial_edit_begin)
+host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellSerialEditEnd" w3s_e2_serial_edit_end)
+host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellInterruptLine" w3s_e2_interrupt_line)
 # w3s-e3: desktop authority + per-user teardown (E-S6 Settings power, E-S13 RTC/NTP, E-S8 Files FAT, E-S7 Notes per-user file + session-bound desktop state (gate + shell su), E-S18 per-task SPKI record).
 add_host_test(w3s_e3_desktop_authz)
 target_include_directories(test_w3s_e3_desktop_authz PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")

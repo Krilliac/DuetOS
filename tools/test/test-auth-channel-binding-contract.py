@@ -19,9 +19,17 @@ WHY
         mark under that lock, so it cannot land between them), and drops a
         line whose session was wiped after the snapshot instead of
         dispatching it: a marked line runs bound as Serial whoever submits it (a
-        mixed line takes the lower trust), with no window between mark and
-        edit; the mark follows its console session and is cleared when the
-        line is submitted or discarded,
+        mixed line takes the lower trust); every clear of the mark (submit,
+        Ctrl+C discard, history wipe, session switch) runs in the same
+        g_history_lock hold that takes or drops the line it marks. COM1 edits
+        never take that lock, so one can land or end anywhere inside the
+        hold; the order inside it keeps COM1 text marked (over-marking a
+        local line at worst; x86-64 TSO for the feeder's plain g_len): Ctrl+C
+        and the wipe clear the mark BEFORE they drop the line; submit reads
+        the open-edit count BEFORE taking the mark, then re-marks the next
+        line when text or an open edit is left; a session switch takes the
+        mark before the ring swap (outgoing line only) and again after it,
+        count first, marking both lines for a mark raised during the swap,
       - history entries keep their origin: a recall of a COM1-typed entry
         (arrows, `!!`, `!N`, in ShellSubmit or nested in Dispatch) runs as
         Serial again,
@@ -176,11 +184,12 @@ class AuthChannelBindingContract(unittest.TestCase):
         bind = fn.index("AuthTaskChannelBind(task_id, AuthChannel::Serial)")
         dispatch = fn.index("Dispatch(line);")
         unbind = fn.index("AuthTaskChannelUnbind(task_id)", dispatch)
-        # Snapshot and reset before the origin is read.
+        # Snapshot and reset before the origin is read; the open-edit count
+        # is read before the mark is taken (End marks, then decrements).
         self.assertLess(snapshot, reset)
-        self.assertLess(reset, take)
-        self.assertLess(take, edits)
-        self.assertLess(edits, bind)
+        self.assertLess(reset, edits)
+        self.assertLess(edits, take)
+        self.assertLess(take, bind)
         self.assertLess(bind, dispatch)
         self.assertLess(dispatch, unbind)
         self.assertNotIn("Dispatch(g_input)", fn)
@@ -241,12 +250,101 @@ class AuthChannelBindingContract(unittest.TestCase):
         self.assertIn("g_history_serial", push_locked)
 
     def test_mark_cleared_on_discard_and_parked_per_session(self) -> None:
+        # Ctrl+C drops the line and its mark in ONE g_history_lock hold.
+        # Clearing the mark after the buffer's hold let a complete COM1 edit
+        # land in the fresh line in between; the late clear erased its mark
+        # and a local Enter then ran COM1-typed text as Local.
         intr = body(SHELL, "void ShellInterruptLine()")
-        self.assertIn("__atomic_store_n(&g_line_from_serial, false", intr)
+        self.assertEqual(intr.count("SpinLockGuard guard(g_history_lock)"), 1)
+        self.assertNotIn("ReplaceLine(", intr)  # its own hold would split the two
+        hold = intr.index("SpinLockGuard guard(g_history_lock);")
+        hold_end = intr.index("\n    }\n", hold)
+        self.assertLess(hold, intr.index("g_len = 0;"))
+        self.assertLess(intr.index("VolatileZero(g_input, kInputMax);"), hold_end)
+        clear_mark = intr.index("__atomic_store_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);")
+        self.assertLess(hold, clear_mark)
+        self.assertLess(clear_mark, hold_end)
+        # Clear before drop: COM1 edits never take g_history_lock, so an edit
+        # can land between any two statements of the hold. With the mark
+        # cleared last, a complete edit landing after the drop kept its text
+        # and lost its mark; cleared first, it can only over-mark.
+        self.assertLess(clear_mark, intr.index("g_len = 0;"))
+        self.assertLess(clear_mark, intr.index("VolatileZero(g_input, kInputMax);"))
+        # No unlocked re-clear of the buffer or the mark after the hold.
+        self.assertEqual(intr.count("g_len = 0;"), 1)
+        self.assertEqual(intr.count("g_line_from_serial"), 1)
+        self.assertNotIn("g_input[0]", intr)
+        # The history wipe: every mark (live and parked) cleared before the
+        # live line, the rings and the saved edit buffers are zeroed, all in
+        # its one hold.
+        wipe = body(SHELL, "void ShellHistorySecureWipe()")
+        self.assertEqual(wipe.count("SpinLockGuard guard(g_history_lock)"), 1)
+        wipe_hold = wipe.index("SpinLockGuard guard(g_history_lock);")
+        wipe_clear = wipe.index("__atomic_store_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);")
+        wipe_origins = wipe.index("HistoryOriginWipeAllLocked();")
+        wipe_buffers = wipe.index("ShellMuxWipeAllHistory(LiveSessionView());")
+        self.assertEqual([wipe_hold, wipe_clear, wipe_origins, wipe_buffers],
+                         sorted([wipe_hold, wipe_clear, wipe_origins, wipe_buffers]))
+        self.assertEqual(wipe.count("g_line_from_serial"), 1)
+        # Submit: the open-edit count is read BEFORE the mark is taken. End
+        # stores the mark before it decrements, so a count of 0 read first
+        # means End's mark precedes the take. Taking first let an edit begun
+        # before a Ctrl+C / wipe cleared the mark end between the take and
+        # the count read (mark consumed as false, count already 0): its text
+        # ran as Local. After the take, still in the hold, text or an open
+        # edit left in the buffer re-marks the next line (an edit whose End
+        # mark the take consumed leaves its text marked).
+        sub = body(SHELL, "void ShellSubmit()")
+        sub_hold = sub.index("SpinLockGuard guard(g_history_lock);")
+        sub_hold_end = sub.index("\n    }\n", sub_hold)
+        sub_zero = sub.index("VolatileZero(g_input, kInputMax);", sub_hold)
+        sub_fence = sub.index("__atomic_thread_fence(__ATOMIC_SEQ_CST);", sub_zero)
+        sub_edits = sub.index(
+            "const bool edit_was_open = __atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u;", sub_fence)
+        sub_take = sub.index(
+            "const bool exchanged = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);")
+        sub_merge = sub.index("line_from_serial = exchanged || edit_was_open;", sub_take)
+        left_len = sub.index("const u32 left_len = __atomic_load_n(&g_len, __ATOMIC_SEQ_CST);", sub_merge)
+        recheck = sub.index(
+            "if (left_len != 0u || __atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u)", left_len)
+        remark = sub.index("__atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);", recheck)
+        sub_order = [sub_hold, sub_zero, sub_fence, sub_edits, sub_take, sub_merge, left_len, recheck, remark,
+                     sub_hold_end]
+        self.assertEqual(sub_order, sorted(sub_order))
+        self.assertEqual(sub.count("__atomic_exchange_n(&g_line_from_serial"), 1)
+        self.assertEqual(sub.count("__atomic_store_n(&g_line_from_serial, true"), 1)
+        # Keystroke writers outside the lock never clear the mark.
+        for name in ("void ShellFeedChar(char c)", "void ShellBackspace()"):
+            self.assertNotIn("g_line_from_serial", body(SHELL, name), name)
         sw = body(SHELL, "bool ShellSwitchSession(")
         self.assertIn("HistoryOriginSwitchLocked(prev_sid, sid, outgoing)", sw)
         self.assertIn("__atomic_exchange_n(&g_line_from_serial, false", sw)
         self.assertEqual(sw.count("SpinLockGuard guard(g_history_lock)"), 1)
+        # Switch: COM1 edits land or end anywhere in this hold too. The mark
+        # is taken once BEFORE the ring swap (text already in the outgoing
+        # line, parked with it only) and again after it, count read first;
+        # a mark raised during the swap or an edit still open marks BOTH the
+        # parked outgoing line and the incoming live line. One take after
+        # the swap parked a mark raised during it on the outgoing session
+        # while the COM1 text sat in the incoming line, which ran Local.
+        sw_hold = sw.index("SpinLockGuard guard(g_history_lock);")
+        sw_hold_end = sw.index("\n    }\n", sw_hold)
+        sw_before = sw.index(
+            "const bool before = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);", sw_hold)
+        sw_swap = sw.index("switched = ShellMuxSwitchLive(sid, LiveSessionView(), &fell_back);", sw_before)
+        sw_fence = sw.index("__atomic_thread_fence(__ATOMIC_SEQ_CST);", sw_swap)
+        sw_edits = sw.index(
+            "const bool edit_open = __atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u;", sw_fence)
+        sw_during = sw.index(
+            "const bool during = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);", sw_edits)
+        sw_out = sw.index("const bool outgoing = before || during || edit_open;", sw_during)
+        sw_park = sw.index("if (HistoryOriginSwitchLocked(prev_sid, sid, outgoing) || during || edit_open)", sw_out)
+        sw_keep = sw.index("else if (before || during)", sw_park)
+        sw_order = [sw_hold, sw_before, sw_swap, sw_fence, sw_edits, sw_during, sw_out, sw_park, sw_keep,
+                    sw_hold_end]
+        self.assertEqual(sw_order, sorted(sw_order))
+        self.assertEqual(sw.count("__atomic_exchange_n(&g_line_from_serial"), 2)
+        self.assertEqual(sw.count("__atomic_store_n(&g_line_from_serial, false"), 0)
         # A session closed externally falls back to session 0: its marks are
         # reloaded with its ring, the closed session's dropped, all under one
         # g_history_lock hold.
