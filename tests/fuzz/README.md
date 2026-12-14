@@ -131,7 +131,11 @@ builds **every** harness and runs them all in parallel — the CI
 gate — is `make -C tests/fuzz fuzz-all` (or
 `tools/test/fuzz-all.sh` directly; `FUZZ_SECONDS` / `FUZZ_JOBS`
 tune the budget). Harnesses with a `seeds/gen_<name>_seeds.py`
-get their corpus pre-seeded; the rest start cold. On a failure the
+get their corpus pre-seeded; the rest start cold. A harness fails
+the gate if it leaves a crash/timeout/oom/leak artifact or exits
+non-zero; harnesses build with `-fno-sanitize-recover=undefined`, so
+a UBSan finding aborts with an artifact instead of a log line. On a
+failure the
 script prints each failing harness's sanitizer report (from the
 first error banner, `FUZZ_REPORT_LINES` lines, default 150) and
 copies its full log to `build/art/<name>/fuzz.log` beside the
