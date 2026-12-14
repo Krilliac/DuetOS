@@ -7276,6 +7276,11 @@ add_executable(test_entropy_seed_stuck_cpu_w3s_a7 test_entropy_seed_w3s_a7.cpp "
 target_compile_definitions(test_entropy_seed_stuck_cpu_w3s_a7 PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1 DUETOS_RANDOM_HOST_CPU_STUB=1 W3S_A7_STUCK_CPU=1)
 target_link_libraries(test_entropy_seed_stuck_cpu_w3s_a7 PRIVATE host_test_helper Threads::Threads)
 add_test(NAME entropy_seed_stuck_cpu_w3s_a7 COMMAND test_entropy_seed_stuck_cpu_w3s_a7)
+add_executable(test_entropy_seed_repeat_word_cpu_w3s_a7 test_entropy_seed_w3s_a7.cpp "${CMAKE_SOURCE_DIR}/../../kernel/util/random.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp")
+target_compile_definitions(test_entropy_seed_repeat_word_cpu_w3s_a7 PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1 DUETOS_RANDOM_HOST_CPU_STUB=1 W3S_A7_REPEAT_WORD_CPU=1)
+target_link_libraries(test_entropy_seed_repeat_word_cpu_w3s_a7 PRIVATE host_test_helper Threads::Threads)
+add_test(NAME entropy_seed_repeat_word_cpu_w3s_a7 COMMAND test_entropy_seed_repeat_word_cpu_w3s_a7)
+add_test(NAME entropy_deferred_seal_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-entropy-deferred-seal-contract.py")
 # w3u-bd held wiring: Linux stat/fstat report stored RamVol mode; Linux O_CREAT|O_EXCL and Win32 SYS_FILE_CREATE use RamVolCreateExclusive.
 add_host_test(w3u_bd_ramvol_wiring)
 target_compile_definitions(test_w3u_bd_ramvol_wiring PRIVATE DUETOS_HOST_TEST=1)

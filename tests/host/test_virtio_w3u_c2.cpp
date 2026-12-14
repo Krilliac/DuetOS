@@ -847,6 +847,7 @@ void TestRngUnconfirmedQuiesceRetainsResources()
         g_rng.entropy_pulled = true;
         g_park_ok = confirmed != 0;
         g_log.clear();
+        const int warns_before = g_warns;
         VirtioRngQuiesce();
         EXPECT_FALSE(g_rng.q.up);
         EXPECT_EQ(g_rng.irq_vector, 0u);
@@ -858,14 +859,36 @@ void TestRngUnconfirmedQuiesceRetainsResources()
             EXPECT_EQ(IndexOf("free-vector-82"), -1);
             EXPECT_EQ(IndexOf("queue-teardown"), -1);
             EXPECT_EQ(IndexOf("free-page"), -1);
+            EXPECT_EQ(g_warns, warns_before + 1);
         }
         else
         {
             EXPECT_TRUE(IndexOf("free-vector-82") > 0);
             EXPECT_TRUE(IndexOf("queue-teardown") > 0);
             EXPECT_TRUE(IndexOf("free-page") > 0);
+            EXPECT_EQ(g_warns, warns_before);
         }
     }
+    // Polling mode (irq_vector == 0): unconfirmed stop still retains DMA pages
+    // and logs the warning.
+    g_rng = RngState{};
+    static u8 poll_entropy_page[64];
+    static int poll_dma_token;
+    g_rng.q.up = true;
+    g_rng.irq_vector = 0;
+    g_rng.buf_phys = 0xF000;
+    g_rng.buf_virt = poll_entropy_page;
+    g_rng.buf_dma = reinterpret_cast<mm::DmaDevice*>(&poll_dma_token);
+    g_rng.layout.dma_device = reinterpret_cast<mm::DmaDevice*>(&poll_dma_token);
+    g_rng.entropy_pulled = true;
+    g_park_ok = false;
+    g_log.clear();
+    const int warns_before_poll = g_warns;
+    VirtioRngQuiesce();
+    EXPECT_FALSE(g_rng.q.up);
+    EXPECT_EQ(IndexOf("queue-teardown"), -1);
+    EXPECT_EQ(IndexOf("free-page"), -1);
+    EXPECT_EQ(g_warns, warns_before_poll + 1);
     g_park_ok = true;
 }
 

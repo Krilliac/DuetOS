@@ -327,18 +327,23 @@ bool CreditHealthCheck(const u8* bytes, u64 len)
 }
 
 // Hash kRandomSeedCreditBytes of CPU RNG output into the DRBG key and
-// credit the drawn bytes ONLY if they pass CreditHealthCheck (same gate as
-// RandomMix). A CPU RNG that reports CF=1 while returning a constant (known
-// Ryzen 3000 / AMD 15h/16h microcode failure mode) is still hashed in (cannot
-// worsen the state) but earns zero credit and sets `*out_health_failed` so
-// RandomInit demotes the tier to the unseeded DRBG. Without this the DRBG
-// fallback would look seeded and raw RDRAND draws would reuse nonces/salts.
+// credit the drawn bytes ONLY if they pass both a 64-bit word-repetition
+// check (rejecting any duplicate among the four 64-bit draws, matching
+// Linux's RDRAND/RDSEED health check so a repeated non-uniform word like
+// 0x0123456789ABCDEF cannot pass the byte histogram) and CreditHealthCheck.
+// A CPU RNG that reports CF=1 while returning a constant is still hashed in
+// (cannot worsen the state) but earns zero credit and sets
+// `*out_health_failed` so RandomInit demotes the tier to the unseeded DRBG.
 u64 SeedDrbgFromCpuLocked(bool has_rdrand, bool* out_health_failed)
 {
     if (out_health_failed != nullptr)
         *out_health_failed = false;
     u8 hw_seed[kRandomSeedCreditBytes];
     crypto::ScopeWipe wipe_hw{hw_seed, sizeof(hw_seed)};
+    constexpr u64 kMaxWords = kRandomSeedCreditBytes / 8;
+    u64 words[kMaxWords] = {};
+    crypto::ScopeWipe wipe_words{words, sizeof(words)};
+    u64 word_count = 0;
     u64 got = 0;
     while (got + 8 <= sizeof(hw_seed))
     {
@@ -362,13 +367,26 @@ u64 SeedDrbgFromCpuLocked(bool has_rdrand, bool* out_health_failed)
         }
         if (!ok)
             break;
+        words[word_count++] = v;
         StoreLe64(hw_seed + got, v);
         got += 8;
     }
     if (got > 0)
     {
         DrbgMixBytesLocked(hw_seed, got);
-        if (!CreditHealthCheck(hw_seed, got))
+        bool repeated_word = false;
+        for (u64 i = 0; i < word_count && !repeated_word; ++i)
+        {
+            for (u64 j = i + 1; j < word_count; ++j)
+            {
+                if (words[i] == words[j])
+                {
+                    repeated_word = true;
+                    break;
+                }
+            }
+        }
+        if (repeated_word || !CreditHealthCheck(hw_seed, got))
         {
             if (out_health_failed != nullptr)
                 *out_health_failed = true;

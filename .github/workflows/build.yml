@@ -163,6 +163,7 @@ jobs:
           python3 tools/test/test-process-runtime-access-contract.py
           python3 tools/test/test-process-task-publication-contract.py
           python3 tools/test/test-fat32-empty-write-contract.py
+          python3 tools/test/test-entropy-deferred-seal-contract.py
           python3 tools/test/test-job-member-completion-contract.py
           python3 tools/test/test-job-userland-ingress-contract.py
           python3 tools/test/test-job-scheduler-linearization-contract.py

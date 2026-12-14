@@ -60,7 +60,8 @@ namespace
 std::recursive_mutex g_host_lock_mtx;
 std::atomic<duetos::u64> g_fake_clock{4242};
 std::atomic<int> g_warns{0}; // Log runs on the worker threads of the concurrency leg
-#if !defined(W3S_A7_RED_BASELINE) && !defined(W3S_A7_HW_TIER) && !defined(W3S_A7_STUCK_CPU)
+#if !defined(W3S_A7_RED_BASELINE) && !defined(W3S_A7_HW_TIER) && !defined(W3S_A7_STUCK_CPU) &&                         \
+    !defined(W3S_A7_REPEAT_WORD_CPU)
 std::atomic<int> g_flush_handler_calls{0};
 std::atomic<bool> g_flush_handler_result{true};
 bool TestFlushHandler()
@@ -71,19 +72,26 @@ bool TestFlushHandler()
 #endif
 } // namespace
 
-#if defined(W3S_A7_STUCK_CPU)
+#if defined(W3S_A7_STUCK_CPU) || defined(W3S_A7_REPEAT_WORD_CPU)
 namespace duetos::core
 {
+#if defined(W3S_A7_REPEAT_WORD_CPU)
+// Simulate a stuck CPU RNG repeating a non-uniform 64-bit word (passes the
+// byte-histogram CreditHealthCheck, so only the word-repetition check catches it).
+constexpr u64 kHostStubCpuWord = 0x0123456789ABCDEFull;
+#else
 // Simulate a stuck-at-all-ones CPU RNG reporting CF=1 (known Ryzen 3000 /
 // AMD 15h/16h microcode failure mode).
+constexpr u64 kHostStubCpuWord = ~u64{0};
+#endif
 bool HostStubRdrandStep(u64* out)
 {
-    *out = ~u64{0};
+    *out = kHostStubCpuWord;
     return true;
 }
 bool HostStubRdseedStep(u64* out)
 {
-    *out = ~u64{0};
+    *out = kHostStubCpuWord;
     return true;
 }
 } // namespace duetos::core
@@ -120,10 +128,10 @@ bool CpuHas(CpuFeature f)
         return HostCpuid(7, r) && (r[1] & (1u << 18)) != 0; // CPUID.7.0:EBX.RDSEED[18]
     return false;
 }
-#elif defined(W3S_A7_STUCK_CPU)
+#elif defined(W3S_A7_STUCK_CPU) || defined(W3S_A7_REPEAT_WORD_CPU)
 bool CpuHas(CpuFeature f)
 {
-    return f == kCpuFeatRdrand; // CPU advertises RDRAND, which returns all-ones with CF=1
+    return f == kCpuFeatRdrand; // CPU advertises RDRAND, which returns a stuck word with CF=1
 }
 #else
 bool CpuHas(CpuFeature)
@@ -241,7 +249,7 @@ int main()
     EXPECT_FALSE(sec::PersistenceTakeDeferredSeal());
     return duetos_host_test::finish_main("entropy_seed_hw_w3s_a7");
 }
-#elif defined(W3S_A7_STUCK_CPU)
+#elif defined(W3S_A7_STUCK_CPU) || defined(W3S_A7_REPEAT_WORD_CPU)
 int main()
 {
     u8 plain[kRecCount * kRecSize];
@@ -253,9 +261,10 @@ int main()
     const int warns_before = g_warns.load();
     core::RandomInit();
 
-    // Stuck-at-all-ones CPU RNG (CF=1, 0xFFFFFFFFFFFFFFFF): must fail
-    // CreditHealthCheck, earn zero credit, demote off raw RDRAND, WARN,
-    // leave RandomIsSeeded() false, and make PersistenceEncode refuse.
+    // Stuck-at-constant CPU RNG (CF=1, either all-ones or repeated
+    // 0x0123456789ABCDEF): must fail the boot health/repetition check, earn
+    // zero credit, demote off raw RDRAND, WARN, leave RandomIsSeeded() false,
+    // and make PersistenceEncode refuse.
     EXPECT_FALSE(core::RandomIsSeeded());
     EXPECT_EQ(static_cast<u32>(core::RandomCurrentTier()), static_cast<u32>(core::EntropyTier::Splitmix));
     EXPECT_TRUE(g_warns.load() > warns_before);
@@ -275,7 +284,11 @@ int main()
     EXPECT_TRUE(TryEncode(env2, plain));
     EXPECT_NE(std::memcmp(env + 16, env2 + 16, sec::kPersistenceSaltBytes), 0);
     EXPECT_NE(std::memcmp(env + 48, env2 + 48, sec::kPersistenceNonceBytes), 0);
+#if defined(W3S_A7_REPEAT_WORD_CPU)
+    return duetos_host_test::finish_main("entropy_seed_repeat_word_cpu_w3s_a7");
+#else
     return duetos_host_test::finish_main("entropy_seed_stuck_cpu_w3s_a7");
+#endif
 }
 #else
 int main()

@@ -202,22 +202,20 @@ void VirtioRngQuiesce()
     // Disable BME and reset device BEFORE uninstalling the IDT handler or
     // releasing virtqueue ring pages.
     const bool quiescent = VirtioPciParkUnclaimed(&g_rng.layout);
-    if (g_rng.irq_vector != 0)
+    if (quiescent)
     {
-        if (quiescent)
-        {
+        if (g_rng.irq_vector != 0)
             duetos::arch::IrqFreeVector(g_rng.irq_vector);
-        }
-        else
-        {
-            // Device may still signal the vector: quarantine it (field cleared,
-            // handler stays bound and sees q.up == false) instead of returning
-            // it to the pool.
-            KLOG_WARN_V("drivers/virtio/rng", "device stop unconfirmed; DMA and MSI-X vector retained",
-                        static_cast<u64>(g_rng.irq_vector));
-        }
-        g_rng.irq_vector = 0;
     }
+    else
+    {
+        // Device may still access DMA rings or signal an MSI-X vector:
+        // quarantine any vector (field cleared, handler stays bound and sees
+        // q.up == false) and log the bounded leak in both MSI-X and polling modes.
+        KLOG_WARN_V("drivers/virtio/rng", "device stop unconfirmed; DMA and MSI-X vector retained",
+                    static_cast<u64>(g_rng.irq_vector));
+    }
+    g_rng.irq_vector = 0;
     // Unpublish under the lock, release the pages after it: freeing a page
     // mapped in a per-device domain unmaps it and waits for the IOTLB flush,
     // which must not run with interrupts off under a spinlock.
