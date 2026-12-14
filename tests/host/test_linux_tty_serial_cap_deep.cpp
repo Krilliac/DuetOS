@@ -119,6 +119,16 @@ void LinuxFdAcquiredRelease(LinuxFdAcquired* acquired)
 }
 } // namespace duetos::core
 
+namespace duetos::subsystems::linux::internal
+{
+// sendfile asks lseek(SEEK_CUR) for a NULL-offset input position (w3u-bc
+// B29); the fake input file here is a stream, read in place.
+i64 DoLseek(u64, i64, u64)
+{
+    return kESPIPE;
+}
+} // namespace duetos::subsystems::linux::internal
+
 namespace duetos::mm
 {
 bool CopyFromUser(void* kernel_dst, const void* user_src, u64 len)

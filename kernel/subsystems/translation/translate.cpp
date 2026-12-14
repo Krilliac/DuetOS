@@ -660,14 +660,17 @@ i64 NtDoTerminateProcess(arch::TrapFrame* f)
 }
 
 // NtFlushBuffersFile(HANDLE, PIO_STATUS_BLOCK): forward to fsync
-// when the handle looks like an fd.
+// when the handle looks like an fd. Linux fsync refuses a pipe, socket or
+// tty with EINVAL, but Windows FlushFileBuffers succeeds on a pipe handle
+// (nothing buffered to flush), so EINVAL is success here.
 i64 NtDoFlushBuffersFile(arch::TrapFrame* f)
 {
     const u64 h = f->rsi;
     if (h < 3 || h >= 16)
         return kStatusInvalidHandle;
+    constexpr i64 kLinuxEinval = -22;
     const i64 rv = ::duetos::subsystems::linux::LinuxFsync(h);
-    return ErrnoToNtStatus(rv);
+    return ErrnoToNtStatus(rv == kLinuxEinval ? 0 : rv);
 }
 
 // NtGetTickCount(): milliseconds since boot.
