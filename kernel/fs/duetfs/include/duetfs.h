@@ -269,6 +269,10 @@ extern "C"
     /// node). `out_link_count` must be non-null.
     u32 duetfs_node_link_count(const Device* dev, u32 node_id, u32* out_link_count);
 
+    /// Live logical size in bytes of `node_id` into `*out_size_bytes`
+    /// (`kStatusNotFound` for an unused node). `out_size_bytes` must be non-null.
+    u32 duetfs_node_size(const Device* dev, u32 node_id, u32* out_size_bytes);
+
     /// Set a file's logical size to `new_size`, growing or shrinking
     /// the underlying extents as needed. Grow allocates zeroed blocks;
     /// shrink frees full tail blocks and zeroes the retained partial

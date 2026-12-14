@@ -769,6 +769,42 @@ pub unsafe extern "C" fn duetfs_node_link_count(
     }
 }
 
+/// Logical size in bytes of `node_id` (`STATUS_NOT_FOUND` for an unused node).
+/// Lets callers check live EOF without walking a path (including after
+/// another handle shrinks or grows the file).
+///
+/// # Safety
+/// Raw pointer arguments must satisfy the C ABI contract in `include/duetfs.h`
+/// for the duration of the call; DuetFS never retains them after returning.
+#[no_mangle]
+pub unsafe extern "C" fn duetfs_node_size(desc: *const DuetFsDevice, node_id: u32, out_size_bytes: *mut u32) -> c_uint {
+    if out_size_bytes.is_null()
+        || !ffi_output_ranges_disjoint(&[ffi_range(desc, 1), ffi_optional_range(out_size_bytes, 1)])
+        || !unsafe { ffi_write_optional(out_size_bytes, 0) }
+    {
+        return STATUS_INVALID;
+    }
+    let Some(mut dev) = (unsafe { make_dev(desc) }) else {
+        return STATUS_INVALID;
+    };
+    let fs = match Fs::open(&mut dev) {
+        Ok(f) => f,
+        Err(e) => return err_to_status(e),
+    };
+    match fs.read_node(node_id) {
+        Ok(node) => {
+            if node.kind == NODE_KIND_UNUSED {
+                return STATUS_NOT_FOUND;
+            }
+            if !unsafe { ffi_write_optional(out_size_bytes, node.size_bytes) } {
+                return STATUS_INVALID;
+            }
+            STATUS_OK
+        }
+        Err(e) => err_to_status(e),
+    }
+}
+
 /// # Safety
 /// Raw pointer arguments must satisfy the C ABI contract in `include/duetfs.h`
 /// for the duration of the call; DuetFS never retains them after returning.

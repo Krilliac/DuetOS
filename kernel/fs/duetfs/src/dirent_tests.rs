@@ -19,8 +19,9 @@ use core::ffi::c_void;
 use crate::block_dev::{BlockDevice, BlockError, BlockResult};
 use crate::crc32::crc32;
 use crate::ffi::{
-    duetfs_create_path, duetfs_fsck, duetfs_link, duetfs_lookup, duetfs_mkfs, duetfs_node_link_count, duetfs_readdir,
-    duetfs_rename, duetfs_unlink_path, DuetFsDevice, DuetFsDirEntry, DuetFsFsckReport, DuetFsLookupResult,
+    duetfs_create_path, duetfs_fsck, duetfs_link, duetfs_lookup, duetfs_mkfs, duetfs_node_link_count, duetfs_node_size,
+    duetfs_readdir, duetfs_rename, duetfs_truncate, duetfs_unlink_path, duetfs_write_at, DuetFsDevice, DuetFsDirEntry,
+    DuetFsFsckReport, DuetFsLookupResult,
 };
 use crate::format::{
     DirentBlock, DiskLayout, Extent, IndirectExtentBlock, Node, BLOCK_SIZE, CRC_ENTRIES_PER_BLOCK, CRC_TABLE_LBA,
@@ -474,6 +475,49 @@ fn ffi_link_rename_readdir_roundtrip() {
         assert_eq!(rep.bad_extents, 0);
         assert_eq!(rep.block_crc_mismatch, 0);
         assert_eq!(rep.link_count_mismatch, 0);
+    }
+}
+
+#[test]
+fn duetfs_node_size_tracks_live_writes_and_truncates() {
+    let mut backing = VecBlockDev::new(128);
+    let desc = DuetFsDevice {
+        cookie: (&mut backing as *mut VecBlockDev).cast::<c_void>(),
+        block_count: 128,
+        read_only: 0,
+        read: Some(vec_read_cb),
+        write: Some(vec_write_cb),
+    };
+    unsafe {
+        assert_eq!(duetfs_mkfs(&desc), 0);
+        let path = b"/size.bin\0";
+        let mut fid = 0u32;
+        assert_eq!(
+            duetfs_create_path(&desc, path.as_ptr(), path.len(), NODE_KIND_FILE, &mut fid),
+            0
+        );
+
+        let mut sz = 0xFFFFu32;
+        assert_eq!(duetfs_node_size(&desc, fid, &mut sz), 0);
+        assert_eq!(sz, 0);
+        assert_eq!(duetfs_node_size(&desc, fid, core::ptr::null_mut()), 1); // Invalid
+
+        let payload = b"twelve-bytes";
+        let mut wrote = 0usize;
+        assert_eq!(
+            duetfs_write_at(&desc, fid, 0, payload.as_ptr().cast(), payload.len(), &mut wrote),
+            0
+        );
+        assert_eq!(wrote, 12);
+        assert_eq!(duetfs_node_size(&desc, fid, &mut sz), 0);
+        assert_eq!(sz, 12);
+
+        assert_eq!(duetfs_truncate(&desc, fid, 4), 0);
+        assert_eq!(duetfs_node_size(&desc, fid, &mut sz), 0);
+        assert_eq!(sz, 4);
+
+        assert_eq!(duetfs_unlink_path(&desc, path.as_ptr(), path.len()), 0);
+        assert_eq!(duetfs_node_size(&desc, fid, &mut sz), 2); // NotFound (unused node)
     }
 }
 

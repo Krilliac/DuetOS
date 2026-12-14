@@ -602,11 +602,14 @@ u64 HandleSize(::duetos::core::Process::Win32FileHandle& h)
     }
     if (h.kind == Process::FsBackingKind::DuetFs)
     {
-        // GAP: no node-id size query in the DuetFS C ABI (duetfs.h), so seek-
-        // from-end and fstat use this handle's cached size (refreshed by its
-        // own writes / truncates / reads past it); reads and writes never
-        // trust it (the backend clamps to the live node) — revisit when
-        // DuetFS grows a duetfs_node_size(dev, node_id) export.
+        if (DuetFsHandleNodeIsLive(h))
+        {
+            const auto dev = DuetFsDeviceFor(h.duetfs_block_handle);
+            u32 live_size = 0;
+            if (dev.read != nullptr &&
+                duetfs_node_size(&dev, h.duetfs_node_id, &live_size) == duetos::fs::duetfs::kStatusOk)
+                h.duetfs_size_bytes = live_size;
+        }
         return h.duetfs_size_bytes;
     }
     if (h.kind == Process::FsBackingKind::Ntfs)
@@ -1193,6 +1196,19 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         const auto dev = DuetFsDeviceFor(h.duetfs_block_handle);
         if (!DuetFsHandleNodeIsLive(h))
             return u64(-1); // node id reused by another file: never write it
+        if (position != nullptr)
+        {
+            // Positional writes never create a zero-filled hole past live EOF
+            // (owner decision 2026-12-13), even if another handle shrunk the
+            // file after this handle cached an older size. Fail closed if the
+            // live size cannot be queried.
+            u32 live_size = 0;
+            if (dev.read == nullptr ||
+                duetfs_node_size(&dev, h.duetfs_node_id, &live_size) != duetos::fs::duetfs::kStatusOk ||
+                h.cursor > live_size)
+                return u64(-1);
+            h.duetfs_size_bytes = live_size;
+        }
         // DuetFS files end at kMaxFileBytes (u32 on-disk size): a cursor at
         // or past 4 GiB narrowed to u32 would write at cursor - 4 GiB.
         if (h.cursor > duetos::fs::duetfs::kMaxFileBytes || len > duetos::fs::duetfs::kMaxFileBytes - h.cursor)
@@ -3132,6 +3148,25 @@ void DuetFsSetEndOfFileSelfTest(::duetos::core::Process& p)
                   ReadForProcess(&p, h, buf, sizeof(buf)) == 12 && buf[0] == 'd' && buf[3] == 't' && buf[4] == 0 &&
                   buf[11] == 0,
               "SetEndOfFile grows with a zero tail", 3);
+
+        // Shrink through a second handle while `h` still caches size 12, then
+        // verify a positional write via `h` between the shrunk live EOF (4)
+        // and the stale cached size (12) is refused (no zero-filled hole),
+        // while a positional write at live EOF (4) succeeds.
+        const u64 h2 = OpenForProcess(&p, kPath, Win32FileAccessLegacy());
+        check(h2 != u64(-1), "open second handle", 5);
+        if (h2 != u64(-1))
+        {
+            check(TruncateForProcess(&p, h2, 4) == 0 && StatPathForProcess(&p, kPath, &sz, nullptr) && sz == 4,
+                  "second handle shrinks to 4", 6);
+            check(WriteAtForProcess(&p, h, "X", 1, 8) == u64(-1) && StatPathForProcess(&p, kPath, &sz, nullptr) &&
+                      sz == 4 && FstatForProcess(&p, h, &fsz) == 0 && fsz == 4,
+                  "positional write past shrunk live EOF refused", 7);
+            check(WriteAtForProcess(&p, h, "!", 1, 4) == 1 && StatPathForProcess(&p, kPath, &sz, nullptr) && sz == 5,
+                  "positional write at live EOF succeeds", 8);
+            CloseForProcess(&p, h2);
+        }
+
         CloseForProcess(&p, h);
         check(UnlinkForProcess(&p, kPath), "cleanup unlink", 4);
     }

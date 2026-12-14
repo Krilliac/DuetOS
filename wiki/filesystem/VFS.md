@@ -119,10 +119,9 @@ Win32 handle semantics in `file_route.cpp` (deep pass, 2026-12-13):
 - **EOF and size come from the live file**, not from a size cached in
   the handle: a reader parked at EOF reads bytes another handle (or a
   Linux fd) appended. Reads let each backend clamp to its live end;
-  seek-from-end and `GetFileSizeEx` re-read the FAT32 directory record /
-  NTFS MFT record (RamVol and ramfs are always live). `// GAP:` DuetFS
-  has no node-id size query, so its seek-from-end / fstat use the
-  handle's cached size (raised by its own writes, truncates and reads).
+  seek-from-end and `GetFileSizeEx` re-read the FAT32 directory record,
+  NTFS MFT record, or DuetFS node (`duetfs_node_size`; RamVol and ramfs are
+  always live).
 - **Writes past EOF extend without ever shrinking; positional writes past
   live EOF refuse.** Sequential cursor writes after `SetFilePointerEx`
   past EOF zero-extend safely: NTFS lets `NtfsWriteFile` extend and
