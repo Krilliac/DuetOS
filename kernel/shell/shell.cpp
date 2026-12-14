@@ -302,15 +302,23 @@ void ShellSubmit()
     // and mark both gone) or after it (the generation moves and the line is
     // dropped before Dispatch). Reading the mark after the release let a wipe
     // in the gap clear it, and a COM1-typed line ran with Local authority.
-    // Inside the hold the line is copied before its origin is read: a COM1
-    // edit visible in the snapshot began (ShellSerialEditBegin) before it, so
-    // the reads see either its open count or its mark; an edit that lands
-    // after the snapshot belongs to the next line (End marks it).
+    // COM1 edits never take g_history_lock, so one can land anywhere inside
+    // this hold; every interleaving must over-mark, never under-mark:
+    //  - the line is copied and zeroed before its origin is taken, so an edit
+    //    visible in the copy began (ShellSerialEditBegin) before the take,
+    //    which sees its open count or its mark;
+    //  - an edit landing after the zero and ending before the take has its
+    //    End mark consumed by the take: the submitted line over-marks as
+    //    Serial (safe), and the re-check below re-marks the text it left;
+    //  - after the take, any text or open edit left in the buffer re-marks the
+    //    next line; an edit whose chars land after the re-check is marked by
+    //    its own End. A local keystroke racing this only over-marks.
     char line[kInputMax];
     u64 submit_wipe_gen = 0;
     bool line_from_serial = false;
     {
         duetos::sync::SpinLockGuard guard(g_history_lock);
+        DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitHoldStart);
         submit_wipe_gen = g_history_wipe_gen;
         const u32 len = (g_len < kInputMax) ? g_len : kInputMax - 1u;
         for (u32 i = 0; i < len; ++i)
@@ -318,11 +326,22 @@ void ShellSubmit()
             line[i] = g_input[i];
         }
         line[len] = '\0';
+        DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitLineCopied);
         g_len = 0;
+        DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitLenDropped);
         duetos::crypto::VolatileZero(g_input, kInputMax);
+        DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitLineZeroed);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         line_from_serial = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
+        DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitMarkTaken);
         line_from_serial = line_from_serial || __atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u;
+        DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitEditsRead);
+        const u32 left_len = __atomic_load_n(&g_len, __ATOMIC_SEQ_CST);
+        if (left_len != 0u || __atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u)
+        {
+            __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
+        }
+        DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitReMarkChecked);
     }
 
     ConsoleWriteChar('\n');
@@ -457,10 +476,21 @@ u32 ShellHistoryCount()
 void ShellHistorySecureWipe()
 {
     duetos::sync::SpinLockGuard guard(g_history_lock);
+    DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::WipeHoldStart);
     ++g_history_wipe_gen;
-    ShellMuxWipeAllHistory(LiveSessionView());
-    HistoryOriginWipeAllLocked();
+    DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::WipeGenBumped);
+    // Marks first, line and edit buffers last: COM1 edits never take
+    // g_history_lock, so an edit landing after the mark clear either has its
+    // text zeroed below (its End then over-marks an empty line, which fails
+    // safe) or lands after the zero and its End marks it. Clearing the mark
+    // after the zero left a complete edit in between unmarked.
     __atomic_store_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::WipeMarksCleared);
+    HistoryOriginWipeAllLocked();
+    DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::WipeOriginsCleared);
+    ShellMuxWipeAllHistory(LiveSessionView());
+    DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::WipeBuffersZeroed);
 }
 
 void ShellHistoryPrev()
@@ -544,20 +574,27 @@ void ShellInterruptLine()
     // behaviour. Also latches g_interrupt so a command that happens
     // to start executing in the same tick also sees the signal.
     g_interrupt = true;
-    // Drop the line AND its origin mark in one g_history_lock hold, as
-    // ShellSubmit does. Clearing the mark after the hold let a complete COM1
-    // edit land in the fresh buffer in between; the late clear then erased its
-    // mark and a local Enter ran COM1-typed text as Local. Now an edit either
-    // belongs to the dropped line (its mark goes with it) or lands after the
-    // hold and ShellSerialEditEnd re-marks the new line. An edit still open
-    // across the hold also re-marks: over-marking fails safe.
+    // Drop the line AND its origin mark in one g_history_lock hold, mark
+    // first. COM1 edits never take g_history_lock, so one can land anywhere
+    // inside the hold; clearing the mark after the drop let a complete edit
+    // between the two keep its text and lose its mark, and a local Enter ran
+    // COM1-typed text as Local. With the mark cleared first, an edit landing
+    // after the clear either has its text dropped below (its End then
+    // over-marks an empty line) or lands after the drop and its End marks it.
+    // An edit still open across the hold also re-marks: over-marking fails
+    // safe.
     u32 erased = 0;
     {
         duetos::sync::SpinLockGuard guard(g_history_lock);
+        DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::InterruptHoldStart);
+        __atomic_store_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::InterruptMarkCleared);
         erased = g_len;
         g_len = 0;
+        DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::InterruptLenDropped);
         duetos::crypto::VolatileZero(g_input, kInputMax);
-        __atomic_store_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
+        DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::InterruptLineZeroed);
     }
     // Erase the typed characters from the console by backspacing over each
     // one, outside the lock (never hold g_history_lock across ConsoleWrite*).

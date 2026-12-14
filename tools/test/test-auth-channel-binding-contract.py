@@ -21,10 +21,12 @@ WHY
         dispatching it: a marked line runs bound as Serial whoever submits it (a
         mixed line takes the lower trust); every clear of the mark (submit,
         Ctrl+C discard, history wipe, session switch) runs in the same
-        g_history_lock hold that takes or drops the line it marks, so a COM1
-        edit either leaves with that line or lands after the hold and
-        re-marks the next one (an edit open across the hold over-marks,
-        which fails safe); the mark follows its console session,
+        g_history_lock hold that takes or drops the line it marks. COM1 edits
+        never take that lock, so one can land anywhere inside the hold; the
+        order inside it makes every such interleaving over-mark (fail safe):
+        Ctrl+C and the wipe clear the mark BEFORE they drop the line, and
+        submit, after taking the mark, re-marks the next line when text or an
+        open edit is left; the mark follows its console session,
       - history entries keep their origin: a recall of a COM1-typed entry
         (arrows, `!!`, `!N`, in ShellSubmit or nested in Dispatch) runs as
         Serial again,
@@ -258,10 +260,44 @@ class AuthChannelBindingContract(unittest.TestCase):
         clear_mark = intr.index("__atomic_store_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);")
         self.assertLess(hold, clear_mark)
         self.assertLess(clear_mark, hold_end)
+        # Clear before drop: COM1 edits never take g_history_lock, so an edit
+        # can land between any two statements of the hold. With the mark
+        # cleared last, a complete edit landing after the drop kept its text
+        # and lost its mark; cleared first, it can only over-mark.
+        self.assertLess(clear_mark, intr.index("g_len = 0;"))
+        self.assertLess(clear_mark, intr.index("VolatileZero(g_input, kInputMax);"))
         # No unlocked re-clear of the buffer or the mark after the hold.
         self.assertEqual(intr.count("g_len = 0;"), 1)
         self.assertEqual(intr.count("g_line_from_serial"), 1)
         self.assertNotIn("g_input[0]", intr)
+        # The history wipe: every mark (live and parked) cleared before the
+        # live line, the rings and the saved edit buffers are zeroed, all in
+        # its one hold.
+        wipe = body(SHELL, "void ShellHistorySecureWipe()")
+        self.assertEqual(wipe.count("SpinLockGuard guard(g_history_lock)"), 1)
+        wipe_hold = wipe.index("SpinLockGuard guard(g_history_lock);")
+        wipe_clear = wipe.index("__atomic_store_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);")
+        wipe_origins = wipe.index("HistoryOriginWipeAllLocked();")
+        wipe_buffers = wipe.index("ShellMuxWipeAllHistory(LiveSessionView());")
+        self.assertEqual([wipe_hold, wipe_clear, wipe_origins, wipe_buffers],
+                         sorted([wipe_hold, wipe_clear, wipe_origins, wipe_buffers]))
+        self.assertEqual(wipe.count("g_line_from_serial"), 1)
+        # Submit: after the take, still in the hold, text or an open edit left
+        # in the buffer re-marks the next line (an edit whose End mark the
+        # take consumed leaves its text marked).
+        sub = body(SHELL, "void ShellSubmit()")
+        sub_hold = sub.index("SpinLockGuard guard(g_history_lock);")
+        sub_hold_end = sub.index("\n    }\n", sub_hold)
+        sub_zero = sub.index("VolatileZero(g_input, kInputMax);", sub_hold)
+        sub_take = sub.index("__atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);")
+        sub_edits = sub.index("__atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u;", sub_take)
+        left_len = sub.index("const u32 left_len = __atomic_load_n(&g_len, __ATOMIC_SEQ_CST);", sub_edits)
+        recheck = sub.index(
+            "if (left_len != 0u || __atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u)", left_len)
+        remark = sub.index("__atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);", recheck)
+        self.assertEqual([sub_hold, sub_zero, sub_take, sub_edits, left_len, recheck, remark, sub_hold_end],
+                         sorted([sub_hold, sub_zero, sub_take, sub_edits, left_len, recheck, remark, sub_hold_end]))
+        self.assertEqual(sub.count("__atomic_store_n(&g_line_from_serial, true"), 1)
         # Keystroke writers outside the lock never clear the mark.
         for name in ("void ShellFeedChar(char c)", "void ShellBackspace()"):
             self.assertNotIn("g_line_from_serial", body(SHELL, name), name)

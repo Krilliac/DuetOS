@@ -70,8 +70,12 @@ void ShellSubmit();
 /// submit that snapshots the buffer while an edit is open, or after it,
 /// therefore always sees the mark. The mark is cleared only in the same
 /// g_history_lock hold that takes or drops its line (submit, Ctrl+C
-/// discard, wipe, session switch), so an edit landing after that hold is
-/// re-marked by End. Any task context; lock-free (seq_cst atomics).
+/// discard, wipe, session switch). Edits never take that lock, so one can
+/// land anywhere inside the hold: Ctrl+C and the wipe clear the mark before
+/// they drop the line, and submit re-marks the next line after taking the
+/// mark if text or an open edit is left, so every leftover interleaving
+/// over-marks (fails safe) instead of leaving COM1 text unmarked. Any task
+/// context; lock-free (seq_cst atomics).
 void ShellSerialEditBegin();
 void ShellSerialEditEnd();
 struct ShellSerialEditScope

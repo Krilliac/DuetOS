@@ -29,6 +29,11 @@
 // registry or the syscall engine.
 #include "host_test_helper.h"
 
+// In-hold injection seam: shell_internal.h compiles DUETOS_SHELL_HOLD_POINT to
+// nothing unless a host test defines it first. W3HoldPoint is declared below,
+// before the extracted bodies that expand the macro.
+#define DUETOS_SHELL_HOLD_POINT(point) ::W3HoldPoint(point)
+
 #include "core/sys_checkpoint_livepatch.h"
 #include "drivers/video/console_mux.h"
 #include "proc/checkpoint_io.h"
@@ -47,6 +52,36 @@
 
 #define KLOG_INFO_V(...) ((void)0)
 #define KLOG_DEBUG(...) ((void)0)
+
+// ---------------------------------------------------------------------------
+// In-hold hook: fires `g_w3_hold_fn` once, at the armed ShellHoldPoint, with
+// g_history_lock held. Every reached point is recorded so a test can prove
+// the points it arms are really executed.
+// ---------------------------------------------------------------------------
+namespace
+{
+using HoldHookFn = void (*)();
+constexpr duetos::u32 kW3HoldDisarmed = ~duetos::u32{0};
+std::atomic<duetos::u32> g_w3_hold_arm{kW3HoldDisarmed};
+std::atomic<HoldHookFn> g_w3_hold_fn{nullptr};
+std::atomic<duetos::u32> g_w3_hold_seen{0};
+} // namespace
+
+void W3HoldPoint(duetos::core::shell::internal::ShellHoldPoint point)
+{
+    const duetos::u32 p = static_cast<duetos::u32>(point);
+    g_w3_hold_seen.fetch_or(duetos::u32{1} << p, std::memory_order_relaxed);
+    if (g_w3_hold_arm.load(std::memory_order_acquire) != p)
+    {
+        return;
+    }
+    g_w3_hold_arm.store(kW3HoldDisarmed, std::memory_order_release);
+    HoldHookFn fn = g_w3_hold_fn.exchange(nullptr, std::memory_order_acq_rel);
+    if (fn != nullptr)
+    {
+        fn();
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Real mutex-backed spinlock for TSan concurrency testing of g_history_lock.
@@ -197,6 +232,9 @@ u32 g_w3_admin_checks = 0;
 i32 g_w3_exit = 0;
 u32 g_w3_dispatch_calls = 0;
 u32 g_w3_local_dispatches = 0;
+// Local dispatches of a line holding COM1-typed text ("com1" marks it in
+// these tests): the failure every serial-mark race test guards against.
+u32 g_w3_local_com1_dispatches = 0;
 std::string g_w3_last_dispatched;
 duetos::core::AuthChannel g_w3_last_dispatch_channel = duetos::core::AuthChannel::Local;
 
@@ -229,6 +267,10 @@ void Dispatch(char* line)
     if (g_w3_last_dispatch_channel == duetos::core::AuthChannel::Local)
     {
         ++g_w3_local_dispatches;
+        if (g_w3_last_dispatched.find("com1") != std::string::npos)
+        {
+            ++g_w3_local_com1_dispatches;
+        }
     }
 }
 void Prompt() {}
@@ -674,6 +716,246 @@ void TestInterruptRacingSerialEditKeepsMark()
     EXPECT_FALSE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
 }
 
+// ---------------------------------------------------------------------------
+// COM1 edits never take g_history_lock, so a complete edit can land between
+// any two statements INSIDE the holds that drop / take the line and clear its
+// mark. The lock-release hook above cannot reach those points; the in-hold
+// hook (DUETOS_SHELL_HOLD_POINT) injects InjectSerialEdit at each one. Every
+// interleaving must over-mark, never under-mark: COM1 text left in the buffer
+// always carries the mark, and no local Enter ever runs it as Local.
+// ---------------------------------------------------------------------------
+using duetos::core::shell::internal::ShellHoldPoint;
+
+constexpr const char* kW3LocalLine = "echo local-typed";
+constexpr u32 kW3LocalLen = 16u;
+constexpr u32 kW3SerialLen = 20u; // strlen(kW3SerialAfterIntr)
+
+u32 HoldBit(ShellHoldPoint p)
+{
+    return u32{1} << static_cast<u32>(p);
+}
+
+// A clean live line holding local-typed text, no mark, no binding.
+void ResetLocalLine()
+{
+    using namespace duetos::core;
+    video::ConsoleMuxReset();
+    g_shell_session = video::kConsoleSessionDefault;
+    ShellHistorySecureWipe();
+    sh::g_w3_dispatch_calls = 0;
+    sh::g_w3_local_dispatches = 0;
+    sh::g_w3_local_com1_dispatches = 0;
+    sh::g_w3_last_dispatched.clear();
+    std::strcpy(g_input, kW3LocalLine);
+    g_len = kW3LocalLen;
+    __atomic_store_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
+    EXPECT_EQ(g_serial_edits, 0u);
+    EXPECT_FALSE(g_w3_bound);
+}
+
+void ArmHold(ShellHoldPoint p)
+{
+    g_w3_hold_fn.store(&InjectSerialEdit, std::memory_order_release);
+    g_w3_hold_arm.store(static_cast<u32>(p), std::memory_order_release);
+}
+
+// What the injected edit left in the live line once the raced call returned.
+struct LineAfter
+{
+    u32 len;
+    bool mark;
+    bool com1_text; // g_input holds exactly the COM1 edit's text
+};
+
+void ExpectLineAfter(const LineAfter& want)
+{
+    using namespace duetos::core;
+    EXPECT_EQ(g_w3_hold_fn.load(std::memory_order_acquire), nullptr); // the edit ran
+    EXPECT_EQ(g_serial_edits, 0u);
+    EXPECT_EQ(g_len, want.len);
+    EXPECT_EQ(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST), want.mark);
+    // The safety invariant itself: a non-empty line is never unmarked here
+    // (every injected edit is COM1).
+    if (g_len != 0u)
+    {
+        EXPECT_TRUE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
+    }
+    if (want.com1_text)
+    {
+        EXPECT_TRUE(std::strcmp(g_input, kW3SerialAfterIntr) == 0);
+    }
+    else
+    {
+        EXPECT_TRUE(AllZero(g_input, sizeof(g_input)));
+    }
+}
+
+// Names the hold point a failing case injected at.
+void NoteCaseFailures(int failures_before, const char* fn, ShellHoldPoint point)
+{
+    if (duetos_host_test::failure_count() != failures_before)
+    {
+        std::fprintf(stderr, "  ^ %s: COM1 edit injected at hold point %u\n", fn, static_cast<unsigned>(point));
+    }
+}
+
+// A local Enter (unbound task) on whatever the race left: COM1 text runs as
+// Serial or not at all, never as Local; afterwards the line is clean.
+void ExpectLocalEnterSafe(bool com1_text_left)
+{
+    using namespace duetos::core;
+    EXPECT_FALSE(g_w3_bound);
+    sh::g_w3_dispatch_calls = 0;
+    ShellSubmit();
+    EXPECT_EQ(sh::g_w3_local_com1_dispatches, 0u);
+    EXPECT_EQ(sh::g_w3_dispatch_calls, 1u);
+    if (com1_text_left)
+    {
+        EXPECT_TRUE(sh::g_w3_last_dispatched == kW3SerialAfterIntr);
+        EXPECT_TRUE(sh::g_w3_last_dispatch_channel == AuthChannel::Serial);
+    }
+    EXPECT_FALSE(g_w3_bound);
+    EXPECT_EQ(g_len, 0u);
+    EXPECT_FALSE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
+}
+
+void TestInterruptInHoldSerialEdit()
+{
+    using namespace duetos::core;
+    // Every point is really executed by an un-raced Ctrl+C.
+    ResetLocalLine();
+    g_w3_hold_seen.store(0u, std::memory_order_relaxed);
+    ShellInterruptLine();
+    g_interrupt = false;
+    const u32 all = HoldBit(ShellHoldPoint::InterruptHoldStart) | HoldBit(ShellHoldPoint::InterruptMarkCleared) |
+                    HoldBit(ShellHoldPoint::InterruptLenDropped) | HoldBit(ShellHoldPoint::InterruptLineZeroed);
+    EXPECT_EQ(g_w3_hold_seen.load(std::memory_order_relaxed), all);
+
+    struct Case
+    {
+        ShellHoldPoint point;
+        LineAfter after;
+    };
+    const Case cases[] = {
+        // Before the clear: the edit leaves with the dropped line, mark cleared.
+        {ShellHoldPoint::InterruptHoldStart, {0u, false, false}},
+        // After the clear, before the drop: text dropped, End over-marks.
+        {ShellHoldPoint::InterruptMarkCleared, {0u, true, false}},
+        // Between g_len = 0 and the zero: length kept, bytes zeroed, marked.
+        {ShellHoldPoint::InterruptLenDropped, {kW3SerialLen, true, false}},
+        // After the drop: the edit is the next line, and End marks it.
+        {ShellHoldPoint::InterruptLineZeroed, {kW3SerialLen, true, true}},
+    };
+    for (const Case& c : cases)
+    {
+        const int failures_before = duetos_host_test::failure_count();
+        ResetLocalLine();
+        ArmHold(c.point);
+        ShellInterruptLine();
+        g_interrupt = false;
+        ExpectLineAfter(c.after);
+        ExpectLocalEnterSafe(c.after.com1_text);
+        NoteCaseFailures(failures_before, "ShellInterruptLine", c.point);
+    }
+}
+
+void TestSubmitInHoldSerialEdit()
+{
+    using namespace duetos::core;
+    ResetLocalLine();
+    g_w3_hold_seen.store(0u, std::memory_order_relaxed);
+    ShellSubmit();
+    const u32 all = HoldBit(ShellHoldPoint::SubmitHoldStart) | HoldBit(ShellHoldPoint::SubmitLineCopied) |
+                    HoldBit(ShellHoldPoint::SubmitLenDropped) | HoldBit(ShellHoldPoint::SubmitLineZeroed) |
+                    HoldBit(ShellHoldPoint::SubmitMarkTaken) | HoldBit(ShellHoldPoint::SubmitEditsRead) |
+                    HoldBit(ShellHoldPoint::SubmitReMarkChecked);
+    EXPECT_EQ(g_w3_hold_seen.load(std::memory_order_relaxed), all);
+    EXPECT_TRUE(sh::g_w3_last_dispatch_channel == AuthChannel::Local); // un-raced local line stays Local
+
+    struct Case
+    {
+        ShellHoldPoint point;
+        bool submitted_serial; // channel of the line this Enter submitted
+        const char* submitted;
+        LineAfter after;
+    };
+    const Case cases[] = {
+        // Before the copy: the edit joins the submitted line, which runs Serial.
+        {ShellHoldPoint::SubmitHoldStart, true, "echo local-typedecho com1-after-intr", {0u, false, false}},
+        // After the copy: its text is dropped; the take consumes End's mark
+        // (the local line over-marks as Serial) and nothing is left.
+        {ShellHoldPoint::SubmitLineCopied, true, kW3LocalLine, {0u, false, false}},
+        // Between g_len = 0 and the zero: the length survives with zeroed
+        // bytes; the re-check re-marks it.
+        {ShellHoldPoint::SubmitLenDropped, true, kW3LocalLine, {kW3SerialLen, true, false}},
+        // After the zero, before the take: the take consumes End's mark, the
+        // re-check re-marks the COM1 text it left.
+        {ShellHoldPoint::SubmitLineZeroed, true, kW3LocalLine, {kW3SerialLen, true, true}},
+        // After the take: the local line stays Local; End (and the re-check)
+        // mark the COM1 text.
+        {ShellHoldPoint::SubmitMarkTaken, false, kW3LocalLine, {kW3SerialLen, true, true}},
+        {ShellHoldPoint::SubmitEditsRead, false, kW3LocalLine, {kW3SerialLen, true, true}},
+        {ShellHoldPoint::SubmitReMarkChecked, false, kW3LocalLine, {kW3SerialLen, true, true}},
+    };
+    for (const Case& c : cases)
+    {
+        const int failures_before = duetos_host_test::failure_count();
+        ResetLocalLine();
+        ArmHold(c.point);
+        ShellSubmit();
+        EXPECT_EQ(sh::g_w3_dispatch_calls, 1u);
+        EXPECT_TRUE(sh::g_w3_last_dispatched == c.submitted);
+        EXPECT_TRUE(sh::g_w3_last_dispatch_channel == (c.submitted_serial ? AuthChannel::Serial : AuthChannel::Local));
+        EXPECT_EQ(sh::g_w3_local_com1_dispatches, 0u);
+        ExpectLineAfter(c.after);
+        ExpectLocalEnterSafe(c.after.com1_text);
+        NoteCaseFailures(failures_before, "ShellSubmit", c.point);
+    }
+}
+
+void TestWipeInHoldSerialEdit()
+{
+    using namespace duetos::core;
+    ResetLocalLine();
+    g_w3_hold_seen.store(0u, std::memory_order_relaxed);
+    ShellHistorySecureWipe();
+    const u32 all = HoldBit(ShellHoldPoint::WipeHoldStart) | HoldBit(ShellHoldPoint::WipeGenBumped) |
+                    HoldBit(ShellHoldPoint::WipeMarksCleared) | HoldBit(ShellHoldPoint::WipeOriginsCleared) |
+                    HoldBit(ShellHoldPoint::WipeBuffersZeroed);
+    EXPECT_EQ(g_w3_hold_seen.load(std::memory_order_relaxed), all);
+
+    struct Case
+    {
+        ShellHoldPoint point;
+        LineAfter after;
+    };
+    const Case cases[] = {
+        // Before the mark clear: the edit is wiped with the line, mark cleared.
+        {ShellHoldPoint::WipeHoldStart, {0u, false, false}},
+        {ShellHoldPoint::WipeGenBumped, {0u, false, false}},
+        // After the clear, before the buffers are zeroed: text wiped, End
+        // over-marks the empty line.
+        {ShellHoldPoint::WipeMarksCleared, {0u, true, false}},
+        {ShellHoldPoint::WipeOriginsCleared, {0u, true, false}},
+        // After the zero: the edit is the next line, and End marks it.
+        {ShellHoldPoint::WipeBuffersZeroed, {kW3SerialLen, true, true}},
+    };
+    for (const Case& c : cases)
+    {
+        const int failures_before = duetos_host_test::failure_count();
+        ResetLocalLine();
+        HistoryPush("history-before-wipe", /*from_serial=*/true);
+        ArmHold(c.point);
+        ShellHistorySecureWipe();
+        EXPECT_EQ(g_history_count, 0u);
+        EXPECT_EQ(g_history_serial, 0u);
+        EXPECT_TRUE(AllZero(g_history, sizeof(g_history)));
+        ExpectLineAfter(c.after);
+        ExpectLocalEnterSafe(c.after.com1_text);
+        NoteCaseFailures(failures_before, "ShellHistorySecureWipe", c.point);
+    }
+}
+
 // Deterministic recall-vs-wipe race proof: when ShellHistorySecureWipe runs
 // right after ShellHistoryPrev or ShellHistoryNext copies an entry out of
 // g_history (triggered on the exact lock release between copy and apply),
@@ -928,6 +1210,9 @@ int main()
     TestSubmitRacingWipeDoesNotPush();
     TestSerialSubmitRacingWipeNeverRunsLocal();
     TestInterruptRacingSerialEditKeepsMark();
+    TestInterruptInHoldSerialEdit();
+    TestSubmitInHoldSerialEdit();
+    TestWipeInHoldSerialEdit();
     TestRecallRacingWipeDoesNotLand();
     TestMergedSwitchAndFallbackSingleLock();
     TestConcurrentSwitchPreservesSerialOrigin();
