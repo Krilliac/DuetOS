@@ -374,6 +374,15 @@ module with `result_id ≥ 512` was a guest-driven OOB write into kernel
 `.bss`. See [Design-Decisions](../reference/Design-Decisions.md)
 (2026-06-17).
 
+Literal operands that index the executor's 16-word operand buffers are
+bounded the same way: `OpCompositeExtract` / `OpCompositeInsert` /
+`OpVector{Extract,Insert}Dynamic` compare against the loaded component
+count, and `OpVectorShuffle` reads a component literal past the two
+sources' combined width (or the `0xFFFFFFFF` undef literal) as 0. The
+unbounded shuffle read was a fuzz-all crash (stack overread of the
+second source buffer); `test_spirv_type_bounds` F1 and the
+`shuffle_oob_frag` fuzz seed pin it.
+
 Float math goes through [`util/soft_float.{h,cpp}`](../../kernel/util/soft_float.h) —
 an IEEE 754 binary32 implementation in pure integer code, because
 the kernel is compiled `-mno-sse -mno-sse2` and cannot link any
