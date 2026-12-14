@@ -1501,7 +1501,9 @@ bool CookieJarSave()
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
     {
-        return false;
+        // No FAT32 volume 0 mounted: no on-disk jar exists or can exist, so
+        // treat save/wipe as a clean no-op instead of warning on every logout.
+        return true;
     }
 
     // An empty jar is persisted as "no jar file". The CookieJarClear() +

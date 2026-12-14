@@ -54,6 +54,7 @@ bool g_final_create_fails = false;   // creates of COOKIES.TXT
 bool g_final_delete_fails = false;   // deletes of COOKIES.TXT
 bool g_staging_delete_fails = false; // deletes of COOKIES.TMP
 duetos::u32 g_direct_final_deletes = 0;
+bool g_vol_mounted = true;
 duetos::fs::fat32::Volume g_vol = {};
 
 void ResetMockDisk()
@@ -65,6 +66,7 @@ void ResetMockDisk()
     g_final_delete_fails = false;
     g_staging_delete_fails = false;
     g_direct_final_deletes = 0;
+    g_vol_mounted = true;
 }
 
 MockFile* FileFor(const char* path)
@@ -90,7 +92,7 @@ namespace duetos::fs::fat32
 {
 const Volume* Fat32Volume(u32 index)
 {
-    return index == 0 ? &g_vol : nullptr;
+    return (index == 0 && g_vol_mounted) ? &g_vol : nullptr;
 }
 bool Fat32LookupPath(const Volume*, const char* path, DirEntry* out)
 {
@@ -586,6 +588,17 @@ void TestJarWipeAfterRecoveryStates()
     CookieJarClear();
     EXPECT_FALSE(CookieJarSave());
     g_final_delete_fails = false;
+
+    // No FAT32 volume 0 mounted: no on-disk jar can exist, so CookieJarSave
+    // returns true (clean no-op) for both empty and non-empty jars rather than
+    // triggering a ScrubDesktopState WARN on every session handover.
+    ResetMockDisk();
+    g_vol_mounted = false;
+    CookieJarClear();
+    EXPECT_TRUE(CookieJarSave());
+    CookieSetFromHeader("w.test", "/", "novol=1; Path=/; Max-Age=3600", kNow, false);
+    EXPECT_TRUE(CookieJarSave());
+    CookieJarClear();
     ResetMockDisk();
 }
 

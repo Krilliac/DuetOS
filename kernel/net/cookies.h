@@ -185,9 +185,9 @@ duetos::u32 CookieBuildHeader(const char* host, const char* path, bool secure, d
 void CookieJarLoad();
 /// Persist the live cookie jar to FAT32 (`COOKIES.TXT` via verified staging
 /// replace, or removing both `COOKIES.TXT` and `COOKIES.TMP` when empty).
-/// Returns true iff the on-disk state now reflects memory; returns false when
-/// no FAT32 volume is mounted, buffer allocation fails, or the delete/commit
-/// fails.
+/// Returns true iff the on-disk state now reflects memory (or no FAT32 volume
+/// is mounted, where no on-disk jar can exist); returns false when buffer
+/// allocation fails or the FAT delete/commit fails.
 bool CookieJarSave();
 
 // Boot self-test. Emits "[cookie-selftest] PASS (...)" on success;

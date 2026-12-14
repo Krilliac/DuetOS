@@ -328,9 +328,10 @@ bool CreditHealthCheck(const u8* bytes, u64 len)
 
 // Hash kRandomSeedCreditBytes of CPU RNG output into the DRBG key and
 // credit the drawn bytes ONLY if they pass both a 64-bit word-repetition
-// check (rejecting any duplicate among the four 64-bit draws, matching
-// Linux's RDRAND/RDSEED health check so a repeated non-uniform word like
-// 0x0123456789ABCDEF cannot pass the byte histogram) and CreditHealthCheck.
+// check (rejecting any duplicate among the four 64-bit draws, modelled on
+// Linux's RDRAND/RDSEED health check — Linux uses 8 samples with adjacent
+// difference — so a repeated non-uniform word like 0x0123456789ABCDEF cannot
+// pass the byte histogram) and CreditHealthCheck.
 // A CPU RNG that reports CF=1 while returning a constant is still hashed in
 // (cannot worsen the state) but earns zero credit and sets
 // `*out_health_failed` so RandomInit demotes the tier to the unseeded DRBG.

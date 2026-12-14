@@ -209,11 +209,19 @@ void VirtioRngQuiesce()
     }
     else
     {
-        // Device may still access DMA rings or signal an MSI-X vector:
-        // quarantine any vector (field cleared, handler stays bound and sees
-        // q.up == false) and log the bounded leak in both MSI-X and polling modes.
-        KLOG_WARN_V("drivers/virtio/rng", "device stop unconfirmed; DMA and MSI-X vector retained",
-                    static_cast<u64>(g_rng.irq_vector));
+        // Device may still access DMA rings or (in MSI-X mode) signal its
+        // vector: quarantine any vector (field cleared, handler stays bound
+        // and sees q.up == false) and log the bounded leak accurately for
+        // whichever interrupt mode was active.
+        if (g_rng.irq_vector != 0)
+        {
+            KLOG_WARN_V("drivers/virtio/rng", "device stop unconfirmed; DMA and MSI-X vector retained",
+                        static_cast<u64>(g_rng.irq_vector));
+        }
+        else
+        {
+            KLOG_WARN("drivers/virtio/rng", "device stop unconfirmed; DMA retained (polling mode)");
+        }
     }
     g_rng.irq_vector = 0;
     // Unpublish under the lock, release the pages after it: freeing a page

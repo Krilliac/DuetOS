@@ -178,10 +178,11 @@ namespace duetos::drivers::virtio
 namespace
 {
 int g_warns = 0;
-#define KLOG_WARN(subsys, msg) (++g_warns)
-#define KLOG_WARN_V(subsys, msg, value) (++g_warns)
+std::string g_last_warn_msg;
+#define KLOG_WARN(subsys, msg) (void)(++g_warns, g_last_warn_msg = (msg))
+#define KLOG_WARN_V(subsys, msg, value) (void)(++g_warns, g_last_warn_msg = (msg))
 #define KLOG_INFO_V(subsys, msg, value) ((void)0)
-#define KLOG_WARN_2V(subsys, msg, la, a, lb, b) (++g_warns)
+#define KLOG_WARN_2V(subsys, msg, la, a, lb, b) (void)(++g_warns, g_last_warn_msg = (msg))
 
 // ---- Fake device_status register (virtio_pci.cpp RdStatus / WrStatus) ----
 struct FakeStatus
@@ -860,6 +861,7 @@ void TestRngUnconfirmedQuiesceRetainsResources()
             EXPECT_EQ(IndexOf("queue-teardown"), -1);
             EXPECT_EQ(IndexOf("free-page"), -1);
             EXPECT_EQ(g_warns, warns_before + 1);
+            EXPECT_TRUE(Contains(g_last_warn_msg, "MSI-X"));
         }
         else
         {
@@ -889,6 +891,7 @@ void TestRngUnconfirmedQuiesceRetainsResources()
     EXPECT_EQ(IndexOf("queue-teardown"), -1);
     EXPECT_EQ(IndexOf("free-page"), -1);
     EXPECT_EQ(g_warns, warns_before_poll + 1);
+    EXPECT_FALSE(Contains(g_last_warn_msg, "MSI-X"));
     g_park_ok = true;
 }
 
