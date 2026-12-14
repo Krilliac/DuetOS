@@ -169,6 +169,18 @@ State CurrentState();
 /// state file. Idempotent on the same value.
 void SetCurrentState(const State& state);
 
+/// The slot the bootloader says it booted (`slot=a|b` on the kernel
+/// cmdline), latched once by the boot path before the heartbeat, the
+/// shell or the updater run; `kInvalid` when the cmdline names none
+/// (legacy entry, dev boot). Kept apart from `CurrentState().active`,
+/// which is the record's next-boot choice: the running slot and the
+/// saved active slot differ while an install is pending. Lock-free
+/// (one atomic byte); safe from any context.
+Slot BootRunningSlot();
+
+/// Latch the running slot from the cmdline hand-off. Boot thread only.
+void SetBootRunningSlot(Slot running);
+
 /// Canonical on-disk paths the installer + bootloader integrate
 /// against. The kernel does NOT consume them directly — they
 /// exist here so the integration slices have a single source of

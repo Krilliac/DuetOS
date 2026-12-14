@@ -342,6 +342,8 @@ const char* UpdateStatusName(UpdateStatus s)
         return "NoPendingUpdate";
     case UpdateStatus::RunningSlotUnknown:
         return "RunningSlotUnknown";
+    case UpdateStatus::PendingNotRunning:
+        return "PendingNotRunning";
     }
     return "?";
 }
@@ -570,30 +572,6 @@ UpdateStatus UpdaterApplyBundleWithKeyTable(const fat32::Volume* esp_vol, const 
     return ast;
 }
 
-UpdateStatus UpdaterConfirmHealthy(const fat32::Volume* esp_vol, boot_slot::State* out_state)
-{
-    if (esp_vol == nullptr)
-        return UpdateStatus::InvalidArgs;
-    if (fat32::Fat32VolumeIsReadOnly(esp_vol))
-        return UpdateStatus::EspReadOnly;
-
-    const boot_slot::State cur = ResolveCurrentStateForEsp(esp_vol);
-    boot_slot::Slot target = cur.active;
-    if (cur.pending == boot_slot::Slot::kA || cur.pending == boot_slot::Slot::kB)
-        target = cur.pending;
-    if (target != boot_slot::Slot::kA && target != boot_slot::Slot::kB)
-        return UpdateStatus::InvalidSlotState;
-
-    const boot_slot::State next = boot_slot::MarkHealthy(cur, target);
-    if (!installer::PersistSlotState(esp_vol, next))
-        return UpdateStatus::PersistStateFailed;
-
-    boot_slot::SetCurrentState(next);
-    if (out_state != nullptr)
-        *out_state = next;
-    return UpdateStatus::Ok;
-}
-
 UpdateStatus UpdaterRollback(const fat32::Volume* esp_vol, boot_slot::State* out_state)
 {
     if (esp_vol == nullptr)
@@ -605,52 +583,6 @@ UpdateStatus UpdaterRollback(const fat32::Volume* esp_vol, boot_slot::State* out
     const boot_slot::State next = boot_slot::Rollback(cur);
     if (next.active != boot_slot::Slot::kA && next.active != boot_slot::Slot::kB)
         return UpdateStatus::InvalidSlotState;
-
-    if (!installer::PersistSlotState(esp_vol, next))
-        return UpdateStatus::PersistStateFailed;
-
-    boot_slot::SetCurrentState(next);
-    if (out_state != nullptr)
-        *out_state = next;
-    return UpdateStatus::Ok;
-}
-
-UpdateStatus UpdaterCommitOrRollbackFromTries(const fat32::Volume* esp_vol, bool boot_healthy,
-                                              boot_slot::State* out_state)
-{
-    if (esp_vol == nullptr)
-        return UpdateStatus::InvalidArgs;
-    if (fat32::Fat32VolumeIsReadOnly(esp_vol))
-        return UpdateStatus::EspReadOnly;
-
-    const boot_slot::State cur = ResolveCurrentStateForEsp(esp_vol);
-    const bool has_pending = (cur.pending == boot_slot::Slot::kA || cur.pending == boot_slot::Slot::kB);
-
-    if (!has_pending)
-    {
-        if (!boot_healthy)
-        {
-            if (out_state != nullptr)
-                *out_state = cur;
-            return UpdateStatus::NoPendingUpdate;
-        }
-        return UpdaterConfirmHealthy(esp_vol, out_state);
-    }
-
-    boot_slot::State next = cur;
-    if (boot_healthy && cur.tries_remaining > 0)
-    {
-        next = boot_slot::MarkHealthy(cur, cur.pending);
-    }
-    else if (!boot_healthy && cur.tries_remaining > 1)
-    {
-        next.tries_remaining = static_cast<u8>(cur.tries_remaining - 1u);
-    }
-    else
-    {
-        // Tries exhausted (<= 1 on unhealthy boot, or already 0 on fallback).
-        next = boot_slot::Rollback(cur);
-    }
 
     if (!installer::PersistSlotState(esp_vol, next))
         return UpdateStatus::PersistStateFailed;
@@ -725,6 +657,38 @@ bool SameSlotRecord(const boot_slot::State& a, const boot_slot::State& b)
 }
 
 } // namespace
+
+UpdateStatus UpdaterConfirmHealthy(const fat32::Volume* esp_vol, boot_slot::Slot running_slot,
+                                   boot_slot::State* out_state)
+{
+    if (esp_vol == nullptr)
+        return UpdateStatus::InvalidArgs;
+    if (fat32::Fat32VolumeIsReadOnly(esp_vol))
+        return UpdateStatus::EspReadOnly;
+
+    const boot_slot::State cur = ResolveCurrentStateForEsp(esp_vol);
+    if (cur.active != boot_slot::Slot::kA && cur.active != boot_slot::Slot::kB)
+        return UpdateStatus::InvalidSlotState;
+    // B41: the commit promotes only the slot this kernel actually booted.
+    // Picking `cur.pending` unconditionally let `update commit` on the old
+    // slot promote a never-booted image (and advance the anti-rollback
+    // epoch to it), defeating the A/B fallback.
+    const boot_slot::Slot running = ResolveRunningSlot(cur, running_slot);
+    if (running == boot_slot::Slot::kInvalid)
+        return UpdateStatus::RunningSlotUnknown;
+    const bool has_pending = (cur.pending == boot_slot::Slot::kA || cur.pending == boot_slot::Slot::kB);
+    if (has_pending && running != cur.pending)
+        return UpdateStatus::PendingNotRunning;
+
+    const boot_slot::State next = boot_slot::MarkHealthy(cur, running);
+    if (!installer::PersistSlotState(esp_vol, next))
+        return UpdateStatus::PersistStateFailed;
+
+    boot_slot::SetCurrentState(next);
+    if (out_state != nullptr)
+        *out_state = next;
+    return UpdateStatus::Ok;
+}
 
 UpdateStatus UpdaterBeginBootAttempt(const fat32::Volume* esp_vol, boot_slot::Slot cmdline_slot,
                                      boot_slot::State* out_state)

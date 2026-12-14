@@ -138,12 +138,9 @@ bool BootSlotStep(bool confirm_healthy)
 {
     namespace bs = ::duetos::fs::boot_slot;
     namespace upd = ::duetos::fs::updater;
-    const char* cmdline = FindBootCmdline(0); // cached copy; never re-walks Multiboot2
-    bs::Slot cmdline_slot = bs::Slot::kInvalid;
-    if (CmdlineMatches(cmdline, "slot", "b"))
-        cmdline_slot = bs::Slot::kB;
-    else if (CmdlineMatches(cmdline, "slot", "a"))
-        cmdline_slot = bs::Slot::kA;
+    // The cmdline `slot=` the boot path latched (one parser for the
+    // heartbeat, `update commit` and slotinfo).
+    const bs::Slot cmdline_slot = bs::BootRunningSlot();
 
     const auto* vol = ::duetos::fs::installer::FindBootSlotVolume();
     // The heartbeat drives HungTaskTick(), so it must never block on the

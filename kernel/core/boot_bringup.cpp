@@ -4941,17 +4941,18 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // that can panic benefits from it.
     duetos::diag::PanicWaitInitFromCmdline(cmdline);
     // Pick up the A/B boot-slot hand-off from the bootloader. `slot=a`
-    // or `slot=b` overrides the default; absence is treated as
-    // slot=a (the boot_slot::Default fallback). Once SetCurrentState
-    // runs, the running kernel's `CurrentState()` reflects which slot
-    // it's executing from, which lets the future watchdog +
-    // installer + shell `slotinfo` all answer "which slot am I?"
-    // without re-deriving it.
+    // or `slot=b` is latched as the running slot (boot_slot::
+    // BootRunningSlot) -- the one identity the heartbeat's boot-attempt
+    // accounting and `update commit` check against the persisted record
+    // -- and seeds the in-RAM state's `active` for a boot whose ESP has
+    // no slot record (dev / ISO). Absence leaves the running slot
+    // unknown, which never charges, confirms or promotes anything.
     if (CmdlineMatches(cmdline, "slot", "b"))
     {
         auto st = duetos::fs::boot_slot::CurrentState();
         st.active = duetos::fs::boot_slot::Slot::kB;
         duetos::fs::boot_slot::SetCurrentState(st);
+        duetos::fs::boot_slot::SetBootRunningSlot(duetos::fs::boot_slot::Slot::kB);
         SerialWrite("[boot] boot-slot active=b (from cmdline)\n");
     }
     else if (CmdlineMatches(cmdline, "slot", "a"))
@@ -4959,6 +4960,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
         auto st = duetos::fs::boot_slot::CurrentState();
         st.active = duetos::fs::boot_slot::Slot::kA;
         duetos::fs::boot_slot::SetCurrentState(st);
+        duetos::fs::boot_slot::SetBootRunningSlot(duetos::fs::boot_slot::Slot::kA);
         SerialWrite("[boot] boot-slot active=a (from cmdline)\n");
     }
     // Pin the qemu-smoke profile early. Read once, cached. If the

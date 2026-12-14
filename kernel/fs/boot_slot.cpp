@@ -316,6 +316,10 @@ State BeginInstall(const State& cur, Slot target)
     State next = cur;
     next.pending = target;
     next.tries_remaining = 3;
+    // A new install starts without an epoch (BeginInstallWithEpoch sets
+    // one); inheriting a superseded install's pending_epoch would let
+    // MarkHealthy advance installed_epoch to a value nobody staged.
+    next.pending_epoch = 0;
     // `last_healthy` stays as the previous active — if `target`
     // fails, that's the slot we roll back to.
     next.valid = (target == Slot::kA || target == Slot::kB);
@@ -416,6 +420,9 @@ namespace
 // no lock yet.
 constinit State g_current = {};
 constinit bool g_current_initialised = false;
+// Slot the bootloader booted (cmdline `slot=`); written once on the boot
+// thread, read by the heartbeat and shell threads, so accessed atomically.
+constinit u8 g_boot_running_slot = static_cast<u8>(Slot::kInvalid);
 
 void EnsureInitialised()
 {
@@ -437,6 +444,19 @@ void SetCurrentState(const State& state)
 {
     g_current = state;
     g_current_initialised = true;
+}
+
+Slot BootRunningSlot()
+{
+    const u8 raw = __atomic_load_n(&g_boot_running_slot, __ATOMIC_ACQUIRE);
+    return (raw == static_cast<u8>(Slot::kA) || raw == static_cast<u8>(Slot::kB)) ? static_cast<Slot>(raw)
+                                                                                  : Slot::kInvalid;
+}
+
+void SetBootRunningSlot(Slot running)
+{
+    const Slot s = (running == Slot::kA || running == Slot::kB) ? running : Slot::kInvalid;
+    __atomic_store_n(&g_boot_running_slot, static_cast<u8>(s), __ATOMIC_RELEASE);
 }
 
 const char* SlotKernelPath(Slot s)

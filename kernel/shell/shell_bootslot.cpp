@@ -14,8 +14,11 @@
  *                                   and reboot, so the bootloader path
  *                                   exercises rollback. Requires admin.
  *
- * Persistence: every state-changing subcommand routes through the
- * shared FAT32 bridge `installer::PersistSlotState`, which writes
+ * Persistence: every state-changing subcommand starts from the
+ * persisted ESP record (the in-RAM copy only when the ESP has none:
+ * saving the RAM copy over the record would reset the anti-rollback
+ * epoch and drop a pending install) and routes through the shared
+ * FAT32 bridge `installer::PersistSlotState`, which writes
  * /boot/duetos-slot.cfg AND regenerates /boot/grub/grub.cfg (on
  * ESP volumes) so GRUB's `set default` tracks the change.
  * Read-only commands (`slotinfo`) pull from the in-RAM
@@ -56,6 +59,17 @@ bool PersistSlotState(const bs::State& st)
     return true;
 }
 
+// The record a state-changing subcommand transitions from: the ESP's
+// /boot/duetos-slot.cfg when it holds one, else the in-RAM state.
+bs::State LoadSlotRecord()
+{
+    const auto* vol = ::duetos::fs::installer::FindBootSlotVolume();
+    bs::State rec{};
+    if (vol != nullptr && ::duetos::fs::updater::UpdaterLoadEspState(vol, &rec) && rec.valid)
+        return rec;
+    return bs::CurrentState();
+}
+
 bs::Slot SlotFromArg(const char* arg)
 {
     if (arg == nullptr || arg[1] != '\0')
@@ -81,6 +95,7 @@ void CmdSlotinfo()
 {
     const auto st = bs::CurrentState();
     ConsoleWriteln("boot-slot state (in-RAM):");
+    PrintSlot("  running      ", bs::BootRunningSlot());
     PrintSlot("  active       ", st.active);
     PrintSlot("  pending      ", st.pending);
     PrintSlot("  last_healthy ", st.last_healthy);
@@ -133,7 +148,7 @@ void CmdBootslot(u32 argc, char** argv)
         // staged the kernel image at the canonical SlotKernelPath
         // before invoking this command; we log the path for the
         // operator's benefit.
-        auto cur = bs::CurrentState();
+        const auto cur = LoadSlotRecord();
         const auto next = bs::BeginInstall(cur, target);
         if (!next.valid)
         {
@@ -154,7 +169,7 @@ void CmdBootslot(u32 argc, char** argv)
     {
         if (!RequireAdmin("BOOTSLOT"))
             return;
-        auto cur = bs::CurrentState();
+        const auto cur = LoadSlotRecord();
         const auto next = bs::Rollback(cur);
         bs::SetCurrentState(next);
         if (!PersistSlotState(next))
@@ -174,7 +189,7 @@ void CmdBootslot(u32 argc, char** argv)
         // tries_remaining=0 and roll back to last_healthy on the
         // next boot. Useful for end-to-end rollback verification
         // from inside a running system.
-        auto cur = bs::CurrentState();
+        auto cur = LoadSlotRecord();
         cur.tries_remaining = 0;
         bs::SetCurrentState(cur);
         if (!PersistSlotState(cur))
@@ -250,7 +265,9 @@ void CmdUpdate(u32 argc, char** argv)
             return;
         }
         bs::State next{};
-        const upd::UpdateStatus st = upd::UpdaterConfirmHealthy(vol, &next);
+        // Promotes only the slot this kernel booted (B41): committing on
+        // the old slot while another is pending fails PendingNotRunning.
+        const upd::UpdateStatus st = upd::UpdaterConfirmHealthy(vol, bs::BootRunningSlot(), &next);
         if (st != upd::UpdateStatus::Ok)
         {
             ConsoleWrite("UPDATE COMMIT: failed — ");

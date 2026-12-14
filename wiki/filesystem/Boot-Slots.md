@@ -111,7 +111,14 @@ writing it back to the ESP. The helpers don't touch I/O.
 cmdline arg, and the heartbeat's boot-path accounting then replaces it
 with the persisted ESP record reconciled against the running slot. The
 ESP record is authoritative: the in-RAM copy is never persisted without
-loading the record first.
+loading the record first (the shell's `bootslot install / rollback /
+force-fail` transition the loaded record too).
+
+The same cmdline parse latches the **running slot**
+(`boot_slot::BootRunningSlot()`, one atomic byte), kept apart from the
+record's `active`: while an install is pending they differ. The
+heartbeat's accounting, `update commit` and `slotinfo` all read it, so
+the cmdline is parsed once.
 
 | Reader                                | Purpose                                                          |
 |---------------------------------------|------------------------------------------------------------------|
@@ -265,6 +272,15 @@ case is logged once at INFO. A write failure is retried on up to three
 beats (WARN each), then given up. Host test: `tests/host/test_w2k_boot_slot_accounting.cpp`
 (epoch survives a healthy boot, pending promotion carries its epoch,
 three hung pending boots fall back and roll back).
+
+**Operator commit.** `update commit` (`UpdaterConfirmHealthy(vol,
+BootRunningSlot())`) promotes only the slot this kernel booted. With a
+pending install it succeeds only when running == pending; on the old
+slot it fails `PendingNotRunning` and writes nothing (it used to promote
+the never-booted pending image and advance the anti-rollback epoch to
+it). An unknown running slot fails `RunningSlotUnknown`. Host test:
+`TestCommitRefusesUnbootedPendingSlot` in
+`tests/host/test_updater_wave14.cpp`.
 
 ## Callback-Based Persistence
 
@@ -430,6 +446,13 @@ case to the self-test.
   emits them with a `search --no-floppy --file` sentinel fallback
   (`GrubCfgGenerateWithRoot`); `--fs-uuid` search is used only when a
   caller supplies the volume UUIDs.
+- **No production caller for signed bundle apply.**
+  `UpdaterApplyBundle` / `UpdaterApplyBundleWithKeyTable` are exercised
+  only by the boot self-test and host tests: the tree carries no release
+  signing key and no provisioning path for update trust anchors (build
+  embed, TPM, ESP file), so an `update apply <path>` command would either
+  always fail `UntrustedKey` or trust a test key. Revisit when release
+  signing keys exist.
 - **Single state file.** No redundancy. A corrupted state file
   forces a manual recovery boot. The bootloader could verify a
   checksum line, but that's a v1 detail.

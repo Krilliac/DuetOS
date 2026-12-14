@@ -424,7 +424,7 @@ bool PersistSlotState(const fat32::Volume* vol, const boot_slot::State& state)
 }
 
 // The boot-attempt grub.cfg reconcile is exercised by
-// test_w2k_boot_slot_accounting; this suite never drives it.
+// test_w2k_boot_slot_accounting; here the record-changed persist is enough.
 bool BootSlotGrubCfgCurrent(const fat32::Volume*, const boot_slot::State&)
 {
     return true;
@@ -705,7 +705,7 @@ void TestAbApplyCommitRollbackAndZeroWriteFailClosed()
     // 4. Confirm healthy -> promotes B to active + advances installed_epoch=2.
     {
         bs::State confirmed{};
-        EXPECT_EQ(UpdaterConfirmHealthy(&g_esp.vol, &confirmed), UpdateStatus::Ok);
+        EXPECT_EQ(UpdaterConfirmHealthy(&g_esp.vol, bs::Slot::kB, &confirmed), UpdateStatus::Ok);
         EXPECT_EQ(confirmed.active, bs::Slot::kB);
         EXPECT_EQ(confirmed.pending, bs::Slot::kInvalid);
         EXPECT_EQ(confirmed.last_healthy, bs::Slot::kB);
@@ -748,18 +748,20 @@ void TestAbApplyCommitRollbackAndZeroWriteFailClosed()
         EXPECT_TRUE(grub.find("set fallback=\"1 2\"") != std::string::npos);
     }
 
-    // 6. Tries-remaining exhaustion auto-rollback (3 -> 2 -> 1 -> Rollback to B).
+    // 6. Tries-remaining exhaustion auto-rollback through the boot-path
+    //    accounting: pending A never comes up, every boot runs B
+    //    (3 -> 2 -> 1 -> Rollback to B).
     {
         bs::State st{};
-        EXPECT_EQ(UpdaterCommitOrRollbackFromTries(&g_esp.vol, false, &st), UpdateStatus::Ok);
+        EXPECT_EQ(UpdaterBeginBootAttempt(&g_esp.vol, bs::Slot::kB, &st), UpdateStatus::Ok);
         EXPECT_EQ(st.pending, bs::Slot::kA);
         EXPECT_EQ(st.tries_remaining, 2u);
 
-        EXPECT_EQ(UpdaterCommitOrRollbackFromTries(&g_esp.vol, false, &st), UpdateStatus::Ok);
+        EXPECT_EQ(UpdaterBeginBootAttempt(&g_esp.vol, bs::Slot::kB, &st), UpdateStatus::Ok);
         EXPECT_EQ(st.pending, bs::Slot::kA);
         EXPECT_EQ(st.tries_remaining, 1u);
 
-        EXPECT_EQ(UpdaterCommitOrRollbackFromTries(&g_esp.vol, false, &st), UpdateStatus::Ok);
+        EXPECT_EQ(UpdaterBeginBootAttempt(&g_esp.vol, bs::Slot::kB, &st), UpdateStatus::Ok);
         EXPECT_EQ(st.active, bs::Slot::kB);
         EXPECT_EQ(st.pending, bs::Slot::kInvalid);
         EXPECT_EQ(st.last_healthy, bs::Slot::kB);
@@ -781,14 +783,14 @@ void TestAbApplyCommitRollbackAndZeroWriteFailClosed()
         EXPECT_EQ(st.installed_epoch, 2ull);
     }
 
-    // 8. Re-stage Epoch 3 and commit via UpdaterCommitOrRollbackFromTries(healthy=true),
+    // 8. Re-stage Epoch 3 and commit it from the booted slot A (UpdaterConfirmHealthy),
     //    then apply Epoch 4 EFI-only signed by Key 2 via UpdaterApplyBundleWithKeyTable.
     {
         EXPECT_EQ(UpdaterApplyBundle(&g_esp.vol, kBundleEpoch3KernelEfi, sizeof(kBundleEpoch3KernelEfi), kKey1Pub, 0,
                                      nullptr),
                   UpdateStatus::Ok);
         bs::State st{};
-        EXPECT_EQ(UpdaterCommitOrRollbackFromTries(&g_esp.vol, true, &st), UpdateStatus::Ok);
+        EXPECT_EQ(UpdaterConfirmHealthy(&g_esp.vol, bs::Slot::kA, &st), UpdateStatus::Ok);
         EXPECT_EQ(st.active, bs::Slot::kA);
         EXPECT_EQ(st.pending, bs::Slot::kInvalid);
         EXPECT_EQ(st.installed_epoch, 3ull);
@@ -866,11 +868,84 @@ void TestGrubCfgRootAndUuidFallback()
 
 } // namespace
 
+// B41: `update commit` promotes only the slot this kernel booted. Staged B
+// while running A must not promote B (it never booted) nor advance the
+// anti-rollback epoch, and must not write the ESP.
+void TestCommitRefusesUnbootedPendingSlot()
+{
+    namespace bs = duetos::fs::boot_slot;
+    using namespace duetos::fs::updater;
+
+    SeedInitialEsp(/*initial_epoch=*/1);
+    EXPECT_EQ(
+        UpdaterApplyBundle(&g_esp.vol, kBundleEpoch2KernelOnly, sizeof(kBundleEpoch2KernelOnly), kKey1Pub, 0, nullptr),
+        UpdateStatus::Ok);
+    const std::string record_before = ReadEspString(bs::kSlotStateFilePath);
+    const std::string grub_before = ReadEspString(bs::kGrubCfgPath);
+
+    // Running A (the old slot) with B pending: refused, nothing written.
+    {
+        const u32 writes_before = g_esp.write_ops;
+        bs::State st{};
+        EXPECT_EQ(UpdaterConfirmHealthy(&g_esp.vol, bs::Slot::kA, &st), UpdateStatus::PendingNotRunning);
+        EXPECT_EQ(g_esp.write_ops, writes_before);
+        EXPECT_TRUE(ReadEspString(bs::kSlotStateFilePath) == record_before);
+        EXPECT_TRUE(ReadEspString(bs::kGrubCfgPath) == grub_before);
+        bs::State disk{};
+        EXPECT_TRUE(UpdaterLoadEspState(&g_esp.vol, &disk));
+        EXPECT_EQ(disk.active, bs::Slot::kA);
+        EXPECT_EQ(disk.pending, bs::Slot::kB);
+        EXPECT_EQ(disk.installed_epoch, 1ull);
+        EXPECT_EQ(disk.pending_epoch, 2ull);
+    }
+
+    // No `slot=` on the cmdline: the running slot is unknown, refused.
+    {
+        const u32 writes_before = g_esp.write_ops;
+        EXPECT_EQ(UpdaterConfirmHealthy(&g_esp.vol, bs::Slot::kInvalid, nullptr), UpdateStatus::RunningSlotUnknown);
+        EXPECT_EQ(g_esp.write_ops, writes_before);
+        EXPECT_TRUE(ReadEspString(bs::kSlotStateFilePath) == record_before);
+    }
+
+    // Booted from B (the pending slot): the commit promotes it.
+    {
+        bs::State st{};
+        EXPECT_EQ(UpdaterConfirmHealthy(&g_esp.vol, bs::Slot::kB, &st), UpdateStatus::Ok);
+        EXPECT_EQ(st.active, bs::Slot::kB);
+        EXPECT_EQ(st.pending, bs::Slot::kInvalid);
+        EXPECT_EQ(st.installed_epoch, 2ull);
+    }
+
+    // No pending install: a commit from the active slot refreshes it; from
+    // the other slot (not named by the record) it is unknown and refused.
+    {
+        bs::State st{};
+        EXPECT_EQ(UpdaterConfirmHealthy(&g_esp.vol, bs::Slot::kB, &st), UpdateStatus::Ok);
+        EXPECT_EQ(st.active, bs::Slot::kB);
+        EXPECT_EQ(st.last_healthy, bs::Slot::kB);
+        const u32 writes_before = g_esp.write_ops;
+        EXPECT_EQ(UpdaterConfirmHealthy(&g_esp.vol, bs::Slot::kA, nullptr), UpdateStatus::RunningSlotUnknown);
+        EXPECT_EQ(g_esp.write_ops, writes_before);
+    }
+    EXPECT_STREQ(UpdateStatusName(UpdateStatus::PendingNotRunning), "PendingNotRunning");
+
+    // The boot-path latch keeps only a real slot.
+    bs::SetBootRunningSlot(bs::Slot::kB);
+    EXPECT_EQ(bs::BootRunningSlot(), bs::Slot::kB);
+    bs::SetBootRunningSlot(static_cast<bs::Slot>(7));
+    EXPECT_EQ(bs::BootRunningSlot(), bs::Slot::kInvalid);
+
+    // A superseding epoch-less install never inherits the old pending epoch.
+    const bs::State staged = bs::BeginInstallWithEpoch(bs::Default(), bs::Slot::kB, 9);
+    EXPECT_EQ(bs::BeginInstall(staged, bs::Slot::kB).pending_epoch, 0ull);
+}
+
 int main()
 {
     TestBuiltInSelfTests();
     TestBundleVerifyAndRejectPaths();
     TestAbApplyCommitRollbackAndZeroWriteFailClosed();
+    TestCommitRefusesUnbootedPendingSlot();
     TestGrubCfgRootAndUuidFallback();
     return ::duetos_host_test::finish_main("updater_wave14");
 }

@@ -856,19 +856,9 @@ namespace
 // handler, subsystem thunk or file_route would hand a guest the scope's
 // authority by proxy.
 constexpr const char* kScopeAuthorityTokens[] = {
-    "SystemFileWriteScope",
-    "fs/installer.h",
-    "fs/updater.h",
-    "StageFileVerified",
-    "StageBootArtifacts",
-    "PersistSlotState",
-    "InstallWithArtifacts",
-    "UpdaterApplyBundle",
-    "UpdaterPersistBootSlotState",
-    "UpdaterConfirmHealthy",
-    "UpdaterRollback",
-    "UpdaterCommitOrRollbackFromTries",
-    "UpdaterBeginBootAttempt",
+    "SystemFileWriteScope",        "fs/installer.h",        "fs/updater.h",         "StageFileVerified",
+    "StageBootArtifacts",          "PersistSlotState",      "InstallWithArtifacts", "UpdaterApplyBundle",
+    "UpdaterPersistBootSlotState", "UpdaterConfirmHealthy", "UpdaterRollback",      "UpdaterBeginBootAttempt",
     "UpdaterConfirmBootHealthy",
 };
 
