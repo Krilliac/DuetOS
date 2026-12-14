@@ -423,22 +423,20 @@ u32 ShellHistoryCount()
     return g_history_count;
 }
 
-const char* ShellHistoryGet(u32 n)
-{
-    return HistoryAt(n);
-}
-
 void ShellHistorySecureWipe()
 {
     duetos::sync::SpinLockGuard guard(g_history_lock);
+    ++g_history_wipe_gen;
     ShellMuxWipeAllHistory(LiveSessionView());
     HistoryOriginWipeAllLocked();
+    __atomic_store_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
 }
 
 void ShellHistoryPrev()
 {
     char copy[kInputMax];
     bool from_serial = false;
+    u64 wipe_gen = 0;
     {
         duetos::sync::SpinLockGuard guard(g_history_lock);
         if (g_history_count == 0 || g_history_cursor >= g_history_count)
@@ -452,12 +450,11 @@ void ShellHistoryPrev()
             return;
         }
         from_serial = HistoryEntryFromSerial(entry);
+        wipe_gen = g_history_wipe_gen;
         EnvCopy(copy, entry, sizeof(copy));
     }
-    if (from_serial)
-        __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST); // recalled COM1 text
     const char* entry = copy;
-    ReplaceLine(entry);
+    (void)ReplaceLineIfWipeGen(entry, wipe_gen, &g_line_from_serial, from_serial);
     duetos::crypto::VolatileZero(copy, sizeof(copy));
 }
 
@@ -466,6 +463,7 @@ void ShellHistoryNext()
     char copy[kInputMax];
     bool from_serial = false;
     bool clear_line = false;
+    u64 wipe_gen = 0;
     {
         duetos::sync::SpinLockGuard guard(g_history_lock);
         if (g_history_cursor == 0)
@@ -473,6 +471,7 @@ void ShellHistoryNext()
             return; // already at the live prompt
         }
         --g_history_cursor;
+        wipe_gen = g_history_wipe_gen;
         if (g_history_cursor == 0)
         {
             clear_line = true;
@@ -490,13 +489,11 @@ void ShellHistoryNext()
     }
     if (clear_line)
     {
-        ReplaceLine(nullptr); // back to empty live line
+        (void)ReplaceLineIfWipeGen(nullptr, wipe_gen, nullptr, false); // back to empty live line
         return;
     }
-    if (from_serial)
-        __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST); // recalled COM1 text
     const char* entry = copy;
-    ReplaceLine(entry);
+    (void)ReplaceLineIfWipeGen(entry, wipe_gen, &g_line_from_serial, from_serial);
     duetos::crypto::VolatileZero(copy, sizeof(copy));
 }
 
@@ -546,9 +543,9 @@ bool ShellInterruptRequested()
 // only over-marks session 0's line (fails safe), as in ShellSwitchSession.
 namespace
 {
-void LoadFallbackOrigin()
+void LoadFallbackOriginLocked()
 {
-    if (HistoryOriginFallback())
+    if (HistoryOriginFallbackLocked())
         __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
 }
 } // namespace
@@ -557,48 +554,55 @@ duetos::drivers::video::ConsoleSessionId ShellActiveSession()
 {
     // `fell_back` is the resolve's own open-check: a second check here
     // could miss a close landing between the two (pty / devpts / terminal
-    // close from other tasks).
-    bool fell_back = false;
+    // close from other tasks). Ring reload and origin reload happen under one
+    // g_history_lock hold so HistoryPush cannot interleave between them.
     duetos::drivers::video::ConsoleSessionId sid = duetos::drivers::video::kConsoleSessionDefault;
     {
         duetos::sync::SpinLockGuard guard(g_history_lock);
+        bool fell_back = false;
         sid = ShellMuxResolveActive(LiveSessionView(), &fell_back);
+        if (fell_back)
+            LoadFallbackOriginLocked();
     }
-    if (fell_back)
-        LoadFallbackOrigin();
     (void)duetos::drivers::video::ConsoleSetActiveSession(sid);
     return sid;
 }
 
 bool ShellSwitchSession(duetos::drivers::video::ConsoleSessionId sid)
 {
-    duetos::drivers::video::ConsoleSessionId prev_sid = ShellActiveSession();
-    // A close between ShellActiveSession and the switch makes the switch
-    // fall back to session 0 first; then session 0 is the outgoing session.
-    bool fell_back = false;
     bool switched = false;
+    bool resolved_fallback = false;
     {
         duetos::sync::SpinLockGuard guard(g_history_lock);
+        // Resolve the outgoing session, swap the mux ring, and switch origin
+        // marks under one g_history_lock hold so neither a concurrent switch
+        // nor HistoryPush can interleave between ring swap and origin switch.
+        duetos::drivers::video::ConsoleSessionId prev_sid =
+            ShellMuxResolveActive(LiveSessionView(), &resolved_fallback);
+        if (resolved_fallback)
+            LoadFallbackOriginLocked();
+
+        bool fell_back = false;
         switched = ShellMuxSwitchLive(sid, LiveSessionView(), &fell_back);
-    }
-    if (fell_back)
-    {
-        LoadFallbackOrigin();
-        prev_sid = duetos::drivers::video::kConsoleSessionDefault;
+        if (fell_back)
+        {
+            LoadFallbackOriginLocked();
+            prev_sid = duetos::drivers::video::kConsoleSessionDefault;
+        }
+        if (switched && sid != prev_sid)
+        {
+            // History bits are slot-aligned with the ring the mux just swapped.
+            // A mark set concurrently is kept (over-marking fails safe).
+            const bool outgoing = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
+            if (HistoryOriginSwitchLocked(prev_sid, sid, outgoing))
+                __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
+        }
     }
     if (!switched)
     {
+        if (resolved_fallback)
+            (void)duetos::drivers::video::ConsoleSetActiveSession(duetos::drivers::video::kConsoleSessionDefault);
         return false;
-    }
-    // Park the outgoing line's serial mark with its session, resume the
-    // incoming session's.
-    if (sid != prev_sid)
-    {
-        // History bits are slot-aligned with the ring the mux just swapped.
-        // A mark set concurrently is kept (over-marking fails safe).
-        const bool outgoing = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
-        if (HistoryOriginSwitch(prev_sid, sid, outgoing))
-            __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
     }
     return duetos::drivers::video::ConsoleSetActiveSession(sid);
 }
@@ -694,8 +698,13 @@ void ShellSelfTest()
         ShellFeedChar('!');
         ShellFeedChar('!');
         ShellSubmit();
-        const char* const newest = HistoryAt(1);
-        const bool bang_ok = newest != nullptr && StrEq(newest, bang_src) && ShellLastExit() == 0;
+        bool newest_matches = false;
+        {
+            duetos::sync::SpinLockGuard guard(g_history_lock);
+            const char* const newest = HistoryAt(1);
+            newest_matches = newest != nullptr && StrEq(newest, bang_src);
+        }
+        const bool bang_ok = newest_matches && ShellLastExit() == 0;
         if (!bang_ok)
         {
             arch::SerialWrite("[shell-selftest] FAIL (bang-recall)\n");

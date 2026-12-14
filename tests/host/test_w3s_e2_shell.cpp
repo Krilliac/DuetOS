@@ -2,7 +2,10 @@
 //
 // Covers, compiled verbatim from the kernel sources via
 // host_kernel_function():
-//   kernel/shell/shell.cpp             LiveSessionView, ShellHistorySecureWipe
+//   kernel/shell/shell.cpp             LiveSessionView, ShellHistorySecureWipe,
+//                                      ShellHistoryPrev, ShellHistoryNext,
+//                                      LoadFallbackOriginLocked,
+//                                      ShellActiveSession, ShellSwitchSession
 //   kernel/shell/shell_live_update.cpp SubcmdCheckpointList,
 //                                      SubcmdCheckpointVerify (+ ParseU32,
 //                                      CheckpointStateName)
@@ -47,23 +50,40 @@ namespace duetos::sync
 namespace
 {
 std::mutex g_w3_spin_mutex;
+std::atomic<u32> g_w3_lock_acquires{0};
+using UnlockHookFn = void (*)();
+std::atomic<UnlockHookFn> g_w3_unlock_once{nullptr};
 } // namespace
 
 IrqFlags SpinLockAcquire(SpinLock&)
 {
     g_w3_spin_mutex.lock();
+    g_w3_lock_acquires.fetch_add(1u, std::memory_order_relaxed);
     return IrqFlags{0};
 }
 
 void SpinLockRelease(SpinLock&, IrqFlags)
 {
     g_w3_spin_mutex.unlock();
+    UnlockHookFn fn = g_w3_unlock_once.exchange(nullptr, std::memory_order_acq_rel);
+    if (fn != nullptr)
+    {
+        fn();
+    }
 }
 } // namespace duetos::sync
 
 namespace duetos::drivers::video
 {
-void ConsoleWriteChar(char) {}
+std::atomic<u32> g_w3_console_chars{0};
+void ConsoleWriteChar(char)
+{
+    g_w3_console_chars.fetch_add(1u, std::memory_order_relaxed);
+}
+bool ConsoleSetActiveSession(ConsoleSessionId)
+{
+    return true;
+}
 } // namespace duetos::drivers::video
 
 // ---------------------------------------------------------------------------
@@ -178,9 +198,15 @@ namespace duetos::core
 using namespace shell::internal;
 duetos::drivers::video::ConsoleSessionId g_shell_session = duetos::drivers::video::kConsoleSessionDefault;
 bool g_redraw_suppressed = false;
+bool g_line_from_serial = false;
 
 #include "w3s_e2_live_session_view.inc"
 #include "w3s_e2_history_secure_wipe.inc"
+#include "w3s_e2_history_prev.inc"
+#include "w3s_e2_history_next.inc"
+#include "w3s_e2_load_fallback_origin.inc"
+#include "w3s_e2_active_session.inc"
+#include "w3s_e2_switch_session.inc"
 } // namespace duetos::core
 
 namespace
@@ -267,29 +293,56 @@ void FillRing(char (*ring)[video::kMuxLineEditCap], const char* line)
     }
 }
 
-// E-S4: the wipe zeroes every byte of the live ring and of each open
-// session's saved ring and resets every counter, so neither `history` nor a
-// session switch (ShellMuxLoadLive) can bring a previous user's line back.
+// E-S4: the wipe zeroes every byte of the live ring, the live edit buffer
+// (including a line recalled via ShellHistoryPrev), every open session's saved
+// ring and saved edit_buf, g_line_from_serial, and every session's parked
+// serial-origin marks.
 void TestHistorySecureWipeAllSessions()
 {
     using namespace duetos::core;
-    video::ConsoleMuxInit();
+    EXPECT_EQ(g_history_lock.class_id, duetos::sync::kLockClassShellHistory);
+
+    video::ConsoleMuxReset();
+    g_shell_session = video::kConsoleSessionDefault;
+    ShellHistorySecureWipe();
+
     const video::ConsoleSessionId s1 = video::ConsoleMuxCreateSession("w3-a");
     const video::ConsoleSessionId s2 = video::ConsoleMuxCreateSession("w3-b");
     EXPECT_NE(s1, video::kConsoleSessionInvalid);
     EXPECT_NE(s2, video::kConsoleSessionInvalid);
 
+    // Session 0: push a serial-origin entry, recall it via Prev into g_input
+    // (raising g_line_from_serial), then switch to s1 so session 0's edit_buf
+    // and g_session_line_serial[0] are parked.
+    HistoryPush("secret-s0-line", /*from_serial=*/true);
+    ShellHistoryPrev();
+    EXPECT_EQ(g_len, 14u);
+    EXPECT_TRUE(std::strcmp(g_input, "secret-s0-line") == 0);
+    EXPECT_TRUE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
+    EXPECT_TRUE(ShellSwitchSession(s1));
+
+    // Session s1: push + recall a serial entry, then switch to s2 so s1's
+    // edit_buf and g_session_line_serial[s1] are parked.
+    HistoryPush("secret-s1-line", /*from_serial=*/true);
+    ShellHistoryPrev();
+    EXPECT_EQ(g_len, 14u);
+    EXPECT_TRUE(std::strcmp(g_input, "secret-s1-line") == 0);
+    EXPECT_TRUE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
+    EXPECT_TRUE(ShellSwitchSession(s2));
+
+    // Session s2 (currently live): push + recall a serial entry so g_input
+    // holds a live recalled history line right before logout / Ctrl+Alt+K.
     FillRing(g_history, "time passwd admin NewPw --force");
     g_history_head = 3u;
     g_history_count = kHistoryCap;
-    g_history_cursor = 2u;
+    g_history_cursor = 0u;
     g_history_serial = 0x5Au;
-    // Park a non-zero serial-origin mask in session s1 too.
-    (void)HistoryOriginSwitch(video::kConsoleSessionDefault, s1, false);
-    g_history_serial = 0xA5u;
-    (void)HistoryOriginSwitch(s1, video::kConsoleSessionDefault, false);
-    std::strcpy(g_input, "kept");
-    g_len = 4u;
+    HistoryPush("secret-s2-live", /*from_serial=*/true);
+    ShellHistoryPrev();
+    EXPECT_EQ(g_len, 14u);
+    EXPECT_TRUE(std::strcmp(g_input, "secret-s2-live") == 0);
+    EXPECT_TRUE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
+
     for (const video::ConsoleSessionId sid : {video::kConsoleSessionDefault, s1, s2})
     {
         EXPECT_TRUE(video::ConsoleMuxPushCmdHistory(sid, "su admin hunter2"));
@@ -303,9 +356,10 @@ void TestHistorySecureWipeAllSessions()
     EXPECT_EQ(g_history_count, 0u);
     EXPECT_EQ(g_history_cursor, 0u);
     EXPECT_EQ(g_history_serial, 0u);
-    // The live edit buffer is not history: untouched.
-    EXPECT_EQ(g_len, 4u);
-    EXPECT_TRUE(std::strcmp(g_input, "kept") == 0);
+    EXPECT_EQ(g_len, 0u);
+    EXPECT_TRUE(AllZero(g_input, sizeof(g_input)));
+    EXPECT_FALSE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
+
     for (const video::ConsoleSessionId sid : {video::kConsoleSessionDefault, s1, s2})
     {
         const video::ConsoleMuxSession* sess = video::ConsoleMuxGetSession(sid);
@@ -318,21 +372,180 @@ void TestHistorySecureWipeAllSessions()
         EXPECT_EQ(sess->history_count, 0u);
         EXPECT_EQ(sess->history_head, 0u);
         EXPECT_EQ(sess->history_cursor, 0u);
+        EXPECT_TRUE(AllZero(sess->edit_buf, sizeof(sess->edit_buf)));
+        EXPECT_EQ(sess->edit_len, 0u);
         EXPECT_EQ(video::ConsoleMuxCmdHistoryCount(sid), 0u);
     }
 
-    // A switch after the wipe restores an empty ring and cleared origin bits.
-    EXPECT_TRUE(ShellMuxSwitchLive(s1, LiveSessionView()));
-    (void)HistoryOriginSwitch(video::kConsoleSessionDefault, s1, false);
-    EXPECT_EQ(g_history_count, 0u);
+    // Switching to each session after the wipe must restore an empty ring,
+    // empty edit buffer, cleared history origin bits, AND cleared
+    // g_session_line_serial marks.
+    for (const video::ConsoleSessionId sid : {video::kConsoleSessionDefault, s1, s2})
+    {
+        EXPECT_TRUE(ShellSwitchSession(sid));
+        EXPECT_EQ(g_history_count, 0u);
+        EXPECT_EQ(g_history_serial, 0u);
+        EXPECT_EQ(g_len, 0u);
+        EXPECT_TRUE(AllZero(g_input, sizeof(g_input)));
+        EXPECT_TRUE(AllZero(g_history, sizeof(g_history)));
+        EXPECT_FALSE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
+    }
+    EXPECT_FALSE(HistoryOriginFallback());
+}
+
+// Deterministic recall-vs-wipe race proof: when ShellHistorySecureWipe runs
+// right after ShellHistoryPrev or ShellHistoryNext copies an entry out of
+// g_history (triggered on the exact lock release between copy and apply),
+// the stale recall must NOT write g_input, must NOT raise g_line_from_serial,
+// and must NOT echo the wiped entry to the console.
+void TestRecallRacingWipeDoesNotLand()
+{
+    using namespace duetos::core;
+    video::ConsoleMuxReset();
+    g_shell_session = video::kConsoleSessionDefault;
+    ShellHistorySecureWipe();
+
+    // (1) ShellHistoryPrev racing ShellHistorySecureWipe.
+    HistoryPush("prev-secret-serial", /*from_serial=*/true);
+    video::g_w3_console_chars.store(0u, std::memory_order_relaxed);
+    duetos::sync::g_w3_unlock_once.store(&ShellHistorySecureWipe, std::memory_order_release);
+    ShellHistoryPrev();
+    EXPECT_EQ(duetos::sync::g_w3_unlock_once.load(std::memory_order_acquire), nullptr);
+    EXPECT_EQ(g_len, 0u);
+    EXPECT_TRUE(AllZero(g_input, sizeof(g_input)));
+    EXPECT_FALSE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
+    EXPECT_EQ(video::g_w3_console_chars.load(std::memory_order_relaxed), 0u);
+
+    // (2) ShellHistoryNext racing ShellHistorySecureWipe.
+    HistoryPush("next-older-serial", /*from_serial=*/true);
+    HistoryPush("next-newer-serial", /*from_serial=*/true);
+    ShellHistoryPrev();
+    ShellHistoryPrev();
+    EXPECT_TRUE(std::strcmp(g_input, "next-older-serial") == 0);
+    EXPECT_TRUE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
+
+    video::g_w3_console_chars.store(0u, std::memory_order_relaxed);
+    duetos::sync::g_w3_unlock_once.store(&ShellHistorySecureWipe, std::memory_order_release);
+    ShellHistoryNext();
+    EXPECT_EQ(duetos::sync::g_w3_unlock_once.load(std::memory_order_acquire), nullptr);
+    EXPECT_EQ(g_len, 0u);
+    EXPECT_TRUE(AllZero(g_input, sizeof(g_input)));
+    EXPECT_FALSE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
+    EXPECT_EQ(video::g_w3_console_chars.load(std::memory_order_relaxed), 0u);
+}
+
+// Single-lock proof for ShellSwitchSession and ShellActiveSession: ring swap
+// and origin-bit switch run in ONE g_history_lock acquisition, so no
+// HistoryPush can interleave between them.
+void TestMergedSwitchAndFallbackSingleLock()
+{
+    using namespace duetos::core;
+    video::ConsoleMuxReset();
+    g_shell_session = video::kConsoleSessionDefault;
+    ShellHistorySecureWipe();
+
+    const video::ConsoleSessionId s1 = video::ConsoleMuxCreateSession("s1");
+    EXPECT_NE(s1, video::kConsoleSessionInvalid);
+
+    HistoryPush("local-s0", /*from_serial=*/false);
+    duetos::sync::g_w3_lock_acquires.store(0u, std::memory_order_relaxed);
+    EXPECT_TRUE(ShellSwitchSession(s1));
+    EXPECT_EQ(duetos::sync::g_w3_lock_acquires.load(std::memory_order_relaxed), 1u);
+
+    HistoryPush("serial-s1", /*from_serial=*/true);
+    __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
+
+    duetos::sync::g_w3_lock_acquires.store(0u, std::memory_order_relaxed);
+    EXPECT_TRUE(ShellSwitchSession(video::kConsoleSessionDefault));
+    EXPECT_EQ(duetos::sync::g_w3_lock_acquires.load(std::memory_order_relaxed), 1u);
     EXPECT_EQ(g_history_serial, 0u);
-    EXPECT_TRUE(AllZero(g_history, sizeof(g_history)));
+    EXPECT_FALSE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
+
+    EXPECT_TRUE(ShellSwitchSession(s1));
+    EXPECT_TRUE(g_history_serial != 0u);
+    EXPECT_TRUE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
+
+    // External close of active session s1: ShellActiveSession reloads session 0's
+    // ring AND origin marks in ONE lock acquisition.
+    EXPECT_TRUE(video::ConsoleMuxCloseSession(s1));
+    duetos::sync::g_w3_lock_acquires.store(0u, std::memory_order_relaxed);
+    EXPECT_EQ(ShellActiveSession(), video::kConsoleSessionDefault);
+    EXPECT_EQ(duetos::sync::g_w3_lock_acquires.load(std::memory_order_relaxed), 1u);
+    EXPECT_EQ(g_history_serial, 0u);
+}
+
+// Concurrency proof (run under TSan): merged ring+origin switch in
+// ShellSwitchSession / ShellActiveSession racing concurrent HistoryPush and
+// HistoryRecallInto must never lose the serial-origin bit of a serial entry.
+void TestConcurrentSwitchPreservesSerialOrigin()
+{
+    using namespace duetos::core;
+    video::ConsoleMuxReset();
+    const video::ConsoleSessionId s1 = video::ConsoleMuxCreateSession("tsan-orig-s1");
+    EXPECT_NE(s1, video::kConsoleSessionInvalid);
+    g_shell_session = video::kConsoleSessionDefault;
+    ShellHistorySecureWipe();
+
+    std::atomic<bool> stop{false};
+    constexpr int kIters = 2000;
+
+    std::thread pusher(
+        [&]()
+        {
+            for (int i = 0; i < kIters; ++i)
+            {
+                char cmd[32];
+                const bool serial = (i & 1) != 0;
+                std::snprintf(cmd, sizeof(cmd), "%s-%d", serial ? "serial" : "local", i);
+                HistoryPush(cmd, serial);
+            }
+            stop.store(true, std::memory_order_release);
+        });
+
+    std::thread switcher(
+        [&]()
+        {
+            video::ConsoleSessionId next = s1;
+            while (!stop.load(std::memory_order_acquire))
+            {
+                (void)ShellSwitchSession(next);
+                (void)ShellActiveSession();
+                next = (next == s1) ? video::kConsoleSessionDefault : s1;
+            }
+        });
+
+    std::thread verifier(
+        [&]()
+        {
+            char out[kInputMax];
+            while (!stop.load(std::memory_order_acquire))
+            {
+                bool from_serial = false;
+                if (HistoryRecallInto("!!", out, sizeof(out), &from_serial) == HistoryRecallResult::Expanded)
+                {
+                    if (std::strncmp(out, "serial-", 7) == 0)
+                    {
+                        EXPECT_TRUE(from_serial);
+                    }
+                    else if (std::strncmp(out, "local-", 6) == 0)
+                    {
+                        EXPECT_FALSE(from_serial);
+                    }
+                }
+            }
+        });
+
+    pusher.join();
+    switcher.join();
+    verifier.join();
+    ShellHistorySecureWipe();
 }
 
 // Concurrency proof (run under TSan): ShellHistorySecureWipe called from the
 // UI/compositor task (desktop logout, Ctrl+Alt+K) racing concurrent shell
-// HistoryPush, HistoryRecallInto, and locked session switches must have zero
-// data races and always leave the ring in a valid state.
+// HistoryPush, HistoryRecallInto, ShellHistoryPrev/Next, and
+// ShellSwitchSession/ShellActiveSession must have zero data races and leave
+// every byte and counter zeroed after the final wipe.
 void TestConcurrentHistoryPushRecallSwitchAndWipe()
 {
     using namespace duetos::core;
@@ -374,19 +587,27 @@ void TestConcurrentHistoryPushRecallSwitchAndWipe()
             }
         });
 
+    std::thread arrow_recaller(
+        [&]()
+        {
+            while (!stop.load(std::memory_order_acquire))
+            {
+                ShellHistoryPrev();
+                ShellHistoryPrev();
+                ShellHistoryNext();
+                ShellHistoryNext();
+            }
+        });
+
     std::thread switcher(
         [&]()
         {
-            u32 cur = video::kConsoleSessionDefault;
+            video::ConsoleSessionId next = s1;
             while (!stop.load(std::memory_order_acquire))
             {
-                const u32 next = (cur == video::kConsoleSessionDefault) ? s1 : video::kConsoleSessionDefault;
-                {
-                    duetos::sync::SpinLockGuard guard(g_history_lock);
-                    (void)ShellMuxSwitchLive(next, LiveSessionView());
-                }
-                (void)HistoryOriginSwitch(cur, next, false);
-                cur = next;
+                (void)ShellSwitchSession(next);
+                (void)ShellActiveSession();
+                next = (next == s1) ? video::kConsoleSessionDefault : s1;
             }
         });
 
@@ -401,16 +622,20 @@ void TestConcurrentHistoryPushRecallSwitchAndWipe()
 
     pusher.join();
     recaller.join();
+    arrow_recaller.join();
     switcher.join();
     wiper.join();
 
-    // Final wipe leaves every byte and counter zeroed.
+    // Final wipe leaves every byte, edit buffer, origin mark, and counter zeroed.
     ShellHistorySecureWipe();
     EXPECT_TRUE(AllZero(g_history, sizeof(g_history)));
     EXPECT_EQ(g_history_head, 0u);
     EXPECT_EQ(g_history_count, 0u);
     EXPECT_EQ(g_history_cursor, 0u);
     EXPECT_EQ(g_history_serial, 0u);
+    EXPECT_EQ(g_len, 0u);
+    EXPECT_TRUE(AllZero(g_input, sizeof(g_input)));
+    EXPECT_FALSE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
 }
 
 } // namespace
@@ -419,6 +644,9 @@ int main()
 {
     TestCheckpointListVerifyAdminOnly();
     TestHistorySecureWipeAllSessions();
+    TestRecallRacingWipeDoesNotLand();
+    TestMergedSwitchAndFallbackSingleLock();
+    TestConcurrentSwitchPreservesSerialOrigin();
     TestConcurrentHistoryPushRecallSwitchAndWipe();
     return duetos_host_test::finish_main("w3s_e2_shell");
 }

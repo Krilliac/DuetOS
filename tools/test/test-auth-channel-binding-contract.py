@@ -196,7 +196,15 @@ class AuthChannelBindingContract(unittest.TestCase):
     def test_history_recall_keeps_origin(self) -> None:
         for name in ("void ShellHistoryPrev()", "void ShellHistoryNext()"):
             fn = body(SHELL, name)
-            self.assertLess(fn.index("HistoryEntryFromSerial(entry)"), fn.rindex("ReplaceLine(entry)"), name)
+            self.assertLess(
+                fn.index("HistoryEntryFromSerial(entry)"),
+                fn.rindex("ReplaceLineIfWipeGen(entry, wipe_gen, &g_line_from_serial, from_serial)"),
+                name,
+            )
+            self.assertIn("wipe_gen = g_history_wipe_gen;", fn, name)
+        rep = body(SHELL_STATE, "bool ReplaceLineIfWipeGen(")
+        self.assertIn("g_history_wipe_gen != expected_wipe_gen", rep)
+        self.assertIn("__atomic_store_n(line_from_serial, true, __ATOMIC_SEQ_CST)", rep)
         start = SHELL_DISPATCH.index("if (line[0] == '!')")
         recall = SHELL_DISPATCH[start : SHELL_DISPATCH.index("        return;\n    }\n", start)]
         bind = recall.index("AuthTaskChannelBind(task_id, duetos::core::AuthChannel::Serial)")
@@ -210,23 +218,24 @@ class AuthChannelBindingContract(unittest.TestCase):
         intr = body(SHELL, "void ShellInterruptLine()")
         self.assertIn("__atomic_store_n(&g_line_from_serial, false", intr)
         sw = body(SHELL, "bool ShellSwitchSession(")
-        self.assertIn("HistoryOriginSwitch(prev_sid, sid, outgoing)", sw)
+        self.assertIn("HistoryOriginSwitchLocked(prev_sid, sid, outgoing)", sw)
         self.assertIn("__atomic_exchange_n(&g_line_from_serial, false", sw)
+        self.assertEqual(sw.count("SpinLockGuard guard(g_history_lock)"), 1)
         # A session closed externally falls back to session 0: its marks are
-        # reloaded with its ring, the closed session's dropped.
-        # One observation: the resolve's own open-check reports the fallback
-        # (a second check could miss a close from another task).
+        # reloaded with its ring, the closed session's dropped, all under one
+        # g_history_lock hold.
         active = body(SHELL, "duetos::drivers::video::ConsoleSessionId ShellActiveSession()")
         self.assertNotIn("ConsoleMuxIsSessionOpen", active)
+        self.assertEqual(active.count("SpinLockGuard guard(g_history_lock)"), 1)
         resolve = active.index("ShellMuxResolveActive(LiveSessionView(), &fell_back)")
-        self.assertLess(resolve, active.index("LoadFallbackOrigin();"))
+        self.assertLess(resolve, active.index("LoadFallbackOriginLocked();"))
         self.assertIn("ShellMuxSwitchLive(sid, LiveSessionView(), &fell_back)", sw)
         self.assertIn("prev_sid = duetos::drivers::video::kConsoleSessionDefault;", sw)
         # The fallback only raises the live mark (a concurrent COM1 mark stays).
-        load = body(SHELL, "void LoadFallbackOrigin()")
+        load = body(SHELL, "void LoadFallbackOriginLocked()")
         self.assertIn("__atomic_store_n(&g_line_from_serial, true", load)
         self.assertNotIn("false", load)
-        fallback = body(SHELL_STATE, "bool HistoryOriginFallback()")
+        fallback = body(SHELL_STATE, "bool HistoryOriginFallbackLocked()")
         self.assertIn("g_history_serial = g_session_history_serial[0];", fallback)
 
     def test_binding_released_by_reaper(self) -> None:
