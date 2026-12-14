@@ -17,6 +17,10 @@
 //   fs_watch: unlink / mkdir / rmdir / rename events carry their volume, so
 //       a watch on one volume never fires for the same relative path on
 //       another (FAT32 events also gained their leading '/').
+//   fu-modes review: mkdir on a read-only DuetFS mapping (/dr) or device
+//       fails in Linux's filename_create order (ENOENT / ENOTDIR from the
+//       parent walk, then EEXIST, then EROFS) instead of creating the
+//       directory; a parent that is a file is ENOTDIR, not EIO.
 
 #ifndef DUETOS_HOST_TEST
 #define DUETOS_HOST_TEST 1
@@ -73,12 +77,14 @@ struct FakeNode
     bool dir = false;
     u64 slot = 0;
     u64 size = 0;
+    u32 mode = 0; // stored permission bits (duetfs_create_path_mode), 0 = default
 };
 using FakeTree = std::map<std::string, FakeNode>;
 FakeTree g_duet[3]; // DuetFS block handles 1 and 2
 FakeTree g_fat[2];  // FAT32 volume indices 0 and 1
 u64 g_next_slot = 100;
 u32 g_duet_tracked_renames = 0;
+bool g_duet_device_ro = false; // DuetFS devices refuse writes
 // FAT32: the next lookup of this leaf misses once, as if the file were
 // created right after the caller's existence pre-check.
 std::string g_fat_hide_once;
@@ -290,7 +296,8 @@ Device DeviceForMountHandle(u32 block_handle)
 {
     if (block_handle != 1 && block_handle != 2)
         return Device{nullptr, 0, 1, nullptr, nullptr};
-    return Device{reinterpret_cast<void*>(static_cast<uptr>(block_handle)), 64, 0, &FakeBlockRead, nullptr};
+    return Device{reinterpret_cast<void*>(static_cast<uptr>(block_handle)), 64, g_duet_device_ro ? 1u : 0u,
+                  &FakeBlockRead, nullptr};
 }
 u64 DuetFsNodeGeneration(u32, u32)
 {
@@ -327,7 +334,18 @@ extern "C" u32 duetfs_lookup(const Device* dev, const u8* path, usize, LookupRes
     out->node_id = static_cast<u32>(it->second.slot);
     out->size_bytes = static_cast<u32>(it->second.size);
     out->child_count = 0;
+    out->mode = it->second.mode;
     return kStatusOk;
+}
+// No symlinks on the fake volume; its root "/" is an implicit directory.
+extern "C" u32 duetfs_lookup_follow(const Device* dev, const u8* path, usize path_max, LookupResult* out)
+{
+    if (DuetPath(path) == "/")
+    {
+        *out = LookupResult{kKindDir, 0, 0, 0, 0755};
+        return kStatusOk;
+    }
+    return duetfs_lookup(dev, path, path_max, out);
 }
 extern "C" u32 duetfs_create_path(const Device* dev, const u8* path, usize, u32 kind, u32* out_node_id)
 {
@@ -336,6 +354,29 @@ extern "C" u32 duetfs_create_path(const Device* dev, const u8* path, usize, u32 
     if (t.count(p) != 0)
         return kStatusNameExists;
     t[p] = FakeNode{kind == kKindDir, g_next_slot++, 0};
+    *out_node_id = static_cast<u32>(t[p].slot);
+    return kStatusOk;
+}
+extern "C" u32 duetfs_create_path_mode(const Device* dev, const u8* path, usize, u32 kind, u32 mode, u32* out_node_id)
+{
+    if ((mode & ~kModePermMask) != 0)
+        return kStatusInvalid;
+    if (dev->read_only != 0)
+        return kStatusReadOnly;
+    FakeTree& t = DuetTree(dev);
+    const std::string p = DuetPath(path);
+    if (t.count(p) != 0)
+        return kStatusNameExists;
+    const std::string parent = p.substr(0, p.rfind('/'));
+    if (!parent.empty())
+    {
+        auto pit = t.find(parent);
+        if (pit == t.end())
+            return kStatusNotFound;
+        if (!pit->second.dir)
+            return kStatusNotADir;
+    }
+    t[p] = FakeNode{kind == kKindDir, g_next_slot++, 0, mode};
     *out_node_id = static_cast<u32>(t[p].slot);
     return kStatusOk;
 }
@@ -512,11 +553,15 @@ bool ResolveRamVolForMutation(const core::Process*, const char* canon, char (&ou
     return true;
 }
 
-bool ResolveDuetFsForMutation(const core::Process*, const char* canon, u32* out_handle, char (&out_sub)[256])
+// /dr is DuetFS handle 1 again, through a read-only mapping.
+bool ResolveDuetFsForMutation(const core::Process*, const char* canon, u32* out_handle, char (&out_sub)[256],
+                              bool* out_read_only = nullptr)
 {
-    if (!HasPrefix(canon, "/da/") && !HasPrefix(canon, "/db/"))
+    if (!HasPrefix(canon, "/da/") && !HasPrefix(canon, "/db/") && !HasPrefix(canon, "/dr/"))
         return false;
-    *out_handle = (canon[2] == 'a') ? 1 : 2;
+    *out_handle = (canon[2] == 'b') ? 2 : 1;
+    if (out_read_only != nullptr)
+        *out_read_only = canon[2] == 'r';
     CopyOut(out_sub, canon + 3); // "/rest"
     return true;
 }
@@ -531,6 +576,7 @@ const fs::fat32::Volume* ResolveFat32ForMutation(const core::Process*, const cha
 
 #include "w2j_require_fs_write.inc"
 #include "w2j_mut_path_len.inc"
+#include "w2j_copy_mut_path.inc"
 #include "w2j_fat32_volume_index_of.inc"
 #include "w2j_publish_ramvol.inc"
 #include "w2j_publish_duetfs.inc"
@@ -545,6 +591,7 @@ const fs::fat32::Volume* ResolveFat32ForMutation(const core::Process*, const cha
 #include "w2j_rename_canonical.inc"
 #include "w2j_regular_write_clamp.inc"
 } // namespace
+#include "w2j_ro_create_error.inc"
 
 i64 CopyAndCanonicalizeLinuxPath(core::Process*, u64 user_path, char (&out)[256], bool)
 {
@@ -576,6 +623,7 @@ void Reset()
         t.clear();
     g_events.clear();
     g_duet_tracked_renames = 0;
+    g_duet_device_ro = false;
     g_caps = core::CapSetEmpty();
     core::CapSetAdd(g_caps, core::kCapFsWrite);
 }
@@ -927,7 +975,7 @@ void TestWatchVolumeScopingDuetFs()
     ExpectScoped(va, vb, "/x");
 
     Reset();
-    EXPECT_EQ(MkdirCanonical(&g_proc, "/da/d"), 0);
+    EXPECT_EQ(MkdirCanonical(&g_proc, "/da/d", 0777), 0);
     ExpectScoped(va, vb, "/d");
     g_events.clear();
     EXPECT_EQ(RmdirCanonical(&g_proc, "/da/d"), 0);
@@ -938,6 +986,53 @@ void TestWatchVolumeScopingDuetFs()
     EXPECT_EQ(Rename("/da/x", "/da/y", 0), 0);
     ExpectScoped(va, vb, "/x");
     ExpectScoped(va, vb, "/y");
+}
+
+// DuetFS stores the mkdir mode (owner decision 2026-12-13): the requested
+// mode masked by S_IRWXUGO | S_ISVTX (mkdir drops setuid / setgid) and by
+// the umask (022), written by the create call itself.
+void TestMkdirStoresDuetFsMode()
+{
+    Reset();
+    EXPECT_EQ(MkdirCanonical(&g_proc, "/da/m777", 0777), 0);
+    EXPECT_EQ(MkdirCanonical(&g_proc, "/da/m700", 0700), 0);
+    EXPECT_EQ(MkdirCanonical(&g_proc, "/da/msticky", 07777), 0);
+    EXPECT_EQ(MkdirCanonical(&g_proc, "/da/mtyped", 040750), 0);
+    EXPECT_EQ(g_duet[1]["/m777"].mode, 0755u);
+    EXPECT_EQ(g_duet[1]["/m700"].mode, 0700u);
+    EXPECT_EQ(g_duet[1]["/msticky"].mode, 01755u);
+    EXPECT_EQ(g_duet[1]["/mtyped"].mode, 0750u);
+    EXPECT_TRUE(g_duet[1]["/m777"].dir);
+    EXPECT_EQ(MkdirCanonical(&g_proc, "/da/m700", 0700), kEEXIST);
+}
+
+// fu-modes review: mkdir on a read-only DuetFS mapping or device fails in
+// Linux's filename_create order -- the parent walk (ENOENT / ENOTDIR), then
+// EEXIST for an existing name, then EROFS -- and creates nothing (it used to
+// create the directory through a read-only mapping). A parent that is a
+// regular file is ENOTDIR on a writable mapping too (was EIO).
+void TestMkdirReadOnlyAndNotDirErrnos()
+{
+    Reset();
+    g_duet[1]["/dir"] = FakeNode{true, 1, 0};
+    g_duet[1]["/file"] = FakeNode{false, 2, 0};
+    EXPECT_EQ(MkdirCanonical(&g_proc, "/dr/dir", 0755), kEEXIST);
+    EXPECT_EQ(MkdirCanonical(&g_proc, "/dr/file", 0755), kEEXIST);
+    EXPECT_EQ(MkdirCanonical(&g_proc, "/dr/missing/x", 0755), kENOENT);
+    EXPECT_EQ(MkdirCanonical(&g_proc, "/dr/file/x", 0755), kENOTDIR);
+    EXPECT_EQ(MkdirCanonical(&g_proc, "/dr/new", 0755), kEROFS);
+    EXPECT_EQ(MkdirCanonical(&g_proc, "/dr/dir/new", 0755), kEROFS);
+    g_duet_device_ro = true;
+    EXPECT_EQ(MkdirCanonical(&g_proc, "/da/dir", 0755), kEEXIST);
+    EXPECT_EQ(MkdirCanonical(&g_proc, "/da/new", 0755), kEROFS);
+    g_duet_device_ro = false;
+    EXPECT_EQ(g_duet[1].count("/new") + g_duet[1].count("/dir/new") + g_duet[1].count("/missing/x"), 0u);
+    EXPECT_EQ(g_events.size(), 0u);
+    // Writable mapping, parent is a file: ENOTDIR (was EIO).
+    EXPECT_EQ(MkdirCanonical(&g_proc, "/da/file/x", 0755), kENOTDIR);
+    EXPECT_EQ(MkdirCanonical(&g_proc, "/da/missing/x", 0755), kENOENT);
+    EXPECT_EQ(MkdirCanonical(&g_proc, "/da/dir/new", 0750), 0);
+    EXPECT_EQ(g_duet[1]["/dir/new"].mode, 0750u);
 }
 
 void TestWatchVolumeScopingFat32()
@@ -951,7 +1046,7 @@ void TestWatchVolumeScopingFat32()
     ExpectScoped(va, vb, "/x"); // watch keys carry the leading '/'
 
     Reset();
-    EXPECT_EQ(MkdirCanonical(&g_proc, "/fa/d"), 0);
+    EXPECT_EQ(MkdirCanonical(&g_proc, "/fa/d", 0777), 0);
     ExpectScoped(va, vb, "/d");
     g_events.clear();
     EXPECT_EQ(RmdirCanonical(&g_proc, "/fa/d"), 0);
@@ -995,6 +1090,8 @@ int main()
     TestWatchVolumeScopingDuetFs();
     TestWatchVolumeScopingFat32();
     TestWatchVolumeScopingRamVol();
+    TestMkdirStoresDuetFsMode();
+    TestMkdirReadOnlyAndNotDirErrnos();
     // The sealed /tmp/s cannot be unlinked; release every frame still backing
     // a RamVol file so LeakSanitizer sees a clean exit.
     for (auto& kv : g_frames)

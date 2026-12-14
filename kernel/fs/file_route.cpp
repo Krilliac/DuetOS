@@ -2008,8 +2008,11 @@ bool UnlinkForProcess(::duetos::core::Process* proc, const char* path, bool* out
     return true;
 }
 
-bool StatPathForProcess(::duetos::core::Process* proc, const char* path, u64* out_size, bool* out_is_dir)
+bool StatPathForProcess(::duetos::core::Process* proc, const char* path, u64* out_size, bool* out_is_dir,
+                        bool* out_read_only)
 {
+    if (out_read_only != nullptr)
+        *out_read_only = false;
     if (proc == nullptr || path == nullptr || path[0] == '\0')
         return false;
     if (IsKernelPrivateRamVolPath(path))
@@ -2024,6 +2027,17 @@ bool StatPathForProcess(::duetos::core::Process* proc, const char* path, u64* ou
             *out_size = VfsNodeSize(node);
         if (out_is_dir != nullptr)
             *out_is_dir = VfsNodeIsDir(node);
+        if (out_read_only != nullptr && node.backend == VfsBackend::DuetFs && node.duetfs_kind == duetfs::kKindFile)
+        {
+            // The resolve's lookup carried the mode; ask by node id only when
+            // it did not (a jailed walk ending on a file).
+            constexpr u32 kOwnerWrite = 0200;
+            const u32 perm =
+                node.duetfs_mode_known
+                    ? node.duetfs_mode
+                    : duetfs::DuetFsNodeModeOr(node.duetfs_block_handle, node.duetfs_node_id, duetfs::kModeDefaultFile);
+            *out_read_only = (perm & kOwnerWrite) == 0;
+        }
         return true;
     }
 

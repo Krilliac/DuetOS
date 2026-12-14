@@ -73,6 +73,7 @@ fn lookup(desc: &DuetFsDevice, path: &[u8]) -> (u32, DuetFsLookupResult) {
         node_id: 0,
         size_bytes: 0,
         child_count: 0,
+        mode: 0,
     };
     let st = unsafe { duetfs_lookup(desc, path.as_ptr(), path.len(), &mut lr) };
     (st, lr)

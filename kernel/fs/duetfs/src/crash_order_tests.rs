@@ -371,6 +371,7 @@ fn b7_ffi_read_only_device_reads_the_committed_state() {
         node_id: 0,
         size_bytes: 0,
         child_count: 0,
+        mode: 0,
     };
     assert_eq!(unsafe { duetfs_lookup(&desc, path.as_ptr(), path.len(), &mut lr) }, 0);
     let mut out = [0u8; 16];
@@ -591,11 +592,11 @@ fn create_child_rejects_a_target_on_a_non_symlink() {
     crate::mkfs::format(&mut dev).expect("mkfs");
     let mut fs = Fs::open(&mut dev).expect("open");
     assert!(matches!(
-        fs.create_child(ROOT_NODE_ID, b"f", crate::format::NODE_KIND_FILE, b"x"),
+        fs.create_child(ROOT_NODE_ID, b"f", crate::format::NODE_KIND_FILE, b"x", None),
         Err(FsError::Invalid)
     ));
     assert!(matches!(
-        fs.create_child(ROOT_NODE_ID, b"d", NODE_KIND_DIR, b"x"),
+        fs.create_child(ROOT_NODE_ID, b"d", NODE_KIND_DIR, b"x", None),
         Err(FsError::Invalid)
     ));
     assert!(matches!(fs.lookup_path(b"/f"), Err(FsError::NotFound)));
