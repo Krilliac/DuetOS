@@ -2332,16 +2332,18 @@ constinit u64 g_fault_source_clock = 0ULL; // bumped per consumed fault, under g
 constinit bool g_fault_consumer_busy = false;
 #if defined(DUETOS_HOST_TEST)
 std::mutex g_fault_lock;
-#define FAULT_GUARD() std::lock_guard<std::mutex> fault_guard_(g_fault_lock)
 #else
 constinit sync::SpinLock g_fault_lock{};
-#define FAULT_GUARD() sync::SpinLockGuard fault_guard_(g_fault_lock)
 #endif
 
 #if defined(DUETOS_HOST_TEST)
 void ResetFaultStateForHostTest()
 {
-    FAULT_GUARD();
+#if defined(DUETOS_HOST_TEST)
+    std::lock_guard<std::mutex> fault_guard_(g_fault_lock);
+#else
+    sync::SpinLockGuard fault_guard_(g_fault_lock);
+#endif
     for (u32 i = 0u; i < kFaultRingSlots; ++i)
         g_fault_ring[i] = FaultSlot{};
     for (u32 i = 0u; i < kFaultSourceSlots; ++i)
@@ -2640,7 +2642,11 @@ u32 IommuFaultPoll()
 
         bool storm = false;
         {
-            FAULT_GUARD();
+#if defined(DUETOS_HOST_TEST)
+            std::lock_guard<std::mutex> fault_guard_(g_fault_lock);
+#else
+            sync::SpinLockGuard fault_guard_(g_fault_lock);
+#endif
             FaultSource* src = FaultSourceForLocked(f.segment, f.sid, /*create=*/true);
             f.count = src->last.count + 1ULL;
             src->last = f;
@@ -2681,7 +2687,11 @@ bool IommuLastFaultFor(u16 bdf, IommuFaultInfo* out)
 {
     if (out == nullptr)
         return false;
-    FAULT_GUARD();
+#if defined(DUETOS_HOST_TEST)
+    std::lock_guard<std::mutex> fault_guard_(g_fault_lock);
+#else
+    sync::SpinLockGuard fault_guard_(g_fault_lock);
+#endif
     const FaultSource* src = FaultSourceForLocked(0u, bdf, /*create=*/false);
     if (src == nullptr)
         return false;
