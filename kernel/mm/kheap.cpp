@@ -415,7 +415,12 @@ void* KMalloc(u64 bytes)
     }
 
     sync::SpinLockRecursiveGuard g_lock(g_kheap_lock);
-    if (bytes == 0 || g_freelist == nullptr)
+    // An empty freelist is NOT out of memory: the size-class bins below may
+    // still hold parked chunks (an exact-size hit, or a drain that refills
+    // the freelist). Only an uninitialised pool bails early -- g_pool_bytes
+    // is 0 until KernelHeapInit, so the size gate below rejects every
+    // request then (deep-pass B24).
+    if (bytes == 0)
     {
         return nullptr;
     }

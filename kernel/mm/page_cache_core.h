@@ -331,6 +331,17 @@ constexpr u32 CoreCollectDirty(const Core& c, u64 file_id, u32* out, u32 max)
     return n;
 }
 
+/// True when some slot of `file_id` is being written back right now.
+constexpr bool CoreAnyWriteback(const Core& c, u64 file_id)
+{
+    for (u32 i = 0; i < c.capacity; ++i)
+    {
+        if (c.slots[i].file_id == file_id && file_id != 0 && c.slots[i].writeback != 0)
+            return true;
+    }
+    return false;
+}
+
 /// Every slot of `file_id` (any state). Used when a file object dies.
 constexpr u32 CoreCollectFile(const Core& c, u64 file_id, u32* out, u32 max)
 {

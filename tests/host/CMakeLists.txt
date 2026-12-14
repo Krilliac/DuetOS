@@ -7061,3 +7061,17 @@ add_host_test(gpt_reattach_reprobe_w3u_c1)
 target_compile_definitions(test_gpt_reattach_reprobe_w3u_c1 PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1)
 target_sources(test_gpt_reattach_reprobe_w3u_c1 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/block.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/fs/gpt.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp")
 endif()
+# w3u-a2: page-cache fill vs write/truncate notes (A-B7), stores past a truncated EOF (A-B22),
+# a flush waits for another in-flight writeback of the file (A-B23); KMalloc serves size-class
+# bins when the freelist is empty (A-B24; real KMalloc + bin helpers extracted from kheap.cpp).
+add_host_test(mm_page_cache_w3ua2)
+target_compile_definitions(test_mm_page_cache_w3ua2 PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_mm_page_cache_w3ua2 PRIVATE Threads::Threads)
+add_host_test(mm_kheap_bins_w3ua2)
+target_compile_definitions(test_mm_kheap_bins_w3ua2 PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "inline u32 BinIndexForChunkSize" w3ua2_kheap_bin_index)
+host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "inline u64 RoundUp" w3ua2_kheap_round_up)
+host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "inline bool ChunkAdjacent" w3ua2_kheap_chunk_adjacent)
+host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "void FreelistInsertAndCoalesce" w3ua2_kheap_freelist_insert)
+host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "bool DrainBinsLocked" w3ua2_kheap_drain_bins)
+host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "void* KMalloc" w3ua2_kheap_kmalloc)

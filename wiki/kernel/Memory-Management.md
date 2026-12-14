@@ -83,14 +83,22 @@ other PS users.
 
 ## Kernel Heap
 
-First-fit + coalescing freelist over a 2 MiB pool.
+First-fit + coalescing freelist over a 128 MiB pool (`kKernelHeapBytes`).
 
-- `ChunkHeader` is 16 bytes (`size + next`), `alignas(16)`. Payload
-  alignment is 16 bytes.
-- For an allocated chunk, `next` overlaps the first 8 bytes of the user
-  payload (deliberate — we never read `next` until the chunk is freed).
+- `ChunkHeader` is 32 bytes (`size`, `magic`, `next`, `caller_rip`),
+  `alignas(16)`. Payload alignment is 16 bytes; a 16-byte trailer canary
+  follows every payload.
+- A live chunk keeps `next == nullptr` (KFree's slab-route discriminator
+  reads it; see `kernel/mm/kmalloc_route.h`).
 - Free + coalesce: insert in address order, merge with both neighbours
   if physically adjacent.
+- Size-class bins: freed chunks of the 12 smallest sizes (payloads
+  16–192 B) park in exact-size LIFO bins (depth 8) outside the
+  freelist. KMalloc tries the matching bin first and drains every bin
+  back into the freelist once before declaring the pool exhausted. An
+  empty freelist is therefore not an exhausted heap: only `bytes == 0`
+  or an uninitialised pool (`g_pool_bytes == 0`) bail early (deep-pass
+  A-B24; host test `test_mm_kheap_bins_w3ua2`).
 - `KFree` panics on pointer outside the pool, or chunk header with size
   below minimum / above pool — catches double-free and wild-pointer
   corruption immediately.
@@ -162,6 +170,41 @@ mid-loop allocation failure it also **unwinds the pages already mapped**
 (mirroring the Linux `DoMmap` path) so a partial OOM neither leaks
 frames nor leaves the cursor poised to re-panic. (Security audit
 SEC-003, CWE-617/459, 2026-06-07.)
+
+## File Page Cache
+
+`kernel/mm/page_cache.{h,cpp}` (index in `page_cache_core.h`) caches the
+pages of file-backed user mappings: one frame per (file, page), shared by
+every mapping of the file, written back by msync / munmap / the last
+release. Backends (Linux mmap: FAT32, RamVol, DuetFS) supply read / write /
+destroy callbacks; write(2) and truncate paths call
+`PageCacheNoteFileWrite` / `PageCacheNoteFileTruncate` after the backend
+change so cached pages stay coherent.
+
+- **Fill vs write (A-B7).** A miss reads the page with no lock held. The
+  fill registers a `PendingFill` record (on its stack, linked into the
+  file under the cache lock) for the read; a write or truncate note that
+  touches that page marks it stale, and the fill drops its possibly-old
+  copy and reads again (at most `kFillAttempts` = 8). Writes to other
+  pages never force a re-read. A fill that keeps losing is never cached:
+  a MAP_PRIVATE fault gets a private copy, a MAP_SHARED fault fails
+  (SIGBUS).
+- **Synchronous flush (A-B23).** A flush that meets another writeback of
+  the same file in flight waits for it (one tick per round, at most
+  `kInFlightWaitRounds` = 10 s) and collects again; pages the other
+  writeback failed are dirty again and get written by this flush, so
+  msync never reports success for data still in flight. Past the bound
+  it reports EIO.
+- **Failed final writeback** keeps the data (retained files, bounded
+  retries and backlog; A-B9) — see the header comment in
+  `page_cache.cpp`.
+- **Truncate.** Pages past the new end are zeroed and cleaned; idle ones
+  are dropped. A store a still-mapped page past EOF receives later is
+  discarded at writeback instead of failing the flush (A-B22). See Known
+  Limits for the missing SIGBUS.
+
+Host tests: `test_mm_page_cache_w3ua2`, `test_mm_page_cache_retain_w2h`,
+`test_mm_page_cache_coherence_wave26`.
 
 ## Kernel Stack Guard Pages
 
@@ -351,6 +394,12 @@ slices land.
   KASAN work.
 - **No reclaim or compaction.** `FreeFrame` is the only path frames
   re-enter the pool.
+- **Truncate does not unmap pages past the new EOF.** A mapping that
+  still holds such a page keeps it present (zeroed): a store succeeds
+  instead of raising SIGBUS, and writeback discards it. Unmapping needs
+  a frame → PTE reverse map the kernel does not have; revisit with that
+  reverse map (`// GAP:` in `PageCacheNoteFileTruncate`, deep-pass
+  A-B22).
 - **Ring-3 return-gate slow path is not runtime-tested.** The canonical
   RIP check in every return stub is exercised on every return (its fast
   path), but `UserReturnNonCanonicalRip` runs only when a frame writer

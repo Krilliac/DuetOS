@@ -58,6 +58,19 @@
 namespace duetos::mm
 {
 
+// One PageCacheGetPage miss reading page `index` with no lock held. It lives
+// on the filler's stack and is linked into its file's `fills` list under
+// g_lock from before the read until the insert decision. A write or truncate
+// note that touches the page while the read runs marks it stale: the bytes
+// read may predate that write, and with no slot for the note to update they
+// must not be published (deep-pass B7).
+struct PendingFill
+{
+    u64 index;
+    bool stale;
+    PendingFill* next;
+};
+
 struct PageCacheFile
 {
     u64 id;       // core file id, unique for the boot, never 0
@@ -77,6 +90,7 @@ struct PageCacheFile
     u32 retain_rounds;             // teardowns that met dirty pages since the last open; under g_lock
     u32 retained_pages;            // dirty pages counted in g_retained_pages while retained; under g_lock
     u64 retain_seq;                // retention order (oldest retried / dropped first); under g_lock
+    PendingFill* fills;            // misses reading with no lock held (stack records); under g_lock
     char name[kPageCacheNameMax];
 };
 
@@ -89,6 +103,16 @@ constexpr u32 kWritebackBatch = 32;
 // Eviction examines this many slots past the clock hand before settling on
 // the least recently used eligible one (a full sweep only when none is).
 constexpr u32 kVictimWindow = 64;
+// Reads of one missed page before a fill gives up on publishing it: each
+// retry follows a write or truncate that touched the page during the
+// previous unlocked read (PendingFill). Only writes to that very page
+// retry, so the bound is reached only under sustained same-page writes.
+constexpr u32 kFillAttempts = 8;
+// Waits for another writeback of the same file to finish before a flush
+// reports its result (deep-pass B23): one scheduler tick each, so 10 s at
+// the 100 Hz tick. Past it the flush reports EIO instead of a success it
+// cannot vouch for.
+constexpr u32 kInFlightWaitRounds = 1000;
 // Teardowns of one released file that may meet dirty pages (and keep the
 // file for a retry) before the last one drops them loudly.
 constexpr u32 kMaxRetainRounds = 8;
@@ -288,6 +312,55 @@ u64 PageBytesAt(u64 size, u64 index)
     }
     const u64 rem = size - off;
     return rem < kPageSize ? rem : kPageSize;
+}
+
+// Unlink a fill record from its file's list.
+void UnlinkFillLocked(PageCacheFile* file, PendingFill* fill)
+{
+    for (PendingFill** link = &file->fills; *link != nullptr; link = &(*link)->next)
+    {
+        if (*link == fill)
+        {
+            *link = fill->next;
+            return;
+        }
+    }
+}
+
+// Mark every in-progress fill of pages [first, last] stale.
+void MarkFillsStaleLocked(PageCacheFile* file, u64 first, u64 last)
+{
+    for (PendingFill* f = file->fills; f != nullptr; f = f->next)
+    {
+        if (f->index >= first && f->index <= last)
+        {
+            f->stale = true;
+        }
+    }
+}
+
+#if defined(DUETOS_HOST_TEST)
+// Host builds have no scheduler. A multi-threaded host test installs a real
+// wait here; with none, a flush that meets another writeback in flight gives
+// up at once (and reports EIO) instead of spinning.
+constinit void (*g_host_writeback_wait)() = nullptr;
+#endif
+
+// Wait one round for another writeback of the same file. False when no wait
+// is possible (host build without a wait hook).
+bool WaitForOtherWriteback()
+{
+#if !defined(DUETOS_HOST_TEST)
+    sched::SchedSleepTicks(1);
+    return true;
+#else
+    if (g_host_writeback_wait == nullptr)
+    {
+        return false;
+    }
+    g_host_writeback_wait();
+    return true;
+#endif
 }
 
 void RetryOneRetained(u64 skip_id);
@@ -717,21 +790,20 @@ void PageCacheFileRelease(PageCacheFile* file)
     RetryOneRetained(file_id);
 }
 
-PageCacheGetStatus PageCacheGetPage(PageCacheFile* file, u64 index, bool require_cached, PhysAddr* out_frame,
-                                    bool* out_cached)
+namespace
 {
-    if (file == nullptr || out_frame == nullptr || out_cached == nullptr)
-    {
-        return PageCacheGetStatus::IoError;
-    }
-    *out_frame = kNullFrame;
-    *out_cached = false;
-    if (index > (~u64{0} >> kPageSizeLog2))
-    {
-        return PageCacheGetStatus::BeyondEof;
-    }
 
+// One fill attempt of PageCacheGetPage (arguments already validated). When a
+// write or truncate note touched the page while the read ran unlocked
+// (PendingFill), the bytes read may predate it: unless `last_attempt`, the
+// copy is dropped and `*stale` set so the caller reads again. On the last
+// attempt the copy is never published to the cache; it is handed out as a
+// private page if the caller accepts one, else the fault fails with IoError.
+PageCacheGetStatus GetPageAttempt(PageCacheFile* file, u64 index, bool require_cached, bool last_attempt,
+                                  PhysAddr* out_frame, bool* out_cached, bool* stale)
+{
     u64 size = 0;
+    PendingFill fill{index, false, nullptr};
     {
         CacheLock lock;
         size = file->size;
@@ -754,39 +826,45 @@ PageCacheGetStatus PageCacheGetPage(PageCacheFile* file, u64 index, bool require
             return PageCacheGetStatus::Ok;
         }
         ++g_stats.misses;
+        fill.next = file->fills;
+        file->fills = &fill;
     }
 
     // Miss: fill a fresh frame with no lock held.
+    PhysAddr frame = kNullFrame;
+    i64 got = 0;
     auto frame_r = AllocateFrame();
-    if (!frame_r)
+    if (frame_r)
     {
-        return PageCacheGetStatus::NoMemory;
-    }
-    const PhysAddr frame = frame_r.value();
-    void* dst = PhysToVirt(frame);
-    memset(dst, 0, kPageSize);
-    const u64 want = PageBytesAt(size, index);
-    if (want != 0)
-    {
-        const i64 got = file->ops->read(file->ctx, index * kPageSize, dst, want, size);
-        if (got < 0)
+        frame = frame_r.value();
+        memset(PhysToVirt(frame), 0, kPageSize);
+        const u64 want = PageBytesAt(size, index);
+        if (want != 0)
         {
-            FreeFrame(frame);
-            return PageCacheGetStatus::IoError;
+            got = file->ops->read(file->ctx, index * kPageSize, PhysToVirt(frame), want, size);
         }
     }
 
     PhysAddr victim_frame = kNullFrame;
     PageCacheGetStatus status = PageCacheGetStatus::Ok;
     bool keep_private = false;
+    bool stale_exhausted = false;
     PhysAddr result_frame = kNullFrame;
     bool result_cached = false;
     {
         CacheLock lock;
-        const u32 raced = pagecache::CoreLookup(g_core, file->id, index);
-        if (raced != pagecache::kNone)
+        UnlinkFillLocked(file, &fill);
+        const bool have_copy = frame != kNullFrame && got >= 0;
+        const u32 raced = have_copy ? pagecache::CoreLookup(g_core, file->id, index) : pagecache::kNone;
+        if (!have_copy)
         {
-            // Another fault filled the same page first; use its frame.
+            // Allocation or read failed: nothing to publish (reported below).
+        }
+        else if (raced != pagecache::kNone)
+        {
+            // Another fault filled the same page first; use its frame. Its
+            // own fill was checked the same way, and a note after its
+            // insert updated its slot, so it is current whatever ours read.
             const PhysAddr existing = g_core.slots[raced].frame;
             if (PageRefShare(existing))
             {
@@ -799,6 +877,21 @@ PageCacheGetStatus PageCacheGetPage(PageCacheFile* file, u64 index, bool require
                 status = PageCacheGetStatus::NoMemory;
             }
             victim_frame = frame; // our copy is surplus
+        }
+        else if (fill.stale)
+        {
+            // A write reached the backend while we read, and found no slot
+            // to update: our bytes may be older than the file.
+            if (!last_attempt)
+            {
+                *stale = true;
+                victim_frame = frame;
+            }
+            else
+            {
+                stale_exhausted = true;
+                keep_private = true;
+            }
         }
         else
         {
@@ -838,20 +931,39 @@ PageCacheGetStatus PageCacheGetPage(PageCacheFile* file, u64 index, bool require
         }
     }
 
+    if (frame == kNullFrame)
+    {
+        return PageCacheGetStatus::NoMemory;
+    }
+    if (got < 0)
+    {
+        FreeFrame(frame);
+        return PageCacheGetStatus::IoError;
+    }
     if (victim_frame != kNullFrame)
     {
-        // Either the evicted slot's reference or our surplus fill. Both are
-        // the last reference held on the respective frame by the cache.
+        // The evicted slot's reference, our surplus fill, or our stale
+        // fill. Each is the last reference anyone holds on that frame.
         PageRefRelease(victim_frame);
+    }
+    if (*stale)
+    {
+        return PageCacheGetStatus::Ok;
+    }
+    if (stale_exhausted)
+    {
+        KLOG_WARN_V("mm/pagecache", "page fill kept losing races with writes; not cached, file id", file->id);
+        KLOG_DEBUG_V("mm/pagecache", "  page index", index);
     }
     if (keep_private)
     {
         if (require_cached)
         {
             FreeFrame(frame);
-            return PageCacheGetStatus::NoMemory;
+            return stale_exhausted ? PageCacheGetStatus::IoError : PageCacheGetStatus::NoMemory;
         }
-        // Cache full of pinned pages: hand the caller its own filled copy.
+        // Cache full of pinned pages (or the fill kept going stale): hand
+        // the caller its own filled copy.
         *out_frame = frame;
         *out_cached = false;
         return PageCacheGetStatus::Ok;
@@ -863,6 +975,35 @@ PageCacheGetStatus PageCacheGetPage(PageCacheFile* file, u64 index, bool require
     *out_frame = result_frame;
     *out_cached = result_cached;
     return PageCacheGetStatus::Ok;
+}
+
+} // namespace
+
+PageCacheGetStatus PageCacheGetPage(PageCacheFile* file, u64 index, bool require_cached, PhysAddr* out_frame,
+                                    bool* out_cached)
+{
+    if (file == nullptr || out_frame == nullptr || out_cached == nullptr)
+    {
+        return PageCacheGetStatus::IoError;
+    }
+    *out_frame = kNullFrame;
+    *out_cached = false;
+    if (index > (~u64{0} >> kPageSizeLog2))
+    {
+        return PageCacheGetStatus::BeyondEof;
+    }
+    for (u32 attempt = 0; attempt < kFillAttempts; ++attempt)
+    {
+        bool stale = false;
+        const PageCacheGetStatus status =
+            GetPageAttempt(file, index, require_cached, attempt + 1 == kFillAttempts, out_frame, out_cached, &stale);
+        if (!stale)
+        {
+            return status;
+        }
+        KLOG_DEBUG_V("mm/pagecache", "page fill raced a write; reading again, file id", file->id);
+    }
+    return PageCacheGetStatus::IoError; // unreachable: the last attempt never reports stale
 }
 
 void PageCacheNoteFrameDirty(PhysAddr frame)
@@ -909,13 +1050,24 @@ namespace
 
 // Write every dirty page of `file` back. The caller holds a teardown pin, so
 // `file` and its in-flight slots stay valid across the unlocked I/O.
+//
+// Synchronous: a page another writeback of this file has in flight is not
+// collected here, so before reporting success the flush waits for those to
+// finish and collects again -- a failed one leaves its pages dirty, and this
+// flush then writes them itself and reports its own result (deep-pass B23).
+// A second msync used to return 0 at once while the first one's write was
+// still running and could still fail.
 i64 WritebackPinned(PageCacheFile* file)
 {
     constexpr i64 kEio = -5;
     i64 result = 0;
-    // Bounded: each round retires up to kWritebackBatch pages; pages
-    // re-dirtied during the round wait for the next msync/munmap.
-    for (u32 round = 0; round <= kCacheCapacity / kWritebackBatch; ++round)
+    u32 waits = 0;
+    // Bounded: each productive round retires up to kWritebackBatch pages;
+    // pages re-dirtied during the round wait for the next msync/munmap.
+    // Waits for other writebacks are bounded separately
+    // (kInFlightWaitRounds).
+    u32 round = 0;
+    while (round <= kCacheCapacity / kWritebackBatch)
     {
         u32 slots[kWritebackBatch];
         u32 gens[kWritebackBatch];
@@ -923,6 +1075,7 @@ i64 WritebackPinned(PageCacheFile* file)
         PhysAddr frames[kWritebackBatch];
         u32 n = 0;
         u64 size = 0;
+        bool others_in_flight = false;
         {
             CacheLock lock;
             if (!g_core_ready)
@@ -938,6 +1091,8 @@ i64 WritebackPinned(PageCacheFile* file)
                 // until the last release drops it.
                 return 0;
             }
+            // Before ours are marked: only other writebacks count.
+            others_in_flight = pagecache::CoreAnyWriteback(g_core, file->id);
             n = pagecache::CoreCollectDirty(g_core, file->id, slots, kWritebackBatch);
             for (u32 i = 0; i < n; ++i)
             {
@@ -952,8 +1107,21 @@ i64 WritebackPinned(PageCacheFile* file)
         }
         if (n == 0)
         {
-            break;
+            if (!others_in_flight)
+            {
+                break;
+            }
+            // Another writeback of this file holds pages in flight.
+            if (waits >= kInFlightWaitRounds || !WaitForOtherWriteback())
+            {
+                KLOG_WARN_V("mm/pagecache", "flush gave up waiting for another writeback of file id", file->id);
+                result = kEio;
+                break;
+            }
+            ++waits;
+            continue;
         }
+        ++round;
         bool ok[kWritebackBatch];
         bool permanent = false;    // a failure no retry can fix (see WriteErrorIsPermanent)
         bool backing_gone = false; // the object was unlinked / retired (WriteErrorIsBackingGone)
@@ -966,12 +1134,14 @@ i64 WritebackPinned(PageCacheFile* file)
             const u64 bytes = PageBytesAt(size, indexes[i]);
             if (bytes == 0)
             {
-                // A truncate clears the dirty bit of every page it puts past
-                // the end, and an open never lowers the size, so a DIRTY page
-                // wholly past the size snapshot is an accounting error:
-                // report it instead of silently discarding its data.
-                ok[i] = false;
-                permanent = true;
+                // Wholly past the end: a truncate cleared its dirty bit, but
+                // a mapping kept it mapped (see the GAP in
+                // PageCacheNoteFileTruncate) and stored to it since. Bytes
+                // past EOF are not file data, so the store is discarded and
+                // the page counts as clean -- not an I/O error, which would
+                // fail msync and mark the whole file unwritable (B22).
+                KLOG_DEBUG_V("mm/pagecache", "discarding a store past EOF, page index", indexes[i]);
+                ok[i] = true;
                 continue;
             }
             if (file->ops->write == nullptr)
@@ -1037,10 +1207,12 @@ i64 WritebackPinned(PageCacheFile* file)
             result = kEio;
             break;
         }
-        if (n < kWritebackBatch)
+        if (n < kWritebackBatch && !others_in_flight)
         {
             break;
         }
+        // Next round: more dirty pages, or another writeback that was in
+        // flight when this round collected and must be waited for.
     }
     return result;
 }
@@ -1068,6 +1240,9 @@ void PageCacheNoteFileWrite(const PageCacheFileIdentity& id, u64 offset, const v
     {
         file->size = end;
     }
+    // A fill reading one of these pages right now may have read the old
+    // bytes; it has no slot for the copy below to update.
+    MarkFillsStaleLocked(file, offset >> kPageSizeLog2, (end - 1) >> kPageSizeLog2);
     const auto* bytes = static_cast<const u8*>(src);
     u64 cursor = offset;
     while (cursor < end)
@@ -1142,6 +1317,14 @@ void PageCacheNoteFileTruncate(const PageCacheFileIdentity& id, u64 new_size)
         // the old EOF never became file data).
         const u64 zero_from = (new_size < file->size) ? new_size : file->size;
         file->size = new_size;
+        // A fill reading a page this truncate zeroes or drops may publish
+        // bytes the file no longer has.
+        MarkFillsStaleLocked(file, zero_from >> kPageSizeLog2, ~u64{0});
+        // GAP: pages wholly past the new end that a mapping still holds stay
+        // mapped (zeroed, clean): a store there succeeds instead of raising
+        // SIGBUS and WritebackPinned discards it. Unmapping them needs a
+        // frame -> PTE reverse map the kernel does not have — revisit with
+        // that reverse map (deep-pass B22).
         // Bounded by the cache capacity: one pass over the slot array.
         for (u32 s = 0; s < g_core.capacity; ++s)
         {
