@@ -119,23 +119,35 @@ bool PersistenceEncode(const u8* records, u32 record_count, u32 record_size, con
 bool PersistenceDecode(const u8* in, u32 in_len, const char* password, u32 password_len, u8* records_out,
                        u32 records_out_capacity, u32* records_out_count, u32* record_size_out);
 
-/// True exactly once after `PersistenceEncode` refused at least one seal
-/// on an unseeded pool and the pool has since become seeded; the boot
-/// deferred-seal handler then re-seals the boot-time auth and rbac stores
-/// (`AuthSyncPersisted` + `RbacSyncPersisted`). On-demand `PersistenceEncode`
-/// callers (such as `assistant_remote.cpp`'s `AssistantSealApiKey`) propagate
-/// the `false` return directly to their caller and are not re-sealed by the
-/// deferred handler. On a CPU without RDRAND the boot-time auth/rbac seals
-/// always run before TPM / virtio-rng credit, so without this those stores
-/// stay at their older sealed state until the next account/role mutation.
-/// Returns false (and keeps the pending state) while the pool is still
-/// unseeded. Once it has seen the pool seeded, its claim covers every
-/// boot-time refusal so far and no later encode can refuse, so whichever
-/// seeding point succeeds first (boot bring-up after TPM / VirtioInit, or a
-/// later `drivers/virtio` fault-domain restart) claims it once and later
-/// calls are no-ops. An encode that saw the pool seed mid-check may arm it
-/// without refusing (one redundant re-seal, never a missed one).
-/// Thread-safe: the pending flag is claimed with an atomic exchange.
+/// Arm the deferred-seal marker atomically (`acq_rel`) so that once the
+/// kernel entropy pool is seeded, `PersistenceTakeDeferredSeal()` /
+/// `PersistenceFlushDeferredSeals()` triggers a boot-time re-seal. Used by
+/// secret-store writers that refuse on an unseeded pool outside
+/// `PersistenceEncode` (such as the sealed auth store's `NoEntropy` refusal
+/// in `seal_boot.cpp`). Callers should arm *before* their deciding
+/// `core::RandomIsSeeded()` check so a concurrent flush that observes the
+/// pool seeded never misses a dropped seal. Thread-safe.
+void PersistenceArmDeferredSeal();
+
+/// True exactly once after `PersistenceEncode` refused at least one seal or
+/// `PersistenceArmDeferredSeal()` armed the marker (for example, a sealed
+/// auth store `NoEntropy` refusal) on an unseeded pool and the pool has
+/// since become seeded; the boot deferred-seal handler then re-seals the
+/// boot-time auth and rbac stores (`AuthSyncPersisted` + `RbacSyncPersisted`).
+/// On-demand `PersistenceEncode` callers (such as `assistant_remote.cpp`'s
+/// `AssistantSealApiKey`) propagate the `false` return directly to their
+/// caller and are not re-sealed by the deferred handler. On a CPU without
+/// RDRAND the boot-time auth/rbac seals always run before TPM / virtio-rng
+/// credit, so without this those stores stay at their older sealed state
+/// until the next account/role mutation. Returns false (and keeps the
+/// pending state) while the pool is still unseeded. Once it has seen the
+/// pool seeded, its claim covers every boot-time refusal so far and no later
+/// encode can refuse, so whichever seeding point succeeds first (boot
+/// bring-up after TPM / VirtioInit, or a later `drivers/virtio` fault-domain
+/// restart) claims it once and later calls are no-ops. An encode or seal
+/// draw that saw the pool seed mid-check may arm it without refusing (one
+/// redundant re-seal, never a missed one). Thread-safe: the pending flag is
+/// claimed with an atomic exchange.
 bool PersistenceTakeDeferredSeal();
 
 /// Callback invoked by `PersistenceFlushDeferredSeals()` to re-seal the

@@ -6227,6 +6227,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_boot.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_key.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_store.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"

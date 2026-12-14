@@ -878,6 +878,24 @@ void TestNoEntropyFailsClosed()
         EXPECT_EQ(f.writes, 0u);
         EXPECT_EQ(f.random_draws, static_cast<u32>(ok_draws));
     }
+    // Fail ONLY one draw at a time (0 = IRK, 1 = salt, 2 = wrap nonce) while
+    // all other draws succeed, so an ignored failure on an earlier draw (e.g.
+    // salt at fail_idx == 1) cannot be masked by a later draw failing too.
+    for (int fail_idx = 0; fail_idx < 3; ++fail_idx)
+    {
+        Fake f;
+        g_fake = &f;
+        f.tpm_present = false;
+        f.random_draws_left = -1;
+        f.fail_random_at = fail_idx;
+        seal::SealUnlocked u{};
+        std::memset(&u, 0xCD, sizeof(u));
+        EXPECT_EQ(seal::SealKeyProvision(Platform(), seal::SealMode::Passphrase, kPass, sizeof(kPass) - 1, b, &u),
+                  seal::SealProvisionResult::NoEntropy);
+        EXPECT_TRUE(f.files.empty());
+        EXPECT_EQ(f.writes, 0u);
+        EXPECT_TRUE(AllZero(&u, sizeof(u)));
+    }
     // A bad passphrase still reports NoTpmNoPassphrase, before any draw.
     {
         Fake f;

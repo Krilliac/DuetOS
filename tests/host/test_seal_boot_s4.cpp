@@ -44,6 +44,7 @@
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "security/auth.h"
+#include "security/persistence.h"
 #include "security/seal_boot.h"
 #include "security/seal_console.h"
 #include "security/seal_key.h"
@@ -88,7 +89,11 @@ int g_seeded_checks_left = -1; // core::RandomIsSeeded: -1 always true, else tru
 duetos::u32 g_unavailable_calls = 0;
 duetos::u32 g_attach_calls = 0;
 duetos::core::AuthSealedAttach g_attach_result = duetos::core::AuthSealedAttach::Blocked;
+duetos::core::AuthSealedStore g_attached_store{};
+bool g_has_attached_store = false;
 const char kAccounts[] = "accounts-v1: root admin user";
+const char kAccountsV2[] = "accounts-v2: root admin user rotated";
+duetos::u32 g_deferred_flush_calls = 0;
 
 std::vector<std::string> g_warns;
 
@@ -161,6 +166,8 @@ void AuthSealedStoreUnavailable()
 AuthSealedAttach AuthAttachSealedStore(const AuthSealedStore& store)
 {
     ++g_attach_calls;
+    g_attached_store = store;
+    g_has_attached_store = true;
     u8 plain[256] = {};
     u32 len = 0;
     switch (store.load(store.ctx, plain, sizeof(plain), &len))
@@ -432,6 +439,8 @@ void Boot()
     g_unavailable_calls = 0;
     g_attach_calls = 0;
     g_attach_result = AuthSealedAttach::Blocked;
+    g_attached_store = {};
+    g_has_attached_store = false;
     duetos::security::SealBootAttach();
     EXPECT_EQ(g_unscoped_writes, 0u); // every mutation ran under SystemFileWriteScope
 }
@@ -762,6 +771,80 @@ void TestUnseededPoolNeverMakesKeyMaterial()
     ExpectRamOnly();
 }
 
+bool DeferredFlushHandler()
+{
+    ++g_deferred_flush_calls;
+    return g_has_attached_store && g_attached_store.save != nullptr &&
+           g_attached_store.save(g_attached_store.ctx, reinterpret_cast<const duetos::u8*>(kAccountsV2),
+                                 static_cast<duetos::u32>(sizeof(kAccountsV2)));
+}
+
+// 6. An attached sealed store hitting StoreSave NoEntropy while unseeded arms
+//    the persistence deferred-seal marker: PersistenceTakeDeferredSeal() stays
+//    false while unseeded, and once the pool becomes seeded
+//    PersistenceFlushDeferredSeals() invokes the handler (which re-runs the
+//    sealed save and writes AUTH.DUE) and clears the marker.
+void TestDeferredSealFlushAfterNoEntropy()
+{
+    std::fprintf(stderr, "  case: deferred-seal flush re-saves attached AUTH.DUE after late seeding\n");
+    ProvisionedInstall();
+    // Reboot once while seeded so the store attaches as Restored (ordinary
+    // attached store, not the initial NoStore migration path).
+    Boot();
+    EXPECT_TRUE(g_attach_result == AuthSealedAttach::Restored);
+    EXPECT_TRUE(g_has_attached_store);
+
+    // Drain any deferred-seal marker left over from earlier unseeded tests.
+    duetos::security::PersistenceSetDeferredSealHandler(nullptr);
+    (void)duetos::security::PersistenceTakeDeferredSeal();
+    EXPECT_FALSE(duetos::security::PersistenceTakeDeferredSeal());
+
+    const Bytes before_store = g_fake->files[seal::kStorePath];
+    const duetos::u64 before_counter = g_fake->counter;
+
+    // Pool is unseeded: an attached save hits StoreSave NoEntropy, leaves
+    // AUTH.DUE and the counter untouched, and arms the deferred-seal marker.
+    g_warns.clear();
+    g_seeded_checks_left = 0;
+    EXPECT_FALSE(g_attached_store.save(g_attached_store.ctx, reinterpret_cast<const duetos::u8*>(kAccountsV2),
+                                       static_cast<duetos::u32>(sizeof(kAccountsV2))));
+    EXPECT_TRUE(g_fake->files[seal::kStorePath] == before_store);
+    EXPECT_FALSE(Has(seal::kStoreStaging));
+    EXPECT_EQ(g_fake->counter, before_counter);
+    EXPECT_TRUE(Warned("auth store save refused: kernel entropy pool not seeded"));
+
+    // While still unseeded, Take and Flush stay false without consuming the
+    // marker or invoking the handler.
+    g_deferred_flush_calls = 0;
+    duetos::security::PersistenceSetDeferredSealHandler(DeferredFlushHandler);
+    EXPECT_FALSE(duetos::security::PersistenceTakeDeferredSeal());
+    EXPECT_FALSE(duetos::security::PersistenceFlushDeferredSeals());
+    EXPECT_EQ(g_deferred_flush_calls, 0u);
+
+    // Late hardware RNG seeds the pool: Flush invokes the handler once, writes
+    // the updated AUTH.DUE, increments the counter, and clears the marker.
+    g_seeded_checks_left = -1;
+    EXPECT_TRUE(duetos::security::PersistenceFlushDeferredSeals());
+    EXPECT_EQ(g_deferred_flush_calls, 1u);
+    EXPECT_TRUE(Has(seal::kStorePath));
+    EXPECT_FALSE(Has(seal::kStoreStaging));
+    EXPECT_TRUE(g_fake->files[seal::kStorePath] != before_store);
+    EXPECT_EQ(g_fake->counter, before_counter + 1ULL);
+
+    duetos::u8 plain[256] = {};
+    duetos::u32 plain_len = 0;
+    EXPECT_TRUE(g_attached_store.load(g_attached_store.ctx, plain, sizeof(plain), &plain_len) ==
+                duetos::core::AuthSealedLoad::Ok);
+    EXPECT_EQ(plain_len, static_cast<duetos::u32>(sizeof(kAccountsV2)));
+    EXPECT_EQ(std::memcmp(plain, kAccountsV2, sizeof(kAccountsV2)), 0);
+
+    // Marker is cleared: subsequent Take and Flush are no-ops.
+    EXPECT_FALSE(duetos::security::PersistenceTakeDeferredSeal());
+    EXPECT_FALSE(duetos::security::PersistenceFlushDeferredSeals());
+    EXPECT_EQ(g_deferred_flush_calls, 1u);
+    duetos::security::PersistenceSetDeferredSealHandler(nullptr);
+}
+
 } // namespace
 
 int main()
@@ -773,5 +856,6 @@ int main()
     TestDowngradedDiscard();
     TestForeignKeyFileNeverDiscarded();
     TestUnseededPoolNeverMakesKeyMaterial();
+    TestDeferredSealFlushAfterNoEntropy();
     return finish_main("seal_boot_s4");
 }

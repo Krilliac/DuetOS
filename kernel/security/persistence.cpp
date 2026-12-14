@@ -36,11 +36,11 @@ constexpr u32 kPersistenceMaxMemKib = 512;
 constexpr u32 kPersistenceMaxTimeCost = 16;
 constexpr u32 kPersistenceMaxParallelism = 4;
 
-// Set (atomically) the first time PersistenceEncode refuses on an unseeded
-// pool; doubles as the once-per-boot WARN latch and the "a seal was dropped"
-// marker that PersistenceTakeDeferredSeal claims after seeding. Encoders run
-// concurrently (auth and rbac re-seal on every mutation), so a plain bool
-// would be a data race.
+// Set (atomically) when PersistenceEncode refuses on an unseeded pool or
+// PersistenceArmDeferredSeal() is called; doubles as the once-per-boot WARN
+// latch and the "a seal was dropped" marker that PersistenceTakeDeferredSeal
+// claims after seeding. Encoders run concurrently (auth and rbac re-seal on
+// every mutation), so a plain bool would be a data race.
 constinit u32 g_refused_unseeded = 0;
 
 // Atomic exchange on g_refused_unseeded. GCC/Clang builtin in the kernel;
@@ -341,6 +341,11 @@ bool BytesEq(const u8* a, const u8* b, u32 n)
 }
 
 } // namespace
+
+void PersistenceArmDeferredSeal()
+{
+    (void)ExchangeRefusedUnseeded(1u);
+}
 
 bool PersistenceTakeDeferredSeal()
 {

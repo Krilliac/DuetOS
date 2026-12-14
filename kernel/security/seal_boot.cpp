@@ -11,6 +11,7 @@
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "security/auth.h"
+#include "security/persistence.h"
 #include "security/seal_console.h"
 #include "security/seal_key.h"
 #include "util/random.h"
@@ -204,10 +205,17 @@ tpm::TpmNvError CounterIncrement(void*, u64* out)
 // unseeded pool (no RDSEED/RDRAND, TPM or virtio-rng credit yet) is only the
 // TSC-seeded DRBG, so the draw fails and the core refuses (NoEntropy): the
 // accounts stay RAM-only, the same fail-closed rule as PersistenceEncode.
+// Arm the deferred-seal marker BEFORE the deciding seeded check (matching
+// PersistenceEncode) so a concurrent PersistenceFlushDeferredSeals() that
+// sees the pool seeded never misses a dropped sealed save.
 bool Random(void*, u8* out, u32 len)
 {
     if (!core::RandomIsSeeded())
-        return false;
+    {
+        security::PersistenceArmDeferredSeal();
+        if (!core::RandomIsSeeded())
+            return false;
+    }
     core::RandomFillBytes(out, len);
     return true;
 }
@@ -269,6 +277,7 @@ bool StoreSave(void*, const u8* plain, u32 len)
         KLOG_WARN("seal", "auth store save refused: store epoch unknown this boot");
         return false;
     case SealStoreSaveResult::NoEntropy:
+        security::PersistenceArmDeferredSeal();
         KLOG_WARN("seal", "auth store save refused: kernel entropy pool not seeded from a hardware RNG (no nonce)");
         return false;
     case SealStoreSaveResult::WriteFailed:

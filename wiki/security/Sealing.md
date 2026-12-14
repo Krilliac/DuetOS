@@ -212,10 +212,16 @@ false otherwise and the core refuses with `NoEntropy`, the same rule as
 `PersistenceEncode`. Provisioning draws everything before the TPM counter
 is defined, so a refusal writes nothing and leaves the TPM untouched (the
 next seeded boot provisions, never `CounterExists`); a confirmed
-re-provision checks the pool before it removes the old store; a save
-refusal stages nothing, leaves the counter and `AUTH.DUE` alone and keeps
-the epoch, so a save after the pool is seeded later in the boot commits.
-Each refusal is a WARN and the accounts stay RAM-only; serial sentinel
+re-provision checks the pool before it removes the old store; an ordinary
+attached save refusal stages nothing, leaves the counter and `AUTH.DUE`
+alone, keeps the epoch intact, and arms the deferred-seal marker
+(`PersistenceArmDeferredSeal`) so a save (or deferred-seal flush via
+`PersistenceFlushDeferredSeals`) after the pool is seeded later in the boot
+commits. By contrast, if the refused save is the initial `NoStore`
+migration during `AuthAttachSealedStore` (`MigrationFailed`), `auth.cpp`
+latches `g_persist_blocked = true` until the next seeded boot (or an admin
+replace). Each refusal is a WARN and the accounts stay RAM-only; serial
+sentinel
 `[seal] auth store not sealed: no hardware RNG seeded the entropy pool;
 RAM-only`.
 
