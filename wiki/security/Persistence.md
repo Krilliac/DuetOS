@@ -212,6 +212,76 @@ unlock the auth store (`WrongVolume`, accounts RAM-only).
 | `/system/secrets/` layout (on FS)    | MISSING — no writable system FS yet (next dependent slice)             |
 | Installer flow                       | MISSING — needs the writable FS                                        |
 | TPM sealing (auth store)             | REAL — `SEALKEY.DAT` + `AUTH.DUE`, see [Sealed Auth Store](Sealing.md) |
+| Entropy-readiness gate               | REAL — `PersistenceEncode` fails closed until `core::RandomIsSeeded()` |
+
+**Entropy readiness.** `PersistenceEncode` draws a fresh 16-byte salt
+and 12-byte nonce for every envelope. On a CPU without RDRAND/RDSEED
+(QEMU `-cpu qemu64`, pre-Ivy-Bridge) the kernel pool starts from a
+TSC-only seed, which makes both modelable, and a repeated
+(salt, nonce) pair under one password reuses the ChaCha20 keystream.
+So the encoder refuses (returns false, one `persistence` WARN per boot)
+until `core::RandomIsSeeded()` is true: at least 32 bytes of hardware
+RNG output (CPU RDSEED/RDRAND at init, or TPM2 GetRandom / virtio-rng
+through `RandomMix`) have been hashed into the DRBG. Decode is not
+gated: it uses the salt and nonce stored in the envelope.
+
+Boot order makes this every boot of every non-RDRAND machine at first:
+`AuthInit` and the three seal self-tests run in `BootBringupDesktop`,
+the RamVol auth flush in `BootBringupKernelServices` before `TpmInit`,
+and virtio-rng is probed in `BootBringupDevices`. So the boot-time seals
+are refused, `PersistenceSelfTest` asserts the refusal and round-trips a
+fixed test salt/nonce instead, and `AuthPersistSelfTest`,
+`AuthSnapshotSelfTest` and `RbacSnapshotSelfTest` print
+`SKIP (entropy pool not seeded; sealing fails closed)`: their seal
+round-trip coverage on such a boot comes only from the host tests (CI
+smoke boots `-cpu max`, which has RDRAND). A refused seal arms a
+one-shot flag; `PersistenceTakeDeferredSeal()` returns true once the
+pool is seeded. Boot registers a deferred-seal handler
+(`PersistenceSetDeferredSealHandler`) that re-seals the auth and rbac
+stores (`[boot] entropy pool seeded after refused seals; re-sealing
+auth + rbac stores.`) and calls `PersistenceFlushDeferredSeals()` right
+after `VirtioInit` in `BootBringupDevices`, so TPM or virtio-rng credit
+brings the on-disk stores up to date in the same boot. The only
+`RandomMix` callers are `SeedKernelEntropy` (from `TpmInit`, called once
+in `BootBringupKernelServices`) and `PullEntropy` (from `VirtioRngProbe`
+in `VirtioInit`). `VirtioInit` has two call sites: `BootBringupDevices`
+and the `drivers/virtio` fault-domain restart callback in
+`kernel/drivers/virtio/virtio.cpp`; both call
+`PersistenceFlushDeferredSeals()`, so if the boot-time virtio-rng pull
+timed out or lost its credit to the health check, a later
+`drivers/virtio` domain restart that seeds the pool still flushes the
+refused seals. An
+encoder arms the flag before its deciding seeded check, so a refusal
+can never land after a `Take` that already saw the pool seeded (an
+encode that sees the pool seed between its two checks seals normally
+and leaves one redundant re-seal pending). The re-seal goes through
+the normal save paths: `AuthSavePersisted` still keeps an unreadable
+auth store (`AuthPersistenceBlocked`) and never writes past a locked
+sealed store, and `RbacSavePersisted` writes the live roles, which is
+what `RbacInit` itself already does when the rbac store fails to load
+(it reseeds defaults and saves them; the refused save is the only
+difference on a non-RDRAND boot). `SealBootAttach` runs later in
+`BootBringupDevices` and supersedes the public-key auth store exactly
+as it does after any earlier mutation. `PersistenceSelfTest`'s
+unseeded leg also arms the flag through the public encoder; on such a
+boot `AuthInit` has already refused, so it changes nothing. The
+first-boot admin password is flagged weak on the same predicate
+(`RandomIsSeeded()`, not the CPU tier).
+
+Known limit, operator-visible: with no hardware RNG at all (no
+RDRAND, no TPM, no virtio-rng) the pool never seeds, auth and rbac
+re-seal attempts on every mutation are refused and discarded, and
+password changes, user removals and role changes stay RAM-only. The
+next boot reloads the older sealed store if one is on disk, which can
+bring back a credential revoked during that boot. The single per-boot
+WARN reads `encode refused: entropy pool not seeded (no CPU RNG, no
+TPM/virtio-rng credit yet); secret-store changes stay RAM-only until a
+hardware RNG seeds the pool and the stores are re-sealed`.
+Host tests: `tests/host/test_entropy_seed_w3s_a7.cpp` (real `random.cpp`
++ `persistence.cpp`, plus the `entropy_seed_hw_w3s_a7` CPU-RNG leg) and
+the unseeded, weak-flag, deferred re-seal and Take/refuse
+interleaving legs of `tests/host/test_auth_persist_wave22.cpp`. See
+[Util — Randomness](../kernel/Util.md#randomness) for the credit rules.
 
 The cryptographic + serialisation layers are complete and exercised
 at every boot via the security self-test sequence. The remaining

@@ -300,8 +300,21 @@ PCI class 5 (Balloon).
 - **Queues**: single `requestq` bound to MSI-X entry 0 via
   `VirtioBindQueuesMsix` with self-healing used-ring drain and polling
   fallback.
-- **Sink**: `core::RandomMix` — every batch is XOR-folded into the
-  kernel PRNG pool ([`kernel/util/random.h`](../../kernel/util/random.h)).
+- **Sink**: `core::RandomMix` — every batch is hashed into the kernel
+  DRBG key and credited ([`kernel/util/random.h`](../../kernel/util/random.h));
+  the first 64-byte pull seeds the pool (`RandomIsSeeded`) on a CPU
+  without RDRAND. That pull happens in `BootBringupDevices`, after the
+  boot-time auth/rbac seals were already refused; boot registers a
+  deferred-seal handler (`PersistenceSetDeferredSealHandler`) and both
+  `VirtioInit` call sites (`BootBringupDevices` and the `drivers/virtio`
+  fault-domain restart callback in `kernel/drivers/virtio/virtio.cpp`)
+  call `PersistenceFlushDeferredSeals()` (see
+  [Persistence](../security/Persistence.md)), so sealing works for the
+  rest of that boot and late seeding after a boot-time timeout or
+  health-check rejection also flushes the refused seals.
+  The driver logs only the byte count, never the bytes; a pull that
+  fails the pool's health check (e.g. the device wrote fewer bytes than
+  its `used_len` claims into the zeroed buffer) earns no credit.
 
 This is the only virtio device that's "live" in the sense that it
 matters even when no other device of its class is in use — the

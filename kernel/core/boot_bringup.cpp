@@ -2498,9 +2498,35 @@ void BootBringupDevices(bool force_net_smoke)
     duetos::net::NetStackInit(duetos::core::FindBootCmdline(0));
 
     SerialWrite("[boot] Probing VirtIO PCI devices.\n");
+    // Register the deferred secret-store re-seal handler before VirtioInit so
+    // both boot bring-up (after TPM / initial virtio-rng probe) and any later
+    // `drivers/virtio` fault-domain restart (which re-runs VirtioInit ->
+    // VirtioRngProbe -> PullEntropy) can flush boot-time seals that were
+    // refused while the entropy pool was unseeded.
+    duetos::security::PersistenceSetDeferredSealHandler(
+        []()
+        {
+            KLOG_INFO("persistence", "entropy pool seeded after refused seals; re-sealing auth + rbac stores");
+            duetos::arch::SerialWrite(
+                "[boot] entropy pool seeded after refused seals; re-sealing auth + rbac stores.\n");
+            (void)duetos::core::AuthSyncPersisted();
+            (void)duetos::security::RbacSyncPersisted();
+        });
     duetos::drivers::virtio::VirtioInit();
     DUETOS_BOOT_SELFTEST(duetos::drivers::virtio::VirtioInputSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::virtio::VirtioSelfTest());
+
+    // On a CPU without RDRAND the entropy pool is first seeded by TPM credit
+    // (TpmInit, KernelServices) or the virtio-rng probe just above, both of
+    // which run after AuthInit and the RamVol auth flush; PersistenceEncode
+    // refused those seals. Flush once here (no-op when nothing was refused or
+    // the pool is still unseeded). If the boot-time pull timed out or failed
+    // the health check, the `drivers/virtio` fault-domain restart callback
+    // (`kernel/drivers/virtio/virtio.cpp`) also calls
+    // PersistenceFlushDeferredSeals() after re-running VirtioInit.
+    // SealBootAttach below supersedes the auth store as it would after any
+    // earlier account change.
+    (void)duetos::security::PersistenceFlushDeferredSeals();
 
     // Initialise the ME/PSP fence BEFORE the coprocessor probes
     // so each probe can register its BAR + BDF immediately after

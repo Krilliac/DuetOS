@@ -7253,3 +7253,13 @@ host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_vsock.cpp "void VirtioV
 # w3s-cf: PCI ECAM planner refuses non-zero segment groups (S21) so the 64 MiB ECAM budget goes to reachable buses.
 add_host_test(pci_ecam_segment_w3scf)
 target_compile_definitions(test_pci_ecam_segment_w3scf PRIVATE DUETOS_HOST_TEST=1)
+# w3s-a7: entropy readiness (S12): persistence seal fails closed until RDRAND/RDSEED or 32 credited hardware-RNG bytes seed the pool.
+add_host_test(entropy_seed_w3s_a7)
+target_compile_definitions(test_entropy_seed_w3s_a7 PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1)
+target_link_libraries(test_entropy_seed_w3s_a7 PRIVATE Threads::Threads)
+target_sources(test_entropy_seed_w3s_a7 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/util/random.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp")
+add_executable(test_entropy_seed_hw_w3s_a7 test_entropy_seed_w3s_a7.cpp "${CMAKE_SOURCE_DIR}/../../kernel/util/random.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp")
+target_compile_definitions(test_entropy_seed_hw_w3s_a7 PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1 W3S_A7_HW_TIER=1)
+target_link_libraries(test_entropy_seed_hw_w3s_a7 PRIVATE host_test_helper Threads::Threads)
+add_test(NAME entropy_seed_hw_w3s_a7 COMMAND test_entropy_seed_hw_w3s_a7)
+set_tests_properties(entropy_seed_hw_w3s_a7 PROPERTIES SKIP_RETURN_CODE 77)

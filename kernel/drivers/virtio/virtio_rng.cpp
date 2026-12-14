@@ -139,11 +139,9 @@ bool PullEntropy(VirtioPciLayout* L, VirtioQueue* q)
             const u32 used_len = g_rng.completed_len;
             const u32 mix_len = (used_len < kBufLen) ? used_len : kBufLen;
             ::duetos::core::RandomMix(buf, mix_len);
-            u64 sample = 0;
-            for (u32 i = 0; i < 8; ++i)
-                sample = (sample << 8) | buf[i];
-            KLOG_INFO_2V("drivers/virtio/rng", "entropy pulled + mixed", "bytes", static_cast<u64>(mix_len),
-                         "sample-u64", sample);
+            // Never log the bytes themselves: they are credited toward the
+            // pool's seed (core::RandomIsSeeded).
+            KLOG_INFO_V("drivers/virtio/rng", "entropy pulled + mixed; bytes", static_cast<u64>(mix_len));
             return true;
         }
         asm volatile("pause" ::: "memory");

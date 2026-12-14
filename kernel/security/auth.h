@@ -256,8 +256,9 @@ void AuthTaskChannelUnbind(u64 task_id);
 AuthChannel AuthTaskChannelOr(u64 task_id, AuthChannel fallback);
 
 /// True when the first-boot one-time password was drawn while the kernel
-/// RNG ran on its software fallback (no RDRAND/RDSEED). The login screen
-/// shows a warning; the forced change at first login replaces it.
+/// entropy pool was unseeded (`core::RandomIsSeeded()` false: no CPU RNG
+/// seed and no TPM / virtio-rng credit yet). The login screen shows a
+/// warning; the forced change at first login replaces it.
 bool AuthFirstBootPasswordWeak();
 
 /// Copy the first-boot one-time admin password into `out` (NUL-terminated)

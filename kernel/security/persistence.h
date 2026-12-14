@@ -94,7 +94,11 @@ u32 PersistenceEncodedSize(u32 record_count, u32 record_size);
 /// writes header + ciphertext + MAC.
 ///
 /// Returns false on parameter validation failure (bad sizes, KEK
-/// derivation failure, weird params). On success, `*out_len`
+/// derivation failure, weird params) and — fail closed — while the
+/// kernel entropy pool is unseeded (`core::RandomIsSeeded()` false:
+/// no RDRAND/RDSEED and no TPM/virtio-rng bytes credited yet), since
+/// a modelable salt + nonce would let two envelopes under one
+/// password share a ChaCha20 keystream. On success, `*out_len`
 /// receives the total bytes written.
 bool PersistenceEncode(const u8* records, u32 record_count, u32 record_size, const char* password, u32 password_len,
                        const PersistenceParams& kdf_params, u8* out, u32 out_capacity, u32* out_len);
@@ -115,10 +119,48 @@ bool PersistenceEncode(const u8* records, u32 record_count, u32 record_size, con
 bool PersistenceDecode(const u8* in, u32 in_len, const char* password, u32 password_len, u8* records_out,
                        u32 records_out_capacity, u32* records_out_count, u32* record_size_out);
 
+/// True exactly once after `PersistenceEncode` refused at least one seal
+/// on an unseeded pool and the pool has since become seeded; the caller
+/// then re-seals the stores whose saves were dropped (auth + rbac). On a
+/// CPU without RDRAND the boot-time seals always run before TPM /
+/// virtio-rng credit, so without this the store stays at its older
+/// sealed state until the next account mutation. Returns false (and
+/// keeps the pending state) while the pool is still unseeded. Once it
+/// has seen the pool seeded, its claim covers every seal refused so far
+/// and no later encode can refuse, so whichever seeding point succeeds
+/// first (boot bring-up after TPM / VirtioInit, or a later `drivers/virtio`
+/// fault-domain restart) claims it once and later calls are no-ops. An
+/// encode that saw the pool seed mid-check may arm it without refusing
+/// (one redundant re-seal, never a missed one).
+/// Thread-safe: the pending flag is claimed with an atomic exchange.
+bool PersistenceTakeDeferredSeal();
+
+/// Callback invoked by `PersistenceFlushDeferredSeals()` to re-seal any
+/// stores whose boot-time saves were refused before the entropy pool was
+/// seeded. Registered once by boot bring-up (`AuthSyncPersisted` +
+/// `RbacSyncPersisted`) so callers in driver domains (such as the
+/// `drivers/virtio` fault-domain restart path) do not need direct
+/// dependencies on auth/rbac headers.
+using PersistenceDeferredSealHandler = void (*)();
+
+/// Register (or clear with `nullptr`) the callback invoked by
+/// `PersistenceFlushDeferredSeals()`. Thread-safe (release store).
+void PersistenceSetDeferredSealHandler(PersistenceDeferredSealHandler handler);
+
+/// If a deferred-seal handler is registered and `PersistenceTakeDeferredSeal()`
+/// claims a pending refusal on a now-seeded pool, invoke the handler once and
+/// return true. Returns false (without consuming the pending marker) if no
+/// handler is registered or the pool is still unseeded. Safe to call after
+/// every `VirtioInit` entry point (boot bring-up and `drivers/virtio`
+/// fault-domain restart).
+bool PersistenceFlushDeferredSeals();
+
 /// Boot self-test: encode a known set of records, decode them
 /// back, compare byte-for-byte; flip a tag/ciphertext/header byte
 /// and confirm decode fails closed; flip the password and confirm
-/// decode fails closed. Panics on any regression.
+/// decode fails closed. On an unseeded pool it instead asserts the
+/// public encoder refuses and round-trips a fixed test salt/nonce.
+/// Panics on any regression.
 void PersistenceSelfTest();
 
 } // namespace duetos::security
