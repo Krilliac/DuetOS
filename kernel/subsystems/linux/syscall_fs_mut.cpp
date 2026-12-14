@@ -127,15 +127,22 @@ bool ResolveRamVolForMutation(const core::Process* p, const char* canon, char (&
     return false;
 }
 
-bool ResolveDuetFsForMutation(const core::Process* p, const char* canon, u32* out_handle, char (&out_sub)[256])
+// `out_read_only` (optional): whether the mapping itself is read-only (a
+// read-only device answers kStatusReadOnly from the DuetFS call instead).
+bool ResolveDuetFsForMutation(const core::Process* p, const char* canon, u32* out_handle, char (&out_sub)[256],
+                              bool* out_read_only = nullptr)
 {
     out_sub[0] = '\0';
+    if (out_read_only != nullptr)
+        *out_read_only = false;
     if (p == nullptr || canon == nullptr || out_handle == nullptr)
         return false;
     fs::VfsBackendTarget mapped{};
     if (!fs::VfsMapPathForProcess(p, canon, 256, &mapped) || mapped.backend != fs::VfsBackend::DuetFs)
         return false;
     *out_handle = mapped.handle;
+    if (out_read_only != nullptr)
+        *out_read_only = mapped.read_only;
     return CopyMutPath(out_sub, mapped.backend_path);
 }
 
@@ -313,7 +320,9 @@ i64 UnlinkCanonical(core::Process* p, const char* canon)
     return 0;
 }
 
-i64 MkdirCanonical(core::Process* p, const char* canon)
+// `mode`: the mkdir(2) mode. DuetFS stores LinuxCreateModeBits(mode, true)
+// (owner decision 2026-12-13); RamVol and FAT32 ignore it.
+i64 MkdirCanonical(core::Process* p, const char* canon, u64 mode)
 {
     if (LinuxCgroupIsPath(canon))
         return LinuxCgroupMkdir(p, canon);
@@ -342,21 +351,28 @@ i64 MkdirCanonical(core::Process* p, const char* canon)
 
     u32 duet_handle = 0;
     char duet_sub[256];
-    if (ResolveDuetFsForMutation(p, canon, &duet_handle, duet_sub))
+    bool duet_read_only = false;
+    if (ResolveDuetFsForMutation(p, canon, &duet_handle, duet_sub, &duet_read_only))
     {
+        if (const i64 rorc = LinuxDuetFsReadOnlyCreateError(duet_handle, duet_sub, duet_read_only, true); rorc != 0)
+            return rorc;
         if (::duetos::security::CanaryCheck(duet_sub, "mkdir"))
             return kEACCES;
         const auto dev = fs::duetfs::DeviceForMountHandle(duet_handle);
         if (dev.read == nullptr)
             return kEIO;
         u32 new_id = 0;
-        const u32 st =
-            fs::duetfs::duetfs_create_path(&dev, reinterpret_cast<const u8*>(duet_sub),
-                                           static_cast<usize>(MutPathLen(duet_sub) + 1), fs::duetfs::kKindDir, &new_id);
+        const u32 st = fs::duetfs::duetfs_create_path_mode(
+            &dev, reinterpret_cast<const u8*>(duet_sub), static_cast<usize>(MutPathLen(duet_sub) + 1),
+            fs::duetfs::kKindDir, LinuxCreateModeBits(mode, true), &new_id);
         if (st == fs::duetfs::kStatusNameExists)
             return kEEXIST;
         if (st == fs::duetfs::kStatusNotFound)
             return kENOENT;
+        if (st == fs::duetfs::kStatusNotADir)
+            return kENOTDIR;
+        if (st == fs::duetfs::kStatusReadOnly)
+            return kEROFS;
         if (st != fs::duetfs::kStatusOk)
             return kEIO;
         PublishDuetFsEvent(duet_handle, duet_sub, fs::FsWatchMask::kCreate | fs::FsWatchMask::kIsDir);
@@ -665,6 +681,48 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
 
 } // namespace
 
+// Linux reports EROFS only for a name it would create: filename_create
+// (mkdir, mknod) walks to the parent first (ENOENT / ENOTDIR / ELOOP), then
+// answers EEXIST for an existing last component, and only then the
+// mnt_want_write error; lookup_open (open(O_CREAT)) does the same minus the
+// EEXIST, which it leaves to O_EXCL. The device check covers a read-only
+// image the mapping does not know about.
+i64 LinuxDuetFsReadOnlyCreateError(u32 duet_handle, const char* sub, bool mapping_read_only, bool existing_is_eexist)
+{
+    const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(duet_handle);
+    if (dev.read == nullptr)
+        return kEIO;
+    if (!mapping_read_only && dev.read_only == 0)
+        return 0;
+    char parent[256];
+    if (sub == nullptr || sub[0] != '/' || !CopyMutPath(parent, sub))
+        return kENOENT;
+    // Parent of "/a/b" is "/a"; of "/b" (and of "/") it is "/". sub[0] is
+    // '/', so the walk stops at index 1 at the latest.
+    u64 cut = MutPathLen(parent);
+    while (cut > 1 && parent[cut - 1] != '/')
+        --cut;
+    if (cut > 1)
+        --cut; // drop the separator
+    parent[cut] = '\0';
+    fs::duetfs::LookupResult node{};
+    const u32 pst = fs::duetfs::duetfs_lookup_follow(&dev, reinterpret_cast<const u8*>(parent),
+                                                     static_cast<usize>(MutPathLen(parent) + 1), &node);
+    if (pst == fs::duetfs::kStatusNotFound)
+        return kENOENT;
+    if (pst == fs::duetfs::kStatusNotADir || (pst == fs::duetfs::kStatusOk && node.kind != fs::duetfs::kKindDir))
+        return kENOTDIR;
+    if (pst == fs::duetfs::kStatusSymlinkLoop)
+        return kELOOP;
+    if (pst != fs::duetfs::kStatusOk)
+        return kEIO;
+    if (existing_is_eexist &&
+        fs::duetfs::duetfs_lookup(&dev, reinterpret_cast<const u8*>(sub), static_cast<usize>(MutPathLen(sub) + 1),
+                                  &node) == fs::duetfs::kStatusOk)
+        return kEEXIST;
+    return kEROFS;
+}
+
 namespace
 {
 
@@ -692,7 +750,7 @@ u32 StatModeOf(const u8* st)
 // FAT32 / exFAT, see ResolveModelessFatForMutation): stat reports a fixed
 // mode for it, so only a request for exactly that mode can succeed. Any
 // other request is EPERM -- never a success that stat then contradicts.
-// GAP: only RamVol stores permission bits; DuetFS / ext4 / NTFS and the
+// GAP: RamVol and DuetFS store permission bits; ext4 / NTFS and the
 // virtual / pipe / socket / memfd objects do not -- revisit when a
 // backend's on-disk format carries a mode.
 i64 ChmodUnstoredError(u32 reported_mode, u64 mode)
@@ -880,17 +938,104 @@ i64 RamVolChmodErrno(const char* rv_abs, u64 mode)
     return 0;
 }
 
-// chmod by path, after the *at() flags are decoded. The target must exist
-// (stat), RamVol stores the bits, FAT32 / exFAT accept anything and keep
-// nothing, every other backend takes only its reported mode.
-i64 ChmodCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, u64 mode, bool follow_final)
+// DuetFS stores permission bits (owner decision 2026-12-13). True when
+// `st`, the LinuxStatCanonicalPath answer for `canon`, is the DuetFS node
+// `canon` maps to: st_dev 5 and st_ino that node's id, the identity stat
+// writes for it. A path stat answered itself (the virtual /dev, /proc,
+// /dev/pts and cgroup objects, or a /proc/self/fd/N link) under a DuetFS
+// root is never claimed. Fills the mount handle, volume-relative path and
+// whether the mapping is read-only.
+bool ResolveDuetFsChmodTarget(const core::Process* p, const char* canon, const u8* st, u32* out_handle,
+                              char (&out_sub)[256], bool* out_read_only)
 {
-    if (!RequireFsWrite(p))
+    constexpr u64 kStatDevDuetFs = 5;
+    if (!ResolveDuetFsForMutation(p, canon, out_handle, out_sub, out_read_only) || StatU64At(st, 0) != kStatDevDuetFs)
+        return false;
+    const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(*out_handle);
+    if (dev.read == nullptr)
+        return false;
+    fs::duetfs::LookupResult node{};
+    if (fs::duetfs::duetfs_lookup_follow(&dev, reinterpret_cast<const u8*>(out_sub),
+                                         static_cast<usize>(MutPathLen(out_sub) + 1), &node) != fs::duetfs::kStatusOk)
+        return false;
+    return StatU64At(st, 8) == node.node_id;
+}
+
+// errno for a failed duetfs_set_mode / duetfs_set_mode_path.
+i64 DuetFsChmodErrno(u32 st)
+{
+    if (st == fs::duetfs::kStatusOk)
+        return 0;
+    if (st == fs::duetfs::kStatusReadOnly)
+        return kEROFS;
+    if (st == fs::duetfs::kStatusNotFound)
+        return kENOENT;
+    if (st == fs::duetfs::kStatusNotADir)
+        return kENOTDIR;
+    if (st == fs::duetfs::kStatusSymlinkLoop)
+        return kELOOP;
+    return kEIO;
+}
+
+// chmod of the DuetFS node at volume-relative `duet_sub`: store mode & 07777
+// (permission, setuid, setgid and sticky bits; the file type never changes)
+// and publish IN_ATTRIB. Metadata only: nothing enforces the bits.
+i64 DuetFsChmodPath(u32 duet_handle, const char* duet_sub, u64 mode)
+{
+    if (::duetos::security::CanaryCheck(duet_sub, "chmod"))
         return kEACCES;
-    char canon[256];
-    const i64 prc = CopyAndCanonicalizeLinuxPathAt(p, dirfd, user_path, canon, follow_final);
-    if (prc < 0)
-        return prc;
+    if (::duetos::security::PersistenceCheck(duet_sub, "chmod"))
+        return kEACCES;
+    const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(duet_handle);
+    if (dev.read == nullptr)
+        return kEIO;
+    const u32 st = fs::duetfs::duetfs_set_mode_path(&dev, reinterpret_cast<const u8*>(duet_sub),
+                                                    static_cast<usize>(MutPathLen(duet_sub) + 1),
+                                                    static_cast<u32>(mode) & fs::duetfs::kModePermMask);
+    if (st != fs::duetfs::kStatusOk)
+        return DuetFsChmodErrno(st);
+    PublishDuetFsEvent(duet_handle, duet_sub, fs::FsWatchMask::kAttrib);
+    return 0;
+}
+
+// fchmod of a regular file opened on DuetFS: the fd names its node by id, so
+// a rename since the open does not matter. A node id the fd no longer owns
+// (its file was unlinked and the id retired) is never touched: EIO, as the
+// fd read / write paths answer. The canary walls and the IN_ATTRIB event use
+// the volume-relative path the fd's open path maps to now, when it still
+// maps to this volume.
+i64 DuetFsChmodFd(const core::Process* p, const core::Process::LinuxFd& snap, u64 mode)
+{
+    fs::VfsBackendTarget mapped{};
+    const bool mapped_here = fs::VfsMapPathForProcess(p, snap.path, 256, &mapped) &&
+                             mapped.backend == fs::VfsBackend::DuetFs && mapped.handle == snap.vfs_volume;
+    if (mapped_here && mapped.read_only)
+        return kEROFS;
+    const char* wall_path = mapped_here ? mapped.backend_path : snap.path;
+    if (::duetos::security::CanaryCheck(wall_path, "chmod"))
+        return kEACCES;
+    if (::duetos::security::PersistenceCheck(wall_path, "chmod"))
+        return kEACCES;
+    const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(snap.vfs_volume);
+    if (dev.read == nullptr)
+        return kEIO;
+    // One locked call: a retired generation is kStatusIo (EIO) and the node
+    // is never touched.
+    const u32 st = fs::duetfs::DuetFsSetModeTracked(&dev, snap.vfs_volume, snap.first_cluster, snap.vfs_generation,
+                                                    static_cast<u32>(mode) & fs::duetfs::kModePermMask);
+    if (st != fs::duetfs::kStatusOk)
+        return DuetFsChmodErrno(st);
+    if (mapped_here)
+        PublishDuetFsEvent(snap.vfs_volume, mapped.backend_path, fs::FsWatchMask::kAttrib);
+    return 0;
+}
+
+// chmod of canonical path `canon`, after the *at() flags are decoded. The
+// target must exist (stat); RamVol and DuetFS store the bits, FAT32 / exFAT
+// accept anything and keep nothing, every other backend takes only its
+// reported mode.
+i64 ChmodCanonical(core::Process* p, const char* canon, u64 mode, bool follow_final)
+{
     u8 sbuf[144];
     const i64 src = LinuxStatCanonicalPath(p, canon, follow_final, sbuf);
     if (src < 0)
@@ -904,9 +1049,79 @@ i64 ChmodCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, u64 mode, bool 
     if (ResolveRamVolForMutation(p, canon, rv_abs, &denied))
         return denied ? kEACCES : RamVolChmodErrno(rv_abs, mode);
     bool read_only = false;
+    u32 duet_handle = 0;
+    char duet_sub[256];
+    if (ResolveDuetFsChmodTarget(p, canon, sbuf, &duet_handle, duet_sub, &read_only))
+        return read_only ? kEROFS : DuetFsChmodPath(duet_handle, duet_sub, mode);
     if (ResolveModelessFatForMutation(p, canon, sbuf, &read_only))
         return read_only ? kEROFS : 0;
+    // GAP: chmod through a /proc/self/fd/N link to a DuetFS file is judged
+    // by the mode stat reports for it (only that mode succeeds) -- revisit
+    // if magic links gain a backend target the chmod path can follow.
     return ChmodUnstoredError(reported, mode);
+}
+
+// chmod by user path, after the *at() flags are decoded.
+i64 ChmodCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, u64 mode, bool follow_final)
+{
+    if (!RequireFsWrite(p))
+        return kEACCES;
+    char canon[256];
+    const i64 prc = CopyAndCanonicalizeLinuxPathAt(p, dirfd, user_path, canon, follow_final);
+    if (prc < 0)
+        return prc;
+    return ChmodCanonical(p, canon, mode, follow_final);
+}
+
+// mknod / mknodat: a regular file (file type S_IFREG or 0) on DuetFS is
+// created with LinuxCreateModeBits(mode) stored in its node (owner decision
+// 2026-12-13), as open(O_CREAT | O_EXCL) would create it. The final
+// component is not followed; an existing name is EEXIST.
+// GAP: FIFO / char / block / socket nodes, and regular files on backends
+// other than DuetFS, are EPERM — revisit when a backend stores special
+// files (or mknod grows a RamVol / FAT32 regular-file path).
+i64 MknodCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, u64 mode)
+{
+    constexpr u32 kStatIfreg = 0100000;
+    const u32 type = static_cast<u32>(mode) & kStatIfmt;
+    if (type != 0 && type != kStatIfreg)
+        return kEPERM;
+    if (!RequireFsWrite(p))
+        return kEACCES;
+    char canon[256];
+    const i64 prc = CopyAndCanonicalizeLinuxPathAt(p, dirfd, user_path, canon, false);
+    if (prc < 0)
+        return prc;
+    u32 duet_handle = 0;
+    char duet_sub[256];
+    bool read_only = false;
+    if (!ResolveDuetFsForMutation(p, canon, &duet_handle, duet_sub, &read_only))
+        return kEPERM;
+    if (const i64 rorc = LinuxDuetFsReadOnlyCreateError(duet_handle, duet_sub, read_only, true); rorc != 0)
+        return rorc;
+    if (::duetos::security::CanaryCheck(duet_sub, "mknod"))
+        return kEACCES;
+    if (::duetos::security::PersistenceCheck(duet_sub, "mknod"))
+        return kEACCES;
+    const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(duet_handle);
+    if (dev.read == nullptr)
+        return kEIO;
+    u32 new_id = 0;
+    const u32 st = fs::duetfs::duetfs_create_path_mode(
+        &dev, reinterpret_cast<const u8*>(duet_sub), static_cast<usize>(MutPathLen(duet_sub) + 1),
+        fs::duetfs::kKindFile, LinuxCreateModeBits(mode, false), &new_id);
+    if (st == fs::duetfs::kStatusNameExists)
+        return kEEXIST;
+    if (st == fs::duetfs::kStatusNotFound)
+        return kENOENT;
+    if (st == fs::duetfs::kStatusNotADir)
+        return kENOTDIR;
+    if (st == fs::duetfs::kStatusReadOnly)
+        return kEROFS;
+    if (st != fs::duetfs::kStatusOk)
+        return kEIO;
+    PublishDuetFsEvent(duet_handle, duet_sub, fs::FsWatchMask::kCreate);
+    return 0;
 }
 
 // chown by path: the target must exist (stat); FAT32 / exFAT accept any
@@ -978,12 +1193,31 @@ i64 DoFchmod(u64 fd, u64 mode)
     {
         rc = kEACCES;
     }
+    else if (snap.state == 11) // directory snapshot (OpenDirSnapshotFd)
+    {
+        // GAP: a directory fd carries no backend node, so it is judged by the
+        // path it was opened with (chmod of that path: RamVol / DuetFS store,
+        // FAT32 / exFAT are quiet); a directory renamed since is missed or
+        // hit in its place — revisit if directory fds gain a backend tag.
+        rc = ChmodCanonical(p, snap.path, mode, true);
+        // The directory was removed since the open. Linux keeps the inode
+        // alive for the fd and fchmod succeeds on it; here nothing is left to
+        // store the bits in (the fd's fstat reports the default), so the
+        // call succeeds without effect rather than say the fd's object is
+        // gone.
+        if (rc == kENOENT)
+            rc = 0;
+    }
     else if (snap.state == 2 && snap.vfs_backing == core::Process::kLinuxFdBackingRamVol)
     {
         // GAP: addressed by the path the fd was opened with (RamVol fds carry
         // no node handle), so a file renamed or replaced since is missed or
         // hit in its place — revisit with RamVol fd node handles.
         rc = fs::routing::IsKernelPrivateRamVolPath(snap.path) ? kEACCES : RamVolChmodErrno(snap.path, mode);
+    }
+    else if (snap.state == 2 && snap.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
+    {
+        rc = DuetFsChmodFd(p, snap, mode);
     }
     else if (ModelessFatFd(p, snap, &read_only))
     {
@@ -1048,14 +1282,12 @@ i64 DoUtime(u64 user_path, u64 user_buf)
     return TouchCanonicalAt(p, kAtFdCwd, user_path, true);
 }
 
-// mknod(path, mode, dev): create a special file (FIFO, char,
-// block, etc.). v0 has none of these.
+// mknod(path, mode, dev): create a filesystem node. `dev` matters only for
+// device nodes, which are refused.
 i64 DoMknod(u64 user_path, u64 mode, u64 dev)
 {
-    (void)user_path;
-    (void)mode;
     (void)dev;
-    return kEPERM;
+    return MknodCanonicalAt(core::CurrentProcess(), kAtFdCwd, user_path, mode);
 }
 
 // truncate(path, length): shrink/grow a file to `length` bytes.
@@ -1314,7 +1546,6 @@ i64 DoRmdir(u64 user_path)
 
 i64 DoMkdirat(i64 dirfd, u64 user_path, u64 mode)
 {
-    (void)mode;
     dirfd = static_cast<i64>(static_cast<i32>(dirfd));
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
@@ -1323,7 +1554,7 @@ i64 DoMkdirat(i64 dirfd, u64 user_path, u64 mode)
     const i64 prc = CopyAndCanonicalizeLinuxPathAt(p, dirfd, user_path, canon, false);
     if (prc < 0)
         return prc;
-    return MkdirCanonical(p, canon);
+    return MkdirCanonical(p, canon, mode);
 }
 
 i64 DoRename(u64 user_old, u64 user_new)
@@ -1543,10 +1774,9 @@ i64 DoUtimensat(i64 dirfd, u64 user_path, u64 user_times, u64 flags)
 
 i64 DoMknodat(i64 dirfd, u64 user_path, u64 mode, u64 dev)
 {
+    (void)dev;
     dirfd = static_cast<i64>(static_cast<i32>(dirfd));
-    if (dirfd != kAtFdCwd)
-        return kEBADF;
-    return DoMknod(user_path, mode, dev);
+    return MknodCanonicalAt(core::CurrentProcess(), dirfd, user_path, mode);
 }
 
 // utimes(path, struct timeval[2]).

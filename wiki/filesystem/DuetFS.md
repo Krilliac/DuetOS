@@ -5,7 +5,8 @@
 > **Execution context:** Kernel — process context.
 >
 > **Maturity:** v9 — per-block CRCs, symlinks, hard links, journal,
-> AES-XTS encryption, LZ4 compression, snapshots, xattrs, DuetOS superblock owner GUID.
+> AES-XTS encryption, LZ4 compression, snapshots, xattrs, DuetOS superblock owner GUID,
+> POSIX permission bits per node.
 
 ## Overview
 
@@ -29,6 +30,7 @@ first Rust subsystem in the kernel. The on-disk format is at
 - **AES-XTS-256 encryption + Argon2id KDF** (v6) — whole-volume, SB plaintext (`crypto.rs`)
 - **snapshots** (v7) — single frozen-metadata slot with allocator pinning (`snapshot.rs`)
 - **xattrs** (v8) — one xattr block per node (`xattr.rs`)
+- **POSIX permission bits** (2026-12-13, still v9) — `Node::mode_word` stores `mode & 0o7777` per file / directory; see "POSIX permission bits" below
 - **DuetOS superblock owner GUID** (v9) — `owner_guid: [u8; 16]` stamped with `DUETOS_OWNER_GUID` (matching `gpt::kDuetFsTypeGuid`) by `mkfs` and enforced on every `Fs::open` / `duetfs_probe` / `ProbeBlockHandle`, plus `BlockOwnedRegionAdd` on disk-backed mount
 - **LZ4 compression** primitives (`compress.rs`)
 - mounted at `/duetfs` from boot via `DuetFsBoot`
@@ -138,7 +140,7 @@ Block 3..=6      Node table — fixed 256 B entries, 16 nodes/block,
                    name_len        u32
                    parent_id       u32
                    link_count      u32  (hard-link refcount; 1 at create)
-                   reserved        u32
+                   mode_word       u32  (0 = no stored mode; else 0x80000000 | mode & 0o7777)
                    name[64]
                    extents[8]      8 × {block u32, blocks u32}  = 64 B
                    xattr_extent    {block u32, blocks u32}  (v8; blocks==0 = none)
@@ -158,6 +160,55 @@ Block 22..       Data blocks. Files: up to 8 inline extents per
                  a stream of (name_len:u16, value_len:u16, name,
                  value) records terminated by name_len == 0.
 ```
+
+### POSIX permission bits
+
+Owner decision 2026-12-13: DuetFS stores modes, so `chmod +x`,
+`install -m755` and pip script installs work on it and `stat` reports
+the stored mode. The mode lives in the node's formerly reserved u32 at
+offset 28 (`Node::mode_word`), which every writer had always left 0, so
+there is **no format-version bump**:
+
+- `mode_word == 0` means no mode was ever stored; `Node::mode()` then
+  answers the kind's default (0644 file, 0755 directory, 0777 symlink),
+  exactly what `stat` reported before. Every older v9 image reads this way
+  with no conversion, and an older reader simply ignores the word.
+- Otherwise the word is `NODE_MODE_STORED (0x80000000) | (mode & 0o7777)`:
+  permission bits plus setuid, setgid and sticky. A stored 0 is a real 0,
+  not the default. File-type bits are never stored; `kind` owns them.
+- Node validation (`node_semantics_are_valid`) refuses a word with bits
+  outside STORED | 0o7777, perm bits without STORED, a stored mode on a
+  symlink (Linux has no symlink modes) and a non-zero word on an unused node.
+- Writes: `Fs::create_with_mode` puts the mode in the node before the
+  dirent publishes it (the node is never visible with another mode);
+  `Fs::set_mode` is one journaled `write_node`; it refuses symlinks,
+  unused nodes, stray bits and read-only devices. Hard links share the node
+  and so the mode; rename moves the name, not the node; snapshots copy the
+  node table, so restore brings the old mode back.
+- The bits are **metadata only**. Nothing in DuetOS enforces them; authority
+  stays capability-based (`kCapFsRead` / `kCapFsWrite`), per
+  [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
+- Consumers: the Linux ABI (`chmod` family, `stat` / `fstat` / `statx`,
+  create modes of `open(O_CREAT)`, `mkdir`, `mknod`; see
+  [Linux ABI](../subsystems/Linux-ABI.md)) and the Win32 attribute query
+  (`FILE_ATTRIBUTE_READONLY` for a regular file without owner-write).
+- Reads cost no extra volume open: `duetfs_lookup` / `duetfs_lookup_follow`
+  return the mode in `LookupResult`, the VFS resolver keeps it in
+  `VfsNode::duetfs_mode` (`duetfs_mode_known`), and a path `stat` reads it
+  from there, so it is one `Fs::open` (superblock, journal check, bitmap,
+  CRC table), as before modes. `duetfs_node_mode` is asked only where no
+  lookup carried the mode: `fstat` (by node id), a subtree-jailed walk that
+  ends on a file (readdir carries no mode), and a copied jail root.
+  `mode_tests.rs` counts `Fs::open` per stat (2 with lookup + node_mode,
+  1 now).
+- fchmod by node id is `DuetFsSetModeTracked`: the generation check and
+  `duetfs_set_mode` run under the lock every node retirement takes, so the
+  id cannot be retired and reused between them.
+- No owner is stored: `chown` keeps the "uid / gid 0 or -1 only" rule.
+- fsck needs no change: it never read the word, and the node validation
+  above is the only consumer of its shape. Host proof: `src/mode_tests.rs`
+  (defaults on an untouched image, set / remount / read back, create with
+  mode, refusals, malformed words, rename / hard link / snapshot, FFI).
 
 ### CRC32
 
@@ -315,11 +366,15 @@ side reads `src/ffi.rs`.
 |---|---|
 | `duetfs_probe(dev)` | Return 1 if the device holds a valid v9 superblock (`Fs::open` requires `version == VERSION`, valid `sb_crc32`, and `owner_guid == DUETOS_OWNER_GUID`). |
 | `duetfs_mkfs(dev)` | Format the device. Wipes superblock + bitmap + node table; creates the root dir. |
-| `duetfs_lookup(dev, path, path_max, out)` | Resolve a path; fill `LookupResult{kind, node_id, size_bytes, child_count}`. |
+| `duetfs_lookup(dev, path, path_max, out)` | Resolve a path; fill `LookupResult{kind, node_id, size_bytes, child_count, mode}` (20 bytes; `mode` is `Node::mode()`, 0 on a miss). |
 | `duetfs_read_file(dev, node_id, off, dst, dst_max, out_copied)` | Copy file bytes into `dst`. |
 | `duetfs_readdir(dev, dir_node_id, start_index, out, out_max, out_count)` | Page a directory's children into `DirEntry[]{node_id, kind, size_bytes, name_len, name}`. Advance `start_index` by `out_count` until it returns 0. |
 | `duetfs_write_at(dev, node_id, off, src, src_max, out_written)` | Write bytes; auto-grow file if needed. |
 | `duetfs_create_path(dev, path, path_max, kind, out_node_id)` | Create a file or directory. Parent must exist. |
+| `duetfs_create_path_mode(dev, path, path_max, kind, mode, out_node_id)` | As `duetfs_create_path`, the node carrying `mode` (0..=0o7777) from the start. |
+| `duetfs_node_mode(dev, node_id, out_mode)` | Permission bits of a node: the stored mode, else the kind's default. |
+| `duetfs_set_mode(dev, node_id, mode)` | chmod by node id (journaled). `kStatusReadOnly` / `kStatusNotFound` / `kStatusInvalid` (symlink, bits above 0o7777). |
+| `duetfs_set_mode_path(dev, path, path_max, mode)` | chmod by path, following every symlink; resolve and store in one locked call. |
 | `duetfs_unlink_path(dev, path, path_max)` | Remove a file or empty directory. |
 | `duetfs_truncate(dev, node_id, new_size)` | Set a file's logical size, growing extents as needed, freeing full tail blocks on shrink, and zeroing bytes exposed by later growth. |
 | `duetfs_fsck(dev, repair, out)` | Walk metadata, verify per-block CRCs, recompute bitmap, optionally repair. |

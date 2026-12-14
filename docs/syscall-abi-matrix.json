@@ -1067,9 +1067,9 @@
     "abi": "linux",
     "number": 133,
     "name": "mknod",
-    "status": "refused",
+    "status": "implemented",
     "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoMknod",
-    "fallback": "-EPERM (handler never succeeds)"
+    "fallback": "none (handled in linux dispatcher)"
   },
   {
     "abi": "linux",

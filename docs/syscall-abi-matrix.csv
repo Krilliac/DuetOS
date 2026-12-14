@@ -132,7 +132,7 @@ linux,129,rt_sigqueueinfo,implemented,kernel/subsystems/linux/syscall_proc.cpp::
 linux,130,rt_sigsuspend,implemented,kernel/subsystems/linux/syscall_sig.cpp::DoRtSigsuspend,none (handled in linux dispatcher)
 linux,131,sigaltstack,implemented,kernel/subsystems/linux/syscall_sig.cpp::DoSigaltstack,none (handled in linux dispatcher)
 linux,132,utime,implemented,kernel/subsystems/linux/syscall_fs_mut.cpp::DoUtime,none (handled in linux dispatcher)
-linux,133,mknod,refused,kernel/subsystems/linux/syscall_fs_mut.cpp::DoMknod,-EPERM (handler never succeeds)
+linux,133,mknod,implemented,kernel/subsystems/linux/syscall_fs_mut.cpp::DoMknod,none (handled in linux dispatcher)
 linux,134,uselib,unimplemented,kernel/subsystems/linux/syscall_aux.cpp::DoUselib,-ENOSYS (handler is a facade)
 linux,135,personality,implemented,kernel/subsystems/linux/syscall_misc.cpp::DoPersonality,none (handled in linux dispatcher)
 linux,136,ustat,unimplemented,kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysEnosys_Ustat),-ENOSYS

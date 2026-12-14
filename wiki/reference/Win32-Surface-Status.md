@@ -556,6 +556,12 @@ syscall routing shows up immediately.
   single call until EOF or error.
 - `FindFirstFileExA/W` delegate to `FindFirstFileA/W`, ignoring the extra filter,
   search and flags arguments. `GetFileAttributesExA/W` support information level 0.
+  `GetFileAttributes*` (`SYS_FILE_QUERY_ATTRIBUTES`, also `NtQueryAttributesFile`)
+  report `FILE_ATTRIBUTE_DIRECTORY` or `FILE_ATTRIBUTE_NORMAL`, except a DuetFS
+  regular file whose stored POSIX mode lacks owner-write (0200), which reports
+  `FILE_ATTRIBUTE_READONLY` (DuetFS mode storage, 2026-12-13). GAP:
+  `SetFileAttributes*` still reports success without changing anything, so
+  setting or clearing read-only does not reach the DuetFS mode.
   `GetFileInformationByHandle` fills the size words from `SYS_FILE_FSTAT` and
   reports size zero if that query fails.
 - `GetCurrentDirectoryW` reports the fixed `X:\` root. `GetFullPathNameA/W` retain

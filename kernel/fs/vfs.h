@@ -156,6 +156,13 @@ struct VfsNode
     u32 duetfs_kind;
     u32 duetfs_size_bytes;
     u32 duetfs_child_count;
+    /// Permission bits from the same LookupResult, valid when
+    /// `duetfs_mode_known`, so a stat reads the mode without a second
+    /// volume open. Not known where the resolver had no lookup to take it
+    /// from (a subtree-jailed walk ending on a file, a copied jail root):
+    /// readers then ask `duetfs::DuetFsNodeModeOr`.
+    u32 duetfs_mode;
+    bool duetfs_mode_known;
     /// RamVol-backed nodes — the absolute in-volume path snapshot
     /// (e.g. "/run/foo" or "/tmp/bar"). RamVol is path-addressed and its node
     /// structs are module-private, so the path IS the stable
