@@ -131,7 +131,14 @@ builds **every** harness and runs them all in parallel — the CI
 gate — is `make -C tests/fuzz fuzz-all` (or
 `tools/test/fuzz-all.sh` directly; `FUZZ_SECONDS` / `FUZZ_JOBS`
 tune the budget). Harnesses with a `seeds/gen_<name>_seeds.py`
-get their corpus pre-seeded; the rest start cold.
+get their corpus pre-seeded; the rest start cold. On a failure the
+script prints each failing harness's sanitizer report (from the
+first error banner, `FUZZ_REPORT_LINES` lines, default 150) and
+copies its full log to `build/art/<name>/fuzz.log` beside the
+crash/timeout/oom/leak input; CI uploads `build/art/**` as the
+`fuzz-crashes` artifact. A crash the gate found belongs in the
+harness's seed generator as a regression seed (e.g.
+`shuffle_oob_frag` in `gen_spirv_seeds.py`) so every run replays it.
 
 When running a harness binary directly (not through `make` or
 `fuzz-all.sh`, which both drop it), unset `DEBUGINFOD_URLS` first:
