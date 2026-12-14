@@ -131,6 +131,8 @@ enum class ExtControlFile : u8
     PidsEvents = 2,
     IoMax = 3,
 };
+static_assert(static_cast<u32>(ExtControlFile::IoMax) == kLinuxCgroupExtControlFileCount,
+              "ExtControlFile kinds must stay dense 1..kLinuxCgroupExtControlFileCount (getdents64 enumerates them)");
 
 struct CgroupExtendedState
 {
@@ -140,6 +142,26 @@ struct CgroupExtendedState
 };
 
 constinit CgroupExtendedState g_ext_states[proc::cgroup::kCgroupMaxNodes] = {};
+
+// CLONE_THREAD pids.max ledger: one row per live thread charged against its
+// process's cgroup. Rows go Pending (charged, tid unknown) -> Bound (tid
+// published to the exit hook) -> Free. Protected by g_ext_lock; the cgroup
+// table lock is never taken while g_ext_lock is held.
+enum class ThreadChargeState : u8
+{
+    Free = 0,
+    Pending = 1,
+    Bound = 2,
+};
+
+struct ThreadChargeSlot
+{
+    u64 tid;
+    u32 pid;
+    ThreadChargeState state;
+};
+
+constinit ThreadChargeSlot g_thread_charges[kLinuxCgroupMaxThreadCharges] = {};
 
 inline constexpr u64 kMaxU64Val = 0xFFFFFFFFFFFFFFFFULL;
 inline constexpr u64 kMaxU32Val = 0xFFFFFFFFULL;
@@ -543,6 +565,22 @@ bool ParseStrictDecU64(const char* s, usize len, u64 max_val, u64* out_val, i64*
     return true;
 }
 
+const char* ExtendedControlFileName(ExtControlFile kind)
+{
+    switch (kind)
+    {
+    case ExtControlFile::MemoryEvents:
+        return "memory.events";
+    case ExtControlFile::PidsEvents:
+        return "pids.events";
+    case ExtControlFile::IoMax:
+        return "io.max";
+    case ExtControlFile::None:
+        break;
+    }
+    return "";
+}
+
 bool SplitExtendedControlFile(const char* rel_path, char (&out_parent)[proc::cgroup::kCgroupFsMaxPath],
                               ExtControlFile* out_kind)
 {
@@ -568,19 +606,15 @@ bool SplitExtendedControlFile(const char* rel_path, char (&out_parent)[proc::cgr
     }
     const char* leaf = has_slash ? (rel_path + slash + 1u) : rel_path;
     ExtControlFile kind = ExtControlFile::None;
-    if (StrEqLocal(leaf, "memory.events"))
+    for (u32 k = 1u; k <= kLinuxCgroupExtControlFileCount; ++k)
     {
-        kind = ExtControlFile::MemoryEvents;
+        if (StrEqLocal(leaf, ExtendedControlFileName(static_cast<ExtControlFile>(k))))
+        {
+            kind = static_cast<ExtControlFile>(k);
+            break;
+        }
     }
-    else if (StrEqLocal(leaf, "pids.events"))
-    {
-        kind = ExtControlFile::PidsEvents;
-    }
-    else if (StrEqLocal(leaf, "io.max"))
-    {
-        kind = ExtControlFile::IoMax;
-    }
-    else
+    if (kind == ExtControlFile::None)
     {
         return false;
     }
@@ -1635,7 +1669,12 @@ i64 LinuxCgroupGetdents64(const core::Process::LinuxFd& snap, u64 user_dirp, u64
             return listed;
         }
 
-        const u64 total_entries = 2ULL + static_cast<u64>(listed);
+        // Cursor layout: ".", "..", the Linux-bridge control files
+        // (memory.events, pids.events, io.max — resolvable by lookup, so they
+        // must enumerate too), then CgroupFsListDir's files and child dirs.
+        constexpr u64 kExtFirst = 2ULL;
+        constexpr u64 kListedFirst = kExtFirst + kLinuxCgroupExtControlFileCount;
+        const u64 total_entries = kListedFirst + static_cast<u64>(listed);
         const u64 max_emit = (count < static_cast<u64>(sizeof(stage))) ? count : static_cast<u64>(sizeof(stage));
 
         while (next_cursor < total_entries)
@@ -1656,9 +1695,17 @@ i64 LinuxCgroupGetdents64(const core::Process::LinuxFd& snap, u64 user_dirp, u64
                 d_ino = kCgroupDirInoBase;
                 d_type = kDtDir;
             }
+            else if (next_cursor < kListedFirst)
+            {
+                const auto kind = static_cast<ExtControlFile>(next_cursor - kExtFirst + 1ULL);
+                name = ExtendedControlFileName(kind);
+                d_ino = kCgroupFileInoBase + (static_cast<u64>(dir_stat.cgroup_id) << 8u) + 0x40ULL +
+                        static_cast<u64>(kind);
+                d_type = kDtReg;
+            }
             else
             {
-                const u64 idx = next_cursor - 2ULL;
+                const u64 idx = next_cursor - kListedFirst;
                 const proc::cgroup::CgroupFsDirEntry& ent = g_getdents_entries[idx];
                 name = ent.name;
                 if (ent.type == proc::cgroup::CgroupFsNodeType::Directory)
@@ -1713,6 +1760,20 @@ void LinuxCgroupOnProcessExit(u32 pid)
     {
         return;
     }
+    {
+        // Every thread of the process has exited by now, so no row should
+        // remain; drop any stragglers so a recycled pid never inherits them.
+        // CgroupDetachPid below releases whatever task units are still
+        // charged on the entry.
+        CgroupLinuxLockGuard guard(g_ext_lock);
+        for (u32 i = 0u; i < kLinuxCgroupMaxThreadCharges; ++i)
+        {
+            if (g_thread_charges[i].state != ThreadChargeState::Free && g_thread_charges[i].pid == pid)
+            {
+                g_thread_charges[i] = ThreadChargeSlot{};
+            }
+        }
+    }
     (void)proc::cgroup::CgroupDetachPid(pid);
 }
 
@@ -1744,6 +1805,128 @@ bool LinuxCgroupAttachChildOnFork(u32 parent_pid, u32 child_pid)
     return st == proc::cgroup::CgroupStatus::Ok || st == proc::cgroup::CgroupStatus::NotFound;
 }
 
+i64 LinuxCgroupReserveThreadCharge(u32 pid, u32* out_slot)
+{
+    if (out_slot == nullptr)
+    {
+        return kErrInval;
+    }
+    *out_slot = kLinuxCgroupNoThreadCharge;
+    if (pid == 0u)
+    {
+        return 0;
+    }
+    const proc::cgroup::CgroupStatus st = proc::cgroup::CgroupChargePidTask(pid);
+    if (st == proc::cgroup::CgroupStatus::NotFound)
+    {
+        return 0; // unattached process: no cgroup constrains its threads
+    }
+    if (st == proc::cgroup::CgroupStatus::PidsLimitExceeded)
+    {
+        const u32 cg_id = proc::cgroup::CgroupLookupPid(pid);
+        if (cg_id != proc::cgroup::kCgroupInvalidId)
+        {
+            RecordPidsMaxEventChain(cg_id);
+        }
+        return kErrAgain;
+    }
+    if (st != proc::cgroup::CgroupStatus::Ok)
+    {
+        return kErrAgain;
+    }
+    {
+        CgroupLinuxLockGuard guard(g_ext_lock);
+        for (u32 i = 0u; i < kLinuxCgroupMaxThreadCharges; ++i)
+        {
+            if (g_thread_charges[i].state == ThreadChargeState::Free)
+            {
+                g_thread_charges[i].tid = 0u;
+                g_thread_charges[i].pid = pid;
+                g_thread_charges[i].state = ThreadChargeState::Pending;
+                *out_slot = i;
+                return 0;
+            }
+        }
+    }
+    // GAP: fixed ledger (kLinuxCgroupMaxThreadCharges rows) — a cgroup-attached
+    // process cannot start a thread once every row is live; revisit when the
+    // ledger moves onto the Task itself.
+    (void)proc::cgroup::CgroupUnchargePidTask(pid);
+    return kErrAgain;
+}
+
+void LinuxCgroupBindThreadCharge(u32 slot, u64 tid)
+{
+    if (slot >= kLinuxCgroupMaxThreadCharges || tid == 0u)
+    {
+        return;
+    }
+    CgroupLinuxLockGuard guard(g_ext_lock);
+    if (g_thread_charges[slot].state == ThreadChargeState::Pending)
+    {
+        g_thread_charges[slot].tid = tid;
+        g_thread_charges[slot].state = ThreadChargeState::Bound;
+    }
+}
+
+void LinuxCgroupCancelThreadCharge(u32 slot)
+{
+    if (slot >= kLinuxCgroupMaxThreadCharges)
+    {
+        return;
+    }
+    u32 pid = 0u;
+    {
+        CgroupLinuxLockGuard guard(g_ext_lock);
+        if (g_thread_charges[slot].state == ThreadChargeState::Free)
+        {
+            return;
+        }
+        pid = g_thread_charges[slot].pid;
+        g_thread_charges[slot] = ThreadChargeSlot{};
+    }
+    (void)proc::cgroup::CgroupUnchargePidTask(pid);
+}
+
+void LinuxCgroupOnTaskExit(u64 tid)
+{
+    if (tid == 0u)
+    {
+        return;
+    }
+    u32 pid = 0u;
+    {
+        CgroupLinuxLockGuard guard(g_ext_lock);
+        for (u32 i = 0u; i < kLinuxCgroupMaxThreadCharges; ++i)
+        {
+            if (g_thread_charges[i].state == ThreadChargeState::Bound && g_thread_charges[i].tid == tid)
+            {
+                pid = g_thread_charges[i].pid;
+                g_thread_charges[i] = ThreadChargeSlot{};
+                break;
+            }
+        }
+    }
+    if (pid != 0u)
+    {
+        (void)proc::cgroup::CgroupUnchargePidTask(pid);
+    }
+}
+
+u32 LinuxCgroupThreadChargeCount(u32 pid)
+{
+    u32 count = 0u;
+    CgroupLinuxLockGuard guard(g_ext_lock);
+    for (u32 i = 0u; i < kLinuxCgroupMaxThreadCharges; ++i)
+    {
+        if (g_thread_charges[i].state != ThreadChargeState::Free && g_thread_charges[i].pid == pid)
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+
 void LinuxCgroupResetExtendedStateForTest()
 {
     CgroupLinuxLockGuard guard(g_ext_lock);
@@ -1751,8 +1934,16 @@ void LinuxCgroupResetExtendedStateForTest()
     {
         g_ext_states[i] = CgroupExtendedState{};
     }
+    for (u32 i = 0u; i < kLinuxCgroupMaxThreadCharges; ++i)
+    {
+        g_thread_charges[i] = ThreadChargeSlot{};
+    }
 }
 
+// GAP: memory.max / memory.high are not charged by brk/mmap/munmap or AS
+// teardown (no caller outside the tests) — revisit when mm grows a per-AS
+// commit-accounting seam that a pid-keyed charge (CgroupChargePidMemory, so
+// detach/migrate move it) can hang off.
 i64 LinuxCgroupChargeMemoryChecked(u32 cgroup_id, u64 bytes, bool* out_high_pressure)
 {
     bool high_hit = false;
@@ -1866,6 +2057,10 @@ bool LinuxCgroupGetPidsEvents(u32 cgroup_id, LinuxCgroupPidsEvents* out)
     return true;
 }
 
+// GAP: io.max rules are stored and evaluable but no read/write path calls this
+// (the caller would need per-cgroup per-device byte/IOPS windows and a
+// throttle-wait policy, neither of which exists) — revisit with the block
+// layer's request accounting.
 bool LinuxCgroupEvaluateIoThrottle(u32 cgroup_id, u32 dev_major, u32 dev_minor, bool is_write, u64 bytes_in_window,
                                    u64 iops_in_window)
 {

@@ -853,6 +853,7 @@ CgroupStatus CgroupTableAttachPid(CgroupTable* table, u32 cgroup_id, u32 pid)
     table->pids[slot].pid = pid;
     table->pids[slot].cgroup_id = cgroup_id;
     table->pids[slot].memory_bytes = 0u;
+    table->pids[slot].extra_tasks = 0u;
     ++table->stats.active_pids;
     ++table->stats.pid_attaches;
     return CgroupStatus::Ok;
@@ -927,6 +928,8 @@ CgroupStatus CgroupTableDetachPid(CgroupTable* table, u32 pid)
 
     const u32 cgroup_id = table->pids[slot].cgroup_id;
     const u64 pid_mem = table->pids[slot].memory_bytes;
+    // The process itself plus every thread still charged against it.
+    const u32 task_units = 1u + table->pids[slot].extra_tasks;
 
     if (pid_mem > 0u)
     {
@@ -937,10 +940,7 @@ CgroupStatus CgroupTableDetachPid(CgroupTable* table, u32 pid)
     for (u32 step = 0u; step <= kCgroupMaxDepth + 1u; ++step)
     {
         CgroupNode& anc = table->nodes[cur];
-        if (anc.pids_current > 0u)
-        {
-            --anc.pids_current;
-        }
+        anc.pids_current = (anc.pids_current > task_units) ? (anc.pids_current - task_units) : 0u;
         if (cur == kCgroupRootId || anc.parent_id == kCgroupInvalidId)
         {
             break;
@@ -987,6 +987,9 @@ CgroupStatus CgroupTableMigratePid(CgroupTable* table, u32 pid, u32 dst_cgroup_i
     }
 
     const u64 pid_mem = table->pids[slot].memory_bytes;
+    // A process migrates with all of its charged threads (cgroup v2 moves the
+    // whole thread group on a `cgroup.procs` write).
+    const u32 task_units = 1u + table->pids[slot].extra_tasks;
 
     // Atomic pre-check along dst_cgroup_id -> lca (exclusive).
     // LCA and ancestors above it already account for this PID and its memory.
@@ -994,12 +997,12 @@ CgroupStatus CgroupTableMigratePid(CgroupTable* table, u32 pid, u32 dst_cgroup_i
     for (u32 step = 0u; step <= kCgroupMaxDepth + 1u && cur != lca; ++step)
     {
         const CgroupNode& anc = table->nodes[cur];
-        if (anc.pids_current == kMaxU32)
+        if (task_units > (kMaxU32 - anc.pids_current))
         {
             ++table->stats.pids_limit_rejects;
             return CgroupStatus::PidsLimitExceeded;
         }
-        if (anc.pids_max != kCgroupUnlimitedPids && anc.pids_current >= anc.pids_max)
+        if (anc.pids_max != kCgroupUnlimitedPids && (anc.pids_current + task_units) > anc.pids_max)
         {
             ++table->stats.pids_limit_rejects;
             return CgroupStatus::PidsLimitExceeded;
@@ -1029,10 +1032,7 @@ CgroupStatus CgroupTableMigratePid(CgroupTable* table, u32 pid, u32 dst_cgroup_i
     for (u32 step = 0u; step <= kCgroupMaxDepth + 1u && cur != lca; ++step)
     {
         CgroupNode& anc = table->nodes[cur];
-        if (anc.pids_current > 0u)
-        {
-            --anc.pids_current;
-        }
+        anc.pids_current = (anc.pids_current > task_units) ? (anc.pids_current - task_units) : 0u;
         anc.memory_current = (anc.memory_current > pid_mem) ? (anc.memory_current - pid_mem) : 0ULL;
         UpdateMemoryHighPressure(anc);
         if (cur == kCgroupRootId || anc.parent_id == kCgroupInvalidId)
@@ -1048,7 +1048,7 @@ CgroupStatus CgroupTableMigratePid(CgroupTable* table, u32 pid, u32 dst_cgroup_i
     for (u32 step = 0u; step <= kCgroupMaxDepth + 1u && cur != lca; ++step)
     {
         CgroupNode& anc = table->nodes[cur];
-        ++anc.pids_current;
+        anc.pids_current += task_units;
         anc.memory_current += pid_mem;
         if (anc.memory_current > anc.memory_peak)
         {
@@ -1092,6 +1092,89 @@ u32 CgroupTableLookupPid(const CgroupTable* table, u32 pid)
         return kCgroupInvalidId;
     }
     return table->pids[slot].cgroup_id;
+}
+
+CgroupStatus CgroupTableChargePidTask(CgroupTable* table, u32 pid)
+{
+    if (table == nullptr || !table->initialized || pid == 0u)
+    {
+        return CgroupStatus::InvalidArg;
+    }
+    const u32 slot = FindPidSlot(table, pid);
+    if (slot == kCgroupMaxPids)
+    {
+        return CgroupStatus::NotFound;
+    }
+    const u32 cgroup_id = table->pids[slot].cgroup_id;
+    if (!IsValidActiveNode(table, cgroup_id) || table->pids[slot].extra_tasks == kMaxU32)
+    {
+        return CgroupStatus::InvalidArg;
+    }
+
+    // Fail-closed hierarchical pids.max pre-check (same rule as a fork: one
+    // more task must fit under every ancestor's limit).
+    u32 cur = cgroup_id;
+    for (u32 step = 0u; step <= kCgroupMaxDepth + 1u; ++step)
+    {
+        const CgroupNode& anc = table->nodes[cur];
+        if (anc.pids_current == kMaxU32 || (anc.pids_max != kCgroupUnlimitedPids && anc.pids_current >= anc.pids_max))
+        {
+            ++table->stats.pids_limit_rejects;
+            return CgroupStatus::PidsLimitExceeded;
+        }
+        if (cur == kCgroupRootId || anc.parent_id == kCgroupInvalidId)
+        {
+            break;
+        }
+        cur = anc.parent_id;
+    }
+
+    cur = cgroup_id;
+    for (u32 step = 0u; step <= kCgroupMaxDepth + 1u; ++step)
+    {
+        CgroupNode& anc = table->nodes[cur];
+        ++anc.pids_current;
+        if (cur == kCgroupRootId || anc.parent_id == kCgroupInvalidId)
+        {
+            break;
+        }
+        cur = anc.parent_id;
+    }
+    ++table->pids[slot].extra_tasks;
+    return CgroupStatus::Ok;
+}
+
+CgroupStatus CgroupTableUnchargePidTask(CgroupTable* table, u32 pid)
+{
+    if (table == nullptr || !table->initialized || pid == 0u)
+    {
+        return CgroupStatus::InvalidArg;
+    }
+    const u32 slot = FindPidSlot(table, pid);
+    if (slot == kCgroupMaxPids)
+    {
+        return CgroupStatus::NotFound;
+    }
+    if (table->pids[slot].extra_tasks == 0u)
+    {
+        return CgroupStatus::InvalidArg;
+    }
+    u32 cur = table->pids[slot].cgroup_id;
+    for (u32 step = 0u; step <= kCgroupMaxDepth + 1u; ++step)
+    {
+        CgroupNode& anc = table->nodes[cur];
+        if (anc.pids_current > 0u)
+        {
+            --anc.pids_current;
+        }
+        if (cur == kCgroupRootId || anc.parent_id == kCgroupInvalidId)
+        {
+            break;
+        }
+        cur = anc.parent_id;
+    }
+    --table->pids[slot].extra_tasks;
+    return CgroupStatus::Ok;
 }
 
 CgroupStatus CgroupTableChargeMemory(CgroupTable* table, u32 cgroup_id, u64 bytes, bool* out_high_pressure)
@@ -1525,6 +1608,20 @@ u32 CgroupLookupPid(u32 pid)
     return CgroupTableLookupPid(&g_cgroup_table, pid);
 }
 
+CgroupStatus CgroupChargePidTask(u32 pid)
+{
+    CgroupLockGuard guard(g_cgroup_lock);
+    EnsureGlobalInitLocked();
+    return CgroupTableChargePidTask(&g_cgroup_table, pid);
+}
+
+CgroupStatus CgroupUnchargePidTask(u32 pid)
+{
+    CgroupLockGuard guard(g_cgroup_lock);
+    EnsureGlobalInitLocked();
+    return CgroupTableUnchargePidTask(&g_cgroup_table, pid);
+}
+
 CgroupStatus CgroupChargeMemory(u32 cgroup_id, u64 bytes, bool* out_high_pressure)
 {
     CgroupLockGuard guard(g_cgroup_lock);
@@ -1553,6 +1650,11 @@ CgroupStatus CgroupUnchargePidMemory(u32 pid, u64 bytes)
     return CgroupTableUnchargePidMemory(&g_cgroup_table, pid, bytes);
 }
 
+// GAP: cpu.max / cpu.weight are configured and accounted here but the
+// scheduler never charges ticks or skips throttled cgroups in pick-next (no
+// caller outside the self-tests) — revisit with a CFS-style bandwidth design
+// for the per-CPU MLFQ (tick-path lock cost, throttled-task parking, period
+// replenish timer).
 CgroupStatus CgroupChargeCpu(u32 cgroup_id, u64 delta_us, u64 now_us)
 {
     CgroupLockGuard guard(g_cgroup_lock);
@@ -1771,6 +1873,21 @@ void RtCgroupSelfTest()
         return;
     }
 
+    // pids.max counts tasks: a thread of 102 is refused while team is full,
+    // admitted once the limit grows, migrates with its process, and is
+    // released with it on detach.
+    if (CgroupTableChargePidTask(&g_selftest_cg_table, 102u) != CgroupStatus::PidsLimitExceeded ||
+        CgroupTableSetPidsMax(&g_selftest_cg_table, team_id, 3u) != CgroupStatus::Ok ||
+        CgroupTableChargePidTask(&g_selftest_cg_table, 102u) != CgroupStatus::Ok ||
+        CgroupTableMigratePid(&g_selftest_cg_table, 102u, svc_b) != CgroupStatus::Ok ||
+        !CgroupTableGetNodeSnapshot(&g_selftest_cg_table, svc_b, &snap_b) || snap_b.pids_current != 3u ||
+        CgroupTableDetachPid(&g_selftest_cg_table, 102u) != CgroupStatus::Ok ||
+        !CgroupTableGetNodeSnapshot(&g_selftest_cg_table, team_id, &snap_team) || snap_team.pids_current != 1u)
+    {
+        EmitSelftestFail("cg-pids-threads");
+        return;
+    }
+
     // cpu.weight + hierarchical cpu.max throttle & burst replenish.
     if (CgroupTableSetCpuWeight(&g_selftest_cg_table, svc_a, 300u) != CgroupStatus::Ok ||
         CgroupTableSetCpuWeight(&g_selftest_cg_table, svc_b, 100u) != CgroupStatus::Ok ||
@@ -1796,7 +1913,7 @@ void RtCgroupSelfTest()
         return;
     }
 
-    EmitSelftestPass("rt-bitmap+fifo/rr+bw-throttle+cgroup-pids/mem/cpu");
+    EmitSelftestPass("rt-bitmap+fifo/rr+bw-throttle+cgroup-pids/threads/mem/cpu");
 }
 
 } // namespace duetos::proc::cgroup

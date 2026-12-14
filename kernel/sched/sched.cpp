@@ -9563,6 +9563,10 @@ bool SchedSetTaskLinuxRtPolicy(u64 tid, u32 linux_policy, i32 rt_priority)
     {
         if (rt_priority < 1 || rt_priority > 99)
             return false;
+        // GAP: rt_priority is validated and recorded (sched_getparam reads it
+        // back) but every FIFO/RR task shares kSchedBandHigh, so a higher RT
+        // priority does not preempt a lower one — revisit with a per-CPU
+        // 1..99 RT runqueue ahead of the MLFQ bands (rt_policy.h's bitmap).
         band_plus1 = static_cast<u8>(kSchedBandHigh + 1u);
         rt_no_decay = true;
     }

@@ -134,6 +134,40 @@ bool LinuxCgroupCheckForkAllowed(u32 parent_pid);
 /// or capacity failure.
 bool LinuxCgroupAttachChildOnFork(u32 parent_pid, u32 child_pid);
 
+/// Sentinel `LinuxCgroupReserveThreadCharge` stores when the creating process
+/// is not attached to any cgroup (nothing was charged, nothing to bind).
+inline constexpr u32 kLinuxCgroupNoThreadCharge = 0xFFFFFFFFu;
+
+/// Ledger capacity for live CLONE_THREAD tasks charged against `pids.max`.
+inline constexpr u32 kLinuxCgroupMaxThreadCharges = 512u;
+
+/// CLONE_THREAD admission (the thread-side twin of the fork hooks above).
+/// Charges one task against `pids.max` up the ancestor chain of `pid`'s
+/// cgroup and reserves a ledger slot that the new Task's tid is bound to
+/// before it can run. Returns 0 (with `*out_slot` set, or
+/// `kLinuxCgroupNoThreadCharge` for an unattached process) or `-EAGAIN` when a
+/// limit is hit (counted in `pids.events`) or the ledger is full; nothing
+/// stays charged on failure. IRQ-safe spinlocks, zero logging, zero heap.
+i64 LinuxCgroupReserveThreadCharge(u32 pid, u32* out_slot);
+
+/// Bind the reserved `slot` to the new Task's `tid`. Call while the Task is
+/// still private (a `SchedCreateUserPrepared` initializer) so the exit hook
+/// can always find it. No-op for `kLinuxCgroupNoThreadCharge`.
+void LinuxCgroupBindThreadCharge(u32 slot, u64 tid);
+
+/// Roll back a reservation whose Task was never published (creation failed).
+/// Releases the slot and the `pids.max` charge. No-op for
+/// `kLinuxCgroupNoThreadCharge`.
+void LinuxCgroupCancelThreadCharge(u32 slot);
+
+/// Per-task exit hook: if `tid` holds a thread charge, release it. Idempotent
+/// (a second call for the same tid finds nothing).
+void LinuxCgroupOnTaskExit(u64 tid);
+
+/// Number of live thread-charge ledger slots (bound or pending) for `pid`.
+/// Intended for tests and diagnostics.
+u32 LinuxCgroupThreadChargeCount(u32 pid);
+
 /// Dequeue an exiting Linux task from the live RT scheduler policy table
 /// (`syscall_sched.cpp`) and clear any non-RT policy record (`SCHED_BATCH` /
 /// `SCHED_IDLE`). Safe to call from `SchedExitTerminal` (IRQ-safe spinlock,
@@ -159,6 +193,9 @@ void CgroupLinuxSelfTest();
 // ===========================================================================
 
 inline constexpr u32 kLinuxCgroupIoMaxRules = 4u;
+/// Control files the Linux bridge adds on top of `proc::cgroup`'s table
+/// (`memory.events`, `pids.events`, `io.max`); every cgroup directory lists them.
+inline constexpr u32 kLinuxCgroupExtControlFileCount = 3u;
 inline constexpr u64 kLinuxCgroupIoUnlimited = 0xFFFFFFFFFFFFFFFFULL;
 
 struct LinuxCgroupMemoryEvents

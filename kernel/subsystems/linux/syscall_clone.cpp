@@ -141,6 +141,15 @@ struct LinuxCloneDesc
     u64 child_settid_va;    // non-zero iff CLONE_CHILD_SETTID (thread clone)
 };
 
+// SchedCreateUserPrepared initializer for CLONE_THREAD: runs while the new
+// Task is still private (before it can run or exit), so the cgroup ledger row
+// always carries the tid the exit hook will look up. `context` is the
+// caller's `u32` ledger slot.
+void BindCloneThreadCgroupCharge(sched::Task* task, void* context)
+{
+    LinuxCgroupBindThreadCharge(*static_cast<const u32*>(context), sched::TaskId(task));
+}
+
 [[noreturn]] void LinuxCloneEntry(void* arg)
 {
     // Mirror Ring3ThreadEntry's preamble: pin the new task's
@@ -557,15 +566,28 @@ i64 DoClone(u64 flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 tls)
         desc->child_settid_va = ctid_user;
     }
 
+    // cgroup v2 pids.max counts tasks, not processes: a thread is admitted
+    // exactly like a fork child. Reserve before the Task exists, bind the tid
+    // while it is still private (so its exit always releases the charge), and
+    // roll back if creation fails.
+    u32 cgroup_thread_slot = kLinuxCgroupNoThreadCharge;
+    if (LinuxCgroupReserveThreadCharge(static_cast<u32>(proc->pid), &cgroup_thread_slot) != 0)
+    {
+        mm::KFree(desc);
+        return kEAGAIN;
+    }
+
     // Retain the process — the new Task shares the AS + caps +
     // handles. The scheduler's reaper drops the refcount when
     // the task hits Dead.
     core::ProcessRetain(proc);
 
     static char s_name[16] = {'l', 'x', '-', 'c', 'l', 'o', 'n', 'e', 0, 0, 0, 0, 0, 0, 0, 0};
-    const sched::TaskCreateResult result = sched::SchedCreateUser(&LinuxCloneEntry, desc, s_name, proc);
+    const sched::TaskCreateResult result = sched::SchedCreateUserPrepared(
+        &LinuxCloneEntry, desc, s_name, proc, &BindCloneThreadCgroupCharge, &cgroup_thread_slot);
     if (!result.created)
     {
+        LinuxCgroupCancelThreadCharge(cgroup_thread_slot);
         mm::KFree(desc);
         // ProcessRetain consumed by SchedCreateUser's denial
         // branch (ProcessRelease there) on failure. Return -EAGAIN

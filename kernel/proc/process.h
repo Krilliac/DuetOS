@@ -1586,6 +1586,10 @@ struct Process
         u64 mask; // blocked-signals bitmask during handler
     };
     LinuxSigAction linux_sigactions[kLinuxSignalCount];
+    // GAP: Linux blocks signals per thread; this mask (and
+    // linux_sigsuspend_saved_mask) is shared by every thread of the process
+    // and a clone child does not get its own copy — revisit with per-thread
+    // signal state plus process-directed target-thread selection.
     u64 linux_signal_mask; // per-process blocked-signal bitmask (rt_sigprocmask)
 
     // Per-process rlimit soft caps. Only the ones the kernel can

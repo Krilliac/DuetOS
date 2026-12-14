@@ -114,6 +114,10 @@ struct CgroupPidEntry
     u32 pid;
     u32 cgroup_id;
     u64 memory_bytes;
+    // Additional same-process tasks (Linux CLONE_THREAD siblings) charged
+    // against `pids.max` on top of the process itself. `pids.current` counts
+    // tasks, so detach and migration move `1 + extra_tasks` units.
+    u32 extra_tasks;
 };
 
 struct CgroupStats
@@ -197,6 +201,14 @@ CgroupStatus CgroupTableForkPid(CgroupTable* table, u32 parent_pid, u32 child_pi
 CgroupStatus CgroupTableDetachPid(CgroupTable* table, u32 pid);
 CgroupStatus CgroupTableMigratePid(CgroupTable* table, u32 pid, u32 dst_cgroup_id);
 u32 CgroupTableLookupPid(const CgroupTable* table, u32 pid);
+/// Charge one extra task (a thread of an attached process) against `pids.max`
+/// up the ancestor chain of `pid`'s cgroup. `NotFound` when `pid` is not
+/// attached (unconstrained); `PidsLimitExceeded` with zero mutation when any
+/// ancestor is at its limit.
+CgroupStatus CgroupTableChargePidTask(CgroupTable* table, u32 pid);
+/// Release one task charged by `CgroupTableChargePidTask`. `NotFound` when
+/// `pid` is unattached; `InvalidArg` when it holds no extra task charge.
+CgroupStatus CgroupTableUnchargePidTask(CgroupTable* table, u32 pid);
 
 CgroupStatus CgroupTableChargeMemory(CgroupTable* table, u32 cgroup_id, u64 bytes, bool* out_high_pressure = nullptr);
 CgroupStatus CgroupTableUnchargeMemory(CgroupTable* table, u32 cgroup_id, u64 bytes);
@@ -232,6 +244,8 @@ CgroupStatus CgroupForkPid(u32 parent_pid, u32 child_pid);
 CgroupStatus CgroupDetachPid(u32 pid);
 CgroupStatus CgroupMigratePid(u32 pid, u32 dst_cgroup_id);
 u32 CgroupLookupPid(u32 pid);
+CgroupStatus CgroupChargePidTask(u32 pid);
+CgroupStatus CgroupUnchargePidTask(u32 pid);
 
 CgroupStatus CgroupChargeMemory(u32 cgroup_id, u64 bytes, bool* out_high_pressure = nullptr);
 CgroupStatus CgroupUnchargeMemory(u32 cgroup_id, u64 bytes);
