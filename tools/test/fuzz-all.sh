@@ -10,7 +10,8 @@
 # parser in parallel and tells you, with one exit code, whether any
 # of them fell over. That is this script. It doubles as a CI gate:
 # non-zero exit iff any harness produced a crash / timeout / OOM /
-# leak artifact, so it can sit in a workflow unmodified.
+# leak artifact or exited non-zero, so it can sit in a workflow
+# unmodified.
 #
 # Seeded corpora: harnesses with a seeds/gen_<name>_seeds.py get
 # their corpus pre-seeded (so the fuzzer starts past the format
@@ -99,6 +100,10 @@ run_one() {
         -timeout=20 \
         -artifact_prefix="art/${name}/" \
         "../${corpus}" >"/tmp/fuzz-all-${name}.log" 2>&1 )
+    # Keep the exit status: a harness that dies without writing an
+    # artifact (UBSan abort under -fno-sanitize-recover, a startup
+    # failure, a signal libFuzzer could not catch) must still fail.
+    echo "$?" >"/tmp/fuzz-all-${name}.rc"
 }
 
 # Throttle to FUZZ_JOBS concurrent harnesses.
@@ -124,6 +129,10 @@ for h in "${HARNESSES[@]}"; do
         printf '%-14s %-8s %s\n' "${name}" "FAIL" "artifact: ${art}"
         fail=1
         failed+=("${name}")
+    elif rc=$(cat "/tmp/fuzz-all-${name}.rc" 2>/dev/null) && [ "${rc}" != "0" ]; then
+        printf '%-14s %-8s %s\n' "${name}" "FAIL" "exit ${rc}, no artifact"
+        fail=1
+        failed+=("${name}")
     else
         stats=$(grep -hoE 'cov: [0-9]+ ft: [0-9]+' "/tmp/fuzz-all-${name}.log" 2>/dev/null | tail -1)
         printf '%-14s %-8s %s\n' "${name}" "ok" "${stats:-ran}"
@@ -143,6 +152,7 @@ if [ "${fail}" -ne 0 ]; then
             echo "(no log)" >&2
             continue
         fi
+        mkdir -p "build/art/${name}"
         cp -f "${log}" "build/art/${name}/fuzz.log" 2>/dev/null
         first=$(grep -nE '^==[0-9]+==(ERROR|WARNING)|runtime error:|ERROR: libFuzzer|deadly signal' "${log}" |
             head -1 | cut -d: -f1)
@@ -153,7 +163,7 @@ if [ "${fail}" -ne 0 ]; then
         fi
         echo >&2
     done
-    echo "fuzz-all: FAIL — at least one harness produced a crash artifact." >&2
+    echo "fuzz-all: FAIL — at least one harness produced a crash artifact or exited non-zero." >&2
     echo "Replay: tests/fuzz/build/fuzz_<name> tests/fuzz/build/art/<name>/<artifact>" >&2
     exit 1
 fi
