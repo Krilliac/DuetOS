@@ -53,6 +53,8 @@ bool g_fd_nonblock = false; // SnapshotAcquiredNonblocking result
 bool g_pipe_full = false;   // the fake ring has no free space
 bool g_competitor = false;  // a competing writer fills the ring on the next probe
 u32 g_blocking_parks = 0;   // blocking PipeWrite* calls that hit a full ring
+// w3s-b4 (triage B-S8): socket fd writes need kCapNet.
+u32 g_socket_writes = 0; // SocketFdWrite calls that reached the socket layer
 } // namespace
 
 namespace duetos::arch
@@ -204,6 +206,7 @@ i64 EventfdWrite(u32, u64, u64 len)
 }
 i64 SocketFdWrite(u32, u64, u64 len, bool)
 {
+    ++g_socket_writes;
     return static_cast<i64>(len);
 }
 
@@ -251,6 +254,7 @@ i64 SendfileReadRegular(core::Process*, u64 fd, u8* kernel_dst, u64 len, bool, u
 #include "lts_tty_gate.inc"
 namespace
 {
+#include "lts_socket_fd_gate.inc"
 #include "lts_tty_write.inc"
 #include "lts_sendfile_is_tty.inc"
 #include "lts_sendfile_chunk.inc"
@@ -287,6 +291,7 @@ void Reset(core::CapSet caps)
     g_pipe_full = false;
     g_competitor = false;
     g_blocking_parks = 0;
+    g_socket_writes = 0;
 }
 
 core::CapSet SerialOnly()
@@ -487,6 +492,28 @@ void TestNonblockingPipeWriteNeverParks()
     EXPECT_EQ(g_blocking_parks, 0u);
 }
 
+// B-S8: a socket fd carries no authority of its own. write() (and writev /
+// io_uring WRITE, which funnel through DoWrite) on one needs kCapNet, like
+// every native SYS_SOCKET_OP and every Linux socket-family syscall.
+void TestSocketFdWriteNeedsNetCap()
+{
+    const char msg[] = "abc";
+    Reset(SerialOnly());
+    g_fd_state[3] = 6;
+    EXPECT_EQ(DoWrite(3, Addr(msg), 3), kEACCES);
+    EXPECT_EQ(g_socket_writes, 0u);
+    EXPECT_EQ(g_denials, 1ull);
+    EXPECT_TRUE(g_last_denied == core::kCapNet);
+
+    core::CapSet net = core::CapSetEmpty();
+    core::CapSetAdd(net, core::kCapNet);
+    Reset(net);
+    g_fd_state[3] = 6;
+    EXPECT_EQ(DoWrite(3, Addr(msg), 3), 3);
+    EXPECT_EQ(g_socket_writes, 1u);
+    EXPECT_EQ(g_denials, 0ull);
+}
+
 void TestNullProcessDenied()
 {
     Reset(core::CapSetTrusted());
@@ -506,5 +533,6 @@ int main()
     TestDevTtyVirtualFileGated();
     TestNullProcessDenied();
     TestNonblockingPipeWriteNeverParks();
+    TestSocketFdWriteNeedsNetCap();
     return duetos_host_test::finish_main("linux_tty_serial_cap_deep");
 }

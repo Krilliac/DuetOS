@@ -786,8 +786,12 @@ i64 LinuxResolveReadlink(core::Process* p, const char* path, char* out, u64 cap)
     if (p == nullptr || path == nullptr || out == nullptr || cap == 0)
         return kEINVAL;
 
+    // A published Process's CWD is read only through the coherent snapshot
+    // API (process.h): a raw read could see a sibling thread's chdir torn.
     char canon[256];
-    const char* cwd = (p->linux_cwd[0] == '/') ? p->linux_cwd : "/";
+    core::LinuxCwdSnapshot cwd_snapshot{};
+    const bool have_cwd = core::ProcessSnapshotLinuxCwd(p, &cwd_snapshot) && cwd_snapshot.path[0] == '/';
+    const char* cwd = have_cwd ? cwd_snapshot.path : "/";
     if (!fs::VfsCanonicalizePath(cwd, path, canon, sizeof(canon)))
         return kENAMETOOLONG;
 
@@ -880,6 +884,12 @@ i64 LinuxResolveReadlink(core::Process* p, const char* path, char* out, u64 cap)
         }
         return static_cast<i64>(sb.Finish());
     }
+
+    // Real filesystem paths require kCapFsRead, the same gate as open/stat and
+    // the native SYS_FILE_READLINK (cap_table.def). The virtual /proc and /dev
+    // links above describe the caller itself and stay ungated, as in DoOpenat.
+    if (!RequireFsRead(p))
+        return kEACCES;
 
     // 5. Mounted or custom-rooted RamVol and DuetFS symlinks.
     fs::VfsBackendTarget mapped{};
@@ -1432,20 +1442,15 @@ i64 LinuxStatCanonicalPath(core::Process* p, const char* canon, bool follow_fina
 //                 fstat / lstat / newfstatat / access
 // =====================================================================
 
-i64 DoOpenat(i64 dirfd, u64 user_path, u64 flags, u64 mode)
+namespace
 {
-    (void)mode;
-    dirfd = static_cast<i64>(static_cast<i32>(dirfd));
-    core::Process* p = core::CurrentProcess();
-    if (p == nullptr)
-        return kEIO;
 
-    const bool follow_final = (flags & kO_NOFOLLOW) == 0;
-    char canon[256];
-    const i64 path_rc = CopyAndCanonicalizeLinuxPathAt(p, dirfd, user_path, canon, follow_final);
-    if (path_rc < 0)
-        return path_rc;
-
+// Open an already-resolved canonical path (the body shared by openat and
+// openat2). `canon` is a kernel buffer: openat2 validates its RESOLVE_*
+// policy on exactly the string opened here, so there is no second fetch of
+// the user path between the check and the open.
+i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follow_final)
+{
     // 1. Virtual /dev/* devices.
     const u8 dev_kind = MatchVirtualDev(canon);
     if (dev_kind != 0)
@@ -1817,6 +1822,24 @@ i64 DoOpenat(i64 dirfd, u64 user_path, u64 flags, u64 mode)
     return OpenOnFat32Volume(p, 0, StripFatPrefix(canon), canon, flags);
 }
 
+} // namespace
+
+i64 DoOpenat(i64 dirfd, u64 user_path, u64 flags, u64 mode)
+{
+    (void)mode;
+    dirfd = static_cast<i64>(static_cast<i32>(dirfd));
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return kEIO;
+
+    const bool follow_final = (flags & kO_NOFOLLOW) == 0;
+    char canon[256];
+    const i64 path_rc = CopyAndCanonicalizeLinuxPathAt(p, dirfd, user_path, canon, follow_final);
+    if (path_rc < 0)
+        return path_rc;
+    return OpenCanonicalPath(p, canon, flags, follow_final);
+}
+
 i64 DoOpen(u64 user_path, u64 flags, u64 mode)
 {
     return DoOpenat(kAtFdCwd, user_path, flags, mode);
@@ -1951,21 +1974,314 @@ i64 DoCreat(u64 user_path, u64 mode)
     return DoOpenat(kAtFdCwd, user_path, kO_CREAT | kO_WRONLY | kO_TRUNC, mode);
 }
 
+namespace
+{
+
+// openat2(2) ABI: struct open_how and RESOLVE_* (include/uapi/linux/openat2.h).
+constexpr u64 kOpenHowSizeVer0 = 24;  // OPEN_HOW_SIZE_VER0: {flags, mode, resolve}
+constexpr u64 kOpenHowSizeMax = 4096; // larger than PAGE_SIZE -> E2BIG
+constexpr u64 kResolveNoXdev = 0x01;
+constexpr u64 kResolveNoMagiclinks = 0x02;
+constexpr u64 kResolveNoSymlinks = 0x04;
+constexpr u64 kResolveBeneath = 0x08;
+constexpr u64 kResolveInRoot = 0x10;
+constexpr u64 kResolveCached = 0x20;
+constexpr u64 kResolveValid = 0x3F;
+// VALID_OPEN_FLAGS on x86_64 (O_ACCMODE plus bits 6..22, O_CREAT through
+// __O_TMPFILE). openat2 refuses anything else; open/openat silently ignore it.
+constexpr u64 kValidOpenFlags = 0x7FFFC3;
+constexpr u64 kO_TMPFILE_BIT = 0x400000; // __O_TMPFILE
+constexpr u64 kSIallugo = 07777;
+constexpr i64 kE2BIG = -7;
+constexpr i64 kEXDEV = -18;
+constexpr u32 kOpenat2MaxSymlinkHops = 8; // the VFS resolver's own hop bound
+
+// The directory a relative openat2 path starts from: the dirfd's recorded
+// canonical path, or the CWD for AT_FDCWD. Mirrors the base selection in
+// CopyAndCanonicalizeLinuxPathAt (syscall_pathutil.cpp), which only takes a
+// user pointer; openat2 must resolve the one kernel copy it validated.
+i64 Openat2BaseDir(core::Process* p, i64 dirfd, char (&out)[256])
+{
+    char raw[256] = {'/', '\0'};
+    if (dirfd == kAtFdCwd)
+    {
+        core::LinuxCwdSnapshot cwd{};
+        if (core::ProcessSnapshotLinuxCwd(p, &cwd) && cwd.length > 0 && cwd.length < sizeof(raw))
+        {
+            for (u64 i = 0; i <= cwd.length; ++i)
+                raw[i] = cwd.path[i];
+        }
+    }
+    else
+    {
+        if (dirfd < 0 || dirfd >= 16)
+            return kEBADF;
+        const u64 masked_fd = util::MaskedIndex(static_cast<u64>(dirfd), 16);
+        core::LinuxFdAcquired acquired{};
+        if (!core::LinuxFdAcquire(p, static_cast<u32>(masked_fd), 0, &acquired))
+            return kEBADF;
+        const core::Process::LinuxFd& snap = acquired.snapshot;
+        const bool is_virtual_dir =
+            snap.state == 2 &&
+            ((snap.vfs_backing == core::Process::kLinuxFdBackingDevPts && snap.vfs_subkind == kDevPtsSubkindDir) ||
+             LinuxCgroupIsDirFd(snap));
+        if (snap.state != 11 && !is_virtual_dir)
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kENOTDIR;
+        }
+        u64 len = 0;
+        while (len + 1 < sizeof(raw) && len < sizeof(snap.path) && snap.path[len] != '\0')
+        {
+            raw[len] = snap.path[len];
+            ++len;
+        }
+        raw[len] = '\0';
+        core::LinuxFdAcquiredRelease(&acquired);
+        if (len == 0)
+        {
+            raw[0] = '/';
+            raw[1] = '\0';
+        }
+    }
+    return fs::VfsCanonicalizePath("/", raw, out, sizeof(out)) ? 0 : kENAMETOOLONG;
+}
+
+// A link the Linux ABI synthesises without touching a filesystem:
+// /proc/self, /proc/<pid>/exe, /dev/std{in,out,err}, /proc/self/fd/<N>.
+bool Openat2IsVirtualLink(const core::Process* p, const char* path)
+{
+    if (StrEq(path, "/proc/self") || StrEq(path, "/dev/stdin") || StrEq(path, "/dev/stdout") ||
+        StrEq(path, "/dev/stderr"))
+        return true;
+    const char* tail = MatchProcSelfTail(p, path);
+    return (tail != nullptr && StrEq(tail, "exe")) || MatchProcFdIndex(p, path, nullptr);
+}
+
+// Magic links: the per-process fd and exe links (procfs magic links in Linux).
+bool Openat2IsMagicLink(const core::Process* p, const char* path)
+{
+    const char* tail = MatchProcSelfTail(p, path);
+    return (tail != nullptr && StrEq(tail, "exe")) || MatchProcFdIndex(p, path, nullptr);
+}
+
+// Pop the last component of `path`, never above `root`.
+void Openat2PopComponent(char* path, const char* root)
+{
+    if (StrEq(path, root) || StrEq(path, "/"))
+        return;
+    u64 len = StrLen(path);
+    while (len > 1 && path[len - 1] != '/')
+        --len;
+    path[(len > 1) ? len - 1 : 1] = '\0';
+    if (StrLen(path) < StrLen(root))
+        CopyCStringBounded(path, 256, root);
+}
+
+// Component-by-component openat2 walk for the scoped RESOLVE_* flags. `cur`
+// is always a resolved directory path, so ".." is physical (it pops the
+// directory a symlink led to, not the link's lexical parent):
+//   BENEATH     an absolute path or symlink, or ".." at the base -> EXDEV
+//   IN_ROOT     "/" (path or symlink target) is the base; ".." clamps there
+//   NO_SYMLINKS any symlink -> ELOOP
+//   magic links (fd / exe) -> ELOOP under NO_MAGICLINKS, NO_SYMLINKS,
+//               BENEATH and IN_ROOT (the Linux behaviour for all four)
+// Filesystem symlinks are probed through LinuxResolveReadlink, the same
+// RamVol / DuetFS set the VFS resolver expands. A caller without kCapFsRead
+// cannot read them; those components stay unexpanded (no denial is counted)
+// and OpenCanonicalPath refuses the real path anyway.
+i64 Openat2Walk(core::Process* p, const char* base, const char* raw, u64 resolve, bool follow_final, char (&out)[256])
+{
+    const bool beneath = (resolve & kResolveBeneath) != 0;
+    const bool in_root = (resolve & kResolveInRoot) != 0;
+    const bool no_symlinks = (resolve & kResolveNoSymlinks) != 0;
+    const bool no_magic = no_symlinks || beneath || in_root || (resolve & kResolveNoMagiclinks) != 0;
+    const bool can_read_fs_links = core::ProcessHasCap(p, core::kCapFsRead);
+    const char* root = in_root ? base : "/";
+
+    char cur[256];
+    char rest[512];
+    CopyCStringBounded(rest, sizeof(rest), raw);
+    if (rest[0] == '/')
+    {
+        if (beneath)
+            return kEXDEV;
+        CopyCStringBounded(cur, sizeof(cur), root);
+    }
+    else
+    {
+        CopyCStringBounded(cur, sizeof(cur), base);
+    }
+
+    u32 hops = 0;
+    u64 pos = 0;
+    while (true)
+    {
+        while (rest[pos] == '/')
+            ++pos;
+        if (rest[pos] == '\0')
+            break;
+        const u64 comp = pos;
+        while (rest[pos] != '\0' && rest[pos] != '/')
+            ++pos;
+        const u64 comp_len = pos - comp;
+        u64 after = pos;
+        while (rest[after] == '/')
+            ++after;
+        const bool last = rest[after] == '\0';
+
+        if (comp_len == 1 && rest[comp] == '.')
+            continue;
+        if (comp_len == 2 && rest[comp] == '.' && rest[comp + 1] == '.')
+        {
+            if (beneath && StrEq(cur, base))
+                return kEXDEV;
+            Openat2PopComponent(cur, root);
+            continue;
+        }
+
+        char cand[256];
+        const u64 cur_len = StrLen(cur);
+        const u64 sep = (cur_len == 1) ? 0 : 1; // cur "/" needs no extra '/'
+        if (cur_len + sep + comp_len + 1 > sizeof(cand))
+            return kENAMETOOLONG;
+        for (u64 i = 0; i < cur_len; ++i)
+            cand[i] = cur[i];
+        if (sep != 0)
+            cand[cur_len] = '/';
+        for (u64 i = 0; i < comp_len; ++i)
+            cand[cur_len + sep + i] = rest[comp + i];
+        cand[cur_len + sep + comp_len] = '\0';
+
+        if (last && !follow_final)
+        {
+            CopyCStringBounded(cur, sizeof(cur), cand);
+            continue;
+        }
+        if (no_magic && Openat2IsMagicLink(p, cand))
+            return kELOOP;
+        if (!can_read_fs_links && !Openat2IsVirtualLink(p, cand))
+        {
+            CopyCStringBounded(cur, sizeof(cur), cand);
+            continue;
+        }
+        char target[256];
+        const i64 n = LinuxResolveReadlink(p, cand, target, sizeof(target));
+        if (n == kEINVAL || n == kENOENT)
+        {
+            CopyCStringBounded(cur, sizeof(cur), cand); // not a symlink, or not there (yet)
+            continue;
+        }
+        if (n < 0)
+            return n;
+        if (no_symlinks || ++hops > kOpenat2MaxSymlinkHops)
+            return kELOOP;
+        if (target[0] == '/')
+        {
+            if (beneath)
+                return kEXDEV;
+            CopyCStringBounded(cur, sizeof(cur), root);
+        }
+        // Splice: rest = target + "/" + the components after this one. `cur`
+        // stays the link's directory, so a relative target resolves there.
+        char spliced[512];
+        const u64 target_len = StrLen(target);
+        const u64 tail_len = StrLen(rest + pos);
+        if (target_len + 1 + tail_len + 1 > sizeof(spliced))
+            return kENAMETOOLONG;
+        for (u64 i = 0; i < target_len; ++i)
+            spliced[i] = target[i];
+        spliced[target_len] = '/';
+        for (u64 i = 0; i <= tail_len; ++i)
+            spliced[target_len + 1 + i] = rest[pos + i];
+        CopyCStringBounded(rest, sizeof(rest), spliced);
+        pos = 0;
+    }
+    CopyCStringBounded(out, sizeof(out), cur);
+    return 0;
+}
+
+} // namespace
+
+// Linux: openat2(dirfd, path, how, size). Unlike open/openat, every field of
+// struct open_how is validated (unknown flags, a mode without O_CREAT /
+// O_TMPFILE, unknown resolve bits, nonzero bytes past the known struct).
 i64 DoOpenat2(i64 dirfd, u64 user_path, u64 user_how, u64 how_size)
 {
     dirfd = static_cast<i64>(static_cast<i32>(dirfd));
-    if (how_size < 24)
+    if (how_size < kOpenHowSizeVer0)
         return kEINVAL;
+    if (how_size > kOpenHowSizeMax)
+        return kE2BIG;
     struct OpenHow
     {
         u64 flags;
         u64 mode;
         u64 resolve;
     } how = {};
-    const u64 to_copy = how_size < sizeof(how) ? how_size : sizeof(how);
-    if (!mm::CopyFromUser(&how, reinterpret_cast<const void*>(user_how), to_copy))
+    if (!mm::CopyFromUser(&how, reinterpret_cast<const void*>(user_how), sizeof(how)))
         return kEFAULT;
-    return DoOpenat(dirfd, user_path, how.flags, how.mode);
+    // A newer userspace struct is accepted only if every byte this kernel
+    // does not know is zero (copy_struct_from_user): E2BIG otherwise.
+    for (u64 off = sizeof(how); off < how_size;)
+    {
+        u8 chunk[64];
+        const u64 n = (how_size - off < sizeof(chunk)) ? (how_size - off) : sizeof(chunk);
+        if (!mm::CopyFromUser(chunk, reinterpret_cast<const void*>(user_how + off), n))
+            return kEFAULT;
+        for (u64 i = 0; i < n; ++i)
+        {
+            if (chunk[i] != 0)
+                return kE2BIG;
+        }
+        off += n;
+    }
+
+    if ((how.flags & ~kValidOpenFlags) != 0)
+        return kEINVAL;
+    if ((how.resolve & ~kResolveValid) != 0)
+        return kEINVAL;
+    if ((how.resolve & kResolveBeneath) != 0 && (how.resolve & kResolveInRoot) != 0)
+        return kEINVAL;
+    const bool will_create = (how.flags & (kO_CREAT | kO_TMPFILE_BIT)) != 0;
+    if (will_create ? (how.mode & ~kSIallugo) != 0 : how.mode != 0)
+        return kEINVAL;
+    // GAP: RESOLVE_NO_XDEV (refuse mount crossings) is not implemented and is
+    // refused with EINVAL, the answer of a kernel that predates the flag —
+    // revisit when the VFS exposes a mount identity per path component.
+    if ((how.resolve & kResolveNoXdev) != 0)
+        return kEINVAL;
+    // RESOLVE_CACHED promises no blocking I/O during lookup; the walk may read
+    // a disk, so this is always the documented "not cached, retry without
+    // RESOLVE_CACHED" answer.
+    if ((how.resolve & kResolveCached) != 0)
+        return kEAGAIN;
+
+    if (how.resolve == 0)
+        return DoOpenat(dirfd, user_path, how.flags, how.mode);
+
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return kEIO;
+    char raw[256];
+    const auto copy = mm::CopyUserCString(raw, sizeof(raw), reinterpret_cast<const void*>(user_path));
+    if (copy.status == mm::UserStringCopyStatus::Fault || copy.status == mm::UserStringCopyStatus::BadArgument)
+        return kEFAULT;
+    if (copy.status == mm::UserStringCopyStatus::NoTerminator)
+        return kENAMETOOLONG;
+    if (raw[0] == '\0')
+        return kENOENT;
+
+    char base[256];
+    const i64 base_rc = Openat2BaseDir(p, dirfd, base);
+    if (base_rc < 0)
+        return base_rc;
+    const bool follow_final = (how.flags & kO_NOFOLLOW) == 0;
+    char canon[256];
+    const i64 walk_rc = Openat2Walk(p, base, raw, how.resolve, follow_final, canon);
+    if (walk_rc < 0)
+        return walk_rc;
+    return OpenCanonicalPath(p, canon, how.flags, follow_final);
 }
 
 } // namespace duetos::subsystems::linux::internal

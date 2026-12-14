@@ -132,6 +132,21 @@ syscalls stay **dynamic** rows in `abi/native_syscalls.json` (no
   `-EACCES` and is counted. A redirected fd 1/2 (pipe, file) follows its
   real target and is not gated. See
   [Linux ABI](../subsystems/Linux-ABI.md).
+- **Linux socket fd data -> `kCapNet`.** The dispatcher gates every
+  socket-family syscall number on `kCapNet`; `read` / `write` on a socket
+  fd (and `readv` / `writev` / io_uring `READ` / `WRITE`, which run
+  through the same `DoRead` / `DoWrite` arms) check it too
+  (`LinuxSocketFdIoAllowed`, `syscall_io.cpp`), matching native
+  `SYS_SOCKET_OP`, whose send and recv ops are gated. A socket fd carries
+  no authority of its own: one created while the cap was held (a lease
+  that has since expired) or received over `SCM_RIGHTS` moves no data
+  without the live cap. A denial returns `-EACCES` and is counted.
+- **Linux readlink / chdir -> `kCapFsRead`.** `readlink` / `readlinkat`
+  of a real filesystem symlink needs `kCapFsRead`, as `open`, `stat` and
+  native `SYS_FILE_READLINK` do; the process's own virtual links
+  (`/proc/self`, `/proc/self/exe`, `/proc/self/fd/N`, `/dev/std*`) stay
+  readable. `chdir` stats its target through the same gate, so it is not
+  an existence oracle `stat` would refuse; `chdir("/")` needs no cap.
 
 ### A cap with no syscall: `kCapPowerTune`
 

@@ -745,6 +745,29 @@ bool LinuxTtySerialWriteAllowed(const core::Process* p)
 namespace
 {
 
+// Socket fd data path gate (read / write and everything that funnels through
+// them: readv / writev / io_uring READ / WRITE). The native ABI checks kCapNet
+// on every SYS_SOCKET_OP, send and recv included, and the Linux dispatcher
+// checks it on every socket-family syscall number. Without this check a
+// socket fd obtained while the cap was held (or passed in over SCM_RIGHTS)
+// kept moving data after the cap was gone. Thread affinity: the calling
+// task's own syscall path; reads the caller's live cap snapshot, no lock.
+bool LinuxSocketFdIoAllowed(const core::Process* p)
+{
+    if (p != nullptr && core::ProcessHasCap(p, core::kCapNet))
+        return true;
+    const u64 denial_index = core::RecordSandboxDenial(core::kCapNet);
+    if (p != nullptr && core::ShouldLogDenial(denial_index))
+    {
+        arch::SerialWrite("[linux] denied socket-fd-io pid=");
+        arch::SerialWriteHex(p->pid);
+        arch::SerialWrite(" cap=Net denial_idx=");
+        arch::SerialWriteHex(denial_index);
+        arch::SerialWrite("\n");
+    }
+    return false;
+}
+
 // Reserved-tty (state 1) stdout/stderr write: copy up to kLinuxIoMax
 // bytes from the user buffer and emit them on COM1, behind the serial
 // console cap gate. The caller has already rejected fd 0.
@@ -844,9 +867,14 @@ i64 DoWrite(u64 fd, u64 user_buf, u64 len)
             LinuxPollEventWake();
         return result;
     }
-    // Socket → dispatch to socket layer.
+    // Socket → dispatch to socket layer, behind the kCapNet gate.
     if (state == 6)
     {
+        if (!LinuxSocketFdIoAllowed(p))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEACCES;
+        }
         bool nonblocking = false;
         if (!SnapshotAcquiredNonblocking(acquired, &nonblocking))
         {
@@ -943,9 +971,14 @@ i64 DoRead(u64 fd, u64 user_buf, u64 len)
             LinuxPollEventWake();
         return result;
     }
-    // Socket → dispatch to socket layer.
+    // Socket → dispatch to socket layer, behind the kCapNet gate.
     if (state == 6)
     {
+        if (!LinuxSocketFdIoAllowed(p))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEACCES;
+        }
         bool nonblocking = false;
         if (!SnapshotAcquiredNonblocking(acquired, &nonblocking))
         {

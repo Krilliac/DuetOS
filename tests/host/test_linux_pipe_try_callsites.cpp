@@ -60,6 +60,10 @@ bool g_competitor = false;    // a competitor acts right after each readiness pr
 u32 g_blocking_parks = 0;     // blocking transfers that would have parked
 u32 g_try_calls = 0;          // PipeTry* transfers issued
 u32 g_probe_calls = 0;        // PipeReadReady / PipeWriteReady probes
+// w3s-b4 (triage B-S8): socket fd reads need kCapNet.
+bool g_has_net = false; // the fake caller holds kCapNet
+u32 g_socket_reads = 0; // SocketFdRead calls that reached the socket layer
+u64 g_net_denials = 0;  // RecordSandboxDenial(kCapNet) calls
 
 FakePipe* PipeAt(u32 idx)
 {
@@ -67,11 +71,31 @@ FakePipe* PipeAt(u32 idx)
 }
 } // namespace
 
+namespace duetos::arch
+{
+void SerialWrite(const char*) {}
+void SerialWriteHex(u64) {}
+} // namespace duetos::arch
+
 namespace duetos::core
 {
 Process* CurrentProcess()
 {
     return &g_proc;
+}
+bool ProcessHasCap(const Process* process, Cap cap)
+{
+    return process != nullptr && cap == kCapNet && g_has_net;
+}
+u64 RecordSandboxDenial(Cap cap)
+{
+    if (cap == kCapNet)
+        ++g_net_denials;
+    return g_net_denials;
+}
+bool ShouldLogDenial(u64)
+{
+    return false;
 }
 void LogAWithValue(LogLevel, LogArea, const char*, const char*, u64, const char*, u32) {}
 bool LinuxFdAcquire(Process* p, u32 fd, u8 expected_state, LinuxFdAcquired* acquired)
@@ -253,9 +277,10 @@ i64 EventfdRead(u32, u64, u64)
 {
     return kEINVAL;
 }
-i64 SocketFdRead(u32, u64, u64, bool)
+i64 SocketFdRead(u32, u64, u64 len, bool)
 {
-    return kEINVAL;
+    ++g_socket_reads;
+    return static_cast<i64>(len);
 }
 i64 TimerfdRead(u32, u64, u64, bool)
 {
@@ -310,6 +335,7 @@ i64 ReadRegularAcquired(core::Process*, u32, core::LinuxFdAcquired* acquired, u6
     core::LinuxFdAcquiredRelease(acquired);
     return kEINVAL;
 }
+#include "lptc_socket_fd_gate.inc"
 } // namespace
 
 #include "lptc_do_read.inc"
@@ -354,6 +380,9 @@ void Reset()
     g_blocking_parks = 0;
     g_try_calls = 0;
     g_probe_calls = 0;
+    g_has_net = false;
+    g_socket_reads = 0;
+    g_net_denials = 0;
 }
 
 u64 Addr(const void* p)
@@ -514,11 +543,31 @@ void TestDoVmspliceArms()
     EXPECT_EQ(g_try_calls, 0u);
 }
 
+// B-S8: read() (and readv / io_uring READ, which funnel through DoRead) on a
+// socket fd needs kCapNet, like every native SYS_SOCKET_OP.
+void TestDoReadSocketArmNeedsNetCap()
+{
+    char buf[8] = {};
+    Reset();
+    g_fd_state[7] = 6;
+    EXPECT_EQ(DoRead(7, Addr(buf), sizeof(buf)), kEACCES);
+    EXPECT_EQ(g_socket_reads, 0u);
+    EXPECT_EQ(g_net_denials, 1ull);
+
+    Reset();
+    g_fd_state[7] = 6;
+    g_has_net = true;
+    EXPECT_EQ(DoRead(7, Addr(buf), sizeof(buf)), static_cast<i64>(sizeof(buf)));
+    EXPECT_EQ(g_socket_reads, 1u);
+    EXPECT_EQ(g_net_denials, 0ull);
+}
+
 } // namespace
 
 int main()
 {
     TestDoReadPipeArm();
+    TestDoReadSocketArmNeedsNetCap();
     TestDoSpliceArm();
     TestDoTeeArm();
     TestDoVmspliceArms();
