@@ -51,13 +51,24 @@ u64 MonotonicNs();
 /// no source is active.
 u64 ResolutionNs();
 
-/// Boot-time elapsed in nanoseconds. v0: alias for `MonotonicNs`
-/// (CLOCK_BOOTTIME == CLOCK_MONOTONIC in our model — there's no
-/// suspend/resume yet, so the two diverge only when there's a
-/// "kernel was suspended" gap to skip over). Kept as a separate
-/// accessor so callers that mean "boot time" don't have to be
-/// rewritten when a real CLOCK_BOOTTIME lands.
+/// Boot-time elapsed in nanoseconds. v0: alias for `MonotonicNs`,
+/// so it does NOT count time spent in S3 (see TimekeeperResume).
+/// Kept as a separate accessor so callers that mean "boot time"
+/// don't have to be rewritten when a real CLOCK_BOOTTIME lands.
 u64 BoottimeNs();
+
+/// S3 resume: the HPET counter and the TSC restarted near zero, so
+/// rebase the HPET and TSC clocksources to continue just above every
+/// value MonotonicNs() handed out before the sleep (the high-water
+/// bound), and re-prime the runtime HPET watchdog. Time asleep is not
+/// counted (CLOCK_MONOTONIC semantics). Called by arch::HpetResume from
+/// ResumePlatform: BSP, IRQs off, APs parked, before any reader runs.
+/// Idempotent apart from a forward step of at most one high-water step.
+void TimekeeperResume();
+
+// Feature-test macro for host tests that also build against the earlier
+// timekeeper without an S3 rebase (their RED run).
+#define DUETOS_TIMEKEEPER_S3_RESUME 1
 
 /// Wall-clock time in Windows FILETIME units — 100-nanosecond
 /// ticks since 1601-01-01 00:00:00 UTC. Samples the CMOS RTC and

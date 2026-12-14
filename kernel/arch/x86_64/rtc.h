@@ -13,21 +13,21 @@
  * as dictated by the Status-B register the firmware published.
  *
  * Scope limits:
- *   - Read-only. Setting wall time would require re-deriving
- *     Status-B semantics + UIP race handling for writes, and
- *     we don't have a use case yet.
  *   - No periodic-interrupt mode (IRQ 8). The periodic tick
  *     already comes from the LAPIC timer; the RTC IRQ would
  *     just be a second timer source.
  *   - Century register is firmware-specific (ACPI FADT
  *     publishes the offset if present). v0 assumes 20xx —
  *     fine until ~2100.
- *   - Not SMP-safe: two cores racing the 0x70/0x71 port pair
- *     would corrupt each other's reads. A spinlock lands when
- *     AP user code lands.
  *
- * Context: kernel. Safe from any task-level caller; the UIP
- * wait can busy-spin for up to ~1 ms per read.
+ * Locking: every 0x70/0x71 index+data transaction holds an
+ * internal irqsave spinlock (leaf), and RtcWrite holds it across
+ * its whole SET-bit sequence, so concurrent callers on any CPU
+ * never read or write each other's CMOS index.
+ *
+ * Context: kernel. Safe from any task-level or IRQ caller (not
+ * NMI); the UIP wait can busy-spin for up to ~2 ms per read with
+ * IRQs enabled between polls.
  */
 
 namespace duetos::arch

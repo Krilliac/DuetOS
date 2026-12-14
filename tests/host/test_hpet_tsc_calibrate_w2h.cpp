@@ -30,6 +30,12 @@ namespace duetos::arch
 void HpetResetForHostTest();
 } // namespace duetos::arch
 
+// hpet.cpp's HpetResume calls into the timekeeper (not linked here).
+namespace duetos::time
+{
+void TimekeeperResume() {}
+} // namespace duetos::time
+
 namespace
 {
 

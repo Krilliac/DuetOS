@@ -115,25 +115,26 @@ bool ok = timekeeper::TscCalibrated();     // was TSC promoted?
   what `KEvent` deadlines are computed against, and what every "duration"
   log line measures.
 - `RealtimeFiletime` is the format the Win32 ABI expects; the timekeeper
-  derives it from `MonotonicNs() + boot_realtime_filetime`, where the boot
-  realtime baseline is read once from CMOS RTC.
+  samples the CMOS RTC on every call (whole seconds) and converts it. Only
+  klog's wall-clock prefix uses a once-at-boot RTC anchor plus elapsed time.
 - `RealtimeBrokenDown` is the same realtime in Y/M/D/H/M/S form for the UI
   (clock app, file modtime display).
 
 ## Wall Clock Baseline
 
-The CMOS RTC ([`arch::Rtc*`](../../kernel/arch/x86_64/rtc.cpp)) is read **once**
-at boot. From then on:
+The CMOS RTC ([`arch::Rtc*`](../../kernel/arch/x86_64/rtc.cpp)) is the
+wall-clock source: `RealtimeFiletime` / `RealtimeBrokenDown` sample it per
+call, and klog anchors it once at boot (`WallClockInit`). Monotonic time is
+independent of it:
 
-- Monotonic is the truth; wall-clock = monotonic + baseline.
-- A user changing the system time via the settings app writes a new baseline,
-  not a new monotonic.
+- A user changing the system time via the settings app writes the RTC
+  (`RtcWrite`); monotonic time does not move.
 - Timezone is a presentation-layer adjustment ([`timezone.h`](../../kernel/time/timezone.h)),
   not a stored-time adjustment. Internally everything is UTC.
 
-This is the same model as Linux's `CLOCK_REALTIME` vs `CLOCK_MONOTONIC` —
-deliberate, so PE binaries that probe `GetSystemTimeAsFileTime` get sane
-values across suspend/resume even before suspend/resume actually lands.
+This is the same split as Linux's `CLOCK_REALTIME` vs `CLOCK_MONOTONIC`:
+the RTC keeps counting through S3, so `GetSystemTimeAsFileTime` is right
+after a resume, while monotonic time continues where it stopped.
 
 ## Timezone
 
@@ -187,15 +188,34 @@ within 10% of programmed HPET cadence).
   providers are never freed.
 - `Tick` is a single `u64` advanced by the timer IRQ on the boot CPU. SMP
   AP CPUs read it too; the IRQ owner is always the BSP in v0.
+- The CMOS RTC's 0x70 / 0x71 index/data pair is one shared index register.
+  `rtc.cpp` holds an irqsave leaf spinlock (`g_cmos_lock`) across every
+  index+data transaction, and across `RtcWrite`'s whole SET-bit sequence
+  so two writers never restore each other's frozen Status-B (deep-pass
+  B14, `test_rtc_cmos_lock_w3u_a5`). Never taken from NMI context.
+- `SYS_ST_TO_FT` (`DoStToFt`) converts SYSTEMTIME through the Julian day
+  number (`util::JulianDayFromYmd`): every date in 1601-9999 is exact and
+  a day past its month's length (Feb 29 only in leap years) is rejected
+  (deep-pass B29 / B35, `test_time_systemtime_w3u_a5`). Years 10000-30827
+  are rejected by both directions (GAP).
 
 ## Known Limits / GAPs
 
 - **No CLOCK_REALTIME drift correction.** The CMOS baseline is read once
   at boot and not adjusted for clock skew. Acceptable for v0 (no NTP yet);
   revisit when networking gets a time client.
-- **No suspend/resume time arithmetic.** When suspend/resume lands the
-  timekeeper will need to re-baseline monotonic against the wall clock
-  on resume so monotonic doesn't appear to leap forward.
+- **S3 sleep time is not counted.** S3 restarts the HPET counter and the
+  TSC; `arch::HpetResume` (from `ResumePlatform`) re-arms the counter and
+  calls `time::TimekeeperResume`, which rebases the HPET and TSC
+  clocksources to continue just above every value `MonotonicNs()` handed
+  out before the sleep (high-water mark + one step, the demotion floor,
+  the watchdog's last sample) and re-primes the runtime HPET watchdog.
+  Before that (deep-pass U15) the clock stepped back to ~0 on an HPET
+  clocksource (and the watchdog then demoted the HPET to the tick clock)
+  or jumped ~584 years ahead on a TSC one. `BoottimeNs()` is still an
+  alias, so CLOCK_BOOTTIME excludes the sleep too (GAP in
+  `timekeeper.cpp`). Pinned by `test_timekeeper_s3_resume{,_tsc}_w3u_a5`
+  and `test_s3_resume_mmio`; live by `tools/test/s3-cycle-smoke.sh`.
 - **Per-CPU TSC offsets** are not yet read from MSR_TSC_ADJUST. SMP TSC
   reads are HPET-routed until that calibration slice lands.
 - **TSC promotion is opportunistic.** The default boot uses HPET; TSC

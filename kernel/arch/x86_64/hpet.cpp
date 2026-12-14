@@ -4,6 +4,7 @@
 #include "log/klog.h"
 #include "core/panic.h"
 #include "mm/paging.h"
+#include "time/timekeeper.h"
 
 namespace duetos::arch
 {
@@ -132,16 +133,21 @@ void HpetInit()
 
 void HpetResume()
 {
-    // No HPET on this platform — nothing to resume.
-    if (g_mmio == nullptr)
+    if (g_mmio != nullptr)
     {
-        return;
+        // The counter register was reset by the S3 power transition.
+        // Re-do the halt-zero-enable sequence without touching the MMIO
+        // mapping: g_mmio and g_period_fs survive in RAM.
+        HpetResetAndEnableCounter();
     }
 
-    // The counter register was reset by the S3 power transition.
-    // Re-do the halt-zero-enable sequence without touching the MMIO
-    // mapping: g_mmio and g_period_fs survive in RAM.
-    HpetResetAndEnableCounter();
+    // The counter (and the TSC) now restart near zero under every
+    // clocksource built on them; the timekeeper rebases them so
+    // MonotonicNs() continues above every value it handed out before the
+    // sleep instead of stepping back by the whole uptime (deep-pass U15).
+    // Runs with or without an HPET: the TSC restarted too. This is the
+    // time-source step of ResumePlatform, before anything reads the clock.
+    time::TimekeeperResume();
 }
 
 #if defined(DUETOS_HOST_TEST)

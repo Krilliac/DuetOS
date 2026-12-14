@@ -523,7 +523,10 @@ Two QEMU-specific notes, both learned the hard way:
   timer preemption and re-programs LAPIC / IOAPIC / HPET via `LapicResume` /
   `IoApicResume` / `HpetResume` without calling `mm::MapMmio`, reusing the
   boot-time MMIO pointers across S3 cycles (pinned by
-  `tests/host/test_s3_resume_mmio.cpp`). `AcpiWakeResume64` boots via
+  `tests/host/test_s3_resume_mmio.cpp`). `HpetResume` then calls
+  `time::TimekeeperResume` (also with no HPET) so `MonotonicNs()` continues
+  across the sleep instead of restarting with the counter / TSC (see
+  [Time](../kernel/Time.md)). `AcpiWakeResume64` boots via
   `BootPml4Phys()` and restores `CTX_CR3`/`CTX_SS`/`CTX_RSP` before the
   far-return CS reload so post-SMP low-map lockdown remains safe.
 - SMP AP park/quiesce and INIT-SIPI-SIPI resume (`SmpPrepareApsForSuspend` /

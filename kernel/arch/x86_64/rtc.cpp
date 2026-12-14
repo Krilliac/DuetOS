@@ -3,6 +3,7 @@
 #include "arch/x86_64/serial.h"
 #include "log/klog.h"
 #include "arch/x86_64/cpu.h"
+#include "sync/spinlock.h"
 
 namespace duetos::arch
 {
@@ -13,10 +14,19 @@ namespace
 constexpr u16 kCmosIndex = 0x70;
 constexpr u16 kCmosData = 0x71;
 
+// The 0x70 / 0x71 pair is one shared index register: a second CPU (or an
+// IRQ on this one) selecting another index between our index write and our
+// data access makes us read or write the wrong CMOS byte (deep-pass B14).
+// Every index+data transaction holds this lock with IRQs off; RtcWrite also
+// holds it across its whole SET-bit sequence so two writers cannot restore
+// each other's frozen Status-B. Leaf lock: nothing is acquired under it.
+// Never taken from NMI context (no NMI / panic path reads the RTC).
+constinit sync::SpinLock g_cmos_lock{};
+
 // CMOS index values we care about. The upper bit of the index
-// byte is the "NMI disable" flag — we leave whatever the firmware
-// had; don't want to accidentally re-enable or disable NMIs just
-// to read a time register.
+// byte is the "NMI disable" flag; every index written here has it
+// clear, so a CMOS access always leaves NMIs enabled (the kernel
+// never runs with them masked through this port).
 constexpr u8 kRegSeconds = 0x00;
 constexpr u8 kRegMinutes = 0x02;
 constexpr u8 kRegHours = 0x04;
@@ -30,10 +40,17 @@ constexpr u8 kStatusAUpdateInProgress = 0x80;
 constexpr u8 kStatusBBinaryMode = 0x04;
 constexpr u8 kStatusB24HourMode = 0x02;
 
-u8 ReadRaw(u8 reg)
+// Caller holds g_cmos_lock.
+u8 ReadRawLocked(u8 reg)
 {
     Outb(kCmosIndex, reg);
     return Inb(kCmosData);
+}
+
+u8 ReadRaw(u8 reg)
+{
+    sync::SpinLockGuard guard(g_cmos_lock);
+    return ReadRawLocked(reg);
 }
 
 bool UpdateInProgress()
@@ -156,7 +173,8 @@ void RtcRead(RtcTime* out)
 
 namespace
 {
-void WriteRaw(u8 reg, u8 v)
+// Caller holds g_cmos_lock.
+void WriteRawLocked(u8 reg, u8 v)
 {
     Outb(kCmosIndex, reg);
     Outb(kCmosData, v);
@@ -181,14 +199,19 @@ bool RtcWrite(const RtcTime* in)
     if (in->year < 2000 || in->year > 2099)
         return false;
 
-    // Wait for not-in-update so we don't program mid-cycle.
+    // Wait for not-in-update so we don't program mid-cycle. Outside the
+    // lock: the poll can take ~2 ms and each read locks on its own.
     for (u32 i = 0; i < 1'000'000; ++i)
     {
         if (!UpdateInProgress())
             break;
     }
 
-    const u8 status_b = ReadRaw(kRegStatusB);
+    // Status-B read through the final restore is one transaction: another
+    // writer's read of a SET-frozen Status-B would otherwise be restored
+    // verbatim and leave the clock frozen.
+    sync::SpinLockGuard guard(g_cmos_lock);
+    const u8 status_b = ReadRawLocked(kRegStatusB);
     const bool binary_mode = (status_b & kStatusBBinaryMode) != 0;
     const bool hour_24 = (status_b & kStatusB24HourMode) != 0;
 
@@ -237,14 +260,14 @@ bool RtcWrite(const RtcTime* in)
 
     // Freeze updates: set Status-B bit 7 (SET). Clear it after.
     constexpr u8 kStatusBSet = 0x80;
-    WriteRaw(kRegStatusB, status_b | kStatusBSet);
-    WriteRaw(kRegSeconds, sec);
-    WriteRaw(kRegMinutes, min);
-    WriteRaw(kRegHours, h_out);
-    WriteRaw(kRegDay, day);
-    WriteRaw(kRegMonth, mon);
-    WriteRaw(kRegYear, yr);
-    WriteRaw(kRegStatusB, status_b);
+    WriteRawLocked(kRegStatusB, status_b | kStatusBSet);
+    WriteRawLocked(kRegSeconds, sec);
+    WriteRawLocked(kRegMinutes, min);
+    WriteRawLocked(kRegHours, h_out);
+    WriteRawLocked(kRegDay, day);
+    WriteRawLocked(kRegMonth, mon);
+    WriteRawLocked(kRegYear, yr);
+    WriteRawLocked(kRegStatusB, status_b);
     return true;
 }
 

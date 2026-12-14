@@ -34,6 +34,14 @@ namespace duetos::time
 namespace
 {
 
+// S3 rebase of the HPET clocksource (TimekeeperResume, deep-pass U15):
+// the clock reads g_hpet_base_ns at counter value g_hpet_origin_ticks. Both
+// stay 0 until the first resume, so boot-time reads are unchanged. Written
+// only by TimekeeperResume (BSP, IRQs off, APs parked), so no reader runs
+// concurrently with the store.
+constinit u64 g_hpet_base_ns = 0;
+constinit u64 g_hpet_origin_ticks = 0;
+
 // HPET-backed clocksource glue. The math (counter * period_fs /
 // 1e6) lives here, not in DoNowNs's syscall handler, so any
 // future caller using `time::MonotonicNs()` gets the same value.
@@ -45,11 +53,14 @@ u64 HpetClocksourceReadNs()
     {
         return 0;
     }
+    // A counter below its resume origin ran backwards: report the base (the
+    // watchdog's Backwards verdict) instead of a u64-wrapped forward jump.
+    const u64 since_origin = (counter >= g_hpet_origin_ticks) ? counter - g_hpet_origin_ticks : 0;
     // Overflow-safe scaling. The naive `counter * period_fs / 1e6`
     // wraps u64 after ~5.12 hours of uptime on a 14.318 MHz HPET; see
     // time/hpet_scale.h for the identity used and its bounds. Kept in a
     // freestanding header so tests/host/test_hpet_scale.cpp can pin it.
-    return HpetTicksToNs(counter, period_fs);
+    return g_hpet_base_ns + HpetTicksToNs(since_origin, period_fs);
 }
 
 u64 HpetClocksourceResolutionNs()
@@ -91,7 +102,8 @@ constinit Clocksource g_hpet_clocksource = {
 // ~4.6 s of uptime, which is far below typical session lengths.
 // =====================================================================
 
-constinit u64 g_tsc_boot = 0;    ///< TSC value at calibration time.
+constinit u64 g_tsc_boot = 0;    ///< TSC value at calibration time (re-sampled by TimekeeperResume).
+constinit u64 g_tsc_base_ns = 0; ///< Clock value at g_tsc_boot: 0 at boot, the resume point after S3.
 constinit u64 g_tsc_freq_hz = 0; ///< Calibrated frequency; 0 = "TSC not registered".
 constinit u64 g_tsc_resolution_ns = 0;
 
@@ -109,7 +121,7 @@ u64 TscClocksourceReadNs()
     constexpr u64 kNsPerSec = 1'000'000'000ULL;
     const u64 quot = delta / g_tsc_freq_hz;
     const u64 rem = delta % g_tsc_freq_hz;
-    return quot * kNsPerSec + (rem * kNsPerSec) / g_tsc_freq_hz;
+    return g_tsc_base_ns + quot * kNsPerSec + (rem * kNsPerSec) / g_tsc_freq_hz;
 }
 
 u64 TscClocksourceResolutionNs()
@@ -569,6 +581,45 @@ void TimekeeperWatchdogInstall()
     }
 }
 
+void TimekeeperResume()
+{
+    // Continue above everything a reader may have seen: every value
+    // MonotonicNs() returned is below the high-water mark plus one step, a
+    // reader of a demoted source got at most the floor, and the watchdog's
+    // last sample is a clock value readers may have seen.
+    u64 resume_ns = __atomic_load_n(&g_mono_high_water, __ATOMIC_ACQUIRE) + kMonoHighWaterStepNs;
+    const u64 floor_ns = __atomic_load_n(&g_mono_floor_ns, __ATOMIC_RELAXED);
+    if (floor_ns > resume_ns)
+    {
+        resume_ns = floor_ns;
+    }
+    if (g_hpet_watchdog.last_clock_ns > resume_ns)
+    {
+        resume_ns = g_hpet_watchdog.last_clock_ns;
+    }
+
+    // HpetResume restarted the counter at 0; the platform restarted the TSC.
+    // Rebase both, current or not, so a later switch to either is seamless.
+    if (arch::HpetPeriodFemtoseconds() != 0)
+    {
+        g_hpet_origin_ticks = arch::HpetReadCounter();
+        g_hpet_base_ns = resume_ns;
+    }
+    if (g_tsc_freq_hz != 0)
+    {
+        g_tsc_boot = ReadTsc();
+        g_tsc_base_ns = resume_ns;
+    }
+    // The tick clocksource needs nothing: TickCount() lives in RAM and
+    // continues where it stopped (no ticks while asleep).
+
+    // The watchdog's TSC / tick / clock baselines predate the sleep (the TSC
+    // one is now ahead of the restarted TSC): re-prime it so the first
+    // post-resume window is not judged against them. Its last clock sample
+    // is already folded into resume_ns above.
+    g_hpet_watchdog = ClockWatchdog{};
+}
+
 u64 MonotonicNs()
 {
     const Clocksource* cs = ClocksourceCurrent();
@@ -611,19 +662,19 @@ u64 ResolutionNs()
 
 u64 BoottimeNs()
 {
-    // v0 alias — CLOCK_BOOTTIME == CLOCK_MONOTONIC until a real
-    // suspend/resume path exists.
+    // GAP: alias for MonotonicNs, so time spent in S3 is not counted
+    // (TimekeeperResume continues the clock where it stopped) — revisit
+    // with an RTC-measured sleep delta when a CLOCK_BOOTTIME caller needs it.
     return MonotonicNs();
 }
 
 u64 RealtimeFiletime()
 {
     // Sample CMOS RTC, convert to Windows FILETIME (100-ns ticks
-    // since 1601-01-01 UTC). Same algorithm previously inlined in
-    // syscall/time_syscall.cpp::RtcToFileTime; that one stays for
-    // SYSTEMTIME ↔ FILETIME conversions (DoStToFt) and is also
-    // updated to forward into this body once it's safe to remove
-    // arch::RtcRead from that TU.
+    // since 1601-01-01 UTC). The RTC only reports 2000-2099, so the
+    // count from 1970 is exact here; syscall/time_syscall.cpp's
+    // RtcToFileTime serves SYSTEMTIME's full 1601-9999 range (DoStToFt)
+    // through util::JulianDayFromYmd.
     arch::RtcTime t = {};
     arch::RtcRead(&t);
 

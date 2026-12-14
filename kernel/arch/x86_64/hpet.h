@@ -8,9 +8,8 @@
  * Wraps the MMIO window described by the ACPI HPET table:
  *   - Capabilities register at +0x00 (read-only).
  *   - General configuration at +0x10.
- *   - Main counter at +0xF0 (64-bit, reads atomically on 64-bit
- *     parts; on 32-bit COUNT_SIZE parts we'd need to read + retry,
- *     but QEMU q35 and every modern chipset are 64-bit).
+ *   - Main counter at +0xF0 (64-bit; read as hi-lo-hi 32-bit halves
+ *     because the spec does not promise an atomic 64-bit MMIO load).
  *
  * v0 scope:
  *   - Main counter is enabled at init; drivers can poll
@@ -29,8 +28,8 @@
  *     routing — we've already moved the tick off the PIT, so
  *     there's no callsite that cares.
  *   - 32-bit counter fallback (for the rare chipset that sets
- *     COUNT_SIZE_CAP=0). Panic-on-init would surface it
- *     immediately if we ever saw such hardware.
+ *     COUNT_SIZE_CAP=0). HpetInit disables the HPET on such parts
+ *     (debug builds panic) and the timekeeper falls back to the TSC.
  *
  * Context: kernel. Run once after AcpiInit + PagingInit.
  */
@@ -46,7 +45,10 @@ void HpetInit();
 /// Re-enable the HPET main counter after an S3 resume WITHOUT
 /// re-mapping MMIO. The g_mmio pointer from HpetInit survives in
 /// RAM. The counter register is reset by the platform, so this
-/// halts, zeroes, and re-enables it.
+/// halts, zeroes, and re-enables it, then calls
+/// time::TimekeeperResume() (also with no HPET: the TSC restarted
+/// too) so MonotonicNs() continues across the sleep.
+/// BSP, IRQs off, APs parked (ResumePlatform).
 void HpetResume();
 
 /// Read the 64-bit main counter. Returns 0 if HpetInit wasn't
@@ -67,9 +69,9 @@ void HpetDisable();
 
 /// Basic sanity check: read the counter twice (with a bounded busy-
 /// wait between) and verify it advanced and did not go backwards.
-/// Panics on failure — a broken HPET counter is a firmware or
-/// emulator bug worth surfacing immediately. No-op if HpetInit
-/// wasn't called successfully.
+/// On failure it logs a WARN and calls HpetDisable() (dead-on-arrival
+/// HPETs exist on shipping firmware; the timekeeper falls back).
+/// No-op if HpetInit wasn't called successfully.
 void HpetSelfTest();
 
 } // namespace duetos::arch
