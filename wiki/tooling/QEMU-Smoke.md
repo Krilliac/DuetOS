@@ -29,6 +29,15 @@ from the others. Each profile reports its result through a
 structural sentinel (`[smoke] profile=<name> complete`) on the
 serial log so CI can grep the stream and assert pass/fail.
 
+`tools/test/verify-boot-verdict.py` matches that sentinel as a whole
+line, so every CI-grepped serial line must be written atomically: wrap
+a multi-call `SerialWrite` chain in one `arch::SerialLineGuard`. The
+completion sentinel also starts with `\n` inside its guard, so a partial
+line left by some other unguarded writer cannot prefix it. A sentinel
+that shares its line with other output fails as `malformed_completion`
+rather than `missing_completion` (pinned by
+`tools/test/test-serial-sentinel-line-atomicity-contract.py`).
+
 The BIOS and UEFI labels describe the **firmware profile**. Both supported
 profiles boot the hybrid ISO through GRUB + Multiboot2; neither exercises the
 experimental direct `BOOTX64.EFI` loader. Its bounded banner/ELF-header probe
@@ -114,10 +123,10 @@ Under QEMU TCG (no `/dev/kvm`) the wall:guest ratio is ~9:1, so a
 30 s guest boot becomes ~5 min wall. The kernel takes two steps to
 prioritise interactive use on emulators:
 
-- The 1 Hz raw-serial `[tick-irq]` wedge-detection heartbeat in
-  `kernel/arch/x86_64/timer.cpp` fires at 5 Hz instead. Serial is
-  the dominant slow path; the kheartbeat scheduler thread already
-  provides the higher-resolution stats view.
+- The raw-serial `[tick-irq]` wedge-detection heartbeat in
+  `kernel/arch/x86_64/timer.cpp` fires every 5 s instead of every
+  1 s. Serial is the dominant slow path; the kheartbeat scheduler
+  thread already provides the higher-resolution stats view.
 - `boot=desktop` under an emulator skips the Ring3 / PE smoke
   spawns by default. The smokes are regression coverage that CI
   invokes explicitly via `smoke=<profile>`; the interactive

@@ -196,9 +196,19 @@ void TimerHandler()
         // so the delta we measure excludes the heartbeat itself.
         const u64 byte_count_before = SerialBytesWritten();
 
-        SerialWrite("[tick-irq] g_ticks=");
-        SerialWriteHex(g_ticks);
-        SerialWrite("\n");
+        {
+            // One SerialLineGuard for the whole line. Without it this is
+            // three separate lock acquisitions, and a peer CPU's guarded
+            // block (the boot report, the smoke completion sentinel) can
+            // land between them: CI run 49286388108 printed
+            // "[tick-irq] g_ticks=", then the whole boot report, then
+            // "0x...dac[smoke] profile=ring3 complete", and the strict
+            // verifier rejected the prefixed sentinel.
+            SerialLineGuard line;
+            SerialWrite("[tick-irq] g_ticks=");
+            SerialWriteHex(g_ticks);
+            SerialWrite("\n");
+        }
 
         // Init-wedge watchdog. Compares the byte count at this
         // heartbeat with the previous heartbeat. If the delta is

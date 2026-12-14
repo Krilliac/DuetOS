@@ -202,6 +202,19 @@ class BootVerdictTests(unittest.TestCase):
         self.write_lines(lines)
         self.assert_code("conflicting_completion")
 
+    def test_interleaved_completion_is_rejected_as_malformed(self) -> None:
+        # Shape seen in CI run 49286388108: a peer CPU's split
+        # "[tick-irq] g_ticks=" tail glued onto the sentinel.
+        for sentinel in (
+            b"0x0000000000000dac" + COMPLETION.encode("ascii"),
+            COMPLETION.encode("ascii") + b"[t=1.000ms] [I] tail",
+        ):
+            with self.subTest(sentinel=sentinel):
+                lines = good_lines()
+                lines[3] = sentinel
+                self.write_lines(lines)
+                self.assert_code("malformed_completion")
+
     def test_duplicate_or_conflicting_exit_records_are_rejected(self) -> None:
         lines = good_lines()
         lines.append(lines[-1])

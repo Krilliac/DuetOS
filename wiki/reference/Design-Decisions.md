@@ -16929,3 +16929,9 @@ GRUB 2.12 x86_64-efi allocates the relocator's scan arrays after `ExitBootServic
 Rejected:
 - Shrinking the boot ELF instead (stripping `.symtab`/`.strtab`, merging small `PT_LOAD` segments). Stripping made the same kernel boot 12/12, but GRUB's largest free block depends on the image layout in ways the build does not control: adding a 3 MB non-alloc section to a passing kernel did not make it fail. Any later growth could bring the failure back.
 - Asking GRUB to keep boot services (Multiboot2 EFI boot-services tag). The kernel would then own `ExitBootServices` while firmware drivers still run DMA, which is a boot-protocol change in its own right.
+
+### Smoke sentinels stay exact-line; the kernel makes them atomic (2026-12-14, PR #495 CI)
+CI run 49286388108 rejected a complete ring3 4-vCPU boot as `missing_completion`: the BSP timer IRQ wrote `[tick-irq] g_ticks=` as three separate locked writes, a peer CPU printed the boot report between them, and the hex tail landed in front of the sentinel (`0x0000000000000dac[smoke] profile=ring3 complete`). The fix is on the emitting side: the `[tick-irq]` heartbeat and the smoke progress lines hold one `SerialLineGuard`, and the completion sentinel begins with `\n` inside its guard. The verifier now names that shape `malformed_completion`. `tools/test/test-serial-sentinel-line-atomicity-contract.py` pins all of it.
+
+Rejected:
+- Matching the sentinel as a substring or with an unanchored regex. The verifier is anchored so that only the kernel's own sentinel line can pass a boot, not prose or a fragment that happens to contain it.

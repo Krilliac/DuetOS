@@ -457,9 +457,12 @@ void SmokeProfileSleepAndExit()
         core::Panic("test/cancel-smp", "runtime cancellation oracle failed");
 
     const u64 ticks = ProfileSleepTicks(g_profile);
-    arch::SerialWrite("[smoke] sleeping ticks=");
-    arch::SerialWriteHex(ticks);
-    arch::SerialWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[smoke] sleeping ticks=");
+        arch::SerialWriteHex(ticks);
+        arch::SerialWrite("\n");
+    }
 
     // Sleep in 1-second slices and log progress between them.
     // A CI failure now shows EXACTLY how far the sleep got + the
@@ -474,6 +477,7 @@ void SmokeProfileSleepAndExit()
         sched::SchedSleepTicks(this_slice);
         elapsed += this_slice;
         const auto stats = sched::SchedStatsRead();
+        arch::SerialLineGuard line;
         arch::SerialWrite("[smoke] tick=");
         arch::SerialWriteHex(elapsed);
         arch::SerialWrite("/");
@@ -528,9 +532,17 @@ void SmokeProfileSleepAndExit()
     // Holding the guard through TestExit also closes the window for
     // any output after the sentinel — once we declare complete we
     // terminate QEMU with nothing else able to run.
+    //
+    // The guard only orders whole lines; it cannot finish a line a
+    // peer CPU began with an unguarded multi-call SerialWrite chain
+    // before we took the lock. The leading "\n" ends any such partial
+    // line so the sentinel always starts at column 0 (the strict
+    // verifier matches it anchored). CI run 49286388108 lost the
+    // sentinel to a split "[tick-irq] g_ticks=" tail that way. The
+    // boot report opens with "\n" for the same reason.
     {
         arch::SerialLineGuard line;
-        arch::SerialWrite("[smoke] profile=");
+        arch::SerialWrite("\n[smoke] profile=");
         arch::SerialWrite(SmokeProfileName(g_profile));
         arch::SerialWrite(" complete\n");
 
