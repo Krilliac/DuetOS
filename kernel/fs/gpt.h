@@ -83,6 +83,11 @@ struct Partition
 struct Disk
 {
     u32 block_handle;
+    // BlockDeviceGeneration(block_handle) when the table was read. A detach
+    // (unregister, which also drops the partition views) or a reattach bumps
+    // the handle's generation, so a record whose generation no longer
+    // matches describes a disk that is gone or was re-attached: it is stale.
+    u32 block_generation;
     u32 partition_count; // non-empty entries
     u64 disk_sector_count;
     u32 sector_size;
@@ -96,20 +101,29 @@ struct Disk
 /// missing "EFI PART" magic, CRC mismatch, out-of-range LBAs — the
 /// function logs a diagnostic and returns false.
 ///
-/// Idempotent: probing the same handle twice registers a second
-/// Disk record. Callers decide whether to retry.
+/// Not idempotent: probing the same handle twice registers a second
+/// Disk record; the newest record of a handle describes its current
+/// table. Callers decide whether to retry. A new record is appended; when
+/// the registry is full it reuses a stale record's slot (see `Disk::
+/// block_generation`) that no newer live record of the same handle follows,
+/// so "newest index wins" still holds. Serialised by the caller (the
+/// storage-pass mutex, fs/system_volume.h): static scratch, no lock.
 bool GptProbe(u32 block_handle, u32* out_index);
 
-/// Total disks successfully probed. Handles `0 .. count-1` are valid.
+/// Record slots in use (live and stale). Indices `0 .. count-1` are valid
+/// arguments to `GptDisk`.
 u32 GptDiskCount();
 
-/// Accessor. Returns nullptr on out-of-range index.
+/// Accessor. Returns nullptr on an out-of-range index and for a stale
+/// record (its disk detached or re-attached since the probe), so a caller
+/// never trusts a partition table the handle no longer carries. Task context
+/// (reads the block registry under its spinlock).
 const Disk* GptDisk(u32 index);
 
 /// Probe every currently-registered block device (captured up front so
 /// registered `<parent>p<N>` partitions are not recursively probed) for
-/// a GPT layout, skipping handles already recorded in the disk
-/// registry. Must run unconditionally at boot (including Release builds)
+/// a GPT layout, skipping handles already attempted at their current
+/// block generation (a re-attached disk is probed again). Must run unconditionally at boot (including Release builds)
 /// so GPT partitions are exposed as block devices before filesystem probing.
 void GptProbeAllBlockDevices();
 

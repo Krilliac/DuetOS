@@ -117,6 +117,8 @@ constexpr u32 kAtaIdentifyBytes = 512u;  // IDENTIFY payload is always 512 B
 constexpr u32 kAtaDsmSectorBytes = 512u; // DSM TRIM range block is always 512 B
 constexpr u32 kMaxSectorsPerXfer = 8u;   // 4 KiB at 512 B, 32 KiB at 4Kn
 constexpr u32 kPrdtMaxBytes = 0x400000u; // 4 MiB AHCI PRDT single-entry limit
+// Every command AhciTransferChunked issues fits one PRDT entry.
+static_assert(kMaxSectorsPerXfer * kAhciMaxSectorBytes <= kPrdtMaxBytes, "AHCI chunk exceeds one PRDT entry");
 constexpr u32 kPrdtIocBit = 1u << 31;
 
 constexpr u64 kCmdListOffset = 0;     // bytes 0..1023   (1 KiB)
@@ -1226,6 +1228,38 @@ const char* SignatureName(u32 sig)
     }
 }
 
+// Issue a validated transfer as kMaxSectorsPerXfer-sector READ/WRITE DMA EXT
+// commands on slot 0 (C-B18): the per-command cap is a driver limit the
+// block layer does not know, so a 32-sector GPT entries write (or a RAID-1
+// member write) must not fail on it. `buf_phys` covers count * sector_size
+// contiguous bytes (direct map, already range-checked by the caller). Stops
+// at the first failed command; a failed write may have written the earlier
+// chunks, as any failed multi-sector write may. Caller holds p.lock.
+i32 AhciTransferChunked(Port& p, bool write, u64 lba, u32 count, mm::PhysAddr buf_phys)
+{
+    const u8 ata_cmd = write ? kAtaCmdWriteDmaExt : kAtaCmdReadDmaExt;
+    const bool ioc = ControllerUsesMsi(p.ctrl_idx);
+    u32 done = 0u;
+    while (done < count)
+    {
+        const u32 chunk = (count - done < kMaxSectorsPerXfer) ? (count - done) : kMaxSectorsPerXfer;
+        const u64 offset = static_cast<u64>(done) * p.sector_size;
+        const u32 chunk_bytes = chunk * p.sector_size;
+        BuildCmd(p, ata_cmd, lba + done, static_cast<u16>(chunk), buf_phys + offset, chunk_bytes, write, ioc);
+        if (!IssueSlot0(p, /*allow_irq=*/true))
+        {
+            if (AhciPortVanished(p.regs))
+                AhciMarkGone(p, write ? "write" : "read");
+            else
+                core::LogWithValue(core::LogLevel::Error, "drivers/ahci",
+                                   write ? "write: slot0 failed lba=" : "read: slot0 failed lba=", lba + done);
+            return -1;
+        }
+        done += chunk;
+    }
+    return 0;
+}
+
 i32 AhciBlockRead(void* cookie, u64 lba, u32 count, void* buf)
 {
     KDBG_2V(Storage, "drivers/ahci", "AhciBlockRead", "lba", lba, "count", count);
@@ -1234,13 +1268,13 @@ i32 AhciBlockRead(void* cookie, u64 lba, u32 count, void* buf)
     PortLockScope guard(p->lock);
     if (!__atomic_load_n(&p->online, __ATOMIC_SEQ_CST))
         return -1;
-    if (count == 0u || count > kMaxSectorsPerXfer || p->sector_size == 0u || buf == nullptr)
+    if (count == 0u || p->sector_size == 0u || buf == nullptr)
         return -1;
     if (lba > p->sector_count || count > p->sector_count - lba)
         return -1;
 
     const u64 total_bytes_64 = static_cast<u64>(count) * static_cast<u64>(p->sector_size);
-    if (total_bytes_64 == 0u || total_bytes_64 > kPrdtMaxBytes)
+    if (total_bytes_64 == 0u)
         return -1;
 
     // The block layer bounces non-direct-map buffers (block.h contract);
@@ -1263,18 +1297,7 @@ i32 AhciBlockRead(void* cookie, u64 lba, u32 count, void* buf)
         core::Log(core::LogLevel::Error, "drivers/ahci", "read: buffer not registered in the HBA's DMA domain");
         return -1;
     }
-    const bool ioc = ControllerUsesMsi(p->ctrl_idx);
-    BuildCmd(*p, kAtaCmdReadDmaExt, lba, static_cast<u16>(count), buf_phys, static_cast<u32>(total_bytes_64),
-             /*dir_write=*/false, ioc);
-    if (!IssueSlot0(*p, /*allow_irq=*/true))
-    {
-        if (AhciPortVanished(p->regs))
-            AhciMarkGone(*p, "read");
-        else
-            core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "read: slot0 failed lba=", lba);
-        return -1;
-    }
-    return 0;
+    return AhciTransferChunked(*p, /*write=*/false, lba, count, buf_phys);
 }
 
 i32 AhciBlockWrite(void* cookie, u64 lba, u32 count, const void* buf)
@@ -1289,13 +1312,13 @@ i32 AhciBlockWrite(void* cookie, u64 lba, u32 count, const void* buf)
     PortLockScope guard(p->lock);
     if (!__atomic_load_n(&p->online, __ATOMIC_SEQ_CST))
         return -1;
-    if (count == 0u || count > kMaxSectorsPerXfer || p->sector_size == 0u || buf == nullptr)
+    if (count == 0u || p->sector_size == 0u || buf == nullptr)
         return -1;
     if (lba > p->sector_count || count > p->sector_count - lba)
         return -1;
 
     const u64 total_bytes_64 = static_cast<u64>(count) * static_cast<u64>(p->sector_size);
-    if (total_bytes_64 == 0u || total_bytes_64 > kPrdtMaxBytes)
+    if (total_bytes_64 == 0u)
         return -1;
 
     mm::PhysAddr buf_phys = 0;
@@ -1316,18 +1339,7 @@ i32 AhciBlockWrite(void* cookie, u64 lba, u32 count, const void* buf)
         core::Log(core::LogLevel::Error, "drivers/ahci", "write: buffer not registered in the HBA's DMA domain");
         return -1;
     }
-    const bool ioc = ControllerUsesMsi(p->ctrl_idx);
-    BuildCmd(*p, kAtaCmdWriteDmaExt, lba, static_cast<u16>(count), buf_phys, static_cast<u32>(total_bytes_64),
-             /*dir_write=*/true, ioc);
-    if (!IssueSlot0(*p, /*allow_irq=*/true))
-    {
-        if (AhciPortVanished(p->regs))
-            AhciMarkGone(*p, "write");
-        else
-            core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "write: slot0 failed lba=", lba);
-        return -1;
-    }
-    return 0;
+    return AhciTransferChunked(*p, /*write=*/true, lba, count, buf_phys);
 }
 
 void BuildNonDataCmd(Port& p, u8 ata_cmd)

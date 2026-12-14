@@ -74,6 +74,16 @@ u32 BlockDeviceRegister(const BlockDesc& desc)
     return g_dev_count++;
 }
 
+// RaidDestroyArray retires the array's handle (C-B41).
+bool BlockDeviceUnregister(u32 handle)
+{
+    ShimDevice* d = Dev(handle);
+    if (d == nullptr)
+        return false;
+    d->live = false;
+    return true;
+}
+
 u32 RamBlockDeviceCreate(const char*, u32 sector_size, u64 sector_count)
 {
     if (g_dev_count >= kMaxShimDevices || sector_size == 0u || sector_count == 0u)

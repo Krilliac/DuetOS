@@ -78,6 +78,18 @@ point, `NvmeReadSmartLog` included, enters the in-flight scope before it checks
 - Marker self-test at boot writes a known pattern and reads it
   back to prove the queue path is wired.
 
+**Failed bring-up and teardown stop DMA first (C-U2).** Every
+`BringUpControllerBound` failure after bus mastering is enabled goes
+through `AbortBringUp`, and `TeardownController` through the same
+`StopControllerDma`: CC.EN=0 and CSTS.RDY=0, MSI-X masked, the pool vector
+returned with `IrqFreeVector` (drained, so no handler reads `io.cq` after it
+is freed), then PCI Command.BME cleared; only then are the queue, IDENTIFY
+and staging pages freed. If neither RDY=0 nor the BME write is confirmed the
+pages are leaked (`dma_quiesce_failed`), never recycled. Before, a probe that
+failed after CC.EN=1 (namespace enumeration, I/O queue creation, block
+registration) freed the queues with the controller live, and the vector was
+never returned. Host test: `tests/host/test_storage_nvme_bringup_abort_w3u_c1.cpp`.
+
 Pending: per-CPU queues, ZNS, multi-namespace enumeration. None
 needed for "files survive a power cut" — that bar is cleared.
 
@@ -97,6 +109,13 @@ needed for "files survive a power cut" — that bar is cleared.
   which packs the requested LBA range into 8-byte descriptors
   (6-byte LBA + 2-byte count, up to 64 per 512-byte payload
   sector) and issues the command on slot 0. ACS-4 §7.11.
+- **Any transfer length (C-B18).** One READ/WRITE DMA EXT command
+  carries at most 8 sectors (`kMaxSectorsPerXfer`); `AhciBlockRead` /
+  `AhciBlockWrite` split a longer request into 8-sector commands on
+  slot 0 (`AhciTransferChunked`) instead of failing it, so the GPT
+  installer's 32-sector entries writes and RAID member I/O work on SATA.
+  A failed write may have written its earlier chunks. Host test:
+  `tests/host/test_storage_ahci_chunked_xfer_w3u_c1.cpp`.
 
 Pending: NCQ (slots 0..31 concurrent reads via FPDMA Queued),
 hotplug, port multipliers. None needed for read+write+flush
@@ -175,6 +194,17 @@ RAM-backed test device on every debug boot: write, read,
 out-of-range reject, discard (RAM backend implements it as
 "zero the range" so the hint is observable), zero-count
 reject, OOB-discard reject, hint counter advancement, flush.
+
+**RAID arrays (`kernel/drivers/storage/raid.cpp`, `md0`..`md3`).**
+`RaidDestroyArray` unregisters the array's block handle (and with it any
+partition views on it), so a destroyed array is no longer reachable and a
+later create gets a fresh handle (C-B41). The block-layer cookie is the
+array's `(array_id, epoch)` encoded in the pointer value, never dereferenced
+and never reused: an op that snapshotted the old handle before the
+unregister still carries the old epoch and fails, even after the slot is
+re-created. Before, cookies came from a 32-entry table that only grew, so
+the 33rd create failed, and destroy left the handle registered. Host test:
+`tests/host/test_storage_raid_destroy_w3u_c1.cpp`.
 
 ## FS-layer plumbing
 

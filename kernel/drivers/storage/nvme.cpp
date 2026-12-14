@@ -1995,6 +1995,88 @@ void FreeControllerDmaResources(Controller& ctrl)
     ctrl.prp_list_virt = nullptr;
 }
 
+// Stop the controller mastering host memory so FreeControllerDmaResources may
+// return its pages: CC.EN 1->0 and wait for CSTS.RDY=0 (NVMe base spec 2.0
+// sec 3.7.2: the reset aborts every outstanding command and deletes the I/O
+// queues), mask MSI-X, return the pool vector (IrqFreeVector clears the
+// handler and drains a CPU still inside it, so no handler reads io.cq after
+// it is freed), then clear PCI Command.BME. If neither RDY=0 nor the BME
+// write is confirmed, dma_quiesce_failed is set and the pages are leaked
+// instead of freed. Used by TeardownController and AbortBringUp; the caller
+// owns the controller exclusively (lifecycle lock held, or `online` never
+// published) and holds no lock the IRQ handler takes (cq_irq_lock).
+void StopControllerDma(Controller& ctrl)
+{
+    bool disabled = false;
+    if (ctrl.mmio == nullptr)
+    {
+        disabled = true; // BAR0 never mapped: no queue was ever handed to it
+    }
+    else if (Reg32(ctrl, kRegCsts) == kMmioGone)
+    {
+        disabled = true; // the function no longer decodes MMIO
+    }
+    else
+    {
+        const u32 cc = Reg32(ctrl, kRegCc);
+        if ((cc & kCcEnable) != 0u)
+        {
+            Reg32(ctrl, kRegCc) = cc & ~kCcEnable;
+        }
+        disabled = WaitControllerNotReady(ctrl);
+    }
+
+    bool bus_master_off = false;
+    if (ctrl.has_pci_addr)
+    {
+        if (ctrl.irq_vector != 0u)
+        {
+            pci::PciMsixFunctionMask(ctrl.pci_addr);
+        }
+        const u32 cmd_status = pci::PciConfigRead32(ctrl.pci_addr, 0x04);
+        if (cmd_status != 0xFFFFFFFFu)
+        {
+            const u16 cmd = static_cast<u16>(cmd_status & 0xFFFFu);
+            if ((cmd & kPciCmdBusMaster) != 0u)
+            {
+                pci::PciConfigWrite32(ctrl.pci_addr, 0x04, static_cast<u32>(static_cast<u16>(cmd & ~kPciCmdBusMaster)));
+            }
+            bus_master_off = true;
+        }
+    }
+    if (ctrl.irq_vector != 0u)
+    {
+        arch::IrqFreeVector(ctrl.irq_vector);
+        ctrl.irq_vector = 0u;
+        ctrl.msix_route = {};
+    }
+    if (!disabled && !bus_master_off)
+    {
+        __atomic_store_n(&ctrl.dma_quiesce_failed, true, __ATOMIC_RELEASE);
+        KLOG_ERROR("drivers/nvme", "controller did not stop DMA (RDY stuck, BME unwritable); its pages are leaked");
+    }
+}
+
+// Undo a bring-up that failed after BringUpControllerBound enabled bus
+// mastering. The controller may be enabled (CC.EN=1) with the admin / I/O
+// queues and the IDENTIFY / staging pages programmed into it, so it is
+// stopped before any page goes back to the allocator (C-U2): freeing first
+// let a still-enabled controller DMA completions into recycled frames.
+void AbortBringUp(Controller& ctrl)
+{
+    for (u32 i = 0u; i < kNvmeMaxNamespaces; ++i)
+    {
+        if (ctrl.ns_block_handles[i] != kBlockHandleInvalid)
+        {
+            (void)BlockDeviceUnregister(ctrl.ns_block_handles[i]);
+            ctrl.ns_block_handles[i] = kBlockHandleInvalid;
+        }
+    }
+    ctrl.block_handle = kBlockHandleInvalid;
+    StopControllerDma(ctrl);
+    FreeControllerDmaResources(ctrl);
+}
+
 // Bring-up body; runs with ctrl.dma attached (BringUpController below).
 bool BringUpControllerBound(const pci::Device& dev, u32 ctrl_idx)
 {
@@ -2059,6 +2141,7 @@ bool BringUpControllerBound(const pci::Device& dev, u32 ctrl_idx)
     if (bar0.size == 0 || bar0.is_io)
     {
         core::Log(core::LogLevel::Error, "drivers/nvme", "BAR0 missing or I/O — not a valid NVMe controller");
+        AbortBringUp(ctrl);
         return false;
     }
     ctrl.bar0_is_64bit = bar0.is_64bit;
@@ -2078,6 +2161,7 @@ bool BringUpControllerBound(const pci::Device& dev, u32 ctrl_idx)
         if (mapped == nullptr)
         {
             core::DebugPanicOrWarn("drivers/nvme", "MapMmio failed for BAR0");
+            AbortBringUp(ctrl);
             return false;
         }
         mmio = static_cast<volatile u8*>(mapped);
@@ -2122,6 +2206,7 @@ bool BringUpControllerBound(const pci::Device& dev, u32 ctrl_idx)
     if (ctrl.mps_min > kHostMpsEncoding || ctrl.mps_max < kHostMpsEncoding)
     {
         core::Log(core::LogLevel::Error, "drivers/nvme", "controller cannot operate at 4 KiB host page size");
+        AbortBringUp(ctrl);
         return false;
     }
 
@@ -2139,13 +2224,13 @@ bool BringUpControllerBound(const pci::Device& dev, u32 ctrl_idx)
     if (!ResetAndEnable(ctrl))
     {
         core::Log(core::LogLevel::Error, "drivers/nvme", "reset / enable sequence failed");
-        FreeControllerDmaResources(ctrl);
+        AbortBringUp(ctrl);
         return false;
     }
 
     if (!IdentifyController(ctrl))
     {
-        FreeControllerDmaResources(ctrl);
+        AbortBringUp(ctrl);
         return false;
     }
 
@@ -2167,13 +2252,13 @@ bool BringUpControllerBound(const pci::Device& dev, u32 ctrl_idx)
 
     if (!EnumerateNamespaces(ctrl))
     {
-        FreeControllerDmaResources(ctrl);
+        AbortBringUp(ctrl);
         return false;
     }
     if (ctrl.ns_sector_count == 0u || ctrl.ns_sector_size == 0u)
     {
         core::Log(core::LogLevel::Error, "drivers/nvme", "namespace reports zero geometry");
-        FreeControllerDmaResources(ctrl);
+        AbortBringUp(ctrl);
         return false;
     }
 
@@ -2194,14 +2279,14 @@ bool BringUpControllerBound(const pci::Device& dev, u32 ctrl_idx)
 
     if (!CreateIoQueues(ctrl))
     {
-        FreeControllerDmaResources(ctrl);
+        AbortBringUp(ctrl);
         return false;
     }
 
     if (!RegisterAsBlockDevice(ctrl))
     {
         core::Log(core::LogLevel::Error, "drivers/nvme", "block-layer registration failed");
-        FreeControllerDmaResources(ctrl);
+        AbortBringUp(ctrl);
         return false;
     }
 
@@ -2653,33 +2738,7 @@ void TeardownController(Controller& ctrl)
         ctrl.prev_ns_block_handles[i] = kBlockHandleInvalid;
     }
 
-    if (ctrl.mmio != nullptr && Reg32(ctrl, kRegCsts) != kMmioGone)
-    {
-        const u32 cc = Reg32(ctrl, kRegCc);
-        if ((cc & kCcEnable) != 0u)
-        {
-            Reg32(ctrl, kRegCc) = cc & ~kCcEnable;
-            (void)WaitReady(ctrl, 0u);
-        }
-    }
-    if (ctrl.has_pci_addr)
-    {
-        if (ctrl.irq_vector != 0u)
-        {
-            pci::PciMsixFunctionMask(ctrl.pci_addr);
-        }
-        const u32 cmd_status = pci::PciConfigRead32(ctrl.pci_addr, 0x04);
-        if (cmd_status != 0xFFFFFFFFu)
-        {
-            const u16 cmd = static_cast<u16>(cmd_status & 0xFFFFu);
-            if ((cmd & kPciCmdBusMaster) != 0u)
-            {
-                const u16 new_cmd = static_cast<u16>(cmd & ~kPciCmdBusMaster);
-                pci::PciConfigWrite32(ctrl.pci_addr, 0x04, static_cast<u32>(new_cmd));
-            }
-        }
-    }
-
+    StopControllerDma(ctrl);
     FreeControllerDmaResources(ctrl);
     NvmeDmaDetach(ctrl);
 
