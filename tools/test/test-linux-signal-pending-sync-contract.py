@@ -93,7 +93,14 @@ class LinuxSignalPendingSyncContract(unittest.TestCase):
         dispatch = function_body(self.deliver_cpp, r"bool\s+LinuxSignalCheckAndDeliver")
         self.assertIn("ProcessLinuxSignalPendingSnapshot", pick)
         self.assertIn("ProcessLinuxSignalBit(sig)", pick)
-        self.assertIn("ProcessLinuxSignalClaimPending(p, sig)", dispatch)
+        # The exact-bit claim lives in the shared LinuxClaimSignal (thread set
+        # first, then the process set), used by the return path, signalfd and
+        # rt_sigtimedwait alike.
+        self.assertIn("LinuxClaimSignal(p, tid, ::duetos::core::ProcessLinuxSignalBit(sig), &claimed)", dispatch)
+        claim = function_body(self.deliver_cpp, r"bool\s+LinuxClaimSignal")
+        self.assertIn("ProcessLinuxThreadSignalClaim(p, tid, sig", claim)
+        self.assertIn("ProcessLinuxSignalClaimPending(p, sig)", claim)
+        self.assertLess(claim.index("ProcessLinuxThreadSignalClaim"), claim.index("ProcessLinuxSignalClaimPending"))
         # Rollbacks re-publish the exact claimed instance (bit + queued info).
         self.assertGreaterEqual(dispatch.count("UnclaimSignal(p, claimed)"), 3)
         self.assertIn("ProcessLinuxSignalRestorePending", dispatch)
@@ -107,11 +114,17 @@ class LinuxSignalPendingSyncContract(unittest.TestCase):
 
     def test_signalfd_is_exact_claimant_and_copy_failure_is_non_consuming(self) -> None:
         read_body = function_body(self.async_cpp, r"i64\s+SignalfdRead")
-        self.assertIn("ProcessLinuxSignalClaimPending(p, sig)", read_body)
-        self.assertIn("ProcessLinuxSignalTakeInfo(p, sig", read_body)
-        self.assertIn("ProcessLinuxSignalUnclaim(p, c.thread_tid, c.sig", read_body)
-        self.assertLess(read_body.index("CopyToUser"), read_body.index("ProcessLinuxSignalUnclaim"))
+        self.assertIn("LinuxClaimSignal(p, self_tid, s.mask, &claimed[claimed_count])", read_body)
+        self.assertIn("LinuxUnclaimSignal(p, claimed[i - 1])", read_body)
+        self.assertLess(read_body.index("CopyToUser"), read_body.index("LinuxUnclaimSignal"))
         self.assertNotIn("p->linux_pending_signals", read_body)
+        # The shared claim takes the exact bit plus that instance's queued
+        # info; the shared unclaim re-publishes both.
+        claim = function_body(self.deliver_cpp, r"bool\s+LinuxClaimSignal")
+        self.assertIn("ProcessLinuxSignalClaimPending(p, sig)", claim)
+        self.assertIn("ProcessLinuxSignalTakeInfo(p, sig", claim)
+        unclaim = function_body(self.deliver_cpp, r"void\s+LinuxUnclaimSignal")
+        self.assertIn("ProcessLinuxSignalUnclaim(p, claimed.thread_tid, claimed.sig", unclaim)
 
     def test_epoll_readiness_is_an_atomic_snapshot_not_async_lock_ownership(self) -> None:
         ready = function_body(self.async_cpp, r"u32\s+LinuxFdEpollReady")

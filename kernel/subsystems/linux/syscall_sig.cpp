@@ -5,18 +5,18 @@
  * rt_sigprocmask / sigaltstack / rt_sigreturn / rt_sigpending /
  * rt_sigsuspend / rt_sigtimedwait entry points.
  *
- * v0 has no actual signal delivery. The handlers persist state
- * where the caller probes it back (sigaction slot table, signal
- * mask) and otherwise either accept the call as a no-op (sigaltstack)
- * or return -EINTR (sigsuspend / sigtimedwait) so libc paths make
- * forward progress instead of -ENOSYS-crashing. rt_sigreturn on a
- * task without a signal frame is a fatal protocol violation: kill
- * the task rather than silently returning.
+ * Also the send path (LinuxSignalDeliverInfo: kill / tgkill / sigqueue /
+ * kernel raises). Handlers run from the syscall / IRQ return path
+ * (signal_deliver.cpp); rt_sigsuspend and rt_sigtimedwait sleep on the
+ * process signal wait queue. rt_sigreturn on a task without a signal frame
+ * is a fatal protocol violation: kill the task rather than silently
+ * returning.
  */
 
 #include "subsystems/linux/syscall_internal.h"
 #include "subsystems/linux/linux_exit_work.h"
 #include "subsystems/linux/signal_deliver.h"
+#include "subsystems/linux/linux_time_rules.h"
 
 #include "arch/x86_64/serial.h"
 #include "proc/process.h"
@@ -26,50 +26,57 @@
 namespace duetos::subsystems::linux::internal
 {
 
+
 // =====================================================
 // Real signal delivery — v0
 // =====================================================
 //
-// Default-action delivery only. Fatal signals (SIGTERM/SIGKILL/
-// SIGINT/SIGABRT/SIGSEGV/SIGFPE/SIGBUS/SIGHUP/SIGQUIT/SIGPIPE/
-// SIGUSR1/SIGUSR2) terminate the target process via
-// SchedKillByProcess; non-fatal signals sit in the pending bitmap
-// where signalfd / rt_sigpending can observe them. User-installed
-// handlers (sigaction with handler_va not in {SIG_DFL=0,
-// SIG_IGN=1}) are recorded as pending but not invoked — real
-// trampoline + sigreturn is its own slice.
+// Fatal-default signals (LinuxSignalIsFatalDefault) left at SIG_DFL
+// terminate the target process via SchedKillByProcess -- at send time when
+// the target does not block the signal (SIGKILL always), otherwise when it is
+// unblocked (LinuxSignalCheckAndDeliver). A blocked one stays pending, so
+// sigwait / signalfd can take it. Signals raised straight into the pending
+// set (interval timers: SIGALRM / SIGVTALRM / SIGPROF, syscall_timer.cpp)
+// reach the same return-path decision. Non-fatal signals sit in the pending
+// bitmap where signalfd / rt_sigpending / rt_sigtimedwait can observe
+// them. User-installed handlers (sigaction with handler_va not in
+// {SIG_DFL=0, SIG_IGN=1}) stay pending until the syscall / IRQ
+// return path builds the rt_sigframe (signal_deliver.cpp).
 
+// Linux default actions (signal(7); kernel/signal.c SIG_KERNEL_IGNORE_MASK /
+// SIG_KERNEL_STOP_MASK): ignore = SIGCHLD, SIGURG, SIGWINCH; continue =
+// SIGCONT; stop = SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU. Every other signal
+// 1..64 terminates the process: SIGALRM / SIGVTALRM / SIGPROF, SIGSTKFLT,
+// SIGIO, SIGPWR, the core-dump class (SIGQUIT SIGILL SIGTRAP SIGABRT SIGBUS
+// SIGFPE SIGSEGV SIGXCPU SIGXFSZ SIGSYS; no core file is written) and every
+// real-time signal SIGRTMIN..SIGRTMAX. Written as "1..64 minus the
+// non-terminating set" so no terminate-by-default signal can fall out of an
+// explicit allow-list.
 bool LinuxSignalIsFatalDefault(u32 signum)
 {
-    constexpr u32 kSIGHUP = 1;
-    constexpr u32 kSIGINT = 2;
-    constexpr u32 kSIGQUIT = 3;
-    constexpr u32 kSIGABRT = 6;
-    constexpr u32 kSIGBUS = 7;
-    constexpr u32 kSIGFPE = 8;
-    constexpr u32 kSIGKILL = 9;
-    constexpr u32 kSIGUSR1 = 10;
-    constexpr u32 kSIGSEGV = 11;
-    constexpr u32 kSIGUSR2 = 12;
-    constexpr u32 kSIGPIPE = 13;
-    constexpr u32 kSIGTERM = 15;
+    constexpr u32 kSIGCHLD = 17;
+    constexpr u32 kSIGCONT = 18;
+    constexpr u32 kSIGSTOP = 19;
+    constexpr u32 kSIGTSTP = 20;
+    constexpr u32 kSIGTTIN = 21;
+    constexpr u32 kSIGTTOU = 22;
+    constexpr u32 kSIGURG = 23;
+    constexpr u32 kSIGWINCH = 28;
+    if (signum == 0 || signum >= core::Process::kLinuxSignalCount)
+        return false;
     switch (signum)
     {
-    case kSIGHUP:
-    case kSIGINT:
-    case kSIGQUIT:
-    case kSIGABRT:
-    case kSIGBUS:
-    case kSIGFPE:
-    case kSIGKILL:
-    case kSIGUSR1:
-    case kSIGSEGV:
-    case kSIGUSR2:
-    case kSIGPIPE:
-    case kSIGTERM:
-        return true;
-    default:
+    case kSIGCHLD:
+    case kSIGCONT:
+    case kSIGSTOP:
+    case kSIGTSTP:
+    case kSIGTTIN:
+    case kSIGTTOU:
+    case kSIGURG:
+    case kSIGWINCH:
         return false;
+    default:
+        return true;
     }
 }
 
@@ -138,6 +145,10 @@ i64 LinuxSignalDeliverInfo(core::Process* target, const core::LinuxSigInfo& info
     const i64 send_rc = core::ProcessLinuxSignalSend(target, info, target_tid, override_rlimit, queued_out);
     if (send_rc != 0)
         return send_rc;
+    // poll / select / epoll_wait sleep on the shared poll queue, not on the
+    // process signal queue: wake them so a signalfd that just became readable
+    // or a now-pending handled signal (-EINTR) is seen at once.
+    LinuxPollEventWake();
     arch::SerialWrite("[linux/signal] deliver pid=");
     arch::SerialWriteHex(target->pid);
     arch::SerialWrite(" sig=");
@@ -147,7 +158,17 @@ i64 LinuxSignalDeliverInfo(core::Process* target, const core::LinuxSigInfo& info
     arch::SerialWrite("\n");
     if (force_default || handler == kSigDfl)
     {
-        if (LinuxSignalIsFatalDefault(signum) || signum == kSIGKILL)
+        // Linux applies a fatal default only when the signal is not blocked
+        // (complete_signal / sig_fatal); a blocked one stays pending for
+        // sigwait / signalfd, and the return path terminates the process if
+        // it is unblocked while still pending. The mask is read under the
+        // delivery lock, after the publication above, so an unblock racing
+        // this send either is seen here or sees the pending bit on its own
+        // syscall return. SIGKILL cannot be blocked.
+        u64 target_mask = 0;
+        (void)LinuxSignalUpdateMask(target, 0, false, 0, &target_mask);
+        const bool blocked = (target_mask & core::ProcessLinuxSignalBit(signum)) != 0;
+        if (signum == kSIGKILL || (LinuxSignalIsFatalDefault(signum) && !blocked))
         {
             // Publish the signaled exit BEFORE killing so the final reap
             // forwards was_signaled / exit_signal to the parent's wait4.
@@ -157,8 +178,8 @@ i64 LinuxSignalDeliverInfo(core::Process* target, const core::LinuxSigInfo& info
             (void)sched::SchedKillByProcess(target);
             return 0;
         }
-        // Non-fatal default: just leaves the bit set in the pending
-        // bitmap. signalfd / rt_sigpending will observe it.
+        // Non-fatal default, or a blocked fatal one: the bit stays in the
+        // pending set. signalfd / rt_sigpending / rt_sigtimedwait observe it.
         return 0;
     }
     // User handler installed. The bit stays pending; the dispatcher's
@@ -183,7 +204,9 @@ i64 LinuxSignalDeliverInfo(core::Process* target, const core::LinuxSigInfo& info
 //   0x18  sa_mask (u64, first u64 of the sigset)
 i64 DoRtSigaction(u64 signum, u64 new_act, u64 old_act, u64 sigsetsize)
 {
-    (void)sigsetsize; // we always store a single u64 mask
+    // Linux: sigsetsize must be exactly sizeof(sigset_t) (8 on x86_64).
+    if (sigsetsize != kLinuxSigsetBytes)
+        return kEINVAL;
     if (signum == 0 || signum >= core::Process::kLinuxSignalCount)
         return kEINVAL;
     // POSIX: SIGKILL (9) and SIGSTOP (19) MUST NOT have user-installable
@@ -251,7 +274,8 @@ i64 DoRtSigaction(u64 signum, u64 new_act, u64 old_act, u64 sigsetsize)
 //   how == 2 SIG_SETMASK — mask  = set
 i64 DoRtSigprocmask(u64 how, u64 user_set, u64 user_oldset, u64 sigsetsize)
 {
-    (void)sigsetsize;
+    if (sigsetsize != kLinuxSigsetBytes)
+        return kEINVAL;
     constexpr u64 kSigSetMask = 2;
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
@@ -317,24 +341,25 @@ i64 DoRtSigreturn(arch::TrapFrame* frame)
 // bitmap that LinuxSignalDeliver populates. The mask the caller
 // has blocked via rt_sigprocmask doesn't filter the bitmap; in
 // real Linux, blocked-and-pending IS the result, which is exactly
-// what we report.
+// what we report. Linux accepts any sigsetsize up to sizeof(sigset_t) and
+// copies exactly that many bytes (0 copies nothing and succeeds).
 i64 DoRtSigpending(u64 user_set, u64 sigsetsize)
 {
-    (void)sigsetsize;
+    if (sigsetsize > kLinuxSigsetBytes)
+        return kEINVAL;
+    if (sigsetsize == 0)
+        return 0;
     if (user_set == 0)
         return kEFAULT;
     core::Process* p = core::CurrentProcess();
     // Linux reports the thread's private set united with the shared set.
     const u64 pending = core::ProcessLinuxSignalPendingSnapshot(p) |
                         core::ProcessLinuxThreadSignalPendingSnapshot(p, sched::CurrentTaskId());
-    if (!mm::CopyToUser(reinterpret_cast<void*>(user_set), &pending, sizeof(pending)))
+    if (!mm::CopyToUser(reinterpret_cast<void*>(user_set), &pending, sigsetsize))
         return kEFAULT;
     return 0;
 }
 
-// rt_sigsuspend / sigtimedwait. Without signal delivery these
-// would block forever; -EINTR mirrors what a signal-aware caller
-// would see, prompting most libc paths to retry.
 // rt_sigsuspend(mask, sigsetsize): install `mask` temporarily and sleep
 // until a handled signal is pending. The handler frame delivered on this
 // syscall's return records the ORIGINAL mask, so sigreturn restores it
@@ -342,7 +367,7 @@ i64 DoRtSigpending(u64 user_set, u64 sigsetsize)
 // syscall exit restores it (LinuxSigsuspendRestoreIfPending). Always -EINTR.
 i64 DoRtSigsuspend(u64 user_mask, u64 sigsetsize)
 {
-    if (sigsetsize != sizeof(u64))
+    if (sigsetsize != kLinuxSigsetBytes)
         return kEINVAL;
     u64 mask = 0;
     if (!mm::CopyFromUser(&mask, reinterpret_cast<const void*>(user_mask), sizeof(mask)))
@@ -358,13 +383,110 @@ i64 DoRtSigsuspend(u64 user_mask, u64 sigsetsize)
     (void)LinuxInterruptibleWait(p, ~u64{0});
     return kEINTR;
 }
+// rt_sigtimedwait(set, info, timeout, sigsetsize): take one pending signal
+// of `set` (SIGKILL / SIGSTOP are never taken) and return its number, filling
+// `info` when non-NULL. With none pending, sleep until one arrives (each
+// publication wakes Process::linux_signal_wq), the timeout passes (-EAGAIN;
+// NULL waits forever), or a handled signal outside the set is pending or the
+// task is cancelled (-EINTR). A zero timeout polls once, after raising any
+// due timer, and answers -EAGAIN even with some other handled signal pending:
+// Linux do_sigtimedwait sleeps only for a non-zero timeout and reports
+// -EINTR only for a sleep a signal cut short. A failed `info` copy-out puts
+// the signal back and returns -EFAULT.
+// The caller normally blocks the waited set first (the sigwait contract). A
+// blocked signal is never acted on by the send path or the return path --
+// even a fatal-default one stays pending (LinuxSignalDeliverInfo) -- so it
+// waits here. An unblocked handled signal of the set may be taken by
+// whichever consumer claims it first; each instance is claimed exactly once.
 i64 DoRtSigtimedwait(u64 user_mask, u64 user_info, u64 user_ts, u64 sigsetsize)
 {
-    (void)user_mask;
-    (void)user_info;
-    (void)user_ts;
-    (void)sigsetsize;
-    return kEINTR;
+    if (sigsetsize != kLinuxSigsetBytes)
+        return kEINVAL;
+    u64 set = 0;
+    if (!mm::CopyFromUser(&set, reinterpret_cast<const void*>(user_mask), sizeof(set)))
+        return kEFAULT;
+    constexpr u32 kSIGKILL = 9;
+    constexpr u32 kSIGSTOP = 19;
+    set &= ~(core::ProcessLinuxSignalBit(kSIGKILL) | core::ProcessLinuxSignalBit(kSIGSTOP));
+    u64 deadline = ~u64{0};
+    bool poll_once = false;
+    if (user_ts != 0)
+    {
+        struct
+        {
+            i64 tv_sec;
+            i64 tv_nsec;
+        } ts;
+        if (!mm::CopyFromUser(&ts, reinterpret_cast<const void*>(user_ts), sizeof(ts)))
+            return kEFAULT;
+        if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= static_cast<i64>(kLinuxNsPerSec))
+            return kEINVAL;
+        const u64 timeout_ns = LinuxTimespecToNs(ts.tv_sec, ts.tv_nsec);
+        poll_once = timeout_ns == 0;
+        const u64 ticks = LinuxNsToTicksCeil(timeout_ns, sched::kSchedTickNs);
+        const u64 now = sched::SchedNowTicks();
+        deadline = (ticks >= ~u64{0} - now) ? ~u64{0} - 1 : now + ticks;
+    }
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return kEINVAL;
+    // Readiness check of the wait: claim one pending signal of `set` for the
+    // calling thread (stack-owned context; runs with no spinlock held).
+    struct WaitCtx
+    {
+        core::Process* p;
+        u64 tid;
+        u64 set;
+        LinuxClaimedSignal claim;
+    };
+    WaitCtx ctx{p, sched::CurrentTaskId(), set, LinuxClaimedSignal{}};
+    bool (*const claim_one)(void*) = [](void* raw) -> bool
+    {
+        auto* c = static_cast<WaitCtx*>(raw);
+        if (!LinuxClaimSignal(c->p, c->tid, c->set, &c->claim))
+            return false;
+        if (c->claim.rearm)
+            core::ProcessLinuxSignalRestorePending(c->p, core::ProcessLinuxSignalBit(c->claim.sig));
+        return true;
+    };
+    LinuxWaitResult wait_result = LinuxWaitResult::Deadline;
+    if (poll_once)
+    {
+        LinuxAlarmCheckAndRaise(p);
+        if (claim_one(&ctx))
+            wait_result = LinuxWaitResult::Ready;
+    }
+    else
+    {
+        wait_result = LinuxInterruptibleWaitUntil(p, deadline, claim_one, &ctx);
+    }
+    switch (wait_result)
+    {
+    case LinuxWaitResult::Ready:
+        break;
+    case LinuxWaitResult::Deadline:
+        return kEAGAIN;
+    case LinuxWaitResult::Interrupted:
+    case LinuxWaitResult::Cancelled:
+        return kEINTR;
+    }
+    LinuxClaimedSignal& claim = ctx.claim;
+    if (user_info != 0)
+    {
+        LinuxSiginfoT info{};
+        LinuxFillClaimedSiginfo(p, claim, &info);
+        if (!mm::CopyToUser(reinterpret_cast<void*>(user_info), &info, sizeof(info)))
+        {
+            LinuxUnclaimSignal(p, claim);
+            return kEFAULT;
+        }
+    }
+    else
+    {
+        // Consuming a timer signal resolves its overrun count even unread.
+        LinuxResolveClaimedTimer(p, claim);
+    }
+    return static_cast<i64>(claim.sig);
 }
 
 } // namespace duetos::subsystems::linux::internal

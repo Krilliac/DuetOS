@@ -6,10 +6,11 @@
  * bottoms out in) plus clock_gettime / gettimeofday / time /
  * nanosleep / times / clock_getres / clock_nanosleep.
  *
- * v0 has no RTC integration, so CLOCK_REALTIME ≈ boot. Real
- * epoch tracking waits for the RTC driver to lock on. Sleeps
- * round up to whole 10 ms scheduler ticks; nothing can interrupt
- * a sleep mid-flight (no signal delivery yet).
+ * CLOCK_REALTIME derives from the canonical time::RealtimeFiletime()
+ * (RTC-backed) plus the settimeofday offset. Sleeps round up to whole
+ * 10 ms scheduler ticks and end early with -EINTR when a handled signal
+ * is pending. Clock-id classification, the timespec conversion and the
+ * TIMER_ABSTIME arithmetic are pure rules in linux_time_rules.h.
  */
 
 #include "subsystems/linux/syscall_internal.h"
@@ -23,6 +24,7 @@
 #include "mm/address_space.h"
 #include "mm/vdso_vvar.h"
 #include "sched/sched.h"
+#include "subsystems/linux/linux_time_rules.h"
 #include "subsystems/linux/signal_source_rules.h"
 
 namespace duetos::subsystems::linux::internal
@@ -33,8 +35,11 @@ namespace
 
 // Value of a decoded CPU-time clock in ns. id 0 = the caller's own
 // process / thread; other ids must name a live process (ProcessCpu) or a
-// live process-backed thread (ThreadCpu). Linux reports -EINVAL for a
-// clock whose target does not exist.
+// live thread of the caller's own thread group (ThreadCpu: Linux
+// lookup_task() refuses a thread outside the group). Linux reports -EINVAL
+// for a clock whose target does not exist or may not be used, so a foreign
+// tid -- including a Win32 or native thread -- reads exactly like a missing
+// one and the clock is no thread-existence oracle.
 i64 LinuxCpuClockNowNs(const LinuxCpuClockId& clock, u64* out)
 {
     if (clock.kind == LinuxClockKind::ThreadCpu)
@@ -42,9 +47,18 @@ i64 LinuxCpuClockNowNs(const LinuxCpuClockId& clock, u64* out)
         u64 utime = 0;
         u64 stime = 0;
         if (clock.id == 0 || clock.id == sched::CurrentTaskId())
+        {
             sched::SchedCurrentTaskCpuTicks(&utime, &stime);
-        else if (!sched::SchedTaskCpuTicksById(clock.id, &utime, &stime))
-            return kEINVAL;
+        }
+        else
+        {
+            // Thread ids are never reused, so a task that exits between the
+            // group check and the tick read just fails the read (-EINVAL).
+            const core::Process* self = core::CurrentProcess();
+            if (self == nullptr || !sched::SchedTaskBelongsToProcessByTid(clock.id, self) ||
+                !sched::SchedTaskCpuTicksById(clock.id, &utime, &stime))
+                return kEINVAL;
+        }
         *out = LinuxCpuClockValueNs(clock.which, utime, stime, sched::kSchedTickNs);
         return 0;
     }
@@ -80,6 +94,10 @@ i64 LinuxCpuClockNowNs(const LinuxCpuClockId& clock, u64* out)
 // Linux and Win32 (SYS_GETTIME_FT) wall-clock surfaces always agree.
 // Aligned i64 writes are atomic on x86_64; no spinlock needed.
 i64 g_realtime_offset_ns = 0;
+
+// adjtimex(ADJ_TAI) offset in seconds: CLOCK_TAI = CLOCK_REALTIME + this.
+// 0 until an NTP daemon sets it, as on Linux. Aligned i32; no lock.
+i32 g_ntp_tai = 0;
 
 constexpr u64 kClockRealtime = 0;
 constexpr u64 kClockMonotonic = 1;
@@ -178,6 +196,90 @@ i64 CheckTimeSetCap()
     return 0;
 }
 
+// Current reading of a wall / TAI / monotonic clock, through the same
+// vDSO-coherent source clock_gettime uses so an absolute deadline computed
+// from a user-space read is compared on the axis it came from.
+u64 ClockAxisNowNs(LinuxClockAxis axis)
+{
+    if (axis == LinuxClockAxis::Monotonic)
+        return VdsoCoherentNs(/*realtime=*/false);
+    const u64 wall = VdsoCoherentNs(/*realtime=*/true);
+    if (axis != LinuxClockAxis::Tai)
+        return wall;
+    const i64 tai_ns = static_cast<i64>(g_ntp_tai) * static_cast<i64>(kLinuxNsPerSec);
+    if (tai_ns >= 0)
+        return wall + static_cast<u64>(tai_ns);
+    const u64 back = static_cast<u64>(-tai_ns);
+    return wall > back ? wall - back : 0;
+}
+
+// Relative sleep of `ns`, rounded up to whole scheduler ticks (a sub-tick
+// sleep still yields one tick). A handled signal (including one raised by an
+// interval / POSIX timer expiring during the sleep) or task cancellation ends
+// it early: kEINTR, with the unslept part in *left_ns (never more than `ns`).
+// A complete sleep returns 0 with *left_ns = 0. Process context.
+i64 SleepRelativeNs(u64 ns, u64* left_ns)
+{
+    *left_ns = 0;
+    const u64 ticks = LinuxNsToTicksCeil(ns, sched::kSchedTickNs);
+    if (ticks == 0)
+        return 0;
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+    {
+        sched::SchedSleepTicks(ticks);
+        return 0;
+    }
+    const u64 start = sched::SchedNowTicks();
+    const u64 deadline = (ticks > ~u64{0} - start) ? ~u64{0} - 1 : start + ticks;
+    if (LinuxInterruptibleWait(p, deadline) == LinuxWaitResult::Deadline)
+        return 0;
+    const u64 now = sched::SchedNowTicks();
+    const u64 left_ticks = now < deadline ? deadline - now : 0;
+    u64 left = left_ticks > (~u64{0} / sched::kSchedTickNs) ? ~u64{0} : left_ticks * sched::kSchedTickNs;
+    if (left > ns)
+        left = ns;
+    *left_ns = left;
+    return kEINTR;
+}
+
+// Copy in and validate a struct timespec sleep request (EFAULT / EINVAL),
+// then convert it to ns without wrapping.
+i64 ReadSleepRequestNs(u64 user_req, u64* out_ns)
+{
+    struct
+    {
+        i64 tv_sec;
+        i64 tv_nsec;
+    } req;
+    if (!mm::CopyFromUser(&req, reinterpret_cast<const void*>(user_req), sizeof(req)))
+        return kEFAULT;
+    if (req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= static_cast<i64>(kLinuxNsPerSec))
+        return kEINVAL;
+    *out_ns = LinuxTimespecToNs(req.tv_sec, req.tv_nsec);
+    return 0;
+}
+
+// Relative sleep + `rem` copy-out shared by nanosleep and relative
+// clock_nanosleep. A complete sleep zeroes `rem`; an interrupted one stores
+// the unslept time.
+i64 SleepRelativeWithRem(u64 ns, u64 user_rem)
+{
+    u64 left_ns = 0;
+    const i64 rv = SleepRelativeNs(ns, &left_ns);
+    if (user_rem != 0)
+    {
+        struct
+        {
+            i64 tv_sec;
+            i64 tv_nsec;
+        } rem{static_cast<i64>(left_ns / kLinuxNsPerSec), static_cast<i64>(left_ns % kLinuxNsPerSec)};
+        if (!mm::CopyToUser(reinterpret_cast<void*>(user_rem), &rem, sizeof(rem)))
+            return kEFAULT;
+    }
+    return rv;
+}
+
 } // namespace
 
 i64 LinuxRealtimeOffsetNs()
@@ -214,25 +316,25 @@ u64 NowNs()
 // CLOCK_REALTIME_COARSE route through `RealtimeNs()`, which derives
 // from the canonical `time::RealtimeFiletime()` so this surface and
 // the Win32 SYS_GETTIME_FT surface always observe the same RTC.
-// Every other clock id reads the HPET monotonic counter directly.
+// CLOCK_TAI adds the adjtimex TAI offset; the monotonic / boot clocks read
+// the monotonic counter; the CPU-time clocks read tick totals. Ids Linux has
+// no k_clock for (10, 12+, clock fds) and the alarm clocks are -EINVAL.
 i64 DoClockGetTime(u64 clk_id, u64 user_ts)
 {
     u64 ns = 0;
-    const LinuxCpuClockId cpu = LinuxDecodeCpuClock(clk_id);
-    if (cpu.kind != LinuxClockKind::Invalid)
+    const LinuxPosixClock clock = LinuxClassifyPosixClock(clk_id);
+    if (clock.read_rc != 0)
+        return clock.read_rc; // unknown id, clock fd, or an alarm clock (no RTC wake alarm)
+    if (clock.axis == LinuxClockAxis::ProcessCpu || clock.axis == LinuxClockAxis::ThreadCpu)
     {
         // CLOCK_PROCESS_CPUTIME_ID / CLOCK_THREAD_CPUTIME_ID and the
         // dynamic per-pid / per-thread CPU clocks (tick granularity).
-        if (const i64 rc = LinuxCpuClockNowNs(cpu, &ns); rc != 0)
+        if (const i64 rc = LinuxCpuClockNowNs(clock.cpu, &ns); rc != 0)
             return rc;
-    }
-    else if (static_cast<i64>(static_cast<i32>(static_cast<u32>(clk_id))) < 0)
-    {
-        return kEINVAL; // negative id that is not a CPU clock (clock fd)
     }
     else
     {
-        ns = VdsoCoherentNs(ClockHonorsOffset(clk_id));
+        ns = ClockAxisNowNs(clock.axis);
     }
     struct
     {
@@ -282,62 +384,17 @@ i64 DoTime(u64 user_tloc)
     return static_cast<i64>(secs);
 }
 
-// Linux: nanosleep(req, rem). v0 rounds the request up to whole
-// scheduler ticks (10 ms each at 100 Hz). A handled signal (including
-// one raised by an interval / POSIX timer expiring during the sleep)
-// ends it early with -EINTR and the unslept time in `rem`; a complete
-// sleep zeroes `rem`.
+// Linux: nanosleep(req, rem). Rounds the request up to whole scheduler
+// ticks (10 ms each at 100 Hz). A handled signal (including one raised by an
+// interval / POSIX timer expiring during the sleep) ends it early with
+// -EINTR and the unslept time in `rem`; a complete sleep zeroes `rem`.
+// The request saturates instead of wrapping (B53: 2^64 ns used to compute 0).
 i64 DoNanosleep(u64 user_req, u64 user_rem)
 {
-    struct
-    {
-        i64 tv_sec;
-        i64 tv_nsec;
-    } req;
-    if (!mm::CopyFromUser(&req, reinterpret_cast<const void*>(user_req), sizeof(req)))
-        return kEFAULT;
-    if (req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1'000'000'000)
-        return kEINVAL;
-    const u64 ns = static_cast<u64>(req.tv_sec) * 1'000'000'000ull + static_cast<u64>(req.tv_nsec);
-    // Scheduler tick = 10 ms = 10_000_000 ns. Round up so a sub-
-    // tick sleep doesn't become zero.
-    const u64 ticks = (ns + 9'999'999ull) / 10'000'000ull;
-    u64 left_ns = 0;
-    i64 rv = 0;
-    if (ticks > 0)
-    {
-        core::Process* p = core::CurrentProcess();
-        if (p == nullptr)
-        {
-            sched::SchedSleepTicks(ticks);
-        }
-        else
-        {
-            const u64 start = sched::SchedNowTicks();
-            const u64 deadline = (ticks > ~u64{0} - start) ? ~u64{0} - 1 : start + ticks;
-            const LinuxWaitResult wr = LinuxInterruptibleWait(p, deadline);
-            if (wr != LinuxWaitResult::Deadline)
-            {
-                const u64 now = sched::SchedNowTicks();
-                const u64 left_ticks = now < deadline ? deadline - now : 0;
-                left_ns = left_ticks > (~u64{0} / sched::kSchedTickNs) ? ~u64{0} : left_ticks * sched::kSchedTickNs;
-                if (left_ns > ns)
-                    left_ns = ns;
-                rv = kEINTR;
-            }
-        }
-    }
-    if (user_rem != 0)
-    {
-        struct
-        {
-            i64 tv_sec;
-            i64 tv_nsec;
-        } rem{static_cast<i64>(left_ns / 1'000'000'000ull), static_cast<i64>(left_ns % 1'000'000'000ull)};
-        if (!mm::CopyToUser(reinterpret_cast<void*>(user_rem), &rem, sizeof(rem)))
-            return kEFAULT;
-    }
-    return rv;
+    u64 ns = 0;
+    if (const i64 rc = ReadSleepRequestNs(user_req, &ns); rc != 0)
+        return rc;
+    return SleepRelativeWithRem(ns, user_rem);
 }
 
 // Linux: times(buf). Returns the kernel's tick counter and fills struct
@@ -366,31 +423,69 @@ i64 DoTimes(u64 user_buf)
 
 // clock_getres(clk_id, res): clock resolution. Scheduler tick is
 // 10 ms; HPET-backed clocks are ~70 ns (see DoClockGetTime comment).
-// Use the coarser scheduler grain as the reported resolution.
+// Use the coarser scheduler grain as the reported resolution. The id is
+// validated exactly like clock_gettime (unknown ids, clock fds, alarm clocks
+// and a CPU clock naming no live task, or a thread outside the caller's
+// thread group, are -EINVAL), even when `res` is NULL.
 i64 DoClockGetres(u64 clk_id, u64 user_res)
 {
-    (void)clk_id;
+    const LinuxPosixClock clock = LinuxClassifyPosixClock(clk_id);
+    if (clock.read_rc != 0)
+        return clock.read_rc;
+    if (clock.axis == LinuxClockAxis::ProcessCpu || clock.axis == LinuxClockAxis::ThreadCpu)
+    {
+        u64 unused = 0;
+        if (const i64 rc = LinuxCpuClockNowNs(clock.cpu, &unused); rc != 0)
+            return rc;
+    }
     if (user_res == 0)
         return 0;
     struct
     {
         i64 tv_sec;
         i64 tv_nsec;
-    } ts = {0, 10'000'000}; // 10 ms
+    } ts = {0, static_cast<i64>(sched::kSchedTickNs)};
     if (!mm::CopyToUser(reinterpret_cast<void*>(user_res), &ts, sizeof(ts)))
         return kEFAULT;
     return 0;
 }
 
-// clock_nanosleep(clk_id, flags, req, rem): absolute or relative
-// sleep. Ignore flags (TIMER_ABSTIME would need monotonic-clock
-// diff math; we treat everything as relative for v0) and route
-// through DoNanosleep.
+// clock_nanosleep(clk_id, flags, req, rem). The clock is checked first
+// (LinuxClassifyPosixClock: -EINVAL / -EOPNOTSUPP), then the request
+// (-EFAULT / -EINVAL), then a dynamic CPU-time clock's target
+// (LinuxCpuClockNanosleepRc). Flag bits other than TIMER_ABSTIME are ignored, as on
+// Linux. Relative: nanosleep on the tick axis. TIMER_ABSTIME: sleep until the
+// clock reads `req`; a deadline already passed returns 0 at once, and `rem`
+// is never written (Linux drops rmtp for absolute sleeps). Each wake re-reads
+// the clock, so a CLOCK_REALTIME step backwards extends the sleep.
+// GAP: a CLOCK_REALTIME step forwards during an absolute sleep is seen only
+// when the current tick-axis step ends (Linux re-arms at once through
+// clock_was_set) — revisit if a caller needs prompt wakes on clock steps.
 i64 DoClockNanosleep(u64 clk_id, u64 flags, u64 user_req, u64 user_rem)
 {
-    (void)clk_id;
-    (void)flags;
-    return DoNanosleep(user_req, user_rem);
+    const LinuxPosixClock clock = LinuxClassifyPosixClock(clk_id);
+    if (clock.nanosleep_rc != 0)
+        return clock.nanosleep_rc;
+    u64 req_ns = 0;
+    if (const i64 rc = ReadSleepRequestNs(user_req, &req_ns); rc != 0)
+        return rc;
+    if (clock.dynamic_cpu)
+    {
+        u64 unused = 0;
+        const bool target_ok = LinuxCpuClockNowNs(clock.cpu, &unused) == 0;
+        return LinuxCpuClockNanosleepRc(clock.cpu, sched::CurrentTaskId(), target_ok);
+    }
+    if ((flags & kLinuxTimerAbstime) == 0)
+        return SleepRelativeWithRem(req_ns, user_rem);
+    for (;;)
+    {
+        const u64 left = LinuxAbsSleepRemainingNs(req_ns, ClockAxisNowNs(clock.axis));
+        if (left == 0)
+            return 0;
+        u64 unslept = 0;
+        if (SleepRelativeNs(left, &unslept) != 0)
+            return kEINTR;
+    }
 }
 
 // Linux: clock_settime(clk_id, ts). Sets the wall-clock reading
@@ -520,7 +615,6 @@ constexpr i32 kStaUnsync = 0x0040;
 i32 g_ntp_status = kStaUnsync;
 i64 g_ntp_constant = 2;
 i64 g_ntp_tick = 10000; // 10 ms — matches our scheduler tick (100 Hz)
-i32 g_ntp_tai = 0;
 
 i64 DoClockAdjtime(u64 clk_id, u64 user_buf)
 {

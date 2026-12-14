@@ -102,7 +102,7 @@ linux,99,sysinfo,implemented,kernel/subsystems/linux/syscall_misc.cpp::DoSysinfo
 linux,100,times,implemented,kernel/subsystems/linux/syscall_time.cpp::DoTimes,none (handled in linux dispatcher)
 linux,101,ptrace,unimplemented,kernel/subsystems/linux/syscall_stub.cpp::DoPtrace,-ENOSYS / -EPERM (handler is a facade)
 linux,102,getuid,implemented,kernel/subsystems/linux/syscall_cred.cpp::DoGetUid,none (handled in linux dispatcher)
-linux,103,syslog,implemented,kernel/subsystems/linux/syscall_stub.cpp::DoSyslog,none (handled in linux dispatcher)
+linux,103,syslog,refused,kernel/subsystems/linux/syscall_stub.cpp::DoSyslog,-EPERM (handler never succeeds)
 linux,104,getgid,implemented,kernel/subsystems/linux/syscall_cred.cpp::DoGetGid,none (handled in linux dispatcher)
 linux,105,setuid,implemented,kernel/subsystems/linux/syscall_cred.cpp::DoSetuid,none (handled in linux dispatcher)
 linux,106,setgid,implemented,kernel/subsystems/linux/syscall_cred.cpp::DoSetgid,none (handled in linux dispatcher)
@@ -162,7 +162,7 @@ linux,159,adjtimex,implemented,kernel/subsystems/linux/syscall_time.cpp::DoAdjti
 linux,160,setrlimit,implemented,kernel/subsystems/linux/syscall_rlimit.cpp::DoSetrlimit,none (handled in linux dispatcher)
 linux,161,chroot,refused,kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysChroot),-EPERM
 linux,162,sync,implemented,kernel/subsystems/linux/syscall_stub.cpp::DoSync,none (handled in linux dispatcher)
-linux,163,acct,implemented,kernel/subsystems/linux/syscall_stub.cpp::DoAcct,none (handled in linux dispatcher)
+linux,163,acct,unimplemented,kernel/subsystems/linux/syscall_stub.cpp::DoAcct,-ENOSYS (handler is a facade)
 linux,164,settimeofday,implemented,kernel/subsystems/linux/syscall_time.cpp::DoSettimeofday,none (handled in linux dispatcher)
 linux,165,mount,refused,kernel/subsystems/linux/syscall_stub.cpp::DoMount,-EPERM (handler never succeeds)
 linux,166,umount2,refused,kernel/subsystems/linux/syscall_stub.cpp::DoUmount2,-EPERM (handler never succeeds)
@@ -316,7 +316,7 @@ linux,313,finit_module,refused,kernel/subsystems/linux/syscall.cpp::DispatchSysc
 linux,314,sched_setattr,refused,kernel/subsystems/linux/syscall_proc.cpp::DoSchedSetattr,-EINVAL (handler never succeeds)
 linux,315,sched_getattr,refused,kernel/subsystems/linux/syscall_proc.cpp::DoSchedGetattr,-EINVAL (handler never succeeds)
 linux,316,renameat2,implemented,kernel/subsystems/linux/syscall_fs_mut.cpp::DoRenameat2,none (handled in linux dispatcher)
-linux,317,seccomp,implemented,kernel/subsystems/linux/syscall_aux.cpp::DoSeccomp,none (handled in linux dispatcher)
+linux,317,seccomp,refused,kernel/subsystems/linux/syscall_aux.cpp::DoSeccomp,-EFAULT / -EINVAL / -EOPNOTSUPP (handler never succeeds)
 linux,318,getrandom,implemented,kernel/subsystems/linux/syscall_misc.cpp::DoGetRandom,none (handled in linux dispatcher)
 linux,319,memfd_create,implemented,kernel/subsystems/linux/extra_syscalls.cpp::DoMemfdCreate,none (handled in linux dispatcher)
 linux,320,kexec_file_load,refused,kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysKexecFileLoad),-EPERM

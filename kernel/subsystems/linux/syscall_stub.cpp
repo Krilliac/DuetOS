@@ -24,9 +24,10 @@
  *                             engine, but a bad fd still sees
  *                             -EBADF).
  *   - compat / tracing / mount group: ptrace (cap-gated, engine
- *                             absent), syslog (canned banner),
- *                             vhangup, acct, mount / umount2,
- *                             sync / syncfs, link / symlink,
+ *                             absent), syslog (-EPERM, dmesg_restrict
+ *                             model), vhangup, acct (-ENOSYS), mount /
+ *                             umount2, sync / syncfs (block-device
+ *                             flush), link / symlink,
  *                             set_thread_area / get_thread_area,
  *                             ioprio_get / ioprio_set. Each
  *                             returns the spec-correct errno for
@@ -37,6 +38,7 @@
 #include "subsystems/linux/syscall_internal.h"
 
 #include "arch/x86_64/serial.h"
+#include "fs/fat32.h"
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "sched/sched.h"
@@ -347,37 +349,19 @@ i64 DoPtrace(u64 request, u64 pid, u64 addr, u64 data)
     return kENOSYS;
 }
 
-// syslog(type, bufp, len): kernel log read/control. v0 has no
-// user-readable klog ring (kernel log lives on COM1 only), so:
-//   - SYSLOG_ACTION_READ_ALL (3): writes a canned single-line
-//     banner so a `dmesg` shaped probe gets non-empty output.
-//   - SYSLOG_ACTION_READ_CLEAR (4): same as READ_ALL.
-//   - SYSLOG_ACTION_SIZE_BUFFER (10): returns the banner len.
-//   - SYSLOG_ACTION_SIZE_UNREAD (9): returns 0 (already drained).
-//   - everything else: 0 (success no-op — close, open, console
-//     enable/disable, set-loglevel; all are nominal on v0).
+// syslog(type, bufp, len): kernel log read/control. Modelled as Linux
+// with kernel.dmesg_restrict = 1: every action, including an unknown type,
+// needs CAP_SYSLOG, which no DuetOS Linux process holds, so the answer is
+// -EPERM. The kernel log carries kernel addresses, so handing it to an
+// arbitrary ELF would leak the KASLR layout.
+// GAP: no privileged Linux reader of the klog ring — revisit with a
+// cap-gated klog copy-out (a CAP_SYSLOG mapping) if a Linux dmesg is needed.
 i64 DoSyslog(u64 type, u64 bufp, u64 len)
 {
-    static const char k_banner[] = "<6>DuetOS klog: serial-only on COM1; user-readable ring TBD\n";
-    constexpr u64 kBannerLen = sizeof(k_banner) - 1;
-    constexpr u64 kSyslogReadAll = 3;
-    constexpr u64 kSyslogReadClear = 4;
-    constexpr u64 kSyslogSizeUnread = 9;
-    constexpr u64 kSyslogSizeBuffer = 10;
-    if (type == kSyslogReadAll || type == kSyslogReadClear)
-    {
-        if (bufp == 0)
-            return kEFAULT;
-        const u64 to_copy = (len < kBannerLen) ? len : kBannerLen;
-        if (!mm::CopyToUser(reinterpret_cast<void*>(bufp), k_banner, to_copy))
-            return kEFAULT;
-        return static_cast<i64>(to_copy);
-    }
-    if (type == kSyslogSizeBuffer)
-        return static_cast<i64>(kBannerLen);
-    if (type == kSyslogSizeUnread)
-        return 0;
-    return 0;
+    (void)type;
+    (void)bufp;
+    (void)len;
+    return kEPERM;
 }
 
 // vhangup: revoke the controlling terminal. Linux requires
@@ -389,11 +373,13 @@ i64 DoVhangup()
     return kEPERM;
 }
 
-// acct(filename): BSD process accounting. We do no accounting.
+// acct(filename): BSD process accounting. DuetOS has none, so this is a
+// kernel built without CONFIG_BSD_PROCESS_ACCT: -ENOSYS (claiming success
+// would tell an accounting daemon records are being written).
 i64 DoAcct(u64 filename)
 {
     (void)filename;
-    return 0;
+    return kENOSYS;
 }
 
 // mount(source, target, fstype, flags, data): mount a filesystem.
@@ -415,24 +401,61 @@ i64 DoUmount2(u64 target, u64 flags)
     return kEPERM;
 }
 
-// sync / syncfs: flush cached writes to backing store. v0 FAT32
-// writes are synchronous (no page cache), so there's nothing to
-// flush.
+// sync / syncfs: make written data durable. FAT32 and DuetFS write through
+// to their block device (no file-level writeback cache), so the volatile
+// state is the device cache under each writable mounted volume. Both go
+// through the filesystem layer's own flush entry points, never the block
+// layer (subsystem isolation rule 4).
+
+// sync() cannot fail on Linux: always 0. Flushes every writable FAT32
+// volume with Fat32SyncStatus -- the flush FAT32 itself issues to order a
+// mutation, so a native process writing files already reaches it. Only a
+// caller holding kCapFsWrite flushes: every Linux file write is gated on it,
+// so without it nothing of the caller's is cached, and a sandboxed ELF must
+// not be able to issue device flushes in a loop (fsync's rule).
+// Each volume is read and flushed under its own lock: Fat32ForgetVolume
+// unpublishes the slot and then takes that same lock before it zeroes the
+// Volume, so a slot still published once the lock is held cannot be torn
+// down mid-read (an unlocked read could flush the zeroed block_handle 0).
+// GAP: DuetFS disk volumes have no fs-layer flush entry point, so sync()
+// leaves them to fsync / syncfs, which flush the fd's own volume — revisit
+// when fs/duetfs exports a per-mount flush.
+// GAP: a volume whose lock stays held past kSyncVolumeLockTicks (a wedged or
+// very long FAT32 operation) is skipped, not flushed, so sync() cannot hang
+// with it — revisit when fs/fat32 exports a blocking, revalidating flush.
 i64 DoSync()
 {
+    if (!core::ProcessHasCap(core::CurrentProcess(), core::kCapFsWrite))
+        return 0;
+    constexpr u64 kSyncVolumeLockTicks = 10 * fs::fat32::kFat32BestEffortTicks; // 5 s at 100 Hz
+    const u32 count = fs::fat32::Fat32VolumeCount(); // high-water slot index; empty slots are null
+    for (u32 index = 0; index < count; ++index)
+    {
+        const fs::fat32::Volume* volume = fs::fat32::Fat32Volume(index);
+        if (volume == nullptr)
+            continue;
+        if (!fs::fat32::Fat32BeginBestEffortForVolume(volume, kSyncVolumeLockTicks))
+            continue;
+        // Re-check under the lock: a Fat32ForgetVolume that unpublished the
+        // slot meanwhile is waiting for this lock to zero it.
+        if (fs::fat32::Fat32Volume(index) == volume && !fs::fat32::Fat32VolumeIsReadOnly(volume))
+            (void)fs::fat32::Fat32SyncStatus(volume);
+        fs::fat32::Fat32EndBestEffortForVolume(volume);
+    }
     return 0;
 }
+
+// syncfs(fd): flush the filesystem holding `fd`. With write-through backends
+// that is exactly fsync's per-volume device flush (DoFsync: the fd's FAT32 /
+// DuetFS device, a directory's mapped volume, nothing for RAM-backed and
+// read-only mounts; the same kCapFsWrite gate), so it delegates. An object
+// fsync rejects (-EINVAL: pipe, socket, tty, virtual file) lives on a
+// filesystem with nothing to write back: 0, as on Linux. -EBADF for a closed
+// fd and -EIO for a failed flush pass through.
 i64 DoSyncfs(u64 fd)
 {
-    core::Process* p = core::CurrentProcess();
-    if (p == nullptr || fd >= 16)
-        return kEBADF;
-    fd = util::MaskedIndex(fd, 16);
-    core::LinuxFdAcquired acquired{};
-    if (!core::LinuxFdAcquire(p, static_cast<u32>(fd), 0, &acquired))
-        return kEBADF;
-    core::LinuxFdAcquiredRelease(&acquired);
-    return 0;
+    const i64 rc = DoFsync(fd);
+    return rc == kEINVAL ? 0 : rc;
 }
 
 // DoRename moved to syscall_fs_mut.cpp (now wires through to

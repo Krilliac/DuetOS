@@ -28,6 +28,16 @@ WIN32_DIR = ROOT / "kernel/subsystems/win32"
 IPC_DIR = ROOT / "kernel/ipc"
 
 
+def is_digit_separator(source: str, index: int) -> bool:
+    """True for the ' of a C++14 digit separator (1'000'000), which is not a
+    character literal. The token holding it starts with a digit; a prefixed
+    character literal (L'x', u8'x') starts with a letter."""
+    start = index
+    while start > 0 and (source[start - 1].isalnum() or source[start - 1] in "_'"):
+        start -= 1
+    return start < index and source[start].isdigit()
+
+
 def code_only(source: str) -> str:
     """Blank comments while preserving includes, string literals, and lines."""
     masked = list(source)
@@ -52,6 +62,9 @@ def code_only(source: str) -> str:
             end += 2
             blank(index, end)
             index = end
+            continue
+        if source[index] == "'" and is_digit_separator(source, index):
+            index += 1
             continue
         if source[index] in "\"'":
             quote = source[index]
@@ -88,6 +101,21 @@ const auto x = ::duetos::ipc::PipeAlloc();
         self.assertNotIn("subsystems/linux/syscall_pipe.h", stripped)
         self.assertNotIn("linux::internal", stripped)
         self.assertIn('#include "ipc/pipe_pool.h"', stripped)
+        self.assertIn("::duetos::ipc::PipeAlloc()", stripped)
+
+    def test_digit_separators_are_not_character_literals(self) -> None:
+        # An odd number of separators used to open a "literal" that swallowed
+        # the rest of the file, so an apostrophe in a later comment decided
+        # whether the parse failed.
+        sample = """
+const u64 ns = 1'000'000'000ull;
+// the caller's mask
+const char c = L'x';
+const auto y = ::duetos::ipc::PipeAlloc();
+"""
+        stripped = code_only(sample)
+        self.assertNotIn("caller", stripped)
+        self.assertIn("L'x'", stripped)
         self.assertIn("::duetos::ipc::PipeAlloc()", stripped)
 
 

@@ -378,7 +378,7 @@ class SubsystemIrqsaveContractTests(unittest.TestCase):
                 before.rfind("SpinLockAcquire(g_signal_deliver_lock)"),
                 "UnclaimSignal must run with g_signal_deliver_lock released",
             )
-        unclaim = function_body(self.signal_cpp, r"void\s+UnclaimSignal")
+        unclaim = function_body(self.signal_cpp, r"void\s+LinuxUnclaimSignal")
         self.assertIn("ProcessLinuxSignalUnclaim", unclaim)
         self.assertNotIn("g_signal_deliver_lock", unclaim)
 

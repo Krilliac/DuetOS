@@ -241,7 +241,7 @@ class LinuxNotifyAioWaitCancellationProductionTests(unittest.TestCase):
             self,
             read_code,
             "ProcessLinuxSignalEventSequenceSnapshot(p)",
-            "ProcessLinuxSignalClaimPending(p, sig)",
+            "LinuxClaimSignal(p, self_tid, s.mask",
         )
         ordered(self, read_code, "pin.Release()", "ProcessWaitForLinuxSignalEvent")
         self.assertIn("return kEAGAIN", read_code)

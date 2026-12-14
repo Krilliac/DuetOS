@@ -168,6 +168,36 @@ constexpr u32 LinuxExitToUserWork(bool returning_to_user, bool linux_abi, bool t
     return work;
 }
 
+/// What the return to user mode does with pending signal `sig` that the
+/// thread does not block. `handler_va` is its disposition (0 = SIG_DFL,
+/// 1 = SIG_IGN, otherwise a user handler); `fatal_default` says whether its
+/// default action terminates the process. The send path applies a fatal
+/// default at once unless the signal is blocked (Linux leaves a blocked
+/// signal pending, as sigwait / signalfd rely on), so Terminate covers a
+/// signal unblocked later.
+/// Keep: SIG_IGN, a non-fatal default (ignore / stop / continue are not
+/// modelled) -- the bit stays pending with no action -- and SIGKILL (9) /
+/// SIGSTOP (19), which the send path applies and which never reach a user
+/// handler (a SIGKILL ends the target's waits through task cancellation).
+/// The one rule for both the return path (PickEligible) and the
+/// interruptible waits (LinuxWaitInterrupted), so a wait ends exactly when
+/// the return path will act.
+enum class LinuxUnblockedSignalAction : u8
+{
+    Keep,
+    RunHandler,
+    Terminate,
+};
+
+constexpr LinuxUnblockedSignalAction LinuxClassifyUnblockedSignal(u32 sig, u64 handler_va, bool fatal_default)
+{
+    if (sig == 9 || sig == 19 || handler_va == 1)
+        return LinuxUnblockedSignalAction::Keep;
+    if (handler_va == 0)
+        return fatal_default ? LinuxUnblockedSignalAction::Terminate : LinuxUnblockedSignalAction::Keep;
+    return LinuxUnblockedSignalAction::RunHandler;
+}
+
 /// Ticks to block in one step of an interruptible wait: no further than the
 /// wait's own deadline (`deadline_tick`, ~0 = none) or `max_step` ticks, and
 /// no further than the next real-time timer deadline (rounded UP to whole
@@ -211,7 +241,8 @@ bool LinuxTimerTickDue(const ::duetos::core::Process* p, u64 tid, u64 task_utime
 void LinuxExitToUserMode(::duetos::arch::TrapFrame* frame);
 
 /// Interruptible-wait step: raise any due timer of `p`, then report whether a
-/// pending, unblocked signal with a user handler should end the wait with
+/// pending, unblocked signal the return path acts on (a user handler, or a
+/// fatal default: LinuxClassifyUnblockedSignal) should end the wait with
 /// -EINTR. Process context.
 bool LinuxWaitInterrupted(::duetos::core::Process* p);
 
@@ -219,6 +250,7 @@ bool LinuxWaitInterrupted(::duetos::core::Process* p);
 enum class LinuxWaitResult : u8
 {
     Interrupted, // a handled signal is pending: the syscall returns -EINTR
+    Ready,       // LinuxInterruptibleWaitUntil only: the caller's `ready` check passed
     Deadline,    // `deadline_tick` reached
     Cancelled,   // task cancellation (kill): unwind with -EINTR
 };
@@ -229,6 +261,14 @@ enum class LinuxWaitResult : u8
 /// publication wakes it) in steps clamped to the next real-time timer
 /// deadline, raising due timers before each block. Process context.
 LinuxWaitResult LinuxInterruptibleWait(::duetos::core::Process* p, u64 deadline_tick);
+
+/// LinuxInterruptibleWait with a readiness check: `ready(ctx)` runs first on
+/// every step, after the signal-event sequence is sampled (so a publication
+/// racing the check wakes the block at once), and true ends the wait with
+/// Ready. `ready` may consume state (rt_sigtimedwait claims a signal there);
+/// it runs in process context with no spinlock held. nullptr = no check.
+LinuxWaitResult LinuxInterruptibleWaitUntil(::duetos::core::Process* p, u64 deadline_tick, bool (*ready)(void*),
+                                            void* ctx);
 
 /// Clamp a wait step to the next real-time deadline of `p` (see
 /// LinuxWaitChunkTicks). `deadline_tick` is the wait's own absolute tick

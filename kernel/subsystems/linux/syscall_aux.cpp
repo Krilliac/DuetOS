@@ -333,17 +333,24 @@ i64 DoKcmp(u64 pid1, u64 pid2, u64 type, u64 idx1, u64 idx2)
     return kEPERM;
 }
 
-// seccomp(operation, flags, args) — syscall filtering. v0
-// supports only the introspection commands that don't change
-// state: SECCOMP_GET_ACTION_AVAIL (cmd 2) returns 0; others
-// -EINVAL.
+// seccomp(operation, flags, args) — syscall filtering. DuetOS has no
+// seccomp engine (sandboxing is the kernel capability set), so no mode can
+// be installed: SET_MODE_STRICT / SET_MODE_FILTER and every other operation
+// are -EINVAL. SECCOMP_GET_ACTION_AVAIL (2) validates like Linux (flags must
+// be 0, the u32 action is read: -EINVAL / -EFAULT) and then reports
+// -EOPNOTSUPP for every action: none can take effect, and claiming one
+// (the old blanket 0) told libseccomp a filter would be enforced.
 i64 DoSeccomp(u64 op, u64 flags, u64 args)
 {
-    (void)flags;
-    (void)args;
-    if (op == 2)
-        return 0;
-    return kEINVAL;
+    constexpr u64 kSeccompGetActionAvail = 2;
+    if (op != kSeccompGetActionAvail)
+        return kEINVAL;
+    if (flags != 0)
+        return kEINVAL;
+    u32 action = 0;
+    if (!mm::CopyFromUser(&action, reinterpret_cast<const void*>(args), sizeof(action)))
+        return kEFAULT;
+    return kEOPNOTSUPP;
 }
 
 // =============================================================

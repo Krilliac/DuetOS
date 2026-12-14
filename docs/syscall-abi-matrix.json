@@ -827,9 +827,9 @@
     "abi": "linux",
     "number": 103,
     "name": "syslog",
-    "status": "implemented",
+    "status": "refused",
     "owner": "kernel/subsystems/linux/syscall_stub.cpp::DoSyslog",
-    "fallback": "none (handled in linux dispatcher)"
+    "fallback": "-EPERM (handler never succeeds)"
   },
   {
     "abi": "linux",
@@ -1307,9 +1307,9 @@
     "abi": "linux",
     "number": 163,
     "name": "acct",
-    "status": "implemented",
+    "status": "unimplemented",
     "owner": "kernel/subsystems/linux/syscall_stub.cpp::DoAcct",
-    "fallback": "none (handled in linux dispatcher)"
+    "fallback": "-ENOSYS (handler is a facade)"
   },
   {
     "abi": "linux",
@@ -2539,9 +2539,9 @@
     "abi": "linux",
     "number": 317,
     "name": "seccomp",
-    "status": "implemented",
+    "status": "refused",
     "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoSeccomp",
-    "fallback": "none (handled in linux dispatcher)"
+    "fallback": "-EFAULT / -EINVAL / -EOPNOTSUPP (handler never succeeds)"
   },
   {
     "abi": "linux",
