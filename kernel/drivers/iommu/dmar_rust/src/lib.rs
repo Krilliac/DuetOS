@@ -203,7 +203,7 @@ fn parse_scopes(buf: &[u8], start: usize, end: usize, scopes: &mut [DuetosDmarSc
             return (n as u8, true);
         }
         let slen = buf[off + 1] as usize;
-        if slen < DMAR_SCOPE_FIXED_BYTES || off + slen > end || (slen - DMAR_SCOPE_FIXED_BYTES) % 2 != 0 {
+        if slen < DMAR_SCOPE_FIXED_BYTES || off + slen > end || !(slen - DMAR_SCOPE_FIXED_BYTES).is_multiple_of(2) {
             return (n as u8, true);
         }
         let hops = (slen - DMAR_SCOPE_FIXED_BYTES) / 2;
