@@ -282,6 +282,16 @@ bool VirtioGpuFlushScanout(u32, u32, u32, u32)
     return false;
 }
 
+bool VirtioGpuShutdown()
+{
+    return true;
+}
+
+VirtioGpuRestoreResult VirtioGpuRestoreScanout()
+{
+    return VirtioGpuRestoreResult::kNothingPreserved;
+}
+
 namespace intel
 {
 void Probe(GpuInfo&) {}
@@ -319,6 +329,16 @@ bool FramebufferRebindExternal(void*, u64, u32, u32, u32, u8)
 }
 
 void FramebufferSetPresentHook(FramebufferPresentFn) {}
+
+FramebufferInfo FramebufferGet()
+{
+    return FramebufferInfo{};
+}
+
+bool FramebufferAvailable()
+{
+    return false;
+}
 } // namespace duetos::drivers::video
 
 // =========================================================================

@@ -97,6 +97,141 @@ const char* VirtioGpuTag(u16 device_id)
     return "virtio-other-display";
 }
 
+// Geometry for a fresh virtio-gpu scanout. A live CPU framebuffer keeps
+// its width and height: the compositor's shadow and snapshot
+// (framebuffer.cpp) are sized at the first compose and dropped only by
+// DisplaySetMode under CompositorLock, while every primitive clips to the
+// framebuffer's width/height and writes at the shadow's pitch, so a rebind
+// to a larger size would write past the shadow. The boot desktop composes
+// before GpuInit runs, and a driver-domain restart runs GpuInit with no
+// CompositorLock. With no live framebuffer there is no shadow: use the
+// device's preferred size, capped so the contiguous backing allocation
+// stays small (1024x768x4 = 3 MiB = 768 frames). False when the device
+// reports no active scanout.
+bool PickVirtioScanoutGeometry(u32* out_w, u32* out_h)
+{
+    const auto& info = VirtioGpuGetDisplayInfo();
+    if (!info.valid || info.active_scanouts == 0)
+        return false;
+    const auto fb = ::duetos::drivers::video::FramebufferGet();
+    if (::duetos::drivers::video::FramebufferAvailable() && fb.width != 0 && fb.height != 0)
+    {
+        *out_w = fb.width;
+        *out_h = fb.height;
+        return true;
+    }
+    u32 w = info.rects[0].width;
+    u32 h = info.rects[0].height;
+    if (w == 0 || h == 0)
+    {
+        w = 640;
+        h = 480;
+    }
+    constexpr u32 kScanoutMaxW = 1024;
+    constexpr u32 kScanoutMaxH = 768;
+    *out_w = (w > kScanoutMaxW) ? kScanoutMaxW : w;
+    *out_h = (h > kScanoutMaxH) ? kScanoutMaxH : h;
+    return true;
+}
+
+// Point the CPU framebuffer at the scanout backing. Never changes the
+// geometry of a live framebuffer (see PickVirtioScanoutGeometry); a
+// framebuffer already on the backing at that geometry is left alone, so
+// a restored scanout needs no rebind at all. True when the framebuffer
+// draws into the backing afterwards.
+bool BindFramebufferToScanout(const VirtioScanoutInfo& sc)
+{
+    const auto fb = ::duetos::drivers::video::FramebufferGet();
+    const bool live = ::duetos::drivers::video::FramebufferAvailable();
+    if (live && fb.virt == sc.backing_va && fb.width == sc.width && fb.height == sc.height && fb.pitch == sc.pitch)
+        return true;
+    if (live && (fb.width != sc.width || fb.height != sc.height))
+    {
+        KLOG_WARN("drivers/gpu", "virtio-gpu: scanout geometry differs from the live framebuffer; not rebound");
+        return false;
+    }
+    // BGRA8888 is the video driver's 32-bpp layout (little-endian B,G,R,A
+    // in memory, which the host interprets correctly).
+    return ::duetos::drivers::video::FramebufferRebindExternal(sc.backing_va, sc.backing_phys, sc.width, sc.height,
+                                                               sc.pitch, 32);
+}
+
+// Boot-proof test pattern (diagonal gradient + corner swatches) painted
+// straight into a fresh backing so the host shows something before the
+// first DesktopCompose runs.
+void PaintVirtioTestPattern(const VirtioScanoutInfo& sc)
+{
+    auto* px = static_cast<u32*>(sc.backing_va);
+    for (u32 yy = 0; yy < sc.height; ++yy)
+    {
+        for (u32 xx = 0; xx < sc.width; ++xx)
+        {
+            const u8 r = static_cast<u8>((xx * 255) / sc.width);
+            const u8 g_ = static_cast<u8>((yy * 255) / sc.height);
+            const u8 b = static_cast<u8>(((xx + yy) * 255) / (sc.width + sc.height));
+            px[yy * sc.width + xx] = (u32(0xFF) << 24) | (u32(r) << 16) | (u32(g_) << 8) | u32(b);
+        }
+    }
+    constexpr u32 kSw = 16;
+    auto fill_box = [&](u32 x0, u32 y0, u32 rgb)
+    {
+        for (u32 yy = y0; yy < y0 + kSw && yy < sc.height; ++yy)
+            for (u32 xx = x0; xx < x0 + kSw && xx < sc.width; ++xx)
+                px[yy * sc.width + xx] = rgb;
+    };
+    fill_box(0, 0, 0xFFFF0000);                            // top-left red
+    fill_box(sc.width - kSw, 0, 0xFF00FF00);               // top-right green
+    fill_box(0, sc.height - kSw, 0xFF0000FF);              // bottom-left blue
+    fill_box(sc.width - kSw, sc.height - kSw, 0xFFFFFFFF); // bottom-right white
+}
+
+// virtio-gpu v2 after a successful BringUp: make scanout 0 the primary
+// display. A driver-domain restart first re-creates the scanout on the
+// backing the framebuffer already draws into (VirtioGpuRestoreScanout);
+// otherwise a fresh 2D resource is set up at PickVirtioScanoutGeometry's
+// size. The framebuffer is then (re)bound to the backing and a present
+// hook pushes each compose's damage to the host (TRANSFER_TO_HOST_2D +
+// RESOURCE_FLUSH; a clean frame skips the round-trip and the host replays
+// its cached scanout). Process context, no CompositorLock (see the GAP at
+// HandleDeviceReset in virtio_gpu.cpp).
+void BindVirtioGpuDisplay()
+{
+    // GET_DISPLAY_INFO also refreshes VirtioGpuLastDisplayInfo for the
+    // display-info consumers after a restart's reset cleared it.
+    u32 w = 0;
+    u32 h = 0;
+    const bool have_geometry = PickVirtioScanoutGeometry(&w, &h);
+
+    const VirtioGpuRestoreResult restore = VirtioGpuRestoreScanout();
+    if (restore == VirtioGpuRestoreResult::kFailed)
+    {
+        // A scanout at any other geometry would move the framebuffer off
+        // the preserved backing under a live compose; keep drawing into
+        // it (the host shows nothing new until the next restart).
+        KLOG_WARN("drivers/gpu", "virtio-gpu: scanout restore failed; CPU framebuffer stays on its backing");
+        return;
+    }
+    const bool fresh = (restore == VirtioGpuRestoreResult::kNothingPreserved);
+    if (fresh && (!have_geometry || !VirtioGpuSetupScanout(w, h)))
+        return;
+
+    const auto& sc = VirtioGpuScanoutInfo();
+    if (!BindFramebufferToScanout(sc))
+        return;
+    ::duetos::drivers::video::FramebufferSetPresentHook(
+        [](const ::duetos::drivers::video::DamageRect& damage)
+        {
+            if (!damage.valid)
+                return;
+            (void)VirtioGpuFlushScanout(damage.x, damage.y, damage.w, damage.h);
+        });
+    // A restored backing already holds the live desktop; the new host
+    // resource only needs one full upload of it.
+    if (fresh)
+        PaintVirtioTestPattern(sc);
+    (void)VirtioGpuFlushScanout(0, 0, sc.width, sc.height);
+}
+
 // Run the vendor probe for a device. No-op for unknown vendors.
 // Each probe is a pure classifier today — it writes `family` into
 // the GpuInfo and emits a `[gpu-probe]` log line with the family
@@ -266,100 +401,11 @@ void RunVendorProbe(GpuInfo& g)
     {
         VirtioGpuProbe(g.bus, g.device, g.function);
         // v1: complete the ACK→DRIVER→FEATURES_OK→DRIVER_OK
-        // handshake, set up controlq, issue GET_DISPLAY_INFO. All
-        // three steps are independently guarded; a failure in
-        // bring-up leaves us with the probe data still visible.
+        // handshake and set up controlq; v2: bind the CPU framebuffer
+        // to a scanout (BindVirtioGpuDisplay). A failure in bring-up
+        // leaves us with the probe data still visible.
         if (VirtioGpuBringUp())
-        {
-            const auto& info = VirtioGpuGetDisplayInfo();
-            // v2: if at least one scanout is active, allocate a 2D
-            // resource backed by a guest-owned contiguous buffer,
-            // attach it, bind it to scanout 0, paint a boot test
-            // pattern (diagonal gradient + corner swatches), and
-            // flush. If the host is QEMU with -vga virtio the
-            // pattern lands on the display; this is the first real
-            // bring-up proof that our 2D command pipeline works.
-            //
-            // Cap dimensions to avoid an outsized contiguous
-            // allocation: 1024x768x4 = 3 MiB = 768 frames, well
-            // within what the frame allocator can satisfy at boot.
-            if (info.valid && info.active_scanouts != 0)
-            {
-                u32 w = info.rects[0].width;
-                u32 h = info.rects[0].height;
-                if (w == 0 || h == 0)
-                {
-                    w = 640;
-                    h = 480;
-                }
-                constexpr u32 kScanoutMaxW = 1024;
-                constexpr u32 kScanoutMaxH = 768;
-                if (w > kScanoutMaxW)
-                    w = kScanoutMaxW;
-                if (h > kScanoutMaxH)
-                    h = kScanoutMaxH;
-
-                if (VirtioGpuSetupScanout(w, h))
-                {
-                    const auto& sc = VirtioGpuScanoutInfo();
-                    // Rebind the kernel framebuffer to the virtio-gpu
-                    // backing. BGRA8888 is compatible with the video
-                    // driver's 32-bpp pixel format (little-endian
-                    // layout puts B,G,R,A in memory, which the host
-                    // interprets correctly). Register a present hook
-                    // so the compositor's end-of-compose step pushes
-                    // the new pixels to the host via TRANSFER_TO_HOST_2D
-                    // + RESOURCE_FLUSH. On QEMU `-vga virtio` this
-                    // turns the virtio-gpu into our primary display.
-                    ::duetos::drivers::video::FramebufferRebindExternal(sc.backing_va, sc.backing_phys, sc.width,
-                                                                        sc.height, sc.pitch, 32);
-                    // Damage-aware flush: TRANSFER_TO_HOST_2D +
-                    // RESOURCE_FLUSH only the rectangle the
-                    // compositor wrote this frame. A clean frame
-                    // (`damage.valid == false`) skips the round-
-                    // trip entirely — virtio-gpu replays the prior
-                    // scanout from host-side cache. Empirically
-                    // this turns chrome-only frames (cursor blink,
-                    // taskbar clock tick) into ~thousands of
-                    // pixels rather than the full 1024×768=786 432
-                    // every present cycle.
-                    ::duetos::drivers::video::FramebufferSetPresentHook(
-                        [](const ::duetos::drivers::video::DamageRect& damage)
-                        {
-                            if (!damage.valid)
-                                return;
-                            (void)VirtioGpuFlushScanout(damage.x, damage.y, damage.w, damage.h);
-                        });
-                    // Paint a boot-proof test pattern straight into
-                    // the backing (now also the kernel framebuffer)
-                    // and flush once so the host sees something
-                    // before the first DesktopCompose runs.
-                    auto* px = static_cast<u32*>(sc.backing_va);
-                    for (u32 yy = 0; yy < sc.height; ++yy)
-                    {
-                        for (u32 xx = 0; xx < sc.width; ++xx)
-                        {
-                            const u8 r = static_cast<u8>((xx * 255) / sc.width);
-                            const u8 g_ = static_cast<u8>((yy * 255) / sc.height);
-                            const u8 b = static_cast<u8>(((xx + yy) * 255) / (sc.width + sc.height));
-                            px[yy * sc.width + xx] = (u32(0xFF) << 24) | (u32(r) << 16) | (u32(g_) << 8) | u32(b);
-                        }
-                    }
-                    constexpr u32 kSw = 16;
-                    auto fill_box = [&](u32 x0, u32 y0, u32 rgb)
-                    {
-                        for (u32 yy = y0; yy < y0 + kSw && yy < sc.height; ++yy)
-                            for (u32 xx = x0; xx < x0 + kSw && xx < sc.width; ++xx)
-                                px[yy * sc.width + xx] = rgb;
-                    };
-                    fill_box(0, 0, 0xFFFF0000);                            // top-left red
-                    fill_box(sc.width - kSw, 0, 0xFF00FF00);               // top-right green
-                    fill_box(0, sc.height - kSw, 0xFF0000FF);              // bottom-left blue
-                    fill_box(sc.width - kSw, sc.height - kSw, 0xFFFFFFFF); // bottom-right white
-                    (void)VirtioGpuFlushScanout(0, 0, sc.width, sc.height);
-                }
-            }
-        }
+            BindVirtioGpuDisplay();
     }
 }
 
@@ -528,6 +574,23 @@ void GpuInit()
 ::duetos::core::Result<void> GpuShutdown()
 {
     KLOG_TRACE_SCOPE("drivers/gpu", "GpuShutdown");
+    // Quiesce the backends that keep live device state before the records
+    // go. virtio-gpu: the restart's re-probe resets the device, so its
+    // controlq and scanout state must be dropped with a completed reset;
+    // a device that will not reset fails the teardown and the domain stays
+    // Stopped instead of re-running GpuInit over state the device owns.
+    if (!VirtioGpuShutdown())
+    {
+        KLOG_WARN("drivers/gpu", "shutdown: virtio-gpu did not complete its reset; GPU records kept");
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+    }
+    // GAP: Intel RCS ring, GGTT window and forcewake (intel::Bringup) and
+    // the AMD / NVIDIA backends stay live across a restart; their Bringup
+    // is once per boot (AlreadyExists / BDF guard) and the next GpuInit
+    // reuses that state, so nothing dangles. Each GpuInit also re-maps
+    // BAR0 from the MMIO bump arena, which never reclaims virtual ranges
+    // (mm/paging.h) — revisit when a backend gains a teardown path or the
+    // arena gains reclaim.
     const u64 dropped = g_gpu_count;
     g_gpu_count = 0;
     g_init_done = false;

@@ -103,6 +103,8 @@ struct HostGpuMockState
     duetos::u32 vbe_selftest_calls = 0u;
     duetos::u32 virtio_probe_calls = 0u;
     duetos::u32 virtio_bringup_calls = 0u;
+    duetos::u32 virtio_shutdown_calls = 0u;
+    bool virtio_shutdown_ok = true;
     duetos::u32 amd_ucode_load_calls = 0u;
 
     duetos::u32 mock_nvidia_boot0 = 0x1B3000A1u;
@@ -135,6 +137,8 @@ struct HostGpuMockState
         vbe_selftest_calls = 0u;
         virtio_probe_calls = 0u;
         virtio_bringup_calls = 0u;
+        virtio_shutdown_calls = 0u;
+        virtio_shutdown_ok = true;
         amd_ucode_load_calls = 0u;
         mock_nvidia_boot0 = 0x1B3000A1u;
         mock_nvidia_arch = nullptr;
@@ -146,6 +150,46 @@ struct HostGpuMockState
 #endif
 
 HostGpuMockState g_mock{};
+
+// w3s-cc (C-S17): virtio-gpu display model for the restart tests. A fake
+// scanout and CPU framebuffer, plus the compose shadow framebuffer.cpp
+// sizes at its first compose (width * 4 pitch, height rows) and drops only
+// in DisplaySetMode: a rebind past its size is the overflow under test.
+struct VirtioDisplayMock
+{
+    bool bringup_ok = false;
+    duetos::drivers::gpu::VirtioDisplayInfo display{};
+    duetos::drivers::gpu::VirtioScanoutInfo scanout{};
+    duetos::drivers::gpu::VirtioGpuRestoreResult restore =
+        duetos::drivers::gpu::VirtioGpuRestoreResult::kNothingPreserved;
+    std::vector<std::vector<duetos::u32>> backings;
+    duetos::u32 setup_calls = 0u;
+    duetos::u32 setup_w = 0u;
+    duetos::u32 setup_h = 0u;
+    duetos::u32 restore_calls = 0u;
+    duetos::u32 rebind_calls = 0u;
+    duetos::u32 flush_calls = 0u;
+    duetos::u32 hook_sets = 0u;
+    bool fb_available = false;
+    duetos::drivers::video::FramebufferInfo fb{};
+    duetos::u32 shadow_w = 0u; // 0: no shadow allocated
+    duetos::u32 shadow_h = 0u;
+    bool shadow_overrun = false;
+
+    void Reset() { *this = VirtioDisplayMock{}; }
+    void ResetCounters()
+    {
+        setup_calls = 0u;
+        setup_w = 0u;
+        setup_h = 0u;
+        restore_calls = 0u;
+        rebind_calls = 0u;
+        flush_calls = 0u;
+        hook_sets = 0u;
+    }
+};
+
+VirtioDisplayMock g_vd{};
 
 void StoreLe16(duetos::u8* p, duetos::u16 v)
 {
@@ -311,29 +355,68 @@ VirtioGpuLayout VirtioGpuProbe(u8, u8, u8)
 bool VirtioGpuBringUp()
 {
     ++g_mock.virtio_bringup_calls;
-    return false;
+    return g_vd.bringup_ok;
 }
 
 const VirtioDisplayInfo& VirtioGpuGetDisplayInfo()
 {
-    static VirtioDisplayInfo info{};
-    return info;
+    return g_vd.display;
 }
 
-bool VirtioGpuSetupScanout(u32, u32)
+bool VirtioGpuSetupScanout(u32 width, u32 height)
 {
-    return false;
+    ++g_vd.setup_calls;
+    g_vd.setup_w = width;
+    g_vd.setup_h = height;
+    if (!g_vd.bringup_ok)
+        return false;
+    g_vd.backings.emplace_back(static_cast<usize>(width) * height, 0u);
+    g_vd.scanout = VirtioScanoutInfo{};
+    g_vd.scanout.ready = true;
+    g_vd.scanout.width = width;
+    g_vd.scanout.height = height;
+    g_vd.scanout.pitch = width * 4u;
+    g_vd.scanout.backing_va = g_vd.backings.back().data();
+    g_vd.scanout.backing_phys = 0x50000000ull + g_vd.backings.size() * 0x01000000ull;
+    g_vd.scanout.backing_bytes = static_cast<u64>(width) * height * 4u;
+    return true;
+}
+
+VirtioGpuRestoreResult VirtioGpuRestoreScanout()
+{
+    ++g_vd.restore_calls;
+    if (g_vd.restore == VirtioGpuRestoreResult::kRestored)
+    {
+        // The driver re-creates the scanout on the run the framebuffer maps.
+        g_vd.scanout = VirtioScanoutInfo{};
+        g_vd.scanout.ready = true;
+        g_vd.scanout.width = g_vd.fb.width;
+        g_vd.scanout.height = g_vd.fb.height;
+        g_vd.scanout.pitch = g_vd.fb.pitch;
+        g_vd.scanout.backing_va = g_vd.fb.virt;
+        g_vd.scanout.backing_phys = g_vd.fb.phys;
+        g_vd.scanout.backing_bytes = static_cast<u64>(g_vd.fb.pitch) * g_vd.fb.height;
+    }
+    return g_vd.restore;
 }
 
 const VirtioScanoutInfo& VirtioGpuScanoutInfo()
 {
-    static VirtioScanoutInfo sc{};
-    return sc;
+    return g_vd.scanout;
 }
 
 bool VirtioGpuFlushScanout(u32, u32, u32, u32)
 {
-    return false;
+    ++g_vd.flush_calls;
+    return g_vd.scanout.ready;
+}
+
+bool VirtioGpuShutdown()
+{
+    ++g_mock.virtio_shutdown_calls;
+    if (g_mock.virtio_shutdown_ok)
+        g_vd.scanout = VirtioScanoutInfo{};
+    return g_mock.virtio_shutdown_ok;
 }
 
 namespace intel
@@ -414,12 +497,37 @@ const char* AmdCpFirmwarePathName(AmdCpFirmwarePath path)
 
 namespace duetos::drivers::video
 {
-bool FramebufferRebindExternal(void*, u64, u32, u32, u32, u8)
+bool FramebufferRebindExternal(void* virt, u64 phys, u32 width, u32 height, u32 pitch, u8 bpp)
 {
+    ++g_vd.rebind_calls;
+    // framebuffer.cpp keeps the compose shadow across a rebind: primitives
+    // then write rows < height at the shadow's width*4 pitch.
+    if (g_vd.shadow_w != 0u && (width > g_vd.shadow_w || height > g_vd.shadow_h))
+        g_vd.shadow_overrun = true;
+    g_vd.fb.virt = virt;
+    g_vd.fb.phys = phys;
+    g_vd.fb.width = width;
+    g_vd.fb.height = height;
+    g_vd.fb.pitch = pitch;
+    g_vd.fb.bpp = bpp;
+    g_vd.fb_available = true;
     return true;
 }
 
-void FramebufferSetPresentHook(FramebufferPresentFn) {}
+void FramebufferSetPresentHook(FramebufferPresentFn)
+{
+    ++g_vd.hook_sets;
+}
+
+FramebufferInfo FramebufferGet()
+{
+    return g_vd.fb;
+}
+
+bool FramebufferAvailable()
+{
+    return g_vd.fb_available;
+}
 } // namespace duetos::drivers::video
 
 // =========================================================================
@@ -1584,6 +1692,161 @@ void TestDualAmdGpuBar5IsolationAndReviewInvariants()
     gpu::SetSafeMode(false);
 }
 
+// w3s-cc (C-S17): the driver-domain teardown must quiesce virtio-gpu
+// (VirtioGpuShutdown resets the device and drops its controlq / scanout
+// state) and must fail, keeping the GPU records, when that reset does not
+// complete. GpuShutdown used to only zero the record count, so a restart's
+// GpuInit re-probed (reset) the device while BringUp still saw g_cq.up.
+void TestShutdownQuiescesVirtioGpu()
+{
+    using namespace duetos::drivers::gpu;
+    (void)GpuShutdown();
+    amd::ResetStateForTest();
+    g_mock.Reset();
+    gpu::SetSafeMode(true);
+
+    MockPciDeviceEntry vg{};
+    vg.dev.addr = pci::DeviceAddress{0u, 3u, 0u, 0u};
+    vg.dev.vendor_id = kVendorRedHatVirt;
+    vg.dev.device_id = 0x1050u;
+    vg.dev.class_code = kPciClassDisplay;
+    g_mock.pci_devices.push_back(vg);
+
+    GpuInit();
+    EXPECT_EQ(GpuCount(), 1u);
+
+    // Reset completes: teardown succeeds and the next GpuInit re-walks PCI.
+    EXPECT_TRUE(GpuShutdown().has_value());
+    EXPECT_EQ(g_mock.virtio_shutdown_calls, 1u);
+    EXPECT_EQ(GpuCount(), 0u);
+    GpuInit();
+    EXPECT_EQ(GpuCount(), 1u);
+
+    // Reset never completes: teardown fails, records and the init latch stay.
+    g_mock.virtio_shutdown_ok = false;
+    const auto failed = GpuShutdown();
+    EXPECT_FALSE(failed.has_value());
+    if (!failed.has_value())
+        EXPECT_TRUE(failed.error() == duetos::core::ErrorCode::Timeout);
+    EXPECT_EQ(g_mock.virtio_shutdown_calls, 2u);
+    EXPECT_EQ(GpuCount(), 1u);
+    GpuInit(); // still latched: no second walk, no duplicate record
+    EXPECT_EQ(GpuCount(), 1u);
+
+    g_mock.virtio_shutdown_ok = true;
+    EXPECT_TRUE(GpuShutdown().has_value());
+    gpu::SetSafeMode(false);
+}
+
+// w3s-cc (C-S17 review): GpuInit binds the CPU framebuffer to virtio-gpu
+// without CompositorLock, both at boot (the desktop has already composed
+// at the firmware geometry) and on a driver-domain restart (after a
+// modeset the framebuffer runs at the mode's geometry). The compose shadow
+// is sized to that geometry, so GpuInit must never rebind the framebuffer
+// to a larger size: before the fix it set the scanout up at the device's
+// GET_DISPLAY_INFO size (1024x768 here) and rebound onto it, and the
+// compositor wrote rows 600..767 past an 800x600 shadow. A restart with a
+// preserved backing re-creates the scanout on it and does not rebind.
+void TestVirtioBindKeepsFramebufferGeometry()
+{
+    using namespace duetos::drivers::gpu;
+    (void)GpuShutdown();
+    amd::ResetStateForTest();
+    g_mock.Reset();
+    g_vd.Reset();
+    gpu::SetSafeMode(false);
+
+    MockPciDeviceEntry vg{};
+    vg.dev.addr = pci::DeviceAddress{0u, 3u, 0u, 0u};
+    vg.dev.vendor_id = kVendorRedHatVirt;
+    vg.dev.device_id = 0x1050u;
+    vg.dev.class_code = kPciClassDisplay;
+    g_mock.pci_devices.push_back(vg);
+
+    g_vd.bringup_ok = true;
+    g_vd.display.valid = true;
+    g_vd.display.active_scanouts = 1u;
+    g_vd.display.rects[0].width = 1024u;
+    g_vd.display.rects[0].height = 768u;
+
+    // Boot: the firmware framebuffer is 800x600 and the desktop composed.
+    static u32 firmware_fb[800u * 600u] = {};
+    g_vd.fb_available = true;
+    g_vd.fb.virt = firmware_fb;
+    g_vd.fb.phys = 0x80000000ull;
+    g_vd.fb.width = 800u;
+    g_vd.fb.height = 600u;
+    g_vd.fb.pitch = 800u * 4u;
+    g_vd.fb.bpp = 32u;
+    g_vd.shadow_w = 800u;
+    g_vd.shadow_h = 600u;
+
+    GpuInit();
+    EXPECT_EQ(g_vd.restore_calls, 1u);
+    EXPECT_EQ(g_vd.setup_calls, 1u);
+    EXPECT_EQ(g_vd.setup_w, 800u);
+    EXPECT_EQ(g_vd.setup_h, 600u);
+    EXPECT_EQ(g_vd.rebind_calls, 1u);
+    EXPECT_FALSE(g_vd.shadow_overrun);
+    EXPECT_TRUE(g_vd.fb.virt == g_vd.scanout.backing_va);
+    EXPECT_EQ(g_vd.hook_sets, 1u);
+    EXPECT_EQ(g_vd.flush_calls, 1u);
+
+    // Restart with the framebuffer's backing preserved: restored in place,
+    // nothing set up at another size, the framebuffer is not rebound.
+    void* const live_backing = g_vd.fb.virt;
+    EXPECT_TRUE(GpuShutdown().has_value());
+    g_vd.ResetCounters();
+    g_vd.restore = VirtioGpuRestoreResult::kRestored;
+    GpuInit();
+    EXPECT_EQ(g_vd.restore_calls, 1u);
+    EXPECT_EQ(g_vd.setup_calls, 0u);
+    EXPECT_EQ(g_vd.rebind_calls, 0u);
+    EXPECT_TRUE(g_vd.fb.virt == live_backing);
+    EXPECT_TRUE(g_vd.scanout.ready);
+    EXPECT_EQ(g_vd.flush_calls, 1u);
+    EXPECT_FALSE(g_vd.shadow_overrun);
+
+    // Restore fails: no scanout at any other geometry, no rebind.
+    EXPECT_TRUE(GpuShutdown().has_value());
+    g_vd.ResetCounters();
+    g_vd.restore = VirtioGpuRestoreResult::kFailed;
+    GpuInit();
+    EXPECT_EQ(g_vd.setup_calls, 0u);
+    EXPECT_EQ(g_vd.rebind_calls, 0u);
+    EXPECT_EQ(g_vd.flush_calls, 0u);
+    EXPECT_TRUE(g_vd.fb.virt == live_backing);
+
+    // Nothing preserved (the framebuffer was elsewhere): a fresh scanout,
+    // still at the framebuffer's 800x600.
+    EXPECT_TRUE(GpuShutdown().has_value());
+    g_vd.ResetCounters();
+    g_vd.restore = VirtioGpuRestoreResult::kNothingPreserved;
+    GpuInit();
+    EXPECT_EQ(g_vd.setup_calls, 1u);
+    EXPECT_EQ(g_vd.setup_w, 800u);
+    EXPECT_EQ(g_vd.setup_h, 600u);
+    EXPECT_FALSE(g_vd.shadow_overrun);
+
+    // No live framebuffer (so no shadow): the device size, capped.
+    EXPECT_TRUE(GpuShutdown().has_value());
+    g_vd.ResetCounters();
+    g_vd.fb_available = false;
+    g_vd.fb = duetos::drivers::video::FramebufferInfo{};
+    g_vd.shadow_w = 0u;
+    g_vd.shadow_h = 0u;
+    g_vd.display.rects[0].width = 1280u;
+    g_vd.display.rects[0].height = 800u;
+    GpuInit();
+    EXPECT_EQ(g_vd.setup_w, 1024u);
+    EXPECT_EQ(g_vd.setup_h, 768u);
+    EXPECT_EQ(g_vd.rebind_calls, 1u);
+
+    EXPECT_TRUE(GpuShutdown().has_value());
+    g_vd.Reset();
+    g_mock.Reset();
+}
+
 } // namespace
 
 int main()
@@ -1593,5 +1856,7 @@ int main()
     TestAmdIpDiscoveryParserAndProbe();
     TestGpuPciClassification2016To2026();
     TestDualAmdGpuBar5IsolationAndReviewInvariants();
+    TestShutdownQuiescesVirtioGpu();
+    TestVirtioBindKeepsFramebufferGeometry();
     return ::duetos_host_test::finish_main("test_gpu_safety_wave23");
 }

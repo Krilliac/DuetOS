@@ -2,7 +2,9 @@
 // scanout-backing lifetime across a virtio-gpu mode reset
 // (kernel/drivers/gpu/virtio_gpu.cpp VirtioGpuResetScanout, C-S5), for the
 // scanout state after a failed teardown command (B24), and for controlq
-// bring-up feature/queue-size negotiation (B23, B46).
+// bring-up feature/queue-size negotiation (B23, B46), for the driver state
+// across a device reset (driver-domain restart re-probe / VirtioGpuShutdown,
+// C-S17) and for the capability-length checks of the probe (C-S9).
 //
 // DisplaySetMode (modeset.cpp) leaves the CPU framebuffer pointing at the
 // current scanout backing until it can rebind to a live scanout. The reset
@@ -60,8 +62,12 @@ struct FakeRun
 
 std::vector<FakeRun> g_runs;
 u64 g_next_phys = 0x40000000ull;
-// What FramebufferGet() reports: the CPU framebuffer's live target.
+// What FramebufferGet() reports: the CPU framebuffer's live target. The
+// geometry stays 0 unless a test models it; HandleDeviceReset preserves a
+// backing only while the framebuffer maps it at the scanout's geometry.
 void* g_fb_virt = nullptr;
+u32 g_fb_width = 0;
+u32 g_fb_height = 0;
 // When set, FramebufferGet() re-enters VirtioGpuFlushScanout once: a second
 // CPU (e.g. the lock-free BSOD present path) flushing in the middle of the
 // first caller's retired-backing release.
@@ -204,6 +210,8 @@ u32 Responder(const u8* req, u32 req_len, u8* resp, u32 resp_cap)
 
 void Arm()
 {
+    g_fb_width = 0;
+    g_fb_height = 0;
     g_creates = 0;
     g_fail_create_from = 0xFFFFFFFFu;
     g_ok_create = 0xFFFFFFFFu;
@@ -514,6 +522,445 @@ void TestBringUpHonoursSmallQueue()
     EXPECT_TRUE((g_common_cfg[kCcDeviceStatus] & kStsFeaturesOk) != 0);
 }
 
+// --- Probe + restart against a fake PCI function (C-S9, C-S17) --------------
+//
+// Config space and BAR 0 are plain memory: PciConfigRead* read g_pci_cfg,
+// MapMmio hands out windows of g_bar. common_cfg sits at BAR offset 0,
+// notify at 0x1000, ISR at 0x2000, device config at 0x3000. A second
+// function (device 4) has its own config space and BAR (g_pci_cfg2,
+// g_bar2 at kBar2Phys) with the same layout.
+
+constexpr u64 kBarPhys = 0xFE000000ull;
+constexpr u64 kBar2Phys = 0xFE100000ull;
+constexpr u64 kBarSize = 0x4000;
+constexpr duetos::u8 kSecondDevice = 4;
+alignas(4096) u8 g_bar[kBarSize];
+alignas(4096) u8 g_bar2[kBarSize];
+u8 g_pci_cfg[256];
+u8 g_pci_cfg2[256];
+u32 g_map_calls = 0;
+// Set when any MapMmio window starts at BAR offset 0 (the common_cfg page).
+bool g_mapped_bar_page0 = false;
+
+void PutCfg32In(u8* cfg, u8 off, u32 v)
+{
+    std::memcpy(cfg + off, &v, sizeof(v));
+}
+
+void PutCfg32(u8 off, u32 v)
+{
+    PutCfg32In(g_pci_cfg, off, v);
+}
+
+void PutCapIn(u8* cfg, u8 at, u8 next, u8 cap_len, u8 cfg_type, u32 offset, u32 length)
+{
+    cfg[at + 0] = 0x09; // vendor-specific (virtio)
+    cfg[at + 1] = next;
+    cfg[at + 2] = cap_len;
+    cfg[at + 3] = cfg_type;
+    cfg[at + 4] = 0; // BAR 0
+    PutCfg32In(cfg, static_cast<u8>(at + 8), offset);
+    PutCfg32In(cfg, static_cast<u8>(at + 12), length);
+}
+
+void PutCap(u8 at, u8 next, u8 cap_len, u8 cfg_type, u32 offset, u32 length)
+{
+    PutCapIn(g_pci_cfg, at, next, cap_len, cfg_type, offset, length);
+}
+
+// A well-formed virtio-gpu: common (len `common_len`), notify, ISR, device.
+void BuildFakeFunctionIn(u8* cfg, u8* bar, u32 common_len)
+{
+    std::memset(cfg, 0, sizeof(g_pci_cfg));
+    std::memset(bar, 0, kBarSize);
+    cfg[0x06] = 0x10; // status: capabilities list
+    cfg[0x34] = 0x40;
+    PutCapIn(cfg, 0x40, 0x54, 16, 1, 0x0000, common_len);
+    PutCapIn(cfg, 0x54, 0x6C, 20, 2, 0x1000, 4);
+    PutCfg32In(cfg, 0x54 + 16, 0); // notify_off_multiplier
+    PutCapIn(cfg, 0x6C, 0x7C, 16, 3, 0x2000, 1);
+    PutCapIn(cfg, 0x7C, 0x00, 16, 4, 0x3000, 16);
+    const u32 version1 = 1u; // feature page 1 bit 0 (plain memory: every page reads this)
+    std::memcpy(bar + kCcDeviceFeature, &version1, sizeof(version1));
+    const u16 qsize = 256;
+    std::memcpy(bar + kCcQueueSize, &qsize, sizeof(qsize));
+}
+
+void BuildFakeFunction(u32 common_len)
+{
+    BuildFakeFunctionIn(g_pci_cfg, g_bar, common_len);
+}
+
+u8 BarStatus()
+{
+    return g_bar[kCcDeviceStatus];
+}
+
+u64 QueueDescIn(const u8* bar)
+{
+    u32 lo = 0;
+    u32 hi = 0;
+    std::memcpy(&lo, bar + 0x20, sizeof(lo));
+    std::memcpy(&hi, bar + 0x24, sizeof(hi));
+    return (static_cast<u64>(hi) << 32) | lo;
+}
+
+u64 BarQueueDesc()
+{
+    return QueueDescIn(g_bar);
+}
+
+usize LiveRuns()
+{
+    usize n = 0;
+    for (const FakeRun& r : g_runs)
+        n += r.live ? 1u : 0u;
+    return n;
+}
+
+// Fresh driver state wired to the fake function, then a first boot:
+// probe, bring-up, 800x600 scanout the framebuffer is rebound onto.
+Snapshot BootFakeFunction()
+{
+    using namespace duetos::drivers::gpu;
+    Arm(); // reset driver state + install the responder
+    BuildFakeFunction(0x38);
+    const VirtioGpuLayout L = VirtioGpuProbe(0, 3, 0);
+    EXPECT_TRUE(L.present);
+    EXPECT_TRUE(VirtioGpuBringUp());
+    EXPECT_TRUE((BarStatus() & kStsDriverOk) != 0);
+    return BootMode();
+}
+
+// C-S9: a common_cfg cap shorter than the 0x38-byte structure is ignored
+// (BringUp would write queue registers up to +0x37 through it), without
+// spending an MMIO mapping on it. A later full-size instance is used.
+// Must run before any test maps BAR page 0: MapCapWindow caches that
+// window for the rest of the process, so a later MapMmio is not observable.
+void TestProbeRejectsShortCommonCap()
+{
+    using namespace duetos::drivers::gpu;
+    BuildFakeFunction(4);
+    // A live controlq with no bound function: the absent probe result must
+    // win over the stale `up` flag (BringUp checks the layout first).
+    Arm();
+    g_mapped_bar_page0 = false;
+    const VirtioGpuLayout L = VirtioGpuProbe(0, 3, 0);
+    EXPECT_TRUE(L.common_cfg == nullptr);
+    EXPECT_FALSE(L.present);
+    EXPECT_TRUE(L.notify != nullptr);
+    EXPECT_FALSE(g_mapped_bar_page0); // the short common window is never mapped
+    EXPECT_FALSE(VirtioGpuBringUp());
+
+    // Short notify (1 byte cannot hold the u16 doorbell) is ignored too.
+    BuildFakeFunction(0x38);
+    PutCfg32(0x54 + 12, 1);
+    const VirtioGpuLayout L2 = VirtioGpuProbe(0, 3, 0);
+    EXPECT_TRUE(L2.common_cfg != nullptr);
+    EXPECT_TRUE(L2.notify == nullptr);
+
+    // A short first common cap followed by a full one: the full one wins.
+    BuildFakeFunction(4);
+    g_pci_cfg[0x7C + 1] = 0x90;
+    PutCap(0x90, 0x00, 16, 1, 0x0800, 0x38);
+    const VirtioGpuLayout L3 = VirtioGpuProbe(0, 3, 0);
+    EXPECT_TRUE(L3.common_cfg == g_bar + 0x800);
+}
+
+// C-S17: a re-probe resets the device. The driver must drop the controlq
+// and scanout state with it, so the next BringUp really reprograms the
+// device and the next SetupScanout really recreates the resource. Before
+// the fix BringUp returned true on the stale `up` flag (device left at
+// status 0, no queue) and SetupScanout returned true on the stale scanout.
+void TestReprobeDropsStaleDeviceState()
+{
+    using namespace duetos::drivers::gpu;
+    const Snapshot boot = BootFakeFunction();
+    EXPECT_EQ(g_creates, 1u);
+    const u32 maps_after_boot = g_map_calls;
+
+    const VirtioGpuLayout L = VirtioGpuProbe(0, 3, 0); // driver-domain restart
+    EXPECT_TRUE(L.present);
+    EXPECT_EQ(g_map_calls, maps_after_boot); // identical windows reused
+    EXPECT_EQ(BarStatus(), u8(0));
+    EXPECT_FALSE(VirtioGpuScanoutInfo().ready);
+    EXPECT_FALSE(VirtioGpuFlushScanout(0, 0, 8, 8));
+
+    std::memset(g_bar + 0x20, 0, 8); // forget the programmed queue_desc
+    EXPECT_TRUE(VirtioGpuBringUp());
+    EXPECT_TRUE((BarStatus() & kStsDriverOk) != 0);
+    EXPECT_TRUE(BarQueueDesc() != 0);
+
+    EXPECT_TRUE(VirtioGpuSetupScanout(800, 600));
+    EXPECT_EQ(g_creates, 2u);
+    const auto& sc = VirtioGpuScanoutInfo();
+    EXPECT_TRUE(sc.ready);
+    EXPECT_TRUE(sc.backing_va != boot.va);
+
+    // The pre-restart backing stays allocated while the framebuffer maps
+    // it and is freed exactly once after the framebuffer is rebound.
+    g_watch_phys = boot.phys;
+    g_release_calls_old = 0;
+    EXPECT_TRUE(RunLiveForVa(boot.va));
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 8, 8));
+    EXPECT_TRUE(RunLiveForVa(boot.va));
+    g_fb_virt = sc.backing_va;
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 8, 8));
+    EXPECT_FALSE(RunLiveForVa(boot.va));
+    EXPECT_EQ(g_release_calls_old, 1u);
+    g_watch_phys = 0;
+}
+
+// C-S17: a faulted controlq is recovered by the restart's device reset.
+void TestReprobeRecoversFaultedControlq()
+{
+    using namespace duetos::drivers::gpu;
+    const Snapshot boot = BootFakeFunction();
+    g_detach_fault = Fault::kHang; // mode reset times out: queue faulted
+    EXPECT_FALSE(VirtioGpuResetScanout(1024, 768));
+    EXPECT_FALSE(VirtioGpuBringUp());
+    g_detach_fault = Fault::kNone;
+
+    (void)VirtioGpuProbe(0, 3, 0);
+    EXPECT_TRUE(VirtioGpuBringUp());
+    EXPECT_TRUE(VirtioGpuSetupScanout(800, 600));
+    EXPECT_TRUE(RunLiveForVa(boot.va)); // framebuffer still maps it
+    g_fb_virt = VirtioGpuScanoutInfo().backing_va;
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 8, 8));
+    EXPECT_FALSE(RunLiveForVa(boot.va));
+}
+
+// C-S17: GpuShutdown's virtio half. The device is reset, the scanout is
+// down, the controlq pages are kept for the next bring-up (no new
+// frames) and the layout is cleared; a second shutdown is a no-op.
+void TestShutdownReleasesAndReusesRings()
+{
+    using namespace duetos::drivers::gpu;
+    const Snapshot boot = BootFakeFunction();
+    const usize runs_before = g_runs.size();
+
+    EXPECT_TRUE(VirtioGpuShutdown());
+    EXPECT_EQ(BarStatus(), u8(0));
+    EXPECT_FALSE(VirtioGpuLastLayout().present);
+    EXPECT_FALSE(VirtioGpuScanoutInfo().ready);
+    EXPECT_FALSE(VirtioGpuFlushScanout(0, 0, 8, 8));
+    EXPECT_TRUE(RunLiveForVa(boot.va));
+    EXPECT_TRUE(VirtioGpuShutdown());
+
+    (void)VirtioGpuProbe(0, 3, 0);
+    EXPECT_TRUE(VirtioGpuBringUp());
+    EXPECT_EQ(g_runs.size(), runs_before); // controlq pages reused
+    EXPECT_TRUE(VirtioGpuSetupScanout(640, 480));
+    EXPECT_EQ(g_creates, 2u);
+}
+
+// C-S17: a device whose reset never completes may still own the rings,
+// the request/response pages and the scanout backing. Shutdown fails,
+// frees and retires nothing, keeps the layout for a retry and poisons the
+// queue; a re-probe with the reset still stuck does not un-poison it.
+// Once the device does complete a reset the state is released normally.
+void TestUnconfirmedResetFreesNothing()
+{
+    using namespace duetos::drivers::gpu;
+    const Snapshot boot = BootFakeFunction();
+    const usize live_before = LiveRuns();
+
+    VirtioGpuTestSetResetStuck(0x0F);
+    EXPECT_FALSE(VirtioGpuShutdown());
+    EXPECT_EQ(LiveRuns(), live_before);
+    EXPECT_TRUE(RunLiveForVa(boot.va));
+    EXPECT_TRUE(VirtioGpuLastLayout().present);
+    EXPECT_FALSE(VirtioGpuBringUp());
+    EXPECT_FALSE(VirtioGpuFlushScanout(0, 0, 8, 8));
+
+    const VirtioGpuLayout L = VirtioGpuProbe(0, 3, 0);
+    EXPECT_EQ(L.device_status_after_reset, u8(0x0F));
+    EXPECT_FALSE(VirtioGpuBringUp());
+    EXPECT_EQ(LiveRuns(), live_before);
+
+    VirtioGpuTestSetResetStuck(0);
+    EXPECT_TRUE(VirtioGpuShutdown());
+    EXPECT_FALSE(VirtioGpuLastLayout().present);
+    (void)VirtioGpuProbe(0, 3, 0);
+    EXPECT_TRUE(VirtioGpuBringUp());
+    EXPECT_TRUE(VirtioGpuSetupScanout(640, 480));
+}
+
+// A re-probe of the bound function that finds no usable common_cfg resets
+// nothing, so the live driver state stays consistent with the layout.
+void TestReprobeWithoutCommonCapKeepsBoundState()
+{
+    using namespace duetos::drivers::gpu;
+    (void)BootFakeFunction();
+    PutCfg32(0x40 + 12, 4); // common cap now shorter than its structure
+    const VirtioGpuLayout L = VirtioGpuProbe(0, 3, 0);
+    EXPECT_FALSE(L.present);
+    EXPECT_TRUE((BarStatus() & kStsDriverOk) != 0);
+    EXPECT_TRUE(VirtioGpuLastLayout().present);
+    EXPECT_EQ(VirtioGpuLastLayout().common_cfg_phys, kBarPhys);
+    EXPECT_TRUE(VirtioGpuBringUp());
+    EXPECT_TRUE(VirtioGpuScanoutInfo().ready);
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 8, 8));
+}
+
+// GpuInit probes every virtio-gpu function. A second function must not
+// take the driver state from a first one that is still running: the first
+// keeps its queue, scanout and backing, no ring is programmed into the
+// second, and shutdown resets the first.
+void TestSecondFunctionLeavesBoundDeviceAlone()
+{
+    using namespace duetos::drivers::gpu;
+    const Snapshot boot = BootFakeFunction();
+    BuildFakeFunctionIn(g_pci_cfg2, g_bar2, 0x38);
+    g_bar2[kCcDeviceStatus] = 0x0F;
+
+    const VirtioGpuLayout L2 = VirtioGpuProbe(0, kSecondDevice, 0);
+    EXPECT_TRUE(L2.present);
+    EXPECT_EQ(L2.common_cfg_phys, kBar2Phys);
+    EXPECT_EQ(g_bar2[kCcDeviceStatus], u8(0)); // its own reset only
+    EXPECT_EQ(VirtioGpuLastLayout().common_cfg_phys, kBarPhys);
+    EXPECT_TRUE((BarStatus() & kStsDriverOk) != 0);
+    EXPECT_TRUE(VirtioGpuScanoutInfo().ready);
+    EXPECT_TRUE(RunLiveForVa(boot.va));
+    EXPECT_TRUE(VirtioGpuBringUp());
+    EXPECT_EQ(QueueDescIn(g_bar2), 0u);
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 8, 8));
+
+    g_bar2[kCcDeviceStatus] = 0x0F;
+    EXPECT_TRUE(VirtioGpuShutdown());
+    EXPECT_EQ(BarStatus(), u8(0));
+    EXPECT_EQ(g_bar2[kCcDeviceStatus], u8(0x0F)); // second function untouched
+}
+
+// A first function whose controlq never came up holds nothing, so a
+// second function takes the driver over and is the one brought up.
+void TestSecondFunctionTakesOverIdleDriver()
+{
+    using namespace duetos::drivers::gpu;
+    Arm();
+    BuildFakeFunction(0x38);
+    EXPECT_TRUE(VirtioGpuProbe(0, 3, 0).present); // no bring-up
+    BuildFakeFunctionIn(g_pci_cfg2, g_bar2, 0x38);
+    EXPECT_TRUE(VirtioGpuProbe(0, kSecondDevice, 0).present);
+    EXPECT_EQ(VirtioGpuLastLayout().common_cfg_phys, kBar2Phys);
+    EXPECT_TRUE(VirtioGpuBringUp());
+    EXPECT_TRUE(QueueDescIn(g_bar2) != 0);
+    EXPECT_EQ(BarQueueDesc(), 0u);
+    EXPECT_TRUE((g_bar2[kCcDeviceStatus] & kStsDriverOk) != 0);
+}
+
+// C-S17 review: a driver-domain restart after a modeset. The framebuffer
+// runs at the mode's geometry on the mode's backing, and the compositor's
+// shadow is sized to it. The reset preserves that backing and the restart
+// re-creates the scanout on it at the same geometry: nothing is allocated
+// or freed, the pixels stay, and the framebuffer never has to move (GpuInit
+// holds no CompositorLock). A fresh scanout at another size is refused
+// while the backing awaits its restore.
+void TestRestartAfterModesetRestoresLiveBacking()
+{
+    using namespace duetos::drivers::gpu;
+    const Snapshot boot = BootFakeFunction();
+    g_fb_width = 800;
+    g_fb_height = 600;
+
+    EXPECT_TRUE(VirtioGpuResetScanout(1024, 768)); // DisplaySetMode ...
+    const VirtioScanoutInfo mode = VirtioGpuScanoutInfo();
+    g_fb_virt = mode.backing_va; // ... rebinds and drops the shadow
+    g_fb_width = 1024;
+    g_fb_height = 768;
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 8, 8));
+    EXPECT_FALSE(RunLiveForVa(boot.va));
+    std::memset(mode.backing_va, 0x5A, 64); // the composed desktop
+
+    const usize runs_before = g_runs.size();
+    const usize live_before = LiveRuns();
+    const u32 creates_before = g_creates;
+    EXPECT_TRUE(VirtioGpuShutdown());
+    EXPECT_TRUE(RunLiveForVa(mode.backing_va));
+    EXPECT_FALSE(VirtioGpuFlushScanout(0, 0, 8, 8));
+    EXPECT_TRUE(RunLiveForVa(mode.backing_va)); // not retired, not freed
+
+    (void)VirtioGpuProbe(0, 3, 0);
+    EXPECT_TRUE(VirtioGpuBringUp());
+    EXPECT_FALSE(VirtioGpuSetupScanout(640, 480)); // would strand the framebuffer
+    EXPECT_EQ(g_creates, creates_before);
+
+    EXPECT_TRUE(VirtioGpuRestoreScanout() == VirtioGpuRestoreResult::kRestored);
+    const auto& sc = VirtioGpuScanoutInfo();
+    EXPECT_TRUE(sc.ready);
+    EXPECT_EQ(sc.width, 1024u);
+    EXPECT_EQ(sc.height, 768u);
+    EXPECT_EQ(sc.pitch, 1024u * 4u);
+    EXPECT_TRUE(sc.backing_va == mode.backing_va);
+    EXPECT_EQ(sc.backing_phys, mode.backing_phys);
+    EXPECT_EQ(g_creates, creates_before + 1);
+    EXPECT_EQ(g_runs.size(), runs_before); // no backing allocated
+    EXPECT_EQ(LiveRuns(), live_before);    // nothing freed
+    EXPECT_EQ(static_cast<const u8*>(mode.backing_va)[0], u8(0x5A));
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 8, 8));
+    EXPECT_TRUE(RunLiveForVa(mode.backing_va));
+    EXPECT_TRUE(VirtioGpuRestoreScanout() == VirtioGpuRestoreResult::kNothingPreserved);
+
+    // The restored scanout owns the run again: the next modeset retires it
+    // and frees it once the framebuffer is rebound, exactly once.
+    EXPECT_TRUE(VirtioGpuResetScanout(800, 600));
+    g_fb_virt = VirtioGpuScanoutInfo().backing_va;
+    g_fb_width = 800;
+    g_fb_height = 600;
+    g_watch_phys = mode.backing_phys;
+    g_release_calls_old = 0;
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 8, 8));
+    EXPECT_FALSE(RunLiveForVa(mode.backing_va));
+    EXPECT_EQ(g_release_calls_old, 1u);
+    g_watch_phys = 0;
+}
+
+// A restore the device refuses keeps the preserved backing allocated and
+// preserved (the framebuffer still draws into it); a later restore works.
+void TestRestoreFailureKeepsPreservedBacking()
+{
+    using namespace duetos::drivers::gpu;
+    const Snapshot boot = BootFakeFunction();
+    g_fb_width = 800;
+    g_fb_height = 600;
+
+    EXPECT_TRUE(VirtioGpuShutdown());
+    (void)VirtioGpuProbe(0, 3, 0);
+    EXPECT_TRUE(VirtioGpuBringUp());
+    const usize live_before = LiveRuns();
+    g_fail_create_from = g_creates + 1; // RESOURCE_CREATE_2D refused
+    EXPECT_TRUE(VirtioGpuRestoreScanout() == VirtioGpuRestoreResult::kFailed);
+    EXPECT_FALSE(VirtioGpuScanoutInfo().ready);
+    EXPECT_TRUE(RunLiveForVa(boot.va));
+    EXPECT_EQ(LiveRuns(), live_before);
+    EXPECT_FALSE(VirtioGpuSetupScanout(800, 600));
+
+    g_fail_create_from = 0xFFFFFFFFu;
+    EXPECT_TRUE(VirtioGpuRestoreScanout() == VirtioGpuRestoreResult::kRestored);
+    EXPECT_TRUE(VirtioGpuScanoutInfo().backing_va == boot.va);
+    EXPECT_EQ(static_cast<const u8*>(boot.va)[0], u8(0xA5));
+}
+
+// A framebuffer that is not on the scanout's backing at its geometry (here
+// the geometry disagrees) leaves nothing to preserve: the backing is
+// retired as before and the restart sets up a fresh scanout.
+void TestResetRetiresBackingFramebufferDoesNotMatch()
+{
+    using namespace duetos::drivers::gpu;
+    const Snapshot boot = BootFakeFunction();
+    g_fb_width = 640; // stale geometry: not the 800x600 scanout
+    g_fb_height = 480;
+    EXPECT_TRUE(VirtioGpuShutdown());
+    (void)VirtioGpuProbe(0, 3, 0);
+    EXPECT_TRUE(VirtioGpuBringUp());
+    EXPECT_TRUE(VirtioGpuRestoreScanout() == VirtioGpuRestoreResult::kNothingPreserved);
+    EXPECT_TRUE(VirtioGpuSetupScanout(640, 480));
+    EXPECT_TRUE(RunLiveForVa(boot.va)); // still mapped: kept
+    g_fb_virt = VirtioGpuScanoutInfo().backing_va;
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 8, 8));
+    EXPECT_FALSE(RunLiveForVa(boot.va));
+}
+
 } // namespace
 
 // --- Kernel services virtio_gpu.cpp links against ---------------------------
@@ -561,30 +1008,52 @@ void* PhysToVirt(PhysAddr phys)
     return r->host + (phys - r->phys);
 }
 
-void* MapMmio(PhysAddr, u64)
+void* MapMmio(PhysAddr phys, u64 bytes)
 {
-    return nullptr;
+    ++g_map_calls;
+    if (phys == kBarPhys)
+        g_mapped_bar_page0 = true;
+    const bool second = phys >= kBar2Phys;
+    const u64 base = second ? kBar2Phys : kBarPhys;
+    if (phys < base || bytes > kBarSize || phys - base > kBarSize - bytes)
+        return nullptr;
+    return (second ? g_bar2 : g_bar) + (phys - base);
 }
 
 } // namespace duetos::mm
 
 namespace duetos::drivers::pci
 {
-u32 PciConfigRead32(DeviceAddress, u8)
+namespace
 {
-    return 0xFFFFFFFFu;
+const u8* CfgFor(DeviceAddress a)
+{
+    return a.device == kSecondDevice ? g_pci_cfg2 : g_pci_cfg;
 }
-u16 PciConfigRead16(DeviceAddress, u8)
+} // namespace
+u32 PciConfigRead32(DeviceAddress a, u8 off)
 {
-    return 0xFFFFu;
+    u32 v = 0xFFFFFFFFu;
+    if (off <= sizeof(g_pci_cfg) - sizeof(v))
+        std::memcpy(&v, CfgFor(a) + off, sizeof(v));
+    return v;
 }
-u8 PciConfigRead8(DeviceAddress, u8)
+u16 PciConfigRead16(DeviceAddress a, u8 off)
 {
-    return 0xFFu;
+    u16 v = 0xFFFFu;
+    if (off <= sizeof(g_pci_cfg) - sizeof(v))
+        std::memcpy(&v, CfgFor(a) + off, sizeof(v));
+    return v;
 }
-Bar PciReadBar(DeviceAddress, u8)
+u8 PciConfigRead8(DeviceAddress a, u8 off)
 {
-    return Bar{};
+    return CfgFor(a)[off];
+}
+Bar PciReadBar(DeviceAddress a, u8 bir)
+{
+    if (bir != 0)
+        return Bar{};
+    return Bar{a.device == kSecondDevice ? kBar2Phys : kBarPhys, kBarSize, false, false, false, false};
 }
 } // namespace duetos::drivers::pci
 
@@ -600,6 +1069,10 @@ FramebufferInfo FramebufferGet()
     }
     FramebufferInfo fb{};
     fb.virt = g_fb_virt;
+    fb.width = g_fb_width;
+    fb.height = g_fb_height;
+    fb.pitch = g_fb_width * 4;
+    fb.bpp = 32;
     return fb;
 }
 } // namespace duetos::drivers::video
@@ -634,6 +1107,17 @@ int main()
     TestBringUpRefusesDeviceWithoutVersion1();
     TestBringUpRefusesQueueSizeOne();
     TestBringUpHonoursSmallQueue();
+    TestProbeRejectsShortCommonCap();
+    TestReprobeDropsStaleDeviceState();
+    TestReprobeRecoversFaultedControlq();
+    TestShutdownReleasesAndReusesRings();
+    TestUnconfirmedResetFreesNothing();
+    TestReprobeWithoutCommonCapKeepsBoundState();
+    TestSecondFunctionLeavesBoundDeviceAlone();
+    TestSecondFunctionTakesOverIdleDriver();
+    TestRestartAfterModesetRestoresLiveBacking();
+    TestRestoreFailureKeepsPreservedBacking();
+    TestResetRetiresBackingFramebufferDoesNotMatch();
     ReleaseAllHostMemory();
     return finish_main("virtio_gpu_scanout_lifetime");
 }

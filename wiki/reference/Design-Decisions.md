@@ -16857,3 +16857,38 @@ After a failed commit (`write_node` included) the `Fs` replays a committed txn a
 
 ### Socket UDP demux checks destination and peer; stream sockets own at most one TCB set (2026-12-13, lane w3u-d2)
 `NetUdpDispatchTo` drops UDP datagrams not addressed to this host before any socket or kernel binding sees them; `NetUdpDispatch` is a thin wrapper that supplies the interface's own address. Socket lookup (`FindUdpReceiverFor{Ipv4,Ipv6}Locked`) matches a specifically bound socket only to its own destination address, and a connected socket only to its peer. Local senders refuse oversized datagrams with -EMSGSIZE instead of queueing them truncated. A dual-stack `[::]` TCP listener keeps its IPv4 TCB in `Socket::tcb` and its IPv6 TCB in `Socket::tcb6`; a pure IPv6 listener or connection keeps its IPv6 TCB in `tcb`. A stream socket that listens, is connected or holds a TCB refuses a further connect()/listen() (`StreamSocketBusyLocked`, checked before the TCP call and again under the pool lock before commit), and when either half of a dual-stack listener retires, the whole listener stops and the surviving TCB is released. With an interface up, a refused wire TCB fails listen() (EINVAL; the bool result cannot carry EADDRINUSE). Ruled out: a family-agnostic listener TCB (tcp.cpp demux is split by family: LookupListener vs LookupListenerV6); keeping a dual-stack listener half-alive after one interface retires (it would silently serve one family, and re-listen would collide with its own orphan); delivering foreign-destination or broadcast datagrams to specifically bound sockets (lets a LAN host reach a service bound to another address); filtering connected-socket peers in recv() (the datagram would already occupy a ring slot an off-path sender could fill). DRSH uses the non-blocking stream send; a send timeout on the blocking call was ruled out because it changes write() semantics for every Linux/native caller.
+
+### virtio-gpu: a device reset drops driver state but preserves the framebuffer's backing; GpuInit never resizes a live framebuffer (2026-12-13, lane w3s-cc, C-S17)
+Every reset of the bound virtio-gpu device goes through HandleDeviceReset. That covers VirtioGpuProbe's own reset and VirtioGpuShutdown, which GpuShutdown calls on a driver-domain restart.
+
+When the status reads back 0, the driver drops its controlq flags, the pending UNREF record and the scanout state. It keeps:
+- the five controlq pages, which the next BringUp re-zeroes;
+- queue_size and notify_reg, because `up == false` already gates submissions.
+
+The scanout backing that the CPU framebuffer maps at the scanout's geometry is preserved, and VirtioGpuRestoreScanout re-creates the scanout on it, at the same geometry and with the same pixels. A backing the framebuffer does not map is retired.
+
+GpuInit creates a fresh scanout at the live framebuffer's geometry. The device's GET_DISPLAY_INFO size, capped at 1024x768, is used only when no framebuffer is live. The rebind refuses a geometry change.
+
+Why:
+- GpuInit runs without CompositorLock: the boot desktop composes before it, and a restart may come from a shell that holds the lock or from the heartbeat FaultDomainTick.
+- The compose shadow is sized at the first compose and dropped only by DisplaySetMode under that lock.
+- FramebufferFillRect clips to the framebuffer's width and height but writes at the shadow's pitch. A restart that rebound at a larger size after a modeset wrote past the shadow.
+- Freeing the old run after an unlocked rebind could free memory that a compose blit was still copying into.
+
+Rejected alternatives:
+- Rebinding and then calling FramebufferDropComposeBuffers from GpuInit: it frees the shadow under an in-flight compose.
+- Taking CompositorLock in GpuInit: the shell restart may already hold it.
+- Freeing the rings in VirtioGpuShutdown: a use-after-free under a racing flush.
+- Zeroing queue_size or nulling notify_reg: a #DE or #PF in a submit that has already passed the gate.
+
+What the restart race can still do: no crash path is known for a racing flush, but the race is not proven memory-safe until the restart is serialised.
+- The racing command and the restart's commands share the descriptor and request/response pages, so the device can run a garbled command. That faults the new queue or fails the restart's scanout setup, and the CPU framebuffer is the fallback.
+- A modeset racing a restart that does not hold CompositorLock (the heartbeat path) can leave the old backing owned twice, because VirtioGpuResetScanout holds it by value across its teardown. Closing that needs a driver lock taken by every entry point.
+
+When the reset does not complete, nothing is freed, the queue is poisoned and the teardown fails (Timeout).
+
+The driver drives one PCI function. A probe of another function, while the bound one's controlq is live or poisoned, resets only that function. A re-probe of the bound function that finds no usable common_cfg resets nothing.
+
+The probe rejects windows shorter than their structure (common_cfg < 0x38, notify < 2).
+
+No tests/host/CMakeLists.txt change was needed: all new tests are in existing targets.

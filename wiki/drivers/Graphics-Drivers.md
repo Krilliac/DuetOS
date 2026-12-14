@@ -35,7 +35,7 @@ primitives). See [Compositor and Window Manager](../subsystems/Compositor.md).
 
 ## virtio-gpu v0
 
-`kernel/drivers/gpu/virtio-gpu/` (referenced from
+`kernel/drivers/gpu/virtio_gpu.{h,cpp}` (referenced from
 `kernel/drivers/video/`).
 
 - Establishes the virtio device, maps the framebuffer scanout
@@ -49,8 +49,50 @@ primitives). See [Compositor and Window Manager](../subsystems/Compositor.md).
   programmed (it used to wrap at 32 even when the device capped the
   ring lower).
 - 2D scanout cycle: write pixels, request a `RESOURCE_FLUSH`, present.
-- Used as the default GPU for QEMU smoke tests
-  (`-vga virtio` / `-display sdl,gl=on`).
+- The probe ignores a capability window shorter than its structure
+  (common_cfg below 0x38 bytes, notify below the 2-byte doorbell), the
+  same floor the generic virtio transport applies, and uses the first
+  usable instance of each type. A re-probe reuses identical MMIO
+  windows instead of growing the non-reclaiming MMIO arena.
+- **Driver-domain restart** (`domain restart drivers/gpu`): `GpuShutdown`
+  calls `VirtioGpuShutdown`, which resets the device and, once the
+  reset reads back complete, drops the controlq and scanout state (the
+  five controlq pages are kept and re-zeroed by the next bring-up). The
+  scanout backing the CPU framebuffer maps at the scanout's geometry is
+  preserved, and the restarted `GpuInit` re-creates the scanout on it
+  (`VirtioGpuRestoreScanout`): same geometry, same pixels, nothing
+  allocated or freed, and the framebuffer is not rebound, so its
+  compose shadow stays sized right and no compose blit can be copying
+  into freed memory. A backing the framebuffer does not map is retired
+  and freed on a later scanout call. A fresh scanout is refused while a
+  preserved backing awaits its restore, and a failed restore leaves the
+  framebuffer drawing into it. The probe's own
+  reset does the same, so a re-probe can never leave `BringUp` or
+  `SetupScanout` reporting a configuration the device forgot. A restart
+  also recovers a faulted controlq. A device that never completes its
+  reset fails the teardown (`Timeout`, domain stays Stopped) and keeps
+  every buffer it may still own. Intel / AMD / NVIDIA ring state stays
+  live across a restart (their Bringup is once per boot).
+- **`GpuInit` never resizes a live framebuffer.** The boot desktop
+  composes before `GpuInit` runs, and the compose shadow
+  (`framebuffer.cpp`) is sized at the first compose and dropped only by
+  `DisplaySetMode` under `CompositorLock`. A fresh virtio-gpu scanout is
+  therefore created at the live framebuffer's geometry (the device's
+  `GET_DISPLAY_INFO` size, capped at 1024x768, is used only when no
+  framebuffer is live), and the rebind refuses a geometry change.
+  Before this a restart after a modeset to 800x600 rebound the
+  framebuffer at the device's size and the compositor wrote past the
+  shadow.
+- **One device per driver.** `GpuInit` probes every virtio-gpu
+  function, but the driver state describes one. A probe of a second
+  function while the bound one has a live or poisoned controlq resets
+  only the new function and leaves the driver, its layout and the
+  display on the bound one; a function whose controlq never came up is
+  taken over. A re-probe of the bound function that finds no usable
+  common_cfg resets nothing and changes nothing.
+- Not the default smoke GPU: `tools/qemu/run.sh` boots QEMU's standard
+  VGA (Bochs VBE). Exercise this driver with
+  `tools/qemu/run.sh <iso> -vga none -device virtio-vga`.
 
 The compositor presents through this scanout: `WindowCompose`
 collects per-window dirty rectangles, paints them into the
@@ -741,6 +783,31 @@ recompose. Four themes ship:
 
 ## Known Limits / GAPs
 
+- **GPU driver-domain restart is not quiesced against the compositor.**
+  `GpuShutdown` / `GpuInit` do not take `CompositorLock` (the shell can
+  run `domain restart` from a desktop terminal that already holds it,
+  and the heartbeat thread restarts a faulted domain on its own), so a
+  virtio-gpu flush or modeset already in flight on another CPU can race
+  the restart. No crash path is known for a racing flush, but the race is
+  not proven memory-safe until the restart is serialised. The controlq
+  pages are kept, the ring size and doorbell pointer are never cleared
+  (no divide by zero, no null doorbell), the pending `RESOURCE_UNREF`
+  record is claimed atomically so its backing is freed once, and the
+  framebuffer-mapped backing is re-adopted rather than freed. The racing
+  command and the restart's commands still share the descriptor and
+  request/response pages and the scanout fields are rewritten under the
+  reader, so the device can run a garbled command, which faults the new
+  queue or fails the restart's scanout setup (CPU framebuffer fallback
+  until the next restart). A modeset racing a restart that does not hold
+  `CompositorLock` (the heartbeat path) can end with the old backing owned twice, a double free or a scanout on
+  freed frames, because `VirtioGpuResetScanout` holds it by value across
+  its teardown; closing that needs a driver lock taken by every entry
+  point. After a restart the
+  DPMS state is not re-applied: the scanout comes back enabled even if
+  `dpms` reports a low-power state. Each `GpuInit` also re-maps BAR0
+  from the MMIO bump arena, which never reclaims virtual ranges. No
+  QEMU smoke drives the restart yet (it needs an admin shell); host tests
+  (`virtio_gpu_scanout_lifetime`, `gpu_safety_wave23`) cover it.
 - **Intel RCS executes `MI_NOOP` + `MI_STORE_DWORD_IMM`.** The
   Render Command Streamer ring is programmed, alive (head catches
   tail after a 64-NOOP batch), AND verified to actually execute

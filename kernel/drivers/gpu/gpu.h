@@ -88,7 +88,11 @@ struct GpuInfo
 void GpuInit();
 
 /// Drop every GPU record + clear the live flag so the next
-/// `GpuInit` re-walks PCI. Always succeeds. MMIO mappings are
+/// `GpuInit` re-walks PCI. First resets virtio-gpu and drops its
+/// controlq / scanout state (`VirtioGpuShutdown`); fails with
+/// `Timeout`, keeping every record, when that device does not
+/// complete its reset. Intel / AMD / NVIDIA ring state stays live
+/// for the boot (their Bringup is once per boot). MMIO mappings are
 /// retained (same v0 trade-off as drivers/net).
 ::duetos::core::Result<void> GpuShutdown();
 

@@ -188,9 +188,11 @@ bool DisplaySetMode(u32 width, u32 height)
         // Catastrophic: the requested mode failed AND the previous-mode
         // recovery also failed. Nothing to rebind to. The framebuffer
         // still points at the old backing; VirtioGpuResetScanout keeps
-        // those frames allocated (never returned to the allocator) for
-        // exactly this case, so the compositor's blits stay in memory the
-        // driver owns. Surface the failure.
+        // those frames allocated for exactly this case (a later
+        // driver-domain restart re-creates the scanout on them through
+        // VirtioGpuRestoreScanout, without moving the framebuffer), so
+        // the compositor's blits stay in memory the driver owns. Surface
+        // the failure.
         arch::SerialWrite("[modeset] scanout down after reset (no live mode to bind)\n");
         return false;
     }
