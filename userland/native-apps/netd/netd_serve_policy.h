@@ -20,28 +20,19 @@
 
 /* FD_* bits of kernel/net/socket.cpp SocketPollEvents (SYS_SOCKET_OP
  * POLL_EVENTS). On wire TCP the kernel reports FD_CLOSE once the peer's FIN
- * has arrived and its receive data is drained, and while FD_CLOSE is set it
- * does NOT report FD_WRITE, even though the connection is only half-closed
- * (CloseWait) and sending is still legal. */
+ * has arrived and its receive data is drained, and reports FD_WRITE
+ * independently while the connection is half-closed (CloseWait) with free
+ * send-buffer space. */
 #define NETD_FD_READ 0x01u
 #define NETD_FD_WRITE 0x02u
 #define NETD_FD_ACCEPT 0x08u
 #define NETD_FD_CLOSE 0x20u
 
-/* Bytes netd may send to a peer that has FIN'd without the FD_WRITE
- * signal. The native stream send (kernel/net/socket.cpp SocketSendStream)
- * blocks only while the TCB send buffer is completely full. That buffer
- * holds at most the bytes netd has ever pushed into this connection, so
- * while (bytes pushed so far + bytes to send) stays within the buffer's
- * size, a send cannot block. The kernel buffer is 32768 bytes
- * (kernel/net/tcp.h kSndBufBytes); netd uses a quarter of that so a
- * future, smaller kernel buffer does not silently turn this into an
- * unbounded block. This covers the common half-close shape (a client
- * sends a request, then FINs). */
-// GAP: a half-closed peer owed an echo after more than this many bytes of
-// traffic is closed with the echo undelivered, because the kernel's poll
-// hides FD_WRITE behind FD_CLOSE — revisit when SocketPollEvents reports
-// FD_WRITE independently of FD_CLOSE.
+/* Fallback send budget when a peer has FIN'd and FD_WRITE is not set.
+ * With SocketPollEvents reporting FD_WRITE independently of FD_CLOSE on
+ * wire-TCP CloseWait, normal half-closed peers with send-buffer room hit
+ * the FD_WRITE branch directly regardless of total bytes sent; this budget
+ * stays as a bounded fallback if FD_CLOSE arrives without FD_WRITE. */
 #define NETD_HALF_CLOSE_SEND_BUDGET 8192ULL
 
 /* One client slot. `sock` < 0 marks a free slot. `buf[pending_off ..

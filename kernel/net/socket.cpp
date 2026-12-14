@@ -2272,11 +2272,15 @@ u32 SocketPollEvents(u32 idx)
     else if (state.connected && state.tcb != tcp::kInvalidTcbId)
     {
         // Wire-TCP RX / TX / peer-FIN probes — g_sock_lock is not held.
+        // Report kFdWrite independently of kFdClose: after the peer's FIN
+        // arrives (CloseWait) the local send half is still open, and
+        // tcp::SendFreeBytes already returns 0 outside Established/CloseWait
+        // or once tx_closed is set.
         if (tcp::RecvPendingBytes(state.tcb) > 0)
             events |= kFdRead;
         if (tcp::PeerClosed(state.tcb))
             events |= kFdClose;
-        else if ((state.shutdown_flags & 0x2) == 0 && tcp::SendFreeBytes(state.tcb) > 0)
+        if ((state.shutdown_flags & 0x2) == 0 && tcp::SendFreeBytes(state.tcb) > 0)
             events |= kFdWrite;
     }
 

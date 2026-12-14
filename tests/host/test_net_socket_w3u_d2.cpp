@@ -950,6 +950,68 @@ void TestDualStackAcceptWake()
     SocketRelease(static_cast<u32>(ds));
 }
 
+// w3s-e6: SocketPollEvents reports kFdWrite independently of kFdClose on a
+// half-closed wire-TCP connection (CloseWait) so callers (netd, ws2_32) can
+// still write an echo/reply after the peer FINs; local SHUT_WR or peer RST
+// drops kFdWrite.
+void TestWireTcpHalfCloseReportsFdWriteAndFdClose()
+{
+    constexpr u8 kFin = 0x01;
+    constexpr u8 kRst = 0x04;
+    constexpr u32 kFdWrite = 0x02u;
+    constexpr u32 kFdClose = 0x20u;
+
+    const i32 srv = Alloc(kSocketDomainInet, kSocketTypeStream);
+    EXPECT_TRUE(SocketBind(static_cast<u32>(srv), kAnyIp, 46010));
+    EXPECT_TRUE(SocketListen(static_cast<u32>(srv), 4));
+
+    // (a) Half-close (peer FIN -> CloseWait): kFdClose | kFdWrite until SHUT_WR.
+    const size_t before1 = FrameCount();
+    InjectTcp4(kPeerIp, 51020, 46010, 0x9000, 0, kSyn);
+    std::vector<u8> synack1_frame;
+    EXPECT_TRUE(WaitForFrame(before1, [](const std::vector<u8>& f) { return IsSynAckTo(f, 51020); }, &synack1_frame));
+    const Tcp4Seg synack1 = ParseTcp4(synack1_frame);
+    EXPECT_TRUE(synack1.ok);
+    InjectTcp4(kPeerIp, 51020, 46010, 0x9001, synack1.seq + 1, kAck);
+
+    Ipv4Address peer{};
+    u16 peer_port = 0;
+    const i32 c1 = SocketAcceptNonblocking(static_cast<u32>(srv), &peer, &peer_port);
+    EXPECT_TRUE(c1 >= 0);
+    if (c1 >= 0)
+    {
+        EXPECT_EQ(SocketPollEvents(static_cast<u32>(c1)), kFdWrite);
+        // Peer sends FIN -> TCB enters CloseWait with free TX buffer.
+        InjectTcp4(kPeerIp, 51020, 46010, 0x9001, synack1.seq + 1, kFin | kAck);
+        EXPECT_EQ(SocketPollEvents(static_cast<u32>(c1)), kFdClose | kFdWrite);
+        // Local SHUT_WR (how == 1): kFdWrite clears while kFdClose stays.
+        EXPECT_TRUE(SocketShutdown(static_cast<u32>(c1), 1));
+        EXPECT_EQ(SocketPollEvents(static_cast<u32>(c1)), kFdClose);
+        SocketRelease(static_cast<u32>(c1));
+    }
+
+    // (b) Peer RST -> TCB Closed: SendFreeBytes() == 0, so kFdClose only.
+    const size_t before2 = FrameCount();
+    InjectTcp4(kPeerIp, 51021, 46010, 0x9100, 0, kSyn);
+    std::vector<u8> synack2_frame;
+    EXPECT_TRUE(WaitForFrame(before2, [](const std::vector<u8>& f) { return IsSynAckTo(f, 51021); }, &synack2_frame));
+    const Tcp4Seg synack2 = ParseTcp4(synack2_frame);
+    EXPECT_TRUE(synack2.ok);
+    InjectTcp4(kPeerIp, 51021, 46010, 0x9101, synack2.seq + 1, kAck);
+
+    const i32 c2 = SocketAcceptNonblocking(static_cast<u32>(srv), &peer, &peer_port);
+    EXPECT_TRUE(c2 >= 0);
+    if (c2 >= 0)
+    {
+        EXPECT_EQ(SocketPollEvents(static_cast<u32>(c2)), kFdWrite);
+        InjectTcp4(kPeerIp, 51021, 46010, 0x9101, synack2.seq + 1, kRst | kAck);
+        EXPECT_EQ(SocketPollEvents(static_cast<u32>(c2)), kFdClose);
+        SocketRelease(static_cast<u32>(c2));
+    }
+
+    SocketRelease(static_cast<u32>(srv));
+}
+
 } // namespace
 
 int main()
@@ -974,6 +1036,7 @@ int main()
     TestBs17Ipv6UdpSourceAndMac();
     TestDualStackTcb6Ownership();
     TestDualStackAcceptWake();
+    TestWireTcpHalfCloseReportsFdWriteAndFdClose();
     TestStreamSocketBusyRefusals();
     return ::duetos_host_test::finish_main("net_socket_w3u_d2");
 }

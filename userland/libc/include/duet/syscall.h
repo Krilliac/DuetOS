@@ -44,6 +44,9 @@
 #define DUET_SOCKOP_RECVFROM 7
 #define DUET_SOCKOP_SHUTDOWN 8
 #define DUET_SOCKOP_CLOSE 9
+#define DUET_SOCKOP_POLL_EVENTS                                                                                        \
+    14 /* kernel kSockOpPollEvents: FD_* readiness bitmask (READ 0x01, WRITE 0x02, ACCEPT 0x08, CLOSE 0x20), 0 for a   \
+          dead/foreign idx */
 
 /* Six-arg raw trampoline for SYS_SOCKET_OP (arg3 -> r10, arg4 -> r8,
  * arg5 -> r9). Implemented in userland/libc/src/syscall.c. Returns
