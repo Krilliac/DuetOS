@@ -1255,17 +1255,20 @@ void DoVectorShuffle(ExecContext& ec, u32 type_id, u32 result_id, u32 v1_id, u32
 {
     u32 a[16]{}, b[16]{}, r[16]{};
     const u32 n1 = LoadOperandComponents(ec, v1_id, a, 16);
-    LoadOperandComponents(ec, v2_id, b, 16);
+    const u32 n2 = LoadOperandComponents(ec, v2_id, b, 16);
     const u32 n = (idx_count < 16) ? idx_count : 16;
     for (u32 i = 0; i < n; ++i)
     {
+        // Component literals come straight from the module. SPIR-V makes an
+        // index past n1 + n2 invalid; read it (like the 0xFFFFFFFF "undef"
+        // literal) as 0 rather than indexing past `b`.
         const u32 idx = idx_lits[i];
-        if (idx == 0xFFFFFFFFu)
-            r[i] = 0;
-        else if (idx < n1)
+        if (idx < n1)
             r[i] = a[idx];
-        else
+        else if (idx - n1 < n2)
             r[i] = b[idx - n1];
+        else
+            r[i] = 0;
     }
     StoreResultComponents(ec, result_id, type_id, r, n);
     if (result_id != 0 && result_id < ec.id_cap && v1_id < ec.id_cap && ec.input_loc[v1_id] != 0)
