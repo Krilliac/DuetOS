@@ -270,17 +270,22 @@ void TestRsaSpkiIntegerGate()
     mod_der.insert(mod_der.end(), mod_natural.begin(), mod_natural.end());
 
     const Bytes e65537{0x01, 0x00, 0x01};
-    Bytes e16(16, 0x00); // 16 bytes, odd, < n: the largest exponent kept
+    Bytes e16(16, 0x00); // 16 bytes, odd, < n
     e16[0] = 0x01;
     e16[15] = 0x01;
-    Bytes e17(17, 0x00); // leading 16 bytes form a valid odd e < n
+    Bytes e17(17, 0x00); // W4-6: >16-byte odd exponent < n now accepted without clamp
     e17[0] = 0x01;
-    e17[15] = 0x01;
-    e17[16] = 0x01;
+    e17[15] = 0x02;
+    e17[16] = 0x03;
+    Bytes e_ge_n = mod_der;                      // e == n violates RFC 8017 e < n
+    Bytes e_over_cap(kBigIntBits / 8 + 1, 0x01); // exceeds kBigIntBits / 8 (must be rejected, not clamped)
+    e_over_cap[0] = 0x01;
 
     EXPECT_TRUE(ParsesWithRsaKey(BuildRsaCert(mod_der, e65537)));
     EXPECT_TRUE(ParsesWithRsaKey(BuildRsaCert(mod_der, e16)));
-    EXPECT_FALSE(ParsesWithRsaKey(BuildRsaCert(mod_der, e17)));                      // over-long exponent
+    EXPECT_TRUE(ParsesWithRsaKey(BuildRsaCert(mod_der, e17)));                       // 17-byte odd e < n
+    EXPECT_FALSE(ParsesWithRsaKey(BuildRsaCert(mod_der, e_ge_n)));                   // e >= n refused
+    EXPECT_FALSE(ParsesWithRsaKey(BuildRsaCert(mod_der, e_over_cap)));               // > kBigIntBits/8 refused
     EXPECT_FALSE(ParsesWithRsaKey(BuildRsaCert(mod_der, {0x81, 0x00, 0x01})));       // negative exponent
     EXPECT_FALSE(ParsesWithRsaKey(BuildRsaCert(mod_der, {0x00, 0x01, 0x00, 0x01}))); // non-minimal exponent
     EXPECT_FALSE(ParsesWithRsaKey(BuildRsaCert(mod_natural, e65537)));               // negative modulus
@@ -288,13 +293,13 @@ void TestRsaSpkiIntegerGate()
     mod_padded.insert(mod_padded.end(), mod_natural.begin(), mod_natural.end());
     EXPECT_FALSE(ParsesWithRsaKey(BuildRsaCert(mod_padded, e65537))); // non-minimal modulus
 
-    // The accepted 16-byte exponent is the exact value, not a clamp.
+    // The accepted 17-byte exponent is the exact value, not a 16-byte clamp.
     x509::Certificate c{};
-    const Bytes der = BuildRsaCert(mod_der, e16);
+    const Bytes der = BuildRsaCert(mod_der, e17);
     EXPECT_EQ(x509::Parse(der.data(), static_cast<u32>(der.size()), &c), x509::Status::Ok);
-    u8 e_out[16] = {};
-    EXPECT_EQ(BigIntToBytesBE(c.subject_rsa.e, e_out, sizeof(e_out)), 16u);
-    EXPECT_TRUE(std::memcmp(e_out, e16.data(), 16) == 0);
+    u8 e_out[17] = {};
+    EXPECT_EQ(BigIntToBytesBE(c.subject_rsa.e, e_out, sizeof(e_out)), 17u);
+    EXPECT_TRUE(std::memcmp(e_out, e17.data(), 17) == 0);
 
     g_crypto_serial.clear();
     x509::X509SelfTest();

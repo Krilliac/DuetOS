@@ -20,9 +20,14 @@
 /* ---- Mock runtime hooks required by msvcp140_throw.c -------------------- */
 
 static int g_alloc_live = 0;
+static int g_fail_alloc = 0;
 
 void* msvcp_alloc(unsigned long long bytes)
 {
+    if (g_fail_alloc)
+    {
+        return (void*)0;
+    }
     void* p = malloc((size_t)(bytes ? bytes : 1u));
     if (p)
     {
@@ -499,12 +504,117 @@ static void test_category_rtti(void)
     expect_cat_rtti(msvcp_system_category(), ".?AV_System_error_category@std@@");
 }
 
+/* W4-6 GAP #4: msvcp_xregex_error emits per-error_type diagnostic messages. */
+static void test_regex_error_messages(void)
+{
+    static const char* const k_tags[13] = {
+        "error_collate",   "error_ctype",      "error_escape",   "error_backref", "error_brack",
+        "error_paren",     "error_brace",      "error_badbrace", "error_range",   "error_space",
+        "error_badrepeat", "error_complexity", "error_stack",
+    };
+    for (int code = 0; code < 13; ++code)
+    {
+        g_caught_kind = 0;
+        if (setjmp(g_jmp) == 0)
+        {
+            msvcp_xregex_error(code);
+        }
+        W2A_EXPECT(g_caught_kind == 1);
+        W2A_EXPECT(g_thrown_ti == &g_ti[CLS_REGEX_ERROR]);
+        W2A_EXPECT(g_thrown_obj.err == code);
+        W2A_EXPECT(g_thrown_obj.what != (const char*)0);
+        if (g_thrown_obj.what)
+        {
+            W2A_EXPECT(strcmp(g_thrown_obj.what, "regex_error") != 0);
+            W2A_EXPECT(strstr(g_thrown_obj.what, k_tags[code]) != (char*)0);
+        }
+        exc_dtor(&g_thrown_obj);
+    }
+
+    /* Out-of-range error_type falls back cleanly to "regex_error". */
+    const int bad_codes[2] = {-1, 99};
+    for (int i = 0; i < 2; ++i)
+    {
+        g_caught_kind = 0;
+        if (setjmp(g_jmp) == 0)
+        {
+            msvcp_xregex_error(bad_codes[i]);
+        }
+        W2A_EXPECT(g_caught_kind == 1);
+        W2A_EXPECT(g_thrown_ti == &g_ti[CLS_REGEX_ERROR]);
+        W2A_EXPECT(g_thrown_obj.what != (const char*)0 && strcmp(g_thrown_obj.what, "regex_error") == 0);
+        exc_dtor(&g_thrown_obj);
+    }
+}
+
+/* W4-6 GAP #5: eptr_capture returns a pre-built immortal std::bad_alloc
+ * exception_ptr on heap exhaustion instead of a null exception_ptr. */
+static void test_eptr_oom_bad_alloc(void)
+{
+    eh_ensure();
+    ExcObj sample;
+    sample.vptr = &g_vt[CLS_RUNTIME_ERROR][1];
+    sample.what = "orig";
+    sample.do_free = 0;
+    sample.pad = 0;
+    sample.err = 0;
+    sample.pad2 = 0;
+    sample.cat = (const MsvcErrorCategory*)0;
+
+    ExRecord rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.code = CXX_EXCEPTION_CODE;
+    rec.flags = 1;
+    rec.num_params = 4;
+    rec.info[0] = 0x19930522u;
+    rec.info[1] = (u64)&sample;
+    rec.info[2] = (u64)&g_ti[CLS_RUNTIME_ERROR];
+    rec.info[3] = (u64)&__ImageBase;
+    g_current_exc = &rec;
+
+    u64 ep1[2] = {0, 0};
+    u64 ep2[2] = {0, 0};
+    u64 ep3[2] = {0, 0};
+
+    g_fail_alloc = 1;
+    msvcp_eptr_current(ep1);
+    g_fail_alloc = 0;
+
+    W2A_EXPECT(msvcp_eptr_to_bool(ep1) == 1);
+    /* Copying, assigning, and destroying the immortal bad_alloc block must
+     * never touch the heap or corrupt refcounts. */
+    msvcp_eptr_copy(ep2, ep1);
+    W2A_EXPECT(msvcp_eptr_compare(ep1, ep2) == 1);
+    msvcp_eptr_create(ep3);
+    msvcp_eptr_assign(ep3, ep2);
+    W2A_EXPECT(msvcp_eptr_compare(ep1, ep3) == 1);
+
+    /* Rethrowing the OOM exception_ptr throws std::bad_alloc ("bad allocation"). */
+    g_caught_kind = 0;
+    if (setjmp(g_jmp) == 0)
+    {
+        msvcp_eptr_rethrow(ep1);
+    }
+    W2A_EXPECT(g_caught_kind == 1);
+    W2A_EXPECT(g_thrown_ti == &g_ti[CLS_BAD_ALLOC]);
+    W2A_EXPECT(g_thrown_obj.what != (const char*)0 && strcmp(g_thrown_obj.what, "bad allocation") == 0);
+    exc_dtor(&g_thrown_obj);
+
+    msvcp_eptr_destroy(ep1);
+    msvcp_eptr_destroy(ep2);
+    msvcp_eptr_destroy(ep3);
+    W2A_EXPECT(msvcp_eptr_to_bool(ep1) == 0);
+    g_current_exc = (void*)0;
+}
+
 int main(void)
 {
     test_err_maps_and_messages();
     test_error_categories();
     test_category_rtti();
     test_throw_c_and_cpp_errors();
+    test_regex_error_messages();
+    test_eptr_oom_bad_alloc();
     W2A_EXPECT(g_alloc_live == 0);
     W2A_EXPECT(g_local_live == 0);
     return w2a_finish("msvcp140_system_error_w4");

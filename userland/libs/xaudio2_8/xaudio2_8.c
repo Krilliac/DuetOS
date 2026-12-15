@@ -52,6 +52,7 @@ static const DxGuid kIID_IXAudio2 = {0x60d8dac8, 0x5aa1, 0x4e8e, {0xb5, 0x97, 0x
 #define XA2_MAX_QUEUED_BUFFERS 64 /* XAUDIO2_MAX_QUEUED_BUFFERS */
 #define XA2_MAX_ENGINE_CALLBACKS 8
 #define XA2_END_OF_STREAM 0x40u          /* XAUDIO2_BUFFER.Flags */
+#define XA2_LOOP_INFINITE 255u           /* XAUDIO2_LOOP_INFINITE */
 #define XA2_VOICE_NOSAMPLESPLAYED 0x100u /* GetState flags */
 #define XA2_E_INVALID_CALL ((HRESULT)0x88960001UL)
 
@@ -64,6 +65,8 @@ static const DxGuid kIID_IXAudio2 = {0x60d8dac8, 0x5aa1, 0x4e8e, {0xb5, 0x97, 0x
 #define XA2_BUF_AUDIO_DATA 8
 #define XA2_BUF_PLAY_BEGIN 16
 #define XA2_BUF_PLAY_LENGTH 20
+#define XA2_BUF_LOOP_BEGIN 24
+#define XA2_BUF_LOOP_LENGTH 28
 #define XA2_BUF_LOOP_COUNT 32
 #define XA2_BUF_CONTEXT 36
 #define XA2_VOICE_STATE_SIZE 20
@@ -84,11 +87,16 @@ static long long xa2_audio_write(const void* pcm, UINT byte_len)
 
 /* One XAUDIO2_BUFFER waiting on a source voice: the caller's PCM (it must
  * stay valid until OnBufferEnd, per the XAudio2 contract), already narrowed
- * to its PlayBegin/PlayLength region. */
+ * to its PlayBegin/PlayLength region, plus optional loop region offsets
+ * relative to `data` (in frames). */
 typedef struct X2QueuedBuffer
 {
     const BYTE* data;
     UINT bytes;
+    UINT play_frames;
+    UINT loop_begin_rel;
+    UINT loop_frames;
+    UINT loop_count;
     UINT flags;
     void* context;
 } X2QueuedBuffer;
@@ -130,6 +138,9 @@ typedef struct VoiceImpl
      * (OnBufferStart and the mix); 0 once it is popped, so a Flush from
      * OnBufferEnd / OnStreamEnd does not mistake the next buffer for it. */
     UINT current_queued;
+    /* Set by ExitLoop so the active looping buffer finishes its current pass
+     * and continues into any post-loop tail instead of repeating. */
+    UINT exit_loop;
 } VoiceImpl;
 
 /* Single-threaded like the rest of this v0: voices and the engine are
@@ -453,9 +464,44 @@ static void xa2_source_drain(VoiceImpl* self)
     while (self->playing && self->queue_count > 0u)
     {
         const X2QueuedBuffer cur = self->queue[self->queue_head];
+        const UINT align = self->block_align ? self->block_align : 4u;
         self->current_queued = 1u;
         xa2_voice_cb_ctx(self, 3, cur.context); /* OnBufferStart */
-        xa2_mix_pcm(self, cur.data, cur.bytes);
+        if (cur.loop_count == 0u || cur.loop_frames == 0u)
+        {
+            xa2_mix_pcm(self, cur.data, cur.bytes);
+        }
+        else
+        {
+            const UINT loop_end_rel = cur.loop_begin_rel + cur.loop_frames;
+            /* First pass plays from PlayBegin through the end of the loop region. */
+            xa2_mix_pcm(self, cur.data, loop_end_rel * align);
+            const BYTE* loop_ptr = cur.data + (SIZE_T)cur.loop_begin_rel * align;
+            const UINT loop_bytes = cur.loop_frames * align;
+            UINT loops_done = 0u;
+            while (self->playing && !self->exit_loop)
+            {
+                if (cur.loop_count != XA2_LOOP_INFINITE && loops_done >= cur.loop_count)
+                    break;
+                /* Synchronous drain with no voice callback has no way to call
+                 * ExitLoop or Stop on an infinite loop; bound to one repeat so
+                 * a callback-less caller cannot deadlock. */
+                if (cur.loop_count == XA2_LOOP_INFINITE && !self->callback && loops_done >= 1u)
+                    break;
+                xa2_voice_cb_ctx(self, 5, cur.context); /* OnLoopEnd */
+                if (!self->playing || self->exit_loop)
+                    break;
+                xa2_mix_pcm(self, loop_ptr, loop_bytes);
+                ++loops_done;
+            }
+            /* Play any post-loop tail remaining inside the play region. */
+            if (self->playing && loop_end_rel < cur.play_frames)
+            {
+                const UINT tail_frames = cur.play_frames - loop_end_rel;
+                xa2_mix_pcm(self, cur.data + (SIZE_T)loop_end_rel * align, tail_frames * align);
+            }
+        }
+        self->exit_loop = 0u;
         self->queue_head = (self->queue_head + 1u) % XA2_MAX_QUEUED_BUFFERS;
         self->queue_count--;
         self->current_queued = 0u;
@@ -497,7 +543,7 @@ static HRESULT source_SubmitSourceBuffer(VoiceImpl* self, const void* buffer, co
     if (wma)
         return XA2_E_INVALID_CALL; /* only PCM / IEEE-float voices exist here */
     const BYTE* b = (const BYTE*)buffer;
-    UINT flags, audio_bytes, play_begin, play_length, loop_count;
+    UINT flags, audio_bytes, play_begin, play_length, loop_begin, loop_length, loop_count;
     const BYTE* audio_data;
     void* context;
     dx_memcpy(&flags, b + XA2_BUF_FLAGS, 4);
@@ -505,12 +551,14 @@ static HRESULT source_SubmitSourceBuffer(VoiceImpl* self, const void* buffer, co
     dx_memcpy(&audio_data, b + XA2_BUF_AUDIO_DATA, sizeof(audio_data));
     dx_memcpy(&play_begin, b + XA2_BUF_PLAY_BEGIN, 4);
     dx_memcpy(&play_length, b + XA2_BUF_PLAY_LENGTH, 4);
+    dx_memcpy(&loop_begin, b + XA2_BUF_LOOP_BEGIN, 4);
+    dx_memcpy(&loop_length, b + XA2_BUF_LOOP_LENGTH, 4);
     dx_memcpy(&loop_count, b + XA2_BUF_LOOP_COUNT, 4);
     dx_memcpy(&context, b + XA2_BUF_CONTEXT, sizeof(context));
     if (!audio_data || audio_bytes == 0u)
         return XA2_E_INVALID_CALL;
-    // GAP: LoopBegin/LoopLength/LoopCount are ignored (each buffer plays once) — revisit when a title loops a buffer.
-    (void)loop_count;
+    if (loop_count > XA2_LOOP_INFINITE)
+        return XA2_E_INVALID_CALL;
     const UINT align = self->block_align ? self->block_align : 4u;
     const UINT total_frames = audio_bytes / align;
     /* AudioBytes must hold at least one whole frame and PlayBegin must lie
@@ -524,11 +572,38 @@ static HRESULT source_SubmitSourceBuffer(VoiceImpl* self, const void* buffer, co
             return XA2_E_INVALID_CALL;
         frames = play_length;
     }
+    const UINT play_end = play_begin + frames;
+    UINT loop_begin_rel = 0u;
+    UINT loop_frames = 0u;
+    if (loop_count > 0u)
+    {
+        /* MSDN XAUDIO2_BUFFER: when LoopCount > 0, LoopBegin must lie inside
+         * [PlayBegin, PlayBegin + PlayLength), and LoopLength == 0 loops
+         * through the end of the play region. */
+        if (loop_begin < play_begin || loop_begin >= play_end)
+            return XA2_E_INVALID_CALL;
+        const UINT max_loop = play_end - loop_begin;
+        if (loop_length == 0u)
+        {
+            loop_frames = max_loop;
+        }
+        else
+        {
+            if (loop_length > max_loop)
+                return XA2_E_INVALID_CALL;
+            loop_frames = loop_length;
+        }
+        loop_begin_rel = loop_begin - play_begin;
+    }
     if (self->queue_count >= XA2_MAX_QUEUED_BUFFERS)
         return XA2_E_INVALID_CALL;
     X2QueuedBuffer* q = &self->queue[(self->queue_head + self->queue_count) % XA2_MAX_QUEUED_BUFFERS];
     q->data = audio_data + (SIZE_T)play_begin * align;
     q->bytes = frames * align;
+    q->play_frames = frames;
+    q->loop_begin_rel = loop_begin_rel;
+    q->loop_frames = loop_frames;
+    q->loop_count = loop_count;
     q->flags = flags;
     q->context = context;
     self->queue_count++;
@@ -563,8 +638,10 @@ static HRESULT source_Discontinuity(VoiceImpl* self)
 }
 static HRESULT source_ExitLoop(VoiceImpl* self, UINT op)
 {
-    (void)self;
     (void)op;
+    if (!self)
+        return DX_E_POINTER;
+    self->exit_loop = 1u;
     return DX_S_OK;
 }
 /* GetState(XAUDIO2_VOICE_STATE*, flags): the packed 20-byte struct --

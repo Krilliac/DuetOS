@@ -102,6 +102,16 @@ static i32 rva_of(const void* p)
     return (i32)((const char*)p - &__ImageBase);
 }
 
+static u64 rva_resolve(u64 base, i32 rva)
+{
+#ifdef DUETOS_MSVCP140_HOST_TEST
+    /* Host tests place __ImageBase in .bss, so .text symbols have negative offsets. */
+    return (u64)((long long)base + (long long)rva);
+#else
+    return base + (u64)(u32)rva;
+#endif
+}
+
 /* ------------------------------------------------------------------
  * std::error_category, _Syserror_map, _Winerror_map, _Winerror_message,
  * and MSVC __std_system_error_* ABI helpers.
@@ -1125,10 +1135,39 @@ __declspec(dllexport) NORETURN void msvcp_xruntime_error(const char* message)
     throw_class(CLS_RUNTIME_ERROR, message, 1, 0);
 }
 
+/* MSVC STL regex_constants::error_type (0..12) diagnostic messages matching
+ * microsoft/STL's _Xregex_error table. */
+static const char* const k_regex_error_msgs[] = {
+    "regex_error(error_collate): The expression contained an invalid collating element name.",
+    "regex_error(error_ctype): The expression contained an invalid character class name.",
+    "regex_error(error_escape): The expression contained an invalid escaped character, or a trailing escape.",
+    "regex_error(error_backref): The expression contained an invalid back reference.",
+    "regex_error(error_brack): The expression contained mismatched [ and ].",
+    "regex_error(error_paren): The expression contained mismatched ( and ).",
+    "regex_error(error_brace): The expression contained mismatched { and }.",
+    "regex_error(error_badbrace): The expression contained an invalid range in a { expression }.",
+    "regex_error(error_range): The expression contained an invalid character range, such as [b-a] in most encodings.",
+    "regex_error(error_space): There was insufficient memory to convert the expression into a finite state machine.",
+    "regex_error(error_badrepeat): One of *?+{ was not preceded by a valid regular expression.",
+    "regex_error(error_complexity): The complexity of an attempted match against a regular expression exceeded a "
+    "pre-set level.",
+    "regex_error(error_stack): There was insufficient memory to determine whether the regular expression could match "
+    "the specified character sequence.",
+};
+
+static const char* msvcp_regex_error_msg(int error_type)
+{
+    const int n = (int)(sizeof(k_regex_error_msgs) / sizeof(k_regex_error_msgs[0]));
+    if (error_type >= 0 && error_type < n)
+    {
+        return k_regex_error_msgs[error_type];
+    }
+    return "regex_error";
+}
+
 __declspec(dllexport) NORETURN void msvcp_xregex_error(int error_type)
 {
-    // GAP: what() is the bare class name "regex_error", not the per-error_type text - revisit with std::regex.
-    throw_class(CLS_REGEX_ERROR, "regex_error", 0, error_type);
+    throw_class(CLS_REGEX_ERROR, msvcp_regex_error_msg(error_type), 0, error_type);
 }
 
 /* _Throw_Cpp_error(int) takes MSVC's own error codes (microsoft/STL xthreads.h / thread0.cpp)
@@ -1242,17 +1281,17 @@ static int rec_is_cxx(const ExRecord* r)
  * types) is authoritative. Returns the object size. */
 static u32 clone_thrown(void* dst, const void* src, const ThrowInfo* ti, u64 base)
 {
-    const i32* arr = (const i32*)(base + (u64)(u32)ti->catchable_array);
+    const i32* arr = (const i32*)rva_resolve(base, ti->catchable_array);
     if (arr[0] <= 0)
     {
         return 0;
     }
-    const CatchableType* ct = (const CatchableType*)(base + (u64)(u32)arr[1]);
+    const CatchableType* ct = (const CatchableType*)rva_resolve(base, arr[1]);
     const u32 size = (u32)ct->size_or_offset;
     if (ct->copy_function)
     {
         typedef void (*CopyFn)(void*, const void*, int);
-        ((CopyFn)(base + (u64)(u32)ct->copy_function))(dst, src, 1);
+        ((CopyFn)rva_resolve(base, ct->copy_function))(dst, src, 1);
     }
     else
     {
@@ -1263,12 +1302,12 @@ static u32 clone_thrown(void* dst, const void* src, const ThrowInfo* ti, u64 bas
 
 static u32 thrown_size(const ThrowInfo* ti, u64 base)
 {
-    const i32* arr = (const i32*)(base + (u64)(u32)ti->catchable_array);
+    const i32* arr = (const i32*)rva_resolve(base, ti->catchable_array);
     if (arr[0] <= 0)
     {
         return 0;
     }
-    const CatchableType* ct = (const CatchableType*)(base + (u64)(u32)arr[1]);
+    const CatchableType* ct = (const CatchableType*)rva_resolve(base, arr[1]);
     return (u32)ct->size_or_offset;
 }
 
@@ -1280,7 +1319,7 @@ static void eptr_set(u64* dst, EptrBlock* b)
 
 static void eptr_retain(EptrBlock* b)
 {
-    if (b)
+    if (b && __atomic_load_n(&b->refs, __ATOMIC_RELAXED) >= 0)
     {
         __atomic_fetch_add(&b->refs, 1, __ATOMIC_RELAXED);
     }
@@ -1288,7 +1327,7 @@ static void eptr_retain(EptrBlock* b)
 
 static void eptr_release(EptrBlock* b)
 {
-    if (!b)
+    if (!b || __atomic_load_n(&b->refs, __ATOMIC_RELAXED) < 0)
     {
         return;
     }
@@ -1302,15 +1341,69 @@ static void eptr_release(EptrBlock* b)
         if (ti->unwind)
         {
             typedef void (*DtorFn)(void*);
-            ((DtorFn)(b->rec.info[3] + (u64)(u32)ti->unwind))(eptr_block_object(b));
+            ((DtorFn)rva_resolve(b->rec.info[3], ti->unwind))(eptr_block_object(b));
         }
     }
     msvcp_free(b);
 }
 
+/* Pre-built immortal std::bad_alloc control block handed back by eptr_capture
+ * when heap allocation fails (matching MSVC STL's __ExceptionPtrCurrentException
+ * OOM fallback). refs == -1 marks it immortal so retain/release never free it. */
+typedef struct
+{
+    _Alignas(16) u8 raw[EPTR_OBJECT_OFFSET + sizeof(ExcObj)];
+} StaticBadAllocEptr;
+
+static StaticBadAllocEptr g_bad_alloc_eptr_storage;
+static volatile i32 g_bad_alloc_eptr_state; /* 0 = uninit, 1 = building, 2 = ready */
+
+static EptrBlock* eptr_bad_alloc_singleton(void)
+{
+    if (__atomic_load_n(&g_bad_alloc_eptr_state, __ATOMIC_ACQUIRE) == 2)
+    {
+        return (EptrBlock*)g_bad_alloc_eptr_storage.raw;
+    }
+    eh_ensure();
+    i32 expected = 0;
+    if (__atomic_compare_exchange_n(&g_bad_alloc_eptr_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    {
+        EptrBlock* b = (EptrBlock*)g_bad_alloc_eptr_storage.raw;
+        for (u32 i = 0; i < sizeof(g_bad_alloc_eptr_storage.raw); ++i)
+        {
+            g_bad_alloc_eptr_storage.raw[i] = 0;
+        }
+        ExcObj* obj = (ExcObj*)eptr_block_object(b);
+        obj->vptr = &g_vt[CLS_BAD_ALLOC][1];
+        obj->what = "bad allocation";
+        obj->do_free = 0;
+        obj->pad = 0;
+        obj->err = 0;
+        obj->pad2 = 0;
+        obj->cat = (const MsvcErrorCategory*)0;
+
+        b->refs = -1;
+        b->object_size = 24u;
+        b->rec.code = CXX_EXCEPTION_CODE;
+        b->rec.flags = 1; /* EH_NONCONTINUABLE */
+        b->rec.num_params = 4;
+        b->rec.info[0] = 0x19930522u;
+        b->rec.info[1] = (u64)obj;
+        b->rec.info[2] = (u64)&g_ti[CLS_BAD_ALLOC];
+        b->rec.info[3] = (u64)&__ImageBase;
+        __atomic_store_n(&g_bad_alloc_eptr_state, 2, __ATOMIC_RELEASE);
+        return b;
+    }
+    while (__atomic_load_n(&g_bad_alloc_eptr_state, __ATOMIC_ACQUIRE) != 2)
+    {
+        msvcp_yield();
+    }
+    return (EptrBlock*)g_bad_alloc_eptr_storage.raw;
+}
+
 /* Capture a record (and, for a C++ throw, a copy of its object) into a
- * fresh control block. Returns NULL when the heap is exhausted. */
-// GAP: MSVC hands back a pre-built std::bad_alloc exception_ptr on heap exhaustion; here the caller gets a null one.
+ * fresh control block. Returns the pre-built std::bad_alloc singleton when
+ * the heap is exhausted. */
 static EptrBlock* eptr_capture(const ExRecord* rec)
 {
     u32 size = 0;
@@ -1321,7 +1414,7 @@ static EptrBlock* eptr_capture(const ExRecord* rec)
     EptrBlock* b = (EptrBlock*)msvcp_alloc((u64)EPTR_OBJECT_OFFSET + size + 16u);
     if (!b)
     {
-        return (EptrBlock*)0;
+        return eptr_bad_alloc_singleton();
     }
     mcopy(&b->rec, rec, sizeof(ExRecord));
     b->refs = 1;

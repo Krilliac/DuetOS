@@ -94,7 +94,12 @@ void TestRangeAndTimeFields()
     EXPECT_EQ(Ft(2026, 12, 13, 0, 60, 0), kInvalid);
     EXPECT_EQ(Ft(2026, 12, 13, 0, 0, 60), kInvalid);
     EXPECT_TRUE(Ft(9999, 12, 31, 23, 59, 59) != kInvalid);
-    EXPECT_EQ(Ft(10000, 1, 1), kInvalid);
+    // W4-6: full MSDN SYSTEMTIME range 1601-30827 (years 10000..30827 supported).
+    EXPECT_EQ(Ft(9999, 12, 31, 23, 59, 59) + 10'000'000ULL, Ft(10000, 1, 1));
+    EXPECT_TRUE(Ft(20000, 2, 29) != kInvalid); // 20000 is divisible by 400
+    EXPECT_EQ(Ft(21000, 2, 29), kInvalid);     // 21000 is divisible by 100, not 400
+    EXPECT_TRUE(Ft(30827, 12, 31, 23, 59, 59) != kInvalid);
+    EXPECT_EQ(Ft(30828, 1, 1), kInvalid);
 }
 
 } // namespace

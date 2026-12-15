@@ -51,9 +51,11 @@ static long long xa2_audio_write(const void* pcm, unsigned int byte_len)
 }
 
 #define DUETOS_XAUDIO2_HOST_TEST 1
+#pragma push_macro("__declspec")
+#undef __declspec
 #define __declspec(x)
 #include "../../userland/libs/xaudio2_8/xaudio2_8.c"
-#undef __declspec
+#pragma pop_macro("__declspec")
 
 /* IXAudio2VoiceCallback stand-in: logs "S<ctx>", "E<ctx>", "X" (stream end). */
 static char g_log[256];
@@ -65,6 +67,9 @@ static VoiceImpl* g_flush_voice = NULL;
 static void* g_flush_on_start_ctx = NULL;
 static void* g_flush_on_end_ctx = NULL;
 static int g_flush_on_stream_end = 0;
+static int g_loop_end_count = 0;
+static int g_exit_loop_after = 0;
+static VoiceImpl* g_exit_loop_voice = NULL;
 static void log_add(char kind, void* ctx)
 {
     size_t n = strlen(g_log);
@@ -119,7 +124,12 @@ static void cb_buffer_end(void* self, void* ctx)
 static void cb_loop_end(void* self, void* ctx)
 {
     (void)self;
-    (void)ctx;
+    ++g_loop_end_count;
+    log_add('L', ctx);
+    if (g_exit_loop_after > 0 && g_loop_end_count >= g_exit_loop_after && g_exit_loop_voice)
+    {
+        W2A_EXPECT(source_ExitLoop(g_exit_loop_voice, 0) == DX_S_OK);
+    }
 }
 static void cb_error(void* self, void* ctx, HRESULT hr)
 {
@@ -271,6 +281,99 @@ int main(void)
     W2A_EXPECT(source_SubmitSourceBuffer(src, b3, NULL) == XA2_E_INVALID_CALL);
     get_state(src, &queued, &played, &ctx);
     W2A_EXPECT(queued == 0);
+
+    /* W4-6 GAP #6: LoopBegin / LoopLength / LoopCount + OnLoopEnd + ExitLoop. */
+    {
+        unsigned char bl[44];
+        /* Invalid loop bounds must be refused with XA2_E_INVALID_CALL. */
+        make_buffer(bl, pcm, sizeof(pcm), 0, (void*)(size_t)'z');
+        unsigned pb = 8u, pl = 40u, lb = 4u, ll = 16u, lc = 1u; /* lb < pb */
+        memcpy(bl + 16, &pb, 4);
+        memcpy(bl + 20, &pl, 4);
+        memcpy(bl + 24, &lb, 4);
+        memcpy(bl + 28, &ll, 4);
+        memcpy(bl + 32, &lc, 4);
+        W2A_EXPECT(source_SubmitSourceBuffer(src, bl, NULL) == XA2_E_INVALID_CALL);
+
+        lb = 48u; /* lb == play_end */
+        memcpy(bl + 24, &lb, 4);
+        W2A_EXPECT(source_SubmitSourceBuffer(src, bl, NULL) == XA2_E_INVALID_CALL);
+
+        lb = 40u;
+        ll = 16u; /* lb + ll > play_end (48) */
+        memcpy(bl + 24, &lb, 4);
+        memcpy(bl + 28, &ll, 4);
+        W2A_EXPECT(source_SubmitSourceBuffer(src, bl, NULL) == XA2_E_INVALID_CALL);
+
+        lb = 12u;
+        ll = 16u;
+        lc = 256u; /* > XAUDIO2_LOOP_INFINITE (255) */
+        memcpy(bl + 24, &lb, 4);
+        memcpy(bl + 28, &ll, 4);
+        memcpy(bl + 32, &lc, 4);
+        W2A_EXPECT(source_SubmitSourceBuffer(src, bl, NULL) == XA2_E_INVALID_CALL);
+
+        /* Valid finite loop: PlayBegin=4, PlayLength=40 (4..44), LoopBegin=12,
+         * LoopLength=16 (12..28), LoopCount=2 -> plays intro(8)+loop(16) +
+         * 2*loop(32) + tail(16) = 72 frames, firing OnLoopEnd twice. */
+        make_buffer(bl, pcm, sizeof(pcm), 0, (void*)(size_t)'l');
+        pb = 4u;
+        pl = 40u;
+        lb = 12u;
+        ll = 16u;
+        lc = 2u;
+        memcpy(bl + 16, &pb, 4);
+        memcpy(bl + 20, &pl, 4);
+        memcpy(bl + 24, &lb, 4);
+        memcpy(bl + 28, &ll, 4);
+        memcpy(bl + 32, &lc, 4);
+        get_state(src, &queued, &played, &ctx);
+        played_before = played;
+        const unsigned long long bytes_before = g_audio_bytes;
+        g_log[0] = 0;
+        g_loop_end_count = 0;
+        g_exit_loop_after = 0;
+        W2A_EXPECT(source_SubmitSourceBuffer(src, bl, NULL) == DX_S_OK);
+        W2A_EXPECT(source_Start(src, 0, 0) == DX_S_OK);
+        get_state(src, &queued, &played, &ctx);
+        W2A_EXPECT(queued == 0);
+        W2A_EXPECT(played == played_before + 72u);
+        W2A_EXPECT(g_audio_bytes == bytes_before + 72u * 4u);
+        W2A_EXPECT(g_loop_end_count == 2);
+        W2A_EXPECT(strcmp(g_log, "SlLlLlEl") == 0);
+        W2A_EXPECT(source_Stop(src, 0, 0) == DX_S_OK);
+
+        /* Infinite loop (LoopCount = 255) exited cleanly from OnLoopEnd on the
+         * 3rd callback via ExitLoop -> 2 loop repeats + post-loop tail + StreamEnd. */
+        make_buffer(bl, pcm, sizeof(pcm), 0x40, (void*)(size_t)'i');
+        pb = 0u;
+        pl = 64u;
+        lb = 16u;
+        ll = 32u;
+        lc = 255u;
+        memcpy(bl + 16, &pb, 4);
+        memcpy(bl + 20, &pl, 4);
+        memcpy(bl + 24, &lb, 4);
+        memcpy(bl + 28, &ll, 4);
+        memcpy(bl + 32, &lc, 4);
+        get_state(src, &queued, &played, &ctx);
+        played_before = played;
+        g_log[0] = 0;
+        g_loop_end_count = 0;
+        g_exit_loop_after = 3;
+        g_exit_loop_voice = src;
+        W2A_EXPECT(source_SubmitSourceBuffer(src, bl, NULL) == DX_S_OK);
+        W2A_EXPECT(source_Start(src, 0, 0) == DX_S_OK);
+        get_state(src, &queued, &played, &ctx);
+        W2A_EXPECT(queued == 0);
+        /* 0..48 (48) + 2 repeats of 16..48 (64) + tail 48..64 (16) = 128 frames */
+        W2A_EXPECT(played == played_before + 128u);
+        W2A_EXPECT(g_loop_end_count == 3);
+        W2A_EXPECT(strcmp(g_log, "SiLiLiLiEiX-") == 0);
+        g_exit_loop_after = 0;
+        g_exit_loop_voice = NULL;
+        W2A_EXPECT(source_Stop(src, 0, 0) == DX_S_OK);
+    }
 
     voice_DestroyVoice(src);
     voice_DestroyVoice(master);

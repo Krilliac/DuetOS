@@ -12,6 +12,7 @@
  * through this TU.
  */
 
+#include "proc/linux_interp_fallback.h"
 #include "proc/spawn.h"
 
 #include "arch/x86_64/hypervisor.h"
@@ -291,26 +292,6 @@ bool StrStartsWith(const char* s, const char* prefix)
     return true;
 }
 
-bool StrEndsWith(const char* s, const char* suffix)
-{
-    if (s == nullptr || suffix == nullptr)
-        return false;
-    u64 slen = 0;
-    while (s[slen] != '\0')
-        ++slen;
-    u64 suflen = 0;
-    while (suffix[suflen] != '\0')
-        ++suflen;
-    if (suflen > slen)
-        return false;
-    for (u64 i = 0; i < suflen; ++i)
-    {
-        if (s[slen - suflen + i] != suffix[i])
-            return false;
-    }
-    return true;
-}
-
 bool ReadResolvedVfsFile(const fs::VfsNode& v, u8** out_buf, u64* out_len, u64 max_bytes)
 {
     using fs::VfsBackend;
@@ -586,31 +567,13 @@ bool LoadLinuxInterpElf(const fs::RamfsNode* root, const char* interp_path, u8**
         return true;
 
     // Multiarch fallback locations for Debian/Ubuntu/Alpine sysroots hosted on disk.
-    // GAP: kMuslLdFallbacks / kGlibcLdFallbacks are not pinned by a host test (function-local to this
-    // TU) - lift them into a header when spawn.cpp gains a host-test seam.
-    if (StrEndsWith(interp_path, "/ld-linux-x86-64.so.2"))
+    const char* const* fallbacks = nullptr;
+    u64 fallback_count = 0;
+    if (LinuxInterpFallbacksFor(interp_path, &fallbacks, &fallback_count))
     {
-        static constexpr const char* kGlibcLdFallbacks[] = {
-            "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
-            "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
-            "/lib/ld-linux-x86-64.so.2",
-            "/usr/lib64/ld-linux-x86-64.so.2",
-        };
-        for (u64 i = 0; i < sizeof(kGlibcLdFallbacks) / sizeof(kGlibcLdFallbacks[0]); ++i)
+        for (u64 i = 0; i < fallback_count; ++i)
         {
-            if (ReadLinuxElfFile(root, kGlibcLdFallbacks[i], out_buf, out_len, kMaxInterpBytes))
-                return true;
-        }
-    }
-    else if (StrEndsWith(interp_path, "/ld-musl-x86_64.so.1"))
-    {
-        static constexpr const char* kMuslLdFallbacks[] = {
-            "/lib64/ld-musl-x86_64.so.1",
-            "/usr/lib/ld-musl-x86_64.so.1",
-        };
-        for (u64 i = 0; i < sizeof(kMuslLdFallbacks) / sizeof(kMuslLdFallbacks[0]); ++i)
-        {
-            if (ReadLinuxElfFile(root, kMuslLdFallbacks[i], out_buf, out_len, kMaxInterpBytes))
+            if (ReadLinuxElfFile(root, fallbacks[i], out_buf, out_len, kMaxInterpBytes))
                 return true;
         }
     }

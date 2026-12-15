@@ -7410,3 +7410,10 @@ target_sources(
             "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/registry_hive.cpp"
             "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp")
 target_link_libraries(test_registry_sidecar_growth_w4 PRIVATE Threads::Threads)
+# w4-6: software GAP sweep (extended SYSTEMTIME 1601-30827 DoStToFt/DoFtToSt round-trip + kGlibcLdFallbacks/kMuslLdFallbacks pinned from linux_interp_fallback.h).
+add_host_test(w4_6_software_gaps)
+target_compile_definitions(test_w4_6_software_gaps PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_w4_6_software_gaps PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/util/datetime.cpp")
+host_kernel_function(w4_6_software_gaps syscall/time_syscall.cpp "u64 RtcToFileTime" w4_6_rtc_to_filetime)
+host_kernel_function(w4_6_software_gaps syscall/time_syscall.cpp "void DoStToFt" w4_6_do_st_to_ft)
+host_kernel_function(w4_6_software_gaps syscall/time_syscall.cpp "void DoFtToSt" w4_6_do_ft_to_st)
