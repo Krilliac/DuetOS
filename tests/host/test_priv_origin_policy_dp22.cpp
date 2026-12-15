@@ -232,8 +232,8 @@ void TestOriginMatchingAndCaps()
 void TestDebugRootIsDevKey()
 {
     EXPECT_TRUE(wp::kPrivOriginDevRootFlavour);
-    EXPECT_TRUE(wp::kPrivOriginTrustRoot != nullptr);
-    if (wp::kPrivOriginTrustRoot != nullptr)
+    EXPECT_TRUE(wp::kPrivOriginHasTrustRoot);
+    if (wp::kPrivOriginHasTrustRoot)
         EXPECT_EQ(static_cast<u32>(wp::kPrivOriginTrustRoot->pubkey_id),
                   static_cast<u32>(duetos::core::kFwPubkeyIdDev));
     // No production header in this build: the firmware set is the dev root

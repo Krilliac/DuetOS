@@ -44,7 +44,13 @@
 #define D11_COLD
 #else
 #define D11_NOINLINE __attribute__((noinline))
+/* minsize is clang-only; GCC (host tests that #include this file as C)
+ * rejects it under -Werror=attributes. Same split as DXR_COLD / DXBC_COLD. */
+#if defined(__clang__)
 #define D11_COLD __attribute__((noinline, minsize))
+#else
+#define D11_COLD __attribute__((noinline))
+#endif
 
 /* Out-of-line wrappers keep clang -O2 from unrolling/vectorizing small struct
  * clears/copies/GUID compares across dx_raster.h, dx_dxbc_vm.h, dx_vk.h, and
@@ -904,15 +910,21 @@ typedef struct DxgiFullscreenDescC
     UINT Scaling;
     BOOL Windowed;
 } DxgiFullscreenDescC;
-_Static_assert(sizeof(void*) == 8, "x64-only DLL");
-_Static_assert(sizeof(DxgiSwapChainDescC) == 72, "DXGI_SWAP_CHAIN_DESC size");
-_Static_assert(__builtin_offsetof(DxgiSwapChainDescC, SampleCount) == 28, "SampleDesc offset");
-_Static_assert(__builtin_offsetof(DxgiSwapChainDescC, BufferUsage) == 36, "BufferUsage offset");
-_Static_assert(__builtin_offsetof(DxgiSwapChainDescC, BufferCount) == 40, "BufferCount offset");
-_Static_assert(__builtin_offsetof(DxgiSwapChainDescC, OutputWindow) == 48, "OutputWindow offset");
-_Static_assert(__builtin_offsetof(DxgiSwapChainDescC, Windowed) == 56, "Windowed offset");
-_Static_assert(__builtin_offsetof(DxgiSwapChainDescC, Flags) == 64, "Flags offset");
-_Static_assert(sizeof(DxgiFullscreenDescC) == 20, "DXGI_SWAP_CHAIN_FULLSCREEN_DESC size");
+/* Host tests #include this file into C++ TUs, where GCC has no _Static_assert. */
+#if defined(__cplusplus)
+#define D11_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#else
+#define D11_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#endif
+D11_STATIC_ASSERT(sizeof(void*) == 8, "x64-only DLL");
+D11_STATIC_ASSERT(sizeof(DxgiSwapChainDescC) == 72, "DXGI_SWAP_CHAIN_DESC size");
+D11_STATIC_ASSERT(__builtin_offsetof(DxgiSwapChainDescC, SampleCount) == 28, "SampleDesc offset");
+D11_STATIC_ASSERT(__builtin_offsetof(DxgiSwapChainDescC, BufferUsage) == 36, "BufferUsage offset");
+D11_STATIC_ASSERT(__builtin_offsetof(DxgiSwapChainDescC, BufferCount) == 40, "BufferCount offset");
+D11_STATIC_ASSERT(__builtin_offsetof(DxgiSwapChainDescC, OutputWindow) == 48, "OutputWindow offset");
+D11_STATIC_ASSERT(__builtin_offsetof(DxgiSwapChainDescC, Windowed) == 56, "Windowed offset");
+D11_STATIC_ASSERT(__builtin_offsetof(DxgiSwapChainDescC, Flags) == 64, "Flags offset");
+D11_STATIC_ASSERT(sizeof(DxgiFullscreenDescC) == 20, "DXGI_SWAP_CHAIN_FULLSCREEN_DESC size");
 
 static D11_COLD HRESULT d3d11sc_GetDesc(D3D11SwapChainImpl* self, void* desc)
 {

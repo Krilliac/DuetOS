@@ -35,21 +35,29 @@ namespace duetos::web::priv
 
 #if defined(DUETOS_BUILD_FLAVOR) && DUETOS_BUILD_FLAVOR == 1
 inline constexpr bool kPrivOriginDevRootFlavour = true;
+inline constexpr bool kPrivOriginHasTrustRoot = true;
 inline constexpr const core::FwTrustRoot* kPrivOriginTrustRoot = &core::kFwDevTrustRoot;
 #elif defined(DUETOS_FW_TRUST_ROOT_HEADER)
 inline constexpr bool kPrivOriginDevRootFlavour = false;
+inline constexpr bool kPrivOriginHasTrustRoot = true;
 inline constexpr const core::FwTrustRoot* kPrivOriginTrustRoot = &core::kFwProductionTrustRoot;
 #else
 inline constexpr bool kPrivOriginDevRootFlavour = false;
+inline constexpr bool kPrivOriginHasTrustRoot = false;
 inline constexpr const core::FwTrustRoot* kPrivOriginTrustRoot = nullptr;
 #endif
 
 /// True when `root` is the in-tree dev key, compared by id AND by modulus (a
 /// production header that copied the dev modulus under another id counts).
-consteval bool PrivOriginRootIsDevKey(const core::FwTrustRoot* root)
+///
+/// Callers test kPrivOriginHasTrustRoot rather than `kPrivOriginTrustRoot ==
+/// nullptr`: GCC rejects a null test on the address of an inline constexpr
+/// object as a constant expression and warns (-Waddress) on it at run time.
+/// constexpr, not consteval: an immediate invocation must be constant even in
+/// the short-circuited arm of `||`, so a consteval body would be evaluated
+/// with the null root of a no-root release build. `root` must be non-null.
+constexpr bool PrivOriginRootIsDevKey(const core::FwTrustRoot* root)
 {
-    if (root == nullptr)
-        return false;
     if (root->pubkey_id == core::kFwPubkeyIdDev)
         return true;
     if (root->modulus_len != core::kFwTrustRootModulusLen)
@@ -60,9 +68,9 @@ consteval bool PrivOriginRootIsDevKey(const core::FwTrustRoot* root)
     return true;
 }
 
-static_assert(kPrivOriginDevRootFlavour || !PrivOriginRootIsDevKey(kPrivOriginTrustRoot),
+static_assert(kPrivOriginDevRootFlavour || !kPrivOriginHasTrustRoot || !PrivOriginRootIsDevKey(kPrivOriginTrustRoot),
               "release build: the committed dev key must not be a privileged-origin trust root");
-static_assert(!kPrivOriginDevRootFlavour || PrivOriginRootIsDevKey(kPrivOriginTrustRoot),
+static_assert(!kPrivOriginDevRootFlavour || (kPrivOriginHasTrustRoot && PrivOriginRootIsDevKey(kPrivOriginTrustRoot)),
               "debug build: the privileged-origin root is the dev key");
 
 } // namespace duetos::web::priv

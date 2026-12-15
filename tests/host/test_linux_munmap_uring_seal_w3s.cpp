@@ -55,7 +55,7 @@ int g_page_unmaps = 0;
 
 void Reset()
 {
-    std::memset(&g_proc_storage, 0, sizeof(g_proc_storage));
+    std::memset(static_cast<void*>(&g_proc_storage), 0, sizeof(g_proc_storage));
     g_proc_storage.pid = 42;
     g_proc_storage.as = g_as;
     g_current = &g_proc_storage;

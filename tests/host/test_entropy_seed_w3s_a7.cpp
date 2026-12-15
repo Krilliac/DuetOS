@@ -52,8 +52,13 @@
 #include <thread>
 #include <vector>
 
-extern "C" char _kernel_start_phys[64]{};
-extern "C" char _kernel_end_phys[64]{};
+// Brace form: `extern "C" T x{}` is a declaration GCC warns "initialized
+// and declared extern" on; the linkage block defines the symbols cleanly.
+extern "C"
+{
+    char _kernel_start_phys[64]{};
+    char _kernel_end_phys[64]{};
+}
 
 namespace
 {

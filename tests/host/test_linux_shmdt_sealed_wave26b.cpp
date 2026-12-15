@@ -219,7 +219,7 @@ void TestReset()
         std::free(g_shm_pool[i].frames);
         g_shm_pool[i] = {};
     }
-    std::memset(&g_proc_storage, 0, sizeof(g_proc_storage));
+    std::memset(static_cast<void*>(&g_proc_storage), 0, sizeof(g_proc_storage));
     g_proc_storage.pid = kTestPid;
     g_proc_storage.as = &g_as_storage;
     g_current = &g_proc_storage;

@@ -139,13 +139,19 @@ namespace duetos::core
 // RSA public-key shape a trust root must have: a modulus of EXACTLY 2048,
 // 3072 or 4096 bits (top bit of the first byte set) that is odd, and an odd
 // exponent >= 65537 (big-endian, leading zeros ok).
+//
+// The consteval walkers below test the LENGTH, never `ptr == nullptr`: GCC
+// does not treat the address of an `inline constexpr` array compared with
+// null as a constant expression, so the pointer test broke every host-test
+// TU built with GCC. A null pointer with a non-zero length still fails
+// closed, because dereferencing it is ill-formed in constant evaluation.
 consteval bool FwTrustRootKeyShapeOk(const FwTrustRoot& r)
 {
-    if (r.modulus_be == nullptr || (r.modulus_len != 256u && r.modulus_len != 384u && r.modulus_len != 512u))
+    if (r.modulus_len != 256u && r.modulus_len != 384u && r.modulus_len != 512u)
         return false;
     if ((r.modulus_be[0] & 0x80u) == 0u || (r.modulus_be[r.modulus_len - 1u] & 1u) == 0u)
         return false;
-    if (r.exponent_be == nullptr || r.exponent_len == 0u || (r.exponent_be[r.exponent_len - 1u] & 1u) == 0u)
+    if (r.exponent_len == 0u || (r.exponent_be[r.exponent_len - 1u] & 1u) == 0u)
         return false;
     u32 first = 0;
     while (first < r.exponent_len && r.exponent_be[first] == 0u)
@@ -201,7 +207,7 @@ consteval bool FwTrustRootIdsUnique()
     constexpr u32 n = sizeof(kFwTrustRoots) / sizeof(kFwTrustRoots[0]);
     for (u32 i = 0; i < n; ++i)
         for (u32 j = i + 1; j < n; ++j)
-            if (kFwTrustRoots[i].modulus_be != nullptr && kFwTrustRoots[i].pubkey_id == kFwTrustRoots[j].pubkey_id)
+            if (kFwTrustRoots[i].modulus_len != 0u && kFwTrustRoots[i].pubkey_id == kFwTrustRoots[j].pubkey_id)
                 return false;
     return true;
 }
@@ -213,7 +219,7 @@ consteval bool FwTrustRootsContainDevKey()
 {
     for (const FwTrustRoot& r : kFwTrustRoots)
     {
-        if (r.modulus_be == nullptr)
+        if (r.modulus_len == 0u)
             continue; // the no-root placeholder
         if (r.pubkey_id == kFwPubkeyIdDev)
             return true;

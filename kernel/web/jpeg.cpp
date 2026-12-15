@@ -120,7 +120,7 @@ bool BuildHuff(HuffTable& t, const u8 bits[16], const u8* vals, u32 nvals)
             // shift to the next, larger length
             do
             {
-                code <<= 1;
+                code = static_cast<u16>(code << 1);
                 ++si;
             } while (idx < k && huffsize[idx] != si);
         }

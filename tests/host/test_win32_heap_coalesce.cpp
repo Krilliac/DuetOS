@@ -133,8 +133,8 @@ struct TestProcess
         g_vm.Reset();
         as = std::make_unique<duetos::mm::AddressSpace>();
         proc = std::make_unique<duetos::core::Process>();
-        std::memset(as.get(), 0, sizeof(duetos::mm::AddressSpace));
-        std::memset(proc.get(), 0, sizeof(duetos::core::Process));
+        std::memset(static_cast<void*>(as.get()), 0, sizeof(duetos::mm::AddressSpace));
+        std::memset(static_cast<void*>(proc.get()), 0, sizeof(duetos::core::Process));
         proc->pid = 42;
         proc->as = as.get();
     }

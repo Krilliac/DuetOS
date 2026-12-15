@@ -709,7 +709,8 @@ struct U128Ref
 {
     static u64 MulShift(u64 a, u64 b, u32 sh)
     {
-        const unsigned __int128 p = static_cast<unsigned __int128>(a) * b;
+        __extension__ typedef unsigned __int128 U128; // -Wpedantic: __int128 is a GNU extension
+        const U128 p = static_cast<U128>(a) * b;
         return static_cast<u64>(p >> sh);
     }
 };

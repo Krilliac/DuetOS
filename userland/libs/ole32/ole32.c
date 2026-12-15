@@ -654,7 +654,10 @@ static const FileDialogVtbl g_file_open_dialog_vtbl = {
     fd_get_pointer,
     /* Save tail unused — leave as no-ops so a stray slot dispatch
      * can't crash. */
-    (HRESULT(__stdcall*)(FileDialogObj*, void*, BOOL))fd_set_one_ptr,
+    /* Via void(*)(void): the slot deliberately takes a different signature
+     * (unused tail); both GCC and clang exempt this generic-pointer hop
+     * from -Wcast-function-type. */
+    (HRESULT(__stdcall*)(FileDialogObj*, void*, BOOL))(void (*)(void))fd_set_one_ptr,
     fd_get_pointer,
     (HRESULT(__stdcall*)(FileDialogObj*, void*, void*, void*, void*))fd_apply_props,
 };

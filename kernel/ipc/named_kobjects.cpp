@@ -145,7 +145,7 @@ void NamedKObjectSelfTest()
         return;
     }
 
-    // 3. Cross-domain and global isolation: sibling scope and Global\
+    // 3. Cross-domain and global isolation: sibling scope and the Global\ namespace
     //    must not observe scope A's local registration.
     if (NamedKObjectFind(kSelfTestScopeB, KObjectType::Event, "selftest-named-kobj") != nullptr ||
         NamedKObjectFind(MakeGlobalNamedScope(), KObjectType::Event, "selftest-named-kobj") != nullptr)

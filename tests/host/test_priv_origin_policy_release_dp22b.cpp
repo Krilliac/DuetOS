@@ -39,7 +39,7 @@ namespace tv = duetos::web::priv::testvec;
 void TestDevKeyIsNotAPolicyRoot()
 {
     EXPECT_FALSE(wp::kPrivOriginDevRootFlavour);
-    if (wp::kPrivOriginTrustRoot != nullptr)
+    if (wp::kPrivOriginHasTrustRoot)
     {
         EXPECT_TRUE(wp::kPrivOriginTrustRoot->pubkey_id != core::kFwPubkeyIdDev);
         EXPECT_TRUE(wp::kPrivOriginTrustRoot->modulus_len != core::kFwTrustRootModulusLen ||
@@ -94,6 +94,7 @@ void TestProductionRoot()
     // root, and the production-signed policy is an unknown key.
     EXPECT_FALSE(core::kFwHasProductionTrustRoot);
     EXPECT_EQ(core::kFwTrustRootCount, 0u);
+    EXPECT_FALSE(wp::kPrivOriginHasTrustRoot);
     EXPECT_TRUE(wp::kPrivOriginTrustRoot == nullptr);
     EXPECT_EQ(static_cast<u32>(st), static_cast<u32>(wp::PolicyStatus::BadSignature));
     EXPECT_FALSE(p.valid);

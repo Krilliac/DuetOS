@@ -505,7 +505,7 @@ void TestDeleteAndSystemRecordProtections()
         StoreLe16(root_rec + ent + kEntLen + 0x0C, 0x0002);
         StoreLe32(root_rec + ihdr + 0x04, 0x10 + kEntLen + 0x10);
         StoreLe32(root_rec + ihdr + 0x08, 0x10 + kEntLen + 0x10);
-        const u32 new_ir_len = ((val_off + 0x10 + 0x10 + kEntLen + 0x10) + 7u) & ~7u;
+        const u32 new_ir_len = ((static_cast<u32>(val_off) + 0x10u + 0x10u + kEntLen + 0x10u) + 7u) & ~7u;
         StoreLe32(root_rec + ir_off + 4, new_ir_len);
         StoreLe32(root_rec + ir_off + 0x10, 0x10 + 0x10 + kEntLen + 0x10);
         StoreLe32(root_rec + ir_off + new_ir_len, kAttrTypeEnd);

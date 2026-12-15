@@ -1786,7 +1786,7 @@ bool BytesEq(const u8* a, const u8* b, u32 n)
 
 // Self-signed RSA-512 leaf, CN=duetos-tls-frag-test. Generated on
 // the host with:
-//   openssl req -x509 -newkey rsa:512 -nodes -days 3650 \
+//   openssl req -x509 -newkey rsa:512 -nodes -days 3650
 //     -subj /CN=duetos-tls-frag-test -outform DER
 // (DER, 409 bytes). n_bytes = 64 >= 48+11, so it can carry the PMS.
 constexpr u8 kFragTestLeafDer[] = {

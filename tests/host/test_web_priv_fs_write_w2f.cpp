@@ -1124,14 +1124,16 @@ void TestVolatileCrashPublishes()
               0u);
     const std::string head = kVictimBytes.substr(0, 700);
     const std::string tail = Pattern(1500, 't');
-    EXPECT_EQ(RunCrashMatrix(CrashOp{
-                  "append",
-                  [&](const Volume* v) { EXPECT_EQ(Fat32CreateAtPath(v, kVictim, head.data(), head.size()), 700); },
-                  [&](const Volume* v) { (void)Fat32AppendAtPath(v, kVictim, tail.data(), tail.size()); },
-                  [&](const Volume* v, std::string* why)
-                  { return ReadAll(v, kVictim) == head || Expect(v, kVictim, head + tail, why); },
-                  {kVictim}}),
-              0u);
+    // Hoisted out of EXPECT_EQ: the setup lambda's own EXPECT_EQ would
+    // otherwise shadow the outer expansion's locals (GCC -Wshadow).
+    const auto append_failures = RunCrashMatrix(CrashOp{
+        "append",
+        [&](const Volume* v) { EXPECT_EQ(Fat32CreateAtPath(v, kVictim, head.data(), head.size()), 700); },
+        [&](const Volume* v) { (void)Fat32AppendAtPath(v, kVictim, tail.data(), tail.size()); },
+        [&](const Volume* v, std::string* why)
+        { return ReadAll(v, kVictim) == head || Expect(v, kVictim, head + tail, why); },
+        {kVictim}});
+    EXPECT_EQ(append_failures, 0u);
     // WriteInDir growth (Fat32WriteAtPath across the old end, past the last
     // cluster). An in-place overwrite is not atomic (no data journal), so the
     // contract is: the untouched prefix survives, overwritten bytes hold old

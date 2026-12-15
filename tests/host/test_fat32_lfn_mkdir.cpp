@@ -214,7 +214,7 @@ RawDirAudit AuditRawDirOnDisk(const duetos::fs::fat32::Volume& v, duetos::u32 fi
                     const u16 wc = LoadLe16(rec + kOffs[i]);
                     if (wc == 0x0000 || wc == 0xFFFF)
                         break;
-                    lfn_buf[(ord - 1) * 13 + i] = static_cast<char>(wc & 0x7Fu);
+                    lfn_buf[static_cast<u32>(ord - 1) * 13u + i] = static_cast<char>(wc & 0x7Fu);
                 }
                 if (expected_ord > 0)
                     --expected_ord;

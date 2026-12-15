@@ -314,7 +314,7 @@ PolicyStatus PrivOriginPolicyParse(const u8* blob, u32 size, u32 minVersion, Pri
     // (priv_origin_policy_trust.h static_asserts it). The trailer's pubkey_id
     // is not itself signed, but it only selects the verifying key: ids are
     // unique, so id == root id means the RSA verify above used that root.
-    if (kPrivOriginTrustRoot == nullptr || pkg.signature_pubkey_id != kPrivOriginTrustRoot->pubkey_id)
+    if (!kPrivOriginHasTrustRoot || pkg.signature_pubkey_id != kPrivOriginTrustRoot->pubkey_id)
         return Reject(out, PolicyStatus::UntrustedKey);
 
     // 3. Exact layout. The FWSG signature covers header[0..160) + payload, so

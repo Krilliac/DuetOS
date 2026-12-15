@@ -163,7 +163,7 @@ ScopedProcessRuntimeAccess::ScopedProcessRuntimeAccess(Process* p) : m_process(p
 ScopedProcessRuntimeAccess::~ScopedProcessRuntimeAccess() {}
 Process* ProcessCreate(const char*, mm::AddressSpace*, CapSet, const fs::RamfsNode*, u64, u64, u64, CapSet)
 {
-    std::memset(&g_child_storage, 0, sizeof(g_child_storage));
+    std::memset(static_cast<void*>(&g_child_storage), 0, sizeof(g_child_storage));
     g_child_storage.pid = g_child_pid;
     return &g_child_storage;
 }
@@ -315,7 +315,7 @@ constexpr u64 kSealB = 0x400000ULL;
 void ResetWorld()
 {
     TestResetSeals();
-    std::memset(&g_parent_storage, 0, sizeof(g_parent_storage));
+    std::memset(static_cast<void*>(&g_parent_storage), 0, sizeof(g_parent_storage));
     std::memset(&g_parent_tf, 0, sizeof(g_parent_tf));
     g_parent_storage.pid = kParentPid;
     g_parent_storage.as = &g_parent_as_storage;
