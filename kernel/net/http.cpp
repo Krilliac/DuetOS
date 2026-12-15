@@ -614,7 +614,8 @@ u32 BuildRequest(const HttpRequestSpec& spec, bool https, const char* host, u16 
                  u32 cap)
 {
     if (HasBadUrlChar(host) || HasBadUrlChar(path) || HasHeaderCtl(spec.user_agent) || HasHeaderCtl(spec.accept) ||
-        HasHeaderCtl(spec.cookie_header) || HasHeaderCtl(spec.if_none_match) || HasHeaderCtl(spec.content_type))
+        HasHeaderCtl(spec.cookie_header) || HasHeaderCtl(spec.authorization) || HasHeaderCtl(spec.if_none_match) ||
+        HasHeaderCtl(spec.content_type))
     {
         return 0;
     }
@@ -641,6 +642,12 @@ u32 BuildRequest(const HttpRequestSpec& spec, bool https, const char* host, u16 
     {
         Append(buf, &pos, cap, "\r\nCookie: ");
         Append(buf, &pos, cap, spec.cookie_header);
+    }
+
+    if (spec.authorization != nullptr && spec.authorization[0] != '\0')
+    {
+        Append(buf, &pos, cap, "\r\nAuthorization: ");
+        Append(buf, &pos, cap, spec.authorization);
     }
 
     if (spec.if_none_match != nullptr && spec.if_none_match[0] != '\0')
@@ -872,9 +879,13 @@ bool ParseHeaderLine(const char* line, u32 line_len, const HttpRequestSpec& spec
     // storing it in the bounded map — callers consume via the hook.
     if (StrEqualCaseInsensitive(name, "Set-Cookie"))
     {
-        if (final_response && spec.on_set_cookie != nullptr)
+        if (final_response)
         {
-            spec.on_set_cookie(value, spec.cookie_ctx);
+            out->has_set_cookie = true;
+            if (spec.on_set_cookie != nullptr)
+            {
+                spec.on_set_cookie(value, spec.cookie_ctx);
+            }
         }
         return true;
     }
@@ -1477,6 +1488,7 @@ bool HttpRequest(const HttpRequestSpec& spec, HttpTransport* transport, HttpResu
             // Set-Cookie is not stored either - revisit when the provider
             // carries a SameSite-aware redirect-chain context.
             hop_spec.cookie_header = nullptr;
+            hop_spec.authorization = nullptr;
             hop_spec.on_set_cookie = nullptr;
             hop_spec.cookie_provider = nullptr;
         }

@@ -172,12 +172,23 @@ session cookie is carried to the landing page. The browser's
 `BuildHopCookies` also re-keys `Set-Cookie` to the hop's path, and sends
 nothing once the auth session has changed during the chain (E-S7). GAP: a
 cross-origin hop sends none of its own cookies and stores none of its
-`Set-Cookie`. `http_pool.{h,cpp}` (keep-alive pool plus RFC 9111 cache)
-replays only GET on a stale pooled connection. It does not store `Vary`
-responses or redirected responses, counts the `Age` header in freshness,
-refreshes only from a first-hop 304, and re-sends unconditionally when a 304
-cannot refresh its entry. GAP: the pool and cache are not wired into the
-browser (see [Roadmap](../reference/Roadmap.md)).
+`Set-Cookie`. `http_pool.{h,cpp}` (keep-alive pool plus RFC 9111 cache) is
+wired into `kernel/apps/browser.cpp::FetchUrl` via `HttpCachedPooledRequest`
+(W4-3 / US13). It replays only GET on a stale pooled connection, caches only
+`GET` responses without `Set-Cookie` (recorded in `HttpResult::has_set_cookie`
+even when consumed by `on_set_cookie`) for requests without `Authorization`
+and never when `Cache-Control` includes `no-store` or `private` (including
+`304` refreshes), skips `Vary` and redirected responses, counts `Age` in
+freshness, refreshes only from a first-hop `304`, and re-sends
+unconditionally when a `304` cannot refresh its entry. Cache keys include
+scheme, host, port, path+query and the auth-session generation;
+`ScrubDesktopState` calls `BrowserPurgeHttpState` beside `CookieJarClear()`
+on login, logout and `su`, purging both pool and cache. Privileged (pinned)
+origins bypass the response cache and reuse a pooled TLS connection only when
+its recorded leaf SPKI matches a pin. `TlsState` is owned by the connection
+and freed in `BrowserHttpClose` (`HttpClose`). Both tables are protected by
+`PoolLock` (`sync::SpinLock` in kernel), which is never held across network
+I/O or `on_close`.
 
 ## Cookie Jar
 

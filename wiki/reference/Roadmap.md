@@ -588,16 +588,6 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md).)
   CLI/GUI prompt + `NtAdjustPrivilegesToken` facade routing
   landed.)
 
-### Browser — wire the HTTP keep-alive pool and response cache (US13)
-
-`kernel/net/http_pool.{h,cpp}` is correct and has been host-tested since
-w3u-d5, but only its boot self-test calls it; the browser's FetchUrl calls
-`HttpRequest` directly. Decisions needed first: a cache key or purge that
-covers the auth session and Cookie (the jar clears on su/login, the cache
-must too); leaf SPKI attribution for priv-origin pinning on cache hits and
-reused connections; moving TlsState lifetime into `HttpClose`; and a lock
-for the shared pool/cache state.
-
 ### Network Status — real RF scan
 
 - **Residual:** a real wireless backend (per the Wireless row)

@@ -2,6 +2,11 @@
 
 #include "net/http.h"
 #include "util/types.h"
+#if !defined(DUETOS_HOST_TEST)
+#include "sync/spinlock.h"
+#else
+#include <atomic>
+#endif
 
 /*
  * DuetOS — Freestanding HTTP/1.1 Keep-Alive Connection Pool &
@@ -43,6 +48,48 @@ inline constexpr u32 kMaxCacheUrlLen = 512u;
 /// Optional transport-close callback invoked when a pooled or finished
 /// connection is discarded, evicted, expired, or replaced after stale EOF.
 using HttpClose = void (*)(HttpTransport* transport, void* ctx);
+
+// ---------------------------------------------------------------------------
+// Table Lock (no network I/O or on_close callbacks may run while held)
+// ---------------------------------------------------------------------------
+
+struct PoolLock
+{
+#if !defined(DUETOS_HOST_TEST)
+    sync::SpinLock spin = {
+        .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
+
+    sync::IrqFlags Lock() { return sync::SpinLockAcquire(spin); }
+    void Unlock(sync::IrqFlags flags) { sync::SpinLockRelease(spin, flags); }
+    bool IsLocked() const { return spin.owner_cpu != 0xFFFFFFFFu; }
+#else
+    std::atomic<bool> held{false};
+
+    u64 Lock()
+    {
+        while (held.exchange(true, std::memory_order_acquire))
+        {
+        }
+        return 0u;
+    }
+    void Unlock(u64) { held.store(false, std::memory_order_release); }
+    bool IsLocked() const { return held.load(std::memory_order_relaxed); }
+#endif
+};
+
+struct PoolLockGuard
+{
+    PoolLock* lock;
+#if !defined(DUETOS_HOST_TEST)
+    sync::IrqFlags flags;
+#else
+    u64 flags;
+#endif
+    explicit PoolLockGuard(PoolLock* l) : lock(l), flags(l->Lock()) {}
+    ~PoolLockGuard() { lock->Unlock(flags); }
+    PoolLockGuard(const PoolLockGuard&) = delete;
+    PoolLockGuard& operator=(const PoolLockGuard&) = delete;
+};
 
 // ---------------------------------------------------------------------------
 // Header Directive Parsers
@@ -95,6 +142,8 @@ struct PooledConn
     char host[kMaxHostLen] = {};
     u16 port = 0u;
     HttpTransport transport{};
+    bool has_leaf_spki = false;
+    u8 leaf_spki[kHttpSpkiPinBytes] = {};
     u64 idle_since_sec = 0u;
     u64 timeout_secs = kDefaultKeepAliveTimeoutSecs;
     u32 uses = 0u;
@@ -118,6 +167,7 @@ struct HttpPoolStats
 
 struct HttpConnectionPool
 {
+    mutable PoolLock lock = {};
     PooledConn slots[kMaxPooledConns] = {};
     HttpPoolStats stats = {};
     HttpClose on_close = nullptr;
@@ -126,25 +176,32 @@ struct HttpConnectionPool
 
     void Reset(HttpClose close_cb = nullptr, void* cb_ctx = nullptr);
     void CloseAll();
+    /// Purge all idle connections on auth-session change (su / login / logout).
+    void PurgeForSessionChange();
 
     /// Close and evict all idle connections whose `timeout_secs` has elapsed
     /// at `now_sec`. Returns number of connections closed.
     u32 PurgeExpired(u64 now_sec);
 
     /// Pop an idle connection for `(scheme_https, host, port)` if one is live
-    /// at `now_sec`. Transfers ownership of `*out_transport` to caller.
+    /// at `now_sec`. When `require_spki_pin` is true, only a pooled connection
+    /// whose recorded leaf SPKI matches one of `pins[0..pin_count-1]` may be
+    /// reused; otherwise returns false so the caller opens a fresh connection.
+    /// Transfers ownership of `*out_transport` to caller.
     bool Acquire(bool scheme_https, const char* host, u16 port, u64 now_sec, HttpTransport* out_transport,
-                 u32* out_prior_uses = nullptr);
+                 u32* out_prior_uses = nullptr, bool require_spki_pin = false,
+                 const u8 (*pins)[kHttpSpkiPinBytes] = nullptr, u32 pin_count = 0u);
 
     /// Return `transport` to the pool if `res` allows keep-alive and its
     /// `Keep-Alive` max/timeout limits permit reuse; otherwise closes it via
-    /// `on_close`. Returns `true` iff the connection was kept idle in the pool.
+    /// `on_close` (always outside the pool lock). Returns `true` iff kept idle.
     bool Release(bool scheme_https, const char* host, u16 port, const HttpTransport& transport, const HttpResult& res,
                  u32 uses_so_far, u64 now_sec);
 
     void RecordStaleEofRetry();
     u32 LiveCount() const;
     HttpPoolStats Stats() const;
+    bool IsLocked() const { return lock.IsLocked(); }
 };
 
 /// Execute an HTTP/1.1 request using `pool` (when non-null):
@@ -169,6 +226,7 @@ struct HttpCacheHeader
 struct HttpCacheEntry
 {
     bool in_use = false;
+    u64 session_generation = 0u;
     char url[kMaxCacheUrlLen] = {};
     u32 status_code = 0u;
     char reason[kMaxReasonLen] = {};
@@ -209,37 +267,54 @@ struct HttpCacheStats
 
 struct HttpResponseCache
 {
+    mutable PoolLock lock = {};
     HttpCacheEntry entries[kMaxCacheEntries] = {};
     HttpCacheStats stats = {};
     u64 seq = 0u;
+    u64 active_generation = 0u;
 
     void Reset();
+    /// Purge all cached entries on auth-session change (su / login / logout)
+    /// and record the new active session generation.
+    void PurgeForSessionChange(u64 new_generation);
 
-    /// Check whether a response to `method` is eligible for caching.
+    /// Check whether a response to `method` is eligible for caching:
+    /// GET only, no Set-Cookie, no Cache-Control no-store/private, no Vary.
     bool IsCacheableResponse(HttpMethod method, const HttpResult& res, u32 body_len,
                              CacheControlDirectives* out_cc = nullptr) const;
 
-    /// Lookup `canonical_url` at `now_sec`. Only GET may hit.
-    /// On `FreshHit` or `NeedsRevalidation`, sets `*out_entry` to the slot.
+    /// Lookup `(session_generation, canonical_url)` at `now_sec`. Only GET may hit.
     HttpCacheLookupStatus Lookup(HttpMethod method, const char* canonical_url, u64 now_sec,
-                                 const HttpCacheEntry** out_entry = nullptr);
+                                 const HttpCacheEntry** out_entry = nullptr, u64 session_generation = 0u);
+
+    /// Lock-safe lookup that materializes a FreshHit into `spec`/`out` or copies
+    /// the stored ETag for revalidation into `out_etag` before releasing the lock.
+    HttpCacheLookupStatus LookupAndMaterialize(HttpMethod method, const char* canonical_url, u64 now_sec,
+                                               u64 session_generation, const HttpRequestSpec& spec, HttpResult* out,
+                                               char* out_etag, u32 etag_cap, bool* out_materialized);
 
     /// Store a cacheable GET response in the bounded cache (LRU eviction at cap).
     bool Store(HttpMethod method, const char* canonical_url, const HttpResult& res, const u8* body, u32 body_len,
-               u64 now_sec);
+               u64 now_sec, u64 session_generation = 0u);
 
     /// Apply a `304 Not Modified` revalidation response to an existing cached
     /// entry: preserves stored status + body, refreshes `stored_at_sec`, and
     /// merges updated `Cache-Control` / `ETag` / metadata headers.
     bool RefreshOn304(const char* canonical_url, const HttpResult& res_304, u64 now_sec,
-                      const HttpCacheEntry** out_entry = nullptr);
+                      const HttpCacheEntry** out_entry = nullptr, u64 session_generation = 0u);
 
-    /// Remove any cached entry for `canonical_url` (e.g. on POST / `no-store`).
-    bool Invalidate(const char* canonical_url);
+    /// Lock-safe 304 refresh that materializes the combined 200 response into
+    /// `spec`/`out` while holding the lock, then releases the lock.
+    bool RefreshOn304AndMaterialize(const char* canonical_url, const HttpResult& res_304, u64 now_sec,
+                                    u64 session_generation, const HttpRequestSpec& spec, HttpResult* out);
+
+    /// Remove any cached entry for `(session_generation, canonical_url)`.
+    bool Invalidate(const char* canonical_url, u64 session_generation = 0u);
 
     void RecordRevalidation();
     u32 LiveCount() const;
     HttpCacheStats Stats() const;
+    bool IsLocked() const { return lock.IsLocked(); }
 };
 
 /// Execute a GET/POST HTTP/1.1 request backed by both `cache` (RFC 7234/9111)

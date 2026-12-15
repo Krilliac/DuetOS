@@ -353,6 +353,29 @@ void CloseTransportIfHooked(HttpClose cb, void* ctx, HttpTransport* tr)
     }
 }
 
+bool SpkiMatchesPinSet(bool has_spki, const u8 spki[kHttpSpkiPinBytes], const u8 (*pins)[kHttpSpkiPinBytes],
+                       u32 pin_count)
+{
+    if (!has_spki || pins == nullptr || pin_count == 0u)
+    {
+        return false;
+    }
+    const u32 n = (pin_count <= kHttpMaxSpkiPins) ? pin_count : kHttpMaxSpkiPins;
+    for (u32 i = 0u; i < n; ++i)
+    {
+        u8 diff = 0u;
+        for (u32 b = 0u; b < kHttpSpkiPinBytes; ++b)
+        {
+            diff = static_cast<u8>(diff | (spki[b] ^ pins[i][b]));
+        }
+        if (diff == 0u)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool MaterializeCachedResponse(const HttpCacheEntry& entry, const HttpRequestSpec& spec, HttpResult* out)
 {
     if (out == nullptr)
@@ -707,184 +730,291 @@ void ParseResultCacheControl(const HttpResult& res, CacheControlDirectives* out)
 
 void HttpConnectionPool::Reset(HttpClose close_cb, void* cb_ctx)
 {
-    CloseAll();
-    stats = HttpPoolStats{};
-    on_close = close_cb;
-    close_ctx = cb_ctx;
-    seq = 0u;
+    HttpTransport to_close[kMaxPooledConns] = {};
+    u32 close_count = 0u;
+    HttpClose old_cb = nullptr;
+    void* old_ctx = nullptr;
+    {
+        PoolLockGuard guard(&lock);
+        old_cb = on_close;
+        old_ctx = close_ctx;
+        for (u32 i = 0u; i < kMaxPooledConns; ++i)
+        {
+            if (slots[i].in_use)
+            {
+                to_close[close_count++] = slots[i].transport;
+                slots[i] = PooledConn{};
+            }
+        }
+        stats = HttpPoolStats{};
+        on_close = close_cb;
+        close_ctx = cb_ctx;
+        seq = 0u;
+    }
+    for (u32 i = 0u; i < close_count; ++i)
+    {
+        CloseTransportIfHooked(old_cb, old_ctx, &to_close[i]);
+    }
 }
 
 void HttpConnectionPool::CloseAll()
 {
-    for (u32 i = 0u; i < kMaxPooledConns; ++i)
+    HttpTransport to_close[kMaxPooledConns] = {};
+    u32 close_count = 0u;
+    HttpClose cb = nullptr;
+    void* ctx = nullptr;
     {
-        if (slots[i].in_use)
+        PoolLockGuard guard(&lock);
+        cb = on_close;
+        ctx = close_ctx;
+        for (u32 i = 0u; i < kMaxPooledConns; ++i)
         {
-            CloseTransportIfHooked(on_close, close_ctx, &slots[i].transport);
-            slots[i] = PooledConn{};
+            if (slots[i].in_use)
+            {
+                to_close[close_count++] = slots[i].transport;
+                slots[i] = PooledConn{};
+            }
         }
     }
+    for (u32 i = 0u; i < close_count; ++i)
+    {
+        CloseTransportIfHooked(cb, ctx, &to_close[i]);
+    }
+}
+
+void HttpConnectionPool::PurgeForSessionChange()
+{
+    CloseAll();
 }
 
 u32 HttpConnectionPool::PurgeExpired(u64 now_sec)
 {
+    HttpTransport to_close[kMaxPooledConns] = {};
     u32 purged = 0u;
-    for (u32 i = 0u; i < kMaxPooledConns; ++i)
+    HttpClose cb = nullptr;
+    void* ctx = nullptr;
     {
-        PooledConn& c = slots[i];
-        if (!c.in_use)
+        PoolLockGuard guard(&lock);
+        cb = on_close;
+        ctx = close_ctx;
+        for (u32 i = 0u; i < kMaxPooledConns; ++i)
         {
-            continue;
+            PooledConn& c = slots[i];
+            if (!c.in_use)
+            {
+                continue;
+            }
+            if (now_sec >= c.idle_since_sec && (now_sec - c.idle_since_sec) >= c.timeout_secs)
+            {
+                to_close[purged++] = c.transport;
+                c = PooledConn{};
+                ++stats.closed_expired;
+            }
         }
-        if (now_sec >= c.idle_since_sec && (now_sec - c.idle_since_sec) >= c.timeout_secs)
-        {
-            CloseTransportIfHooked(on_close, close_ctx, &c.transport);
-            c = PooledConn{};
-            ++stats.closed_expired;
-            ++purged;
-        }
+    }
+    for (u32 i = 0u; i < purged; ++i)
+    {
+        CloseTransportIfHooked(cb, ctx, &to_close[i]);
     }
     return purged;
 }
 
 bool HttpConnectionPool::Acquire(bool scheme_https, const char* host, u16 port, u64 now_sec,
-                                 HttpTransport* out_transport, u32* out_prior_uses)
+                                 HttpTransport* out_transport, u32* out_prior_uses, bool require_spki_pin,
+                                 const u8 (*pins)[kHttpSpkiPinBytes], u32 pin_count)
 {
-    ++stats.acquires;
-    if (host == nullptr || host[0] == '\0' || out_transport == nullptr)
+    HttpTransport expired[kMaxPooledConns] = {};
+    u32 expired_count = 0u;
+    HttpClose cb = nullptr;
+    void* ctx = nullptr;
+    bool hit = false;
     {
-        ++stats.pool_misses;
-        return false;
-    }
-    (void)PurgeExpired(now_sec);
-
-    i32 best = -1;
-    u64 best_seq = 0u;
-    for (u32 i = 0u; i < kMaxPooledConns; ++i)
-    {
-        const PooledConn& c = slots[i];
-        if (!c.in_use)
+        PoolLockGuard guard(&lock);
+        ++stats.acquires;
+        if (host == nullptr || host[0] == '\0' || out_transport == nullptr)
         {
-            continue;
+            ++stats.pool_misses;
+            return false;
         }
-        if (c.scheme_https == scheme_https && c.port == port && StrEqualCiLocal(c.host, host))
+        cb = on_close;
+        ctx = close_ctx;
+        for (u32 i = 0u; i < kMaxPooledConns; ++i)
         {
-            // Prefer the most recently used idle connection (LIFO improves warm-socket hit rate).
-            if (best < 0 || c.last_used_seq > best_seq)
+            PooledConn& c = slots[i];
+            if (c.in_use && now_sec >= c.idle_since_sec && (now_sec - c.idle_since_sec) >= c.timeout_secs)
             {
-                best = static_cast<i32>(i);
-                best_seq = c.last_used_seq;
+                expired[expired_count++] = c.transport;
+                c = PooledConn{};
+                ++stats.closed_expired;
             }
         }
-    }
 
-    if (best < 0)
-    {
-        ++stats.pool_misses;
-        return false;
-    }
+        i32 best = -1;
+        u64 best_seq = 0u;
+        for (u32 i = 0u; i < kMaxPooledConns; ++i)
+        {
+            const PooledConn& c = slots[i];
+            if (!c.in_use)
+            {
+                continue;
+            }
+            if (c.scheme_https == scheme_https && c.port == port && StrEqualCiLocal(c.host, host))
+            {
+                if (require_spki_pin && !SpkiMatchesPinSet(c.has_leaf_spki, c.leaf_spki, pins, pin_count))
+                {
+                    continue;
+                }
+                if (best < 0 || c.last_used_seq > best_seq)
+                {
+                    best = static_cast<i32>(i);
+                    best_seq = c.last_used_seq;
+                }
+            }
+        }
 
-    PooledConn& picked = slots[static_cast<u32>(best)];
-    *out_transport = picked.transport;
-    if (out_prior_uses != nullptr)
-    {
-        *out_prior_uses = picked.uses;
+        if (best >= 0)
+        {
+            PooledConn& picked = slots[static_cast<u32>(best)];
+            *out_transport = picked.transport;
+            out_transport->has_leaf_spki = picked.has_leaf_spki;
+            CopyMemLocal(out_transport->leaf_spki, picked.leaf_spki, kHttpSpkiPinBytes);
+            if (out_prior_uses != nullptr)
+            {
+                *out_prior_uses = picked.uses;
+            }
+            picked = PooledConn{};
+            ++stats.pool_hits;
+            hit = true;
+        }
+        else
+        {
+            ++stats.pool_misses;
+        }
     }
-    picked = PooledConn{};
-    ++stats.pool_hits;
-    return true;
+    for (u32 i = 0u; i < expired_count; ++i)
+    {
+        CloseTransportIfHooked(cb, ctx, &expired[i]);
+    }
+    return hit;
 }
 
 bool HttpConnectionPool::Release(bool scheme_https, const char* host, u16 port, const HttpTransport& transport,
                                  const HttpResult& res, u32 uses_so_far, u64 now_sec)
 {
     HttpTransport tr_copy = transport;
-    if (host == nullptr || host[0] == '\0' || tr_copy.read == nullptr || tr_copy.write == nullptr)
+    HttpTransport to_close[kMaxPooledConns + 1u] = {};
+    u32 close_count = 0u;
+    HttpClose cb = nullptr;
+    void* ctx = nullptr;
+    bool kept = false;
     {
-        CloseTransportIfHooked(on_close, close_ctx, &tr_copy);
-        return false;
-    }
-    if (!res.body_framing_complete)
-    {
-        ++stats.closed_unframed;
-        CloseTransportIfHooked(on_close, close_ctx, &tr_copy);
-        return false;
-    }
-
-    KeepAliveDirective dir{};
-    if (!ResponseAllowsKeepAlive(res, &dir))
-    {
-        ++stats.closed_by_header;
-        CloseTransportIfHooked(on_close, close_ctx, &tr_copy);
-        return false;
-    }
-    if (dir.has_timeout && dir.timeout_secs == 0u)
-    {
-        ++stats.closed_expired;
-        CloseTransportIfHooked(on_close, close_ctx, &tr_copy);
-        return false;
-    }
-    if (dir.has_max && uses_so_far >= dir.max_requests)
-    {
-        ++stats.closed_max_reached;
-        CloseTransportIfHooked(on_close, close_ctx, &tr_copy);
-        return false;
-    }
-
-    (void)PurgeExpired(now_sec);
-
-    i32 free_idx = -1;
-    u32 lru_idx = 0u;
-    u64 lru_seq = 0xFFFFFFFFFFFFFFFFull;
-    for (u32 i = 0u; i < kMaxPooledConns; ++i)
-    {
-        if (!slots[i].in_use)
+        PoolLockGuard guard(&lock);
+        cb = on_close;
+        ctx = close_ctx;
+        if (host == nullptr || host[0] == '\0' || tr_copy.read == nullptr || tr_copy.write == nullptr)
         {
-            free_idx = static_cast<i32>(i);
-            break;
+            to_close[close_count++] = tr_copy;
         }
-        if (slots[i].last_used_seq < lru_seq)
+        else if (!res.body_framing_complete)
         {
-            lru_seq = slots[i].last_used_seq;
-            lru_idx = i;
+            ++stats.closed_unframed;
+            to_close[close_count++] = tr_copy;
+        }
+        else
+        {
+            KeepAliveDirective dir{};
+            if (!ResponseAllowsKeepAlive(res, &dir))
+            {
+                ++stats.closed_by_header;
+                to_close[close_count++] = tr_copy;
+            }
+            else if (dir.has_timeout && dir.timeout_secs == 0u)
+            {
+                ++stats.closed_expired;
+                to_close[close_count++] = tr_copy;
+            }
+            else if (dir.has_max && uses_so_far >= dir.max_requests)
+            {
+                ++stats.closed_max_reached;
+                to_close[close_count++] = tr_copy;
+            }
+            else
+            {
+                for (u32 i = 0u; i < kMaxPooledConns; ++i)
+                {
+                    PooledConn& c = slots[i];
+                    if (c.in_use && now_sec >= c.idle_since_sec && (now_sec - c.idle_since_sec) >= c.timeout_secs)
+                    {
+                        to_close[close_count++] = c.transport;
+                        c = PooledConn{};
+                        ++stats.closed_expired;
+                    }
+                }
+
+                i32 free_idx = -1;
+                u32 lru_idx = 0u;
+                u64 lru_seq = 0xFFFFFFFFFFFFFFFFull;
+                for (u32 i = 0u; i < kMaxPooledConns; ++i)
+                {
+                    if (!slots[i].in_use)
+                    {
+                        free_idx = static_cast<i32>(i);
+                        break;
+                    }
+                    if (slots[i].last_used_seq < lru_seq)
+                    {
+                        lru_seq = slots[i].last_used_seq;
+                        lru_idx = i;
+                    }
+                }
+
+                u32 target = 0u;
+                if (free_idx >= 0)
+                {
+                    target = static_cast<u32>(free_idx);
+                }
+                else
+                {
+                    target = lru_idx;
+                    to_close[close_count++] = slots[target].transport;
+                    ++stats.evicted_lru;
+                }
+
+                PooledConn& slot = slots[target];
+                slot = PooledConn{};
+                slot.in_use = true;
+                slot.scheme_https = scheme_https;
+                CopyStrLocal(slot.host, sizeof(slot.host), host);
+                slot.port = port;
+                slot.transport = tr_copy;
+                slot.has_leaf_spki = tr_copy.has_leaf_spki;
+                CopyMemLocal(slot.leaf_spki, tr_copy.leaf_spki, kHttpSpkiPinBytes);
+                slot.idle_since_sec = now_sec;
+                slot.timeout_secs = dir.has_timeout ? dir.timeout_secs : kDefaultKeepAliveTimeoutSecs;
+                slot.uses = uses_so_far;
+                slot.max_requests = dir.has_max ? dir.max_requests : 0u;
+                slot.last_used_seq = ++seq;
+                ++stats.returns_pooled;
+                kept = true;
+            }
         }
     }
-
-    u32 target = 0u;
-    if (free_idx >= 0)
+    for (u32 i = 0u; i < close_count; ++i)
     {
-        target = static_cast<u32>(free_idx);
+        CloseTransportIfHooked(cb, ctx, &to_close[i]);
     }
-    else
-    {
-        target = lru_idx;
-        CloseTransportIfHooked(on_close, close_ctx, &slots[target].transport);
-        ++stats.evicted_lru;
-    }
-
-    PooledConn& slot = slots[target];
-    slot = PooledConn{};
-    slot.in_use = true;
-    slot.scheme_https = scheme_https;
-    CopyStrLocal(slot.host, sizeof(slot.host), host);
-    slot.port = port;
-    slot.transport = tr_copy;
-    slot.idle_since_sec = now_sec;
-    slot.timeout_secs = dir.has_timeout ? dir.timeout_secs : kDefaultKeepAliveTimeoutSecs;
-    slot.uses = uses_so_far;
-    slot.max_requests = dir.has_max ? dir.max_requests : 0u;
-    slot.last_used_seq = ++seq;
-    ++stats.returns_pooled;
-    return true;
+    return kept;
 }
 
 void HttpConnectionPool::RecordStaleEofRetry()
 {
+    PoolLockGuard guard(&lock);
     ++stats.stale_eof_retries;
 }
 
 u32 HttpConnectionPool::LiveCount() const
 {
+    PoolLockGuard guard(&lock);
     u32 count = 0u;
     for (u32 i = 0u; i < kMaxPooledConns; ++i)
     {
@@ -898,6 +1028,7 @@ u32 HttpConnectionPool::LiveCount() const
 
 HttpPoolStats HttpConnectionPool::Stats() const
 {
+    PoolLockGuard guard(&lock);
     return stats;
 }
 
@@ -937,7 +1068,8 @@ bool HttpPooledRequest(HttpConnectionPool* pool, const HttpRequestSpec& spec, Ht
     bool from_pool = false;
     if (pool != nullptr)
     {
-        from_pool = pool->Acquire(https, host, port, now_sec, &tr, &prior_uses);
+        from_pool = pool->Acquire(https, host, port, now_sec, &tr, &prior_uses, spec.require_spki_pin,
+                                  spec.required_spki_pins, spec.required_spki_pin_count);
     }
     if (!from_pool)
     {
@@ -978,6 +1110,12 @@ bool HttpPooledRequest(HttpConnectionPool* pool, const HttpRequestSpec& spec, Ht
         ok = HttpRequest(req_spec, &tr, out);
     }
 
+    if (ok && out->redirect_count == 0u && tr.has_leaf_spki)
+    {
+        out->has_leaf_spki = true;
+        CopyMemLocal(out->leaf_spki, tr.leaf_spki, kHttpSpkiPinBytes);
+    }
+
     if (ok && pool != nullptr && out->redirect_count == 0u)
     {
         if (!pool->Release(https, host, port, tr, *out, prior_uses + 1u, now_sec) && pool->on_close == nullptr)
@@ -1002,12 +1140,24 @@ bool HttpPooledRequest(HttpConnectionPool* pool, const HttpRequestSpec& spec, Ht
 
 void HttpResponseCache::Reset()
 {
+    PoolLockGuard guard(&lock);
     for (u32 i = 0u; i < kMaxCacheEntries; ++i)
     {
         entries[i] = HttpCacheEntry{};
     }
     stats = HttpCacheStats{};
     seq = 0u;
+    active_generation = 0u;
+}
+
+void HttpResponseCache::PurgeForSessionChange(u64 new_generation)
+{
+    PoolLockGuard guard(&lock);
+    for (u32 i = 0u; i < kMaxCacheEntries; ++i)
+    {
+        entries[i] = HttpCacheEntry{};
+    }
+    active_generation = new_generation;
 }
 
 bool HttpResponseCache::IsCacheableResponse(HttpMethod method, const HttpResult& res, u32 body_len,
@@ -1027,7 +1177,11 @@ bool HttpResponseCache::IsCacheableResponse(HttpMethod method, const HttpResult&
     {
         return false;
     }
-    if (cc.no_store)
+    if (cc.no_store || cc.is_private)
+    {
+        return false;
+    }
+    if (res.has_set_cookie || res.FindHeader("Set-Cookie") != nullptr)
     {
         return false;
     }
@@ -1053,8 +1207,9 @@ bool HttpResponseCache::IsCacheableResponse(HttpMethod method, const HttpResult&
 }
 
 HttpCacheLookupStatus HttpResponseCache::Lookup(HttpMethod method, const char* canonical_url, u64 now_sec,
-                                                const HttpCacheEntry** out_entry)
+                                                const HttpCacheEntry** out_entry, u64 session_generation)
 {
+    PoolLockGuard guard(&lock);
     ++stats.lookups;
     if (out_entry != nullptr)
     {
@@ -1074,7 +1229,7 @@ HttpCacheLookupStatus HttpResponseCache::Lookup(HttpMethod method, const char* c
     for (u32 i = 0u; i < kMaxCacheEntries; ++i)
     {
         HttpCacheEntry& e = entries[i];
-        if (!e.in_use || !StrEqualLocal(e.url, canonical_url))
+        if (!e.in_use || e.session_generation != session_generation || !StrEqualLocal(e.url, canonical_url))
         {
             continue;
         }
@@ -1087,8 +1242,6 @@ HttpCacheLookupStatus HttpResponseCache::Lookup(HttpMethod method, const char* c
         {
             return HttpCacheLookupStatus::NeedsRevalidation;
         }
-        // RFC 9111 §4.2.3 current_age = corrected initial age (the Age
-        // the response arrived with) + resident time in this cache.
         const u64 resident = (now_sec >= e.stored_at_sec) ? (now_sec - e.stored_at_sec) : 0u;
         const u64 age = e.initial_age_secs + resident;
         if (e.has_max_age && age < static_cast<u64>(e.max_age_secs))
@@ -1103,9 +1256,71 @@ HttpCacheLookupStatus HttpResponseCache::Lookup(HttpMethod method, const char* c
     return HttpCacheLookupStatus::Miss;
 }
 
-bool HttpResponseCache::Store(HttpMethod method, const char* canonical_url, const HttpResult& res, const u8* body,
-                              u32 body_len, u64 now_sec)
+HttpCacheLookupStatus HttpResponseCache::LookupAndMaterialize(HttpMethod method, const char* canonical_url, u64 now_sec,
+                                                              u64 session_generation, const HttpRequestSpec& spec,
+                                                              HttpResult* out, char* out_etag, u32 etag_cap,
+                                                              bool* out_materialized)
 {
+    if (out_materialized != nullptr)
+    {
+        *out_materialized = false;
+    }
+    if (out_etag != nullptr && etag_cap > 0u)
+    {
+        out_etag[0] = '\0';
+    }
+    PoolLockGuard guard(&lock);
+    ++stats.lookups;
+    if (method != HttpMethod::Get)
+    {
+        ++stats.bypassed_method;
+        return HttpCacheLookupStatus::Miss;
+    }
+    if (canonical_url == nullptr || canonical_url[0] == '\0')
+    {
+        ++stats.misses;
+        return HttpCacheLookupStatus::Miss;
+    }
+
+    for (u32 i = 0u; i < kMaxCacheEntries; ++i)
+    {
+        HttpCacheEntry& e = entries[i];
+        if (!e.in_use || e.session_generation != session_generation || !StrEqualLocal(e.url, canonical_url))
+        {
+            continue;
+        }
+        e.last_accessed_seq = ++seq;
+        if (out_etag != nullptr && etag_cap > 0u && e.etag[0] != '\0')
+        {
+            CopyStrLocal(out_etag, etag_cap, e.etag);
+        }
+        if (e.no_cache)
+        {
+            return HttpCacheLookupStatus::NeedsRevalidation;
+        }
+        const u64 resident = (now_sec >= e.stored_at_sec) ? (now_sec - e.stored_at_sec) : 0u;
+        const u64 age = e.initial_age_secs + resident;
+        if (e.has_max_age && age < static_cast<u64>(e.max_age_secs))
+        {
+            ++stats.fresh_hits;
+            const bool mat = MaterializeCachedResponse(e, spec, out);
+            if (out_materialized != nullptr)
+            {
+                *out_materialized = mat;
+            }
+            return HttpCacheLookupStatus::FreshHit;
+        }
+        return HttpCacheLookupStatus::NeedsRevalidation;
+    }
+
+    ++stats.misses;
+    return HttpCacheLookupStatus::Miss;
+}
+
+bool HttpResponseCache::Store(HttpMethod method, const char* canonical_url, const HttpResult& res, const u8* body,
+                              u32 body_len, u64 now_sec, u64 session_generation)
+{
+    PoolLockGuard guard(&lock);
     if (method != HttpMethod::Get)
     {
         ++stats.bypassed_method;
@@ -1117,10 +1332,18 @@ bool HttpResponseCache::Store(HttpMethod method, const char* canonical_url, cons
     }
     CacheControlDirectives cc{};
     ParseResultCacheControl(res, &cc);
-    if (cc.no_store)
+    if (cc.no_store || cc.is_private || res.has_set_cookie || res.FindHeader("Set-Cookie") != nullptr)
     {
         ++stats.bypassed_no_store;
-        (void)Invalidate(canonical_url);
+        for (u32 i = 0u; i < kMaxCacheEntries; ++i)
+        {
+            if (entries[i].in_use && entries[i].session_generation == session_generation &&
+                StrEqualLocal(entries[i].url, canonical_url))
+            {
+                entries[i] = HttpCacheEntry{};
+                break;
+            }
+        }
         return false;
     }
     if (res.body_truncated || body_len > kMaxCacheBodyBytes)
@@ -1145,7 +1368,7 @@ bool HttpResponseCache::Store(HttpMethod method, const char* canonical_url, cons
     {
         if (entries[i].in_use)
         {
-            if (StrEqualLocal(entries[i].url, canonical_url))
+            if (entries[i].session_generation == session_generation && StrEqualLocal(entries[i].url, canonical_url))
             {
                 existing = static_cast<i32>(i);
                 break;
@@ -1180,6 +1403,7 @@ bool HttpResponseCache::Store(HttpMethod method, const char* canonical_url, cons
     HttpCacheEntry& dst = entries[target];
     dst = HttpCacheEntry{};
     dst.in_use = true;
+    dst.session_generation = session_generation;
     CopyStrLocal(dst.url, sizeof(dst.url), canonical_url);
     dst.status_code = res.status_code;
     CopyStrLocal(dst.reason, sizeof(dst.reason), res.reason);
@@ -1212,8 +1436,9 @@ bool HttpResponseCache::Store(HttpMethod method, const char* canonical_url, cons
 }
 
 bool HttpResponseCache::RefreshOn304(const char* canonical_url, const HttpResult& res_304, u64 now_sec,
-                                     const HttpCacheEntry** out_entry)
+                                     const HttpCacheEntry** out_entry, u64 session_generation)
 {
+    PoolLockGuard guard(&lock);
     if (out_entry != nullptr)
     {
         *out_entry = nullptr;
@@ -1225,13 +1450,13 @@ bool HttpResponseCache::RefreshOn304(const char* canonical_url, const HttpResult
     for (u32 i = 0u; i < kMaxCacheEntries; ++i)
     {
         HttpCacheEntry& e = entries[i];
-        if (!e.in_use || !StrEqualLocal(e.url, canonical_url))
+        if (!e.in_use || e.session_generation != session_generation || !StrEqualLocal(e.url, canonical_url))
         {
             continue;
         }
         CacheControlDirectives cc304{};
         ParseResultCacheControl(res_304, &cc304);
-        if (cc304.no_store)
+        if (cc304.no_store || cc304.is_private || res_304.has_set_cookie || res_304.FindHeader("Set-Cookie") != nullptr)
         {
             ++stats.bypassed_no_store;
             e = HttpCacheEntry{};
@@ -1249,7 +1474,6 @@ bool HttpResponseCache::RefreshOn304(const char* canonical_url, const HttpResult
         {
             CopyStrLocal(e.etag, sizeof(e.etag), new_etag);
         }
-        // Merge updated headers from 304 into cached metadata while preserving untouched headers.
         for (u32 h = 0u; h < res_304.header_count && h < kMaxHeaders; ++h)
         {
             bool updated = false;
@@ -1269,8 +1493,6 @@ bool HttpResponseCache::RefreshOn304(const char* canonical_url, const HttpResult
                 CopyStrLocal(slot.value, sizeof(slot.value), res_304.headers[h].value);
             }
         }
-        // The 304 re-validated the entry just now: its age restarts from
-        // whatever Age the 304 itself carries.
         e.initial_age_secs = ParseAgeSeconds(res_304.FindHeader("Age"));
         e.stored_at_sec = now_sec;
         e.last_accessed_seq = ++seq;
@@ -1284,15 +1506,80 @@ bool HttpResponseCache::RefreshOn304(const char* canonical_url, const HttpResult
     return false;
 }
 
-bool HttpResponseCache::Invalidate(const char* canonical_url)
+bool HttpResponseCache::RefreshOn304AndMaterialize(const char* canonical_url, const HttpResult& res_304, u64 now_sec,
+                                                   u64 session_generation, const HttpRequestSpec& spec, HttpResult* out)
 {
+    PoolLockGuard guard(&lock);
+    if (canonical_url == nullptr || canonical_url[0] == '\0' || res_304.status_code != 304u)
+    {
+        return false;
+    }
+    for (u32 i = 0u; i < kMaxCacheEntries; ++i)
+    {
+        HttpCacheEntry& e = entries[i];
+        if (!e.in_use || e.session_generation != session_generation || !StrEqualLocal(e.url, canonical_url))
+        {
+            continue;
+        }
+        CacheControlDirectives cc304{};
+        ParseResultCacheControl(res_304, &cc304);
+        if (cc304.no_store || cc304.is_private || res_304.has_set_cookie || res_304.FindHeader("Set-Cookie") != nullptr)
+        {
+            ++stats.bypassed_no_store;
+            e = HttpCacheEntry{};
+            return false;
+        }
+        if (res_304.FindHeader("Cache-Control") != nullptr)
+        {
+            e.no_cache = cc304.no_cache;
+            e.must_revalidate = cc304.must_revalidate;
+            e.has_max_age = cc304.has_max_age;
+            e.max_age_secs = cc304.max_age_secs;
+        }
+        const char* new_etag = res_304.FindHeader("ETag");
+        if (new_etag != nullptr && new_etag[0] != '\0')
+        {
+            CopyStrLocal(e.etag, sizeof(e.etag), new_etag);
+        }
+        for (u32 h = 0u; h < res_304.header_count && h < kMaxHeaders; ++h)
+        {
+            bool updated = false;
+            for (u32 k = 0u; k < e.header_count && k < kMaxCacheHeaders; ++k)
+            {
+                if (StrEqualCiLocal(e.headers[k].name, res_304.headers[h].name))
+                {
+                    CopyStrLocal(e.headers[k].value, sizeof(e.headers[k].value), res_304.headers[h].value);
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated && e.header_count < kMaxCacheHeaders)
+            {
+                HttpCacheHeader& slot = e.headers[e.header_count++];
+                CopyStrLocal(slot.name, sizeof(slot.name), res_304.headers[h].name);
+                CopyStrLocal(slot.value, sizeof(slot.value), res_304.headers[h].value);
+            }
+        }
+        e.initial_age_secs = ParseAgeSeconds(res_304.FindHeader("Age"));
+        e.stored_at_sec = now_sec;
+        e.last_accessed_seq = ++seq;
+        ++stats.not_modified_304;
+        return MaterializeCachedResponse(e, spec, out);
+    }
+    return false;
+}
+
+bool HttpResponseCache::Invalidate(const char* canonical_url, u64 session_generation)
+{
+    PoolLockGuard guard(&lock);
     if (canonical_url == nullptr || canonical_url[0] == '\0')
     {
         return false;
     }
     for (u32 i = 0u; i < kMaxCacheEntries; ++i)
     {
-        if (entries[i].in_use && StrEqualLocal(entries[i].url, canonical_url))
+        if (entries[i].in_use && entries[i].session_generation == session_generation &&
+            StrEqualLocal(entries[i].url, canonical_url))
         {
             entries[i] = HttpCacheEntry{};
             return true;
@@ -1303,11 +1590,13 @@ bool HttpResponseCache::Invalidate(const char* canonical_url)
 
 void HttpResponseCache::RecordRevalidation()
 {
+    PoolLockGuard guard(&lock);
     ++stats.revalidations;
 }
 
 u32 HttpResponseCache::LiveCount() const
 {
+    PoolLockGuard guard(&lock);
     u32 count = 0u;
     for (u32 i = 0u; i < kMaxCacheEntries; ++i)
     {
@@ -1321,6 +1610,7 @@ u32 HttpResponseCache::LiveCount() const
 
 HttpCacheStats HttpResponseCache::Stats() const
 {
+    PoolLockGuard guard(&lock);
     return stats;
 }
 
@@ -1351,37 +1641,45 @@ bool HttpCachedPooledRequest(HttpConnectionPool* pool, HttpResponseCache* cache,
     char canonical_url[kMaxCacheUrlLen] = {};
     const bool have_canon = BuildCanonicalUrl(https, host, port, path, canonical_url, sizeof(canonical_url));
 
+    const bool has_authorization = (spec.authorization != nullptr && spec.authorization[0] != '\0');
+    const bool use_cache = (cache != nullptr && have_canon && !spec.bypass_cache && !has_authorization);
+
     if (spec.method != HttpMethod::Get)
     {
         if (cache != nullptr && have_canon)
         {
-            // RFC 7234 §4.4: unsafe method invalidates cached GET entry for target URI.
-            (void)cache->Invalidate(canonical_url);
+            (void)cache->Invalidate(canonical_url, spec.session_generation);
         }
         return HttpPooledRequest(pool, spec, on_connect, on_close, conn_ctx, now_sec, out);
     }
 
-    const HttpCacheEntry* cached = nullptr;
-    HttpCacheLookupStatus lstat = HttpCacheLookupStatus::Miss;
-    if (cache != nullptr && have_canon)
+    if (!use_cache)
     {
-        lstat = cache->Lookup(HttpMethod::Get, canonical_url, now_sec, &cached);
-        if (lstat == HttpCacheLookupStatus::FreshHit && cached != nullptr)
+        return HttpPooledRequest(pool, spec, on_connect, on_close, conn_ctx, now_sec, out);
+    }
+
+    char etag_buf[kMaxCacheEtagLen] = {};
+    bool materialized = false;
+    const HttpCacheLookupStatus lstat =
+        cache->LookupAndMaterialize(HttpMethod::Get, canonical_url, now_sec, spec.session_generation, spec, out,
+                                    etag_buf, static_cast<u32>(sizeof(etag_buf)), &materialized);
+    if (lstat == HttpCacheLookupStatus::FreshHit)
+    {
+        if (materialized)
         {
             if (out_served_from_cache != nullptr)
             {
                 *out_served_from_cache = true;
             }
-            return MaterializeCachedResponse(*cached, spec, out);
+            return true;
         }
+        return false;
     }
 
     HttpRequestSpec net_spec = spec;
-    char etag_buf[kMaxCacheEtagLen] = {};
     bool sent_conditional = false;
-    if (lstat == HttpCacheLookupStatus::NeedsRevalidation && cached != nullptr && cached->etag[0] != '\0')
+    if (lstat == HttpCacheLookupStatus::NeedsRevalidation && etag_buf[0] != '\0')
     {
-        CopyStrLocal(etag_buf, sizeof(etag_buf), cached->etag);
         net_spec.if_none_match = etag_buf;
         sent_conditional = true;
         cache->RecordRevalidation();
@@ -1393,24 +1691,16 @@ bool HttpCachedPooledRequest(HttpConnectionPool* pool, HttpResponseCache* cache,
         return false;
     }
 
-    // redirect_count == 0: our If-None-Match went only to the first hop
-    // (http.cpp drops it on a redirect), so only that hop's 304 answers it.
-    if (sent_conditional && out->redirect_count == 0 && out->status_code == 304u && cache != nullptr && have_canon)
+    if (sent_conditional && out->redirect_count == 0 && out->status_code == 304u)
     {
-        const HttpCacheEntry* refreshed = nullptr;
-        if (cache->RefreshOn304(canonical_url, *out, now_sec, &refreshed) && refreshed != nullptr)
+        if (cache->RefreshOn304AndMaterialize(canonical_url, *out, now_sec, spec.session_generation, spec, out))
         {
             if (out_served_from_cache != nullptr)
             {
                 *out_served_from_cache = true;
             }
-            return MaterializeCachedResponse(*refreshed, spec, out);
+            return true;
         }
-        // The 304 could not be folded into the entry: it carried no-store
-        // (which dropped the entry), or the entry was evicted between the
-        // lookup and the 304. The caller never asked for a conditional
-        // response, so a bare 304 would read as an empty page: re-issue
-        // the request as the caller wrote it, once.
         if (spec.if_none_match == nullptr || spec.if_none_match[0] == '\0')
         {
             ok = HttpPooledRequest(pool, spec, on_connect, on_close, conn_ctx, now_sec, out);
@@ -1421,13 +1711,10 @@ bool HttpCachedPooledRequest(HttpConnectionPool* pool, HttpResponseCache* cache,
         }
     }
 
-    // A redirected response belongs to the final URL, not the one asked
-    // for: storing it under canonical_url would answer later requests for
-    // the original URL with another resource's body. Only an unredirected
-    // response is stored.
-    if (cache != nullptr && have_canon && out->redirect_count == 0u)
+    if (out->redirect_count == 0u)
     {
-        (void)cache->Store(spec.method, canonical_url, *out, spec.body_buf, out->body_len, now_sec);
+        (void)cache->Store(spec.method, canonical_url, *out, spec.body_buf, out->body_len, now_sec,
+                           spec.session_generation);
     }
     return true;
 }

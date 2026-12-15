@@ -19,6 +19,7 @@
 #include "mm/kheap.h"
 #include "net/cookies.h"
 #include "net/http.h"
+#include "net/http_pool.h"
 #include "net/socket.h"
 #include "net/stack.h"
 #include "net/tls_revocation.h"
@@ -2157,9 +2158,22 @@ FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::ht
             // cert one, but distinguish a clearly-unreachable host.
             return FetchStatus::TlsHandshakeFailed;
         }
-        if (out_spki != nullptr && out_has_spki != nullptr && TakeVerifiedSpki(host, out_spki))
+        priv::SpkiPin spki{};
+        const bool got_spki = TakeVerifiedSpki(host, &spki);
+        if (got_spki)
         {
-            *out_has_spki = true;
+            out->has_leaf_spki = true;
+            for (u32 i = 0; i < net::http::kHttpSpkiPinBytes; ++i)
+                out->leaf_spki[i] = spki.sha256[i];
+            if (out_spki != nullptr && out_has_spki != nullptr)
+            {
+                *out_spki = spki;
+                *out_has_spki = true;
+            }
+        }
+        else
+        {
+            out->has_leaf_spki = false;
         }
         st->sock = sock;
         out->read = TlsTransportRead;
@@ -2187,6 +2201,7 @@ FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::ht
     out->read = PlainTransportRead;
     out->write = PlainTransportWrite;
     out->ctx = reinterpret_cast<void*>(static_cast<u64>(static_cast<u32>(sock)));
+    out->has_leaf_spki = false;
     *out_sock = sock;
     return FetchStatus::Ok;
 }
@@ -2205,6 +2220,92 @@ void CloseTransport(i32 sock, TlsState* tls)
         net::SocketRelease(static_cast<u32>(sock));
     }
 }
+
+// HttpClose callback for g_browser_http_pool: TlsState is owned by the
+// pooled connection and freed here (never while any pool/cache lock is held).
+void BrowserHttpClose(net::http::HttpTransport* transport, void*)
+{
+    if (transport == nullptr)
+        return;
+    if (transport->read == TlsTransportRead)
+    {
+        TlsState* tls = static_cast<TlsState*>(transport->ctx);
+        if (tls != nullptr)
+        {
+            net::tls::TlsSocketClose(&tls->tls);
+            if (tls->sock >= 0)
+                net::SocketRelease(static_cast<u32>(tls->sock));
+            mm::KFree(tls);
+        }
+    }
+    else if (transport->read == PlainTransportRead)
+    {
+        const i32 sock = static_cast<i32>(reinterpret_cast<u64>(transport->ctx));
+        if (sock >= 0)
+            net::SocketRelease(static_cast<u32>(sock));
+    }
+    transport->read = nullptr;
+    transport->write = nullptr;
+    transport->ctx = nullptr;
+    transport->has_leaf_spki = false;
+}
+
+// BSS-backed browser HTTP keep-alive pool and response cache (US13).
+net::http::HttpConnectionPool g_browser_http_pool{};
+net::http::HttpResponseCache g_browser_http_cache{};
+sync::SpinLock g_browser_http_gen_lock = {
+    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
+u64 g_browser_http_generation = 0;
+bool g_browser_http_pool_inited = false;
+
+void EnsureBrowserHttpPoolForSession(u64 session_generation)
+{
+    bool need_init = false;
+    bool gen_changed = false;
+    {
+        const auto irq = sync::SpinLockAcquire(g_browser_http_gen_lock);
+        if (!g_browser_http_pool_inited)
+        {
+            g_browser_http_pool_inited = true;
+            g_browser_http_generation = session_generation;
+            need_init = true;
+        }
+        else if (g_browser_http_generation != session_generation)
+        {
+            g_browser_http_generation = session_generation;
+            gen_changed = true;
+        }
+        sync::SpinLockRelease(g_browser_http_gen_lock, irq);
+    }
+    if (need_init)
+    {
+        g_browser_http_pool.Reset(BrowserHttpClose, nullptr);
+        g_browser_http_cache.PurgeForSessionChange(session_generation);
+    }
+    else if (gen_changed)
+    {
+        g_browser_http_pool.PurgeForSessionChange();
+        g_browser_http_cache.PurgeForSessionChange(session_generation);
+    }
+}
+
+struct BrowserPoolConnectCtx
+{
+    FetchStatus last_status = FetchStatus::Ok;
+};
+
+bool BrowserPoolConnect(bool scheme_https, const char* host, u16 port, net::http::HttpTransport* out, void* ctx)
+{
+    BrowserPoolConnectCtx* c = static_cast<BrowserPoolConnectCtx*>(ctx);
+    i32 sock = -1;
+    TlsState* tls = nullptr;
+    const FetchStatus st = OpenTransport(scheme_https, host, port, out, &sock, &tls);
+    if (c != nullptr)
+        c->last_status = st;
+    return st == FetchStatus::Ok;
+}
+
+duetos::i32 UrlPolicyIndexLexical(const duetos::web::priv::PrivOriginPolicy& policy, const char* url);
 
 // Redirect connect hook: HttpRequest calls this when a 3xx points
 // at a (possibly new) origin. We open a fresh transport and stash
@@ -2362,25 +2463,8 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
         return FetchStatus::BadUrl;
 
     const i64 now = NowUnix();
+    const u64 now_sec = (now > 0) ? static_cast<u64>(now) : 0u;
     const u64 session_generation = core::AuthCurrentSession().generation;
-
-    // Open the primary transport (unless the caller injected one).
-    net::http::HttpTransport transport{};
-    i32 primary_sock = -1;
-    TlsState* primary_tls = nullptr;
-    priv::SpkiPin primary_spki{};
-    bool primary_has_spki = false;
-    if (injected != nullptr)
-    {
-        transport = *injected;
-    }
-    else
-    {
-        const FetchStatus st = OpenTransport(p.scheme_https, p.host, p.port, &transport, &primary_sock, &primary_tls,
-                                             &primary_spki, &primary_has_spki);
-        if (st != FetchStatus::Ok)
-            return st;
-    }
 
     // The Cookie request header is built from the jar per hop by
     // BuildHopCookies. Secure cookies ride only over TLS; Strict/Lax
@@ -2407,17 +2491,68 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
     spec.body_cap = raw_cap;
     spec.on_set_cookie = OnSetCookie;
     spec.cookie_ctx = &cookie_ctx;
+    spec.session_generation = session_generation;
+
+    // Privileged (pinned) origins never use the response cache, and may reuse
+    // a pooled TLS connection only when its recorded leaf SPKI matches one of
+    // the origin's pins.
+    const auto& priv_policy = duetos::web::priv::PrivOriginPolicyActive();
+    const i32 priv_idx = UrlPolicyIndexLexical(priv_policy, url);
+    if (priv_idx >= 0 && static_cast<u32>(priv_idx) < priv_policy.count)
+    {
+        const auto& origin = priv_policy.origins[priv_idx];
+        spec.bypass_cache = true;
+        spec.require_spki_pin = true;
+        const u32 n_pins =
+            (origin.pins.count <= net::http::kHttpMaxSpkiPins) ? origin.pins.count : net::http::kHttpMaxSpkiPins;
+        spec.required_spki_pin_count = n_pins;
+        for (u32 pi = 0; pi < n_pins; ++pi)
+        {
+            for (u32 b = 0; b < net::http::kHttpSpkiPinBytes; ++b)
+                spec.required_spki_pins[pi][b] = origin.pins.pins[pi].sha256[b];
+        }
+    }
 
     net::http::HttpResult result{};
-    const bool ok = net::http::HttpRequest(spec, &transport, &result);
+    bool ok = false;
+    FetchStatus connect_status = FetchStatus::Ok;
+    priv::SpkiPin primary_spki{};
+    bool primary_has_spki = false;
+    if (injected != nullptr)
+    {
+        net::http::HttpTransport transport = *injected;
+        ok = net::http::HttpRequest(spec, &transport, &result);
+    }
+    else
+    {
+        EnsureBrowserHttpPoolForSession(session_generation);
+        BrowserPoolConnectCtx conn_ctx{};
+        ok = net::http::HttpCachedPooledRequest(&g_browser_http_pool, &g_browser_http_cache, spec, BrowserPoolConnect,
+                                                BrowserHttpClose, &conn_ctx, now_sec, &result);
+        connect_status = conn_ctx.last_status;
+        if (ok && result.redirect_count == 0u && result.has_leaf_spki)
+        {
+            for (u32 b = 0; b < net::http::kHttpSpkiPinBytes; ++b)
+                primary_spki.sha256[b] = result.leaf_spki[b];
+            primary_has_spki = true;
+        }
+        // If an auth-session change landed while this fetch was in flight,
+        // scrub anything the old session may have returned to pool or cache.
+        const u64 post_gen = core::AuthCurrentSession().generation;
+        if (post_gen != session_generation)
+            BrowserPurgeHttpState(post_gen);
+    }
 
-    // Tear down the primary transport + every redirect transport.
-    CloseTransport(primary_sock, primary_tls);
+    // Tear down any redirect transports opened during the request.
     for (u32 i = 0; i < redirects.count; ++i)
         CloseTransport(redirects.socks[i], redirects.tlss[i]);
 
     if (!ok)
+    {
+        if (result.error == net::http::HttpError::TransportConnect && connect_status != FetchStatus::Ok)
+            return connect_status;
         return FetchStatus::HttpError;
+    }
 
     *status_out = static_cast<u16>(result.status_code);
     *raw_len = result.body_len;
@@ -8925,6 +9060,27 @@ bool BrowserTick(duetos::u64 now_ms)
 void BrowserTeardownRemoteAssistant()
 {
     AssistantRemoteTeardown();
+}
+
+void BrowserPurgeHttpState(duetos::u64 session_generation)
+{
+    bool was_inited = false;
+    {
+        const auto irq = sync::SpinLockAcquire(g_browser_http_gen_lock);
+        was_inited = g_browser_http_pool_inited;
+        g_browser_http_pool_inited = true;
+        g_browser_http_generation = session_generation;
+        sync::SpinLockRelease(g_browser_http_gen_lock, irq);
+    }
+    if (!was_inited)
+    {
+        g_browser_http_pool.Reset(BrowserHttpClose, nullptr);
+    }
+    else
+    {
+        g_browser_http_pool.PurgeForSessionChange();
+    }
+    g_browser_http_cache.PurgeForSessionChange(session_generation);
 }
 
 namespace
