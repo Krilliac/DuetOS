@@ -2037,12 +2037,90 @@ bool DnEquals(const u8* a, u32 alen, const u8* b, u32 blen)
     return true;
 }
 
-bool IssuerSigns(const ParsedCert& cert, const ParsedCert& issuer)
+constinit u32 g_last_verify_sig_checks = 0u;
+
+struct VerifyBudget
+{
+    u32 sig_checks = 0u;
+    u32 rsa_work = 0u;
+    bool exhausted = false;
+};
+
+struct VerifyBudgetRecorder
+{
+    const VerifyBudget* budget;
+    explicit VerifyBudgetRecorder(const VerifyBudget* b) : budget(b)
+    {
+        __atomic_store_n(&g_last_verify_sig_checks, 0u, __ATOMIC_RELAXED);
+    }
+    ~VerifyBudgetRecorder() { __atomic_store_n(&g_last_verify_sig_checks, budget->sig_checks, __ATOMIC_RELAXED); }
+    VerifyBudgetRecorder(const VerifyBudgetRecorder&) = delete;
+    VerifyBudgetRecorder& operator=(const VerifyBudgetRecorder&) = delete;
+};
+
+u32 BigIntBitLengthLocal(const crypto::BigInt& x)
+{
+    if (x.used == 0u)
+        return 0u;
+    u32 top = x.limbs[x.used - 1u];
+    u32 bits = (x.used - 1u) * 32u;
+    while (top != 0u)
+    {
+        ++bits;
+        top >>= 1u;
+    }
+    return bits;
+}
+
+bool ChargeSignatureBudget(CertSigAlgo sig_algo, const ParsedCert& issuer, VerifyBudget* budget)
+{
+    if (budget == nullptr)
+        return true;
+    if (budget->exhausted || budget->sig_checks >= kMaxHandshakeSigVerifies)
+    {
+        budget->exhausted = true;
+        return false;
+    }
+    u32 rsa_cost = 0u;
+    const bool is_rsa_sig = (sig_algo == CertSigAlgo::Sha256WithRsa || sig_algo == CertSigAlgo::Sha384WithRsa ||
+                             sig_algo == CertSigAlgo::RsaWithSha512 || sig_algo == CertSigAlgo::RsaPssWithSha256 ||
+                             sig_algo == CertSigAlgo::RsaPssWithSha384 || sig_algo == CertSigAlgo::RsaPssWithSha512);
+    if (is_rsa_sig && issuer.base.subject_rsa_present)
+    {
+        const u32 ebits = BigIntBitLengthLocal(issuer.base.subject_rsa.e);
+        const u32 nlimbs = issuer.base.subject_rsa.n.used;
+        const u64 prod = static_cast<u64>(ebits) * static_cast<u64>(nlimbs);
+        rsa_cost = (prod > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<u32>(prod);
+        if (rsa_cost > kMaxHandshakeRsaWork - budget->rsa_work)
+        {
+            budget->exhausted = true;
+            return false;
+        }
+    }
+    ++budget->sig_checks;
+    budget->rsa_work += rsa_cost;
+    return true;
+}
+
+bool VerifyRawSignatureBudgeted(const u8* tbs, u32 tbs_len, CertSigAlgo sig_algo, const u8* sig, u32 sig_len,
+                                const ParsedCert& issuer, VerifyBudget* budget)
+{
+    if (!ChargeSignatureBudget(sig_algo, issuer, budget))
+        return false;
+    return VerifyRawSignature(tbs, tbs_len, sig_algo, sig, sig_len, issuer);
+}
+
+bool IssuerSignsBudgeted(const ParsedCert& cert, const ParsedCert& issuer, VerifyBudget* budget)
 {
     if (!DnEquals(cert.issuer_dn, cert.issuer_dn_len, issuer.subject_dn, issuer.subject_dn_len))
         return false;
-    return VerifyRawSignature(cert.base.tbs, cert.base.tbs_len, cert.sig_algo, cert.base.signature,
-                              cert.base.signature_len, issuer);
+    return VerifyRawSignatureBudgeted(cert.base.tbs, cert.base.tbs_len, cert.sig_algo, cert.base.signature,
+                                      cert.base.signature_len, issuer, budget);
+}
+
+bool IssuerSigns(const ParsedCert& cert, const ParsedCert& issuer)
+{
+    return IssuerSignsBudgeted(cert, issuer, nullptr);
 }
 
 // Case-insensitive ASCII compare of a DNS label slice to a hostname
@@ -2881,13 +2959,15 @@ bool CheckCaNameConstraints(const ParsedCert& ca, const ParsedCert& leaf)
 namespace
 {
 bool TrustAnchorVerifies(const ParsedCert& cert, const ParsedCert& leaf, u64 now_unix, u32 certs_below,
-                         KeyPurpose purpose);
+                         KeyPurpose purpose, VerifyBudget* budget);
 
 bool AnchorVerifiesWithOverride(const ParsedCert& cert, const ParsedCert& leaf, u64 now_unix, u32 certs_below,
-                                const ParsedCert* explicit_anchor, KeyPurpose purpose)
+                                const ParsedCert* explicit_anchor, KeyPurpose purpose, VerifyBudget* budget)
 {
+    if (budget != nullptr && budget->exhausted)
+        return false;
     if (explicit_anchor == nullptr)
-        return TrustAnchorVerifies(cert, leaf, now_unix, certs_below, purpose);
+        return TrustAnchorVerifies(cert, leaf, now_unix, certs_below, purpose, budget);
     if (!HasUsableKey(*explicit_anchor))
         return false;
     if (!IsUsableIssuer(*explicit_anchor, certs_below))
@@ -2898,21 +2978,28 @@ bool AnchorVerifiesWithOverride(const ParsedCert& cert, const ParsedCert& leaf, 
         return false;
     if (!CheckCaNameConstraints(*explicit_anchor, leaf))
         return false;
-    return IssuerSigns(cert, *explicit_anchor);
+    return IssuerSignsBudgeted(cert, *explicit_anchor, budget);
 }
 
 bool VerifyChainFromAnchor(const ParsedCert& cur, const ParsedCert& leaf, const u8* const* chain_ders,
                            const u32* chain_lens, u32 chain_count, u64 now_unix, u32 certs_below, u32 visited_mask,
-                           const ParsedCert* explicit_anchor, KeyPurpose purpose)
+                           const ParsedCert* explicit_anchor, KeyPurpose purpose, VerifyBudget* budget)
 {
-    if (certs_below > 0 && AnchorVerifiesWithOverride(cur, leaf, now_unix, certs_below, explicit_anchor, purpose))
+    if (budget != nullptr && budget->exhausted)
+        return false;
+    if (certs_below > 0 &&
+        AnchorVerifiesWithOverride(cur, leaf, now_unix, certs_below, explicit_anchor, purpose, budget))
         return true;
 
+    if (budget != nullptr && budget->exhausted)
+        return false;
     if (certs_below + 1 >= kMaxChainDepth)
         return false;
 
     for (u32 i = 0; i < chain_count; ++i)
     {
+        if (budget != nullptr && budget->exhausted)
+            return false;
         if ((visited_mask & (1u << i)) != 0)
             continue;
         ParsedCert inter{};
@@ -2928,10 +3015,10 @@ bool VerifyChainFromAnchor(const ParsedCert& cur, const ParsedCert& leaf, const 
             continue;
         if (!CheckCaNameConstraints(inter, leaf))
             continue;
-        if (!IssuerSigns(cur, inter))
+        if (!IssuerSignsBudgeted(cur, inter, budget))
             continue;
         if (VerifyChainFromAnchor(inter, leaf, chain_ders, chain_lens, chain_count, now_unix, certs_below + 1,
-                                  visited_mask | (1u << i), explicit_anchor, purpose))
+                                  visited_mask | (1u << i), explicit_anchor, purpose, budget))
             return true;
     }
     return false;
@@ -2941,41 +3028,63 @@ bool VerifyWithOptionalAnchor(const u8* leaf_der, u32 leaf_len, const u8* const*
                               u32 chain_count, const char* hostname, u64 now_unix, const ParsedCert* explicit_anchor,
                               KeyPurpose purpose = KeyPurpose::ServerAuth)
 {
+    VerifyBudget budget{};
+    auto finish = [&](bool ok) -> bool
+    {
+        __atomic_store_n(&g_last_verify_sig_checks, budget.sig_checks, __ATOMIC_RELAXED);
+        return ok;
+    };
+
     ParsedCert leaf{};
     if (!ParseOne(leaf_der, leaf_len, &leaf))
-        return false;
+        return finish(false);
 
     // Hostname check: mandatory for ServerAuth (and when provided for other
     // purposes); optional for ClientAuth/OcspSigning when hostname == nullptr.
     if (hostname != nullptr && hostname[0] != '\0')
     {
         if (!HostMatches(leaf, hostname))
-            return false;
+            return finish(false);
     }
     else if (purpose == KeyPurpose::ServerAuth)
     {
-        return false;
+        return finish(false);
     }
 
     if (!WithinValidity(leaf, now_unix))
-        return false;
+        return finish(false);
     if (!EkuPermits(leaf, purpose))
-        return false;
+        return finish(false);
 
     // Path A (depth 1): leaf signed directly by a trusted root.
-    if (AnchorVerifiesWithOverride(leaf, leaf, now_unix, 0, explicit_anchor, purpose))
-        return true;
+    if (AnchorVerifiesWithOverride(leaf, leaf, now_unix, 0, explicit_anchor, purpose, &budget))
+        return finish(true);
 
     // Path B (depth 2..kMaxChainDepth): leaf -> intermediate(s) -> root.
-    if (chain_ders == nullptr || chain_lens == nullptr || chain_count == 0)
-        return false;
+    if (budget.exhausted || chain_ders == nullptr || chain_lens == nullptr || chain_count == 0)
+        return finish(false);
     if (chain_count > kMaxChainCerts)
         chain_count = kMaxChainCerts;
 
-    return VerifyChainFromAnchor(leaf, leaf, chain_ders, chain_lens, chain_count, now_unix, 0, 0, explicit_anchor,
-                                 purpose);
+    return finish(VerifyChainFromAnchor(leaf, leaf, chain_ders, chain_lens, chain_count, now_unix, 0, 0,
+                                        explicit_anchor, purpose, &budget));
 }
+#if defined(DUETOS_HOST_TEST)
+u64 g_host_test_distrust_after_override = 0;
+#endif
 } // namespace
+
+u32 LastVerifySigChecks()
+{
+    return __atomic_load_n(&g_last_verify_sig_checks, __ATOMIC_RELAXED);
+}
+
+#if defined(DUETOS_HOST_TEST)
+void SetHostTestDistrustAfterOverride(u64 cutoff_unix)
+{
+    __atomic_store_n(&g_host_test_distrust_after_override, cutoff_unix, __ATOMIC_RELAXED);
+}
+#endif
 
 bool Verify(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens, u32 chain_count,
             const char* hostname, u64 now_unix)
@@ -3003,10 +3112,16 @@ bool VerifyWithAnchorAndPurpose(const u8* leaf_der, u32 leaf_len, const u8* cons
                                 u32 anchor_len, KeyPurpose purpose)
 {
     if (anchor_der == nullptr || anchor_len == 0)
+    {
+        __atomic_store_n(&g_last_verify_sig_checks, 0u, __ATOMIC_RELAXED);
         return false;
+    }
     ParsedCert anchor{};
     if (!ParseOne(anchor_der, anchor_len, &anchor))
+    {
+        __atomic_store_n(&g_last_verify_sig_checks, 0u, __ATOMIC_RELAXED);
         return false;
+    }
     return VerifyWithOptionalAnchor(leaf_der, leaf_len, chain_ders, chain_lens, chain_count, hostname, now_unix,
                                     &anchor, purpose);
 }
@@ -3371,7 +3486,13 @@ TrustAnchor TrustStoreAt(u32 i)
     if (i < kFixtureAnchorCount)
         return kFixtureAnchors[i];
     const rootstore::GeneratedRoot& g = rootstore::kGeneratedRoots[i - kFixtureAnchorCount];
-    return TrustAnchor{g.der, g.der_len, g.name, false, g.server_distrust_after, g.sha256};
+    u64 cutoff = g.server_distrust_after;
+#if defined(DUETOS_HOST_TEST)
+    const u64 override_cutoff = __atomic_load_n(&g_host_test_distrust_after_override, __ATOMIC_RELAXED);
+    if (override_cutoff != 0 && cutoff != 0)
+        cutoff = override_cutoff;
+#endif
+    return TrustAnchor{g.der, g.der_len, g.name, false, cutoff, g.sha256};
 }
 
 // Cheap pre-filter: the subject Name TLV of an anchor DER, located by a
@@ -3423,10 +3544,12 @@ bool AnchorSubjectMayMatch(const TrustAnchor& anchor, const u8* dn, u32 dn_len)
 }
 
 bool TrustAnchorVerifies(const ParsedCert& cert, const ParsedCert& leaf, u64 now_unix, u32 certs_below,
-                         KeyPurpose purpose)
+                         KeyPurpose purpose, VerifyBudget* budget)
 {
     for (u32 i = 0; i < kTrustStoreCount; ++i)
     {
+        if (budget != nullptr && budget->exhausted)
+            return false;
         const TrustAnchor anchor = TrustStoreAt(i);
         if (!AnchorSubjectMayMatch(anchor, cert.issuer_dn, cert.issuer_dn_len))
             continue;
@@ -3447,7 +3570,7 @@ bool TrustAnchorVerifies(const ParsedCert& cert, const ParsedCert& leaf, u64 now
             continue;
         if (!CheckCaNameConstraints(root, leaf))
             continue;
-        if (IssuerSigns(cert, root))
+        if (IssuerSignsBudgeted(cert, root, budget))
             return true;
     }
     return false;
@@ -3653,6 +3776,8 @@ RevocationStatus VerifyCrlForCertEx(const u8* cert_der, u32 cert_len, const u8* 
                                     u64* out_next_update)
 {
     using namespace duetos::crypto::asn1;
+    VerifyBudget budget{};
+    VerifyBudgetRecorder record_budget(&budget);
     if (out_next_update != nullptr)
         *out_next_update = 0;
     if (cert_der == nullptr || issuer_der == nullptr || crl_der == nullptr || crl_len == 0 || crl_len > 256u * 1024u)
@@ -3672,7 +3797,7 @@ RevocationStatus VerifyCrlForCertEx(const u8* cert_der, u32 cert_len, const u8* 
         return RevocationStatus::Invalid;
     if (issuer.ku_seen && (!issuer.ku_valid || !issuer.ku_crl_sign))
         return RevocationStatus::Invalid;
-    if (!IssuerSigns(cert, issuer))
+    if (!IssuerSignsBudgeted(cert, issuer, &budget))
         return RevocationStatus::Invalid;
 
     // CertificateList ::= SEQUENCE { tbsCertList, signatureAlgorithm, signatureValue }
@@ -3776,7 +3901,7 @@ RevocationStatus VerifyCrlForCertEx(const u8* cert_der, u32 cert_len, const u8* 
         return RevocationStatus::Invalid;
 
     // Verify CA signature over raw TBSCertList before trusting entries.
-    if (!VerifyRawSignature(tbs_raw, tbs_raw_len, sig_algo, sig_bs.value + 1, sig_bs.len - 1, issuer))
+    if (!VerifyRawSignatureBudgeted(tbs_raw, tbs_raw_len, sig_algo, sig_bs.value + 1, sig_bs.len - 1, issuer, &budget))
         return RevocationStatus::Invalid;
 
     // Optional revokedCertificates (SEQUENCE OF SEQUENCE { userCertificate, revocationDate, ... }).
@@ -3910,6 +4035,8 @@ RevocationStatus VerifyOcspResponseEx(const u8* cert_der, u32 cert_len, const u8
                                       OcspVerifyResult* out)
 {
     using namespace duetos::crypto::asn1;
+    VerifyBudget budget{};
+    VerifyBudgetRecorder record_budget(&budget);
     if (out != nullptr)
         *out = OcspVerifyResult{RevocationStatus::Invalid, 0, 0, 0, false, 0, false, nullptr};
     auto fail = [out](const char* why) -> RevocationStatus
@@ -3938,7 +4065,7 @@ RevocationStatus VerifyOcspResponseEx(const u8* cert_der, u32 cert_len, const u8
         return fail("issuer name mismatch");
     if (!HasUsableKey(issuer) || !IsUsableIssuer(issuer, 0) || !WithinValidity(issuer, now_unix))
         return fail("issuer unusable");
-    if (!IssuerSigns(cert, issuer))
+    if (!IssuerSignsBudgeted(cert, issuer, &budget))
         return fail("issuer did not sign certificate");
 
     // OCSPResponse ::= SEQUENCE { responseStatus ENUMERATED, responseBytes [0] EXPLICIT ResponseBytes OPTIONAL }
@@ -4096,7 +4223,7 @@ RevocationStatus VerifyOcspResponseEx(const u8* cert_der, u32 cert_len, const u8
     // which matches the ResponderID.
     bool sig_verified = false;
     if (matches_responder_id(issuer) &&
-        VerifyRawSignature(tbs_raw, tbs_raw_len, sig_algo, sig_bs.value + 1, sig_bs.len - 1, issuer))
+        VerifyRawSignatureBudgeted(tbs_raw, tbs_raw_len, sig_algo, sig_bs.value + 1, sig_bs.len - 1, issuer, &budget))
     {
         sig_verified = true;
     }
@@ -4104,7 +4231,7 @@ RevocationStatus VerifyOcspResponseEx(const u8* cert_der, u32 cert_len, const u8
     {
         u32 coff = 0;
         u32 cert_count = 0;
-        while (coff < certs_seq.len && !sig_verified)
+        while (coff < certs_seq.len && !sig_verified && !budget.exhausted)
         {
             if (++cert_count > kMaxChainCerts)
                 return fail("too many responder certificates");
@@ -4115,8 +4242,9 @@ RevocationStatus VerifyOcspResponseEx(const u8* cert_der, u32 cert_len, const u8
             if (ParseOne(certs_seq.value + coff, ce.header_len + ce.len, &resp_cert) && HasUsableKey(resp_cert) &&
                 WithinValidity(resp_cert, now_unix) && resp_cert.eku_seen && resp_cert.eku_valid &&
                 (resp_cert.eku_mask & kEkuOcspSigning) != 0 && matches_responder_id(resp_cert) &&
-                IssuerSigns(resp_cert, issuer) &&
-                VerifyRawSignature(tbs_raw, tbs_raw_len, sig_algo, sig_bs.value + 1, sig_bs.len - 1, resp_cert))
+                IssuerSignsBudgeted(resp_cert, issuer, &budget) &&
+                VerifyRawSignatureBudgeted(tbs_raw, tbs_raw_len, sig_algo, sig_bs.value + 1, sig_bs.len - 1, resp_cert,
+                                           &budget))
             {
                 sig_verified = true;
             }
@@ -4332,8 +4460,11 @@ RevocationStatus VerifyOcspResponseEx(const u8* cert_der, u32 cert_len, const u8
 
 bool FindLeafIssuer(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens,
                     u32 chain_count, u64 now_unix, const u8** out_der, u32* out_len, const u8* explicit_anchor_der,
-                    u32 explicit_anchor_len)
+                    u32 explicit_anchor_len, KeyPurpose purpose)
 {
+    VerifyBudget budget{};
+    VerifyBudgetRecorder record_budget(&budget);
+
     if (out_der == nullptr || out_len == nullptr)
         return false;
     *out_der = nullptr;
@@ -4344,20 +4475,57 @@ bool FindLeafIssuer(const u8* leaf_der, u32 leaf_len, const u8* const* chain_der
     if (!ParseOne(leaf_der, leaf_len, &leaf))
         return false;
 
-    // The leaf's ACTUAL cryptographic issuer: name chaining alone is not
-    // enough (an untrusted same-DN spoof could then vouch for a forged OCSP
-    // response), so IssuerSigns must hold.
+    // The leaf's ACTUAL cryptographic issuer: apply the chain walk's EKU and
+    // name-constraint filters before touching crypto, and charge every
+    // signature verify against the per-call budget so forged same-DN issuers
+    // cannot trigger unbudgeted RSA/ECDSA work.
     auto is_leaf_issuer = [&](const ParsedCert& cand) -> bool
     {
-        return HasUsableKey(cand) && IsUsableIssuer(cand, 0) && WithinValidity(cand, now_unix) &&
+        return !budget.exhausted && HasUsableKey(cand) && IsUsableIssuer(cand, 0) && WithinValidity(cand, now_unix) &&
+               EkuPermits(cand, purpose) && CheckCaNameConstraints(cand, leaf) &&
                DnEquals(leaf.issuer_dn, leaf.issuer_dn_len, cand.subject_dn, cand.subject_dn_len) &&
-               IssuerSigns(leaf, cand);
+               IssuerSignsBudgeted(leaf, cand, &budget);
     };
+
+    // Match Verify*'s search order: check the explicit anchor or embedded trust
+    // store BEFORE untrusted chain_ders so forged same-DN chain certs cannot
+    // exhaust FindLeafIssuer's budget and silently turn off revocation for a
+    // leaf issued directly by a trusted root.
+    if (explicit_anchor_der != nullptr && explicit_anchor_len > 0)
+    {
+        ParsedCert cand{};
+        if (ParseOne(explicit_anchor_der, explicit_anchor_len, &cand) && is_leaf_issuer(cand))
+        {
+            *out_der = explicit_anchor_der;
+            *out_len = explicit_anchor_len;
+            return true;
+        }
+    }
+    else
+    {
+        for (u32 i = 0; i < kTrustStoreCount && !budget.exhausted; ++i)
+        {
+            const TrustAnchor anchor = TrustStoreAt(i);
+            if (!AnchorSubjectMayMatch(anchor, leaf.issuer_dn, leaf.issuer_dn_len))
+                continue;
+            // Match TrustAnchorVerifies: skip roots past Mozilla's
+            // server_distrust_after cutoff for this leaf's notBefore.
+            if (anchor.server_distrust_after != 0 && leaf.not_before > anchor.server_distrust_after)
+                continue;
+            ParsedCert cand{};
+            if (ParseOne(anchor.der, anchor.der_len, &cand) && is_leaf_issuer(cand))
+            {
+                *out_der = anchor.der;
+                *out_len = anchor.der_len;
+                return true;
+            }
+        }
+    }
 
     if (chain_ders != nullptr && chain_lens != nullptr)
     {
         const u32 count = chain_count > kMaxChainCerts ? kMaxChainCerts : chain_count;
-        for (u32 i = 0; i < count; ++i)
+        for (u32 i = 0; i < count && !budget.exhausted; ++i)
         {
             ParsedCert cand{};
             if (chain_ders[i] != nullptr && ParseOne(chain_ders[i], chain_lens[i], &cand) && is_leaf_issuer(cand))
@@ -4369,31 +4537,6 @@ bool FindLeafIssuer(const u8* leaf_der, u32 leaf_len, const u8* const* chain_der
         }
     }
 
-    if (explicit_anchor_der != nullptr && explicit_anchor_len > 0)
-    {
-        ParsedCert cand{};
-        if (ParseOne(explicit_anchor_der, explicit_anchor_len, &cand) && is_leaf_issuer(cand))
-        {
-            *out_der = explicit_anchor_der;
-            *out_len = explicit_anchor_len;
-            return true;
-        }
-        return false;
-    }
-
-    for (u32 i = 0; i < kTrustStoreCount; ++i)
-    {
-        const TrustAnchor anchor = TrustStoreAt(i);
-        if (!AnchorSubjectMayMatch(anchor, leaf.issuer_dn, leaf.issuer_dn_len))
-            continue;
-        ParsedCert cand{};
-        if (ParseOne(anchor.der, anchor.der_len, &cand) && is_leaf_issuer(cand))
-        {
-            *out_der = anchor.der;
-            *out_len = anchor.der_len;
-            return true;
-        }
-    }
     return false;
 }
 

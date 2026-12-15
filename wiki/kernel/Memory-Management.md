@@ -45,14 +45,41 @@ Bitmap-backed, one bit per 4 KiB frame.
 Highest usable address ignores reserved MMIO (otherwise QEMU q35's
 1 TiB pflash region would balloon the bitmap to 32 MiB).
 
-The allocator gained `AllocateFrameInRange(PhysAddr max_phys)` for
-zone-clamped allocations: a bitmap search that clamps the highest
-frame considered to `max_phys >> kPageSizeLog2`. `kernel/mm/zone.cpp`'s
-`AllocateZoneFrame` picks the ceiling per zone (16 MiB for `kZoneDma`,
-4 GiB for `kZoneDma32`, no ceiling for `kZoneNormal`) and routes
-through this API. The boot self-test panics with the offending physical
-address if a Dma frame above 16 MiB or a Dma32 frame above 4 GiB ever
-escapes.
+The allocator gained `AllocateFrameInRange(PhysAddr max_phys)` for zone-clamped
+allocations (a bitmap search that clamps the highest frame considered to
+`max_phys >> kPageSizeLog2`, capped at `g_alloc_ceiling_frames`) and
+`FreeFramesInRange(PhysAddr max_phys)` (a bitmap counter of free frames
+strictly below `max_phys` against `g_bitmap_frames`, without clamping to
+`g_alloc_ceiling_frames`). `kernel/mm/zone.cpp`'s `AllocateZoneFrame` picks
+the ceiling per zone (`kZoneDmaCeiling` = 16 MiB for `Zone::Dma`,
+`kZoneDma32Ceiling` = 4 GiB for `Zone::Dma32`, no ceiling for `Zone::Normal`)
+and routes through this API.
+
+### Memory zones and `Zone::Dma` on x86_64
+
+On standard x86_64 builds, the kernel image extends well past the 16 MiB
+legacy-ISA DMA ceiling (measured 2026-12-15 at commit `511e5017f`):
+
+- **`x86_64-debug`**: `_kernel_end_phys = 0x06E65000` (~110 MiB, `.bss` ~52.7 MB)
+- **`x86_64-release`**: `_kernel_end_phys = 0x04059000` (~64 MiB, `.bss` ~44 MB)
+
+Because the kernel image covers the entire `0..16 MiB` window, `Zone::Dma`
+normally has **0 free frames** on this layout. No driver requests `Zone::Dma`
+(drivers either request `Zone::Dma32` / `Zone::Normal` or call
+`AllocateFrame` / `AllocateContiguousFrames` directly). At boot, `ZoneSelfTest`
+logs the `Zone::Dma` free-frame count once at `DEBUG` (`boot: Zone::Dma
+(<16 MiB) free frames`). Both `ZoneSelfTest` and `DmaSelfTest` gate on
+`FreeFramesInRange(kZoneDmaCeiling) == 0` before attempting any `Zone::Dma`
+allocation: when `Zone::Dma` is empty, both emit an explicit `self-test SKIP`
+citing the kernel image coverage with no `Zone::Dma` `WARN` (never a
+misleading `WARN`), while keeping allocation, stats, and ceiling checks mandatory for `Zone::Dma32`
+(`< 4 GiB`), `Zone::Normal`, and `Zone::Mmio` (and for `Zone::Dma` whenever a
+smaller layout leaves frames free below 16 MiB; if frames are free below 16 MiB
+but no 8 KiB contiguous run exists, `DmaSelfTest` emits an explicit `SKIP`
+reporting the free-frame count; pinned by host test `test_mm_zone_w4`). The
+32 MiB floor on `.kernel_elf_blob` in `kernel/arch/x86_64/linker.ld` floats the
+optional embedded installer blob cleanly above `.bss` inside the 1 GiB direct
+map and keeps its reservation disjoint from `_kernel_start_phys.._kernel_end_phys`.
 
 ## Higher-half Kernel + Direct Map
 
@@ -287,6 +314,33 @@ true, preserving `PagingSelfTest` before BSP per-CPU init):
   `SYS_THREAD_SET_CONTEXT` preserves `CS=0x3B`/`SS=0x43`, validates
   `Rip`/`Rsp` against the target's mode limit, and zero-extends compat
   GPRs, matching `exceptions.S` 32-bit trap-entry register scrubbing.
+
+## AddressSpace Region Table & Lifetime
+
+Each `mm::AddressSpace` separates long-running VM operations from bounded
+structural table updates with a two-level lock hierarchy (`kernel/mm/address_space.{h,cpp}`):
+
+- **Transaction lock (`mutation_lock`, `sched::Mutex`):** serializes task-context
+  map, unmap, protect, and fork mutations so a same-VA mutation cannot overtake an
+  in-flight TLB shootdown or frame retirement.
+- **Structural lock (`regions_lock`, IRQ-safe `sync::SpinLock`):** protects only
+  bounded scans, swap-with-last compaction, `region_count` updates, and PTE commits.
+  Page-table frame allocation, frame copying, cross-subsystem calls, and shootdown
+  waits run outside it, so spinlock-holding readers (such as the breakpoint byte
+  resolver) take only the bounded spinlock and never sleep.
+- **Shootdown-before-free & table pruning:** empty user-half PT/PD/PDPT paths are
+  pruned during the structural commit, and leaf/table frames are freed only after
+  confirmed per-target IPI completion across `active_cpu_mask` (with migration
+  pinned during mask snapshot; no timeout-based reuse of an owned frame).
+- **Audited lookup callers & fork:** `dbg_core.cpp` uses O(1)
+  `AddressSpaceCopyUserRegionPageByIndex`, `service_bootstrap_activation.cpp` uses
+  atomic `AddressSpaceUnmapUserPageIfFrame`, `elf_loader.cpp`/`pe_loader.cpp` assert
+  `AddressSpaceIsExclusivePrePublication`, and cross-AS read/write runs through a
+  bounded transaction-copy API (keeping caller user-copy outside the AS transaction).
+  Multi-threaded `fork()` serializes `vm_transaction_lock`,
+  `parent->as->mutation_lock`, and bounded `SchedQuiesceForkSiblings` (`kEAGAIN`
+  fail-closed on timeout) around `AddressSpaceForkMutationLocked`. Pinned by
+  `tests/host/test_as_lifetime_wave13.cpp`.
 
 ## User-Copy Prewalk vs Page-Table Reclaim
 

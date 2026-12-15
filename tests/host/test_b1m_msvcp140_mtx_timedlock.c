@@ -25,11 +25,13 @@
 #define DUETOS_MSVCP140_HOST_TEST 1
 #define DUETOS_MSVCP140_HOST_FUTEX 1
 #define size_t msvcp_size_t
+#pragma push_macro("__declspec")
+#undef __declspec
 #define __declspec(x)
 static long long msvcp_random_bytes(void* buf, unsigned long long len);
 static void msvcp_random_device_failed(void) __attribute__((noreturn));
 #include "../../userland/libs/msvcp140/msvcp140.c"
-#undef __declspec
+#pragma pop_macro("__declspec")
 #undef size_t
 
 #include "w2a_c_check.h"

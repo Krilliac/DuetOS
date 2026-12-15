@@ -172,12 +172,34 @@ session cookie is carried to the landing page. The browser's
 `BuildHopCookies` also re-keys `Set-Cookie` to the hop's path, and sends
 nothing once the auth session has changed during the chain (E-S7). GAP: a
 cross-origin hop sends none of its own cookies and stores none of its
-`Set-Cookie`. `http_pool.{h,cpp}` (keep-alive pool plus RFC 9111 cache)
-replays only GET on a stale pooled connection. It does not store `Vary`
-responses or redirected responses, counts the `Age` header in freshness,
-refreshes only from a first-hop 304, and re-sends unconditionally when a 304
-cannot refresh its entry. GAP: the pool and cache are not wired into the
-browser (see [Roadmap](../reference/Roadmap.md)).
+`Set-Cookie`. `http_pool.{h,cpp}` (keep-alive pool plus RFC 9111 cache) is
+wired into `kernel/apps/browser.cpp::FetchUrl` via `HttpCachedPooledRequest`
+(W4-3 / US13). It replays only GET on a stale pooled connection, caches only
+`GET` responses without `Set-Cookie` (recorded in `HttpResult::has_set_cookie`
+even when consumed by `on_set_cookie`) for requests without `Authorization`
+or `Cookie` headers, never when `Cache-Control` includes `no-store` or
+`private` (including `304` refreshes), never when the response carries
+chunked trailers (`trailer_count > 0`, which also causes `304` refreshes to
+drop the entry), never when headers would be dropped or truncated past
+`kMaxCacheHeaders`/`kMaxCacheHeaderValueLen`, skips `Vary` and redirected
+responses, counts `Age` in freshness, refreshes only from a first-hop `304`
+(dropping and scrubbing any cached entry when the `304` request carried a
+cookie), falls back to the network when a cached body exceeds `body_cap`
+without a `body_sink`, delivers `body_sink` strictly outside the cache lock,
+and re-sends unconditionally when a `304` cannot refresh its entry. Cache
+keys and pooled connection slots both carry the auth-session generation;
+`ScrubDesktopState` calls `BrowserPurgeHttpState` beside `CookieJarClear()`
+on login, logout and `su`, purging both pool and cache and rejecting late
+releases from older sessions. Purges, resets, invalidations, `no-store`
+evictions, and dropped `304` entries detach slots under a `scrubbing` guard
+(skipped by concurrent `Store` calls) and volatile-zero cached bodies,
+headers, and ETags outside the cache lock. Privileged (pinned) origins
+bypass the response cache and reuse a pooled TLS connection only when
+its recorded leaf SPKI matches a pin. `TlsState` is owned by the connection
+and freed in `BrowserHttpClose` (`HttpClose`). Both tables and the session
+latch are protected by lockdep-registered spinlocks (`kLockClassNetHttpPool`,
+`kLockClassNetHttpCache`, `kLockClassBrowserHttpGen`) never held across
+network I/O, `on_close`, or `body_sink`.
 
 ## Cookie Jar
 

@@ -81,7 +81,7 @@ constexpr const char kHiveStagingPath[] = "REGISTRY.TMP";
 
 // Worst case per value entry:
 //   "v|XXXXXXXX|<path:128>|<name:64>|<type:10>|<data: 2*256>\n"
-// Round up to 1024 bytes per entry; 32 entries -> 32 KiB.
+// Round up to 1024 bytes per entry (512 entries -> 512 KiB).
 // Worst case per key record: "k|XXXXXXXX|<path:127>\n" = 139 bytes; round
 // up to 160; 64 keys -> 10 KiB. Header comment lines -> 1 KiB.
 constexpr u64 kValueLinesCap = u64{detail::kSidecarPoolSize} * 1024;
@@ -99,6 +99,11 @@ constexpr u32 kHiveReadAttempts = 3;
 
 constinit char g_last_payload[kPayloadCap] = {};
 constinit u64 g_last_len = 0;
+// Shared hive I/O scratch buffers, both guarded by g_hive_mutex so
+// RegistryHiveLoad and RegistryHiveSave never allocate large buffers on the
+// kernel stack or duplicate ~535 KiB BSS buffers per function.
+constinit char g_hive_io_buf[kHiveFileCap] = {};
+constinit char g_hive_disk_buf[kHiveFileCap] = {};
 // Set when load could not read REGISTRY.HIV (I/O error, not corruption):
 // the live pool may be missing its contents, so saves must not replace it.
 constinit bool g_persist_blocked = false;
@@ -604,7 +609,7 @@ void RegistryHiveLoad()
     {
         return;
     }
-    static char buf[kHiveFileCap];
+    char* const buf = g_hive_io_buf;
     u64 n = 0;
     // REGISTRY.HIV is authoritative while it verifies: both names present
     // means a save stopped before its delete-old commit point (or only the
@@ -702,7 +707,7 @@ HiveSaveResult RegistryHiveSave()
     {
         return HiveSaveResult::Blocked; // load could not read REGISTRY.HIV; never overwrite it blind
     }
-    static char buf[kHiveFileCap];
+    char* const buf = g_hive_io_buf;
     const u64 payload_len = FormatPayload(buf + kHiveHeaderBytes, kPayloadCap);
     if (payload_len == 0)
     {
@@ -730,7 +735,7 @@ HiveSaveResult RegistryHiveSave()
     fat::DirEntry staging_entry;
     if (fat::Fat32LookupPath(v, kHiveStagingPath, &staging_entry) && (staging_entry.attributes & 0x10) == 0)
     {
-        static char disk[kHiveFileCap];
+        char* const disk = g_hive_disk_buf;
         u64 disk_len = 0;
         const HiveRead hive = ReadHiveFile(v, kHivePath, disk, &disk_len);
         const HiveRead staging =
@@ -797,10 +802,9 @@ void RegistryHiveSelfTest()
     // ApplyPayload entirely in memory. Doesn't touch the on-disk
     // hive — the operator's saved values are preserved.
 
-    // Snapshot the current pool so we can restore it after the
-    // round-trip. The probe value stays in slot 0..N-1 only fo
-    // the duration of the test.
-    detail::HiveSnapshot saved[detail::kSidecarPoolSize];
+    // Snapshot the current pool into static storage (guarded by g_hive_mutex,
+    // never on the kernel stack) so we can restore it after the round-trip.
+    static detail::HiveSnapshot saved[detail::kSidecarPoolSize];
     for (u32 i = 0; i < detail::kSidecarPoolSize; ++i)
     {
         detail::SidecarSnapshotAt(i, &saved[i]);

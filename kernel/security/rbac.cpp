@@ -8,15 +8,11 @@
 
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
-#if !defined(DUETOS_HOST_TEST)
-#include "fs/page_cache_identity.h"
-#include "fs/ramfs.h"
-#include "fs/tmpfs.h"
-#include "fs/vfs.h"
-#endif
+#include "crypto/wipe.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "security/persistence.h"
+#include "security/rbac_internal.h"
 #include "sync/lockdep.h"
 #include "sync/spinlock.h"
 #include "util/random.h"
@@ -42,9 +38,8 @@ constexpr u32 kRbacMaxMemberships = duetos::core::kAuthMaxAccounts;
 // every lookup is a linear scan; same for memberships. v0 is fixed
 // size, never grows past these bounds.
 //
-// All accesses to `g_roles`, `g_memberships`, `g_initialized`,
-// `g_persist_suspended`, `g_custom_backend`, `g_has_custom_backend`,
-// and `g_fallback_sealed_*` are serialized by `g_rbac_lock`.
+// All accesses to `g_roles`, `g_memberships`, `g_initialized`, and
+// `g_persist_suspended` are serialized by `g_rbac_lock`.
 //
 // LOCKING CONTRACT: NEVER log (`KLOG_*`, `SerialWrite`), NEVER call
 // `KMalloc`/`KFree`, NEVER invoke `Panic`/`KASSERT`, and NEVER perform
@@ -56,119 +51,6 @@ Role g_roles[kRbacMaxRoles];
 AccountMembership g_memberships[kRbacMaxMemberships];
 bool g_initialized = false;
 bool g_persist_suspended = false;
-
-constexpr u32 kRbacPersistedEnvelopeCap = 4096;
-constexpr const char* kRbacDefaultBootSealKey = "duetos-rbac-boot-seal-v2";
-
-RbacPersistenceBackend g_custom_backend{};
-bool g_has_custom_backend = false;
-
-// In-kernel sealed snapshot fallback store (used when RamVol is unavailable
-// or in host tests without a custom backend).
-u8 g_fallback_sealed_blob[kRbacPersistedEnvelopeCap] = {};
-u32 g_fallback_sealed_len = 0;
-
-void SnapshotBackend(bool* out_has_custom, RbacPersistenceBackend* out_backend)
-{
-    sync::SpinLockGuard guard(g_rbac_lock);
-    *out_has_custom = g_has_custom_backend;
-    *out_backend = g_custom_backend;
-}
-
-const char* ResolveSealKey(bool has_custom, const RbacPersistenceBackend& backend)
-{
-    if (has_custom && backend.seal_key != nullptr)
-    {
-        const char* k = backend.seal_key(backend.ctx);
-        if (k != nullptr && k[0] != '\0')
-            return k;
-    }
-    return kRbacDefaultBootSealKey;
-}
-
-bool DefaultBackendRead(const char* path, u8* out, u32 cap, u32* out_len)
-{
-    if (out == nullptr || out_len == nullptr || cap == 0)
-        return false;
-#if !defined(DUETOS_HOST_TEST)
-    if (path != nullptr)
-    {
-        u64 sz = 0;
-        bool is_dir = false;
-        if (duetos::fs::RamVolStat(path, &sz, &is_dir, nullptr))
-        {
-            // Persisted file exists on RamVol: fail closed on empty, directory,
-            // oversized, or unreadable state — never fall back to an older mirror.
-            if (is_dir || sz == 0 || sz > cap)
-                return false;
-            const i64 got = duetos::fs::RamVolRead(path, 0, out, sz);
-            if (got != static_cast<i64>(sz))
-                return false;
-            *out_len = static_cast<u32>(sz);
-            return true;
-        }
-        const duetos::fs::RamfsNode* node = duetos::fs::VfsLookup(duetos::fs::RamfsTrustedRoot(), path, 64);
-        if (node != nullptr)
-        {
-            if (node->type != duetos::fs::RamfsNodeType::kFile)
-                return false;
-            const u64 fsz = duetos::fs::RamfsFileSize(node);
-            if (fsz == 0 || fsz > cap)
-                return false;
-            const u64 copied = duetos::fs::RamfsCopyFileBytes(node, 0, out, fsz);
-            if (copied != fsz)
-                return false;
-            *out_len = static_cast<u32>(fsz);
-            return true;
-        }
-    }
-#else
-    (void)path;
-#endif
-    sync::SpinLockGuard guard(g_rbac_lock);
-    if (g_fallback_sealed_len == 0 || g_fallback_sealed_len > cap)
-        return false;
-    for (u32 i = 0; i < g_fallback_sealed_len; ++i)
-        out[i] = g_fallback_sealed_blob[i];
-    *out_len = g_fallback_sealed_len;
-    return true;
-}
-
-bool DefaultBackendWrite(const char* path, const u8* data, u32 len)
-{
-    if (data == nullptr || len == 0 || len > kRbacPersistedEnvelopeCap)
-        return false;
-    // Always keep the in-kernel sealed mirror in sync as a fallback.
-    {
-        sync::SpinLockGuard guard(g_rbac_lock);
-        for (u32 i = 0; i < len; ++i)
-            g_fallback_sealed_blob[i] = data[i];
-        g_fallback_sealed_len = len;
-    }
-#if !defined(DUETOS_HOST_TEST)
-    if (path != nullptr)
-    {
-        // Ensure /system and /system/secrets exist on writable RamVol.
-        (void)duetos::fs::RamVolMkdir("/system");
-        (void)duetos::fs::RamVolMkdir("/system/secrets");
-        (void)duetos::fs::RamVolCreate(path);
-        // Keep any mapping of the file coherent: note by the node each
-        // operation reached (never by re-resolving the path).
-        u64 ram_node = 0;
-        const i64 wrote = duetos::fs::RamVolWrite(path, 0, data, len, &ram_node);
-        if (wrote > 0)
-            duetos::fs::PageCacheNoteBackingWrite(
-                duetos::fs::BackingIdentityOf(duetos::core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0), path, 0,
-                data, static_cast<u64>(wrote));
-        if (wrote == static_cast<i64>(len) && duetos::fs::RamVolTruncate(path, len, &ram_node))
-            duetos::fs::PageCacheNoteBackingTruncate(
-                duetos::fs::BackingIdentityOf(duetos::core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0), path, len);
-    }
-#else
-    (void)path;
-#endif
-    return true;
-}
 
 void StrCopy(char* dst, const char* src, u32 cap)
 {
@@ -526,113 +408,266 @@ bool RbacRoleAt(u32 idx, Role* out)
     return false;
 }
 
-void RbacSetPersistenceBackend(const RbacPersistenceBackend* backend)
+namespace
 {
-    sync::SpinLockGuard guard(g_rbac_lock);
-    if (backend == nullptr)
-    {
-        g_has_custom_backend = false;
-        g_custom_backend = RbacPersistenceBackend{};
-        return;
-    }
-    g_custom_backend = *backend;
-    g_has_custom_backend = true;
+
+constexpr u8 kRbacMagic[4] = {'D', 'R', 'B', 'C'};
+// v2 (2026-07-29): kCapPowerTune took kCapCount from 11 to 12, which
+// pushed the role record from 55 to 57 bytes and past the old 56-byte
+// envelope. The record widened to 64 (headroom to kCapCount == 15) and
+// the version bumped with it, so a v1 snapshot is REFUSED by
+// RbacImportSnapshot rather than silently mis-parsed with every
+// grace_seconds entry shifted. Re-export after upgrading.
+constexpr u32 kRbacSnapshotFormatVersion = 2;
+constexpr u32 kRoleRecordBytes = rbac_internal::kRoleRecordBytes;
+constexpr u32 kMembershipRecordBytes = rbac_internal::kMembershipRecordBytes;
+constexpr u32 kSubHeaderBytes = rbac_internal::kSubHeaderBytes;
+constexpr u32 kRbacMaxPayloadBytes = rbac_internal::kRbacMaxPayloadBytes;
+static_assert(24 + 8 + duetos::core::kCapCount * 2 + 1 <= kRoleRecordBytes,
+              "kRoleRecordBytes too small for current Role layout");
+static_assert(32 + 4 + 1 <= kMembershipRecordBytes, "kMembershipRecordBytes too small for current Membership layout");
+static_assert(duetos::core::kAuthNameMax == 32, "RBAC snapshot assumes account name=32");
+
+void StoreU16LE(u8* p, u16 v)
+{
+    p[0] = static_cast<u8>(v);
+    p[1] = static_cast<u8>(v >> 8);
 }
 
-bool RbacSavePersisted()
+void StoreU32LE(u8* p, u32 v)
 {
-    const u32 needed = RbacSnapshotEncodedSize();
-    if (needed == 0 || needed > kRbacPersistedEnvelopeCap)
+    p[0] = static_cast<u8>(v);
+    p[1] = static_cast<u8>(v >> 8);
+    p[2] = static_cast<u8>(v >> 16);
+    p[3] = static_cast<u8>(v >> 24);
+}
+
+void StoreU64LE(u8* p, u64 v)
+{
+    for (u32 i = 0; i < 8; ++i)
+        p[i] = static_cast<u8>(v >> (8u * i));
+}
+
+u16 LoadU16LE(const u8* p)
+{
+    return static_cast<u16>(p[0]) | (static_cast<u16>(p[1]) << 8);
+}
+
+u32 LoadU32LE(const u8* p)
+{
+    return static_cast<u32>(p[0]) | (static_cast<u32>(p[1]) << 8) | (static_cast<u32>(p[2]) << 16) |
+           (static_cast<u32>(p[3]) << 24);
+}
+
+u64 LoadU64LE(const u8* p)
+{
+    u64 v = 0;
+    for (u32 i = 0; i < 8; ++i)
+        v |= static_cast<u64>(p[i]) << (8u * i);
+    return v;
+}
+
+u32 ActiveRoleCountLocked()
+{
+    u32 n = 0;
+    for (u32 i = 0; i < kRbacMaxRoles; ++i)
+        if (g_roles[i].in_use)
+            ++n;
+    return n;
+}
+
+u32 ActiveMembershipCountLocked()
+{
+    u32 n = 0;
+    for (u32 i = 0; i < kRbacMaxMemberships; ++i)
+        if (g_memberships[i].in_use)
+            ++n;
+    return n;
+}
+
+void EncodeRole(const Role& r, u8 out[kRoleRecordBytes])
+{
+    for (u32 i = 0; i < kRoleRecordBytes; ++i)
+        out[i] = 0;
+    for (u32 i = 0; i < kRbacRoleNameMax; ++i)
+        out[i] = static_cast<u8>(r.name[i]);
+    StoreU64LE(out + kRbacRoleNameMax, r.policy.cap_mask);
+    for (u32 c = 0; c < duetos::core::kCapCount; ++c)
+        StoreU16LE(out + kRbacRoleNameMax + 8 + c * 2, r.policy.grace_seconds[c]);
+    out[kRbacRoleNameMax + 8 + duetos::core::kCapCount * 2] = r.in_use ? 1u : 0u;
+}
+
+bool DecodeRole(const u8 in[kRoleRecordBytes], Role& r)
+{
+    r = Role{};
+    for (u32 i = 0; i < kRbacRoleNameMax; ++i)
+        r.name[i] = static_cast<char>(in[i]);
+    r.name[kRbacRoleNameMax - 1] = '\0';
+    r.policy.cap_mask = LoadU64LE(in + kRbacRoleNameMax);
+    for (u32 c = 0; c < duetos::core::kCapCount; ++c)
+        r.policy.grace_seconds[c] = LoadU16LE(in + kRbacRoleNameMax + 8 + c * 2);
+    r.in_use = in[kRbacRoleNameMax + 8 + duetos::core::kCapCount * 2] != 0;
+    return !r.in_use || r.name[0] != '\0';
+}
+
+void EncodeMembership(const AccountMembership& m, u8 out[kMembershipRecordBytes])
+{
+    for (u32 i = 0; i < kMembershipRecordBytes; ++i)
+        out[i] = 0;
+    for (u32 i = 0; i < duetos::core::kAuthNameMax; ++i)
+        out[i] = static_cast<u8>(m.username[i]);
+    StoreU32LE(out + duetos::core::kAuthNameMax, m.role_mask);
+    out[duetos::core::kAuthNameMax + 4] = m.in_use ? 1u : 0u;
+}
+
+bool DecodeMembership(const u8 in[kMembershipRecordBytes], AccountMembership& m)
+{
+    m = AccountMembership{};
+    for (u32 i = 0; i < duetos::core::kAuthNameMax; ++i)
+        m.username[i] = static_cast<char>(in[i]);
+    m.username[duetos::core::kAuthNameMax - 1] = '\0';
+    m.role_mask = LoadU32LE(in + duetos::core::kAuthNameMax);
+    m.in_use = in[duetos::core::kAuthNameMax + 4] != 0;
+    return !m.in_use || m.username[0] != '\0';
+}
+
+u32 ComputePayloadBytes(u32 role_count, u32 membership_count)
+{
+    return kSubHeaderBytes + role_count * kRoleRecordBytes + membership_count * kMembershipRecordBytes;
+}
+
+bool ExportPlainPayload(u8* payload, u32 cap, u32* out_len)
+{
+    if (payload == nullptr || out_len == nullptr || cap < kRbacMaxPayloadBytes)
         return false;
-
-    bool has_custom = false;
-    RbacPersistenceBackend backend{};
-    SnapshotBackend(&has_custom, &backend);
-    const char* seal_key = ResolveSealKey(has_custom, backend);
-
-    // Heap-allocate the envelope buffer outside g_rbac_lock so Argon2id's
-    // deep scratch chain never crowds the kernel task stack.
-    u8* envelope = static_cast<u8*>(duetos::mm::KMalloc(kRbacPersistedEnvelopeCap));
-    if (envelope == nullptr)
-        return false;
-    RbacSnapshotParams params{};
-    params.memory_kib = 16;
-    params.time_cost = 1;
-    params.parallelism = 1;
-    u32 written = 0;
-    bool ok = RbacExportSnapshot(seal_key, params, envelope, kRbacPersistedEnvelopeCap, &written);
-    if (ok && written > 0 && written <= kRbacPersistedEnvelopeCap)
-    {
-        if (has_custom)
-        {
-            ok = (backend.write != nullptr) && backend.write(kRbacPersistedPath, envelope, written, backend.ctx);
-        }
-        else
-        {
-            ok = DefaultBackendWrite(kRbacPersistedPath, envelope, written);
-        }
-    }
-    else
-    {
-        ok = false;
-    }
-    duetos::mm::KFree(envelope);
-    return ok;
-}
-
-bool RbacSyncPersisted()
-{
-    return RbacSavePersisted();
-}
-
-bool RbacLoadPersisted()
-{
-    bool has_custom = false;
-    RbacPersistenceBackend backend{};
-    SnapshotBackend(&has_custom, &backend);
-    const char* seal_key = ResolveSealKey(has_custom, backend);
-
-    u8* envelope = static_cast<u8*>(duetos::mm::KMalloc(kRbacPersistedEnvelopeCap));
-    if (envelope == nullptr)
-        return false;
-    u32 read_len = 0;
-    bool got = false;
-    if (has_custom)
-    {
-        got = (backend.read != nullptr) &&
-              backend.read(kRbacPersistedPath, envelope, kRbacPersistedEnvelopeCap, &read_len, backend.ctx);
-    }
-    else
-    {
-        got = DefaultBackendRead(kRbacPersistedPath, envelope, kRbacPersistedEnvelopeCap, &read_len);
-    }
-    bool ok = false;
-    if (got && read_len > 0 && read_len <= kRbacPersistedEnvelopeCap)
-    {
-        ok = RbacImportSnapshot(seal_key, envelope, read_len);
-    }
-    duetos::mm::KFree(envelope);
-    return ok;
-}
-
-void RbacClearPersistedForTest()
-{
+    u32 rc = 0;
+    u32 mc = 0;
+    u32 payload_bytes = 0;
+    u32 off = 0;
     {
         sync::SpinLockGuard guard(g_rbac_lock);
-        g_fallback_sealed_len = 0;
-        for (u32 i = 0; i < kRbacPersistedEnvelopeCap; ++i)
-            g_fallback_sealed_blob[i] = 0;
+        rc = ActiveRoleCountLocked();
+        mc = ActiveMembershipCountLocked();
+        if (rc == 0 && mc == 0)
+            return false;
+
+        payload_bytes = ComputePayloadBytes(rc, mc);
+        if (payload_bytes > cap || payload_bytes > 0xFFFFu)
+            return false;
+
+        for (u32 i = 0; i < 4; ++i)
+            payload[off++] = kRbacMagic[i];
+        StoreU32LE(payload + off, kRbacSnapshotFormatVersion);
+        off += 4;
+        StoreU32LE(payload + off, rc);
+        off += 4;
+        StoreU32LE(payload + off, kRoleRecordBytes);
+        off += 4;
+        StoreU32LE(payload + off, mc);
+        off += 4;
+        StoreU32LE(payload + off, kMembershipRecordBytes);
+        off += 4;
+        StoreU32LE(payload + off, 0); // reserved
+        off += 4;
+        StoreU32LE(payload + off, 0);
+        off += 4;
+
+        for (u32 i = 0; i < kRbacMaxRoles; ++i)
+        {
+            if (!g_roles[i].in_use)
+                continue;
+            EncodeRole(g_roles[i], payload + off);
+            off += kRoleRecordBytes;
+        }
+        for (u32 i = 0; i < kRbacMaxMemberships; ++i)
+        {
+            if (!g_memberships[i].in_use)
+                continue;
+            EncodeMembership(g_memberships[i], payload + off);
+            off += kMembershipRecordBytes;
+        }
     }
-#if !defined(DUETOS_HOST_TEST)
-    (void)duetos::fs::RamVolUnlink(kRbacPersistedPath);
-#endif
+    KASSERT(off == payload_bytes, "rbac/persist", "payload size drift");
+    *out_len = payload_bytes;
+    return true;
 }
+
+bool ImportPlainPayload(const u8* payload, u32 payload_len)
+{
+    if (payload == nullptr || payload_len < kSubHeaderBytes || payload_len > kRbacMaxPayloadBytes)
+        return false;
+    for (u32 i = 0; i < 4; ++i)
+        if (payload[i] != kRbacMagic[i])
+            return false;
+    const u32 ver = LoadU32LE(payload + 4);
+    if (ver != kRbacSnapshotFormatVersion)
+        return false;
+    const u32 rc = LoadU32LE(payload + 8);
+    const u32 rs = LoadU32LE(payload + 12);
+    const u32 mc = LoadU32LE(payload + 16);
+    const u32 ms = LoadU32LE(payload + 20);
+
+    if (rc > kRbacMaxRoles || mc > kRbacMaxMemberships)
+        return false;
+    if (rs != kRoleRecordBytes || ms != kMembershipRecordBytes)
+        return false;
+    if (ComputePayloadBytes(rc, mc) != payload_len)
+        return false;
+
+    Role scratch_roles[kRbacMaxRoles] = {};
+    AccountMembership scratch_memberships[kRbacMaxMemberships] = {};
+    u32 off = kSubHeaderBytes;
+    for (u32 i = 0; i < rc; ++i)
+    {
+        if (!DecodeRole(payload + off, scratch_roles[i]))
+            return false;
+        off += kRoleRecordBytes;
+    }
+    for (u32 i = 0; i < mc; ++i)
+    {
+        if (!DecodeMembership(payload + off, scratch_memberships[i]))
+            return false;
+        off += kMembershipRecordBytes;
+    }
+    {
+        sync::SpinLockGuard guard(g_rbac_lock);
+        for (u32 i = 0; i < kRbacMaxRoles; ++i)
+            g_roles[i] = scratch_roles[i];
+        for (u32 i = 0; i < kRbacMaxMemberships; ++i)
+            g_memberships[i] = scratch_memberships[i];
+    }
+    return true;
+}
+
+} // namespace
+
+namespace rbac_internal
+{
+
+bool ExportPlainPayload(u8* payload, u32 cap, u32* out_len)
+{
+    return ::duetos::security::ExportPlainPayload(payload, cap, out_len);
+}
+
+bool ImportPlainPayload(const u8* payload, u32 payload_len)
+{
+    return ::duetos::security::ImportPlainPayload(payload, payload_len);
+}
+
+void MarkInitialized()
+{
+    sync::SpinLockGuard guard(g_rbac_lock);
+    g_initialized = true;
+}
+
+} // namespace rbac_internal
 
 void RbacInit()
 {
-    // Load and authenticate any persisted sealed RBAC snapshot first (across
-    // boots via /system/secrets/rbac.duet or an installed persistence backend).
-    // Fail closed to clean built-in defaults if absent, malformed, or tampered.
+    // Load and authenticate any persisted sealed RBAC snapshot first (from the
+    // durable /RBAC.DUE store once attached, or the RAM-only store / custom test
+    // backend before attach). Fail closed to clean built-in defaults if absent,
+    // malformed, or tampered.
     if (RbacLoadPersisted())
     {
         {
@@ -764,135 +799,6 @@ void RbacSelfTest()
 //   };
 // ---------------------------------------------------------------------
 
-namespace
-{
-
-constexpr u8 kRbacMagic[4] = {'D', 'R', 'B', 'C'};
-// v2 (2026-07-29): kCapPowerTune took kCapCount from 11 to 12, which
-// pushed the role record from 55 to 57 bytes and past the old 56-byte
-// envelope. The record widened to 64 (headroom to kCapCount == 15) and
-// the version bumped with it, so a v1 snapshot is REFUSED by
-// RbacImportSnapshot rather than silently mis-parsed with every
-// grace_seconds entry shifted. Re-export after upgrading.
-constexpr u32 kRbacSnapshotFormatVersion = 2;
-constexpr u32 kRoleRecordBytes = 64;
-constexpr u32 kMembershipRecordBytes = 40;
-constexpr u32 kSubHeaderBytes = 32; // magic(4)+ver(4)+rc(4)+rs(4)+mc(4)+ms(4)+resv(8)
-static_assert(24 + 8 + duetos::core::kCapCount * 2 + 1 <= kRoleRecordBytes,
-              "kRoleRecordBytes too small for current Role layout");
-static_assert(32 + 4 + 1 <= kMembershipRecordBytes, "kMembershipRecordBytes too small for current Membership layout");
-static_assert(duetos::core::kAuthNameMax == 32, "RBAC snapshot assumes account name=32");
-
-void StoreU16LE(u8* p, u16 v)
-{
-    p[0] = static_cast<u8>(v);
-    p[1] = static_cast<u8>(v >> 8);
-}
-
-void StoreU32LE(u8* p, u32 v)
-{
-    p[0] = static_cast<u8>(v);
-    p[1] = static_cast<u8>(v >> 8);
-    p[2] = static_cast<u8>(v >> 16);
-    p[3] = static_cast<u8>(v >> 24);
-}
-
-void StoreU64LE(u8* p, u64 v)
-{
-    for (u32 i = 0; i < 8; ++i)
-        p[i] = static_cast<u8>(v >> (8u * i));
-}
-
-u16 LoadU16LE(const u8* p)
-{
-    return static_cast<u16>(p[0]) | (static_cast<u16>(p[1]) << 8);
-}
-
-u32 LoadU32LE(const u8* p)
-{
-    return static_cast<u32>(p[0]) | (static_cast<u32>(p[1]) << 8) | (static_cast<u32>(p[2]) << 16) |
-           (static_cast<u32>(p[3]) << 24);
-}
-
-u64 LoadU64LE(const u8* p)
-{
-    u64 v = 0;
-    for (u32 i = 0; i < 8; ++i)
-        v |= static_cast<u64>(p[i]) << (8u * i);
-    return v;
-}
-
-u32 ActiveRoleCountLocked()
-{
-    u32 n = 0;
-    for (u32 i = 0; i < kRbacMaxRoles; ++i)
-        if (g_roles[i].in_use)
-            ++n;
-    return n;
-}
-
-u32 ActiveMembershipCountLocked()
-{
-    u32 n = 0;
-    for (u32 i = 0; i < kRbacMaxMemberships; ++i)
-        if (g_memberships[i].in_use)
-            ++n;
-    return n;
-}
-
-void EncodeRole(const Role& r, u8 out[kRoleRecordBytes])
-{
-    for (u32 i = 0; i < kRoleRecordBytes; ++i)
-        out[i] = 0;
-    for (u32 i = 0; i < kRbacRoleNameMax; ++i)
-        out[i] = static_cast<u8>(r.name[i]);
-    StoreU64LE(out + kRbacRoleNameMax, r.policy.cap_mask);
-    for (u32 c = 0; c < duetos::core::kCapCount; ++c)
-        StoreU16LE(out + kRbacRoleNameMax + 8 + c * 2, r.policy.grace_seconds[c]);
-    out[kRbacRoleNameMax + 8 + duetos::core::kCapCount * 2] = r.in_use ? 1u : 0u;
-}
-
-bool DecodeRole(const u8 in[kRoleRecordBytes], Role& r)
-{
-    r = Role{};
-    for (u32 i = 0; i < kRbacRoleNameMax; ++i)
-        r.name[i] = static_cast<char>(in[i]);
-    r.name[kRbacRoleNameMax - 1] = '\0';
-    r.policy.cap_mask = LoadU64LE(in + kRbacRoleNameMax);
-    for (u32 c = 0; c < duetos::core::kCapCount; ++c)
-        r.policy.grace_seconds[c] = LoadU16LE(in + kRbacRoleNameMax + 8 + c * 2);
-    r.in_use = in[kRbacRoleNameMax + 8 + duetos::core::kCapCount * 2] != 0;
-    return !r.in_use || r.name[0] != '\0';
-}
-
-void EncodeMembership(const AccountMembership& m, u8 out[kMembershipRecordBytes])
-{
-    for (u32 i = 0; i < kMembershipRecordBytes; ++i)
-        out[i] = 0;
-    for (u32 i = 0; i < duetos::core::kAuthNameMax; ++i)
-        out[i] = static_cast<u8>(m.username[i]);
-    StoreU32LE(out + duetos::core::kAuthNameMax, m.role_mask);
-    out[duetos::core::kAuthNameMax + 4] = m.in_use ? 1u : 0u;
-}
-
-bool DecodeMembership(const u8 in[kMembershipRecordBytes], AccountMembership& m)
-{
-    m = AccountMembership{};
-    for (u32 i = 0; i < duetos::core::kAuthNameMax; ++i)
-        m.username[i] = static_cast<char>(in[i]);
-    m.username[duetos::core::kAuthNameMax - 1] = '\0';
-    m.role_mask = LoadU32LE(in + duetos::core::kAuthNameMax);
-    m.in_use = in[duetos::core::kAuthNameMax + 4] != 0;
-    return !m.in_use || m.username[0] != '\0';
-}
-
-u32 ComputePayloadBytes(u32 role_count, u32 membership_count)
-{
-    return kSubHeaderBytes + role_count * kRoleRecordBytes + membership_count * kMembershipRecordBytes;
-}
-
-} // namespace
-
 u32 RbacSnapshotEncodedSize()
 {
     u32 rc = 0;
@@ -913,57 +819,10 @@ bool RbacExportSnapshot(const char* password, const RbacSnapshotParams& params, 
     if (password == nullptr || out == nullptr)
         return false;
 
-    // Snapshot and serialize the live tables into the local plaintext payload
-    // under g_rbac_lock, then release the lock BEFORE Argon2id/AEAD sealing.
-    u8 payload[kSubHeaderBytes + kRbacMaxRoles * kRoleRecordBytes + kRbacMaxMemberships * kMembershipRecordBytes];
-    u32 rc = 0;
-    u32 mc = 0;
+    u8 payload[kRbacMaxPayloadBytes];
     u32 payload_bytes = 0;
-    u32 off = 0;
-    {
-        sync::SpinLockGuard guard(g_rbac_lock);
-        rc = ActiveRoleCountLocked();
-        mc = ActiveMembershipCountLocked();
-        if (rc == 0 && mc == 0)
-            return false;
-
-        payload_bytes = ComputePayloadBytes(rc, mc);
-        if (payload_bytes > 0xFFFFu)
-            return false; // persistence envelope record_size cap
-
-        for (u32 i = 0; i < 4; ++i)
-            payload[off++] = kRbacMagic[i];
-        StoreU32LE(payload + off, kRbacSnapshotFormatVersion);
-        off += 4;
-        StoreU32LE(payload + off, rc);
-        off += 4;
-        StoreU32LE(payload + off, kRoleRecordBytes);
-        off += 4;
-        StoreU32LE(payload + off, mc);
-        off += 4;
-        StoreU32LE(payload + off, kMembershipRecordBytes);
-        off += 4;
-        StoreU32LE(payload + off, 0); // reserved
-        off += 4;
-        StoreU32LE(payload + off, 0);
-        off += 4;
-
-        for (u32 i = 0; i < kRbacMaxRoles; ++i)
-        {
-            if (!g_roles[i].in_use)
-                continue;
-            EncodeRole(g_roles[i], payload + off);
-            off += kRoleRecordBytes;
-        }
-        for (u32 i = 0; i < kRbacMaxMemberships; ++i)
-        {
-            if (!g_memberships[i].in_use)
-                continue;
-            EncodeMembership(g_memberships[i], payload + off);
-            off += kMembershipRecordBytes;
-        }
-    }
-    KASSERT(off == payload_bytes, "rbac/persist", "payload size drift");
+    if (!ExportPlainPayload(payload, sizeof(payload), &payload_bytes))
+        return false;
 
     PersistenceParams pp{};
     pp.memory_kib = params.memory_kib;
@@ -972,7 +831,9 @@ bool RbacExportSnapshot(const char* password, const RbacSnapshotParams& params, 
     u32 pw_len = 0;
     while (password[pw_len] != '\0')
         ++pw_len;
-    return PersistenceEncode(payload, 1, payload_bytes, password, pw_len, pp, out, out_capacity, out_len);
+    const bool ok = PersistenceEncode(payload, 1, payload_bytes, password, pw_len, pp, out, out_capacity, out_len);
+    crypto::VolatileZero(payload, sizeof(payload));
+    return ok;
 }
 
 bool RbacImportSnapshot(const char* password, const u8* in, u32 in_len)
@@ -985,61 +846,14 @@ bool RbacImportSnapshot(const char* password, const u8* in, u32 in_len)
     if (pw_len == 0)
         return false;
 
-    u8 payload[kSubHeaderBytes + kRbacMaxRoles * kRoleRecordBytes + kRbacMaxMemberships * kMembershipRecordBytes];
+    u8 payload[kRbacMaxPayloadBytes];
     u32 record_count = 0;
     u32 record_size = 0;
-    if (!PersistenceDecode(in, in_len, password, pw_len, payload, sizeof(payload), &record_count, &record_size))
-        return false;
-    if (record_count != 1)
-        return false;
-    if (record_size < kSubHeaderBytes || record_size > sizeof(payload))
-        return false;
-
-    // Parse sub-header.
-    for (u32 i = 0; i < 4; ++i)
-        if (payload[i] != kRbacMagic[i])
-            return false;
-    const u32 ver = LoadU32LE(payload + 4);
-    if (ver != kRbacSnapshotFormatVersion)
-        return false;
-    const u32 rc = LoadU32LE(payload + 8);
-    const u32 rs = LoadU32LE(payload + 12);
-    const u32 mc = LoadU32LE(payload + 16);
-    const u32 ms = LoadU32LE(payload + 20);
-
-    if (rc > kRbacMaxRoles || mc > kRbacMaxMemberships)
-        return false;
-    if (rs != kRoleRecordBytes || ms != kMembershipRecordBytes)
-        return false;
-    if (ComputePayloadBytes(rc, mc) != record_size)
-        return false;
-
-    // Decode into scratch tables; commit only after the entire
-    // payload parses cleanly.
-    Role scratch_roles[kRbacMaxRoles] = {};
-    AccountMembership scratch_memberships[kRbacMaxMemberships] = {};
-    u32 off = kSubHeaderBytes;
-    for (u32 i = 0; i < rc; ++i)
-    {
-        if (!DecodeRole(payload + off, scratch_roles[i]))
-            return false;
-        off += kRoleRecordBytes;
-    }
-    for (u32 i = 0; i < mc; ++i)
-    {
-        if (!DecodeMembership(payload + off, scratch_memberships[i]))
-            return false;
-        off += kMembershipRecordBytes;
-    }
-    // Commit atomically under g_rbac_lock after decryption and validation succeed.
-    {
-        sync::SpinLockGuard guard(g_rbac_lock);
-        for (u32 i = 0; i < kRbacMaxRoles; ++i)
-            g_roles[i] = scratch_roles[i];
-        for (u32 i = 0; i < kRbacMaxMemberships; ++i)
-            g_memberships[i] = scratch_memberships[i];
-    }
-    return true;
+    const bool ok =
+        PersistenceDecode(in, in_len, password, pw_len, payload, sizeof(payload), &record_count, &record_size) &&
+        record_count == 1 && ImportPlainPayload(payload, record_size);
+    crypto::VolatileZero(payload, sizeof(payload));
+    return ok;
 }
 
 void RbacSnapshotSelfTest()

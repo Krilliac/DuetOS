@@ -189,32 +189,31 @@ SECTIONS
     /* Installer kernel-ELF embed blob (DUETOS_INSTALLER_KERNEL_EMBED).
      *
      * gen-kernel-blob.sh emits the embedded stage-1 ELF into the
-     * .kernel_elf_blob input section. Pin it at physical 32 MiB —
-     * well clear of the 0..16 MiB legacy-ISA DMA zone — so the
-     * ~10 MiB blob does NOT push _kernel_end_phys past 16 MiB and
-     * starve `mm/zone`'s Dma allocator. The real kernel image
-     * (_kernel_start_phys.._kernel_end_phys) stays low and small;
-     * frame_allocator.cpp reserves [_kernel_blob_start_phys,
-     * _kernel_blob_end_phys) separately.
+     * .kernel_elf_blob input section.
      *
-     * The VMA floors at KERNEL_VIRTUAL_BASE + 32 MiB so the runtime
-     * pointer (kBinKernelElfBytes) resolves through boot.S's
-     * higher-half 1 GiB map (VMA = KVB + phys for the first 1 GiB).
-     * It is a FLOOR, not a hard pin: instrumented builds (KASAN
-     * shadow + UBSAN tables) inflate .bss past 32 MiB, so a hard
-     * `AT(32M)` would overlap the tail of .bss and ld aborts with
-     * "section .bss load address range overlaps". Take the max of
-     * 32 MiB and the current (post-.bss) location instead — the
-     * non-instrumented kernel still lands the blob at exactly
-     * 32 MiB (.bss ends well below it), and instrumented kernels
-     * float it just above .bss. Either way LMA == VMA - KVB stays
-     * well inside the first 1 GiB higher-half map, and
-     * _kernel_end_phys (computed above, before this section) is
-     * unaffected so the DMA-zone reservation logic is unchanged.
-     * When the embed is OFF the input is zero bytes: ld drops the
-     * empty output section, emits no extra PT_LOAD, and
-     * _kernel_blob_start_phys == _kernel_blob_end_phys so the
-     * reservation is a no-op. */
+     * The linked kernel image extends past 16 MiB on every supported preset,
+     * covering the entire 0..16 MiB legacy-ISA DMA window (see
+     * wiki/kernel/Memory-Management.md for dated measurements). Because
+     * _kernel_end_phys is past 16 MiB, `mm/zone`'s Zone::Dma (<16 MiB) has
+     * 0 free frames on standard builds (no driver requests Zone::Dma).
+     *
+     * What the 32 MiB floor actually protects today:
+     *   1. It is a FLOOR, not a hard AT(32M) pin. On current builds
+     *      (_kernel_end_phys > 32 MiB), the ternary picks `.` and floats
+     *      .kernel_elf_blob cleanly above .bss so ld never hits a
+     *      "section .bss load address range overlaps" error, while keeping
+     *      LMA == VMA - KERNEL_VIRTUAL_BASE inside boot.S's 1 GiB higher-half
+     *      direct map (kBinKernelElfBytes resolves through that direct map).
+     *   2. _kernel_end_phys is computed BEFORE this section, so
+     *      [_kernel_blob_start_phys, _kernel_blob_end_phys) stays disjoint
+     *      from the main kernel image range [_kernel_start_phys,
+     *      _kernel_end_phys) and is reserved separately by frame_allocator.cpp.
+     *   3. If a stripped/minimal kernel build ever shrinks _kernel_end_phys
+     *      below 32 MiB, the floor still keeps the embedded blob above 32 MiB
+     *      and out of low physical memory.
+     * When the embed is OFF the input is zero bytes: ld drops the empty output
+     * section, emits no extra PT_LOAD, and _kernel_blob_start_phys ==
+     * _kernel_blob_end_phys so the reservation is a no-op. */
     . = ALIGN(4K);
     . = (. < KERNEL_VIRTUAL_BASE + 32M) ? (KERNEL_VIRTUAL_BASE + 32M) : .;
     .kernel_elf_blob . : AT(. - KERNEL_VIRTUAL_BASE) ALIGN(4K)

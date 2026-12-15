@@ -33,8 +33,9 @@ HTTP(S) fetch  ->  ParseHtml      ->  ComputeStyles   ->  run <script>s
                      list)       inline boxes -> DisplayList)
 ```
 
-The fetch/transport half (DNS, TCP, TLS, HTTP redirects, cookies, the
-test trust store) lives in the browser app; the engine proper is
+The fetch/transport half (DNS, TCP, TLS, HTTP redirects, keep-alive
+connection pool + RFC 9111 response cache via `HttpCachedPooledRequest`,
+cookies, the test trust store) lives in the browser app; the engine proper is
 fetch-agnostic — `LayoutDocument` consumes a styled DOM and emits a
 device-pixel `DisplayList` that the painter rasterises into an off-screen
 RGBA canvas, then blits to the window.
@@ -349,6 +350,21 @@ live path.
   sample (8-bit and sub-byte depths use the sample's low byte). No
   gamma/ICC colour management; ancillary chunks other than tRNS are walked
   past, not interpreted.
+- **HTTP keep-alive pool & response cache (W4-3 / US13):**
+  `apps/browser.cpp::FetchUrl` routes non-injected fetches through
+  `net::http::HttpCachedPooledRequest` backed by BSS-allocated
+  `HttpConnectionPool` and `HttpResponseCache` tables (`PoolLock` held only
+  for table ops, never across network I/O or `BrowserHttpClose`).
+  `TlsState` is owned by the pooled connection and freed in
+  `BrowserHttpClose`. Caching applies only to `GET` responses without
+  `Set-Cookie`, without a request `Authorization` or `Cookie` header, without
+  `Cache-Control: no-store` or `private`, and only when all response headers
+  fit without dropping or truncation; cache keys and pooled connections carry
+  the auth-session generation and `ScrubDesktopState` calls
+  `BrowserPurgeHttpState` alongside `CookieJarClear()` on login, logout, and
+  `su`. Privileged (pinned) origins
+  always bypass the response cache and reuse a pooled TLS connection only
+  when its recorded leaf SPKI matches one of the origin's pins.
 - **TLS trust:** HTTPS verifies the server's full chain against x509's
   embedded **real** roots (incl. ISRG Root X1) — see
   `apps/browser.cpp::BrowserCertVerify`. Any certificate acting as an

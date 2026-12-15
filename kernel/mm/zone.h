@@ -39,9 +39,12 @@
 namespace duetos::mm
 {
 
+inline constexpr PhysAddr kZoneDmaCeiling = 16ULL * 1024 * 1024;
+inline constexpr PhysAddr kZoneDma32Ceiling = 4ULL * 1024 * 1024 * 1024;
+
 enum class Zone : u32
 {
-    Dma = 0,    ///< Physical addresses < 16 MiB (legacy ISA DMA).
+    Dma = 0,    ///< Physical addresses < 16 MiB (legacy ISA DMA; normally empty on standard x86_64 builds).
     Dma32 = 1,  ///< Physical addresses < 4 GiB (most PCIe DMA).
     Normal = 2, ///< Everything else; default for kernel data.
     Mmio = 3,   ///< Reserved — currently never satisfied with RAM.
@@ -73,11 +76,11 @@ struct ZoneStats
 /// Read per-zone stats. Diagnostic; racy under SMP.
 ZoneStats ZoneStatsRead(Zone zone);
 
-/// Boot-time self-test. For each zone:
-///   - Allocate a frame, assert non-null (except kZoneMmio).
-///   - Free it.
-///   - Verify allocs/frees counters advanced.
-/// Panics on mismatch.
+/// Boot-time self-test. Logs the Zone::Dma (<16 MiB) free-frame count once at
+/// DEBUG. When Zone::Dma has 0 free frames (standard layout where the kernel
+/// image covers 0..16 MiB), reports an explicit SKIP for Zone::Dma and still
+/// enforces allocate/free/stats/ceiling checks on Zone::Dma32, Zone::Normal,
+/// and Zone::Mmio. Panics on any required-zone failure or ceiling violation.
 void ZoneSelfTest();
 
 } // namespace duetos::mm

@@ -747,10 +747,11 @@ void FrameAllocatorInit(uptr multiboot_info_phys, const FrameAllocatorBootLayout
     g_linked_override_end_phys = linked_kernel_end;
     ReserveRange(reinterpret_cast<u64>(_kernel_start_phys), linked_kernel_end);
 
-    // Installer kernel-ELF embed blob. Lives at a high physical region
-    // (32 MiB+) so it stays clear of the DMA zone; reserve its actual
-    // extent so the allocator never hands those frames out. Zero-length
-    // when DUETOS_INSTALLER_KERNEL_EMBED is OFF → no-op.
+    // Installer kernel-ELF embed blob. linker.ld floats .kernel_elf_blob at
+    // max(32 MiB, post-.bss) inside the 1 GiB direct map so it stays disjoint
+    // from [_kernel_start_phys, _kernel_end_phys); reserve its actual extent
+    // so the allocator never hands those frames out. Zero-length when
+    // DUETOS_INSTALLER_KERNEL_EMBED is OFF → no-op.
     ReserveRange(reinterpret_cast<u64>(_kernel_blob_start_phys), reinterpret_cast<u64>(_kernel_blob_end_phys));
 
     // Direct UEFI handoff physical ranges: slid kernel image, slid embedded
@@ -1761,6 +1762,36 @@ u64 TotalFrames()
 u64 FreeFramesCount()
 {
     return g_free_count;
+}
+
+// Counts free bitmap bits strictly below `max_phys` against `g_bitmap_frames`;
+// intentionally does not clamp to `g_alloc_ceiling_frames`.
+u64 FreeFramesInRange(PhysAddr max_phys)
+{
+    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
+    if (max_phys == 0)
+        return g_free_count;
+    u64 hi = max_phys >> kPageSizeLog2;
+    if (hi > g_bitmap_frames)
+        hi = g_bitmap_frames;
+    if (g_bitmap == nullptr || hi == 0)
+        return 0;
+
+    u64 free_cnt = 0;
+    const u64 full_bytes = hi >> 3;
+    for (u64 b = 0; b < full_bytes; ++b)
+    {
+        const unsigned int free_bits = static_cast<unsigned int>(static_cast<u8>(~g_bitmap[b]));
+        free_cnt += static_cast<u64>(__builtin_popcount(free_bits));
+    }
+    const u32 tail_bit = static_cast<u32>(hi & 7u);
+    if (tail_bit != 0)
+    {
+        const u8 tail_mask = static_cast<u8>((1u << tail_bit) - 1u);
+        const unsigned int free_bits = static_cast<unsigned int>(static_cast<u8>((~g_bitmap[full_bytes]) & tail_mask));
+        free_cnt += static_cast<u64>(__builtin_popcount(free_bits));
+    }
+    return free_cnt;
 }
 
 u64 PeakUsedFrames()

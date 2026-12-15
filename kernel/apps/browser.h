@@ -321,4 +321,10 @@ void BrowserSetTlsRevocationStatus(TlsRevocationStatus status);
 /// until the TLS layer reports one).
 TlsRevocationStatus BrowserTlsRevocation();
 
+/// Purge the browser's HTTP keep-alive connection pool and response cache on
+/// auth-session transition (su / login / logout), binding subsequent cache
+/// entries to `session_generation`. Safe to call from any task context;
+/// never holds pool/cache locks while closing transports.
+void BrowserPurgeHttpState(duetos::u64 session_generation);
+
 } // namespace duetos::apps::browser

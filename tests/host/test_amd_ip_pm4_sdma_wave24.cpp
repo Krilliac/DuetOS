@@ -149,17 +149,6 @@ namespace duetos::core
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
 void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
 
-TraceScope::TraceScope(const char* subsystem, const char* name)
-    : m_subsystem(subsystem), m_name(name), m_enter_us(0u), m_slot(-1)
-{
-    (void)m_subsystem;
-    (void)m_name;
-    (void)m_enter_us;
-    (void)m_slot;
-}
-
-TraceScope::~TraceScope() {}
-
 Result<FwBlob> FwLoad(const FwLoadRequest&)
 {
     return Err{ErrorCode::NotFound};

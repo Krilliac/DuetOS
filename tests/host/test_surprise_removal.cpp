@@ -155,8 +155,6 @@ void LogAWith2Values(LogLevel level, LogArea, const char*, const char*, const ch
     if (level == LogLevel::Warn)
         ++g_counters.warn_logs;
 }
-TraceScope::TraceScope(const char*, const char*) : m_subsystem(nullptr), m_name(nullptr), m_enter_us(0), m_slot(-1) {}
-TraceScope::~TraceScope() {}
 } // namespace duetos::core
 
 int main()

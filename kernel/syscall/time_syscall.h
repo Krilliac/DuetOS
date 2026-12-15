@@ -42,7 +42,7 @@ inline constexpr u64 kFileTimeInvalid = ~u64{0};
 // Pure-math helper exposed for reuse (tests, the taskbar's date
 // widget, etc.). Converts a proleptic-Gregorian date + UTC time of day
 // to a Windows FILETIME (100-ns ticks since 1601-01-01 00:00:00 UTC),
-// or kFileTimeInvalid for a year outside 1601-9999, a day past its
+// or kFileTimeInvalid for a year outside 1601-30827, a day past its
 // month's length (Feb 29 only in a leap year), or a time field out of
 // range.
 u64 RtcToFileTime(const arch::RtcTime& t);

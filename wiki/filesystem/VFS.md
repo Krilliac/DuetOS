@@ -42,6 +42,12 @@ cannot name `/etc/version` even if the global VFS contains it. The
 boot-time VFS self-test asserts this (`"JAIL BROKEN"` in the panic if
 it regresses).
 
+Non-ramfs per-process namespace roots and global root pivoting are live
+(`ProcessSetVfsRoot`, `VfsResolveFromNode`, `VfsResolveForProcess`,
+`VfsMapPathFromNode`, `VfsMapPathForProcess`, `VfsPivotGlobalRoot`) with strict
+jail and symlink containment across `mount`, `vfs`, `file_route`, `dir_snapshot`,
+`syscall`, `linux`, and `spawn` (pinned by `tests/host/test_vfs_stage6_wave14.cpp`).
+
 Ramfs component lookups go through a 128-slot direct-mapped **dentry
 cache** keyed on `(parent, name)`. Both resolved *and* not-found
 results are memoized — negative caching kills the repeated-absent-name
@@ -81,9 +87,9 @@ WRITE / STAT` stay generic. It:
 | tmpfs | `kernel/fs/tmpfs.{h,cpp}` | Writable flat `/tmp` (16 slots × 512 B) |
 | FAT32 | `kernel/fs/fat32.{h,cpp}` + `fat32_*.cpp` | Read + write (in-place / append / create / delete / rename); LFN-validated |
 | exFAT | `kernel/fs/exfat.{h,cpp}` + `exfat_rust/` | Read + bounded root-dir write (in-place / append / create / truncate); first-cluster enumeration. VFS-mounted read-only at `/disk/exfat<N>`, root dir only |
-| ext4 | `kernel/fs/ext4.{h,cpp}` + `ext4_rust/` | Read-only; dir + file extents walked every depth (file reads capped at depth 16); multi-component path resolve |
-| NTFS | `kernel/fs/ntfs.{h,cpp}` + `ntfs_rust/` | Read-only; USA fixup + $I30 enum + resident/single-run $DATA reads; multi-component path resolve (resident $INDEX_ROOT only) |
-| DuetFS | `kernel/fs/duetfs.{h,cpp}` + `duetfs/` | Native Rust FS; v8, per-block CRCs, symlinks, hard links, journal/crypto/snapshots (dormant on live path) |
+| ext4 | `kernel/fs/ext4.{h,cpp}` + `ext4_rust/` | Read + ownership-gated scoped write on DuetOS-owned journal-free volumes (foreign/journaled/64-bit strictly read-only); HTree + multi-depth extents |
+| NTFS | `kernel/fs/ntfs.{h,cpp}` + `ntfs_rust/` | Read + ownership-gated scoped write on DuetOS-owned volumes (`kDuetOsVolumeSerial`, foreign strictly read-only); `$I30` B-tree, multi-run/sparse `$DATA`, `$LogFile` commit journal |
+| DuetFS | `kernel/fs/duetfs.{h,cpp}` + `duetfs/` | Native Rust FS; v9, multi-block CRCs (128 MiB), journaled CoW, `DEXT`/`DDIR`, AES-XTS + Argon2id, LZ4, snapshots, `root=duetfs` boot pivot |
 | GPT | `kernel/fs/gpt.{h,cpp}` | Partition discovery |
 
 ## Directory Snapshots
@@ -173,8 +179,12 @@ already run. See [Capabilities](../security/Capabilities.md).
   EOF zero-extends to the offset first (allocated zeros, not a sparse
   hole), while positional writes (`SYS_FILE_WRITE_AT`) starting past live
   EOF are refused. See [FAT32](FAT32.md).
-- **ext4 and NTFS are read-only.** Write paths for either are
-  separate multi-slice efforts.
+- **Foreign ext4 and NTFS partitions are strictly read-only.** Scoped
+  write support applies only to DuetOS-owned volumes (`kDuetOsVolumeSerial`
+  for NTFS; DuetOS-owned journal-free 32-bit volumes for ext4); foreign
+  partitions refuse writes with `ErrorCode::PermissionDenied`. Automatic
+  VFS-level symlink/reparse-point traversal and NTFS compressed/encrypted
+  `$DATA` streams remain out of scope.
 - **DuetFS symlinks/hard links live; on FAT32 / ext4 / NTFS they
   are not surfaced.** DuetFS resolves symlinks with cycle detection
   capped at 8 hops.

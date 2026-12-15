@@ -124,7 +124,7 @@ must use an explicit trusted elevation surface first.
 | `DuetSecretsFile` envelope              | REAL — `security/persistence.{h,cpp}`, round-trip + tamper KATs |
 | Auth snapshot (export / import)         | REAL — `security/auth.{h,cpp}::Auth{Export,Import}Snapshot`     |
 | RBAC snapshot (export / import)         | REAL — `security/rbac.{h,cpp}::Rbac{Export,Import}Snapshot`     |
-| RBAC persistence (`/system/secrets/rbac.duet`) | REAL — sealed via `RbacSavePersisted` / `RbacLoadPersisted` (`RbacSetPersistenceBackend`, Ramfs/RamVol + fallback sealed store) |
+| RBAC persistence (`RBAC.DUE` / RAM-only) | REAL — `/RBAC.DUE` next to `/AUTH.DUE` on the install-recorded system FAT32 volume under `K_rbac = HKDF(IRK, "duetos/seal/v1/rbac")` with TPM NV rollback counter `kNvIndexRbacRollbackCounter` (`0x018D0E03`); RAM-only under a per-boot CSPRNG random key when no system volume is attached |
 
 ## Per-cap admin gating (v0.3)
 
@@ -343,17 +343,28 @@ struct PasswordHashRecordV2 {
 
 ## Known Limits / GAPs
 
-- **RBAC persistence backend & SMP locking:** `RbacInit` loads and verifies a sealed
-  `DuetSecretsFile` snapshot at `/system/secrets/rbac.duet` (failing closed to
-  seeded built-in roles + sealing an initial snapshot if absent/tampered/corrupt),
-  and role/membership mutations auto-persist. As of Wave 11, all role/membership
-  table operations are serialized under `g_rbac_lock` with zero heap/crypto/VFS/log
-  calls inside the spinlock, verified by real-TU tamper + reboot tests in
-  `tests/host/test_security_pentest_hardening.cpp`. Persistent across-reboot disk
-  backing above RamVol/Ramfs mounts onto `/system/secrets/` once root-pivot mounts
-  a writable DuetFS system volume.
-- **Hardware key sealing:** TPM NV/seal wrapping for the snapshot key awaits
-  the hardware TPM CRB/PCR sealing slice.
+- **RBAC persistence backend & SMP locking:** on an installed system volume,
+  `SealBootAttach` attaches `/RBAC.DUE` next to `/AUTH.DUE`
+  (`RbacAttachSealedStore` in `kernel/security/rbac_persist.cpp`), sealed
+  (ChaCha20-Poly1305, magic `DUETRBAC`, system-reserved in
+  `fs/system_reserved.h`) under
+  `K_rbac = HKDF-SHA256(install_id, IRK, "duetos/seal/v1/rbac")` from
+  `SEALKEY.DAT` (TPM PolicyPCR seal, or Argon2id boot passphrase on TPM-less
+  machines), with its own TPM NV rollback counter
+  `kNvIndexRbacRollbackCounter` (`0x018D0E03`) whose base is persisted in
+  authenticated `SEALKEY.DAT` metadata (`kFlagRbacCounterBound`). If unsealing
+  or rollback verification fails, RBAC stays strictly RAM-only
+  (`RbacSealedStoreUnavailable` / `RbacPersistenceBlocked`), keeping `/RBAC.DUE`
+  untouched and never falling back to a constant key. Machines without an
+  installed system volume keep a RAM-only store under a per-boot CSPRNG random
+  key (wiped once a durable store attaches or is marked unavailable). Because
+  the old constant-key store only ever lived on RamVol
+  (`/system/secrets/rbac.duet`), there was never a durable constant-key store
+  to migrate: on `NoStore`, `RbacAttachSealedStore` seals the live table only,
+  and `/RBAC.DUET` remains system-reserved and is never read. All table
+  operations are serialized under `g_rbac_lock` (and persistence I/O under
+  `g_rbac_persist_mutex` outside `g_rbac_lock`). See [Sealing](Sealing.md) and
+  `tests/host/test_rbac_sealed_w4.cpp`.
 
 ## Related pages
 

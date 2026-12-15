@@ -710,6 +710,9 @@ void LockdepRegisterCanonicalClasses()
     LockdepRegisterClass(kLockClassPaging, "paging", LockKind::Spin);
     LockdepRegisterClass(kLockClassIoUring, "io-uring", LockKind::Spin);
     LockdepRegisterClass(kLockClassShellHistory, "shell-history", LockKind::Spin);
+    LockdepRegisterClass(kLockClassNetHttpPool, "net-http-pool", LockKind::Spin);
+    LockdepRegisterClass(kLockClassNetHttpCache, "net-http-cache", LockKind::Spin);
+    LockdepRegisterClass(kLockClassBrowserHttpGen, "browser-http-gen", LockKind::Spin);
     // sched::Mutex-backed classes — may yield, may be held across
     // context switches; tagged as Sleep so the cross-kind rule
     // permits acquiring a Spin lock while one is held but not the

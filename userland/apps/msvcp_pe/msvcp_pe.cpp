@@ -29,7 +29,11 @@
  *   x-unwind-dtor    a stack object's destructor runs while an _X* throw
  *                    unwinds through its frame
  *   x-regex-error    _Xregex_error caught as std::regex_error / runtime_error
- *   throw-errors     _Throw_Cpp_error / _Throw_C_error code -> message table
+ *   throw-errors     _Throw_Cpp_error / _Throw_C_error caught as std::system_error
+ *                    with generic_category(), errc value, and composed what()
+ *   system-error-cats generic_category / system_category / _Syserror_map /
+ *                    _Winerror_map / _Winerror_message / equivalent
+ *   istream-numbers  basic_istream hex / oct / auto-base / exponent parsing
  *   eptr-roundtrip   current_exception + rethrow_exception (twice) +
  *                    copy / compare / destroy
  *   eptr-extra       assign / swap / __ExceptionPtrCopyException
@@ -209,6 +213,82 @@ class bad_function_call : public exception
 class regex_error : public runtime_error
 {
 };
+
+class error_code;
+class error_condition;
+
+/* Release x64 MSVC std::string ABI (32 bytes, SSO capacity 15). */
+struct MsvcStrView
+{
+    union
+    {
+        char buf[16];
+        char* ptr;
+    } bx;
+    unsigned long long size;
+    unsigned long long res;
+
+    const char* c_str() const { return res > 15ULL ? bx.ptr : bx.buf; }
+};
+
+class error_category
+{
+  public:
+    virtual ~error_category() noexcept = default;
+    virtual const char* name() const noexcept = 0;
+    virtual MsvcStrView message(int) const = 0;
+    virtual error_condition default_error_condition(int) const noexcept;
+    virtual bool equivalent(int, const error_condition&) const noexcept;
+    virtual bool equivalent(const error_code&, int) const noexcept;
+
+    bool operator==(const error_category& r) const noexcept { return m_addr == r.m_addr; }
+    bool operator!=(const error_category& r) const noexcept { return m_addr != r.m_addr; }
+
+  protected:
+    unsigned long long m_addr;
+};
+
+class error_code
+{
+  public:
+    error_code(int v, const error_category& c) noexcept : m_val(v), m_cat(&c) {}
+    int value() const noexcept { return m_val; }
+    const error_category& category() const noexcept { return *m_cat; }
+
+  private:
+    int m_val;
+    const error_category* m_cat;
+};
+
+class error_condition
+{
+  public:
+    error_condition(int v, const error_category& c) noexcept : m_val(v), m_cat(&c) {}
+    int value() const noexcept { return m_val; }
+    const error_category& category() const noexcept { return *m_cat; }
+
+  private:
+    int m_val;
+    const error_category* m_cat;
+};
+
+class _System_error : public runtime_error
+{
+  protected:
+    error_code m_code;
+};
+
+class system_error : public _System_error
+{
+  public:
+    const error_code& code() const noexcept { return m_code; }
+};
+
+__declspec(dllimport) const error_category& generic_category() noexcept;
+__declspec(dllimport) const error_category& system_category() noexcept;
+__declspec(dllimport) const char* _Syserror_map(int);
+__declspec(dllimport) int _Winerror_map(int);
+__declspec(dllimport) unsigned long _Winerror_message(unsigned long, char*, unsigned long);
 namespace regex_constants
 {
 enum error_type
@@ -263,6 +343,58 @@ namespace std
 {
 template <class C> struct char_traits
 {
+};
+
+template <class C, class T = char_traits<C>> class basic_streambuf
+{
+  protected:
+    __declspec(dllimport) basic_streambuf();
+    __declspec(dllimport) void setg(C*, C*, C*);
+
+  private:
+    void* m_vtbl;
+    unsigned char m_storage[96]; /* 8 + 96 = 104 bytes (MsvcStreambufA) */
+};
+
+class ios_base
+{
+  public:
+    static constexpr int skipws = 0x0001;
+    static constexpr int dec = 0x0200;
+    static constexpr int oct = 0x0400;
+    static constexpr int hex = 0x0800;
+    static constexpr int basefield = dec | oct | hex;
+
+    __declspec(dllimport) int flags() const;
+    __declspec(dllimport) int setf(int, int);
+    __declspec(dllimport) void unsetf(int);
+    __declspec(dllimport) bool fail() const;
+
+  protected:
+    void* m_vptr;
+    unsigned char m_storage[64]; /* 72 bytes total */
+};
+
+template <class C, class T = char_traits<C>> class basic_ios : public ios_base
+{
+  protected:
+    __declspec(dllimport) basic_ios();
+
+  private:
+    unsigned char m_ios_storage[24]; /* 72 + 24 = 96 bytes (MsvcBasicIos) */
+};
+
+template <class C, class T = char_traits<C>> class basic_istream : virtual public basic_ios<C, T>
+{
+  public:
+    __declspec(dllimport) explicit basic_istream(basic_streambuf<C, T>*, bool = false);
+    __declspec(dllimport) basic_istream& operator>>(int&);
+    __declspec(dllimport) basic_istream& operator>>(unsigned int&);
+    __declspec(dllimport) basic_istream& operator>>(double&);
+    __declspec(dllimport) basic_istream& operator>>(ios_base& (*)(ios_base&));
+
+  private:
+    long long m_chcount;
 };
 
 template <class C, class T = char_traits<C>> class basic_ostream
@@ -778,18 +910,30 @@ static int test_x_regex_error()
     return ok && base;
 }
 
-/* Run `thrower`, return the what() of the std::runtime_error it raised (or 0). */
-static const char* what_of(void (*thrower)(int), int code)
+/* Run `thrower`, check that it throws std::system_error with `want_errc`,
+ * generic_category(), and `want_what`, and also matches runtime_error / exception. */
+static bool system_error_matches(void (*thrower)(int), int code, int want_errc, const char* want_what)
 {
+    int caught_se = 0;
+    try
+    {
+        thrower(code);
+    }
+    catch (const std::system_error& e)
+    {
+        caught_se = (e.code().value() == want_errc) && (e.code().category() == std::generic_category()) &&
+                    str_eq(e.code().category().name(), "generic") && str_eq(e.what(), want_what);
+    }
+    int caught_base = 0;
     try
     {
         thrower(code);
     }
     catch (const std::runtime_error& e)
     {
-        return e.what();
+        caught_base = str_eq(e.what(), want_what);
     }
-    return 0;
+    return caught_se && caught_base;
 }
 
 static void call_cpp_error(int code)
@@ -802,26 +946,118 @@ static void call_c_error(int code)
     std::_Throw_C_error(code);
 }
 
-static bool what_is(void (*thrower)(int), int code, const char* want)
-{
-    const char* w = what_of(thrower, code);
-    return w && str_eq(w, want);
-}
-
 static int test_throw_errors()
 {
-    /* _Throw_Cpp_error takes MSVC's own codes (xthreads.h / thread0.cpp msgs[]). The checks pin the bare
-     * message text; real MSVC what() may compose "<msg>: <category message>" (declared system_error GAP). */
-    int ok = what_is(call_cpp_error, 0, "device or resource busy");
-    ok &= what_is(call_cpp_error, 1, "invalid argument");
-    ok &= what_is(call_cpp_error, 3, "not enough memory");
-    ok &= what_is(call_cpp_error, 5, "resource deadlock would occur");
-    ok &= what_is(call_cpp_error, 6, "resource unavailable try again");
-    /* _Throw_C_error takes _Thrd_* results: nomem/timedout -> try again, busy -> busy, error -> invalid argument. */
-    ok &= what_is(call_c_error, 1, "resource unavailable try again");
-    ok &= what_is(call_c_error, 2, "resource unavailable try again");
-    ok &= what_is(call_c_error, 3, "device or resource busy");
-    ok &= what_is(call_c_error, 4, "invalid argument");
+    /* _Throw_Cpp_error takes MSVC's own codes (xthreads.h / thread0.cpp) and throws
+     * std::system_error(codes[code], generic_category(), msgs[code]). */
+    int ok = system_error_matches(call_cpp_error, 0, 16, "device or resource busy: device or resource busy");
+    ok &= system_error_matches(call_cpp_error, 1, 22, "invalid argument: invalid argument");
+    ok &= system_error_matches(call_cpp_error, 3, 12, "not enough memory: not enough memory");
+    ok &= system_error_matches(call_cpp_error, 5, 36, "resource deadlock would occur: resource deadlock would occur");
+    ok &= system_error_matches(call_cpp_error, 6, 11, "resource unavailable try again: resource unavailable try again");
+    /* _Throw_C_error maps _Thrd_* results into the same std::system_error hierarchy. */
+    ok &= system_error_matches(call_c_error, 1, 11, "resource unavailable try again: resource unavailable try again");
+    ok &= system_error_matches(call_c_error, 2, 11, "resource unavailable try again: resource unavailable try again");
+    ok &= system_error_matches(call_c_error, 3, 16, "device or resource busy: device or resource busy");
+    ok &= system_error_matches(call_c_error, 4, 22, "invalid argument: invalid argument");
+
+    /* Catch-by-value must copy the 40-byte std::system_error including error_code. */
+    int by_val = 0;
+    try
+    {
+        std::_Throw_C_error(3);
+    }
+    catch (std::system_error e)
+    {
+        by_val = (e.code().value() == 16) && (e.code().category() == std::generic_category());
+    }
+    ok &= by_val;
+    return ok;
+}
+
+static int test_system_error_cats()
+{
+    const std::error_category& gen = std::generic_category();
+    const std::error_category& sys = std::system_category();
+    int ok = str_eq(gen.name(), "generic");
+    ok &= str_eq(sys.name(), "system");
+    ok &= (gen == std::generic_category());
+    ok &= (sys == std::system_category());
+    ok &= (gen != sys);
+
+    ok &= str_eq(std::_Syserror_map(22), "invalid argument");
+    ok &= str_eq(std::_Syserror_map(99999), "unknown error");
+    ok &= (std::_Winerror_map(2) == 2);
+    ok &= (std::_Winerror_map(5) == 13);
+    ok &= (std::_Winerror_map(10061) == 107);
+    ok &= (std::_Winerror_map(99999) == 0);
+
+    char msg[64];
+    unsigned long n = std::_Winerror_message(2, msg, sizeof(msg));
+    ok &= (n == 42UL) && str_eq(msg, "The system cannot find the file specified.");
+
+    std::error_condition c = sys.default_error_condition(5); /* ERROR_ACCESS_DENIED -> EACCES (13) */
+    ok &= (c.value() == 13) && (c.category() == gen);
+    ok &= sys.equivalent(5, std::error_condition(13, gen));
+    ok &= !sys.equivalent(5, std::error_condition(22, gen));
+    ok &= gen.equivalent(std::error_code(22, gen), 22);
+    ok &= !sys.equivalent(std::error_code(22, gen), 22);
+    return ok;
+}
+
+static std::ios_base& manip_hex(std::ios_base& s)
+{
+    s.setf(std::ios_base::hex, std::ios_base::basefield);
+    return s;
+}
+
+static std::ios_base& manip_oct(std::ios_base& s)
+{
+    s.setf(std::ios_base::oct, std::ios_base::basefield);
+    return s;
+}
+
+struct MemBuf : public std::basic_streambuf<char>
+{
+    MemBuf(char* beg, char* end) { setg(beg, beg, end); }
+};
+
+struct MemIStream : public std::basic_istream<char>
+{
+    explicit MemIStream(std::basic_streambuf<char>* sb) : std::basic_istream<char>(sb, false) {}
+};
+
+static int test_istream_numbers()
+{
+    char text[] = "0x1A deadbeef 0755 0x2A 0755 42 1.5e3 -2.5E-2";
+    int len = 0;
+    while (text[len])
+        ++len;
+
+    MemBuf sb(text, text + len);
+    MemIStream is(&sb);
+
+    int i = 0;
+    unsigned int u = 0;
+    double d1 = 0.0;
+    double d2 = 0.0;
+
+    int ok = 1;
+    is >> manip_hex >> i >> u;
+    ok &= (i == 0x1A) && (u == 0xDEADBEEFu) && !is.fail();
+
+    is >> manip_oct >> i;
+    ok &= (i == 0755) && !is.fail();
+
+    is.unsetf(std::ios_base::basefield); /* basefield == 0 -> auto-detect 0x / 0 / dec */
+    int a = 0;
+    int b = 0;
+    int c = 0;
+    is >> a >> b >> c;
+    ok &= (a == 0x2A) && (b == 0755) && (c == 42) && !is.fail();
+
+    is >> d1 >> d2;
+    ok &= (d1 == 1500.0) && (d2 > -0.025001 && d2 < -0.024999) && !is.fail();
     return ok;
 }
 
@@ -999,6 +1235,8 @@ extern "C" int mainCRTStartup(void)
     report("[msvcp] x-unwind-dtor: PASS\n", "[msvcp] x-unwind-dtor: FAIL\n", test_x_unwind_dtor());
     report("[msvcp] x-regex-error: PASS\n", "[msvcp] x-regex-error: FAIL\n", test_x_regex_error());
     report("[msvcp] throw-errors: PASS\n", "[msvcp] throw-errors: FAIL\n", test_throw_errors());
+    report("[msvcp] system-error-cats: PASS\n", "[msvcp] system-error-cats: FAIL\n", test_system_error_cats());
+    report("[msvcp] istream-numbers: PASS\n", "[msvcp] istream-numbers: FAIL\n", test_istream_numbers());
     report("[msvcp] eptr-roundtrip: PASS\n", "[msvcp] eptr-roundtrip: FAIL\n", test_eptr_roundtrip());
     report("[msvcp] eptr-extra: PASS\n", "[msvcp] eptr-extra: FAIL\n", test_eptr_extra());
     report("[msvcp] cout-text: PASS\n", "[msvcp] cout-text: FAIL\n", test_cout_text());

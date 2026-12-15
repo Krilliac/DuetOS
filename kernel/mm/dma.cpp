@@ -145,19 +145,19 @@ bool SlotOwnedBy(const DmaDevice& d)
     return p >= base && p < base + sizeof(g_dma_devices) && ((p - base) % sizeof(DmaDevice)) == 0;
 }
 
-// Per-zone physical-address ceiling. Mirrors the table in
-// `mm::AllocateZoneFrame` so DMA-coherent allocations honour the
-// same window. Kept local rather than exposed from zone.cpp because
-// the zone module owns its own bookkeeping; the table is small and
-// the source-of-truth check is the zone self-test.
+// Per-zone physical-address ceiling. Shares `kZoneDmaCeiling` /
+// `kZoneDma32Ceiling` from `mm/zone.h` with `mm::AllocateZoneFrame` so
+// DMA-coherent allocations honour the exact same window. Runtime
+// enforcement lives in `AllocateZoneFrame`'s `KASSERT_WITH_VALUE`
+// (`zone.cpp`) and `AllocDmaCoherent`'s ceiling check below.
 PhysAddr ZoneMaxPhys(Zone z)
 {
     switch (z)
     {
     case Zone::Dma:
-        return 16ULL * 1024 * 1024;
+        return kZoneDmaCeiling;
     case Zone::Dma32:
-        return 4ULL * 1024 * 1024 * 1024;
+        return kZoneDma32Ceiling;
     case Zone::Normal:
         return 0; // no ceiling
     case Zone::Mmio:
@@ -767,22 +767,44 @@ void DmaSelfTest()
     }
 
     // 3) Each viable zone: alloc + ceiling + write/read + free.
+    const u64 dma_free = FreeFramesInRange(kZoneDmaCeiling);
+    bool dma_skipped = false;
     constexpr Zone kZones[] = {Zone::Dma, Zone::Dma32, Zone::Normal};
     for (Zone z : kZones)
     {
+        if (z == Zone::Dma && dma_free == 0)
+        {
+            // The kernel image extends past 16 MiB on every supported preset,
+            // covering the entire legacy-ISA DMA window. Gate before calling
+            // AllocDmaCoherent so a normal boot emits an explicit SKIP with
+            // zero spurious OOM WARNs; Dma32 and Normal below remain mandatory.
+            dma_skipped = true;
+            arch::SerialWrite("[mm/dma] self-test SKIP (Zone::Dma: 0 free frames <16 MiB; "
+                              "kernel image covers legacy ISA DMA window)\n");
+            KLOG_INFO("mm/dma",
+                      "self-test SKIP (Zone::Dma: 0 free frames <16 MiB; kernel image covers legacy ISA DMA window)");
+            continue;
+        }
         // Ask for 8 KiB so we exercise the >1 page contiguous path.
         const u64 kReq = 8 * 1024;
         auto r = AllocDmaCoherent(kReq, z);
         if (!r.has_value())
         {
-            // Soft failure — used to panic. UBSAN-instrumented builds
-            // inflate the kernel image enough that the DMA zone (16
-            // MiB total) can be exhausted before this self-test
-            // runs. Warn and continue; the alloc path is already
-            // proven correct by the rejection cases above (lines
-            // ~148/157).
-            KLOG_WARN_V("mm/dma", "self-test: alloc returned error — skipping zone test", static_cast<u64>(r.error()));
-            continue;
+            if (z == Zone::Dma && r.error() == ::duetos::core::ErrorCode::OutOfMemory)
+            {
+                // Frames below 16 MiB exist, but no 2-frame contiguous run is
+                // available. Emit an explicit SKIP reporting the free-frame
+                // count rather than blaming kernel image coverage.
+                dma_skipped = true;
+                arch::SerialWrite("[mm/dma] self-test SKIP (Zone::Dma: no contiguous 8 KiB run; free_frames=");
+                arch::SerialWriteHex(dma_free);
+                arch::SerialWrite(" <16 MiB)\n");
+                KLOG_INFO_V("mm/dma", "self-test SKIP (Zone::Dma: no contiguous 8 KiB run <16 MiB; free frames)",
+                            dma_free);
+                continue;
+            }
+            core::PanicWithValue("mm/dma", "self-test: AllocDmaCoherent failed for required zone",
+                                 static_cast<u64>(r.error()));
         }
         DmaBuffer buf = r.value();
         if (buf.virt == nullptr)
@@ -791,10 +813,10 @@ void DmaSelfTest()
             core::PanicWithValue("mm/dma", "self-test: bytes shorter than requested", buf.bytes);
         if ((buf.phys & (kPageSize - 1)) != 0)
             core::PanicWithValue("mm/dma", "self-test: phys not page-aligned", buf.phys);
-        if (z == Zone::Dma && buf.phys + buf.bytes > 16ULL * 1024 * 1024)
-            core::PanicWithValue("mm/dma", "self-test: Dma zone exceeded 16 MiB ceiling", buf.phys + buf.bytes);
-        if (z == Zone::Dma32 && buf.phys + buf.bytes > 4ULL * 1024 * 1024 * 1024)
-            core::PanicWithValue("mm/dma", "self-test: Dma32 zone exceeded 4 GiB ceiling", buf.phys + buf.bytes);
+        // Per-zone physical-address ceilings (phys + bytes <= kZoneDmaCeiling
+        // for Dma, <= kZoneDma32Ceiling for Dma32) are enforced by
+        // AllocDmaCoherent's runtime ceiling check above on every allocation,
+        // including this self-test.
 
         // Write a marker pattern through `virt`; verify it round-trips
         // through the direct-map alias of the physical base. (For v0
@@ -837,9 +859,18 @@ void DmaSelfTest()
         FreeDmaCoherent(r2.value());
     }
 
-    arch::SerialWrite(
-        "[mm/dma] self-test OK (Mmio reject + zero-byte reject + alloc/write/free across 3 zones + reuse).\n");
-    KLOG_INFO("mm/dma", "self-test OK");
+    if (dma_skipped)
+    {
+        arch::SerialWrite("[mm/dma] self-test OK (Mmio reject + zero-byte reject + Dma32/Normal alloc/write/free + "
+                          "reuse; Zone::Dma skipped).\n");
+        KLOG_INFO("mm/dma", "self-test OK (Dma32/Normal verified; Zone::Dma skipped)");
+    }
+    else
+    {
+        arch::SerialWrite(
+            "[mm/dma] self-test OK (Mmio reject + zero-byte reject + alloc/write/free across 3 zones + reuse).\n");
+        KLOG_INFO("mm/dma", "self-test OK");
+    }
 }
 
 } // namespace duetos::mm

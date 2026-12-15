@@ -45,6 +45,7 @@
 #include "mm/kheap.h"
 #include "security/auth.h"
 #include "security/persistence.h"
+#include "security/rbac.h"
 #include "security/seal_boot.h"
 #include "security/seal_console.h"
 #include "security/seal_key.h"
@@ -89,6 +90,8 @@ int g_unseeded_checks_left = 0; // if > 0, return false this many times before c
 
 duetos::u32 g_unavailable_calls = 0;
 duetos::u32 g_attach_calls = 0;
+duetos::u32 g_rbac_unavailable_calls = 0;
+duetos::u32 g_rbac_attach_calls = 0;
 duetos::core::AuthSealedAttach g_attach_result = duetos::core::AuthSealedAttach::Blocked;
 duetos::core::AuthSealedStore g_attached_store{};
 bool g_has_attached_store = false;
@@ -195,6 +198,20 @@ AuthSealedAttach AuthAttachSealedStore(const AuthSealedStore& store)
     return g_attach_result;
 }
 } // namespace duetos::core
+
+namespace duetos::security
+{
+void RbacSealedStoreUnavailable()
+{
+    ++g_rbac_unavailable_calls;
+}
+RbacSealedAttach RbacAttachSealedStore(const RbacSealedStore& store)
+{
+    ++g_rbac_attach_calls;
+    (void)store;
+    return RbacSealedAttach::Restored;
+}
+} // namespace duetos::security
 
 namespace duetos::fs
 {
@@ -332,20 +349,52 @@ namespace
     return v;
 }
 } // namespace
-::duetos::core::Result<u64, TpmNvError> TpmNvCounterEnsure(u32)
+::duetos::core::Result<u64, TpmNvError> TpmNvCounterEnsure(u32 nv_index)
 {
+    if (nv_index == nv::kNvIndexRbacRollbackCounter)
+    {
+        if (g_fake->rbac_ensure_error != TpmNvError::None)
+            return NvResult(g_fake->rbac_ensure_error, 0);
+        if (g_fake->ensure_error != TpmNvError::None)
+            return NvResult(g_fake->ensure_error, 0);
+        if (!g_fake->rbac_counter_defined)
+        {
+            if (g_fake->define_refused)
+                return NvResult(TpmNvError::AuthFailed, 0);
+            g_fake->rbac_counter_defined = true;
+            g_fake->rbac_counter = g_fake->next_counter_after_define;
+        }
+        return NvResult(TpmNvError::None, g_fake->rbac_counter);
+    }
+    if (g_fake->auth_only_ensure_error != TpmNvError::None)
+        return NvResult(g_fake->auth_only_ensure_error, 0);
     u64 v = 0;
     const TpmNvError e = FakeEnsure(nullptr, &v);
     return NvResult(e, v);
 }
-::duetos::core::Result<u64, TpmNvError> TpmNvCounterRead(u32)
+::duetos::core::Result<u64, TpmNvError> TpmNvCounterRead(u32 nv_index)
 {
+    if (nv_index == nv::kNvIndexRbacRollbackCounter)
+    {
+        if (g_fake->read_error_code != TpmNvError::None)
+            return NvResult(g_fake->read_error_code, 0);
+        if (!g_fake->rbac_counter_defined)
+            return NvResult(TpmNvError::NotDefined, 0);
+        return NvResult(TpmNvError::None, g_fake->rbac_counter);
+    }
     u64 v = 0;
     const TpmNvError e = FakeCounterRead(nullptr, &v);
     return NvResult(e, v);
 }
-::duetos::core::Result<u64, TpmNvError> TpmNvCounterIncrement(u32)
+::duetos::core::Result<u64, TpmNvError> TpmNvCounterIncrement(u32 nv_index)
 {
+    if (nv_index == nv::kNvIndexRbacRollbackCounter)
+    {
+        if (!g_fake->rbac_counter_defined)
+            return NvResult(TpmNvError::NotDefined, 0);
+        ++g_fake->rbac_counter;
+        return NvResult(TpmNvError::None, g_fake->rbac_counter);
+    }
     u64 v = 0;
     const TpmNvError e = FakeIncrement(nullptr, &v);
     return NvResult(e, v);
@@ -444,11 +493,15 @@ void Boot()
     g_unlock_prompts = 0;
     g_unavailable_calls = 0;
     g_attach_calls = 0;
+    g_rbac_unavailable_calls = 0;
+    g_rbac_attach_calls = 0;
     g_attach_result = AuthSealedAttach::Blocked;
     g_attached_store = {};
     g_has_attached_store = false;
     duetos::security::SealBootAttach();
     EXPECT_EQ(g_unscoped_writes, 0u); // every mutation ran under SystemFileWriteScope
+    EXPECT_EQ(g_rbac_unavailable_calls, g_unavailable_calls);
+    EXPECT_EQ(g_rbac_attach_calls, g_attach_calls);
 }
 
 bool Has(const char* path)
@@ -864,6 +917,118 @@ void TestDeferredSealFlushAfterNoEntropy()
     duetos::security::PersistenceSetDeferredSealHandler(nullptr);
 }
 
+// W4-2c: Reprovision aborts BEFORE deleting SEALKEY.DAT / AUTH.DUE when the
+// TPM refuses to define the RBAC NV index (does not strand the machine).
+void TestReprovisionAbortsBeforeDeleteIfRbacNvRefused()
+{
+    Reset();
+    Fake& f = *g_fake;
+    seal::SealBinding live_binding{};
+    live_binding.volume_kind = static_cast<u32>(duetos::fs::SystemVolumeIdKind::GptPartition);
+    for (u32 i = 0; i < seal::kVolumeIdBytes; ++i)
+        live_binding.volume_id[i] = static_cast<u8>(0x10 + i);
+    for (u32 i = 0; i < seal::kInstallIdBytes; ++i)
+        live_binding.install_id[i] = static_cast<u8>(0xA0 + i);
+
+    // Start with an old-format SEALKEY.DAT (AUTH counter defined, RBAC counter absent).
+    seal::SealUnlocked old_u{};
+    EXPECT_EQ(seal::SealKeyProvision(Platform(), seal::SealMode::Tpm, nullptr, 0, live_binding, &old_u),
+              seal::SealProvisionResult::Provisioned);
+    EXPECT_TRUE(old_u.meta.counter_bound);
+    EXPECT_FALSE(old_u.meta.rbac_counter_bound);
+    EXPECT_FALSE(f.rbac_counter_defined);
+
+    // Boot once: old-format SEALKEY.DAT unlocks with AUTH intact and logs RBAC WARN.
+    Boot();
+    EXPECT_EQ(g_attach_calls, 1u);
+    EXPECT_TRUE(Warned("RBAC.DUE has no TPM NV rollback counter bound in SEALKEY.DAT"));
+    const Bytes kept_key = f.files[seal::kSealKeyPath];
+    const Bytes kept_auth = f.files[seal::kStorePath];
+
+    // Now simulate a Downgraded key file + confirmed reprovision while the TPM
+    // refuses to define the RBAC NV index (NvSpaceExhausted): existing files must stay!
+    f.rbac_ensure_error = TpmNvError::NvSpaceExhausted;
+    Fake pass_f;
+    pass_f.tpm_present = false;
+    g_fake = &pass_f;
+    seal::SealUnlocked pu{};
+    EXPECT_EQ(seal::SealKeyProvision(Platform(), seal::SealMode::Passphrase, "test-pass-1234", 14, live_binding, &pu),
+              seal::SealProvisionResult::Provisioned);
+    g_fake = &f;
+    const Bytes downgraded_key = pass_f.files[seal::kSealKeyPath];
+    f.files[seal::kSealKeyPath] = downgraded_key;
+    (void)kept_key;
+
+    g_cmdline = "sealkey=reprovision";
+    g_confirm_answer = true;
+    g_confirm_channel = AuthChannel::Local;
+    Boot();
+    ExpectRamOnly();
+    EXPECT_TRUE(Warned("re-provision aborted: TPM refused or failed the RBAC rollback counter"));
+    EXPECT_TRUE(Has(seal::kSealKeyPath));
+    EXPECT_TRUE(Has(seal::kStorePath));
+    EXPECT_TRUE(f.files[seal::kSealKeyPath] == downgraded_key);
+    EXPECT_TRUE(f.files[seal::kStorePath] == kept_auth);
+    EXPECT_TRUE(g_deleted.empty());
+
+    // W4-2e: verify Downgraded operator text names the exact tpm_nv.h counter
+    // indices (0x018D0E00 auth, 0x018D0E03 RBAC) rather than a drifted constant.
+    {
+        char auth_hex[16];
+        char rbac_hex[16];
+        std::snprintf(auth_hex, sizeof(auth_hex), "0x%08X", duetos::drivers::tpm::nv::kNvIndexRollbackCounter);
+        std::snprintf(rbac_hex, sizeof(rbac_hex), "0x%08X", duetos::drivers::tpm::nv::kNvIndexRbacRollbackCounter);
+        g_cmdline.clear();
+        g_confirm_answer = false;
+        g_warns.clear();
+        Boot();
+        EXPECT_TRUE(Warned(auth_hex));
+        EXPECT_TRUE(Warned(rbac_hex));
+        EXPECT_TRUE(Warned("REPROVISION"));
+    }
+
+    // W4-2d/W4-2e: Reprovision also probes/ensures the AUTH NV counter BEFORE
+    // deleting anything so an auth-counter-only failure (RBAC counter OK)
+    // cannot delete SEALKEY.DAT / AUTH.DUE and strand the machine.
+    f.rbac_ensure_error = TpmNvError::None;
+    f.auth_only_ensure_error = TpmNvError::AuthFailed;
+    g_cmdline = "sealkey=reprovision";
+    g_confirm_answer = true;
+    g_confirm_channel = AuthChannel::Local;
+    g_warns.clear();
+    g_deleted.clear();
+    Boot();
+    f.auth_only_ensure_error = TpmNvError::None;
+    ExpectRamOnly();
+    EXPECT_TRUE(Warned("re-provision aborted: TPM refused or failed the auth rollback counter"));
+    EXPECT_TRUE(Has(seal::kSealKeyPath));
+    EXPECT_TRUE(Has(seal::kStorePath));
+    EXPECT_TRUE(f.files[seal::kSealKeyPath] == downgraded_key);
+    EXPECT_TRUE(f.files[seal::kStorePath] == kept_auth);
+    EXPECT_TRUE(g_deleted.empty());
+
+    // W4-2e: Lost-key path (NoKeyFile + CounterExists) with an auth-only ensure
+    // failure: re-provision aborts with nothing deleted and counters unchanged.
+    ProvisionedInstall();
+    LoseKeyFile();
+    RequestReprovision(true, AuthChannel::Local);
+    const Files before_lost = g_fake->files;
+    const u64 auth_cnt_before = g_fake->counter;
+    const u64 rbac_cnt_before = g_fake->rbac_counter;
+    g_fake->auth_only_ensure_error = TpmNvError::AuthFailed;
+    g_warns.clear();
+    g_deleted.clear();
+    Boot();
+    g_fake->auth_only_ensure_error = TpmNvError::None;
+    ExpectRamOnly();
+    EXPECT_EQ(g_confirm_calls, 1u);
+    EXPECT_TRUE(Warned("re-provision aborted: TPM refused or failed the auth rollback counter"));
+    EXPECT_TRUE(g_deleted.empty());
+    EXPECT_TRUE(g_fake->files == before_lost);
+    EXPECT_EQ(g_fake->counter, auth_cnt_before);
+    EXPECT_EQ(g_fake->rbac_counter, rbac_cnt_before);
+}
+
 } // namespace
 
 int main()
@@ -876,5 +1041,6 @@ int main()
     TestForeignKeyFileNeverDiscarded();
     TestUnseededPoolNeverMakesKeyMaterial();
     TestDeferredSealFlushAfterNoEntropy();
+    TestReprovisionAbortsBeforeDeleteIfRbacNvRefused();
     return finish_main("seal_boot_s4");
 }

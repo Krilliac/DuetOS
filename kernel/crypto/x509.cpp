@@ -194,10 +194,14 @@ bool ParseSpki(const asn1::Element& spki, RsaPublicKey* rsa, bool* rsa_present, 
     // ML-07 added that guard for the modulus; S17 found the exponent
     // still went through the clamp with a 16-byte buffer.
     u8 mod_buf[kBigIntBits / 8];
-    // GAP: a public exponent longer than 16 bytes (128 bits) is rejected even
-    // though RFC 8017 allows any odd e < n — real CAs issue e = 65537; revisit
-    // if a trust-store or enterprise key ever carries a large exponent.
-    u8 exp_buf[16];
+    // CA/B Forum Baseline Requirements cap RSA public exponents at 2^256 - 1
+    // (32 bytes). Allowing full-width (512-byte) exponents lets a hostile TLS
+    // server burn tens of seconds of BigIntModExp CPU per handshake before the
+    // padding check runs.
+    // GAP: RSA public exponents > 32 bytes (256 bits) fail closed even though
+    // RFC 8017 allows any odd e < n; real CAs issue e = 65537.
+    constexpr u32 kMaxRsaPublicExponentBytes = 32;
+    u8 exp_buf[kMaxRsaPublicExponentBytes];
     u32 mod_bytes = 0;
     u32 exp_bytes = 0;
     if (!DerPositiveIntegerBytes(mod_int, mod_buf, sizeof(mod_buf), &mod_bytes))
@@ -205,6 +209,9 @@ bool ParseSpki(const asn1::Element& spki, RsaPublicKey* rsa, bool* rsa_present, 
     if (!DerPositiveIntegerBytes(exp_int, exp_buf, sizeof(exp_buf), &exp_bytes))
         return false;
     if (!RsaPublicKeyFromBE(rsa, mod_buf, mod_bytes, exp_buf, exp_bytes))
+        return false;
+    // RFC 8017 §3.1: public exponent must satisfy e < n.
+    if (BigIntCompare(rsa->e, rsa->n) >= 0)
         return false;
     *rsa_present = true;
     return true;

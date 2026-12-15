@@ -489,7 +489,7 @@ bool Jac521ToAffine(Point* out, const Jac521& q)
 // Simultaneous linear combination u1*G + u2*Q on P-521 via Shamir's trick.
 bool LinCombP521(Point* out, const BigInt& u1, const Point& g, const BigInt& u2, const Point& q)
 {
-    constexpr u32 kP521MaxLimbs = 17;
+    [[maybe_unused]] constexpr u32 kP521MaxLimbs = 17;
     KASSERT(u1.used <= kP521MaxLimbs && u2.used <= kP521MaxLimbs, "net/ec",
             "LinCombP521: scalar wider than P-521 (unreduced?)");
 
@@ -781,7 +781,7 @@ bool ScalarMul(Point* out, const BigInt& k, const Point& base, const BigInt& a, 
     // future caller that forgets to reduce k mod n trips here instead of
     // pinning the CPU. kMaxScalarBits covers any supported curve with
     // generous slack and never fires on the reduced ECDSA-verify inputs.
-    constexpr u32 kMaxScalarLimbs = 17; // covers up to 521-bit (17 x 32-bit) scalars
+    [[maybe_unused]] constexpr u32 kMaxScalarLimbs = 17; // covers up to 521-bit (17 x 32-bit) scalars
     KASSERT(k.used <= kMaxScalarLimbs, "net/ec", "ScalarMul: scalar wider than any supported curve (unreduced?)");
 
     for (i32 limb = static_cast<i32>(k.used) - 1; limb >= 0; --limb)

@@ -224,6 +224,13 @@ add_test(
 )
 
 add_test(
+    NAME win32_handle_bands
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/check-handle-bands.py"
+            --root "${CMAKE_SOURCE_DIR}/../.."
+)
+
+add_test(
     NAME dll_def_exports
     COMMAND Python3::Interpreter
             "${CMAKE_SOURCE_DIR}/../../tools/test/check-dll-def-exports.py"
@@ -269,8 +276,11 @@ add_test(
 # test failure.
 # ---------------------------------------------------------------
 
+add_library(host_trace_scope_stub STATIC host_trace_scope_stub.cpp)
+
 add_library(host_test_helper INTERFACE)
 target_include_directories(host_test_helper INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(host_test_helper INTERFACE host_trace_scope_stub)
 
 # ---------------------------------------------------------------
 # Individual test executables. Each test_*.cpp links against
@@ -2361,6 +2371,7 @@ target_sources(test_security_pentest_hardening PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/net/drsh/drsh_transport.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac_persist.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/security/auth.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/security/password_hash.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
@@ -3610,6 +3621,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac_persist.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
@@ -5730,6 +5742,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac_persist.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
@@ -6188,6 +6201,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac_persist.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_key.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_store.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
@@ -6239,6 +6253,36 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+
+# W4-2: RBAC sealed store (/RBAC.DUE under K_rbac, TPM NV rollback counter,
+# per-boot random RAM key, and one-time legacy constant-key migration).
+add_host_test(rbac_sealed_w4)
+target_compile_definitions(test_rbac_sealed_w4 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_rbac_sealed_w4
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac_persist.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_key.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_store.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_rbac_sealed_w4 PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+target_link_libraries(test_rbac_sealed_w4 PRIVATE Threads::Threads)
+add_test(
+    NAME rbac_seal_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-rbac-seal-contract.py"
 )
 
 # b2f: a FAT32 chain link that cannot be read (or is free / reserved / bad /
@@ -6314,6 +6358,13 @@ if(NOT MSVC)
     target_compile_options(test_b1m_msvcp140_mtx_timedlock PRIVATE ${_b1m_msvcp140_host_flags})
     target_link_libraries(test_b1m_msvcp140_mtx_timedlock PRIVATE Threads::Threads)
     add_test(NAME b1m_msvcp140_mtx_timedlock COMMAND test_b1m_msvcp140_mtx_timedlock)
+
+    # W4-4: msvcp140 std::system_error, error_category (generic/system/iostream),
+    # _Syserror_map/_Winerror_map/_Winerror_message/__std_system_error_* ABI, and
+    # _Throw_C_error/_Throw_Cpp_error EH metadata + thrown object layout.
+    add_executable(test_msvcp140_system_error_w4 test_msvcp140_system_error_w4.c)
+    target_compile_options(test_msvcp140_system_error_w4 PRIVATE ${_b1m_msvcp140_host_flags})
+    add_test(NAME msvcp140_system_error_w4 COMMAND test_msvcp140_system_error_w4)
 endif()
 
 # sc: sealing console follow-up. kernel/security/seal_console.cpp compiled
@@ -6382,6 +6433,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac_persist.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
@@ -6595,6 +6647,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac_persist.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
@@ -6662,6 +6715,7 @@ if(NOT MSVC)
         add_test(NAME w3eg4_${_w3eg4} COMMAND test_w3eg4_${_w3eg4})
     endforeach()
     target_link_libraries(test_w3eg4_winmm PRIVATE Threads::Threads)
+    set_tests_properties(w3eg4_xaudio2 PROPERTIES TIMEOUT 15)
 else()
     message(STATUS "w3e-g4 Win32 DLL host tests skipped: MSVC builds cannot compile the GNU inline asm in the DLL TUs")
 endif()
@@ -6939,6 +6993,7 @@ target_include_directories(test_net_cookies_psl_w3sd3 BEFORE PRIVATE "${CMAKE_SO
 target_sources(test_net_cookies_psl_w3sd3 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/cookies.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp")
 # w3s-d8: G8 crypto/X.509 hardening - S5 constant-time AES S-box circuit, S17 strict DER RSA INTEGERs (no exponent truncation), S18/S19 wrap-safe block loops + GCM AAD cap, S23 IP-literal hosts match iPAddress SANs only (no dNSName/CN); real crypto TUs + x509_verify.cpp.
 add_host_test(crypto_hardening_w3s_d8)
+target_compile_definitions(test_crypto_hardening_w3s_d8 PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_crypto_hardening_w3s_d8 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_gcm.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/asn1.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/x509_verify.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/ec.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/util/datetime.cpp")
 if(NOT MSVC)
     target_compile_options(test_crypto_hardening_w3s_d8 PRIVATE -Wno-comment)
@@ -7343,3 +7398,39 @@ add_host_test(shell_wget_url_w3ud5)
 target_compile_definitions(test_shell_wget_url_w3ud5 PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(shell_wget_url_w3ud5 shell/shell_wget.cpp "bool StrCaseEqN" w3ud5_wget_str_case_eq)
 host_kernel_function(shell_wget_url_w3ud5 shell/shell_wget.cpp "bool ParseUrl" w3ud5_wget_parse_url)
+# w4-3 (US13): browser uses HTTP keep-alive pool and response cache (GET-only, no Set-Cookie/Authorization/no-store/private, session-generation key + purge, privileged-origin cache bypass + SPKI-pin pool match, TlsState freed in HttpClose, lock discipline).
+add_host_test(http_pool_browser_w4)
+target_compile_definitions(test_http_pool_browser_w4 PRIVATE DUETOS_HOST_TEST=1)
+target_include_directories(test_http_pool_browser_w4 BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+target_sources(test_http_pool_browser_w4 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/http.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/http_pool.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp")
+host_kernel_function(http_pool_browser_w4 apps/browser.cpp "void BrowserHttpClose" w4_3_browser_http_close)
+target_link_libraries(test_http_pool_browser_w4 PRIVATE Threads::Threads)
+add_test(NAME browser_http_pool_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-browser-http-pool-contract.py")
+# w4-5: growable, bounded, per-spawn-tree quota-checked Win32 registry sidecar store (512 slots across on-demand 32-slot KMalloc chunks outside g_sidecar_lock, 128-value per-domain quota, 16-key share preserved, STATUS_INSUFFICIENT_RESOURCES on exhaustion/OOM, >32-value hive round-trip).
+add_host_test(registry_sidecar_growth_w4)
+target_compile_definitions(test_registry_sidecar_growth_w4 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_registry_sidecar_growth_w4
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/registry.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/registry_hive.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp")
+target_link_libraries(test_registry_sidecar_growth_w4 PRIVATE Threads::Threads)
+# w4-6: software GAP sweep (extended SYSTEMTIME 1601-30827 DoStToFt/DoFtToSt round-trip + kGlibcLdFallbacks/kMuslLdFallbacks pinned from linux_interp_fallback.h).
+add_host_test(w4_6_software_gaps)
+target_compile_definitions(test_w4_6_software_gaps PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_w4_6_software_gaps PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/util/datetime.cpp")
+host_kernel_function(w4_6_software_gaps syscall/time_syscall.cpp "u64 RtcToFileTime" w4_6_rtc_to_filetime)
+host_kernel_function(w4_6_software_gaps syscall/time_syscall.cpp "void DoStToFt" w4_6_do_st_to_ft)
+host_kernel_function(w4_6_software_gaps syscall/time_syscall.cpp "void DoFtToSt" w4_6_do_ft_to_st)
+# w4-8 / w4-8b: real extracted FreeFramesInRange (frame_allocator.cpp),
+# ZoneSelfTest (zone.cpp), and DmaSelfTest (dma.cpp).
+add_host_test(mm_zone_w4)
+target_compile_definitions(test_mm_zone_w4 PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(mm_zone_w4 mm/frame_allocator.cpp "u64 FreeFramesInRange" w4_8_free_frames_in_range)
+target_sources(
+    test_mm_zone_w4
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/mm/zone.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/mm/dma.cpp"
+)
+target_link_libraries(test_mm_zone_w4 PRIVATE Threads::Threads)

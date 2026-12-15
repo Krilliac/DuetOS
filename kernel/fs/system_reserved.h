@@ -18,8 +18,9 @@
  *   - `/EFI` and everything below it (the firmware-loaded
  *     /EFI/BOOT/BOOTX64.EFI the installer / updater stage);
  *   - the root files GUARD.DAT, TPMBASE.DAT, SEALKEY.DAT, AUTH.DUE,
- *     AUTH.DUET and SYSVOL.DAT (8.3 and long form), plus any temp / staging name built
- *     from one of them (`GUARD.DAT.tmp`, `GUARD.DAT~`, ...).
+ *     AUTH.DUET, RBAC.DUE, RBAC.DUET and SYSVOL.DAT (8.3 and long form), plus
+ *     any temp / staging name built from one of them (`GUARD.DAT.tmp`,
+ *     `GUARD.DAT~`, ...).
  *
  * Enforcement lives INSIDE the FAT32 mutators (create, write, append,
  * truncate, delete, rename source and target, mkdir, rmdir, replace), so
@@ -56,6 +57,8 @@ inline constexpr const char* kSystemReservedRootFiles[] = {
     "SEALKEY.DAT", // sealed install root key (sealing lane, slice 4)
     "AUTH.DUE",    // durable auth store, 8.3 form (sealing lane, slice 4)
     "AUTH.DUET",   // durable auth store, long form
+    "RBAC.DUE",    // durable RBAC store, 8.3 form (W4-2)
+    "RBAC.DUET",   // durable / legacy RBAC store, long form
     "SYSVOL.DAT",  // install record that selects the system volume / ESP (fs/system_volume.h)
 };
 

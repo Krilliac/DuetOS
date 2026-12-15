@@ -153,7 +153,7 @@ documents the shipped client and its known limits.
   a second `::`) matches nothing rather than being retried as a DNS name.
 - The RSA `SubjectPublicKeyInfo` INTEGERs (modulus and exponent) must be
   strict DER: non-negative, minimal, and no longer than their buffer
-  (512 bytes for the modulus, 16 for the exponent). Nothing is truncated;
+  (512 bytes for the modulus, 32 for the exponent). Nothing is truncated;
   an over-long exponent used to be clamped to its leading 16 bytes, which
   made this parser accept a different key from the one the CA signed.
 - Embedded root store (`x509_verify.cpp:1063`–`1209`) — DigiCert, Amazon,
@@ -282,9 +282,23 @@ Sourced from live `// GAP:` markers — re-derive with
   software (`kernel/crypto/aes.cpp`); the kernel builds with `-mno-sse` and
   has no kernel-mode SIMD save/restore section yet, so AES-NI waits for that
   facility.
-- **RSA public exponent capped at 16 bytes** (`kernel/crypto/x509.cpp`) —
-  a larger (still valid, RFC 8017) exponent fails closed instead of
-  connecting; real CAs issue `e = 65537`.
+- **RSA public exponent capped at 32 bytes + per-call signature-work budgets**
+  (`kernel/crypto/x509.cpp`, `kernel/net/x509_verify.cpp`) — exponents past the
+  CA/B Baseline Requirements ceiling ($2^{256}-1$, 32 bytes) or $\ge n$ fail closed.
+  Each `Verify*`, `FindLeafIssuer`, `VerifyCrlForCertEx`, and
+  `VerifyOcspResponseEx` call enforces its own signature-work budget
+  (`kMaxHandshakeSigVerifies = 12`, `kMaxHandshakeRsaWork = 65536` cumulative
+  `exp_bits * mod_limbs`) — up to **five** per-call budgets across a full
+  handshake (`Verify*`, `FindLeafIssuer`, stapled OCSP, online OCSP GET, and
+  online OCSP POST fallback). The ~2.7 s figure is the sum of separate
+  single-call measurements on an accepted P-384 path (`Verify`,
+  `FindLeafIssuer`, and stapled OCSP), not an end-to-end measured handshake and
+  not an upper bound when online OCSP GET/POST fallback also runs.
+  `FindLeafIssuer` checks the explicit anchor or embedded trust store
+  (honouring `server_distrust_after`, matching `TrustAnchorVerifies`) before
+  untrusted chain certs so forged chain certs cannot exhaust its budget for an
+  anchor-issued leaf, and applies the chain walk's EKU (`purpose`) and
+  `NameConstraints` filters before running asymmetric crypto.
 - **At most 32 extensions per certificate** — the duplicate-detection
   table is bounded, and a 33rd extension is refused rather than parsed
   with an incomplete duplicate check.

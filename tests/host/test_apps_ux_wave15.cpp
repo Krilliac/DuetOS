@@ -299,21 +299,30 @@ void TestTactilitySoakAndWikiConsistency()
     EXPECT_TRUE(Contains(ddr, "root=duetfs"));
     EXPECT_TRUE(Contains(ddr, "DUETOS_IOMMU_ENABLE"));
     EXPECT_TRUE(Contains(ddr, "VirtioPciDetachDevice"));
+    EXPECT_TRUE(Contains(ddr, "virtio-snd"));
     EXPECT_TRUE(Contains(ddr, "0 `[SW-NOW]`"));
 
-    // 3. wiki/reference/Roadmap.md invariants
+    // 3. wiki/reference/Roadmap.md invariants (only still-open items remain on
+    // Roadmap.md; landed boot-default, VFS-root, virtio-snd, and tactility-soak
+    // assertions live on their owning wiki pages below).
     const std::string roadmap = ReadWholeFile(repo_root / "wiki" / "reference" / "Roadmap.md");
     EXPECT_TRUE(!roadmap.empty());
     EXPECT_FALSE(Contains(roadmap, "is **not the boot default**"));
     EXPECT_FALSE(Contains(roadmap, "Today:** BMP works (`kernel/apps/imageview.cpp`)"));
     EXPECT_FALSE(Contains(roadmap, "Blocks on:** code-signing infrastructure."));
     EXPECT_FALSE(Contains(roadmap, "declares one global\n  `sched::Mutex g_fat32_mutex`"));
-    EXPECT_TRUE(Contains(roadmap, "**`theme=duet` is the boot default.**"));
     EXPECT_TRUE(Contains(roadmap, "VolumeLockState"));
-    EXPECT_TRUE(Contains(roadmap, "ProcessSetVfsRoot"));
     EXPECT_TRUE(Contains(roadmap, "DUPK"));
-    EXPECT_TRUE(Contains(roadmap, "virtio-snd"));
-    EXPECT_TRUE(Contains(roadmap, "tactility-soak.sh"));
+
+    // 3b. Owning wiki pages for the landed items pruned from Roadmap.md
+    const std::string compositor = ReadWholeFile(repo_root / "wiki" / "subsystems" / "Compositor.md");
+    EXPECT_TRUE(!compositor.empty());
+    EXPECT_TRUE(Contains(compositor, "`ThemeId::Duet = 3` as boot default"));
+    EXPECT_TRUE(Contains(compositor, "tactility-soak.sh"));
+
+    const std::string vfs = ReadWholeFile(repo_root / "wiki" / "filesystem" / "VFS.md");
+    EXPECT_TRUE(!vfs.empty());
+    EXPECT_TRUE(Contains(vfs, "ProcessSetVfsRoot"));
 
     // 4. wiki/getting-started/History.md invariants
     const std::string history = ReadWholeFile(repo_root / "wiki" / "getting-started" / "History.md");

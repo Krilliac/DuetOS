@@ -105,7 +105,7 @@ struct AccountMembership
 /// default memberships: `admin` → root; `guest` → sandbox; built-in
 /// `user` (if present) → developer.
 ///
-/// Caller: kernel/core/main.cpp, after AuthInit() so the default
+/// Caller: kernel/core/boot_bringup.cpp, after AuthInit() so the default
 /// memberships have account rows to bind to.
 void RbacInit();
 
@@ -210,7 +210,12 @@ bool RbacImportSnapshot(const char* password, const u8* in, u32 in_len);
 void RbacSnapshotSelfTest();
 
 // ---------------------------------------------------------------------
-// Sealed boot-persistence store (/system/secrets/rbac.duet).
+// Sealed persistence stores:
+//   - Installed system volume: /RBAC.DUE next to /AUTH.DUE (sealed under
+//     K_rbac = HKDF-SHA256(install_id, IRK, "duetos/seal/v1/rbac") with
+//     TPM NV rollback counter kNvIndexRbacRollbackCounter).
+//   - No installed system volume: RAM-only /system/secrets/rbac.duet
+//     sealed under a per-boot CSPRNG random key (never a constant key).
 // ---------------------------------------------------------------------
 
 inline constexpr const char* kRbacPersistedPath = "/system/secrets/rbac.duet";
@@ -224,11 +229,12 @@ struct RbacPersistenceBackend
 };
 
 /// Install (or reset with nullptr) a custom persistence backend for the
-/// sealed RBAC snapshot store.
+/// RAM-only RBAC snapshot store (ignored once a durable sealed store is
+/// attached or marked unavailable).
 void RbacSetPersistenceBackend(const RbacPersistenceBackend* backend);
 
-/// Seal and write the live role + membership tables to the active
-/// persistence backend. Returns true on success.
+/// Seal and write the live role + membership tables to the active store.
+/// Returns true on success.
 bool RbacSavePersisted();
 
 /// Explicit sync alias for `RbacSavePersisted()`.
@@ -238,6 +244,59 @@ bool RbacSyncPersisted();
 /// snapshot. Returns false (leaving live tables untouched) if absent,
 /// tampered, or malformed.
 bool RbacLoadPersisted();
+
+/// True when RBAC persistence is blocked this boot (unreadable/rolled-back
+/// RBAC.DUE, or SEALKEY.DAT could not be unlocked). Store stays RAM-only.
+bool RbacPersistenceBlocked();
+
+/// What the durable sealed RBAC store's load found.
+enum class RbacSealedLoad : u8
+{
+    NoStore,      // nothing committed yet: seal the live table into RBAC.DUE
+    Ok,           // authenticated plaintext payload returned
+    Unreadable,   // RBAC.DUE exists and does not authenticate
+    RolledBack,   // RBAC.DUE epoch != TPM counter (or deleted after counter moved)
+    CounterError, // counter-bound store and TPM counter failed
+    IoError,      // volume I/O error
+};
+
+/// Durable sealed store callbacks installed by security/seal_boot.cpp.
+/// Callbacks run under g_rbac_persist_mutex, never under g_rbac_lock.
+struct RbacSealedStore
+{
+    RbacSealedLoad (*load)(void* ctx, u8* plain, u32 cap, u32* out_len);
+    bool (*save)(void* ctx, const u8* plain, u32 len);
+    void* ctx;
+};
+
+enum class RbacSealedAttach : u8
+{
+    Restored,        // RBAC.DUE was authenticated and adopted
+    Migrated,        // no RBAC.DUE yet: sealed the live table into RBAC.DUE
+    Blocked,         // RBAC.DUE exists but cannot be used: RAM-only, kept
+    MigrationFailed, // first RBAC.DUE write failed: RAM-only (deferred re-seal may retry)
+};
+
+/// Attach the durable RBAC.DUE store (boot, once SEALKEY.DAT is unlocked).
+/// Once attached, RBAC.DUE is the sole save/load target; the RAM-only store
+/// and its per-boot key are wiped and never used again this boot. On NoStore,
+/// seals the live role + membership table only (there was never a durable
+/// constant-key store to migrate).
+RbacSealedAttach RbacAttachSealedStore(const RbacSealedStore& store);
+
+/// A durable sealed store exists (or system volume/key failed to unlock):
+/// lock RBAC to RAM-only, wipe any RAM-only key/blob, refuse every save and
+/// load, and never fall back to a constant key or RamVol.
+void RbacSealedStoreUnavailable();
+
+#if defined(DUETOS_HOST_TEST)
+/// Host tests only: reset durable sealed attach state (simulated power cycle).
+void RbacSealedResetForTest();
+/// Host tests only: wipe and rotate the per-boot RAM-only random seal key.
+void RbacResetBootKeyForTest();
+/// Host tests only: true iff the per-boot RAM-only seal key is currently live.
+bool RbacBootKeyReadyForTest();
+#endif
 
 /// Clear the built-in persisted sealed store (test helper for simulating a
 /// clean first boot).

@@ -18,16 +18,15 @@ namespace duetos::core
 //
 // Days since the FILETIME epoch come from the Julian day number
 // (util::JulianDayFromYmd, Fliegel & Van Flandern), which also
-// rejects a day past its month's length. Any date in SYSTEMTIME's
-// accepted 1601-9999 range converts exactly; anything else is
+// rejects a day past its month's length. Any date in MSDN SYSTEMTIME's
+// documented 1601-30827 range converts exactly; anything else is
 // kFileTimeInvalid, never a clamped "nearest" date (deep-pass B29:
 // 1601-1969 used to map to 1970; B35: Feb 31 used to be Mar 3).
 u64 RtcToFileTime(const arch::RtcTime& t)
 {
     constexpr u64 kJulianDay1601 = 2305814; // JDN of 1601-01-01, the FILETIME epoch
-    // GAP: years 10000-30827 (SYSTEMTIME's documented maximum) are
-    // rejected here and by DoFtToSt — revisit if a caller needs them.
-    if (t.year < 1601 || t.year > 9999 || t.hour > 23 || t.minute > 59 || t.second > 59)
+    constexpr u16 kMaxSystemTimeYear = 30827;
+    if (t.year < 1601 || t.year > kMaxSystemTimeYear || t.hour > 23 || t.minute > 59 || t.second > 59)
         return kFileTimeInvalid;
     const u64 jdn = util::JulianDayFromYmd(static_cast<i32>(t.year), t.month, t.day);
     if (jdn == util::kJulianDayInvalid || jdn < kJulianDay1601)
@@ -157,8 +156,8 @@ void DoStToFt(arch::TrapFrame* frame)
     // Per MSDN SYSTEMTIME: year [1601, 30827], month [1,12], day [1,31],
     // hour [0,23], minute/second [0,59], milliseconds [0,999]. These u16
     // range checks guard the u8 narrowing below; RtcToFileTime then
-    // rejects a day past its month's length (and years past 9999).
-    if (st.year < 1601 || st.year > 9999 || st.month == 0 || st.month > 12 || st.day == 0 || st.day > 31 ||
+    // rejects a day past its month's length.
+    if (st.year < 1601 || st.year > 30827 || st.month == 0 || st.month > 12 || st.day == 0 || st.day > 31 ||
         st.hour > 23 || st.minute > 59 || st.second > 59 || st.milliseconds > 999)
     {
         // A malformed SYSTEMTIME is a normal API failure (FALSE to the caller),
@@ -217,41 +216,22 @@ void DoFtToSt(arch::TrapFrame* frame)
     const u16 minute = u16((tod % 3600) / 60);
     const u16 second = u16(tod % 60);
 
-    auto is_leap = [](u32 y) { return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0); };
-    u32 year = 1601;
-    u64 remaining = days_from_1601;
-    while (true)
+    constexpr u64 kJulianDay1601 = 2305814; // JDN of 1601-01-01
+    constexpr i32 kMaxSystemTimeYear = 30827;
+    const u64 max_jdn = util::JulianDayFromYmd(kMaxSystemTimeYear, 12, 31);
+    const u64 max_days = max_jdn - kJulianDay1601;
+    if (days_from_1601 > max_days)
     {
-        const u32 year_days = is_leap(year) ? 366 : 365;
-        if (remaining < year_days)
-            break;
-        remaining -= year_days;
-        ++year;
-        if (year > 9999)
-            break;
-    }
-    if (year > 9999)
-    {
-        // Past the 1601-9999 range DoStToFt accepts: fail instead of handing
-        // back a SYSTEMTIME whose day field is the unconsumed day count.
-        KLOG_DEBUG_V("syscall/time", "DoFtToSt: FILETIME past year 9999, ticks", ft);
+        // Past MSDN SYSTEMTIME's 1601-30827 range: fail instead of wrapping or
+        // returning an unrepresented year.
+        KLOG_DEBUG_V("syscall/time", "DoFtToSt: FILETIME past year 30827, ticks", ft);
         frame->rax = static_cast<u64>(-1);
         return;
     }
-    static const u32 kDaysInMonthCommon[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    u32 month = 1;
-    for (; month <= 12; ++month)
-    {
-        u32 md = kDaysInMonthCommon[month - 1];
-        if (month == 2 && is_leap(year))
-            md = 29;
-        if (remaining < md)
-            break;
-        remaining -= md;
-    }
-    if (month > 12)
-        month = 12;
-    const u16 day = u16(remaining + 1);
+    i32 year = 0;
+    u8 month = 0;
+    u8 day = 0;
+    util::YmdFromJulianDay(kJulianDay1601 + days_from_1601, year, month, day);
     // 1601-01-01 was a Monday (dow=1 in Sun=0 convention).
     const u16 dow = u16((days_from_1601 + 1) % 7);
 
@@ -259,7 +239,7 @@ void DoFtToSt(arch::TrapFrame* frame)
     st.year = u16(year);
     st.month = u16(month);
     st.day_of_week = dow;
-    st.day = day;
+    st.day = u16(day);
     st.hour = hour;
     st.minute = minute;
     st.second = second;
@@ -270,7 +250,7 @@ void DoFtToSt(arch::TrapFrame* frame)
         frame->rax = static_cast<u64>(-1);
         return;
     }
-    KLOG_TRACE_V("syscall/time", "DoFtToSt: produced SYSTEMTIME year", year);
+    KLOG_TRACE_V("syscall/time", "DoFtToSt: produced SYSTEMTIME year", st.year);
     frame->rax = 0;
 }
 

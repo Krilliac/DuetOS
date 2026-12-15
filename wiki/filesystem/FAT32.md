@@ -17,13 +17,17 @@ writes are deliberately rejected; callers must grow the file explicitly.
 ## Threading & Locking Model
 
 All FAT32 ops run in process context and are polling-synchronous
-against the block device — none sleep across DMA. The write path is
-**not reentrant**: `fat32_write.cpp` reads and rewrites the FAT
-through a single file-static scratch buffer (`g_scratch`), so two
-concurrent writers on the same volume would corrupt each other's
-FAT updates. Today the only callers are the single shell thread and
-the single-threaded boot init; an SMP write workload would need a
-per-volume lock around the mutators before sharing `g_scratch`.
+against the block device — none sleep across DMA. Locking is
+**per-volume** (`VolumeLockState` in `kernel/fs/fat32.{h,cpp}`): each
+mounted volume owns its own `sched::Mutex` (lockdep class
+`kLockClassFat32Mount`, with bounded Priority Inheritance), per-volume
+`io_scratch`, per-volume `fat_cache`, volume-scoped `PathCache` (with
+a lock-free seqlock fast path `PathCacheGetSeqlock`), per-volume
+`alloc_rover`, and `VolumeSlotGuard` unmount draining (pinned by
+`tests/host/test_fat32_concurrency_wave14.cpp`). Operations on distinct
+FAT32 volumes proceed in parallel; dropping a single volume's mutex
+around its own slow `BlockDeviceRead` remains deferred until a
+single-volume write-heavy profile warrants it.
 
 ## Capability / Privilege Surface
 

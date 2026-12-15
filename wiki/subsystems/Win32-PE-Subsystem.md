@@ -359,6 +359,17 @@ unquarantined (`!IsQuarantined`) blocks on `HeapFree` and arena growth, and
 grows `HeapReAlloc` in place without copying when an adjacent unquarantined
 free block satisfies the requested size.
 
+**Handle-band teardown & thread-handle lifecycle.** Every declared
+`kWin32*Base` / `kJobHandleBase` handle band must be closed in `DoFileClose`
+(`kernel/subsystems/win32/file_syscall.cpp`) and reclaimed in
+`ProcessRelease` (`kernel/proc/process.cpp`, or explicitly exempted) —
+enforced by `tools/test/check-handle-bands.py` (12/12 bands). Local
+(`0x400`) and foreign thread-handle rows serialize on `win32_thread_lock`,
+store immutable non-reused TIDs (no raw `Task*`), carry per-row ABA
+generations plus a completion bit for `STILL_ACTIVE` (259) exits, and
+`KMutexAbandonOwnedByTask` wakes contenders with `WAIT_ABANDONED` on task
+death. See [Process Model](../kernel/Process-Model.md#exit-time-reclamation).
+
 ## Related Pages
 
 - [PE Loader](PE-Loader.md)

@@ -40,6 +40,17 @@ int g_klog_warns = 0;
 #define KLOG_INFO(...) ((void)0)
 #define KLOG_WARN(...) (++g_klog_warns)
 
+namespace duetos::apps::browser
+{
+int g_browser_http_purge_calls = 0;
+u64 g_browser_http_purge_last_gen = 0;
+void BrowserPurgeHttpState(u64 session_generation)
+{
+    ++g_browser_http_purge_calls;
+    g_browser_http_purge_last_gen = session_generation;
+}
+} // namespace duetos::apps::browser
+
 namespace duetos::core
 {
 // Defined further down from login.cpp; NotesSave / NotesLoad call it.
@@ -1044,6 +1055,8 @@ void ResetGate()
     duetos::net::g_jar_clears = 0;
     duetos::net::g_jar_saves = 0;
     duetos::net::g_jar_save_ok = true;
+    duetos::apps::browser::g_browser_http_purge_calls = 0;
+    duetos::apps::browser::g_browser_http_purge_last_gen = 0;
     g_klog_warns = 0;
 }
 
@@ -1097,6 +1110,8 @@ void TestGateHandsDesktopToNewSession()
     RaiseGate(false);
     Admit("alice", SubmitOutcome::Opened);
     EXPECT_EQ(duetos::net::g_jar_clears, 1);
+    EXPECT_EQ(duetos::apps::browser::g_browser_http_purge_calls, 1);
+    EXPECT_EQ(duetos::apps::browser::g_browser_http_purge_last_gen, duetos::core::g_session.generation);
     EXPECT_EQ(duetos::net::g_jar_saves, 1);
     EXPECT_EQ(notes::g_len, 0u);
     EXPECT_EQ(notes::g_undo_count, 0u);
@@ -1125,6 +1140,8 @@ void TestGateHandsDesktopToNewSession()
     Logout();
     Admit("bob", SubmitOutcome::Opened);
     EXPECT_EQ(duetos::net::g_jar_clears, 3);
+    EXPECT_EQ(duetos::apps::browser::g_browser_http_purge_calls, 3);
+    EXPECT_EQ(duetos::apps::browser::g_browser_http_purge_last_gen, duetos::core::g_session.generation);
     EXPECT_TRUE(NotesEmpty());
 }
 
@@ -1153,6 +1170,8 @@ void TestSuOutsideTheGateHandsNothingOver()
     EXPECT_TRUE(LoginDesktopFollowSession());
     EXPECT_TRUE(NotesEmpty());
     EXPECT_EQ(duetos::net::g_jar_clears, clears_after_alice + 2);
+    EXPECT_EQ(duetos::apps::browser::g_browser_http_purge_calls, clears_after_alice + 2);
+    EXPECT_EQ(duetos::apps::browser::g_browser_http_purge_last_gen, duetos::core::g_session.generation);
     EXPECT_FALSE(LoginDesktopFollowSession()); // bound to bob's session now
     EXPECT_EQ(duetos::net::g_jar_clears, clears_after_alice + 2);
 

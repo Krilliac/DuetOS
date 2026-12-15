@@ -295,6 +295,15 @@ inline constexpr LockClass kLockClassIoUring = 0x17;
 /// logout / Ctrl+Alt+K). Never held across `ConsoleWrite*`, `KLOG_*`,
 /// `SerialWrite`, `Auth*`, or sleeping calls.
 inline constexpr LockClass kLockClassShellHistory = 0x18;
+/// HTTP keep-alive connection pool table lock (`net/http_pool.h`).
+/// Leaf spinlock: never held across network I/O, on_connect, or on_close.
+inline constexpr LockClass kLockClassNetHttpPool = 0x19;
+/// HTTP RFC 9111 response cache table lock (`net/http_pool.h`).
+/// Leaf spinlock: never held across network I/O, HttpResult zeroing, or body_sink.
+inline constexpr LockClass kLockClassNetHttpCache = 0x1A;
+/// Browser HTTP session-generation / pool-init latch (`apps/browser.cpp`).
+/// Leaf spinlock: released before acquiring pool or cache locks.
+inline constexpr LockClass kLockClassBrowserHttpGen = 0x1B;
 
 static_assert(kLockClassGuiSendService != kLockClassGuiSendTransaction);
 static_assert(kLockClassGuiSendService != kLockClassUnclassified);
@@ -312,6 +321,12 @@ static_assert(kLockClassIoUring != kLockClassPaging);
 static_assert(kLockClassShellHistory != kLockClassUnclassified);
 static_assert(kLockClassShellHistory != kLockClassIoUring);
 static_assert(kLockClassShellHistory != kLockClassCompositor);
+static_assert(kLockClassNetHttpPool != kLockClassUnclassified);
+static_assert(kLockClassNetHttpCache != kLockClassUnclassified);
+static_assert(kLockClassBrowserHttpGen != kLockClassUnclassified);
+static_assert(kLockClassNetHttpPool != kLockClassNetHttpCache);
+static_assert(kLockClassNetHttpCache != kLockClassBrowserHttpGen);
+static_assert(kLockClassNetHttpPool != kLockClassBrowserHttpGen);
 static_assert(kLockClassNetSocket != kLockClassNetTcb);
 static_assert(kLockClassNetTcb != kLockClassNetInterface);
 static_assert(kLockClassNetInterface != kLockClassNetArp);

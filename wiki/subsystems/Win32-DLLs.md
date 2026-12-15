@@ -239,7 +239,7 @@ named export is real. Page-level limits:
 | `mmdevapi` | 3 | `userland/libs/mmdevapi/` |
 | `mpr` | 17 | `userland/libs/mpr/` |
 | `msimg32` | 5 | `userland/libs/msimg32/` |
-| `msvcp140` | 189 | `userland/libs/msvcp140/` |
+| `msvcp140` | 203 | `userland/libs/msvcp140/` |
 | `msvcrt_32` | 152 | `userland/libs/msvcrt_32/` |
 | `msvcrt` | 212 | `userland/libs/msvcrt/` |
 | `ntdll_32` | 83 | `userland/libs/ntdll_32/` |

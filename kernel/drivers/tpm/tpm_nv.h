@@ -119,6 +119,11 @@ inline constexpr u32 kNvIndexSelfTestCounter = 0x018D0E01u;
 /// with no store means TPMBASE.DAT was deleted. Separate from the auth-store
 /// epoch so neither store's saves can move the other's floor.
 inline constexpr u32 kNvIndexBaselineCounter = 0x018D0E02u;
+/// RBAC-store rollback epoch (RBAC.DUE, security/seal_store.cpp): defined on
+/// the first counter-bound RBAC.DUE save and incremented once per save.
+/// Separate from the auth-store and baseline epochs so neither store's saves
+/// can move the other's floor.
+inline constexpr u32 kNvIndexRbacRollbackCounter = 0x018D0E03u;
 
 // TPMS_NV_PUBLIC: nvIndex(4) nameAlg(2) attributes(4) authPolicy(2+<=64) dataSize(2).
 inline constexpr u32 kMaxNvPublicBytes = 4 + 2 + 4 + 2 + 64 + 2;

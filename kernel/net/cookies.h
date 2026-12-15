@@ -164,6 +164,12 @@ duetos::u32 CookieBuildHeader(const char* host, const char* path, bool secure, d
 duetos::u32 CookieBuildHeader(const char* host, const char* path, bool secure, duetos::i64 now_unix, bool is_same_site,
                               bool is_top_level_safe_nav, char* out, duetos::u32 cap);
 
+// Lightweight check: returns true iff CookieBuildHeader would emit at least
+// one cookie for `(host, path, secure, now_unix, is_same_site, is_top_level_safe_nav)`
+// without formatting or allocating a header buffer.
+bool CookieHasMatch(const char* host, const char* path, bool secure, duetos::i64 now_unix, bool is_same_site,
+                    bool is_top_level_safe_nav);
+
 // -----------------------------------------------------------------
 // CookieJarLoad / CookieJarSave
 //

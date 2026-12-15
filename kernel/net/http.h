@@ -54,6 +54,8 @@ inline constexpr u32 kDefaultMaxRedirects = 5;
 inline constexpr u32 kRequestBufCap = 4096;      // outbound request bytes
 inline constexpr u32 kMaxCookieHeaderLen = 1024; // per-hop provider Cookie: value
 inline constexpr u32 kMaxInterimResponses = 8;   // 1xx blocks skipped before the final response
+inline constexpr u32 kHttpSpkiPinBytes = 32;     // SHA-256 leaf SPKI digest
+inline constexpr u32 kHttpMaxSpkiPins = 4;       // matches priv::kMaxSpkiPins
 
 // -----------------------------------------------------------------
 // Byte transport. Mirrors the callback shape `tls` uses so a TLS
@@ -66,6 +68,10 @@ struct HttpTransport
     i64 (*read)(void* ctx, u8* buf, u32 len);
     i64 (*write)(void* ctx, const u8* buf, u32 len);
     void* ctx;
+    // Verified leaf certificate SPKI SHA-256 recorded at TLS handshake time
+    // (used for privileged-origin pin attribution on pooled connection reuse).
+    bool has_leaf_spki = false;
+    u8 leaf_spki[kHttpSpkiPinBytes] = {};
 };
 
 enum class HttpMethod : u8
@@ -115,6 +121,11 @@ using HttpSetCookie = void (*)(const char* header_value, void* ctx);
 using HttpCookieProvider = u32 (*)(bool scheme_https, const char* host, const char* path, char* buf, u32 cap,
                                    void* ctx);
 
+// Optional lightweight check for whether `cookie_provider` would emit any
+// Cookie header for `(scheme_https, host, path)`, avoiding a 1 KB probe buffer
+// and duplicate header formatting when checking cache eligibility.
+using HttpCookieHasAny = bool (*)(bool scheme_https, const char* host, const char* path, void* ctx);
+
 // -----------------------------------------------------------------
 // Connect hook for redirect following. When a redirect points at a
 // host/port/scheme, HTTP needs a fresh transport. The caller
@@ -142,7 +153,15 @@ struct HttpRequestSpec
     const char* accept = "*/*";
     bool keep_alive = false;             // Connection: keep-alive vs close
     const char* cookie_header = nullptr; // caller-supplied Cookie: value
+    const char* authorization = nullptr; // optional Authorization: value (never cached; stripped cross-origin)
     const char* if_none_match = nullptr; // optional If-None-Match: ETag value
+
+    // Session & cache/pool policy (used by http_pool).
+    u64 session_generation = 0; // auth-session generation bound to cache entries
+    bool bypass_cache = false;  // true for privileged (pinned) origins: no response cache
+    bool require_spki_pin = false;
+    u32 required_spki_pin_count = 0;
+    u8 required_spki_pins[kHttpMaxSpkiPins][kHttpSpkiPinBytes] = {};
 
     // POST body (ignored for GET).
     const char* content_type = nullptr;
@@ -160,9 +179,10 @@ struct HttpRequestSpec
     HttpBodySink body_sink = nullptr;
     void* sink_ctx = nullptr;
 
-    // Cookie hooks (both receive cookie_ctx).
+    // Cookie hooks (all receive cookie_ctx).
     HttpSetCookie on_set_cookie = nullptr;
     HttpCookieProvider cookie_provider = nullptr;
+    HttpCookieHasAny cookie_has_any = nullptr;
     void* cookie_ctx = nullptr;
 };
 
@@ -194,6 +214,10 @@ struct HttpResult
     bool body_truncated = false;          // body exceeded cap and went to sink
     bool body_framing_complete = false;   // explicit CL/chunked/bodyless boundary cleanly reached
     bool stale_eof_before_status = false; // write fail or 0-byte EOF before status line (pooled retry cue)
+    bool has_set_cookie = false;          // final response carried at least one Set-Cookie header
+    bool request_had_cookie = false;      // request carried a Cookie header on any hop
+    bool has_leaf_spki = false;           // leaf SPKI recorded on the final transport (pooled or fresh)
+    u8 leaf_spki[kHttpSpkiPinBytes] = {};
 
     u32 redirect_count = 0;          // hops followed
     char final_url[kMaxUrlLen] = {}; // URL of the response actually returned

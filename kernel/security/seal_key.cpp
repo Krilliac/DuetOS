@@ -30,10 +30,13 @@ namespace wire = drivers::tpm::wire;
 
 constexpr u8 kKeyMagic[8] = {'D', 'U', 'E', 'T', 'S', 'E', 'A', 'L'};
 constexpr u32 kFlagCounterBound = 1u << 0;
+constexpr u32 kFlagRbacCounterBound = 1u << 1;
 
 // SEALKEY.DAT offsets (little-endian). The passphrase AEAD's associated
 // data is [0, kOffWrapped): everything before the wrapped key. The MAC
-// covers [0, kOffMac).
+// covers [0, kOffMac). In Tpm mode [kOffKdfMemory, kOffPcrMask) is unused by
+// passphrase fields; bytes [kOffRbacCounterBase, kOffRbacCounterBase + 8)
+// carry the authenticated RBAC NV counter base when kFlagRbacCounterBound is set.
 constexpr u32 kOffVersion = 8;
 constexpr u32 kOffMode = 12;
 constexpr u32 kOffFlags = 16;
@@ -41,6 +44,7 @@ constexpr u32 kOffVolumeKind = 20;
 constexpr u32 kOffVolumeId = 24;
 constexpr u32 kOffInstallId = 40;
 constexpr u32 kOffCounterBase = 56;
+constexpr u32 kOffRbacCounterBase = 64; // Tpm mode only (overlaps unused KDF area)
 constexpr u32 kOffKdfMemory = 64;
 constexpr u32 kOffKdfTime = 68;
 constexpr u32 kOffKdfLanes = 72;
@@ -91,18 +95,26 @@ void EncodeMeta(const SealKeyMeta& meta, u8 file[kSealKeyFileBytes])
     Copy(file, kKeyMagic, sizeof(kKeyMagic));
     PutU32(file + kOffVersion, kSealKeyVersion);
     PutU32(file + kOffMode, static_cast<u32>(meta.mode));
-    PutU32(file + kOffFlags, meta.counter_bound ? kFlagCounterBound : 0u);
+    const u32 flags =
+        (meta.counter_bound ? kFlagCounterBound : 0u) | (meta.rbac_counter_bound ? kFlagRbacCounterBound : 0u);
+    PutU32(file + kOffFlags, flags);
     PutU32(file + kOffVolumeKind, meta.binding.volume_kind);
     Copy(file + kOffVolumeId, meta.binding.volume_id, kVolumeIdBytes);
     Copy(file + kOffInstallId, meta.binding.install_id, kInstallIdBytes);
     PutU64(file + kOffCounterBase, meta.counter_base);
+    if (meta.mode == SealMode::Tpm && meta.rbac_counter_bound)
+        PutU64(file + kOffRbacCounterBase, meta.rbac_counter_base);
 }
 
 void DecodeMeta(const u8 file[kSealKeyFileBytes], SealKeyMeta* meta)
 {
+    const u32 flags = GetU32(file + kOffFlags);
     meta->mode = static_cast<SealMode>(GetU32(file + kOffMode));
-    meta->counter_bound = (GetU32(file + kOffFlags) & kFlagCounterBound) != 0;
+    meta->counter_bound = (flags & kFlagCounterBound) != 0;
     meta->counter_base = GetU64(file + kOffCounterBase);
+    meta->rbac_counter_bound = (flags & kFlagRbacCounterBound) != 0;
+    meta->rbac_counter_base =
+        (meta->mode == SealMode::Tpm && meta->rbac_counter_bound) ? GetU64(file + kOffRbacCounterBase) : 0;
     meta->binding.volume_kind = GetU32(file + kOffVolumeKind);
     Copy(meta->binding.volume_id, file + kOffVolumeId, kVolumeIdBytes);
     Copy(meta->binding.install_id, file + kOffInstallId, kInstallIdBytes);
@@ -144,16 +156,19 @@ bool KeyFileWellFormed(const u8* file, u32 len)
     }
     if (GetU32(file + kOffVersion) != kSealKeyVersion)
         return false;
-    if ((GetU32(file + kOffFlags) & ~kFlagCounterBound) != 0)
+    const u32 flags = GetU32(file + kOffFlags);
+    if ((flags & ~(kFlagCounterBound | kFlagRbacCounterBound)) != 0)
         return false;
     if (GetU32(file + kOffReserved0) != 0 || GetU32(file + kOffReserved1) != 0)
         return false;
     const u32 mode = GetU32(file + kOffMode);
-    const bool bound = (GetU32(file + kOffFlags) & kFlagCounterBound) != 0;
+    const bool bound = (flags & kFlagCounterBound) != 0;
+    const bool rbac_bound = (flags & kFlagRbacCounterBound) != 0;
     if (mode == static_cast<u32>(SealMode::Passphrase))
     {
         // No TPM: never counter-bound, no TPM blob.
-        if (bound || GetU64(file + kOffCounterBase) != 0 || !AllZero(file + kOffPcrMask, kOffMac - kOffPcrMask))
+        if (bound || rbac_bound || GetU64(file + kOffCounterBase) != 0 ||
+            !AllZero(file + kOffPcrMask, kOffMac - kOffPcrMask))
             return false;
         const u32 mem = GetU32(file + kOffKdfMemory);
         const u32 time = GetU32(file + kOffKdfTime);
@@ -163,8 +178,18 @@ bool KeyFileWellFormed(const u8* file, u32 len)
     }
     if (mode == static_cast<u32>(SealMode::Tpm))
     {
-        if (!AllZero(file + kOffKdfMemory, kOffPcrMask - kOffKdfMemory))
+        if (rbac_bound && !bound)
             return false;
+        if (rbac_bound)
+        {
+            if (!AllZero(file + kOffRbacCounterBase + 8, kOffPcrMask - (kOffRbacCounterBase + 8)))
+                return false;
+        }
+        else
+        {
+            if (!AllZero(file + kOffKdfMemory, kOffPcrMask - kOffKdfMemory))
+                return false;
+        }
         if (!bound && GetU64(file + kOffCounterBase) != 0)
             return false;
         const u16 priv = GetU16(file + kOffPrivLen);
@@ -201,17 +226,41 @@ CounterAnchor ReadCounterAnchor(const SealPlatform& p)
     return CounterAnchor::Unknown;
 }
 
-// A well-formed key file passes the anchor when it is counter-bound (its
-// store's epoch check reads the counter itself) or the TPM holds no counter.
+CounterAnchor ReadRbacCounterAnchor(const SealPlatform& p)
+{
+    if (!p.tpm_present(p.ctx) || p.rbac_counter_read == nullptr)
+        return CounterAnchor::Absent;
+    u64 value = 0;
+    const TpmNvError e = p.rbac_counter_read(p.ctx, &value);
+    if (e == TpmNvError::NotDefined)
+        return CounterAnchor::Absent;
+    if (e == TpmNvError::None || e == TpmNvError::Uninitialized)
+        return CounterAnchor::Present;
+    return CounterAnchor::Unknown;
+}
+
+// A well-formed key file passes the anchor when every TPM counter that exists
+// on this machine is bound by the key file's flags (an unbound key file never
+// unlocks while the TPM holds a rollback counter).
 SealUnlockResult CheckAnchor(const SealPlatform& p, const u8 file[kSealKeyFileBytes])
 {
-    if ((GetU32(file + kOffFlags) & kFlagCounterBound) != 0)
-        return SealUnlockResult::Unlocked;
-    const CounterAnchor anchor = ReadCounterAnchor(p);
-    if (anchor == CounterAnchor::Present)
-        return SealUnlockResult::Downgraded;
-    if (anchor == CounterAnchor::Unknown)
-        return SealUnlockResult::AnchorUnknown;
+    const u32 flags = GetU32(file + kOffFlags);
+    if ((flags & kFlagCounterBound) == 0)
+    {
+        const CounterAnchor anchor = ReadCounterAnchor(p);
+        if (anchor == CounterAnchor::Present)
+            return SealUnlockResult::Downgraded;
+        if (anchor == CounterAnchor::Unknown)
+            return SealUnlockResult::AnchorUnknown;
+    }
+    if ((flags & kFlagRbacCounterBound) == 0)
+    {
+        const CounterAnchor rbac_anchor = ReadRbacCounterAnchor(p);
+        if (rbac_anchor == CounterAnchor::Present)
+            return SealUnlockResult::Downgraded;
+        if (rbac_anchor == CounterAnchor::Unknown)
+            return SealUnlockResult::AnchorUnknown;
+    }
     return SealUnlockResult::Unlocked;
 }
 
@@ -287,6 +336,7 @@ SealUnlockResult UnlockChecked(const SealPlatform& p, const u8 file[kSealKeyFile
     }
     out->meta = meta;
     SealDeriveKey(irk, meta.binding.install_id, SealKeyPurpose::AuthStore, out->k_auth);
+    SealDeriveKey(irk, meta.binding.install_id, SealKeyPurpose::RbacStore, out->k_rbac);
     out->epoch = 0;
     out->epoch_known = false;
     crypto::VolatileZero(irk, sizeof(irk));
@@ -306,8 +356,19 @@ void SealDeriveKey(const u8 irk[kIrkBytes], const u8 install_id[kInstallIdBytes]
 {
     static constexpr char kInfoMeta[] = "duetos/seal/v1/meta";
     static constexpr char kInfoAuth[] = "duetos/seal/v1/auth";
-    const char* info = (purpose == SealKeyPurpose::Meta) ? kInfoMeta : kInfoAuth;
-    const u32 info_len = (purpose == SealKeyPurpose::Meta) ? sizeof(kInfoMeta) - 1 : sizeof(kInfoAuth) - 1;
+    static constexpr char kInfoRbac[] = "duetos/seal/v1/rbac";
+    const char* info = kInfoAuth;
+    u32 info_len = sizeof(kInfoAuth) - 1;
+    if (purpose == SealKeyPurpose::Meta)
+    {
+        info = kInfoMeta;
+        info_len = sizeof(kInfoMeta) - 1;
+    }
+    else if (purpose == SealKeyPurpose::RbacStore)
+    {
+        info = kInfoRbac;
+        info_len = sizeof(kInfoRbac) - 1;
+    }
     (void)crypto::HkdfSha256(install_id, kInstallIdBytes, irk, kIrkBytes, reinterpret_cast<const u8*>(info), info_len,
                              out, kKeyBytes);
 }
@@ -359,9 +420,11 @@ SealProvisionResult SealKeyProvision(const SealPlatform& p, SealMode mode, const
     // The TPM anchor: an existing counter with no key file is a removed key
     // file (or another install's TPM), never a first boot.
     const CounterAnchor anchor = ReadCounterAnchor(p);
-    if (anchor == CounterAnchor::Unknown)
+    const CounterAnchor rbac_anchor = ReadRbacCounterAnchor(p);
+    if (anchor == CounterAnchor::Unknown || rbac_anchor == CounterAnchor::Unknown)
         return SealProvisionResult::CounterUnavailable;
-    if (anchor == CounterAnchor::Present && (mode == SealMode::Passphrase || !reprovision))
+    if ((anchor == CounterAnchor::Present || rbac_anchor == CounterAnchor::Present) &&
+        (mode == SealMode::Passphrase || !reprovision))
         return SealProvisionResult::CounterExists;
 
     if (mode == SealMode::Passphrase && !PassphraseLengthOk(passphrase, passphrase_len))
@@ -404,6 +467,28 @@ SealProvisionResult SealKeyProvision(const SealPlatform& p, SealMode mode, const
         {
             crypto::VolatileZero(irk, sizeof(irk));
             return SealProvisionResult::CounterUnavailable;
+        }
+
+        if (meta.counter_bound && p.rbac_counter_ensure != nullptr)
+        {
+            u64 rbac_value = 0;
+            const TpmNvError re = p.rbac_counter_ensure(p.ctx, &rbac_value);
+            if (re == TpmNvError::None)
+            {
+                meta.rbac_counter_bound = true;
+                meta.rbac_counter_base = rbac_value;
+            }
+            else if (anchor == CounterAnchor::Absent && rbac_anchor == CounterAnchor::Absent &&
+                     (re == TpmNvError::AuthFailed || re == TpmNvError::NvSpaceExhausted))
+            {
+                meta.rbac_counter_bound = false;
+                meta.rbac_counter_base = 0;
+            }
+            else
+            {
+                crypto::VolatileZero(irk, sizeof(irk));
+                return SealProvisionResult::CounterUnavailable;
+            }
         }
     }
 
@@ -460,6 +545,7 @@ SealProvisionResult SealKeyProvision(const SealPlatform& p, SealMode mode, const
     }
     out->meta = meta;
     SealDeriveKey(irk, binding.install_id, SealKeyPurpose::AuthStore, out->k_auth);
+    SealDeriveKey(irk, binding.install_id, SealKeyPurpose::RbacStore, out->k_rbac);
     out->epoch = 0;
     out->epoch_known = false;
     crypto::VolatileZero(irk, sizeof(irk));
