@@ -55,10 +55,15 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
+
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 
 namespace
 {
@@ -718,6 +723,14 @@ template <typename Fn> bool ChildPanics(Fn fn)
     const pid_t pid = fork();
     if (pid == 0)
     {
+        // The abort is the expected outcome, so keep it from writing a core
+        // dump. RLIMIT_CORE covers file cores; PR_SET_DUMPABLE also covers a
+        // piped core_pattern (WSL's crash collector keeps every dump).
+        const rlimit noCore{0, 0};
+        setrlimit(RLIMIT_CORE, &noCore);
+#if defined(__linux__)
+        prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+#endif
         fn();
         std::_Exit(0);
     }
