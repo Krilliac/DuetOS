@@ -564,22 +564,14 @@ see [`AppWidgets`](../subsystems/AppWidgets.md).
 
 ### RBAC + elevation broker — v1 follow-ups
 
-- **v1 — Persistence (Auth landed in sealing slice 4; RBAC residual).**
-  The account table is durable on an installed system: `AUTH.DUE` on the
-  install-recorded system FAT32 volume, sealed (ChaCha20-Poly1305) under a
-  key derived from the per-install root key in `SEALKEY.DAT` (TPM PolicyPCR
-  seal, or an Argon2id boot passphrase on TPM-less machines), with a TPM NV
-  rollback counter. See [Sealing](../security/Sealing.md). Not
-  `/system/secrets/`: that RamVol path is only the RAM-only store of a
-  machine without an installed system volume. Remaining: `RbacInit` still
-  persists `/system/secrets/rbac.duet` (RamVol) under the in-kernel constant
-  `kRbacDefaultBootSealKey`. Move it under the install root key next to
-  `AUTH.DUE` in a later sealing slice.
+(Argon2id password hashing and durable per-install sealed persistence for both
+`AUTH.DUE` and `RBAC.DUE` have landed — see [Sealing](../security/Sealing.md)
+and [RBAC and Elevation](../security/RBAC-and-Elevation.md).)
+
 - **v1 — First-boot installer flow.** Replace the per-boot random
   admin one-time password (deep-pass A-S3; printed to COM1 only, never
   to the console) with a userland
   install wizard launched by init when the system volume has no sealed store yet (no `AUTH.DUE`).
-  Blocks on the persistence work above.
 - **v1 — Secure Attention Key.** Reserve Ctrl+Alt+Del at the
   PS/2 driver level → kernel-drawn full-screen broker prompt, so
   a paranoid user can force a known-good prompt. The v0 modal is

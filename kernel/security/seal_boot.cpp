@@ -12,6 +12,7 @@
 #include "mm/kheap.h"
 #include "security/auth.h"
 #include "security/persistence.h"
+#include "security/rbac.h"
 #include "security/seal_console.h"
 #include "security/seal_key.h"
 #include "util/random.h"
@@ -46,6 +47,9 @@ const fs::fat32::Volume* g_volume = nullptr;
 SealBinding g_binding{};
 SealUnlocked g_unlocked{};
 SealScratch g_scratch{};
+SealRbacStoreState g_rbac_state{};
+SealScratch g_rbac_scratch{};
+bool g_rbac_legacy_on_disk = false;
 bool g_warned_no_barrier = false;
 
 // The system volume the key is bound to, if it is still the selected one
@@ -201,6 +205,21 @@ tpm::TpmNvError CounterIncrement(void*, u64* out)
     return CounterResult(tpm::TpmNvCounterIncrement(tpm::nv::kNvIndexRollbackCounter), out);
 }
 
+tpm::TpmNvError RbacCounterEnsure(void*, u64* out)
+{
+    return CounterResult(tpm::TpmNvCounterEnsure(tpm::nv::kNvIndexRbacRollbackCounter), out);
+}
+
+tpm::TpmNvError RbacCounterRead(void*, u64* out)
+{
+    return CounterResult(tpm::TpmNvCounterRead(tpm::nv::kNvIndexRbacRollbackCounter), out);
+}
+
+tpm::TpmNvError RbacCounterIncrement(void*, u64* out)
+{
+    return CounterResult(tpm::TpmNvCounterIncrement(tpm::nv::kNvIndexRbacRollbackCounter), out);
+}
+
 // The seal core's root key, passphrase salt and every AUTH.DUE nonce. An
 // unseeded pool (no RDSEED/RDRAND, TPM or virtio-rng credit yet) is only the
 // TSC-seeded DRBG, so the draw fails and the core refuses (NoEntropy): the
@@ -236,6 +255,85 @@ SealPlatform MakePlatform()
     p.counter_increment = CounterIncrement;
     p.random = Random;
     return p;
+}
+
+SealPlatform MakeRbacPlatform()
+{
+    SealPlatform p = MakePlatform();
+    p.counter_ensure = RbacCounterEnsure;
+    p.counter_read = RbacCounterRead;
+    p.counter_increment = RbacCounterIncrement;
+    return p;
+}
+
+// --- RBAC.DUE as rbac sees it ------------------------------------------------
+
+RbacSealedLoad RbacStoreLoad(void*, u8* plain, u32 cap, u32* out_len)
+{
+    switch (SealRbacStoreLoad(MakeRbacPlatform(), g_unlocked, &g_rbac_state, &g_rbac_scratch, plain, cap, out_len))
+    {
+    case SealStoreLoadResult::Ok:
+        return RbacSealedLoad::Ok;
+    case SealStoreLoadResult::NoStore:
+        return RbacSealedLoad::NoStore;
+    case SealStoreLoadResult::Unreadable:
+        KLOG_WARN("seal", "RBAC.DUE does not authenticate (tampered or corrupt): kept, RBAC RAM-only");
+        return RbacSealedLoad::Unreadable;
+    case SealStoreLoadResult::RolledBack:
+        KLOG_WARN("seal", "RBAC.DUE epoch does not match the TPM counter (rollback or deletion): kept, RBAC RAM-only");
+        return RbacSealedLoad::RolledBack;
+    case SealStoreLoadResult::CounterError:
+        KLOG_WARN("seal", "TPM rollback counter unavailable for counter-bound RBAC store: RAM-only");
+        return RbacSealedLoad::CounterError;
+    case SealStoreLoadResult::IoError:
+        break;
+    }
+    KLOG_WARN("seal", "RBAC.DUE could not be read or committed: RAM-only");
+    return RbacSealedLoad::IoError;
+}
+
+bool RbacStoreSave(void*, const u8* plain, u32 len)
+{
+    switch (SealRbacStoreSave(MakeRbacPlatform(), g_unlocked, &g_rbac_state, &g_rbac_scratch, plain, len))
+    {
+    case SealStoreSaveResult::Saved:
+        return true;
+    case SealStoreSaveResult::CounterError:
+        KLOG_WARN("seal", "TPM RBAC rollback counter failed or moved during a save: no further RBAC saves this boot");
+        return false;
+    case SealStoreSaveResult::EpochUnknown:
+        KLOG_WARN("seal", "RBAC store save refused: store epoch unknown this boot");
+        return false;
+    case SealStoreSaveResult::NoEntropy:
+        security::PersistenceArmDeferredSeal();
+        KLOG_WARN("seal", "RBAC store save refused: kernel entropy pool not seeded from a hardware RNG (no nonce)");
+        return false;
+    case SealStoreSaveResult::WriteFailed:
+        break;
+    }
+    KLOG_WARN("seal", "RBAC store save failed (system volume write)");
+    return false;
+}
+
+bool RemoveIfPresent(const char* path);
+
+bool RbacReadLegacy(void*, u8* out, u32 cap, u32* out_len)
+{
+    g_rbac_legacy_on_disk = false;
+    if (ReadFile(nullptr, kRbacLegacyPath, out, cap, out_len) == SealFileRead::Ok)
+    {
+        g_rbac_legacy_on_disk = true;
+        return true;
+    }
+    return false;
+}
+
+bool RbacRemoveLegacy(void*)
+{
+    if (!g_rbac_legacy_on_disk)
+        return true;
+    g_rbac_legacy_on_disk = false;
+    return RemoveIfPresent(kRbacLegacyPath);
 }
 
 // --- AUTH.DUE as auth sees it ------------------------------------------------
@@ -429,14 +527,19 @@ SealProvisionResult Reprovision(const SealPlatform& p)
 {
     if (!core::RandomIsSeeded())
         return SealProvisionResult::NoEntropy;
-    if (!RemoveIfPresent(kStoreStaging) || !RemoveIfPresent(kStorePath) || !RemoveIfPresent(kSealKeyPath))
+    if (!RemoveIfPresent(kRbacStoreStaging) || !RemoveIfPresent(kRbacStorePath) || !RemoveIfPresent(kStoreStaging) ||
+        !RemoveIfPresent(kStorePath) || !RemoveIfPresent(kSealKeyPath))
     {
-        KLOG_WARN("seal", "re-provision: the old SEALKEY.DAT / AUTH.DUE could not be removed");
+        KLOG_WARN("seal", "re-provision: the old SEALKEY.DAT / AUTH.DUE / RBAC.DUE could not be removed");
         return SealProvisionResult::WriteFailed;
     }
     const SealProvisionResult r = SealKeyProvision(p, SealMode::Tpm, nullptr, 0, g_binding, &g_unlocked, true);
     if (r == SealProvisionResult::Provisioned)
-        KLOG_WARN("seal", "operator re-provisioned the install root key: previous accounts discarded");
+    {
+        g_rbac_state = SealRbacStoreState{};
+        g_rbac_state.reprovisioned = true;
+        KLOG_WARN("seal", "operator re-provisioned the install root key: previous accounts and RBAC discarded");
+    }
     return r;
 }
 
@@ -494,7 +597,10 @@ bool Provision(bool reprovision_confirmed)
         // never fall back to another store.
         if (anchored || r == SealProvisionResult::AlreadyProvisioned || r == SealProvisionResult::CounterExists ||
             r == SealProvisionResult::CounterUnavailable)
+        {
             AuthSealedStoreUnavailable();
+            RbacSealedStoreUnavailable();
+        }
         return false;
     }
     KLOG_INFO("seal", "provisioned a new install root key (SEALKEY.DAT)");
@@ -517,6 +623,7 @@ void SealBootAttach()
         {
             KLOG_WARN("seal", "system volume unavailable (possible tampering): auth store not attached, RAM-only");
             AuthSealedStoreUnavailable();
+            RbacSealedStoreUnavailable();
         }
         else
         {
@@ -529,8 +636,11 @@ void SealBootAttach()
     {
         KLOG_WARN("seal", "system volume has no valid install record: auth store not attached, RAM-only");
         AuthSealedStoreUnavailable();
+        RbacSealedStoreUnavailable();
         return;
     }
+    g_rbac_state = SealRbacStoreState{};
+    g_rbac_legacy_on_disk = false;
     g_volume = v;
     g_binding.volume_kind = static_cast<u32>(rec.identity.kind);
     for (u32 i = 0; i < kVolumeIdBytes; ++i)
@@ -563,6 +673,7 @@ void SealBootAttach()
         arch::SerialWrite(UnlockResultName(ur));
         arch::SerialWrite("; accounts RAM-only this boot\n");
         AuthSealedStoreUnavailable();
+        RbacSealedStoreUnavailable();
         return;
     }
     AnnounceProtection(g_unlocked.meta);
@@ -584,6 +695,28 @@ void SealBootAttach()
         break;
     case AuthSealedAttach::MigrationFailed:
         arch::SerialWrite("[seal] auth store could not be created: accounts RAM-only\n");
+        break;
+    }
+
+    RbacSealedStore rbac_store{};
+    rbac_store.load = RbacStoreLoad;
+    rbac_store.save = RbacStoreSave;
+    rbac_store.read_legacy = RbacReadLegacy;
+    rbac_store.remove_legacy = RbacRemoveLegacy;
+    rbac_store.ctx = nullptr;
+    switch (RbacAttachSealedStore(rbac_store))
+    {
+    case RbacSealedAttach::Restored:
+        arch::SerialWrite("[seal] rbac store unlocked and restored\n");
+        break;
+    case RbacSealedAttach::Migrated:
+        arch::SerialWrite("[seal] rbac store created from the current roles\n");
+        break;
+    case RbacSealedAttach::Blocked:
+        arch::SerialWrite("[seal] rbac store present but unusable: RBAC RAM-only, store kept\n");
+        break;
+    case RbacSealedAttach::MigrationFailed:
+        arch::SerialWrite("[seal] rbac store could not be created: RBAC RAM-only\n");
         break;
     }
 }

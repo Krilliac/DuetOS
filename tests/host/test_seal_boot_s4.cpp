@@ -45,6 +45,7 @@
 #include "mm/kheap.h"
 #include "security/auth.h"
 #include "security/persistence.h"
+#include "security/rbac.h"
 #include "security/seal_boot.h"
 #include "security/seal_console.h"
 #include "security/seal_key.h"
@@ -89,6 +90,8 @@ int g_unseeded_checks_left = 0; // if > 0, return false this many times before c
 
 duetos::u32 g_unavailable_calls = 0;
 duetos::u32 g_attach_calls = 0;
+duetos::u32 g_rbac_unavailable_calls = 0;
+duetos::u32 g_rbac_attach_calls = 0;
 duetos::core::AuthSealedAttach g_attach_result = duetos::core::AuthSealedAttach::Blocked;
 duetos::core::AuthSealedStore g_attached_store{};
 bool g_has_attached_store = false;
@@ -195,6 +198,20 @@ AuthSealedAttach AuthAttachSealedStore(const AuthSealedStore& store)
     return g_attach_result;
 }
 } // namespace duetos::core
+
+namespace duetos::security
+{
+void RbacSealedStoreUnavailable()
+{
+    ++g_rbac_unavailable_calls;
+}
+RbacSealedAttach RbacAttachSealedStore(const RbacSealedStore& store)
+{
+    ++g_rbac_attach_calls;
+    (void)store;
+    return RbacSealedAttach::Restored;
+}
+} // namespace duetos::security
 
 namespace duetos::fs
 {
@@ -444,11 +461,15 @@ void Boot()
     g_unlock_prompts = 0;
     g_unavailable_calls = 0;
     g_attach_calls = 0;
+    g_rbac_unavailable_calls = 0;
+    g_rbac_attach_calls = 0;
     g_attach_result = AuthSealedAttach::Blocked;
     g_attached_store = {};
     g_has_attached_store = false;
     duetos::security::SealBootAttach();
     EXPECT_EQ(g_unscoped_writes, 0u); // every mutation ran under SystemFileWriteScope
+    EXPECT_EQ(g_rbac_unavailable_calls, g_unavailable_calls);
+    EXPECT_EQ(g_rbac_attach_calls, g_attach_calls);
 }
 
 bool Has(const char* path)

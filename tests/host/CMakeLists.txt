@@ -6241,6 +6241,35 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
 )
 
+# W4-2: RBAC sealed store (/RBAC.DUE under K_rbac, TPM NV rollback counter,
+# per-boot random RAM key, and one-time legacy constant-key migration).
+add_host_test(rbac_sealed_w4)
+target_compile_definitions(test_rbac_sealed_w4 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_rbac_sealed_w4
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_key.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_store.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_rbac_sealed_w4 PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+target_link_libraries(test_rbac_sealed_w4 PRIVATE Threads::Threads)
+add_test(
+    NAME rbac_seal_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-rbac-seal-contract.py"
+)
+
 # b2f: a FAT32 chain link that cannot be read (or is free / reserved / bad /
 # out of range) is an I/O error, never the end of the chain. A fault device
 # fails chosen FAT-sector reads (incl. fail-then-succeed); create, append,

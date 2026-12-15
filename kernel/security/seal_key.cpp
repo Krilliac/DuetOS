@@ -287,6 +287,7 @@ SealUnlockResult UnlockChecked(const SealPlatform& p, const u8 file[kSealKeyFile
     }
     out->meta = meta;
     SealDeriveKey(irk, meta.binding.install_id, SealKeyPurpose::AuthStore, out->k_auth);
+    SealDeriveKey(irk, meta.binding.install_id, SealKeyPurpose::RbacStore, out->k_rbac);
     out->epoch = 0;
     out->epoch_known = false;
     crypto::VolatileZero(irk, sizeof(irk));
@@ -306,8 +307,19 @@ void SealDeriveKey(const u8 irk[kIrkBytes], const u8 install_id[kInstallIdBytes]
 {
     static constexpr char kInfoMeta[] = "duetos/seal/v1/meta";
     static constexpr char kInfoAuth[] = "duetos/seal/v1/auth";
-    const char* info = (purpose == SealKeyPurpose::Meta) ? kInfoMeta : kInfoAuth;
-    const u32 info_len = (purpose == SealKeyPurpose::Meta) ? sizeof(kInfoMeta) - 1 : sizeof(kInfoAuth) - 1;
+    static constexpr char kInfoRbac[] = "duetos/seal/v1/rbac";
+    const char* info = kInfoAuth;
+    u32 info_len = sizeof(kInfoAuth) - 1;
+    if (purpose == SealKeyPurpose::Meta)
+    {
+        info = kInfoMeta;
+        info_len = sizeof(kInfoMeta) - 1;
+    }
+    else if (purpose == SealKeyPurpose::RbacStore)
+    {
+        info = kInfoRbac;
+        info_len = sizeof(kInfoRbac) - 1;
+    }
     (void)crypto::HkdfSha256(install_id, kInstallIdBytes, irk, kIrkBytes, reinterpret_cast<const u8*>(info), info_len,
                              out, kKeyBytes);
 }
@@ -460,6 +472,7 @@ SealProvisionResult SealKeyProvision(const SealPlatform& p, SealMode mode, const
     }
     out->meta = meta;
     SealDeriveKey(irk, binding.install_id, SealKeyPurpose::AuthStore, out->k_auth);
+    SealDeriveKey(irk, binding.install_id, SealKeyPurpose::RbacStore, out->k_rbac);
     out->epoch = 0;
     out->epoch_known = false;
     crypto::VolatileZero(irk, sizeof(irk));

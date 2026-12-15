@@ -82,6 +82,9 @@ inline constexpr char kSealKeyPath[] = "/SEALKEY.DAT";
 inline constexpr char kSealKeyStaging[] = "/SEALKEY.DAT.tmp";
 inline constexpr char kStorePath[] = "/AUTH.DUE";
 inline constexpr char kStoreStaging[] = "/AUTH.DUE.tmp";
+inline constexpr char kRbacStorePath[] = "/RBAC.DUE";
+inline constexpr char kRbacStoreStaging[] = "/RBAC.DUE.tmp";
+inline constexpr char kRbacLegacyPath[] = "/RBAC.DUET";
 
 inline constexpr u32 kIrkBytes = 32;
 inline constexpr u32 kKeyBytes = 32;
@@ -156,6 +159,7 @@ struct SealUnlocked
 {
     SealKeyMeta meta;
     u8 k_auth[kKeyBytes];
+    u8 k_rbac[kKeyBytes];
     u64 epoch;
     bool epoch_known; // false until SealStoreLoad decided the epoch
 };
@@ -209,6 +213,7 @@ enum class SealKeyPurpose : u8
 {
     Meta,      // SEALKEY.DAT metadata MAC
     AuthStore, // AUTH.DUE AEAD
+    RbacStore, // RBAC.DUE AEAD
 };
 
 /// HKDF-SHA256(salt = install_id, ikm = IRK, info = "duetos/seal/v1/<purpose>").
@@ -368,5 +373,35 @@ bool SealStoreEncode(const u8 k_auth[kKeyBytes], u64 epoch, const u8 nonce[12], 
 /// Decode: false on malformed / unauthenticated input; `plain` untouched then.
 bool SealStoreDecode(const u8 k_auth[kKeyBytes], const u8* in, u32 in_len, u64* out_epoch, u8* plain, u32 cap,
                      u32* out_len);
+
+// --- Durable RBAC store (RBAC.DUE) ----------------------------------------
+
+/// Per-boot state for RBAC.DUE (separate TPM NV rollback counter from AUTH.DUE).
+struct SealRbacStoreState
+{
+    u64 epoch;
+    u64 counter_base;
+    bool counter_defined;
+    bool epoch_known;
+    bool reprovisioned; // set only after an operator-confirmed reprovision this boot
+};
+
+/// Read RBAC.DUE (+ .tmp) under `unlocked.k_rbac`, apply SealEpochDecide against
+/// the RBAC rollback counter (`rbac_p.counter_*`), finish a torn save, and drop
+/// a stale .tmp.
+SealStoreLoadResult SealRbacStoreLoad(const SealPlatform& rbac_p, const SealUnlocked& unlocked,
+                                      SealRbacStoreState* state, SealScratch* scratch, u8* plain, u32 cap,
+                                      u32* out_len);
+
+/// Seal `plain` under `unlocked.k_rbac` and commit RBAC.DUE with stage ->
+/// NV_Increment -> rename ordering. Draws the nonce before touching disk or TPM.
+SealStoreSaveResult SealRbacStoreSave(const SealPlatform& rbac_p, const SealUnlocked& unlocked,
+                                      SealRbacStoreState* state, SealScratch* scratch, const u8* plain, u32 len);
+
+/// RBAC.DUE envelope helpers (exposed for tests).
+bool SealRbacStoreEncode(const u8 k_rbac[kKeyBytes], u64 epoch, const u8 nonce[12], const u8* plain, u32 len, u8* out,
+                         u32 cap, u32* out_len);
+bool SealRbacStoreDecode(const u8 k_rbac[kKeyBytes], const u8* in, u32 in_len, u64* out_epoch, u8* plain, u32 cap,
+                         u32* out_len);
 
 } // namespace duetos::security::seal
