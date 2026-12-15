@@ -1183,7 +1183,6 @@ void TestW43dScrubbingRaceAndCookieBypass()
         // claims a slot still being zeroed by SecureZeroLocal outside the lock,
         // corrupting body bytes observed on LookupAndMaterialize.
         constexpr u32 kBodySize = kMaxCacheBodyBytes;
-        std::atomic<bool> stop{false};
         std::atomic<u32> corruptions{0};
         std::atomic<u64> gen{1};
 
@@ -1195,7 +1194,7 @@ void TestW43dScrubbingRaceAndCookieBypass()
         for (u32 w = 0u; w < kWriters; ++w)
         {
             threads.emplace_back(
-                [w, &cache, &stop, &corruptions, &gen, ok_res]()
+                [w, &cache, &corruptions, &gen, ok_res]()
                 {
                     auto write_buf = std::make_unique<u8[]>(kBodySize);
                     auto read_buf = std::make_unique<u8[]>(kBodySize);
@@ -1204,7 +1203,7 @@ void TestW43dScrubbingRaceAndCookieBypass()
                     char url[64];
                     std::snprintf(url, sizeof(url), "https://race.test/w%u", w);
 
-                    for (u32 iter = 0u; iter < 150u && !stop.load(std::memory_order_relaxed); ++iter)
+                    for (u32 iter = 0u; iter < 150u; ++iter)
                     {
                         const u64 g = gen.load(std::memory_order_acquire);
                         (void)cache->Store(HttpMethod::Get, url, ok_res, write_buf.get(), kBodySize, 7100u + iter, g);
@@ -1242,10 +1241,10 @@ void TestW43dScrubbingRaceAndCookieBypass()
         for (u32 s = 0u; s < kScrubbers; ++s)
         {
             threads.emplace_back(
-                [s, &cache, &stop, &gen]()
+                [s, &cache, &gen]()
                 {
                     char url[64];
-                    for (u32 iter = 0u; iter < 150u && !stop.load(std::memory_order_relaxed); ++iter)
+                    for (u32 iter = 0u; iter < 150u; ++iter)
                     {
                         if (s == 0u)
                         {
@@ -1263,7 +1262,6 @@ void TestW43dScrubbingRaceAndCookieBypass()
 
         for (auto& th : threads)
             th.join();
-        stop.store(true, std::memory_order_relaxed);
         EXPECT_EQ(corruptions.load(), 0u);
         cache->Reset();
     }

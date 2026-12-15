@@ -193,7 +193,8 @@ on login, logout and `su`, purging both pool and cache and rejecting late
 releases from older sessions. Purges, resets, invalidations, `no-store`
 evictions, and dropped `304` entries detach slots under a `scrubbing` guard
 (skipped by concurrent `Store` calls) and volatile-zero cached bodies,
-headers, and ETags outside the cache lock. Privileged (pinned) origins bypass the response cache and reuse a pooled TLS connection only when
+headers, and ETags outside the cache lock. Privileged (pinned) origins
+bypass the response cache and reuse a pooled TLS connection only when
 its recorded leaf SPKI matches a pin. `TlsState` is owned by the connection
 and freed in `BrowserHttpClose` (`HttpClose`). Both tables and the session
 latch are protected by lockdep-registered spinlocks (`kLockClassNetHttpPool`,

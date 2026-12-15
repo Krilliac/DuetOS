@@ -939,6 +939,73 @@ void TestCookieHasMatchEquivalence()
     EXPECT_TRUE(false_cases > 100u);
     CookieJarClear();
 }
+
+// W4-3e: CookieBuildHeader must emit only whole name=value pairs that fit,
+// drop the rest in longest-path-first order, never emit a trailing "; ",
+// write nothing on cap 0, write only NUL on cap 1, and return strlen(out).
+void TestCookieBuildHeaderWholePairs()
+{
+    CookieJarClear();
+    // Three cookies with distinct path lengths so longest-path-first order is
+    // deterministic:
+    //   1. "/a/b/c" -> "alpha=12345" (len 11)
+    //   2. "/a/b"   -> "beta=67890"  (with "; ": len 12, total 23)
+    //   3. "/"      -> "c=z"         (with "; ": len 5,  total 28)
+    // Notice cookie 3 ("c=z", 3 bytes) is shorter than cookie 1 and cookie 2:
+    // it must NOT leapfrog an omitted more-specific cookie.
+    CookieSetFromHeader("trunc.test", "/", "c=z; Path=/", kNow, false);
+    CookieSetFromHeader("trunc.test", "/a/b", "beta=67890; Path=/a/b", kNow, false);
+    CookieSetFromHeader("trunc.test", "/a/b/c", "alpha=12345; Path=/a/b/c", kNow, false);
+
+    // cap == 0: writes nothing (sentinel intact), returns 0.
+    {
+        char sentinel[8];
+        std::memset(sentinel, 0x5A, sizeof(sentinel));
+        const u32 n = CookieBuildHeader("trunc.test", "/a/b/c/x", false, kNow, true, true, sentinel, 0u);
+        EXPECT_EQ(n, 0u);
+        for (char ch : sentinel)
+            EXPECT_EQ(ch, 0x5A);
+    }
+
+    // cap == 1: writes only NUL at [0], leaves trailing sentinel intact, returns 0.
+    {
+        char sentinel[8];
+        std::memset(sentinel, 0x5A, sizeof(sentinel));
+        const u32 n = CookieBuildHeader("trunc.test", "/a/b/c/x", false, kNow, true, true, sentinel, 1u);
+        EXPECT_EQ(n, 0u);
+        EXPECT_EQ(sentinel[0], '\0');
+        EXPECT_EQ(sentinel[1], 0x5A);
+    }
+
+    // Sweep every cap from 1 to 32 (covering inside name, at '=', inside value,
+    // at ';', at "; ", and exact boundaries for all three cookies).
+    for (u32 cap = 1u; cap <= 32u; ++cap)
+    {
+        char buf[64];
+        std::memset(buf, 0xA5, sizeof(buf));
+        const u32 n = CookieBuildHeader("trunc.test", "/a/b/c/x", false, kNow, true, true, buf, cap);
+        EXPECT_EQ(n, static_cast<u32>(std::strlen(buf)));
+        EXPECT_TRUE(n < cap);
+        // Must never write past buf[cap - 1].
+        EXPECT_EQ(static_cast<unsigned char>(buf[cap]), 0xA5u);
+
+        const char* want = "";
+        if (cap >= 29u)
+            want = "alpha=12345; beta=67890; c=z";
+        else if (cap >= 24u)
+            want = "alpha=12345; beta=67890";
+        else if (cap >= 12u)
+            want = "alpha=12345";
+        EXPECT_TRUE(std::strcmp(buf, want) == 0);
+        // Never ends with ';' or "; ".
+        if (n > 0u)
+        {
+            EXPECT_NE(buf[n - 1u], ';');
+            EXPECT_NE(buf[n - 1u], ' ');
+        }
+    }
+    CookieJarClear();
+}
 } // namespace
 
 int main()
@@ -958,6 +1025,7 @@ int main()
     TestCacheVaryAndAge();
     TestCacheRedirectAnd304();
     TestCookieHasMatchEquivalence();
+    TestCookieBuildHeaderWholePairs();
     // The on-target self-tests run against the same code.
     duetos::net::http::HttpSelfTest();
     duetos::net::http::HttpPoolSelfTest();

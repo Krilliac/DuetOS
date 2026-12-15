@@ -1373,12 +1373,24 @@ duetos::u32 CookieBuildHeader(const char* host, const char* path, bool secure, d
         idx_buf[j] = key;
     }
 
-    // Build "name=value; name2=value2; ..."
+    // Build "name=value; name2=value2; ...", emitting only whole name=value
+    // pairs that fit (dropping the rest in longest-path-first order) so a
+    // truncated cookie value or trailing "; " is never sent on the wire.
     duetos::u32 pos = 0;
+    const duetos::u32 usable = cap - 1u;
     for (duetos::u32 i = 0; i < idx_count; ++i)
     {
         const CookieEntry& e = g_jar[idx_buf[i]];
-        if (i > 0)
+        const duetos::u32 sep_len = (pos > 0u) ? 2u : 0u;
+        const duetos::u32 name_len = static_cast<duetos::u32>(StrLen(e.m_name));
+        const duetos::u32 val_len = static_cast<duetos::u32>(StrLen(e.m_value));
+        const duetos::u64 need = static_cast<duetos::u64>(sep_len) + static_cast<duetos::u64>(name_len) + 1ULL +
+                                 static_cast<duetos::u64>(val_len);
+        if (static_cast<duetos::u64>(pos) + need > static_cast<duetos::u64>(usable))
+        {
+            break;
+        }
+        if (sep_len != 0u)
         {
             AppendStr(out, &pos, cap, "; ");
         }
@@ -1387,15 +1399,7 @@ duetos::u32 CookieBuildHeader(const char* host, const char* path, bool secure, d
         AppendStr(out, &pos, cap, e.m_value);
     }
     sync::SpinLockRelease(g_jar_lock, flags);
-    if (pos < cap)
-    {
-        out[pos] = '\0';
-    }
-    else
-    {
-        out[cap - 1] = '\0';
-        pos = cap - 1;
-    }
+    out[pos] = '\0';
     return pos;
 }
 
