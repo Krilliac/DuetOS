@@ -73,19 +73,29 @@ Key material and passphrase buffers are wiped on every exit path.
 
 `AUTH.DUE` = `DUETAUTH` | version 3 | flags | u64 epoch | 12-byte nonce |
 u32 length | ciphertext | tag; the 40-byte header is the associated data.
-`RBAC.DUE` (W4-2) uses the exact same 40-byte header + ChaCha20-Poly1305
-envelope with magic `DUETRBAC`, key `K_rbac`, system-reserved paths
-`/RBAC.DUE` / `/RBAC.DUE.tmp`, and its own TPM NV monotonic counter
-`kNvIndexRbacRollbackCounter` (`0x018D0E03`) so `AUTH.DUE` and `RBAC.DUE`
-saves never desynchronise each other's rollback epoch. When no installed
-system volume is attached, RBAC stays RAM-only under a per-boot CSPRNG random
-key (no constant key). If `SEALKEY.DAT` fails to unlock or `RBAC.DUE` fails
-authentication / rollback checks, RBAC stays strictly RAM-only
-(`RbacSealedStoreUnavailable` / `RbacPersistenceBlocked`), keeping `RBAC.DUE`
-untouched. An existing pre-W4-2 constant-key `rbac.duet` is migrated once on
-first `NoStore` attach and removed. Operator re-provision (`sealkey=reprovision`
-confirmed on the local PS/2 keyboard) removes `RBAC.DUE.tmp` and `RBAC.DUE`
-alongside `AUTH.DUE.tmp`, `AUTH.DUE`, and `SEALKEY.DAT`.
+`RBAC.DUE` (W4-2 / W4-2b) shares the parameterised `StoreLoadImpl` /
+`StoreSaveImpl` implementation and the exact same 40-byte header +
+ChaCha20-Poly1305 envelope with magic `DUETRBAC`, key `K_rbac`,
+system-reserved paths `/RBAC.DUE` / `/RBAC.DUE.tmp`, and its own TPM NV
+monotonic counter `kNvIndexRbacRollbackCounter` (`0x018D0E03`) so `AUTH.DUE`
+and `RBAC.DUE` saves never desynchronise each other's rollback epoch.
+`SealKeyProvision` defines the RBAC counter alongside the auth counter and
+records its authenticated base (`rbac_counter_base`, `kFlagRbacCounterBound`)
+in `SEALKEY.DAT`, so an uncommitted first save never locks out the next boot
+while deletion of a committed `RBAC.DUE` still reads `RolledBack`. When no
+installed system volume is attached, RBAC stays RAM-only under a per-boot
+CSPRNG random key (no constant key, wiped on attach/unavailable). Because the
+pre-change constant-key RBAC store only ever lived on RamVol
+(`/system/secrets/rbac.duet`), there was never a durable constant-key store
+to migrate: on `NoStore`, `RbacAttachSealedStore` seals the live table only,
+and `/RBAC.DUET` stays system-reserved and is never read. If `SEALKEY.DAT`
+fails to unlock or `RBAC.DUE` fails authentication / rollback checks, RBAC
+stays strictly RAM-only (`RbacSealedStoreUnavailable` /
+`RbacPersistenceBlocked`), keeping `RBAC.DUE` untouched. Operator
+re-provision (`sealkey=reprovision` confirmed on the local PS/2 keyboard)
+removes `RBAC.DUE.tmp` and `RBAC.DUE` alongside `AUTH.DUE.tmp`, `AUTH.DUE`,
+and `SEALKEY.DAT`, and records the new live RBAC counter base in the fresh
+`SEALKEY.DAT`.
 
 When the store is `counter_bound`, the epoch must equal the TPM NV
 monotonic counter (`kNvIndexRollbackCounter`, see [TPM](TPM.md#nv-monotonic-counters)):

@@ -84,7 +84,6 @@ inline constexpr char kStorePath[] = "/AUTH.DUE";
 inline constexpr char kStoreStaging[] = "/AUTH.DUE.tmp";
 inline constexpr char kRbacStorePath[] = "/RBAC.DUE";
 inline constexpr char kRbacStoreStaging[] = "/RBAC.DUE.tmp";
-inline constexpr char kRbacLegacyPath[] = "/RBAC.DUET";
 
 inline constexpr u32 kIrkBytes = 32;
 inline constexpr u32 kKeyBytes = 32;
@@ -148,7 +147,9 @@ struct SealKeyMeta
 {
     SealMode mode;
     bool counter_bound;
-    u64 counter_base; // NV counter value right after provisioning (0 when unbound)
+    u64 counter_base; // AUTH NV counter value right after provisioning (0 when unbound)
+    bool rbac_counter_bound;
+    u64 rbac_counter_base; // RBAC NV counter value right after provisioning (0 when unbound)
     SealBinding binding;
 };
 
@@ -205,6 +206,11 @@ struct SealPlatform
     /// key, salt or nonce (a TSC-seeded DRBG is modelable, and a repeated
     /// nonce under one key reuses the ChaCha20 keystream).
     bool (*random)(void* ctx, u8* out, u32 len);
+    /// Optional: RBAC rollback counter (kNvIndexRbacRollbackCounter) used at
+    /// provisioning/unlock so SEALKEY.DAT records its authenticated base and
+    /// refuses a downgraded key file lacking kFlagRbacCounterBound.
+    drivers::tpm::TpmNvError (*rbac_counter_ensure)(void* ctx, u64* out_value) = nullptr;
+    drivers::tpm::TpmNvError (*rbac_counter_read)(void* ctx, u64* out_value) = nullptr;
 };
 
 // --- Key derivation -------------------------------------------------------
@@ -376,14 +382,12 @@ bool SealStoreDecode(const u8 k_auth[kKeyBytes], const u8* in, u32 in_len, u64* 
 
 // --- Durable RBAC store (RBAC.DUE) ----------------------------------------
 
-/// Per-boot state for RBAC.DUE (separate TPM NV rollback counter from AUTH.DUE).
+/// Per-boot state for RBAC.DUE (separate TPM NV rollback counter from AUTH.DUE;
+/// its authenticated counter_base lives in SealUnlocked::meta.rbac_counter_base).
 struct SealRbacStoreState
 {
     u64 epoch;
-    u64 counter_base;
-    bool counter_defined;
     bool epoch_known;
-    bool reprovisioned; // set only after an operator-confirmed reprovision this boot
 };
 
 /// Read RBAC.DUE (+ .tmp) under `unlocked.k_rbac`, apply SealEpochDecide against

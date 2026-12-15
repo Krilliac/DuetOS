@@ -345,20 +345,26 @@ struct PasswordHashRecordV2 {
 
 - **RBAC persistence backend & SMP locking:** on an installed system volume,
   `SealBootAttach` attaches `/RBAC.DUE` next to `/AUTH.DUE`
-  (`RbacAttachSealedStore`), sealed (ChaCha20-Poly1305, magic `DUETRBAC`,
-  system-reserved in `fs/system_reserved.h`) under
+  (`RbacAttachSealedStore` in `kernel/security/rbac_persist.cpp`), sealed
+  (ChaCha20-Poly1305, magic `DUETRBAC`, system-reserved in
+  `fs/system_reserved.h`) under
   `K_rbac = HKDF-SHA256(install_id, IRK, "duetos/seal/v1/rbac")` from
   `SEALKEY.DAT` (TPM PolicyPCR seal, or Argon2id boot passphrase on TPM-less
   machines), with its own TPM NV rollback counter
-  `kNvIndexRbacRollbackCounter` (`0x018D0E03`). If unsealing or rollback
-  verification fails, RBAC stays strictly RAM-only (`RbacSealedStoreUnavailable`
-  / `RbacPersistenceBlocked`), keeping `/RBAC.DUE` untouched and never falling
-  back to a constant key. Machines without an installed system volume keep a
-  RAM-only store under a per-boot CSPRNG random key. Any existing legacy
-  constant-key `rbac.duet` is migrated once on first attach (`NoStore`) and
-  removed. All table operations are serialized under `g_rbac_lock` (and
-  persistence I/O under `g_rbac_persist_mutex` outside `g_rbac_lock`). See
-  [Sealing](Sealing.md) and `tests/host/test_rbac_sealed_w4.cpp`.
+  `kNvIndexRbacRollbackCounter` (`0x018D0E03`) whose base is persisted in
+  authenticated `SEALKEY.DAT` metadata (`kFlagRbacCounterBound`). If unsealing
+  or rollback verification fails, RBAC stays strictly RAM-only
+  (`RbacSealedStoreUnavailable` / `RbacPersistenceBlocked`), keeping `/RBAC.DUE`
+  untouched and never falling back to a constant key. Machines without an
+  installed system volume keep a RAM-only store under a per-boot CSPRNG random
+  key (wiped once a durable store attaches or is marked unavailable). Because
+  the old constant-key store only ever lived on RamVol
+  (`/system/secrets/rbac.duet`), there was never a durable constant-key store
+  to migrate: on `NoStore`, `RbacAttachSealedStore` seals the live table only,
+  and `/RBAC.DUET` remains system-reserved and is never read. All table
+  operations are serialized under `g_rbac_lock` (and persistence I/O under
+  `g_rbac_persist_mutex` outside `g_rbac_lock`). See [Sealing](Sealing.md) and
+  `tests/host/test_rbac_sealed_w4.cpp`.
 
 ## Related pages
 

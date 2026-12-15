@@ -105,7 +105,7 @@ struct AccountMembership
 /// default memberships: `admin` → root; `guest` → sandbox; built-in
 /// `user` (if present) → developer.
 ///
-/// Caller: kernel/core/main.cpp, after AuthInit() so the default
+/// Caller: kernel/core/boot_bringup.cpp, after AuthInit() so the default
 /// memberships have account rows to bind to.
 void RbacInit();
 
@@ -249,14 +249,10 @@ bool RbacLoadPersisted();
 /// RBAC.DUE, or SEALKEY.DAT could not be unlocked). Store stays RAM-only.
 bool RbacPersistenceBlocked();
 
-/// True iff the one-time legacy constant-key `rbac.duet` migration succeeded
-/// during this boot.
-bool RbacLegacyMigrationRan();
-
 /// What the durable sealed RBAC store's load found.
 enum class RbacSealedLoad : u8
 {
-    NoStore,      // nothing committed yet: migrate legacy rbac.duet or live table
+    NoStore,      // nothing committed yet: seal the live table into RBAC.DUE
     Ok,           // authenticated plaintext payload returned
     Unreadable,   // RBAC.DUE exists and does not authenticate
     RolledBack,   // RBAC.DUE epoch != TPM counter (or deleted after counter moved)
@@ -270,30 +266,27 @@ struct RbacSealedStore
 {
     RbacSealedLoad (*load)(void* ctx, u8* plain, u32 cap, u32* out_len);
     bool (*save)(void* ctx, const u8* plain, u32 len);
-    /// Optional: read a legacy constant-key rbac.duet for one-time migration.
-    bool (*read_legacy)(void* ctx, u8* out, u32 cap, u32* out_len);
-    /// Optional: remove the legacy constant-key rbac.duet after migration.
-    bool (*remove_legacy)(void* ctx);
     void* ctx;
 };
 
 enum class RbacSealedAttach : u8
 {
     Restored,        // RBAC.DUE was authenticated and adopted
-    Migrated,        // no RBAC.DUE yet: migrated legacy rbac.duet or live table
+    Migrated,        // no RBAC.DUE yet: sealed the live table into RBAC.DUE
     Blocked,         // RBAC.DUE exists but cannot be used: RAM-only, kept
-    MigrationFailed, // first RBAC.DUE write failed: RAM-only
+    MigrationFailed, // first RBAC.DUE write failed: RAM-only (deferred re-seal may retry)
 };
 
 /// Attach the durable RBAC.DUE store (boot, once SEALKEY.DAT is unlocked).
 /// Once attached, RBAC.DUE is the sole save/load target; the RAM-only store
-/// is never used again this boot. On NoStore, migrates any existing legacy
-/// constant-key rbac.duet once and removes it.
+/// and its per-boot key are wiped and never used again this boot. On NoStore,
+/// seals the live role + membership table only (there was never a durable
+/// constant-key store to migrate).
 RbacSealedAttach RbacAttachSealedStore(const RbacSealedStore& store);
 
 /// A durable sealed store exists (or system volume/key failed to unlock):
-/// lock RBAC to RAM-only, refuse every save and load, never fall back to a
-/// constant key or RamVol.
+/// lock RBAC to RAM-only, wipe any RAM-only key/blob, refuse every save and
+/// load, and never fall back to a constant key or RamVol.
 void RbacSealedStoreUnavailable();
 
 #if defined(DUETOS_HOST_TEST)
@@ -301,6 +294,8 @@ void RbacSealedStoreUnavailable();
 void RbacSealedResetForTest();
 /// Host tests only: wipe and rotate the per-boot RAM-only random seal key.
 void RbacResetBootKeyForTest();
+/// Host tests only: true iff the per-boot RAM-only seal key is currently live.
+bool RbacBootKeyReadyForTest();
 #endif
 
 /// Clear the built-in persisted sealed store (test helper for simulating a

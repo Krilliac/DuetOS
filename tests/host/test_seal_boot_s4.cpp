@@ -349,20 +349,51 @@ namespace
     return v;
 }
 } // namespace
-::duetos::core::Result<u64, TpmNvError> TpmNvCounterEnsure(u32)
+bool g_rbac_nv_defined = false;
+u64 g_rbac_nv_counter = 0;
+
+::duetos::core::Result<u64, TpmNvError> TpmNvCounterEnsure(u32 nv_index)
 {
+    if (nv_index == nv::kNvIndexRbacRollbackCounter)
+    {
+        if (g_fake->ensure_error != TpmNvError::None)
+            return NvResult(g_fake->ensure_error, 0);
+        if (!g_rbac_nv_defined)
+        {
+            if (g_fake->define_refused)
+                return NvResult(TpmNvError::AuthFailed, 0);
+            g_rbac_nv_defined = true;
+            g_rbac_nv_counter = g_fake->next_counter_after_define;
+        }
+        return NvResult(TpmNvError::None, g_rbac_nv_counter);
+    }
     u64 v = 0;
     const TpmNvError e = FakeEnsure(nullptr, &v);
     return NvResult(e, v);
 }
-::duetos::core::Result<u64, TpmNvError> TpmNvCounterRead(u32)
+::duetos::core::Result<u64, TpmNvError> TpmNvCounterRead(u32 nv_index)
 {
+    if (nv_index == nv::kNvIndexRbacRollbackCounter)
+    {
+        if (g_fake->read_error_code != TpmNvError::None)
+            return NvResult(g_fake->read_error_code, 0);
+        if (!g_rbac_nv_defined)
+            return NvResult(TpmNvError::NotDefined, 0);
+        return NvResult(TpmNvError::None, g_rbac_nv_counter);
+    }
     u64 v = 0;
     const TpmNvError e = FakeCounterRead(nullptr, &v);
     return NvResult(e, v);
 }
-::duetos::core::Result<u64, TpmNvError> TpmNvCounterIncrement(u32)
+::duetos::core::Result<u64, TpmNvError> TpmNvCounterIncrement(u32 nv_index)
 {
+    if (nv_index == nv::kNvIndexRbacRollbackCounter)
+    {
+        if (!g_rbac_nv_defined)
+            return NvResult(TpmNvError::NotDefined, 0);
+        ++g_rbac_nv_counter;
+        return NvResult(TpmNvError::None, g_rbac_nv_counter);
+    }
     u64 v = 0;
     const TpmNvError e = FakeIncrement(nullptr, &v);
     return NvResult(e, v);
@@ -447,6 +478,8 @@ void Reset()
     g_unlock_answer.clear();
     g_new_passphrase.clear();
     g_seeded_checks_left = -1;
+    duetos::drivers::tpm::g_rbac_nv_defined = false;
+    duetos::drivers::tpm::g_rbac_nv_counter = 0;
     duetos::core::detail::g_boot_safety_policy = {};
 }
 

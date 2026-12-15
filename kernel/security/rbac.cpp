@@ -9,19 +9,10 @@
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
 #include "crypto/wipe.h"
-#if !defined(DUETOS_HOST_TEST)
-#include "fs/page_cache_identity.h"
-#include "fs/ramfs.h"
-#include "fs/tmpfs.h"
-#include "fs/vfs.h"
-#include "sync/adaptive_mutex.h"
-#else
-#include <mutex>
-#endif
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "security/persistence.h"
-#include "security/seal_key.h"
+#include "security/rbac_internal.h"
 #include "sync/lockdep.h"
 #include "sync/spinlock.h"
 #include "util/random.h"
@@ -47,9 +38,8 @@ constexpr u32 kRbacMaxMemberships = duetos::core::kAuthMaxAccounts;
 // every lookup is a linear scan; same for memberships. v0 is fixed
 // size, never grows past these bounds.
 //
-// All accesses to `g_roles`, `g_memberships`, `g_initialized`,
-// `g_persist_suspended`, `g_custom_backend`, `g_has_custom_backend`,
-// and `g_fallback_sealed_*` are serialized by `g_rbac_lock`.
+// All accesses to `g_roles`, `g_memberships`, `g_initialized`, and
+// `g_persist_suspended` are serialized by `g_rbac_lock`.
 //
 // LOCKING CONTRACT: NEVER log (`KLOG_*`, `SerialWrite`), NEVER call
 // `KMalloc`/`KFree`, NEVER invoke `Panic`/`KASSERT`, and NEVER perform
@@ -61,235 +51,6 @@ Role g_roles[kRbacMaxRoles];
 AccountMembership g_memberships[kRbacMaxMemberships];
 bool g_initialized = false;
 bool g_persist_suspended = false;
-bool g_persist_blocked = false;
-bool g_legacy_migration_ran = false;
-
-// Serializes snapshot-capture + crypto + storage I/O strictly OUTSIDE
-// g_rbac_lock. Lock ordering: g_rbac_persist_mutex -> g_rbac_lock.
-#if !defined(DUETOS_HOST_TEST)
-duetos::sync::AdaptiveMutex g_rbac_persist_mutex = {};
-
-struct RbacPersistMutexGuard
-{
-    RbacPersistMutexGuard() { duetos::sync::AdaptiveMutexLock(g_rbac_persist_mutex); }
-    ~RbacPersistMutexGuard() { duetos::sync::AdaptiveMutexUnlock(g_rbac_persist_mutex); }
-
-    RbacPersistMutexGuard(const RbacPersistMutexGuard&) = delete;
-    RbacPersistMutexGuard& operator=(const RbacPersistMutexGuard&) = delete;
-};
-#else
-std::mutex g_rbac_persist_mutex;
-
-struct RbacPersistMutexGuard
-{
-    RbacPersistMutexGuard() { g_rbac_persist_mutex.lock(); }
-    ~RbacPersistMutexGuard() { g_rbac_persist_mutex.unlock(); }
-
-    RbacPersistMutexGuard(const RbacPersistMutexGuard&) = delete;
-    RbacPersistMutexGuard& operator=(const RbacPersistMutexGuard&) = delete;
-};
-#endif
-
-constexpr u32 kRbacPersistedEnvelopeCap = 4096;
-constexpr u32 kRbacBootKeyRawBytes = 32;
-constexpr u32 kRbacBootKeyHexChars = kRbacBootKeyRawBytes * 2; // 64 hex chars
-
-// Per-boot CSPRNG key for the RAM-only store when no installed system volume
-// is attached (never a constant key). Guarded by g_rbac_lock.
-char g_boot_ram_seal_key[kRbacBootKeyHexChars + 1] = {};
-bool g_boot_ram_seal_key_ready = false;
-
-// Durable sealed store (RbacAttachSealedStore). Attached: RBAC.DUE is the sole
-// save/load target. Unavailable: SEALKEY.DAT or system volume failed to unlock
-// (or was revoked), so RBAC stays strictly RAM-only with every save/load
-// refused. Guarded by g_rbac_lock.
-enum class SealedMode : u8
-{
-    None,
-    Attached,
-    Unavailable,
-};
-SealedMode g_sealed_mode = SealedMode::None;
-RbacSealedStore g_sealed_store{};
-
-RbacPersistenceBackend g_custom_backend{};
-bool g_has_custom_backend = false;
-
-// In-kernel sealed snapshot fallback store (used when RamVol is unavailable
-// or in host tests without a custom backend, only while SealedMode::None).
-u8 g_fallback_sealed_blob[kRbacPersistedEnvelopeCap] = {};
-u32 g_fallback_sealed_len = 0;
-
-void SnapshotBackend(bool* out_has_custom, RbacPersistenceBackend* out_backend)
-{
-    sync::SpinLockGuard guard(g_rbac_lock);
-    *out_has_custom = g_has_custom_backend;
-    *out_backend = g_custom_backend;
-}
-
-bool EnsureBootRamSealKey(char out_key[kRbacBootKeyHexChars + 1])
-{
-    {
-        sync::SpinLockGuard guard(g_rbac_lock);
-        if (g_boot_ram_seal_key_ready)
-        {
-            for (u32 i = 0; i <= kRbacBootKeyHexChars; ++i)
-                out_key[i] = g_boot_ram_seal_key[i];
-            return true;
-        }
-    }
-    // Fail closed if hardware entropy has not seeded the kernel RNG yet.
-    if (!duetos::core::RandomIsSeeded())
-    {
-        PersistenceArmDeferredSeal();
-        if (!duetos::core::RandomIsSeeded())
-            return false;
-    }
-    u8 raw[kRbacBootKeyRawBytes];
-    duetos::core::RandomFillBytes(raw, sizeof(raw));
-    static constexpr char kHex[] = "0123456789abcdef";
-    char hex[kRbacBootKeyHexChars + 1];
-    for (u32 i = 0; i < kRbacBootKeyRawBytes; ++i)
-    {
-        hex[i * 2] = kHex[(raw[i] >> 4) & 0x0Fu];
-        hex[i * 2 + 1] = kHex[raw[i] & 0x0Fu];
-    }
-    hex[kRbacBootKeyHexChars] = '\0';
-    crypto::VolatileZero(raw, sizeof(raw));
-
-    {
-        sync::SpinLockGuard guard(g_rbac_lock);
-        if (!g_boot_ram_seal_key_ready)
-        {
-            for (u32 i = 0; i <= kRbacBootKeyHexChars; ++i)
-                g_boot_ram_seal_key[i] = hex[i];
-            g_boot_ram_seal_key_ready = true;
-        }
-        for (u32 i = 0; i <= kRbacBootKeyHexChars; ++i)
-            out_key[i] = g_boot_ram_seal_key[i];
-    }
-    crypto::VolatileZero(hex, sizeof(hex));
-    return true;
-}
-
-// Resolve the RAM-only seal key: custom test backend key if supplied, else the
-// per-boot CSPRNG random key. Returns false when unseeded (fail closed).
-bool ResolveRamSealKey(bool has_custom, const RbacPersistenceBackend& backend, char out_key[kRbacBootKeyHexChars + 1],
-                       const char** out_ptr)
-{
-    if (has_custom && backend.seal_key != nullptr)
-    {
-        const char* k = backend.seal_key(backend.ctx);
-        if (k != nullptr && k[0] != '\0')
-        {
-            *out_ptr = k;
-            return true;
-        }
-    }
-    if (!EnsureBootRamSealKey(out_key))
-    {
-        *out_ptr = nullptr;
-        return false;
-    }
-    *out_ptr = out_key;
-    return true;
-}
-
-void WipeFallbackAndRamVol()
-{
-    {
-        sync::SpinLockGuard guard(g_rbac_lock);
-        g_fallback_sealed_len = 0;
-        crypto::VolatileZero(g_fallback_sealed_blob, sizeof(g_fallback_sealed_blob));
-    }
-#if !defined(DUETOS_HOST_TEST)
-    (void)duetos::fs::RamVolUnlink(kRbacPersistedPath);
-#endif
-}
-
-bool DefaultBackendRead(const char* path, u8* out, u32 cap, u32* out_len)
-{
-    if (out == nullptr || out_len == nullptr || cap == 0)
-        return false;
-#if !defined(DUETOS_HOST_TEST)
-    if (path != nullptr)
-    {
-        u64 sz = 0;
-        bool is_dir = false;
-        if (duetos::fs::RamVolStat(path, &sz, &is_dir, nullptr))
-        {
-            // Persisted file exists on RamVol: fail closed on empty, directory,
-            // oversized, or unreadable state — never fall back to an older mirror.
-            if (is_dir || sz == 0 || sz > cap)
-                return false;
-            const i64 got = duetos::fs::RamVolRead(path, 0, out, sz);
-            if (got != static_cast<i64>(sz))
-                return false;
-            *out_len = static_cast<u32>(sz);
-            return true;
-        }
-        const duetos::fs::RamfsNode* node = duetos::fs::VfsLookup(duetos::fs::RamfsTrustedRoot(), path, 64);
-        if (node != nullptr)
-        {
-            if (node->type != duetos::fs::RamfsNodeType::kFile)
-                return false;
-            const u64 fsz = duetos::fs::RamfsFileSize(node);
-            if (fsz == 0 || fsz > cap)
-                return false;
-            const u64 copied = duetos::fs::RamfsCopyFileBytes(node, 0, out, fsz);
-            if (copied != fsz)
-                return false;
-            *out_len = static_cast<u32>(fsz);
-            return true;
-        }
-    }
-#else
-    (void)path;
-#endif
-    sync::SpinLockGuard guard(g_rbac_lock);
-    if (g_fallback_sealed_len == 0 || g_fallback_sealed_len > cap)
-        return false;
-    for (u32 i = 0; i < g_fallback_sealed_len; ++i)
-        out[i] = g_fallback_sealed_blob[i];
-    *out_len = g_fallback_sealed_len;
-    return true;
-}
-
-bool DefaultBackendWrite(const char* path, const u8* data, u32 len)
-{
-    if (data == nullptr || len == 0 || len > kRbacPersistedEnvelopeCap)
-        return false;
-    // Always keep the in-kernel sealed mirror in sync as a fallback.
-    {
-        sync::SpinLockGuard guard(g_rbac_lock);
-        for (u32 i = 0; i < len; ++i)
-            g_fallback_sealed_blob[i] = data[i];
-        g_fallback_sealed_len = len;
-    }
-#if !defined(DUETOS_HOST_TEST)
-    if (path != nullptr)
-    {
-        // Ensure /system and /system/secrets exist on writable RamVol.
-        (void)duetos::fs::RamVolMkdir("/system");
-        (void)duetos::fs::RamVolMkdir("/system/secrets");
-        (void)duetos::fs::RamVolCreate(path);
-        // Keep any mapping of the file coherent: note by the node each
-        // operation reached (never by re-resolving the path).
-        u64 ram_node = 0;
-        const i64 wrote = duetos::fs::RamVolWrite(path, 0, data, len, &ram_node);
-        if (wrote > 0)
-            duetos::fs::PageCacheNoteBackingWrite(
-                duetos::fs::BackingIdentityOf(duetos::core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0), path, 0,
-                data, static_cast<u64>(wrote));
-        if (wrote == static_cast<i64>(len) && duetos::fs::RamVolTruncate(path, len, &ram_node))
-            duetos::fs::PageCacheNoteBackingTruncate(
-                duetos::fs::BackingIdentityOf(duetos::core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0), path, len);
-    }
-#else
-    (void)path;
-#endif
-    return true;
-}
 
 void StrCopy(char* dst, const char* src, u32 cap)
 {
@@ -658,16 +419,14 @@ constexpr u8 kRbacMagic[4] = {'D', 'R', 'B', 'C'};
 // RbacImportSnapshot rather than silently mis-parsed with every
 // grace_seconds entry shifted. Re-export after upgrading.
 constexpr u32 kRbacSnapshotFormatVersion = 2;
-constexpr u32 kRoleRecordBytes = 64;
-constexpr u32 kMembershipRecordBytes = 40;
-constexpr u32 kSubHeaderBytes = 32; // magic(4)+ver(4)+rc(4)+rs(4)+mc(4)+ms(4)+resv(8)
-constexpr u32 kRbacMaxPayloadBytes =
-    kSubHeaderBytes + kRbacMaxRoles * kRoleRecordBytes + kRbacMaxMemberships * kMembershipRecordBytes;
+constexpr u32 kRoleRecordBytes = rbac_internal::kRoleRecordBytes;
+constexpr u32 kMembershipRecordBytes = rbac_internal::kMembershipRecordBytes;
+constexpr u32 kSubHeaderBytes = rbac_internal::kSubHeaderBytes;
+constexpr u32 kRbacMaxPayloadBytes = rbac_internal::kRbacMaxPayloadBytes;
 static_assert(24 + 8 + duetos::core::kCapCount * 2 + 1 <= kRoleRecordBytes,
               "kRoleRecordBytes too small for current Role layout");
 static_assert(32 + 4 + 1 <= kMembershipRecordBytes, "kMembershipRecordBytes too small for current Membership layout");
 static_assert(duetos::core::kAuthNameMax == 32, "RBAC snapshot assumes account name=32");
-static_assert(kRbacMaxPayloadBytes <= seal::kStoreMaxPayloadBytes, "RBAC table outgrows the sealed RBAC.DUE payload");
 
 void StoreU16LE(u8* p, u16 v)
 {
@@ -880,387 +639,35 @@ bool ImportPlainPayload(const u8* payload, u32 payload_len)
     return true;
 }
 
-// One-time read-only decoder for migrating a pre-W4-2 constant-key rbac.duet
-// into RBAC.DUE. Never used for sealing, never called from Save/Load/Init.
-bool MigrateLegacyConstantKeyOnce(const u8* in, u32 in_len)
-{
-    if (in == nullptr || in_len == 0 || in_len > kRbacPersistedEnvelopeCap)
-        return false;
-    // Legacy v2 key bytes used solely to authenticate a pre-W4-2 rbac.duet
-    // during one-shot upgrade to RBAC.DUE; wiped immediately after decode.
-    static constexpr u8 kLegacyKeyBytes[] = {
-        'd', 'u', 'e', 't', 'o', 's', '-', 'r', 'b', 'a', 'c', '-',
-        'b', 'o', 'o', 't', '-', 's', 'e', 'a', 'l', '-', 'v', '2',
-    };
-    char legacy_pw[sizeof(kLegacyKeyBytes) + 1];
-    for (u32 i = 0; i < sizeof(kLegacyKeyBytes); ++i)
-        legacy_pw[i] = static_cast<char>(kLegacyKeyBytes[i]);
-    legacy_pw[sizeof(kLegacyKeyBytes)] = '\0';
-
-    u8* payload = static_cast<u8*>(duetos::mm::KMalloc(kRbacMaxPayloadBytes));
-    if (payload == nullptr)
-    {
-        crypto::VolatileZero(legacy_pw, sizeof(legacy_pw));
-        return false;
-    }
-    u32 record_count = 0;
-    u32 record_size = 0;
-    bool ok = PersistenceDecode(in, in_len, legacy_pw, static_cast<u32>(sizeof(kLegacyKeyBytes)), payload,
-                                kRbacMaxPayloadBytes, &record_count, &record_size) &&
-              record_count == 1 && ImportPlainPayload(payload, record_size);
-    crypto::VolatileZero(legacy_pw, sizeof(legacy_pw));
-    crypto::VolatileZero(payload, kRbacMaxPayloadBytes);
-    duetos::mm::KFree(payload);
-    return ok;
-}
-
-bool SavePersistedHeld()
-{
-    SealedMode sealed_mode = SealedMode::None;
-    RbacSealedStore sealed_store{};
-    bool persist_blocked = false;
-    bool has_custom = false;
-    RbacPersistenceBackend backend{};
-    {
-        sync::SpinLockGuard guard(g_rbac_lock);
-        sealed_mode = g_sealed_mode;
-        sealed_store = g_sealed_store;
-        persist_blocked = g_persist_blocked;
-        has_custom = g_has_custom_backend;
-        backend = g_custom_backend;
-    }
-    if (sealed_mode == SealedMode::Unavailable)
-        return false;
-    if (sealed_mode == SealedMode::Attached)
-    {
-        if (persist_blocked || sealed_store.save == nullptr)
-            return false;
-        u8* plain = static_cast<u8*>(duetos::mm::KMalloc(kRbacMaxPayloadBytes));
-        if (plain == nullptr)
-            return false;
-        u32 plain_len = 0;
-        const bool ok = ExportPlainPayload(plain, kRbacMaxPayloadBytes, &plain_len) &&
-                        sealed_store.save(sealed_store.ctx, plain, plain_len);
-        crypto::VolatileZero(plain, kRbacMaxPayloadBytes);
-        duetos::mm::KFree(plain);
-        return ok;
-    }
-
-    const u32 needed = RbacSnapshotEncodedSize();
-    if (needed == 0 || needed > kRbacPersistedEnvelopeCap)
-        return false;
-
-    char ram_key_buf[kRbacBootKeyHexChars + 1] = {};
-    const char* seal_key = nullptr;
-    if (!ResolveRamSealKey(has_custom, backend, ram_key_buf, &seal_key))
-    {
-        crypto::VolatileZero(ram_key_buf, sizeof(ram_key_buf));
-        return false;
-    }
-
-    // Heap-allocate the envelope buffer outside g_rbac_lock so Argon2id's
-    // deep scratch chain never crowds the kernel task stack.
-    u8* envelope = static_cast<u8*>(duetos::mm::KMalloc(kRbacPersistedEnvelopeCap));
-    if (envelope == nullptr)
-    {
-        crypto::VolatileZero(ram_key_buf, sizeof(ram_key_buf));
-        return false;
-    }
-    RbacSnapshotParams params{};
-    params.memory_kib = 16;
-    params.time_cost = 1;
-    params.parallelism = 1;
-    u32 written = 0;
-    bool ok = RbacExportSnapshot(seal_key, params, envelope, kRbacPersistedEnvelopeCap, &written);
-    crypto::VolatileZero(ram_key_buf, sizeof(ram_key_buf));
-    if (ok && written > 0 && written <= kRbacPersistedEnvelopeCap)
-    {
-        if (has_custom)
-        {
-            ok = (backend.write != nullptr) && backend.write(kRbacPersistedPath, envelope, written, backend.ctx);
-        }
-        else
-        {
-            ok = DefaultBackendWrite(kRbacPersistedPath, envelope, written);
-        }
-    }
-    else
-    {
-        ok = false;
-    }
-    crypto::VolatileZero(envelope, kRbacPersistedEnvelopeCap);
-    duetos::mm::KFree(envelope);
-    return ok;
-}
-
-bool LoadPersistedHeld()
-{
-    SealedMode sealed_mode = SealedMode::None;
-    RbacSealedStore sealed_store{};
-    bool has_custom = false;
-    RbacPersistenceBackend backend{};
-    {
-        sync::SpinLockGuard guard(g_rbac_lock);
-        sealed_mode = g_sealed_mode;
-        sealed_store = g_sealed_store;
-        has_custom = g_has_custom_backend;
-        backend = g_custom_backend;
-    }
-    if (sealed_mode == SealedMode::Unavailable)
-        return false;
-    if (sealed_mode == SealedMode::Attached)
-    {
-        if (sealed_store.load == nullptr)
-            return false;
-        u8* plain = static_cast<u8*>(duetos::mm::KMalloc(kRbacMaxPayloadBytes));
-        if (plain == nullptr)
-            return false;
-        u32 plain_len = 0;
-        const bool ok =
-            (sealed_store.load(sealed_store.ctx, plain, kRbacMaxPayloadBytes, &plain_len) == RbacSealedLoad::Ok) &&
-            ImportPlainPayload(plain, plain_len);
-        crypto::VolatileZero(plain, kRbacMaxPayloadBytes);
-        duetos::mm::KFree(plain);
-        return ok;
-    }
-
-    char ram_key_buf[kRbacBootKeyHexChars + 1] = {};
-    const char* seal_key = nullptr;
-    if (!ResolveRamSealKey(has_custom, backend, ram_key_buf, &seal_key))
-    {
-        crypto::VolatileZero(ram_key_buf, sizeof(ram_key_buf));
-        return false;
-    }
-
-    u8* envelope = static_cast<u8*>(duetos::mm::KMalloc(kRbacPersistedEnvelopeCap));
-    if (envelope == nullptr)
-    {
-        crypto::VolatileZero(ram_key_buf, sizeof(ram_key_buf));
-        return false;
-    }
-    u32 read_len = 0;
-    bool got = false;
-    if (has_custom)
-    {
-        got = (backend.read != nullptr) &&
-              backend.read(kRbacPersistedPath, envelope, kRbacPersistedEnvelopeCap, &read_len, backend.ctx);
-    }
-    else
-    {
-        got = DefaultBackendRead(kRbacPersistedPath, envelope, kRbacPersistedEnvelopeCap, &read_len);
-    }
-    bool ok = false;
-    if (got && read_len > 0 && read_len <= kRbacPersistedEnvelopeCap)
-    {
-        ok = RbacImportSnapshot(seal_key, envelope, read_len);
-    }
-    crypto::VolatileZero(ram_key_buf, sizeof(ram_key_buf));
-    crypto::VolatileZero(envelope, kRbacPersistedEnvelopeCap);
-    duetos::mm::KFree(envelope);
-    return ok;
-}
-
 } // namespace
 
-void RbacSetPersistenceBackend(const RbacPersistenceBackend* backend)
+namespace rbac_internal
+{
+
+bool ExportPlainPayload(u8* payload, u32 cap, u32* out_len)
+{
+    return ::duetos::security::ExportPlainPayload(payload, cap, out_len);
+}
+
+bool ImportPlainPayload(const u8* payload, u32 payload_len)
+{
+    return ::duetos::security::ImportPlainPayload(payload, payload_len);
+}
+
+void MarkInitialized()
 {
     sync::SpinLockGuard guard(g_rbac_lock);
-    if (backend == nullptr)
-    {
-        g_has_custom_backend = false;
-        g_custom_backend = RbacPersistenceBackend{};
-        return;
-    }
-    g_custom_backend = *backend;
-    g_has_custom_backend = true;
+    g_initialized = true;
 }
 
-bool RbacSavePersisted()
-{
-    RbacPersistMutexGuard persist_guard;
-    return SavePersistedHeld();
-}
-
-bool RbacSyncPersisted()
-{
-    return RbacSavePersisted();
-}
-
-bool RbacLoadPersisted()
-{
-    RbacPersistMutexGuard persist_guard;
-    return LoadPersistedHeld();
-}
-
-bool RbacPersistenceBlocked()
-{
-    sync::SpinLockGuard guard(g_rbac_lock);
-    return g_persist_blocked;
-}
-
-bool RbacLegacyMigrationRan()
-{
-    sync::SpinLockGuard guard(g_rbac_lock);
-    return g_legacy_migration_ran;
-}
-
-RbacSealedAttach RbacAttachSealedStore(const RbacSealedStore& store)
-{
-    RbacSealedAttach result = RbacSealedAttach::Blocked;
-    bool migrated_legacy = false;
-    {
-        RbacPersistMutexGuard persist_guard;
-        u8* plain = static_cast<u8*>(duetos::mm::KMalloc(kRbacMaxPayloadBytes));
-        u32 len = 0;
-        RbacSealedLoad load = RbacSealedLoad::IoError;
-        if (plain != nullptr && store.load != nullptr && store.save != nullptr)
-        {
-            load = store.load(store.ctx, plain, kRbacMaxPayloadBytes, &len);
-        }
-        {
-            sync::SpinLockGuard guard(g_rbac_lock);
-            g_sealed_store = store;
-            g_sealed_mode = SealedMode::Attached;
-            g_legacy_migration_ran = false;
-        }
-        if (load == RbacSealedLoad::Ok && plain != nullptr && ImportPlainPayload(plain, len))
-        {
-            {
-                sync::SpinLockGuard guard(g_rbac_lock);
-                g_persist_blocked = false;
-                g_initialized = true;
-            }
-            WipeFallbackAndRamVol();
-            result = RbacSealedAttach::Restored;
-        }
-        else if (load == RbacSealedLoad::NoStore)
-        {
-            // One-time migration of any existing constant-key rbac.duet before
-            // committing RBAC.DUE under K_rbac.
-            u8* legacy_buf = static_cast<u8*>(duetos::mm::KMalloc(kRbacPersistedEnvelopeCap));
-            bool legacy_from_store = false;
-            if (legacy_buf != nullptr)
-            {
-                u32 legacy_len = 0;
-                bool got_legacy = false;
-                if (store.read_legacy != nullptr &&
-                    store.read_legacy(store.ctx, legacy_buf, kRbacPersistedEnvelopeCap, &legacy_len) &&
-                    legacy_len > 0 && legacy_len <= kRbacPersistedEnvelopeCap)
-                {
-                    got_legacy = true;
-                    legacy_from_store = true;
-                }
-                else
-                {
-                    bool has_custom = false;
-                    RbacPersistenceBackend backend{};
-                    SnapshotBackend(&has_custom, &backend);
-                    if (has_custom && backend.read != nullptr)
-                    {
-                        got_legacy = backend.read(kRbacPersistedPath, legacy_buf, kRbacPersistedEnvelopeCap,
-                                                  &legacy_len, backend.ctx) &&
-                                     legacy_len > 0 && legacy_len <= kRbacPersistedEnvelopeCap;
-                    }
-                    else
-                    {
-                        got_legacy = DefaultBackendRead(kRbacPersistedPath, legacy_buf, kRbacPersistedEnvelopeCap,
-                                                        &legacy_len) &&
-                                     legacy_len > 0 && legacy_len <= kRbacPersistedEnvelopeCap;
-                    }
-                }
-                if (got_legacy && MigrateLegacyConstantKeyOnce(legacy_buf, legacy_len))
-                {
-                    migrated_legacy = true;
-                }
-                crypto::VolatileZero(legacy_buf, kRbacPersistedEnvelopeCap);
-                duetos::mm::KFree(legacy_buf);
-            }
-            {
-                sync::SpinLockGuard guard(g_rbac_lock);
-                g_persist_blocked = false;
-            }
-            if (SavePersistedHeld())
-            {
-                if (migrated_legacy)
-                {
-                    if (legacy_from_store && store.remove_legacy != nullptr)
-                        (void)store.remove_legacy(store.ctx);
-                    sync::SpinLockGuard guard(g_rbac_lock);
-                    g_legacy_migration_ran = true;
-                }
-                WipeFallbackAndRamVol();
-                result = RbacSealedAttach::Migrated;
-            }
-            else
-            {
-                result = RbacSealedAttach::MigrationFailed;
-            }
-        }
-        if (result != RbacSealedAttach::Restored && result != RbacSealedAttach::Migrated)
-        {
-            {
-                sync::SpinLockGuard guard(g_rbac_lock);
-                g_persist_blocked = true;
-            }
-            WipeFallbackAndRamVol();
-        }
-        if (plain != nullptr)
-        {
-            crypto::VolatileZero(plain, kRbacMaxPayloadBytes);
-            duetos::mm::KFree(plain);
-        }
-    }
-    if (migrated_legacy && result == RbacSealedAttach::Migrated)
-    {
-        KLOG_WARN("security", "rbac: migrated legacy constant-key rbac.duet into RBAC.DUE and removed legacy copy");
-    }
-    return result;
-}
-
-void RbacSealedStoreUnavailable()
-{
-    RbacPersistMutexGuard persist_guard;
-    {
-        sync::SpinLockGuard guard(g_rbac_lock);
-        g_sealed_mode = SealedMode::Unavailable;
-        g_sealed_store = RbacSealedStore{};
-        g_persist_blocked = true;
-        g_legacy_migration_ran = false;
-    }
-    WipeFallbackAndRamVol();
-}
-
-#if defined(DUETOS_HOST_TEST)
-void RbacSealedResetForTest()
-{
-    RbacPersistMutexGuard persist_guard;
-    sync::SpinLockGuard guard(g_rbac_lock);
-    g_sealed_mode = SealedMode::None;
-    g_sealed_store = RbacSealedStore{};
-    g_persist_blocked = false;
-    g_legacy_migration_ran = false;
-}
-
-void RbacResetBootKeyForTest()
-{
-    RbacPersistMutexGuard persist_guard;
-    sync::SpinLockGuard guard(g_rbac_lock);
-    crypto::VolatileZero(g_boot_ram_seal_key, sizeof(g_boot_ram_seal_key));
-    g_boot_ram_seal_key_ready = false;
-}
-#endif
-
-void RbacClearPersistedForTest()
-{
-    RbacPersistMutexGuard persist_guard;
-    WipeFallbackAndRamVol();
-}
+} // namespace rbac_internal
 
 void RbacInit()
 {
-    // Load and authenticate any persisted sealed RBAC snapshot first (across
-    // boots via /system/secrets/rbac.duet or an installed persistence backend).
-    // Fail closed to clean built-in defaults if absent, malformed, or tampered.
+    // Load and authenticate any persisted sealed RBAC snapshot first (from the
+    // durable /RBAC.DUE store once attached, or the RAM-only store / custom test
+    // backend before attach). Fail closed to clean built-in defaults if absent,
+    // malformed, or tampered.
     if (RbacLoadPersisted())
     {
         {

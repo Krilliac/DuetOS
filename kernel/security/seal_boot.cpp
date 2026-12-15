@@ -49,7 +49,6 @@ SealUnlocked g_unlocked{};
 SealScratch g_scratch{};
 SealRbacStoreState g_rbac_state{};
 SealScratch g_rbac_scratch{};
-bool g_rbac_legacy_on_disk = false;
 bool g_warned_no_barrier = false;
 
 // The system volume the key is bound to, if it is still the selected one
@@ -254,6 +253,8 @@ SealPlatform MakePlatform()
     p.counter_read = CounterRead;
     p.counter_increment = CounterIncrement;
     p.random = Random;
+    p.rbac_counter_ensure = RbacCounterEnsure;
+    p.rbac_counter_read = RbacCounterRead;
     return p;
 }
 
@@ -313,27 +314,6 @@ bool RbacStoreSave(void*, const u8* plain, u32 len)
     }
     KLOG_WARN("seal", "RBAC store save failed (system volume write)");
     return false;
-}
-
-bool RemoveIfPresent(const char* path);
-
-bool RbacReadLegacy(void*, u8* out, u32 cap, u32* out_len)
-{
-    g_rbac_legacy_on_disk = false;
-    if (ReadFile(nullptr, kRbacLegacyPath, out, cap, out_len) == SealFileRead::Ok)
-    {
-        g_rbac_legacy_on_disk = true;
-        return true;
-    }
-    return false;
-}
-
-bool RbacRemoveLegacy(void*)
-{
-    if (!g_rbac_legacy_on_disk)
-        return true;
-    g_rbac_legacy_on_disk = false;
-    return RemoveIfPresent(kRbacLegacyPath);
 }
 
 // --- AUTH.DUE as auth sees it ------------------------------------------------
@@ -448,12 +428,19 @@ const char* ProvisionResultName(SealProvisionResult r)
 void AnnounceProtection(const SealKeyMeta& meta)
 {
     if (meta.mode == SealMode::Tpm)
-        KLOG_INFO("seal", "auth store key sealed to the TPM (PCR 0,2,4,7,10)");
+        KLOG_INFO("seal", "auth/RBAC store key sealed to the TPM (PCR 0,2,4,7,10)");
     else
-        KLOG_INFO("seal", "auth store key wrapped under the boot passphrase (Argon2id)");
+        KLOG_INFO("seal", "auth/RBAC store key wrapped under the boot passphrase (Argon2id)");
     if (meta.counter_bound)
     {
         KLOG_INFO("seal", "rollback protection: TPM NV counter");
+        if (!meta.rbac_counter_bound)
+        {
+            KLOG_WARN("seal", "RBAC.DUE has no TPM NV rollback counter bound in SEALKEY.DAT: "
+                              "re-provision to enable RBAC rollback protection");
+            arch::SerialWrite(
+                "[seal] WARNING: RBAC store has NO rollback protection (SEALKEY.DAT lacks RBAC counter)\n");
+        }
         return;
     }
     // Owner decision: visible on every boot, never silent.
@@ -462,8 +449,9 @@ void AnnounceProtection(const SealKeyMeta& meta)
         why = "the TPM refused to define the rollback counter (owner password set by another OS?)";
     else if (tpm::TpmPresent())
         why = "the key is protected by a boot passphrase, not by this TPM";
-    KLOG_WARN_S("seal", "rollback protection: NONE - an older AUTH.DUE copied back will be accepted", "reason", why);
-    arch::SerialWrite("[seal] WARNING: auth store has NO rollback protection (");
+    KLOG_WARN_S("seal", "rollback protection: NONE - older AUTH.DUE / RBAC.DUE copied back will be accepted", "reason",
+                why);
+    arch::SerialWrite("[seal] WARNING: auth/RBAC stores have NO rollback protection (");
     arch::SerialWrite(why);
     arch::SerialWrite(")\n");
 }
@@ -537,7 +525,6 @@ SealProvisionResult Reprovision(const SealPlatform& p)
     if (r == SealProvisionResult::Provisioned)
     {
         g_rbac_state = SealRbacStoreState{};
-        g_rbac_state.reprovisioned = true;
         KLOG_WARN("seal", "operator re-provisioned the install root key: previous accounts and RBAC discarded");
     }
     return r;
@@ -613,7 +600,7 @@ void SealBootAttach()
 {
     if (core::BootNoDiskWrite())
     {
-        KLOG_INFO("seal", "no-disk-write: durable auth store not attached (accounts RAM-only)");
+        KLOG_INFO("seal", "no-disk-write: durable auth/RBAC stores not attached (RAM-only)");
         return;
     }
     const fs::fat32::Volume* v = fs::fat32::Fat32SystemVolume();
@@ -621,26 +608,26 @@ void SealBootAttach()
     {
         if (fs::SystemVolumeUnavailable())
         {
-            KLOG_WARN("seal", "system volume unavailable (possible tampering): auth store not attached, RAM-only");
+            KLOG_WARN("seal",
+                      "system volume unavailable (possible tampering): auth/RBAC stores not attached, RAM-only");
             AuthSealedStoreUnavailable();
             RbacSealedStoreUnavailable();
         }
         else
         {
-            KLOG_INFO("seal", "no installed system volume: accounts RAM-only");
+            KLOG_INFO("seal", "no installed system volume: accounts and RBAC RAM-only");
         }
         return;
     }
     fs::SystemVolumeRecord rec{};
     if (!fs::SystemVolumeReadOwnRecord(v, &rec))
     {
-        KLOG_WARN("seal", "system volume has no valid install record: auth store not attached, RAM-only");
+        KLOG_WARN("seal", "system volume has no valid install record: auth/RBAC stores not attached, RAM-only");
         AuthSealedStoreUnavailable();
         RbacSealedStoreUnavailable();
         return;
     }
     g_rbac_state = SealRbacStoreState{};
-    g_rbac_legacy_on_disk = false;
     g_volume = v;
     g_binding.volume_kind = static_cast<u32>(rec.identity.kind);
     for (u32 i = 0; i < kVolumeIdBytes; ++i)
@@ -651,7 +638,7 @@ void SealBootAttach()
     u32 attempts = 0;
     const SealUnlockResult ur =
         SealKeyUnlock(MakePlatform(), g_binding, SealPromptUnlock, nullptr, &g_unlocked, &attempts);
-    // An unbound key file while this TPM holds the counter never unlocks
+    // An unbound key file while this TPM holds a rollback counter never unlocks
     // here; the operator may discard it like a lost one (no wider than
     // deleting it from disk first, which needs the same two factors).
     const bool discard_downgraded = (ur == SealUnlockResult::Downgraded) && OperatorReprovision();
@@ -665,13 +652,13 @@ void SealBootAttach()
     {
         SealUnlockedWipe(&g_unlocked);
         if (ur == SealUnlockResult::Downgraded)
-            KLOG_WARN("seal", "to discard this key file and start a new auth store, boot once with "
+            KLOG_WARN("seal", "to discard this key file and start new auth/RBAC stores, boot once with "
                               "sealkey=reprovision and type REPROVISION on the local keyboard");
-        KLOG_WARN_S("seal", "auth store locked this boot: RAM-only, SEALKEY.DAT and AUTH.DUE kept", "reason",
-                    UnlockResultName(ur));
-        arch::SerialWrite("[seal] auth store locked: ");
+        KLOG_WARN_S("seal", "auth/RBAC stores locked this boot: RAM-only, SEALKEY.DAT / AUTH.DUE / RBAC.DUE kept",
+                    "reason", UnlockResultName(ur));
+        arch::SerialWrite("[seal] auth/RBAC stores locked: ");
         arch::SerialWrite(UnlockResultName(ur));
-        arch::SerialWrite("; accounts RAM-only this boot\n");
+        arch::SerialWrite("; accounts and RBAC RAM-only this boot\n");
         AuthSealedStoreUnavailable();
         RbacSealedStoreUnavailable();
         return;
@@ -701,8 +688,6 @@ void SealBootAttach()
     RbacSealedStore rbac_store{};
     rbac_store.load = RbacStoreLoad;
     rbac_store.save = RbacStoreSave;
-    rbac_store.read_legacy = RbacReadLegacy;
-    rbac_store.remove_legacy = RbacRemoveLegacy;
     rbac_store.ctx = nullptr;
     switch (RbacAttachSealedStore(rbac_store))
     {

@@ -1,22 +1,33 @@
-// test_rbac_sealed_w4.cpp - hosted tests for W4-2 (RBAC store off the constant
-// key: /RBAC.DUE under K_rbac = HKDF(IRK, "duetos/seal/v1/rbac"), TPM NV
-// rollback counter, fail-closed RAM-only mode, per-boot random RAM key without
-// an installed system volume, and one-time legacy constant-key rbac.duet
-// migration + removal).
+// test_rbac_sealed_w4.cpp - hosted tests for W4-2 / W4-2b:
+//   - /RBAC.DUE sealed under K_rbac = HKDF(IRK, "duetos/seal/v1/rbac")
+//   - Separate TPM NV rollback counter whose base is persisted in authenticated
+//     SEALKEY.DAT metadata (kFlagRbacCounterBound)
+//   - Shared parameterised load/save semantics with AUTH.DUE (ensure + staging
+//     write failure + reboot -> NOT Blocked; reprovision + failed first save +
+//     reboot -> NOT Blocked; deleting a committed RBAC.DUE -> RolledBack/Blocked)
+//   - No legacy constant-key migration (planted /RBAC.DUET encrypted under the
+//     old public key is NEVER imported on first boot, unbound store, or after
+//     reprovision)
+//   - Deferred re-seal after NoEntropy MigrationFailed succeeds once entropy
+//     arrives (g_persist_blocked stays clear)
+//   - Per-boot CSPRNG RAM key wiped on RbacAttachSealedStore and
+//     RbacSealedStoreUnavailable; unseeded RAM-only fails closed
+//   - Cross-install and AUTH<->RBAC cross-store swaps fail closed
 
 #include "crypto_host_shims.h"
 #include "host_test_helper.h"
 
 #include "log/klog.h"
 #include "mm/kheap.h"
+#include "seal_fake_s4.h"
 #include "security/persistence.h"
 #include "security/rbac.h"
 #include "security/seal_key.h"
-#include "seal_fake_s4.h"
 #include "sync/spinlock.h"
 #include "util/random.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -31,6 +42,7 @@ using namespace duetos_host_test;
 
 bool g_host_seeded = true;
 u64 g_host_rng_state = 0x51A7F00D12345678ULL;
+bool g_fail_rbac_staging_write = false;
 
 struct RbacCounterFake
 {
@@ -43,6 +55,16 @@ struct RbacCounterFake
 };
 
 RbacCounterFake g_rbac_ctr{};
+
+bool RbacFakeWrite(void* ctx, const char* path, const u8* data, u32 len)
+{
+    if (g_fail_rbac_staging_write && std::strcmp(path, kRbacStoreStaging) == 0)
+    {
+        g_fail_rbac_staging_write = false;
+        return false;
+    }
+    return FakeWrite(ctx, path, data, len);
+}
 
 TpmNvError RbacFakeEnsure(void*, u64* out)
 {
@@ -86,9 +108,18 @@ TpmNvError RbacFakeIncrement(void*, u64* out)
     return TpmNvError::None;
 }
 
-SealPlatform MakeRbacFakePlatform()
+SealPlatform MakeMainFakePlatform()
 {
     SealPlatform p = Platform();
+    p.write_file = RbacFakeWrite;
+    p.rbac_counter_ensure = RbacFakeEnsure;
+    p.rbac_counter_read = RbacFakeRead;
+    return p;
+}
+
+SealPlatform MakeRbacFakePlatform()
+{
+    SealPlatform p = MakeMainFakePlatform();
     p.counter_ensure = RbacFakeEnsure;
     p.counter_read = RbacFakeRead;
     p.counter_increment = RbacFakeIncrement;
@@ -100,9 +131,6 @@ struct RbacBridgeCtx
     SealUnlocked* unlocked;
     SealRbacStoreState* state;
     SealScratch* scratch;
-    bool legacy_present;
-    std::vector<u8> legacy_bytes;
-    u32 remove_legacy_calls;
 };
 
 RbacSealedLoad BridgeLoad(void* ctx, u8* plain, u32 cap, u32* out_len)
@@ -133,32 +161,11 @@ bool BridgeSave(void* ctx, const u8* plain, u32 len)
            SealStoreSaveResult::Saved;
 }
 
-bool BridgeReadLegacy(void* ctx, u8* out, u32 cap, u32* out_len)
-{
-    auto* c = static_cast<RbacBridgeCtx*>(ctx);
-    if (!c->legacy_present || c->legacy_bytes.empty() || c->legacy_bytes.size() > cap)
-        return false;
-    std::memcpy(out, c->legacy_bytes.data(), c->legacy_bytes.size());
-    *out_len = static_cast<u32>(c->legacy_bytes.size());
-    return true;
-}
-
-bool BridgeRemoveLegacy(void* ctx)
-{
-    auto* c = static_cast<RbacBridgeCtx*>(ctx);
-    ++c->remove_legacy_calls;
-    c->legacy_present = false;
-    c->legacy_bytes.clear();
-    return true;
-}
-
 RbacSealedStore MakeBridge(RbacBridgeCtx* ctx)
 {
     RbacSealedStore s{};
     s.load = BridgeLoad;
     s.save = BridgeSave;
-    s.read_legacy = BridgeReadLegacy;
-    s.remove_legacy = BridgeRemoveLegacy;
     s.ctx = ctx;
     return s;
 }
@@ -169,6 +176,31 @@ void ResetRbacClean()
     RbacSealedResetForTest();
     RbacResetBootKeyForTest();
     RbacClearPersistedForTest();
+}
+
+// Build an attacker-planted /RBAC.DUET envelope sealed under the old public
+// constant key ("duetos-rbac-boot-seal-v2") containing a rogue admin role.
+std::vector<u8> MakePlantedOldKeyEnvelope()
+{
+    ResetRbacClean();
+    g_host_seeded = true;
+    RbacInit();
+    RolePolicy rogue{};
+    rogue.cap_mask =
+        (1ULL << static_cast<u32>(duetos::core::kCapFsWrite)) | (1ULL << static_cast<u32>(duetos::core::kCapNetAdmin));
+    for (u32 c = 0; c < duetos::core::kCapCount; ++c)
+        rogue.grace_seconds[c] = RolePolicy::kUseDefault;
+    const RoleId rid = RbacRegisterRole("rogue_injected", rogue);
+    EXPECT_NE(rid, kRbacRoleInvalid);
+    EXPECT_TRUE(RbacAddMembership("guest", rid));
+
+    RbacSnapshotParams params{16, 1, 1};
+    std::vector<u8> out(4096, 0);
+    u32 out_len = 0;
+    EXPECT_TRUE(
+        RbacExportSnapshot("duetos-rbac-boot-seal-v2", params, out.data(), static_cast<u32>(out.size()), &out_len));
+    out.resize(out_len);
+    return out;
 }
 
 } // namespace
@@ -209,7 +241,7 @@ namespace duetos::sync
 {
 IrqFlags SpinLockAcquire(SpinLock&)
 {
-    return IrqFlags{0};
+    return IrqFlags{};
 }
 void SpinLockRelease(SpinLock&, IrqFlags) {}
 } // namespace duetos::sync
@@ -217,432 +249,365 @@ void SpinLockRelease(SpinLock&, IrqFlags) {}
 namespace
 {
 
-// 1. Constant key is gone from the binary path; RAM-only store uses a per-boot
-//    random key (reload works within a boot, rejected across a fresh boot, and
-//    old constant-key envelopes are refused by RbacInit / RbacLoadPersisted).
-void TestConstantKeyGoneAndPerBootRandomKey()
+// 1. RAM-only mode (no system volume): per-boot CSPRNG random key, fails closed
+//    when unseeded, key rotates across boots, and key is wiped when a sealed
+//    store attaches or is marked unavailable.
+void TestRamOnlyKeyRotationAndWipe()
 {
-    std::fprintf(stderr, "  case: constant key gone + per-boot random RAM key\n");
-    g_host_seeded = true;
-    ResetRbacClean();
-
-    // Seed clean defaults and create an envelope encrypted under the retired
-    // constant key, then inject it into a memory-backed default-key backend.
-    RbacInit();
-    RolePolicy p{};
-    p.cap_mask = (1ULL << static_cast<u32>(duetos::core::kCapFsRead));
-    for (u32 c = 0; c < duetos::core::kCapCount; ++c)
-        p.grace_seconds[c] = RolePolicy::kUseDefault;
-    const RoleId custom_id = RbacRegisterRole("constkeyrole", p);
-    EXPECT_NE(custom_id, kRbacRoleInvalid);
-
-    std::vector<u8> const_key_blob(4096, 0);
-    u32 written = 0;
-    RbacSnapshotParams sp{16, 1, 1};
-    EXPECT_TRUE(RbacExportSnapshot("duetos-rbac-boot-seal-v2", sp, const_key_blob.data(), 4096, &written));
-    const_key_blob.resize(written);
-
-    // A backend with no custom seal_key (normal binary path) must refuse the
-    // constant-key envelope on both RbacLoadPersisted() and RbacInit().
-    struct MemStore
-    {
-        std::vector<u8> data;
-    } mem{const_key_blob};
-    RbacPersistenceBackend b{};
-    b.read = [](const char*, u8* out, u32 cap, u32* out_len, void* ctx) -> bool
-    {
-        auto* m = static_cast<MemStore*>(ctx);
-        if (m->data.empty() || m->data.size() > cap)
-            return false;
-        std::memcpy(out, m->data.data(), m->data.size());
-        *out_len = static_cast<u32>(m->data.size());
-        return true;
-    };
-    b.write = [](const char*, const u8* data, u32 len, void* ctx) -> bool
-    {
-        auto* m = static_cast<MemStore*>(ctx);
-        m->data.assign(data, data + len);
-        return true;
-    };
-    b.seal_key = nullptr;
-    b.ctx = &mem;
-
-    ResetRbacClean();
-    RbacSetPersistenceBackend(&b);
-    EXPECT_FALSE(RbacLoadPersisted());
-    RbacInit();
-    // Constant-key role must NOT have been loaded!
-    EXPECT_EQ(RbacFindRole("constkeyrole"), kRbacRoleInvalid);
-
-    // Same boot: adding a role persists under this boot's random key and
-    // reloads on RbacLoadPersisted().
-    const RoleId same_boot_id = RbacRegisterRole("samebootrole", p);
-    EXPECT_NE(same_boot_id, kRbacRoleInvalid);
-    EXPECT_TRUE(RbacLoadPersisted());
-    EXPECT_NE(RbacFindRole("samebootrole"), kRbacRoleInvalid);
-
-    // Simulated new boot with a new per-boot random key: old RAM-only blob
-    // cannot be opened on the next boot.
-    RbacResetBootKeyForTest();
-    EXPECT_FALSE(RbacLoadPersisted());
-    RbacInit();
-    EXPECT_EQ(RbacFindRole("samebootrole"), kRbacRoleInvalid);
-
-    // Unseeded entropy pool refuses to synthesize a boot RAM key (fail closed).
     ResetRbacClean();
     g_host_seeded = false;
     RbacInit();
     EXPECT_FALSE(RbacSavePersisted());
+    EXPECT_FALSE(RbacBootKeyReadyForTest());
+
     g_host_seeded = true;
-}
+    EXPECT_TRUE(RbacSavePersisted());
+    EXPECT_TRUE(RbacBootKeyReadyForTest());
 
-// 2. KDF separation & cross-install isolation: RBAC.DUE sealed by install A
-//    cannot open on install B, and AUTH.DUE cannot be swapped into RBAC.DUE.
-void TestCrossInstallIsolationAndKdfSeparation()
-{
-    std::fprintf(stderr, "  case: KDF label separation + cross-install isolation\n");
-    g_host_seeded = true;
-    ResetRbacClean();
+    // Rotating the per-boot key invalidates the previous boot's RAM blob.
+    RbacResetBootKeyForTest();
+    EXPECT_FALSE(RbacBootKeyReadyForTest());
+    EXPECT_FALSE(RbacLoadPersisted());
 
-    u8 irk[kIrkBytes];
-    for (u32 i = 0; i < kIrkBytes; ++i)
-        irk[i] = static_cast<u8>(0x30u + i);
-    const SealBinding bind_a = Binding(0x11);
-    const SealBinding bind_b = Binding(0x77);
-
-    u8 k_meta[kKeyBytes], k_auth[kKeyBytes], k_rbac[kKeyBytes], k_rbac_b[kKeyBytes];
-    SealDeriveKey(irk, bind_a.install_id, SealKeyPurpose::Meta, k_meta);
-    SealDeriveKey(irk, bind_a.install_id, SealKeyPurpose::AuthStore, k_auth);
-    SealDeriveKey(irk, bind_a.install_id, SealKeyPurpose::RbacStore, k_rbac);
-    SealDeriveKey(irk, bind_b.install_id, SealKeyPurpose::RbacStore, k_rbac_b);
-    EXPECT_NE(std::memcmp(k_meta, k_rbac, kKeyBytes), 0);
-    EXPECT_NE(std::memcmp(k_auth, k_rbac, kKeyBytes), 0);
-    EXPECT_NE(std::memcmp(k_rbac, k_rbac_b, kKeyBytes), 0);
-
-    // Provision install A (TPM mode) and save a custom role to RBAC.DUE.
-    Fake fake_a{};
-    g_fake = &fake_a;
-    g_rbac_ctr = RbacCounterFake{};
-    SealUnlocked unlocked_a{};
-    EXPECT_TRUE(SealKeyProvision(Platform(), SealMode::Tpm, nullptr, 0, bind_a, &unlocked_a) ==
-                SealProvisionResult::Provisioned);
-
-    RbacInit();
-    SealRbacStoreState state_a{};
-    SealScratch scratch{};
-    RbacBridgeCtx ctx_a{&unlocked_a, &state_a, &scratch, false, {}, 0};
-    EXPECT_TRUE(RbacAttachSealedStore(MakeBridge(&ctx_a)) == RbacSealedAttach::Migrated);
-
-    RolePolicy p{};
-    p.cap_mask = (1ULL << static_cast<u32>(duetos::core::kCapDebug));
-    for (u32 c = 0; c < duetos::core::kCapCount; ++c)
-        p.grace_seconds[c] = RolePolicy::kUseDefault;
-    EXPECT_NE(RbacRegisterRole("install_a_role", p), kRbacRoleInvalid);
-    EXPECT_TRUE(fake_a.files.count(kRbacStorePath) == 1);
-    const Bytes rbac_file_from_a = fake_a.files[kRbacStorePath];
-
-    // Provision install B (different IRK + install_id) and copy install A's
-    // RBAC.DUE onto install B's disk. Install B MUST refuse it (Blocked, RAM-only).
-    Fake fake_b{};
-    fake_b.rng = 0x99887766ULL;
-    g_fake = &fake_b;
-    g_rbac_ctr = RbacCounterFake{};
-    SealUnlocked unlocked_b{};
-    EXPECT_TRUE(SealKeyProvision(Platform(), SealMode::Tpm, nullptr, 0, bind_b, &unlocked_b) ==
-                SealProvisionResult::Provisioned);
-    fake_b.files[kRbacStorePath] = rbac_file_from_a;
-
-    ResetRbacClean();
-    RbacInit();
-    SealRbacStoreState state_b{};
-    RbacBridgeCtx ctx_b{&unlocked_b, &state_b, &scratch, false, {}, 0};
-    EXPECT_TRUE(RbacAttachSealedStore(MakeBridge(&ctx_b)) == RbacSealedAttach::Blocked);
-    EXPECT_TRUE(RbacPersistenceBlocked());
-    EXPECT_EQ(RbacFindRole("install_a_role"), kRbacRoleInvalid);
-    // File kept untouched and saves refused while blocked.
-    EXPECT_FALSE(RbacSavePersisted());
-    EXPECT_TRUE(fake_b.files[kRbacStorePath] == rbac_file_from_a);
-
-    // AUTH.DUE from the SAME install copied onto RBAC.DUE MUST also be refused
-    // (different KDF label + different magic).
-    g_fake = &fake_a;
-    u8 auth_plain[16] = {'A', 'U', 'T', 'H', 'P', 'A', 'Y', 'L', 'O', 'A', 'D', '!', 0, 0, 0, 0};
-    u32 auth_len = 0;
-    EXPECT_TRUE(SealStoreLoad(Platform(), &unlocked_a, &scratch, auth_plain, sizeof(auth_plain), &auth_len) ==
-                SealStoreLoadResult::NoStore);
-    EXPECT_TRUE(SealStoreSave(Platform(), &unlocked_a, &scratch, auth_plain, sizeof(auth_plain)) ==
-                SealStoreSaveResult::Saved);
-    u8 decoded[64] = {};
-    u64 ep = 0;
-    u32 dlen = 0;
-    EXPECT_FALSE(SealRbacStoreDecode(unlocked_a.k_rbac, fake_a.files[kStorePath].data(),
-                                     static_cast<u32>(fake_a.files[kStorePath].size()), &ep, decoded, sizeof(decoded),
-                                     &dlen));
-    SealUnlockedWipe(&unlocked_a);
-    SealUnlockedWipe(&unlocked_b);
-}
-
-// 3. Rollback protection (replay, deletion, torn-save recovery, AUTH/RBAC
-//    counter independence).
-void TestRollbackRefusedAndTornSaveRecovery()
-{
-    std::fprintf(stderr, "  case: rollback refused + deletion detected + torn save recovery\n");
-    g_host_seeded = true;
-    ResetRbacClean();
-
-    Fake fake{};
-    g_fake = &fake;
-    g_rbac_ctr = RbacCounterFake{};
-    const SealBinding bind = Binding(0x22);
-    SealUnlocked unlocked{};
-    EXPECT_TRUE(SealKeyProvision(Platform(), SealMode::Tpm, nullptr, 0, bind, &unlocked) ==
-                SealProvisionResult::Provisioned);
-
-    RbacInit();
-    SealRbacStoreState state{};
-    SealScratch scratch{};
-    RbacBridgeCtx ctx{&unlocked, &state, &scratch, false, {}, 0};
-    EXPECT_TRUE(RbacAttachSealedStore(MakeBridge(&ctx)) == RbacSealedAttach::Migrated);
-    EXPECT_TRUE(g_rbac_ctr.defined);
-    const u64 epoch1 = g_rbac_ctr.value;
-    const Bytes rbac_v1 = fake.files[kRbacStorePath];
-
-    // Save v2 by adding a role.
-    RolePolicy p{};
-    p.cap_mask = (1ULL << static_cast<u32>(duetos::core::kCapNet));
-    for (u32 c = 0; c < duetos::core::kCapCount; ++c)
-        p.grace_seconds[c] = RolePolicy::kUseDefault;
-    EXPECT_NE(RbacRegisterRole("v2_role", p), kRbacRoleInvalid);
-    EXPECT_EQ(g_rbac_ctr.value, epoch1 + 1);
-    const Bytes rbac_v2 = fake.files[kRbacStorePath];
-
-    // Independent AUTH.DUE saves advance fake.counter without breaking RBAC.DUE.
-    u8 auth_dummy[8] = {1, 2, 3, 4, 5, 6, 7, 8};
-    u32 alen = 0;
-    EXPECT_TRUE(SealStoreLoad(Platform(), &unlocked, &scratch, auth_dummy, sizeof(auth_dummy), &alen) ==
-                SealStoreLoadResult::NoStore);
-    EXPECT_TRUE(SealStoreSave(Platform(), &unlocked, &scratch, auth_dummy, sizeof(auth_dummy)) ==
-                SealStoreSaveResult::Saved);
-    EXPECT_TRUE(SealStoreSave(Platform(), &unlocked, &scratch, auth_dummy, sizeof(auth_dummy)) ==
-                SealStoreSaveResult::Saved);
-
-    // Reboot with current RBAC v2 -> Restored cleanly despite AUTH counter moves.
-    ResetRbacClean();
-    RbacInit();
-    state = SealRbacStoreState{};
-    EXPECT_TRUE(RbacAttachSealedStore(MakeBridge(&ctx)) == RbacSealedAttach::Restored);
-    EXPECT_NE(RbacFindRole("v2_role"), kRbacRoleInvalid);
-
-    // Replay attack: copy v1 back over RBAC.DUE -> MUST be refused (Blocked).
-    fake.files[kRbacStorePath] = rbac_v1;
-    ResetRbacClean();
-    RbacInit();
-    state = SealRbacStoreState{};
-    EXPECT_TRUE(RbacAttachSealedStore(MakeBridge(&ctx)) == RbacSealedAttach::Blocked);
-    EXPECT_TRUE(RbacPersistenceBlocked());
-    EXPECT_FALSE(RbacSavePersisted());
-    EXPECT_TRUE(fake.files[kRbacStorePath] == rbac_v1); // kept untouched
-
-    // Deletion attack: delete RBAC.DUE while TPM RBAC counter is defined ->
-    // MUST be refused (RolledBack -> Blocked), never treated as fresh NoStore.
-    fake.files.erase(kRbacStorePath);
-    ResetRbacClean();
-    RbacInit();
-    state = SealRbacStoreState{};
-    EXPECT_TRUE(RbacAttachSealedStore(MakeBridge(&ctx)) == RbacSealedAttach::Blocked);
-    EXPECT_TRUE(RbacPersistenceBlocked());
-
-    // Torn save: restore v2, then crash right after NV_Increment before rename.
-    fake.files[kRbacStorePath] = rbac_v2;
-    ResetRbacClean();
-    RbacInit();
-    state = SealRbacStoreState{};
-    EXPECT_TRUE(RbacAttachSealedStore(MakeBridge(&ctx)) == RbacSealedAttach::Restored);
-    fake.fail_rename = 1;
-    EXPECT_NE(RbacRegisterRole("v3_torn_role", p), kRbacRoleInvalid);
-    // Save failed at rename after counter increment -> RBAC.DUE.tmp holds epoch3.
-    EXPECT_TRUE(fake.files.count(kRbacStoreStaging) == 1);
-    EXPECT_FALSE(RbacSavePersisted()); // further saves refused this boot
-
-    // Next boot commits RBAC.DUE.tmp -> restores v3_torn_role cleanly!
-    ResetRbacClean();
-    RbacInit();
-    state = SealRbacStoreState{};
-    EXPECT_TRUE(RbacAttachSealedStore(MakeBridge(&ctx)) == RbacSealedAttach::Restored);
-    EXPECT_NE(RbacFindRole("v3_torn_role"), kRbacRoleInvalid);
-    EXPECT_TRUE(fake.files.count(kRbacStoreStaging) == 0);
-
-    SealUnlockedWipe(&unlocked);
-}
-
-// 4. No-TPM passphrase path + unseal failure stays RAM-only without constant-key
-//    fallback.
-void TestPassphraseModeAndUnsealFailureRamOnly()
-{
-    std::fprintf(stderr, "  case: passphrase mode (no TPM) + unseal failure stays RAM-only\n");
-    g_host_seeded = true;
-    ResetRbacClean();
-
-    Fake fake{};
-    fake.tpm_present = false;
-    g_fake = &fake;
-    g_rbac_ctr = RbacCounterFake{};
-    const SealBinding bind = Binding(0x33);
-    const char* pass = "correct-horse-battery";
-    SealUnlocked unlocked{};
-    EXPECT_TRUE(SealKeyProvision(Platform(), SealMode::Passphrase, pass, static_cast<u32>(std::strlen(pass)), bind,
-                                 &unlocked) == SealProvisionResult::Provisioned);
-    EXPECT_FALSE(unlocked.meta.counter_bound);
-
-    RbacInit();
-    SealRbacStoreState state{};
-    SealScratch scratch{};
-    RbacBridgeCtx ctx{&unlocked, &state, &scratch, false, {}, 0};
-    EXPECT_TRUE(RbacAttachSealedStore(MakeBridge(&ctx)) == RbacSealedAttach::Migrated);
-
-    RolePolicy p{};
-    p.cap_mask = (1ULL << static_cast<u32>(duetos::core::kCapFsWrite));
-    for (u32 c = 0; c < duetos::core::kCapCount; ++c)
-        p.grace_seconds[c] = RolePolicy::kUseDefault;
-    EXPECT_NE(RbacRegisterRole("pass_role", p), kRbacRoleInvalid);
-    const Bytes saved_file = fake.files[kRbacStorePath];
-
-    // Wrong passphrase -> unlock fails -> RbacSealedStoreUnavailable -> RAM-only.
-    SealUnlocked bad{};
-    u32 attempts = 0;
-    const char* wrong = "wrong-passphrase-123";
-    auto bad_prompt = [](void* pctx, u32 attempt, char* out, u32 cap, u32* out_len) -> bool
-    {
-        if (attempt > 1)
-            return false;
-        const char* s = static_cast<const char*>(pctx);
-        const u32 n = static_cast<u32>(std::strlen(s));
-        if (n + 1 > cap)
-            return false;
-        std::memcpy(out, s, n + 1);
-        *out_len = n;
-        return true;
-    };
-    EXPECT_TRUE(SealKeyUnlock(Platform(), bind, bad_prompt, const_cast<char*>(wrong), &bad, &attempts) ==
-                SealUnlockResult::WrongPassphrase);
-    ResetRbacClean();
-    RbacInit();
+    // Re-save under the new boot key, then mark Unavailable -> key wiped.
+    EXPECT_TRUE(RbacSavePersisted());
+    EXPECT_TRUE(RbacBootKeyReadyForTest());
     RbacSealedStoreUnavailable();
+    EXPECT_FALSE(RbacBootKeyReadyForTest());
     EXPECT_TRUE(RbacPersistenceBlocked());
     EXPECT_FALSE(RbacSavePersisted());
     EXPECT_FALSE(RbacLoadPersisted());
-    EXPECT_EQ(RbacFindRole("pass_role"), kRbacRoleInvalid);
-    EXPECT_TRUE(fake.files[kRbacStorePath] == saved_file);
-
-    // Right passphrase -> unlocks and restores pass_role.
-    SealUnlocked good{};
-    EXPECT_TRUE(SealKeyUnlock(Platform(), bind, bad_prompt, const_cast<char*>(pass), &good, &attempts) ==
-                SealUnlockResult::Unlocked);
-    ResetRbacClean();
-    RbacInit();
-    state = SealRbacStoreState{};
-    RbacBridgeCtx ctx2{&good, &state, &scratch, false, {}, 0};
-    EXPECT_TRUE(RbacAttachSealedStore(MakeBridge(&ctx2)) == RbacSealedAttach::Restored);
-    EXPECT_NE(RbacFindRole("pass_role"), kRbacRoleInvalid);
-
-    SealUnlockedWipe(&unlocked);
-    SealUnlockedWipe(&bad);
-    SealUnlockedWipe(&good);
 }
 
-// 5. One-time migration of an existing constant-key rbac.duet: migrates once,
-//    removes the legacy file, and never runs again on later boots (nor if a
-//    rogue legacy file reappears after RBAC.DUE exists or is deleted).
-void TestLegacyConstantKeyMigrationRunsOnce()
+// 2. Planted /RBAC.DUET encrypted under the old public constant key is NEVER
+//    imported — on first boot (counter-bound), on an unbound Passphrase store
+//    after RBAC.DUE deletion, and after operator Reprovision.
+void TestPlantedLegacyFileNeverImported()
 {
-    std::fprintf(stderr, "  case: legacy constant-key rbac.duet migrates once and is removed\n");
-    g_host_seeded = true;
-    ResetRbacClean();
+    const std::vector<u8> planted = MakePlantedOldKeyEnvelope();
 
-    // Build a genuine legacy constant-key rbac.duet with a custom role + member.
-    RbacInit();
-    RolePolicy p{};
-    p.cap_mask = (1ULL << static_cast<u32>(duetos::core::kCapDebug));
-    for (u32 c = 0; c < duetos::core::kCapCount; ++c)
-        p.grace_seconds[c] = RolePolicy::kUseDefault;
-    const RoleId legacy_rid = RbacRegisterRole("legacy_op", p);
-    EXPECT_NE(legacy_rid, kRbacRoleInvalid);
-    EXPECT_TRUE(RbacAddMembership("alice", legacy_rid));
+    // (a) Counter-bound first boot with planted /RBAC.DUET on disk.
+    {
+        Fake fake{};
+        g_fake = &fake;
+        g_rbac_ctr = RbacCounterFake{};
+        g_fail_rbac_staging_write = false;
+        fake.files["/RBAC.DUET"] = planted;
 
-    std::vector<u8> legacy_blob(4096, 0);
-    u32 written = 0;
-    RbacSnapshotParams sp{16, 1, 1};
-    EXPECT_TRUE(RbacExportSnapshot("duetos-rbac-boot-seal-v2", sp, legacy_blob.data(), 4096, &written));
-    legacy_blob.resize(written);
+        SealUnlocked u{};
+        EXPECT_EQ(SealKeyProvision(MakeMainFakePlatform(), SealMode::Tpm, nullptr, 0, Binding(1), &u),
+                  SealProvisionResult::Provisioned);
+        EXPECT_TRUE(u.meta.rbac_counter_bound);
+        EXPECT_EQ(u.meta.rbac_counter_base, 100u);
 
-    // Also craft a rogue legacy blob for later replay checks.
-    const RoleId rogue_rid = RbacRegisterRole("rogue_role", p);
-    EXPECT_NE(rogue_rid, kRbacRoleInvalid);
-    std::vector<u8> rogue_blob(4096, 0);
-    u32 rogue_written = 0;
-    EXPECT_TRUE(RbacExportSnapshot("duetos-rbac-boot-seal-v2", sp, rogue_blob.data(), 4096, &rogue_written));
-    rogue_blob.resize(rogue_written);
+        ResetRbacClean();
+        RbacInit();
+        EXPECT_TRUE(RbacBootKeyReadyForTest());
 
-    // Boot 1 on fresh install: RBAC.DUE absent, legacy rbac.duet present.
+        SealRbacStoreState st{};
+        SealScratch scratch{};
+        RbacBridgeCtx ctx{&u, &st, &scratch};
+        EXPECT_EQ(RbacAttachSealedStore(MakeBridge(&ctx)), RbacSealedAttach::Migrated);
+        EXPECT_FALSE(RbacBootKeyReadyForTest()); // wiped on attach
+        EXPECT_EQ(RbacFindRole("rogue_injected"), kRbacRoleInvalid);
+        EXPECT_FALSE(RbacPersistenceBlocked());
+    }
+
+    // (b) Unbound (Passphrase) store with RBAC.DUE deleted and planted /RBAC.DUET.
+    {
+        Fake fake{};
+        g_fake = &fake;
+        fake.tpm_present = false;
+        g_rbac_ctr = RbacCounterFake{};
+        fake.files["/RBAC.DUET"] = planted;
+
+        SealUnlocked u{};
+        const char* pw = "test-passphrase-1234";
+        EXPECT_EQ(SealKeyProvision(MakeMainFakePlatform(), SealMode::Passphrase, pw, static_cast<u32>(std::strlen(pw)),
+                                   Binding(2), &u),
+                  SealProvisionResult::Provisioned);
+        EXPECT_FALSE(u.meta.rbac_counter_bound);
+
+        ResetRbacClean();
+        RbacInit();
+        SealRbacStoreState st{};
+        SealScratch scratch{};
+        RbacBridgeCtx ctx{&u, &st, &scratch};
+        EXPECT_EQ(RbacAttachSealedStore(MakeBridge(&ctx)), RbacSealedAttach::Migrated);
+        EXPECT_EQ(RbacFindRole("rogue_injected"), kRbacRoleInvalid);
+
+        // Delete RBAC.DUE on unbound store and reboot -> NoStore again, STILL never imports /RBAC.DUET.
+        fake.files.erase(kRbacStorePath);
+        ResetRbacClean();
+        RbacInit();
+        st = SealRbacStoreState{};
+        EXPECT_EQ(RbacAttachSealedStore(MakeBridge(&ctx)), RbacSealedAttach::Migrated);
+        EXPECT_EQ(RbacFindRole("rogue_injected"), kRbacRoleInvalid);
+    }
+
+    // (c) Operator reprovision with planted /RBAC.DUET left on disk.
+    {
+        Fake fake{};
+        g_fake = &fake;
+        g_rbac_ctr = RbacCounterFake{};
+        SealUnlocked u{};
+        EXPECT_EQ(SealKeyProvision(MakeMainFakePlatform(), SealMode::Tpm, nullptr, 0, Binding(3), &u),
+                  SealProvisionResult::Provisioned);
+        ResetRbacClean();
+        RbacInit();
+        SealRbacStoreState st{};
+        SealScratch scratch{};
+        RbacBridgeCtx ctx{&u, &st, &scratch};
+        EXPECT_EQ(RbacAttachSealedStore(MakeBridge(&ctx)), RbacSealedAttach::Migrated);
+
+        // Reprovision: remove SEALKEY.DAT + AUTH.DUE + RBAC.DUE, leave /RBAC.DUET planted.
+        fake.files.erase(kSealKeyPath);
+        fake.files.erase(kRbacStorePath);
+        fake.files["/RBAC.DUET"] = planted;
+        SealUnlocked u2{};
+        EXPECT_EQ(SealKeyProvision(MakeMainFakePlatform(), SealMode::Tpm, nullptr, 0, Binding(3), &u2, true),
+                  SealProvisionResult::Provisioned);
+        EXPECT_TRUE(u2.meta.rbac_counter_bound);
+        EXPECT_EQ(u2.meta.rbac_counter_base, g_rbac_ctr.value);
+
+        ResetRbacClean();
+        RbacInit();
+        st = SealRbacStoreState{};
+        ctx.unlocked = &u2;
+        EXPECT_EQ(RbacAttachSealedStore(MakeBridge(&ctx)), RbacSealedAttach::Migrated);
+        EXPECT_EQ(RbacFindRole("rogue_injected"), kRbacRoleInvalid);
+    }
+}
+
+// 3. Durable rbac_counter_base in SEALKEY.DAT:
+//    (a) Provision (ensure) -> staging write failure on first save -> reboot ->
+//        NOT Blocked (NoStore), subsequent save succeeds.
+//    (b) Operator reprovision -> failed first save -> reboot -> NOT Blocked,
+//        subsequent save succeeds.
+//    (c) Deleting a committed RBAC.DUE -> reboot -> RolledBack -> Blocked.
+void TestCounterBaseSurvivalAndDeletionDetection()
+{
     Fake fake{};
     g_fake = &fake;
     g_rbac_ctr = RbacCounterFake{};
-    const SealBinding bind = Binding(0x55);
-    SealUnlocked unlocked{};
-    EXPECT_TRUE(SealKeyProvision(Platform(), SealMode::Tpm, nullptr, 0, bind, &unlocked) ==
-                SealProvisionResult::Provisioned);
+    g_fail_rbac_staging_write = false;
 
+    // (a) Provision ensures RBAC counter at 100 and records rbac_counter_base=100 in SEALKEY.DAT.
+    SealUnlocked u{};
+    EXPECT_EQ(SealKeyProvision(MakeMainFakePlatform(), SealMode::Tpm, nullptr, 0, Binding(4), &u),
+              SealProvisionResult::Provisioned);
+    EXPECT_TRUE(u.meta.rbac_counter_bound);
+    EXPECT_EQ(u.meta.rbac_counter_base, 100u);
+    EXPECT_TRUE(g_rbac_ctr.defined);
+    EXPECT_EQ(g_rbac_ctr.value, 100u);
+
+    // First save fails on staging write (/RBAC.DUE.tmp) before counter increment.
     ResetRbacClean();
     RbacInit();
-    EXPECT_EQ(RbacFindRole("legacy_op"), kRbacRoleInvalid); // NOT loaded by RbacInit!
-
-    SealRbacStoreState state{};
+    g_fail_rbac_staging_write = true;
+    SealRbacStoreState st{};
     SealScratch scratch{};
-    RbacBridgeCtx ctx{&unlocked, &state, &scratch, true, legacy_blob, 0};
-    EXPECT_TRUE(RbacAttachSealedStore(MakeBridge(&ctx)) == RbacSealedAttach::Migrated);
-    EXPECT_TRUE(RbacLegacyMigrationRan());
-    EXPECT_EQ(ctx.remove_legacy_calls, 1u);
-    EXPECT_FALSE(ctx.legacy_present); // legacy file removed!
-    EXPECT_TRUE(fake.files.count(kRbacStorePath) == 1);
-    const RoleId migrated_rid = RbacFindRole("legacy_op");
-    EXPECT_NE(migrated_rid, kRbacRoleInvalid);
-    EXPECT_TRUE(RbacIsMember("alice", migrated_rid));
+    RbacBridgeCtx ctx{&u, &st, &scratch};
+    EXPECT_EQ(RbacAttachSealedStore(MakeBridge(&ctx)), RbacSealedAttach::MigrationFailed);
+    EXPECT_EQ(g_rbac_ctr.value, 100u); // counter untouched!
 
-    // Boot 2: even if an attacker plants a rogue constant-key rbac.duet back on
-    // disk beside RBAC.DUE, RBAC.DUE wins and migration does NOT run.
-    ctx.legacy_present = true;
-    ctx.legacy_bytes = rogue_blob;
-    ctx.remove_legacy_calls = 0;
+    // Reboot: unlock SEALKEY.DAT fresh, attach RBAC -> MUST NOT be Blocked!
+    SealUnlocked u_boot2{};
+    u32 attempts = 0;
+    EXPECT_EQ(SealKeyUnlock(MakeMainFakePlatform(), Binding(4), nullptr, nullptr, &u_boot2, &attempts),
+              SealUnlockResult::Unlocked);
+    EXPECT_TRUE(u_boot2.meta.rbac_counter_bound);
+    EXPECT_EQ(u_boot2.meta.rbac_counter_base, 100u);
+
     ResetRbacClean();
     RbacInit();
-    state = SealRbacStoreState{};
-    EXPECT_TRUE(RbacAttachSealedStore(MakeBridge(&ctx)) == RbacSealedAttach::Restored);
-    EXPECT_FALSE(RbacLegacyMigrationRan());
-    EXPECT_EQ(ctx.remove_legacy_calls, 0u);
-    EXPECT_NE(RbacFindRole("legacy_op"), kRbacRoleInvalid);
-    EXPECT_EQ(RbacFindRole("rogue_role"), kRbacRoleInvalid);
+    st = SealRbacStoreState{};
+    ctx.unlocked = &u_boot2;
+    EXPECT_EQ(RbacAttachSealedStore(MakeBridge(&ctx)), RbacSealedAttach::Migrated);
+    EXPECT_FALSE(RbacPersistenceBlocked());
+    EXPECT_EQ(g_rbac_ctr.value, 101u); // committed!
 
-    // Boot 3: attacker deletes RBAC.DUE and plants rogue constant-key rbac.duet.
-    // TPM RBAC counter is already defined -> RolledBack (Blocked), rogue ignored!
+    // (c) Delete the committed RBAC.DUE -> reboot -> RolledBack -> Blocked!
     fake.files.erase(kRbacStorePath);
     ResetRbacClean();
     RbacInit();
-    state = SealRbacStoreState{};
-    EXPECT_TRUE(RbacAttachSealedStore(MakeBridge(&ctx)) == RbacSealedAttach::Blocked);
-    EXPECT_FALSE(RbacLegacyMigrationRan());
-    EXPECT_EQ(RbacFindRole("rogue_role"), kRbacRoleInvalid);
+    st = SealRbacStoreState{};
+    EXPECT_EQ(RbacAttachSealedStore(MakeBridge(&ctx)), RbacSealedAttach::Blocked);
+    EXPECT_TRUE(RbacPersistenceBlocked());
+    EXPECT_FALSE(RbacSavePersisted());
 
-    SealUnlockedWipe(&unlocked);
+    // (b) Operator reprovision -> records new rbac_counter_base=101 in SEALKEY.DAT ->
+    //     fail first save -> reboot -> MUST NOT be Blocked, next save succeeds!
+    fake.files.erase(kSealKeyPath);
+    fake.files.erase(kRbacStorePath);
+    fake.files.erase(kRbacStoreStaging);
+    SealUnlocked u_reprov{};
+    EXPECT_EQ(SealKeyProvision(MakeMainFakePlatform(), SealMode::Tpm, nullptr, 0, Binding(4), &u_reprov, true),
+              SealProvisionResult::Provisioned);
+    EXPECT_TRUE(u_reprov.meta.rbac_counter_bound);
+    EXPECT_EQ(u_reprov.meta.rbac_counter_base, 101u);
+
+    ResetRbacClean();
+    RbacInit();
+    g_fail_rbac_staging_write = true;
+    st = SealRbacStoreState{};
+    ctx.unlocked = &u_reprov;
+    EXPECT_EQ(RbacAttachSealedStore(MakeBridge(&ctx)), RbacSealedAttach::MigrationFailed);
+    EXPECT_EQ(g_rbac_ctr.value, 101u);
+
+    // Reboot after failed reprovision first save.
+    SealUnlocked u_reprov_boot2{};
+    EXPECT_EQ(SealKeyUnlock(MakeMainFakePlatform(), Binding(4), nullptr, nullptr, &u_reprov_boot2, &attempts),
+              SealUnlockResult::Unlocked);
+    EXPECT_EQ(u_reprov_boot2.meta.rbac_counter_base, 101u);
+    ResetRbacClean();
+    RbacInit();
+    st = SealRbacStoreState{};
+    ctx.unlocked = &u_reprov_boot2;
+    EXPECT_EQ(RbacAttachSealedStore(MakeBridge(&ctx)), RbacSealedAttach::Migrated);
+    EXPECT_FALSE(RbacPersistenceBlocked());
+    EXPECT_EQ(g_rbac_ctr.value, 102u);
+}
+
+// 4. Deferred re-seal after NoEntropy MigrationFailed: g_persist_blocked stays
+//    clear so boot_bringup's deferred RbacSyncPersisted() succeeds once entropy
+//    arrives.
+void TestNoEntropyDeferredResealSucceeds()
+{
+    Fake fake{};
+    g_fake = &fake;
+    g_rbac_ctr = RbacCounterFake{};
+    g_host_seeded = true;
+
+    SealUnlocked u{};
+    EXPECT_EQ(SealKeyProvision(MakeMainFakePlatform(), SealMode::Tpm, nullptr, 0, Binding(5), &u),
+              SealProvisionResult::Provisioned);
+
+    ResetRbacClean();
+    RbacInit();
+    // Simulate entropy pool unseeded at the moment RBAC.DUE's first save draws its nonce.
+    fake.random_draws_left = 0;
+    SealRbacStoreState st{};
+    SealScratch scratch{};
+    RbacBridgeCtx ctx{&u, &st, &scratch};
+    EXPECT_EQ(RbacAttachSealedStore(MakeBridge(&ctx)), RbacSealedAttach::MigrationFailed);
+    EXPECT_FALSE(RbacPersistenceBlocked()); // NOT permanently blocked!
+    EXPECT_EQ(fake.files.count(kRbacStorePath), 0u);
+
+    // Entropy arrives (e.g. virtio-rng / TPM RNG): deferred RbacSyncPersisted() commits RBAC.DUE.
+    fake.random_draws_left = -1;
+    EXPECT_TRUE(RbacSyncPersisted());
+    EXPECT_EQ(fake.files.count(kRbacStorePath), 1u);
+
+    // Reboot verifies the deferred commit restores cleanly.
+    ResetRbacClean();
+    RbacInit();
+    st = SealRbacStoreState{};
+    EXPECT_EQ(RbacAttachSealedStore(MakeBridge(&ctx)), RbacSealedAttach::Restored);
+    EXPECT_FALSE(RbacPersistenceBlocked());
+}
+
+// 5. Cross-install isolation, AUTH<->RBAC cross-store swap, and tamper rejection.
+void TestCrossInstallSwapAndTamper()
+{
+    Fake fake_a{};
+    g_fake = &fake_a;
+    g_rbac_ctr = RbacCounterFake{};
+    g_host_seeded = true;
+
+    SealUnlocked ua{};
+    EXPECT_EQ(SealKeyProvision(MakeMainFakePlatform(), SealMode::Tpm, nullptr, 0, Binding(6), &ua),
+              SealProvisionResult::Provisioned);
+
+    ResetRbacClean();
+    RbacInit();
+    RolePolicy p{};
+    p.cap_mask = 1ULL << static_cast<u32>(duetos::core::kCapFsRead);
+    for (u32 c = 0; c < duetos::core::kCapCount; ++c)
+        p.grace_seconds[c] = RolePolicy::kUseDefault;
+    const RoleId custom = RbacRegisterRole("ops_team", p);
+    EXPECT_NE(custom, kRbacRoleInvalid);
+
+    SealRbacStoreState st_a{};
+    SealScratch scratch{};
+    RbacBridgeCtx ctx_a{&ua, &st_a, &scratch};
+    EXPECT_EQ(RbacAttachSealedStore(MakeBridge(&ctx_a)), RbacSealedAttach::Migrated);
+    const Bytes rbac_bytes_a = fake_a.files[kRbacStorePath];
+    EXPECT_FALSE(rbac_bytes_a.empty());
+
+    // (a) Install B cannot open Install A's RBAC.DUE.
+    Fake fake_b{};
+    g_fake = &fake_b;
+    g_rbac_ctr = RbacCounterFake{};
+    SealUnlocked ub{};
+    EXPECT_EQ(SealKeyProvision(MakeMainFakePlatform(), SealMode::Tpm, nullptr, 0, Binding(7), &ub),
+              SealProvisionResult::Provisioned);
+    fake_b.files[kRbacStorePath] = rbac_bytes_a;
+    ResetRbacClean();
+    RbacInit();
+    SealRbacStoreState st_b{};
+    RbacBridgeCtx ctx_b{&ub, &st_b, &scratch};
+    EXPECT_EQ(RbacAttachSealedStore(MakeBridge(&ctx_b)), RbacSealedAttach::Blocked);
+    EXPECT_TRUE(RbacPersistenceBlocked());
+    EXPECT_EQ(RbacFindRole("ops_team"), kRbacRoleInvalid);
+
+    // (b) AUTH.DUE copied over RBAC.DUE fails on both key (K_auth != K_rbac) and magic.
+    g_fake = &fake_a;
+    u8 auth_plain[16] = {1, 2, 3, 4};
+    u8 auth_file[256] = {};
+    u32 auth_len = 0;
+    u8 nonce[12] = {7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7};
+    EXPECT_TRUE(SealStoreEncode(ua.k_auth, 101u, nonce, auth_plain, sizeof(auth_plain), auth_file, sizeof(auth_file),
+                                &auth_len));
+    u64 decoded_epoch = 0;
+    u8 out_plain[64] = {};
+    u32 out_len = 0;
+    EXPECT_FALSE(
+        SealRbacStoreDecode(ua.k_rbac, auth_file, auth_len, &decoded_epoch, out_plain, sizeof(out_plain), &out_len));
+    // Even under the SAME key, magic DUETAUTH != DUETRBAC fails!
+    EXPECT_FALSE(
+        SealRbacStoreDecode(ua.k_auth, auth_file, auth_len, &decoded_epoch, out_plain, sizeof(out_plain), &out_len));
+
+    // (c) Bit-flipped RBAC.DUE is rejected (Unreadable -> Blocked) and kept on disk.
+    Bytes tampered = rbac_bytes_a;
+    tampered.back() ^= 0xFFu;
+    fake_a.files[kRbacStorePath] = tampered;
+    g_rbac_ctr.defined = true;
+    g_rbac_ctr.value = 101u;
+    ResetRbacClean();
+    RbacInit();
+    st_a = SealRbacStoreState{};
+    EXPECT_EQ(RbacAttachSealedStore(MakeBridge(&ctx_a)), RbacSealedAttach::Blocked);
+    EXPECT_TRUE(RbacPersistenceBlocked());
+    EXPECT_EQ(fake_a.files[kRbacStorePath], tampered); // file kept untouched!
+
+    // (d) Restoring valid RBAC.DUE restores custom role across reboot.
+    fake_a.files[kRbacStorePath] = rbac_bytes_a;
+    ResetRbacClean();
+    RbacInit();
+    st_a = SealRbacStoreState{};
+    EXPECT_EQ(RbacAttachSealedStore(MakeBridge(&ctx_a)), RbacSealedAttach::Restored);
+    EXPECT_NE(RbacFindRole("ops_team"), kRbacRoleInvalid);
+
+    // (e) Replay of an older epoch after another save is rejected (RolledBack).
+    EXPECT_TRUE(RbacAddMembership("guest", RbacFindRole("ops_team")));
+    EXPECT_EQ(g_rbac_ctr.value, 102u);
+    fake_a.files[kRbacStorePath] = rbac_bytes_a; // replay epoch 101 while counter is 102
+    ResetRbacClean();
+    RbacInit();
+    st_a = SealRbacStoreState{};
+    EXPECT_EQ(RbacAttachSealedStore(MakeBridge(&ctx_a)), RbacSealedAttach::Blocked);
+    EXPECT_TRUE(RbacPersistenceBlocked());
 }
 
 } // namespace
 
 int main()
 {
-    TestConstantKeyGoneAndPerBootRandomKey();
-    TestCrossInstallIsolationAndKdfSeparation();
-    TestRollbackRefusedAndTornSaveRecovery();
-    TestPassphraseModeAndUnsealFailureRamOnly();
-    TestLegacyConstantKeyMigrationRunsOnce();
+    TestRamOnlyKeyRotationAndWipe();
+    TestPlantedLegacyFileNeverImported();
+    TestCounterBaseSurvivalAndDeletionDetection();
+    TestNoEntropyDeferredResealSucceeds();
+    TestCrossInstallSwapAndTamper();
     return finish_main("rbac_sealed_w4");
 }
