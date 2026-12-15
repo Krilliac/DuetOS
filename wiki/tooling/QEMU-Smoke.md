@@ -46,8 +46,26 @@ lives in the separate `duetos-uefi-smoke` test.
 The CTest entry point is:
 
 ```bash
-DUETOS_TIMEOUT=30 tools/test/ctest-boot-smoke.sh build/x86_64-debug
+tools/test/ctest-boot-smoke.sh build/x86_64-debug   # ctest -R duetos-boot-smoke
 ```
+
+That comprehensive boot (`boot=desktop autologin=1 pe-smokes=1`, no smoke
+profile) has **no completion sentinel** and never calls `TestExit`, so QEMU
+always runs for the whole inner `DUETOS_TIMEOUT` (default 600 s) and the log is
+graded after it exits. Reaching the timeout is the normal end of a passing run;
+it becomes an environment skip only when a signature is still missing. On a
+KVM host every expected signature is present about 30 s in (Node1,
+x86_64-debug KASAN+UBSAN, 2026-12-15), so a shorter `DUETOS_TIMEOUT` (60 s or
+more) is fine for a quick local check; the full window is also a soak for late
+forbidden signatures.
+
+The winkill guard reads the scheduler's exit line instead of forbidding a
+fixed substring. Every ring-3 exit, a clean `ExitProcess` included, is logged as
+`[sched] finalizing task cancellation ... name="ring3-winkill" reason=<KillReason>`;
+only `reason=ExplicitExit` passes, and any other reason (or a
+`[ring3] pe reject` line) fails the smoke.
+`tools/test/test-boot-smoke-winkill-guard-contract.py` pins the guard against
+`KillReasonName` and the kernel's line format.
 
 ## Key Knobs
 

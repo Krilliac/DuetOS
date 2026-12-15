@@ -4254,13 +4254,20 @@ bool PublishKillIntent(Task* task, KillReason reason, u32 exit_code)
     KASSERT(!task->cancellation_finalizing, "sched", "recursive cancellation finalization");
     task->cancellation_finalizing = true;
 
-    SerialWrite("[sched] finalizing task cancellation id=");
-    SerialWriteHex(task->id);
-    SerialWrite(" name=\"");
-    SerialWrite(task->name != nullptr ? task->name : "<unknown>");
-    SerialWrite("\" reason=");
-    SerialWrite(KillReasonName(PendingKillReason(task)));
-    SerialWrite("\n");
+    // Every ring-3 exit passes through here, a clean ExitProcess included
+    // (reason=ExplicitExit), so boot-smoke harnesses parse this line to tell a
+    // normal exit from a scheduler kill. Hold the line guard so another CPU's
+    // output cannot split it and corrupt the reason token.
+    {
+        arch::SerialLineGuard line;
+        SerialWrite("[sched] finalizing task cancellation id=");
+        SerialWriteHex(task->id);
+        SerialWrite(" name=\"");
+        SerialWrite(task->name != nullptr ? task->name : "<unknown>");
+        SerialWrite("\" reason=");
+        SerialWrite(KillReasonName(PendingKillReason(task)));
+        SerialWrite("\n");
+    }
     SchedExitTerminal(TaskTerminalContext::CooperativeCancellation);
 }
 

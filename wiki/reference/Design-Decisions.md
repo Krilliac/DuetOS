@@ -16956,3 +16956,10 @@ Sharing the hold is not enough on its own: COM1 edits never take `g_history_lock
 Rejected:
 - Taking `g_history_lock` in `ShellFeedChar` / `ShellSerialEdit*` so edits could not land inside the hold. Every COM1 byte would take the history spinlock from the serial pump, and the lock would be held across `ConsoleWriteChar` (echo), which the lock's leaf rule forbids.
 - Reusing `ReplaceLine(nullptr)` and clearing the mark in a separate step. Clearing after it is the bug; clearing before it fails safe (an edit in between is dropped with the line and leaves only an over-mark) but splits one invariant across two holds that the contract cannot pin as one, and widens the over-mark window from "edit open across the hold" to "any edit between the holds".
+
+### The boot smoke's winkill guard parses the exit reason (2026-12-15, claude/smoke-winkill-sentinel)
+`tools/test/ctest-boot-smoke.sh` forbade the fixed substring `name="ring3-winkill" reason=` to catch a scheduler kill of windows-kill.exe. Since ecb52d3e (2026-08-03) every ring-3 exit goes through `FinalizeCurrentCancellation`, which logs `name="..." reason=ExplicitExit` for a clean exit too, so the comprehensive smoke failed on every boot (Node1 run of 328b0f02). PR CI never noticed: it runs `profile-boot-smoke.sh`, and only `release.yml`'s required gate runs this driver. The guard now extracts the reason and passes only `ExplicitExit`, the one normal-exit `KillReason`; the kernel line holds a `SerialLineGuard` so the reason token cannot be split. `tools/test/test-boot-smoke-winkill-guard-contract.py` pins it.
+
+Rejected:
+- Listing each kill reason as its own forbidden substring. A `KillReason` added later would pass the smoke until someone edited the list; treating everything except `ExplicitExit` as a kill needs no edit.
+- Renaming the clean-exit log line so the old substring stops matching. The line is accurate (a clean exit really is finalized as a cooperative cancellation), and a guard that depends on the wording of an unrelated line breaks again the next time that line moves.

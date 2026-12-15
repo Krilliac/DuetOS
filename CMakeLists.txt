@@ -523,18 +523,16 @@ add_test(NAME duetos-boot-smoke
 )
 set_tests_properties(duetos-boot-smoke PROPERTIES
     LABELS "smoke;boot;win32"
-    # 720 s wall clock. The smoke driver's inner DUETOS_TIMEOUT
-    # adapts to the acceleration mode: 150 s when /dev/kvm is
-    # reachable (CI runners on bare metal — kernel completes the
-    # smoke in well under a minute), 600 s under TCG (dev
-    # workstations / unprivileged sandboxes — the JIT can't keep
-    # up with the storage stack's MMIO chatter). The outer ctest
-    # TIMEOUT needs headroom over whichever path runs so the
-    # signature-verification pass has time to finish after QEMU
-    # exits. 720 s = 600 s inner cap + 120 s harness headroom for
-    # the TCG path; KVM finishes long before either timer fires.
-    # A hung kernel still trips the inner DUETOS_TIMEOUT first;
-    # this only guards against the harness itself wedging.
+    # 720 s wall clock. The driver boots the x86_64-debug kernel
+    # (the preset release.yml's required smoke gate also uses) with
+    # boot=desktop pe-smokes=1. That boot has no completion sentinel:
+    # QEMU runs for the driver's whole inner DUETOS_TIMEOUT (600 s
+    # by default, on KVM and TCG alike) and the log is graded after
+    # it exits, so every run of this test takes ~10 minutes even when
+    # all signatures land ~30 s in on KVM. 720 s = 600 s window +
+    # ISO build + grading headroom; it only guards against the
+    # harness itself wedging. A release/LTO build dir reports SKIP
+    # (those flavours log at Warn and cannot show the signatures).
     TIMEOUT 720
     # Exit 2 is a local-developer convenience only: a missing qemu/ISO
     # prerequisite or environmental timeout reports SKIP. Required release

@@ -200,6 +200,7 @@ jobs:
           python3 tools/test/test-dbg-core-scan-coherence-contract.py
           python3 tools/test/test-ap-bootstrap-stack-contract.py
           python3 tools/test/test-ap-gsbase-window-contract.py
+          python3 tools/test/test-boot-smoke-winkill-guard-contract.py
           python3 tools/test/test-critical-gsbase-fallback-contract.py
           python3 tools/test/test-klog-persist-smp-contract.py
           python3 tools/test/test-win32-heap-vm-safety-contract.py
