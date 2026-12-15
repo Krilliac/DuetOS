@@ -187,8 +187,6 @@ namespace duetos::core
 {
 
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
-TraceScope::TraceScope(const char*, const char*) : m_subsystem(nullptr), m_name(nullptr), m_enter_us(0), m_slot(-1) {}
-TraceScope::~TraceScope() = default;
 
 } // namespace duetos::core
 

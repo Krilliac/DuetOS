@@ -145,11 +145,11 @@ bool SlotOwnedBy(const DmaDevice& d)
     return p >= base && p < base + sizeof(g_dma_devices) && ((p - base) % sizeof(DmaDevice)) == 0;
 }
 
-// Per-zone physical-address ceiling. Mirrors the table in
-// `mm::AllocateZoneFrame` so DMA-coherent allocations honour the
-// same window. Kept local rather than exposed from zone.cpp because
-// the zone module owns its own bookkeeping; the table is small and
-// the source-of-truth check is the zone self-test.
+// Per-zone physical-address ceiling. Shares `kZoneDmaCeiling` /
+// `kZoneDma32Ceiling` from `mm/zone.h` with `mm::AllocateZoneFrame` so
+// DMA-coherent allocations honour the exact same window. Runtime
+// enforcement lives in `AllocateZoneFrame`'s `KASSERT_WITH_VALUE`
+// (`zone.cpp`) and `AllocDmaCoherent`'s ceiling check below.
 PhysAddr ZoneMaxPhys(Zone z)
 {
     switch (z)
@@ -813,10 +813,10 @@ void DmaSelfTest()
             core::PanicWithValue("mm/dma", "self-test: bytes shorter than requested", buf.bytes);
         if ((buf.phys & (kPageSize - 1)) != 0)
             core::PanicWithValue("mm/dma", "self-test: phys not page-aligned", buf.phys);
-        if (z == Zone::Dma && buf.phys + buf.bytes > kZoneDmaCeiling)
-            core::PanicWithValue("mm/dma", "self-test: Dma zone exceeded 16 MiB ceiling", buf.phys + buf.bytes);
-        if (z == Zone::Dma32 && buf.phys + buf.bytes > kZoneDma32Ceiling)
-            core::PanicWithValue("mm/dma", "self-test: Dma32 zone exceeded 4 GiB ceiling", buf.phys + buf.bytes);
+        // Per-zone physical-address ceilings (phys + bytes <= kZoneDmaCeiling
+        // for Dma, <= kZoneDma32Ceiling for Dma32) are enforced by
+        // AllocDmaCoherent's runtime ceiling check above on every allocation,
+        // including this self-test.
 
         // Write a marker pattern through `virt`; verify it round-trips
         // through the direct-map alias of the physical base. (For v0

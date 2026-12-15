@@ -288,13 +288,17 @@ Sourced from live `// GAP:` markers — re-derive with
   Each `Verify*`, `FindLeafIssuer`, `VerifyCrlForCertEx`, and
   `VerifyOcspResponseEx` call enforces its own signature-work budget
   (`kMaxHandshakeSigVerifies = 12`, `kMaxHandshakeRsaWork = 65536` cumulative
-  `exp_bits * mod_limbs`) — up to four per-call budgets across a full handshake
-  (measured worst case ~2.7 s on an accepted P-384 handshake across `Verify`,
-  `FindLeafIssuer`, and stapled OCSP). `FindLeafIssuer` checks the anchor /
-  trust store before untrusted chain certs (matching `Verify*` so forged chain
-  certs cannot exhaust its budget for an anchor-issued leaf) and applies the
-  chain walk's EKU (`purpose`) and `NameConstraints` filters before running
-  asymmetric crypto.
+  `exp_bits * mod_limbs`) — up to **five** per-call budgets across a full
+  handshake (`Verify*`, `FindLeafIssuer`, stapled OCSP, online OCSP GET, and
+  online OCSP POST fallback). The ~2.7 s figure is the sum of separate
+  single-call measurements on an accepted P-384 path (`Verify`,
+  `FindLeafIssuer`, and stapled OCSP), not an end-to-end measured handshake and
+  not an upper bound when online OCSP GET/POST fallback also runs.
+  `FindLeafIssuer` checks the explicit anchor or embedded trust store
+  (honouring `server_distrust_after`, matching `TrustAnchorVerifies`) before
+  untrusted chain certs so forged chain certs cannot exhaust its budget for an
+  anchor-issued leaf, and applies the chain walk's EKU (`purpose`) and
+  `NameConstraints` filters before running asymmetric crypto.
 - **At most 32 extensions per certificate** — the duplicate-detection
   table is bounded, and a 33rd extension is refused rather than parsed
   with an incomplete duplicate check.

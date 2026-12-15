@@ -71,8 +71,8 @@ logs the `Zone::Dma` free-frame count once at `DEBUG` (`boot: Zone::Dma
 (<16 MiB) free frames`). Both `ZoneSelfTest` and `DmaSelfTest` gate on
 `FreeFramesInRange(kZoneDmaCeiling) == 0` before attempting any `Zone::Dma`
 allocation: when `Zone::Dma` is empty, both emit an explicit `self-test SKIP`
-citing the kernel image coverage with zero `WARN`s (never a misleading `WARN`),
-while keeping allocation, stats, and ceiling checks mandatory for `Zone::Dma32`
+citing the kernel image coverage with no `Zone::Dma` `WARN` (never a
+misleading `WARN`), while keeping allocation, stats, and ceiling checks mandatory for `Zone::Dma32`
 (`< 4 GiB`), `Zone::Normal`, and `Zone::Mmio` (and for `Zone::Dma` whenever a
 smaller layout leaves frames free below 16 MiB; if frames are free below 16 MiB
 but no 8 KiB contiguous run exists, `DmaSelfTest` emits an explicit `SKIP`

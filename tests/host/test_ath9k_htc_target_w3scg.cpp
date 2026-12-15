@@ -72,19 +72,6 @@ void RecordOk(Layer, const char*, u64, u64, u64, const char*) {}
 void RecordErr(Layer, const char*, u32, u64, u64, u64, const char*) {}
 } // namespace duetos::net::wireless::diag
 
-namespace duetos::core
-{
-TraceScope::TraceScope(const char* subsystem, const char* name)
-    : m_subsystem(subsystem), m_name(name), m_enter_us(0u), m_slot(-1)
-{
-    (void)m_subsystem;
-    (void)m_name;
-    (void)m_enter_us;
-    (void)m_slot;
-}
-TraceScope::~TraceScope() {}
-} // namespace duetos::core
-
 namespace
 {
 

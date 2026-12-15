@@ -309,14 +309,6 @@ void LogWith2Values(LogLevel lvl, const char* subsys, const char* msg, const cha
     g_logs.push_back(LogEntry{lvl, subsys ? subsys : "", msg ? msg : "", v1, true, "", ""});
 }
 
-TraceScope::TraceScope(const char*, const char*) : m_subsystem(nullptr), m_name(nullptr), m_enter_us(0), m_slot(-1) {}
-TraceScope::~TraceScope()
-{
-    (void)m_subsystem;
-    (void)m_name;
-    (void)m_enter_us;
-    (void)m_slot;
-}
 } // namespace duetos::core
 
 namespace duetos::mm

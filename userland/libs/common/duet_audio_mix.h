@@ -414,7 +414,7 @@ extern "C"
 
         while (out_i < max_dst_frames && src_idx < src_frames)
         {
-            int ch_s[DUET_AUDIO_MAX_CHANNELS];
+            int ch_s[DUET_AUDIO_MAX_CHANNELS] = {0};
             if (src_rate == dst_rate || phase_num == 0u)
             {
                 unsigned int base_idx = src_idx * ch;

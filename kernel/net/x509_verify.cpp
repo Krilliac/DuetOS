@@ -4492,6 +4492,10 @@ bool FindLeafIssuer(const u8* leaf_der, u32 leaf_len, const u8* const* chain_der
             const TrustAnchor anchor = TrustStoreAt(i);
             if (!AnchorSubjectMayMatch(anchor, leaf.issuer_dn, leaf.issuer_dn_len))
                 continue;
+            // Match TrustAnchorVerifies: skip roots past Mozilla's
+            // server_distrust_after cutoff for this leaf's notBefore.
+            if (anchor.server_distrust_after != 0 && leaf.not_before > anchor.server_distrust_after)
+                continue;
             ParsedCert cand{};
             if (ParseOne(anchor.der, anchor.der_len, &cand) && is_leaf_issuer(cand))
             {

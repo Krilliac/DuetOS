@@ -276,8 +276,11 @@ add_test(
 # test failure.
 # ---------------------------------------------------------------
 
+add_library(host_trace_scope_stub STATIC host_trace_scope_stub.cpp)
+
 add_library(host_test_helper INTERFACE)
 target_include_directories(host_test_helper INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(host_test_helper INTERFACE host_trace_scope_stub)
 
 # ---------------------------------------------------------------
 # Individual test executables. Each test_*.cpp links against

@@ -230,8 +230,6 @@ void LogAWithValue(LogLevel, LogArea, const char*, const char*, u64, const char*
 void LogAWith2Values(LogLevel, LogArea, const char*, const char*, const char*, u64, const char*, u64, const char*, u32)
 {
 }
-TraceScope::TraceScope(const char*, const char*) : m_subsystem(nullptr), m_name(nullptr), m_enter_us(0), m_slot(-1) {}
-TraceScope::~TraceScope() {}
 } // namespace duetos::core
 
 namespace
