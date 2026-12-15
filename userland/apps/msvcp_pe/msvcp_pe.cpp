@@ -994,7 +994,7 @@ static int test_system_error_cats()
 
     char msg[64];
     unsigned long n = std::_Winerror_message(2, msg, sizeof(msg));
-    ok &= (n == 25UL) && str_eq(msg, "no such file or directory");
+    ok &= (n == 42UL) && str_eq(msg, "The system cannot find the file specified.");
 
     std::error_condition c = sys.default_error_condition(5); /* ERROR_ACCESS_DENIED -> EACCES (13) */
     ok &= (c.value() == 13) && (c.category() == gen);

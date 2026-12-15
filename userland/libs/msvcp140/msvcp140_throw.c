@@ -62,12 +62,17 @@ static char msvcp_host_image_base_anchor;
 static NORETURN void _CxxThrowException(void* object, const void* throw_info);
 static void** __current_exception(void);
 static void* RtlLookupFunctionEntry(u64 pc, u64* image_base, void* history);
+static u32 FormatMessageA(u32 flags, const void* source, u32 msg_id, u32 lang_id, char* buf, u32 size, void* args);
+static void* LocalFree(void* h);
 #else
 extern char __ImageBase;
 
 __declspec(dllimport) NORETURN void _CxxThrowException(void* object, const void* throw_info);
 __declspec(dllimport) void** __current_exception(void);
 __declspec(dllimport) void* RtlLookupFunctionEntry(u64 pc, u64* image_base, void* history);
+__declspec(dllimport) u32 FormatMessageA(u32 flags, const void* source, u32 msg_id, u32 lang_id, char* buf, u32 size,
+                                         void* args);
+__declspec(dllimport) void* LocalFree(void* h);
 #endif
 
 #include "msvcp140_internal.h"
@@ -368,19 +373,12 @@ __declspec(dllexport) int msvcp_winerror_map(int errcode)
     return 0;
 }
 
-static const char* winerror_text(u32 msg_id)
+enum
 {
-    if (msg_id == 0)
-    {
-        return "The operation completed successfully.";
-    }
-    const int posix = msvcp_winerror_map((int)msg_id);
-    if (posix != 0)
-    {
-        return msvcp_syserror_map(posix);
-    }
-    return (const char*)0;
-}
+    MSVC_FORMAT_MESSAGE_ALLOCATE_BUFFER = 0x00000100u,
+    MSVC_FORMAT_MESSAGE_IGNORE_INSERTS = 0x00000200u,
+    MSVC_FORMAT_MESSAGE_FROM_SYSTEM = 0x00001000u
+};
 
 __declspec(dllexport) u64 __std_get_string_size_without_trailing_whitespace(const char* str, u64 size)
 {
@@ -400,26 +398,31 @@ __declspec(dllexport) u64 __std_get_string_size_without_trailing_whitespace(cons
     return size;
 }
 
+/* Matches MSVC syserror.cpp / syserror_import_lib.cpp: route Win32 error text
+ * through kernel32!FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | IGNORE_INSERTS)
+ * and strip trailing whitespace/newlines. */
+// GAP: DuetOS's kernel32!FormatMessageA currently ships canned US-English text
+// for codes 0, 2, 3, and 5 and a generic fallback for all other Win32 codes,
+// rather than the full Windows system message table.
 __declspec(dllexport) u32 msvcp_winerror_message(u32 msg_id, char* narrow, u32 size)
 {
     if (!narrow || size == 0)
     {
         return 0;
     }
-    const char* msg = winerror_text(msg_id);
-    if (!msg)
+    const u32 chars = FormatMessageA(MSVC_FORMAT_MESSAGE_FROM_SYSTEM | MSVC_FORMAT_MESSAGE_IGNORE_INSERTS,
+                                     (const void*)0, msg_id, 0u, narrow, size, (void*)0);
+    if (chars == 0u)
     {
         narrow[0] = '\0';
-        return 0;
+        return 0u;
     }
-    u64 len = cstr_len(msg);
-    if (len >= (u64)size)
+    const u64 trimmed = __std_get_string_size_without_trailing_whitespace(narrow, (u64)chars);
+    if (trimmed < (u64)size)
     {
-        len = (u64)size - 1u;
+        narrow[trimmed] = '\0';
     }
-    mcopy(narrow, msg, len);
-    narrow[len] = '\0';
-    return (u32)__std_get_string_size_without_trailing_whitespace(narrow, len);
+    return (u32)trimmed;
 }
 
 __declspec(dllexport) u64 __std_system_error_allocate_message(u32 msg_id, char** ptr_str)
@@ -429,41 +432,42 @@ __declspec(dllexport) u64 __std_system_error_allocate_message(u32 msg_id, char**
         return 0;
     }
     *ptr_str = (char*)0;
-    const char* msg = winerror_text(msg_id);
-    if (!msg)
+    const u32 flags =
+        MSVC_FORMAT_MESSAGE_ALLOCATE_BUFFER | MSVC_FORMAT_MESSAGE_FROM_SYSTEM | MSVC_FORMAT_MESSAGE_IGNORE_INSERTS;
+    u32 chars = FormatMessageA(flags, (const void*)0, msg_id, 0x0409u, (char*)ptr_str, 0u, (void*)0);
+    if (chars == 0u)
+    {
+        chars = FormatMessageA(flags, (const void*)0, msg_id, 0u, (char*)ptr_str, 0u, (void*)0);
+    }
+    if (chars == 0u || !*ptr_str)
     {
         return 0;
     }
-    const u64 len = cstr_len(msg);
-    char* copy = (char*)msvcp_alloc(len + 1u);
-    if (!copy)
-    {
-        return 0;
-    }
-    mcopy(copy, msg, len + 1u);
-    *ptr_str = copy;
-    return __std_get_string_size_without_trailing_whitespace(copy, len);
+    return __std_get_string_size_without_trailing_whitespace(*ptr_str, (u64)chars);
 }
 
 __declspec(dllexport) void __std_system_error_deallocate_message(char* str)
 {
     if (str)
     {
-        msvcp_free(str);
+        (void)LocalFree(str);
     }
 }
 
-static MsvcString* msvc_string_init_cstr(MsvcString* out, const char* s)
+static MsvcString* msvc_string_init_len(MsvcString* out, const char* s, u64 len)
 {
     if (!out)
     {
         return (MsvcString*)0;
     }
     const char* src = s ? s : "";
-    const u64 len = cstr_len(src);
     if (len <= 15u)
     {
-        mcopy(out->bx.buf, src, len + 1u);
+        if (len > 0u)
+        {
+            mcopy(out->bx.buf, src, len);
+        }
+        out->bx.buf[len] = '\0';
         out->size = len;
         out->res = 15u;
         return out;
@@ -477,11 +481,18 @@ static MsvcString* msvc_string_init_cstr(MsvcString* out, const char* s)
         out->res = 15u;
         return out;
     }
-    mcopy(heap, src, len + 1u);
+    mcopy(heap, src, len);
+    heap[len] = '\0';
     out->bx.ptr = heap;
     out->size = len;
     out->res = cap;
     return out;
+}
+
+static MsvcString* msvc_string_init_cstr(MsvcString* out, const char* s)
+{
+    const char* src = s ? s : "";
+    return msvc_string_init_len(out, src, cstr_len(src));
 }
 
 static const MsvcErrorCategory g_generic_category;
@@ -531,8 +542,12 @@ static MsvcString* iostream_cat_message(const MsvcErrorCategory* self, MsvcStrin
 static MsvcString* system_cat_message(const MsvcErrorCategory* self, MsvcString* out, int errval)
 {
     (void)self;
-    const char* msg = winerror_text((u32)errval);
-    return msvc_string_init_cstr(out, msg ? msg : "unknown error");
+    char* msg = (char*)0;
+    const u64 len = __std_system_error_allocate_message((u32)errval, &msg);
+    MsvcString* ret =
+        (msg && len != 0u) ? msvc_string_init_len(out, msg, len) : msvc_string_init_cstr(out, "unknown error");
+    __std_system_error_deallocate_message(msg);
+    return ret;
 }
 
 static MsvcErrorCondition* errcat_default_error_condition(const MsvcErrorCategory* self, MsvcErrorCondition* out,
@@ -600,8 +615,11 @@ static u8 errcat_equivalent_cond(const MsvcErrorCategory* self, int errval, cons
     return (def.cat && def.cat->addr == cond->cat->addr && def.val == cond->val) ? 1u : 0u;
 }
 
-/* vtables: index 0 is RTTI COL slot (unused by non-RTTI virtual calls); vptr points to &vt[1]. */
-static const void* const k_generic_cat_vt[7] = {
+static void eh_ensure(void);
+
+/* vtables: index 0 is the MSVC x64 RTTI CompleteObjectLocator slot, populated
+ * by eh_build() before any category pointer is returned; vptr points to &vt[1]. */
+static const void* g_generic_cat_vt[7] = {
     (const void*)0,
     (const void*)errcat_dtor,
     (const void*)generic_cat_name,
@@ -611,7 +629,7 @@ static const void* const k_generic_cat_vt[7] = {
     (const void*)errcat_equivalent_cond,
 };
 
-static const void* const k_iostream_cat_vt[7] = {
+static const void* g_iostream_cat_vt[7] = {
     (const void*)0,
     (const void*)errcat_dtor,
     (const void*)iostream_cat_name,
@@ -621,7 +639,7 @@ static const void* const k_iostream_cat_vt[7] = {
     (const void*)errcat_equivalent_cond,
 };
 
-static const void* const k_system_cat_vt[7] = {
+static const void* g_system_cat_vt[7] = {
     (const void*)0,
     (const void*)errcat_dtor,
     (const void*)system_cat_name,
@@ -631,22 +649,25 @@ static const void* const k_system_cat_vt[7] = {
     (const void*)errcat_equivalent_cond,
 };
 
-static const MsvcErrorCategory g_generic_category = {&k_generic_cat_vt[1], MSVC_ERRCAT_GENERIC_ADDR};
-static const MsvcErrorCategory g_iostream_category = {&k_iostream_cat_vt[1], MSVC_ERRCAT_IOSTREAM_ADDR};
-static const MsvcErrorCategory g_system_category = {&k_system_cat_vt[1], MSVC_ERRCAT_SYSTEM_ADDR};
+static const MsvcErrorCategory g_generic_category = {&g_generic_cat_vt[1], MSVC_ERRCAT_GENERIC_ADDR};
+static const MsvcErrorCategory g_iostream_category = {&g_iostream_cat_vt[1], MSVC_ERRCAT_IOSTREAM_ADDR};
+static const MsvcErrorCategory g_system_category = {&g_system_cat_vt[1], MSVC_ERRCAT_SYSTEM_ADDR};
 
 __declspec(dllexport) const MsvcErrorCategory* msvcp_generic_category(void)
 {
+    eh_ensure();
     return &g_generic_category;
 }
 
 __declspec(dllexport) const MsvcErrorCategory* msvcp_iostream_category(void)
 {
+    eh_ensure();
     return &g_iostream_category;
 }
 
 __declspec(dllexport) const MsvcErrorCategory* msvcp_system_category(void)
 {
+    eh_ensure();
     return &g_system_category;
 }
 
@@ -781,6 +802,31 @@ static CompleteObjectLocator g_col[CLS_COUNT];
 static ClassHierarchy g_chd[CLS_COUNT];
 static BaseClassDesc g_bcd[CLS_COUNT][MAX_CHAIN];
 static BaseClassArray g_bca[CLS_COUNT];
+
+/* RTTI metadata for the std::error_category hierarchy so vptr[-1] in
+ * g_{generic,iostream,system}_cat_vt points to a valid CompleteObjectLocator
+ * (needed by dynamic_cast / typeid). */
+enum CatRttiClass
+{
+    CAT_RTTI_BASE = 0,
+    CAT_RTTI_GENERIC,
+    CAT_RTTI_IOSTREAM,
+    CAT_RTTI_SYSTEM,
+    CAT_RTTI_COUNT
+};
+
+static const char* const k_cat_rtti_names[CAT_RTTI_COUNT] = {
+    ".?AVerror_category@std@@",
+    ".?AV_Generic_error_category@std@@",
+    ".?AV_Iostream_error_category2@std@@",
+    ".?AV_System_error_category@std@@",
+};
+
+static TypeDesc g_cat_td[CAT_RTTI_COUNT];
+static CompleteObjectLocator g_cat_col[CAT_RTTI_COUNT];
+static ClassHierarchy g_cat_chd[CAT_RTTI_COUNT];
+static BaseClassDesc g_cat_bcd[CAT_RTTI_COUNT][2];
+static BaseClassArray g_cat_bca[CAT_RTTI_COUNT];
 
 static volatile int g_eh_state; /* 0 = unbuilt, 1 = building, 2 = ready */
 
@@ -950,6 +996,43 @@ static void eh_build(void)
         g_ti[c].forward_compat = 0;
         g_ti[c].catchable_array = rva_of(&g_ca[c]);
     }
+
+    for (int c = 0; c < CAT_RTTI_COUNT; ++c)
+    {
+        const char* nm = k_cat_rtti_names[c];
+        mcopy(g_cat_td[c].name, nm, cstr_len(nm) + 1u);
+    }
+    for (int c = 0; c < CAT_RTTI_COUNT; ++c)
+    {
+        const int n = (c == CAT_RTTI_BASE) ? 1 : 2;
+        const int chain[2] = {c, CAT_RTTI_BASE};
+        for (int j = 0; j < n; ++j)
+        {
+            BaseClassDesc* bd = &g_cat_bcd[c][j];
+            bd->type_descriptor = rva_of(&g_cat_td[chain[j]]);
+            bd->contained_bases = (u32)(n - j - 1);
+            bd->mdisp = 0;
+            bd->pdisp = -1;
+            bd->vdisp = 0;
+            bd->attributes = 0;
+            bd->hierarchy = rva_of(&g_cat_chd[c]);
+            g_cat_bca[c].bases[j] = rva_of(bd);
+        }
+        g_cat_chd[c].signature = 0;
+        g_cat_chd[c].attributes = 0;
+        g_cat_chd[c].base_count = (u32)n;
+        g_cat_chd[c].base_array = rva_of(&g_cat_bca[c]);
+
+        g_cat_col[c].signature = 1;
+        g_cat_col[c].offset = 0;
+        g_cat_col[c].cd_offset = 0;
+        g_cat_col[c].type_descriptor = rva_of(&g_cat_td[c]);
+        g_cat_col[c].hierarchy = rva_of(&g_cat_chd[c]);
+        g_cat_col[c].self = rva_of(&g_cat_col[c]);
+    }
+    g_generic_cat_vt[0] = &g_cat_col[CAT_RTTI_GENERIC];
+    g_iostream_cat_vt[0] = &g_cat_col[CAT_RTTI_IOSTREAM];
+    g_system_cat_vt[0] = &g_cat_col[CAT_RTTI_SYSTEM];
 }
 
 static void eh_ensure(void)

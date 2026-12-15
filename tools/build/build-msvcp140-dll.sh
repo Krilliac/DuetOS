@@ -51,7 +51,7 @@ resolve_dlltool() {
 }
 DLLTOOL_BIN="$(resolve_dlltool)"
 
-# Import libraries for the two DLLs msvcp140_throw.c calls into.
+# Import libraries for the DLLs msvcp140_throw.c calls into.
 cat > "${WORK_DIR}/vcruntime140.imp.def" <<'DEF_EOF'
 LIBRARY vcruntime140.dll
 EXPORTS
@@ -63,8 +63,15 @@ LIBRARY ntdll.dll
 EXPORTS
     RtlLookupFunctionEntry
 DEF_EOF
+cat > "${WORK_DIR}/kernel32.imp.def" <<'DEF_EOF'
+LIBRARY kernel32.dll
+EXPORTS
+    FormatMessageA
+    LocalFree
+DEF_EOF
 "${DLLTOOL_BIN}" -m i386:x86-64 -d "${WORK_DIR}/vcruntime140.imp.def" -l "${WORK_DIR}/vcruntime140.imp.lib"
 "${DLLTOOL_BIN}" -m i386:x86-64 -d "${WORK_DIR}/ntdll.imp.def" -l "${WORK_DIR}/ntdll.imp.lib"
+"${DLLTOOL_BIN}" -m i386:x86-64 -d "${WORK_DIR}/kernel32.imp.def" -l "${WORK_DIR}/kernel32.imp.lib"
 
 OBJS=()
 for SRC_C in "${SRC_DIR}"/*.c; do
@@ -97,7 +104,8 @@ set +e
     /out:"${DLL}" \
     "${OBJS[@]}" \
     "${WORK_DIR}/vcruntime140.imp.lib" \
-    "${WORK_DIR}/ntdll.imp.lib" 2>&1 | grep -v "align specified without /driver"
+    "${WORK_DIR}/ntdll.imp.lib" \
+    "${WORK_DIR}/kernel32.imp.lib" 2>&1 | grep -v "align specified without /driver"
 LINK_RC=${PIPESTATUS[0]}
 set -e
 if [[ ${LINK_RC} -ne 0 ]]; then

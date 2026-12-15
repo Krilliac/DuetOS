@@ -72,6 +72,73 @@ static void* RtlLookupFunctionEntry(u64 pc, u64* image_base, void* history)
     return (void*)0;
 }
 
+/* Mock kernel32!FormatMessageA / LocalFree matching Windows system text
+ * (including trailing "\r\n" to exercise whitespace trimming). */
+static int g_local_live = 0;
+
+static u32 FormatMessageA(u32 flags, const void* source, u32 msg_id, u32 lang_id, char* buf, u32 size, void* args)
+{
+    (void)source;
+    (void)lang_id;
+    (void)args;
+    if (!buf)
+    {
+        return 0u;
+    }
+    const char* msg = (const char*)0;
+    if (msg_id == 0u)
+    {
+        msg = "The operation completed successfully.\r\n";
+    }
+    else if (msg_id == 2u)
+    {
+        msg = "The system cannot find the file specified.\r\n";
+    }
+    else if (msg_id == 5u)
+    {
+        msg = "Access is denied.\r\n";
+    }
+    if (!msg)
+    {
+        return 0u;
+    }
+    const u32 len = (u32)strlen(msg);
+    if ((flags & MSVC_FORMAT_MESSAGE_ALLOCATE_BUFFER) != 0u)
+    {
+        char* p = (char*)malloc(len + 1u);
+        if (!p)
+        {
+            return 0u;
+        }
+        ++g_local_live;
+        memcpy(p, msg, len + 1u);
+        *(char**)buf = p;
+        return len;
+    }
+    if (size == 0u)
+    {
+        return 0u;
+    }
+    u32 n = len;
+    if (n >= size)
+    {
+        n = size - 1u;
+    }
+    memcpy(buf, msg, n);
+    buf[n] = '\0';
+    return n;
+}
+
+static void* LocalFree(void* h)
+{
+    if (h)
+    {
+        --g_local_live;
+        free(h);
+    }
+    return (void*)0;
+}
+
 static jmp_buf g_jmp;
 static int g_caught_kind = 0; /* 1 = throw, 2 = terminate */
 static ExcObj g_thrown_obj;
@@ -200,14 +267,14 @@ static void test_err_maps_and_messages(void)
     W2A_EXPECT(strcmp(buf, "The operation completed successfully.") == 0);
 
     n = msvcp_winerror_message(2, buf, sizeof(buf));
-    W2A_EXPECT(n == 25u);
-    W2A_EXPECT(strcmp(buf, "no such file or directory") == 0);
+    W2A_EXPECT(n == 42u);
+    W2A_EXPECT(strcmp(buf, "The system cannot find the file specified.") == 0);
 
-    /* Truncation preserves NUL termination and returns exact char count. */
-    char tiny[8];
+    /* Truncation preserves NUL termination and returns exact trimmed char count. */
+    char tiny[12];
     n = msvcp_winerror_message(2, tiny, sizeof(tiny));
-    W2A_EXPECT(n == 7u);
-    W2A_EXPECT(strcmp(tiny, "no such") == 0);
+    W2A_EXPECT(n == 10u); /* "The system " -> trimmed trailing space -> "The system" */
+    W2A_EXPECT(strcmp(tiny, "The system") == 0);
 
     /* Unknown error code or zero/null buffer returns 0. */
     W2A_EXPECT(msvcp_winerror_message(99999, buf, sizeof(buf)) == 0u);
@@ -219,14 +286,14 @@ static void test_err_maps_and_messages(void)
     W2A_EXPECT(__std_get_string_size_without_trailing_whitespace(ws, sizeof(ws)) == 11u);
     W2A_EXPECT(__std_get_string_size_without_trailing_whitespace((const char*)0, 5u) == 0u);
 
-    /* __std_system_error_allocate_message / deallocate_message */
+    /* __std_system_error_allocate_message / deallocate_message via FormatMessageA + LocalFree */
     char* allocated = (char*)0x1;
     u64 alen = __std_system_error_allocate_message(5u, &allocated);
     W2A_EXPECT(allocated != (char*)0);
     W2A_EXPECT(alen == 17u);
     if (allocated)
     {
-        W2A_EXPECT(strcmp(allocated, "permission denied") == 0);
+        W2A_EXPECT(strncmp(allocated, "Access is denied.", alen) == 0);
         __std_system_error_deallocate_message(allocated);
     }
 
@@ -269,7 +336,7 @@ static void test_error_categories(void)
     msvc_str_free(&s);
 
     s = cat_vcall_message(sys, 2);
-    W2A_EXPECT(strcmp(msvc_str_data(&s), "no such file or directory") == 0);
+    W2A_EXPECT(strcmp(msvc_str_data(&s), "The system cannot find the file specified.") == 0);
     msvc_str_free(&s);
 
     s = cat_vcall_message(sys, 99999);
@@ -402,11 +469,43 @@ static void test_throw_c_and_cpp_errors(void)
     expect_terminate(msvcp_throw_c_error, 99);
 }
 
+static void expect_cat_rtti(const MsvcErrorCategory* cat, const char* want_derived)
+{
+    const void* const* vt = (const void* const*)cat->vptr;
+    const CompleteObjectLocator* col = (const CompleteObjectLocator*)vt[-1];
+    W2A_EXPECT(col != (const CompleteObjectLocator*)0);
+    if (!col)
+    {
+        return;
+    }
+    W2A_EXPECT(col->signature == 1u);
+    W2A_EXPECT(from_rva(col->self) == (const void*)col);
+    const TypeDesc* td = (const TypeDesc*)from_rva(col->type_descriptor);
+    W2A_EXPECT(strcmp(td->name, want_derived) == 0);
+
+    const ClassHierarchy* chd = (const ClassHierarchy*)from_rva(col->hierarchy);
+    W2A_EXPECT(chd->base_count == 2u);
+    const BaseClassArray* bca = (const BaseClassArray*)from_rva(chd->base_array);
+    const BaseClassDesc* bd0 = (const BaseClassDesc*)from_rva(bca->bases[0]);
+    const BaseClassDesc* bd1 = (const BaseClassDesc*)from_rva(bca->bases[1]);
+    W2A_EXPECT(strcmp(((const TypeDesc*)from_rva(bd0->type_descriptor))->name, want_derived) == 0);
+    W2A_EXPECT(strcmp(((const TypeDesc*)from_rva(bd1->type_descriptor))->name, ".?AVerror_category@std@@") == 0);
+}
+
+static void test_category_rtti(void)
+{
+    expect_cat_rtti(msvcp_generic_category(), ".?AV_Generic_error_category@std@@");
+    expect_cat_rtti(msvcp_iostream_category(), ".?AV_Iostream_error_category2@std@@");
+    expect_cat_rtti(msvcp_system_category(), ".?AV_System_error_category@std@@");
+}
+
 int main(void)
 {
     test_err_maps_and_messages();
     test_error_categories();
+    test_category_rtti();
     test_throw_c_and_cpp_errors();
     W2A_EXPECT(g_alloc_live == 0);
+    W2A_EXPECT(g_local_live == 0);
     return w2a_finish("msvcp140_system_error_w4");
 }

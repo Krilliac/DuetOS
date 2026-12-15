@@ -2427,8 +2427,10 @@ __declspec(dllexport) void* msvcp_is_read(void* self, char* dst, long long n)
  * was read or syntax failed (failbit set, destination becomes 0 as MSVC's num_get stores), 1 digits read.
  * Integer scanner honours ios_base::basefield (dec=0x200, oct=0x400, hex=0x800, 0=auto 0x/0/dec) and clamps
  * overflow to the type limit with failbit. Floating-point scanner supports decimal mantissa, fraction, and
- * e/E exponent with +/-HUGE_VAL on overflow and 0.0 on underflow (both setting failbit). eofbit is set when
- * input ends right after the number. */
+ * e/E exponent with correctly rounded IEEE-754 binary64/binary32 conversion (Clinger fast exact path + exact
+ * BigInt fallback, zero double-rounding on float), +/-HUGE_VAL on overflow and +/-0.0 on underflow (both
+ * setting failbit). eofbit is set when input ends right after the number. */
+// GAP: locale digit grouping (numpunct thousands separators) is not parsed in integer or floating-point extraction.
 static int msvcp_digit_val(int c, int base)
 {
     int d = -1;
@@ -2543,30 +2545,361 @@ static int msvcp_is_scan_integer(void* self, int* neg_out, unsigned long long* m
     return 1;
 }
 
-static double msvcp_pow10_pos(int exp)
+/* Correctly rounded IEEE-754 decimal-to-binary converter (binary64 & binary32).
+ *
+ * Fast path (Clinger's theorem): <= 15 significant digits and |dec_exp| <= 22
+ * for double (<= 7 digits, |dec_exp| <= 10 for float) uses one exact IEEE-754
+ * multiply or divide.
+ *
+ * Exact fallback: arbitrary-precision unsigned BigInt (144 x 32-bit limbs =
+ * 4608 bits, covering all representable binary64 values with up to 800 stored
+ * significant digits + 1 sticky '5' digit) computes the exact quotient and
+ * remainder for round-to-nearest-even without double-rounding. */
+
+#define MSVCP_FP_MAX_DIGITS 800
+#define MSVCP_BIGINT_LIMBS 144
+
+typedef struct
 {
-    static const double kSmall[16] = {
-        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
-    };
-    double r = kSmall[exp & 15];
-    int e = exp >> 4;
-    double base = 1e16;
-    while (e > 0)
-    {
-        if (e & 1)
-        {
-            r *= base;
-        }
-        e >>= 1;
-        if (e > 0)
-        {
-            base *= base;
-        }
-    }
-    return r;
+    unsigned int limbs[MSVCP_BIGINT_LIMBS];
+    int len;
+} MsvcpBigInt;
+
+static void msvcp_bi_zero(MsvcpBigInt* a)
+{
+    a->len = 0;
 }
 
-static int msvcp_is_scan_double(void* self, double* out)
+static void msvcp_bi_from_u32(MsvcpBigInt* a, unsigned int v)
+{
+    if (v == 0u)
+    {
+        a->len = 0;
+    }
+    else
+    {
+        a->limbs[0] = v;
+        a->len = 1;
+    }
+}
+
+static void msvcp_bi_mul_add_u32(MsvcpBigInt* a, unsigned int mul, unsigned int add)
+{
+    unsigned long long carry = add;
+    for (int i = 0; i < a->len; ++i)
+    {
+        unsigned long long prod = (unsigned long long)a->limbs[i] * (unsigned long long)mul + carry;
+        a->limbs[i] = (unsigned int)(prod & 0xFFFFFFFFULL);
+        carry = prod >> 32;
+    }
+    if (carry != 0ULL && a->len < MSVCP_BIGINT_LIMBS)
+    {
+        a->limbs[a->len++] = (unsigned int)carry;
+    }
+}
+
+static void msvcp_bi_mul_pow5(MsvcpBigInt* a, int exp5)
+{
+    static const unsigned int kPow5[14] = {
+        1u, 5u, 25u, 125u, 625u, 3125u, 15625u, 78125u, 390625u, 1953125u, 9765625u, 48828125u, 244140625u, 1220703125u,
+    };
+    while (exp5 >= 13)
+    {
+        msvcp_bi_mul_add_u32(a, kPow5[13], 0u);
+        exp5 -= 13;
+    }
+    if (exp5 > 0)
+    {
+        msvcp_bi_mul_add_u32(a, kPow5[exp5], 0u);
+    }
+}
+
+static void msvcp_bi_shl(MsvcpBigInt* a, int shift)
+{
+    if (a->len == 0 || shift <= 0)
+    {
+        return;
+    }
+    const int word_shift = shift >> 5;
+    const int bit_shift = shift & 31;
+    if (word_shift >= MSVCP_BIGINT_LIMBS)
+    {
+        a->len = 0;
+        return;
+    }
+    if (bit_shift == 0)
+    {
+        int new_len = a->len + word_shift;
+        if (new_len > MSVCP_BIGINT_LIMBS)
+        {
+            new_len = MSVCP_BIGINT_LIMBS;
+        }
+        for (int i = new_len - 1; i >= word_shift; --i)
+        {
+            a->limbs[i] = a->limbs[i - word_shift];
+        }
+        for (int i = 0; i < word_shift; ++i)
+        {
+            a->limbs[i] = 0u;
+        }
+        a->len = new_len;
+        return;
+    }
+    unsigned int carry = 0u;
+    int old_len = a->len;
+    int new_len = old_len + word_shift;
+    if (new_len < MSVCP_BIGINT_LIMBS)
+    {
+        const unsigned int top = a->limbs[old_len - 1] >> (32 - bit_shift);
+        if (top != 0u)
+        {
+            a->limbs[new_len] = top;
+            ++new_len;
+        }
+    }
+    else
+    {
+        new_len = MSVCP_BIGINT_LIMBS;
+    }
+    for (int i = old_len - 1; i >= 0; --i)
+    {
+        const int dst = i + word_shift;
+        const unsigned int lo = a->limbs[i] << bit_shift;
+        const unsigned int hi = (i > 0) ? (a->limbs[i - 1] >> (32 - bit_shift)) : 0u;
+        if (dst < MSVCP_BIGINT_LIMBS)
+        {
+            a->limbs[dst] = lo | hi;
+        }
+    }
+    (void)carry;
+    for (int i = 0; i < word_shift; ++i)
+    {
+        a->limbs[i] = 0u;
+    }
+    a->len = new_len;
+    while (a->len > 0 && a->limbs[a->len - 1] == 0u)
+    {
+        --a->len;
+    }
+}
+
+static void msvcp_bi_shr1(MsvcpBigInt* a)
+{
+    unsigned int carry = 0u;
+    for (int i = a->len - 1; i >= 0; --i)
+    {
+        const unsigned int cur = a->limbs[i];
+        a->limbs[i] = (cur >> 1) | (carry << 31);
+        carry = cur & 1u;
+    }
+    while (a->len > 0 && a->limbs[a->len - 1] == 0u)
+    {
+        --a->len;
+    }
+}
+
+static int msvcp_bi_bitlen(const MsvcpBigInt* a)
+{
+    if (a->len == 0)
+    {
+        return 0;
+    }
+    unsigned int top = a->limbs[a->len - 1];
+    int bits = (a->len - 1) * 32;
+    while (top != 0u)
+    {
+        top >>= 1;
+        ++bits;
+    }
+    return bits;
+}
+
+static int msvcp_bi_cmp(const MsvcpBigInt* a, const MsvcpBigInt* b)
+{
+    if (a->len != b->len)
+    {
+        return (a->len < b->len) ? -1 : 1;
+    }
+    for (int i = a->len - 1; i >= 0; --i)
+    {
+        if (a->limbs[i] != b->limbs[i])
+        {
+            return (a->limbs[i] < b->limbs[i]) ? -1 : 1;
+        }
+    }
+    return 0;
+}
+
+static void msvcp_bi_sub(MsvcpBigInt* a, const MsvcpBigInt* b)
+{
+    unsigned long long borrow = 0ULL;
+    for (int i = 0; i < a->len; ++i)
+    {
+        const unsigned long long av = a->limbs[i];
+        const unsigned long long bv = (i < b->len) ? (unsigned long long)b->limbs[i] : 0ULL;
+        const unsigned long long sub = bv + borrow;
+        if (av >= sub)
+        {
+            a->limbs[i] = (unsigned int)(av - sub);
+            borrow = 0ULL;
+        }
+        else
+        {
+            a->limbs[i] = (unsigned int)((1ULL << 32) + av - sub);
+            borrow = 1ULL;
+        }
+    }
+    while (a->len > 0 && a->limbs[a->len - 1] == 0u)
+    {
+        --a->len;
+    }
+}
+
+/* Exact decimal -> IEEE-754 binary (P=53 for double, P=24 for float).
+ * Returns packed raw bits in *bits_out; sets *range_err = 1 on overflow or
+ * underflow-to-zero (subnormals with non-zero mantissa do NOT set range_err). */
+static __attribute__((noinline)) void msvcp_dec_to_ieee_exact(const unsigned char* digits, int ndigits, int dec_exp,
+                                                              int truncated_nonzero, int neg, int prec_bits, int e2_min,
+                                                              int e2_max, int exp_bias, unsigned long long* bits_out,
+                                                              int* range_err)
+{
+    *range_err = 0;
+    MsvcpBigInt num;
+    MsvcpBigInt den;
+    MsvcpBigInt shifted;
+    msvcp_bi_zero(&num);
+    msvcp_bi_from_u32(&den, 1u);
+
+    int pos = 0;
+    while (pos < ndigits)
+    {
+        int chunk = ndigits - pos;
+        if (chunk > 9)
+        {
+            chunk = 9;
+        }
+        unsigned int mult = 1u;
+        unsigned int val = 0u;
+        for (int k = 0; k < chunk; ++k)
+        {
+            mult *= 10u;
+            val = val * 10u + (unsigned int)digits[pos + k];
+        }
+        msvcp_bi_mul_add_u32(&num, mult, val);
+        pos += chunk;
+    }
+    if (truncated_nonzero)
+    {
+        /* Appending a single '5' strictly separates any truncated tail past 800
+         * digits from every exact binary64/binary32 midpoint (max midpoint <= 768 digits). */
+        msvcp_bi_mul_add_u32(&num, 10u, 5u);
+        --dec_exp;
+    }
+
+    const int shift2 = dec_exp;
+    if (dec_exp > 0)
+    {
+        msvcp_bi_mul_pow5(&num, dec_exp);
+    }
+    else if (dec_exp < 0)
+    {
+        msvcp_bi_mul_pow5(&den, -dec_exp);
+    }
+
+    const int bl_num = msvcp_bi_bitlen(&num);
+    const int bl_den = msvcp_bi_bitlen(&den);
+    int e2 = shift2 + (bl_num - bl_den) - prec_bits;
+    if (e2 < e2_min)
+    {
+        e2 = e2_min;
+    }
+
+    const int net2 = shift2 - e2;
+    if (net2 > 0)
+    {
+        msvcp_bi_shl(&num, net2);
+    }
+    else if (net2 < 0)
+    {
+        msvcp_bi_shl(&den, -net2);
+    }
+
+    /* Ensure num / den < 2^prec_bits (0 or 1 step for normal; also promotes
+     * borderline subnormal values >= 2^prec_bits * 2^e2_min to normal). */
+    for (;;)
+    {
+        shifted = den;
+        msvcp_bi_shl(&shifted, prec_bits);
+        if (msvcp_bi_cmp(&num, &shifted) < 0)
+        {
+            break;
+        }
+        msvcp_bi_shl(&den, 1);
+        ++e2;
+    }
+
+    /* Binary long division for the exact prec_bits-bit quotient q and remainder num. */
+    shifted = den;
+    msvcp_bi_shl(&shifted, prec_bits - 1);
+    unsigned long long q = 0ULL;
+    for (int bit = prec_bits - 1; bit >= 0; --bit)
+    {
+        if (msvcp_bi_cmp(&num, &shifted) >= 0)
+        {
+            msvcp_bi_sub(&num, &shifted);
+            q |= (1ULL << bit);
+        }
+        msvcp_bi_shr1(&shifted);
+    }
+
+    /* Round-to-nearest-even: compare 2 * remainder with den. */
+    msvcp_bi_shl(&num, 1);
+    const int cmp = msvcp_bi_cmp(&num, &den);
+    if (cmp > 0 || (cmp == 0 && (q & 1ULL) != 0ULL))
+    {
+        ++q;
+        if (q == (1ULL << prec_bits))
+        {
+            q >>= 1;
+            ++e2;
+        }
+    }
+
+    const unsigned long long sign_bit = (prec_bits == 53) ? (neg ? (1ULL << 63) : 0ULL) : (neg ? (1ULL << 31) : 0ULL);
+    const int frac_bits = prec_bits - 1;
+    if (e2 > e2_max)
+    {
+        *range_err = 1;
+        *bits_out = sign_bit | ((prec_bits == 53) ? 0x7FF0000000000000ULL : 0x7F800000ULL);
+        return;
+    }
+    if (q == 0ULL)
+    {
+        *range_err = 1;
+        *bits_out = sign_bit;
+        return;
+    }
+    if (e2 == e2_min && q < (1ULL << frac_bits))
+    {
+        /* Subnormal (biased_exp == 0, non-zero mantissa -> no ERANGE / failbit). */
+        *bits_out = sign_bit | q;
+        return;
+    }
+    const unsigned long long biased = (unsigned long long)(e2 + frac_bits + exp_bias);
+    const unsigned long long mant = q & ((1ULL << frac_bits) - 1ULL);
+    *bits_out = sign_bit | (biased << frac_bits) | mant;
+}
+
+typedef struct
+{
+    unsigned char digits[MSVCP_FP_MAX_DIGITS];
+    int ndigits;
+    int dec_exp;
+    int truncated_nonzero;
+    int neg;
+} MsvcpDecFloat;
+
+static int msvcp_is_scan_dec_float(void* self, MsvcpDecFloat* df)
 {
     MsvcBasicIos* ios = msvcp_ios_from_stream(self);
     if (!msvcp_is_ipfx(self, 0))
@@ -2579,32 +2912,38 @@ static int msvcp_is_scan_double(void* self, double* out)
     }
     MsvcStreambufA* sb = (MsvcStreambufA*)ios->mystrbuf;
     int c = msvcp_sb_a_sgetc(sb);
-    int neg = 0;
+    df->neg = 0;
+    df->ndigits = 0;
+    df->dec_exp = 0;
+    df->truncated_nonzero = 0;
     if (c == '-' || c == '+')
     {
-        neg = (c == '-');
+        df->neg = (c == '-');
         (void)msvcp_sb_a_sbumpc(sb);
         c = msvcp_sb_a_sgetc(sb);
     }
     int any = 0;
-    int sig_digits = 0;
-    int dec_exp = 0;
-    unsigned long long sig = 0;
     while (c >= '0' && c <= '9')
     {
         const int d = c - '0';
-        if (sig_digits == 0 && d == 0)
+        if (df->ndigits == 0 && d == 0)
         {
-            /* Leading zero: valid digit, no change to significant digits or exponent. */
+            /* Leading zero: valid digit, does not enter significant digits. */
         }
-        else if (sig_digits < 19)
+        else if (df->ndigits < MSVCP_FP_MAX_DIGITS)
         {
-            sig = sig * 10ULL + (unsigned long long)d;
-            ++sig_digits;
+            df->digits[df->ndigits++] = (unsigned char)d;
         }
-        else if (dec_exp < 100000)
+        else
         {
-            ++dec_exp;
+            if (df->dec_exp < 1000000)
+            {
+                ++df->dec_exp;
+            }
+            if (d != 0)
+            {
+                df->truncated_nonzero = 1;
+            }
         }
         any = 1;
         (void)msvcp_sb_a_sbumpc(sb);
@@ -2617,21 +2956,24 @@ static int msvcp_is_scan_double(void* self, double* out)
         while (c >= '0' && c <= '9')
         {
             const int d = c - '0';
-            if (sig_digits == 0 && d == 0)
+            if (df->ndigits == 0 && d == 0)
             {
-                if (dec_exp > -100000)
+                if (df->dec_exp > -1000000)
                 {
-                    --dec_exp;
+                    --df->dec_exp;
                 }
             }
-            else if (sig_digits < 19)
+            else if (df->ndigits < MSVCP_FP_MAX_DIGITS)
             {
-                sig = sig * 10ULL + (unsigned long long)d;
-                ++sig_digits;
-                if (dec_exp > -100000)
+                df->digits[df->ndigits++] = (unsigned char)d;
+                if (df->dec_exp > -1000000)
                 {
-                    --dec_exp;
+                    --df->dec_exp;
                 }
+            }
+            else if (d != 0)
+            {
+                df->truncated_nonzero = 1;
             }
             any = 1;
             (void)msvcp_sb_a_sbumpc(sb);
@@ -2653,7 +2995,7 @@ static int msvcp_is_scan_double(void* self, double* out)
         int exp_val = 0;
         while (c >= '0' && c <= '9')
         {
-            if (exp_val < 100000)
+            if (exp_val < 1000000)
             {
                 exp_val = exp_val * 10 + (c - '0');
             }
@@ -2668,10 +3010,9 @@ static int msvcp_is_scan_double(void* self, double* out)
                 ios->mystate |= 1;
             }
             ios->mystate |= 2;
-            *out = 0.0;
             return 0;
         }
-        dec_exp += exp_neg ? -exp_val : exp_val;
+        df->dec_exp += exp_neg ? -exp_val : exp_val;
     }
     if (c == -1)
     {
@@ -2680,56 +3021,17 @@ static int msvcp_is_scan_double(void* self, double* out)
     if (!any)
     {
         ios->mystate |= 2;
-        *out = 0.0;
         return 0;
     }
-    double val = 0.0;
-    if (sig != 0)
+    /* Strip trailing zeros when exact so inputs like 1.0000000000000000e5 take the fast path. */
+    if (!df->truncated_nonzero)
     {
-        if (dec_exp > 308)
+        while (df->ndigits > 0 && df->digits[df->ndigits - 1] == 0u)
         {
-            val = __builtin_huge_val();
-            ios->mystate |= 2;
-        }
-        else if (dec_exp > 0)
-        {
-            val = (double)sig * msvcp_pow10_pos(dec_exp);
-            if (val == __builtin_huge_val())
-            {
-                ios->mystate |= 2;
-            }
-        }
-        else if (dec_exp < 0)
-        {
-            const int p = -dec_exp;
-            if (p > 350)
-            {
-                val = 0.0;
-                ios->mystate |= 2;
-            }
-            else if (p > 308)
-            {
-                val = ((double)sig / msvcp_pow10_pos(300)) / msvcp_pow10_pos(p - 300);
-                if (val == 0.0)
-                {
-                    ios->mystate |= 2;
-                }
-            }
-            else
-            {
-                val = (double)sig / msvcp_pow10_pos(p);
-                if (val == 0.0)
-                {
-                    ios->mystate |= 2;
-                }
-            }
-        }
-        else
-        {
-            val = (double)sig;
+            --df->ndigits;
+            ++df->dec_exp;
         }
     }
-    *out = neg ? -val : val;
     return 1;
 }
 
@@ -2740,6 +3042,135 @@ static void msvcp_is_fail(void* self)
     {
         ios->mystate |= 2; /* failbit */
     }
+}
+
+static int msvcp_is_scan_double(void* self, double* out)
+{
+    MsvcpDecFloat df;
+    const int r = msvcp_is_scan_dec_float(self, &df);
+    if (r <= 0)
+    {
+        if (r == 0)
+        {
+            *out = 0.0;
+        }
+        return r;
+    }
+    if (df.ndigits == 0)
+    {
+        *out = df.neg ? -0.0 : 0.0;
+        return 1;
+    }
+    const int sci_exp = df.dec_exp + df.ndigits - 1;
+    if (sci_exp > 308)
+    {
+        *out = df.neg ? -__builtin_huge_val() : __builtin_huge_val();
+        msvcp_is_fail(self);
+        return 1;
+    }
+    if (sci_exp < -324)
+    {
+        *out = df.neg ? -0.0 : 0.0;
+        msvcp_is_fail(self);
+        return 1;
+    }
+    /* Clinger fast exact path: <= 15 digits and |dec_exp| <= 22. */
+    if (!df.truncated_nonzero && df.ndigits <= 15 && df.dec_exp >= -22 && df.dec_exp <= 22)
+    {
+        static const double kExactPow10[23] = {
+            1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
+            1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+        };
+        unsigned long long sig = 0ULL;
+        for (int i = 0; i < df.ndigits; ++i)
+        {
+            sig = sig * 10ULL + (unsigned long long)df.digits[i];
+        }
+        double val =
+            (df.dec_exp >= 0) ? ((double)sig * kExactPow10[df.dec_exp]) : ((double)sig / kExactPow10[-df.dec_exp]);
+        *out = df.neg ? -val : val;
+        return 1;
+    }
+    unsigned long long bits = 0ULL;
+    int range_err = 0;
+    msvcp_dec_to_ieee_exact(df.digits, df.ndigits, df.dec_exp, df.truncated_nonzero, df.neg, 53, -1074, 971, 1023,
+                            &bits, &range_err);
+    union
+    {
+        unsigned long long u;
+        double d;
+    } pun;
+    pun.u = bits;
+    *out = pun.d;
+    if (range_err)
+    {
+        msvcp_is_fail(self);
+    }
+    return 1;
+}
+
+static int msvcp_is_scan_float(void* self, float* out)
+{
+    MsvcpDecFloat df;
+    const int r = msvcp_is_scan_dec_float(self, &df);
+    if (r <= 0)
+    {
+        if (r == 0)
+        {
+            *out = 0.0f;
+        }
+        return r;
+    }
+    if (df.ndigits == 0)
+    {
+        *out = df.neg ? -0.0f : 0.0f;
+        return 1;
+    }
+    const int sci_exp = df.dec_exp + df.ndigits - 1;
+    if (sci_exp > 38)
+    {
+        *out = df.neg ? -__builtin_huge_valf() : __builtin_huge_valf();
+        msvcp_is_fail(self);
+        return 1;
+    }
+    if (sci_exp < -46)
+    {
+        *out = df.neg ? -0.0f : 0.0f;
+        msvcp_is_fail(self);
+        return 1;
+    }
+    /* Clinger fast exact path for binary32: <= 7 digits and |dec_exp| <= 10. */
+    if (!df.truncated_nonzero && df.ndigits <= 7 && df.dec_exp >= -10 && df.dec_exp <= 10)
+    {
+        static const float kExactPow10F[11] = {
+            1e0f, 1e1f, 1e2f, 1e3f, 1e4f, 1e5f, 1e6f, 1e7f, 1e8f, 1e9f, 1e10f,
+        };
+        unsigned int sig = 0u;
+        for (int i = 0; i < df.ndigits; ++i)
+        {
+            sig = sig * 10u + (unsigned int)df.digits[i];
+        }
+        float val =
+            (df.dec_exp >= 0) ? ((float)sig * kExactPow10F[df.dec_exp]) : ((float)sig / kExactPow10F[-df.dec_exp]);
+        *out = df.neg ? -val : val;
+        return 1;
+    }
+    unsigned long long bits = 0ULL;
+    int range_err = 0;
+    msvcp_dec_to_ieee_exact(df.digits, df.ndigits, df.dec_exp, df.truncated_nonzero, df.neg, 24, -149, 104, 127, &bits,
+                            &range_err);
+    union
+    {
+        unsigned int u;
+        float f;
+    } pun;
+    pun.u = (unsigned int)bits;
+    *out = pun.f;
+    if (range_err)
+    {
+        msvcp_is_fail(self);
+    }
+    return 1;
 }
 
 /* Scan one integer field and narrow it to [lo, hi] (signed) with MSVC semantics. */
@@ -2852,29 +3283,11 @@ __declspec(dllexport) void* msvcp_is_ext_f32(void* self, float* out)
         msvcp_is_fail(self);
         return self;
     }
-    double v = 0.0;
-    const int r = msvcp_is_scan_double(self, &v);
-    if (r == 0)
+    float v = 0.0f;
+    const int r = msvcp_is_scan_float(self, &v);
+    if (r >= 0)
     {
-        *out = 0.0f;
-    }
-    else if (r == 1)
-    {
-        const double av = v < 0.0 ? -v : v;
-        if (av > 3.4028234663852886e+38)
-        {
-            *out = (v < 0.0) ? -__builtin_huge_valf() : __builtin_huge_valf();
-            msvcp_is_fail(self);
-        }
-        else
-        {
-            const float fv = (float)v;
-            if (v != 0.0 && fv == 0.0f)
-            {
-                msvcp_is_fail(self);
-            }
-            *out = fv;
-        }
+        *out = v;
     }
     return self;
 }

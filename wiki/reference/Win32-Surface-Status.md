@@ -1645,26 +1645,31 @@ out-of-line runtime those headers import.
 - **REAL: `std::system_error` and `error_category`.** `generic_category()`,
   `system_category()`, and `iostream_category()` expose MSVC x64's 16-byte
   `error_category` layout (`_Addr` sentinels 3 / 7 / 5 so cross-module
-  `operator==` matches header-inline categories) and full 6-slot vftable
-  (`dtor`, `name`, `message`, `default_error_condition`,
+  `operator==` matches header-inline categories), valid RTTI
+  `CompleteObjectLocator` headers behind each vftable, and the full 6-slot
+  vftable (`dtor`, `name`, `message`, `default_error_condition`,
   `equivalent(error_code, int)`, `equivalent(int, error_condition)`).
-  `_Syserror_map`, `_Winerror_map`, `_Winerror_message`, and MSVC's
-  `__std_system_error_allocate_message` / `__std_system_error_deallocate_message` /
-  `__std_get_string_size_without_trailing_whitespace` implement the full
-  POSIX/Win32 tables. `_Throw_Cpp_error(code)` and `_Throw_C_error(code)` throw
-  a real 40-byte `std::system_error` (`system_error -> _System_error ->
-  runtime_error -> exception`) carrying `error_code(errc, generic_category())`
-  and MSVC's composed `"<msg>: <category message>"` `what()`, pinned by
+  `_Syserror_map` (79 POSIX `errc` entries) and `_Winerror_map` (84 Win32/WSA
+  to `errc` entries) match MSVC's `syserror.cpp` tables; `_Winerror_message`,
+  `__std_system_error_allocate_message` / `__std_system_error_deallocate_message`,
+  and `system_category().message()` route through `kernel32!FormatMessageA` /
+  `LocalFree` with `__std_get_string_size_without_trailing_whitespace` trimming.
+  `_Throw_Cpp_error(code)` and `_Throw_C_error(code)` throw a real 40-byte
+  `std::system_error` (`system_error -> _System_error -> runtime_error ->
+  exception`) carrying `error_code(errc, generic_category())` and MSVC's
+  composed `"<msg>: <category message>"` `what()`, pinned by
   `test_msvcp140_system_error_w4` and `msvcp_pe`. Remaining GAPs:
-  `regex_error::what()` returns the bare class name, not MSVC's per-error text;
-  a by-value catch of a heap-message exception leaks the message copy until
-  `vcruntime140`'s `__std_exception_destroy` frees it (it is a no-op today);
-  `uncaught_exception(s)` return 0.
+  `kernel32!FormatMessageA` currently ships canned US-English text only for
+  Win32 codes 0, 2, 3, and 5 (plus a generic fallback) rather than the full
+  Windows message table; `regex_error::what()` returns the bare class name, not
+  MSVC's per-error text; a by-value catch of a heap-message exception leaks the
+  message copy until `vcruntime140`'s `__std_exception_destroy` frees it (it is
+  a no-op today); `uncaught_exception(s)` return 0.
 
-Importing `vcruntime140.dll` (`_CxxThrowException`, `__current_exception`) and
-`ntdll.dll` (`RtlLookupFunctionEntry`) makes `msvcp140.dll` load those two DLLs
-as dependencies; `tools/build/build-msvcp140-dll.sh` generates their import
-libraries itself.
+Importing `vcruntime140.dll` (`_CxxThrowException`, `__current_exception`),
+`ntdll.dll` (`RtlLookupFunctionEntry`), and `kernel32.dll` (`FormatMessageA`,
+`LocalFree`) makes `msvcp140.dll` load those three DLLs as dependencies;
+`tools/build/build-msvcp140-dll.sh` generates their import libraries itself.
 
 **Thunked imports (auto-generated from `kernel/subsystems/win32/thunks_table.inc`):**
 
