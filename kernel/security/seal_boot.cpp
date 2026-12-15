@@ -392,8 +392,9 @@ const char* UnlockResultName(SealUnlockResult r)
     case SealUnlockResult::WrongVolume:
         return "key file belongs to another volume or install (copied)";
     case SealUnlockResult::Downgraded:
-        return "key file lacks an auth or RBAC rollback-counter flag while this TPM holds that rollback counter "
-               "(substituted or pre-upgrade key file; boot with sealkey=reprovision to recover)";
+        return "key file lacks the auth (0x018D0E02) or RBAC (0x018D0E03) rollback-counter flag while this TPM holds "
+               "that counter (substituted or pre-upgrade key file; boot with sealkey=reprovision and type "
+               "REPROVISION on the local keyboard to recover)";
     case SealUnlockResult::AnchorUnknown:
         return "key file has no rollback protection and the TPM rollback counter could not be checked";
     }
@@ -437,10 +438,13 @@ void AnnounceProtection(const SealKeyMeta& meta)
         KLOG_INFO("seal", "rollback protection: TPM NV counter");
         if (!meta.rbac_counter_bound)
         {
-            KLOG_WARN("seal", "RBAC.DUE has no TPM NV rollback counter bound in SEALKEY.DAT: "
-                              "re-provision to enable RBAC rollback protection");
+            KLOG_WARN("seal", "RBAC.DUE has no TPM NV rollback counter bound in SEALKEY.DAT; "
+                              "sealkey=reprovision does not run while this key file unlocks: to enable RBAC rollback "
+                              "protection, remove SEALKEY.DAT from outside first, then boot with sealkey=reprovision "
+                              "and type REPROVISION on the local keyboard");
             arch::SerialWrite(
-                "[seal] WARNING: RBAC store has NO rollback protection (SEALKEY.DAT lacks RBAC counter)\n");
+                "[seal] WARNING: RBAC store has NO rollback protection (SEALKEY.DAT lacks RBAC counter; "
+                "remove SEALKEY.DAT from outside then boot sealkey=reprovision + REPROVISION to upgrade)\n");
         }
         return;
     }
@@ -505,20 +509,32 @@ bool RemoveIfPresent(const char* path)
     return found == fs::SystemFileLookup::Found && RemoveFile(nullptr, path);
 }
 
-// Confirmed re-provision. The old AUTH.DUE cannot be opened without the old
-// key and the old key file is unusable on this TPM, so both go first: a
-// crash midway leaves the CounterExists state (re-provision again), never a
-// new key next to an old store (which would end Blocked). Then a key bound
-// to the live counter; this boot starts a new store (NoStore -> migrate).
-// An unseeded entropy pool refuses before anything is removed: the new key
-// could not be made, so the old store is not discarded for nothing.
+// Confirmed re-provision. Order: probe -> delete -> provision.
+// 1. Refuse before deleting anything if the entropy pool is unseeded or if the
+//    TPM refuses/fails to ensure either the auth or RBAC NV rollback counter
+//    (so a TPM failure cannot discard existing stores and strand the machine).
+// 2. Remove RBAC.DUE.tmp, RBAC.DUE, AUTH.DUE.tmp, AUTH.DUE, and SEALKEY.DAT:
+//    the old stores cannot be opened without the old key, and deleting first
+//    means a crash midway leaves CounterExists (re-provision again), never a
+//    new key next to an old store (which would end Blocked).
+// 3. Provision a fresh key bound to both live counters; this boot starts new
+//    stores (NoStore -> migrate).
 SealProvisionResult Reprovision(const SealPlatform& p)
 {
     if (!core::RandomIsSeeded())
         return SealProvisionResult::NoEntropy;
-    // Probe/define the RBAC NV counter BEFORE deleting SEALKEY.DAT / AUTH.DUE:
-    // a TPM that refuses a second NV index must not lose the existing store
-    // and be stranded RAM-only.
+    // Probe/ensure both the auth and RBAC NV counters BEFORE deleting any
+    // existing store file so a TPM error never strands the machine RAM-only.
+    if (p.counter_ensure != nullptr)
+    {
+        u64 auth_probe = 0;
+        if (p.counter_ensure(p.ctx, &auth_probe) != tpm::TpmNvError::None)
+        {
+            KLOG_WARN("seal", "re-provision aborted: TPM refused or failed the auth rollback counter; "
+                              "existing SEALKEY.DAT / AUTH.DUE / RBAC.DUE kept");
+            return SealProvisionResult::CounterUnavailable;
+        }
+    }
     if (p.rbac_counter_ensure != nullptr)
     {
         u64 rbac_probe = 0;

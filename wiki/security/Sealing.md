@@ -86,11 +86,16 @@ while deletion of a committed `RBAC.DUE` still reads `RolledBack`. On an
 upgraded install that still carries an older `SEALKEY.DAT` (without
 `kFlagRbacCounterBound`), `SEALKEY.DAT` and `AUTH.DUE` unlock normally while
 `RBAC.DUE` runs without rollback protection and logs a boot `WARN` on every
-boot until an operator re-provision (which probes/defines the RBAC counter
-before deleting any existing store file so a TPM refusing a second NV index
-never strands the machine); if the RBAC NV counter later appears on the TPM
-while `SEALKEY.DAT` still lacks `kFlagRbacCounterBound`, unlock refuses with
-`Downgraded` until re-provisioned. When no
+boot. Because `sealkey=reprovision` only runs when `SEALKEY.DAT` is missing
+(`NoKeyFile`) or refused (`Downgraded`), it does nothing while that older key
+file still unlocks: to upgrade an install to RBAC rollback protection, the
+operator must remove `SEALKEY.DAT` from outside first, then boot once with
+`sealkey=reprovision` and type `REPROVISION` on the local PS/2 keyboard (which
+probes/ensures both the auth and RBAC NV counters before deleting any store
+files, then discards the previous accounts/RBAC store and provisions a fresh
+`SEALKEY.DAT` bound to both counters). If the RBAC NV counter later appears on
+the TPM while `SEALKEY.DAT` still lacks `kFlagRbacCounterBound`, unlock refuses
+with `Downgraded` until re-provisioned. When no
 installed system volume is attached, RBAC stays RAM-only under a per-boot
 CSPRNG random key (no constant key, wiped on attach/unavailable). Because the
 pre-change constant-key RBAC store only ever lived on RamVol
@@ -167,11 +172,16 @@ i8042 (PS/2) scancode ring - the only Local source. A confirmation with any
 byte from COM1 (a BMC / IPMI serial-over-LAN console looks like this) or
 from a remote console is
 refused with a WARN and `[seal] re-provision refused: confirm on the local
-keyboard`, and nothing is deleted. The boot then
-removes `AUTH.DUE.tmp`, `AUTH.DUE` and any `SEALKEY.DAT` (none of them can
-be opened on this TPM any more), provisions a key bound to the live counter
-(`counter_base` = its current value) and creates a new `AUTH.DUE` from the
-current accounts in the same boot. Removing first means a crash midway
+keyboard`, and nothing is deleted. A confirmed re-provision runs in three
+steps — **probe -> delete -> provision**: first it verifies seeded entropy and
+probes/ensures both the auth (`kNvIndexRollbackCounter`) and RBAC
+(`kNvIndexRbacRollbackCounter`) TPM NV counters so a TPM error aborts before
+any file is touched; next it removes `RBAC.DUE.tmp`, `RBAC.DUE`,
+`AUTH.DUE.tmp`, `AUTH.DUE` and any `SEALKEY.DAT` (none of them can be opened
+on this TPM any more); finally it provisions a fresh key bound to both live
+counters (`counter_base` / `rbac_counter_base` = their current values) and
+creates new stores from the current tables in the same boot. Removing before
+provisioning means a crash midway
 leaves the `CounterExists` state (re-provision again), never a new key next
 to an old store. A failure anywhere in a confirmed re-provision is RAM-only,
 never the public-key store. The boot logs the re-provision as a WARN.

@@ -349,6 +349,8 @@ namespace
     return v;
 }
 } // namespace
+static TpmNvError g_auth_only_ensure_error = TpmNvError::None;
+
 ::duetos::core::Result<u64, TpmNvError> TpmNvCounterEnsure(u32 nv_index)
 {
     if (nv_index == nv::kNvIndexRbacRollbackCounter)
@@ -366,6 +368,8 @@ namespace
         }
         return NvResult(TpmNvError::None, g_fake->rbac_counter);
     }
+    if (g_auth_only_ensure_error != TpmNvError::None)
+        return NvResult(g_auth_only_ensure_error, 0);
     u64 v = 0;
     const TpmNvError e = FakeEnsure(nullptr, &v);
     return NvResult(e, v);
@@ -963,6 +967,23 @@ void TestReprovisionAbortsBeforeDeleteIfRbacNvRefused()
     Boot();
     ExpectRamOnly();
     EXPECT_TRUE(Warned("re-provision aborted: TPM refused or failed the RBAC rollback counter"));
+    EXPECT_TRUE(Has(seal::kSealKeyPath));
+    EXPECT_TRUE(Has(seal::kStorePath));
+    EXPECT_TRUE(f.files[seal::kSealKeyPath] == downgraded_key);
+    EXPECT_TRUE(f.files[seal::kStorePath] == kept_auth);
+    EXPECT_TRUE(g_deleted.empty());
+
+    // W4-2d: Reprovision also probes/ensures the AUTH NV counter BEFORE
+    // deleting anything so an auth-counter-only failure (RBAC counter OK)
+    // cannot delete SEALKEY.DAT / AUTH.DUE and strand the machine.
+    f.rbac_ensure_error = TpmNvError::None;
+    duetos::drivers::tpm::g_auth_only_ensure_error = TpmNvError::AuthFailed;
+    g_warns.clear();
+    g_deleted.clear();
+    Boot();
+    duetos::drivers::tpm::g_auth_only_ensure_error = TpmNvError::None;
+    ExpectRamOnly();
+    EXPECT_TRUE(Warned("re-provision aborted: TPM refused or failed the auth rollback counter"));
     EXPECT_TRUE(Has(seal::kSealKeyPath));
     EXPECT_TRUE(Has(seal::kStorePath));
     EXPECT_TRUE(f.files[seal::kSealKeyPath] == downgraded_key);
