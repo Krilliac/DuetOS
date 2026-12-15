@@ -136,6 +136,10 @@ void FreeContiguousFrames(PhysAddr base, u64 count);
 /// Diagnostic counters; cheap enough to read at any time.
 u64 TotalFrames();
 u64 FreeFramesCount();
+/// Count free 4 KiB frames whose physical address is strictly less than
+/// `max_phys` (`max_phys == 0` counts all free frames, matching
+/// `FreeFramesCount()`).
+u64 FreeFramesInRange(PhysAddr max_phys);
 u64 PeakUsedFrames();
 
 /// Flush every per-CPU warm pool back into the global bitmap. Used by

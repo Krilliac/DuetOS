@@ -1763,6 +1763,34 @@ u64 FreeFramesCount()
     return g_free_count;
 }
 
+u64 FreeFramesInRange(PhysAddr max_phys)
+{
+    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
+    if (max_phys == 0)
+        return g_free_count;
+    u64 hi = max_phys >> kPageSizeLog2;
+    if (hi > g_bitmap_frames)
+        hi = g_bitmap_frames;
+    if (g_bitmap == nullptr || hi == 0)
+        return 0;
+
+    u64 free_cnt = 0;
+    const u64 full_bytes = hi >> 3;
+    for (u64 b = 0; b < full_bytes; ++b)
+    {
+        const unsigned int free_bits = static_cast<unsigned int>(static_cast<u8>(~g_bitmap[b]));
+        free_cnt += static_cast<u64>(__builtin_popcount(free_bits));
+    }
+    const u32 tail_bit = static_cast<u32>(hi & 7u);
+    if (tail_bit != 0)
+    {
+        const u8 tail_mask = static_cast<u8>((1u << tail_bit) - 1u);
+        const unsigned int free_bits = static_cast<unsigned int>(static_cast<u8>((~g_bitmap[full_bytes]) & tail_mask));
+        free_cnt += static_cast<u64>(__builtin_popcount(free_bits));
+    }
+    return free_cnt;
+}
+
 u64 PeakUsedFrames()
 {
     return g_peak_used_frames;

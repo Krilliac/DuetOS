@@ -775,14 +775,21 @@ void DmaSelfTest()
         auto r = AllocDmaCoherent(kReq, z);
         if (!r.has_value())
         {
-            // Soft failure — used to panic. UBSAN-instrumented builds
-            // inflate the kernel image enough that the DMA zone (16
-            // MiB total) can be exhausted before this self-test
-            // runs. Warn and continue; the alloc path is already
-            // proven correct by the rejection cases above (lines
-            // ~148/157).
-            KLOG_WARN_V("mm/dma", "self-test: alloc returned error — skipping zone test", static_cast<u64>(r.error()));
-            continue;
+            if (z == Zone::Dma && r.error() == ::duetos::core::ErrorCode::OutOfMemory)
+            {
+                // Standard x86_64 kernel images cover the entire 0..16 MiB
+                // legacy-ISA DMA window (~64 MiB release / ~110 MiB debug), so
+                // Zone::Dma has no free frames. Report an explicit SKIP instead
+                // of a WARN; Dma32 and Normal below remain mandatory.
+                arch::SerialWrite("[mm/dma] self-test SKIP (Zone::Dma: no contiguous run <16 MiB; kernel image covers "
+                                  "legacy ISA DMA window)\n");
+                KLOG_INFO(
+                    "mm/dma",
+                    "self-test SKIP (Zone::Dma: no contiguous run <16 MiB; kernel image covers legacy ISA DMA window)");
+                continue;
+            }
+            core::PanicWithValue("mm/dma", "self-test: AllocDmaCoherent failed for required zone",
+                                 static_cast<u64>(r.error()));
         }
         DmaBuffer buf = r.value();
         if (buf.virt == nullptr)

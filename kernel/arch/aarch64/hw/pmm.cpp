@@ -335,6 +335,34 @@ class FrameMap
     }
     u64 RamFrames() const { return m_ram_frames; }
     u64 FreeFrames() const { return m_free_frames; }
+    u64 FreeFramesInRange(u64 max_phys) const
+    {
+        if (max_phys == 0)
+        {
+            return m_free_frames;
+        }
+        u64 free_cnt = 0;
+        for (u32 r = 0; r < m_region_count; ++r)
+        {
+            const u64 lim = Limit(r, max_phys);
+            if (lim == 0 || m_regions[r].bits == nullptr)
+            {
+                continue;
+            }
+            const u64 full_words = lim / kBitsPerWord;
+            for (u64 w = 0; w < full_words; ++w)
+            {
+                free_cnt += static_cast<u64>(__builtin_popcountll(~m_regions[r].bits[w]));
+            }
+            const u64 tail_bits = lim % kBitsPerWord;
+            if (tail_bits != 0)
+            {
+                const u64 mask = (1ULL << tail_bits) - 1ULL;
+                free_cnt += static_cast<u64>(__builtin_popcountll((~m_regions[r].bits[full_words]) & mask));
+            }
+        }
+        return free_cnt;
+    }
     u64 ReservedFrames() const { return m_reserved_frames; }
     u64 PeakUsed() const { return m_peak_used; }
 
@@ -702,6 +730,16 @@ u64 FreeFramesCount()
 {
     hw::IrqSpinGuard guard(hw::g_lock);
     return hw::g_map.FreeFrames();
+}
+
+u64 FreeFramesInRange(PhysAddr max_phys)
+{
+    hw::IrqSpinGuard guard(hw::g_lock);
+    if (!hw::g_ready)
+    {
+        return 0;
+    }
+    return hw::g_map.FreeFramesInRange(max_phys);
 }
 
 u64 PeakUsedFrames()

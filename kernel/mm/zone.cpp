@@ -72,9 +72,9 @@ PhysAddr AllocateZoneFrame(Zone zone)
     // ceiling" and is the Normal-zone path.
     PhysAddr max_phys = 0; // Normal: no constraint
     if (zone == Zone::Dma)
-        max_phys = 16ULL * 1024 * 1024; // < 16 MiB (legacy ISA DMA)
+        max_phys = kZoneDmaCeiling; // < 16 MiB (legacy ISA DMA)
     else if (zone == Zone::Dma32)
-        max_phys = 4ULL * 1024 * 1024 * 1024; // < 4 GiB (PCIe DMA)
+        max_phys = kZoneDma32Ceiling; // < 4 GiB (PCIe DMA)
     auto f_r = AllocateFrameInRange(max_phys);
     if (!f_r)
     {
@@ -125,9 +125,26 @@ void ZoneSelfTest()
     KLOG_INFO("mm/zone", "self-test: per-zone allocate + free + stats");
     arch::SerialWrite("[mm/zone] self-test: per-zone allocate + free + stats\n");
 
+    const u64 dma_free = FreeFramesInRange(kZoneDmaCeiling);
+    KLOG_DEBUG_V("mm/zone", "boot: Zone::Dma (<16 MiB) free frames", dma_free);
+    bool dma_skipped = false;
+
     for (u32 i = 0; i < static_cast<u32>(Zone::Count); ++i)
     {
         const Zone z = static_cast<Zone>(i);
+        if (z == Zone::Dma && dma_free == 0)
+        {
+            // Standard x86_64 kernel images extend well past 16 MiB (~64 MiB
+            // release / ~110 MiB debug), covering the entire legacy-ISA DMA
+            // window. No driver depends on Zone::Dma; report an explicit SKIP
+            // instead of a misleading WARN, while keeping Dma32 and Normal
+            // ceiling checks mandatory below.
+            dma_skipped = true;
+            arch::SerialWrite("[mm/zone] self-test SKIP (Zone::Dma: 0 free frames <16 MiB; "
+                              "kernel image covers legacy ISA DMA window)\n");
+            KLOG_INFO("mm/zone", "Zone::Dma SKIP: 0 free frames <16 MiB (kernel image covers legacy ISA DMA window)");
+            continue;
+        }
         const ZoneStats before = ZoneStatsRead(z);
         const PhysAddr f = AllocateZoneFrame(z);
         if (z == Zone::Mmio)
@@ -147,23 +164,16 @@ void ZoneSelfTest()
         }
         if (f == kNullFrame)
         {
-            // Soft failure — used to panic. UBSAN-instrumented builds
-            // inflate the kernel image enough that the DMA zone (16
-            // MiB total) can run out of frames before this self-test
-            // runs. Warn and skip the ceiling check instead of
-            // taking down the boot; the zone allocator itself is
-            // already proven correct by the OOM-reporting path.
-            KLOG_WARN_S("mm/zone", "self-test: allocate returned null — skipping ceiling check", "zone",
-                        (z == Zone::Dma ? "dma" : (z == Zone::Dma32 ? "dma32" : "normal")));
-            continue;
+            core::PanicWithValue("mm/zone", "self-test: allocate returned null for available zone",
+                                 static_cast<u64>(z));
         }
         // Verify the per-zone physical-address ceiling actually
-        // holds: a frame from kZoneDma must be below 16 MiB, a
-        // frame from kZoneDma32 must be below 4 GiB. Normal has
+        // holds: a frame from Zone::Dma must be below 16 MiB, a
+        // frame from Zone::Dma32 must be below 4 GiB. Normal has
         // no ceiling.
-        if (z == Zone::Dma && f >= (16ULL * 1024 * 1024))
+        if (z == Zone::Dma && f >= kZoneDmaCeiling)
             core::PanicWithValue("mm/zone", "self-test: Dma zone returned a frame above 16 MiB", f);
-        if (z == Zone::Dma32 && f >= (4ULL * 1024 * 1024 * 1024))
+        if (z == Zone::Dma32 && f >= kZoneDma32Ceiling)
             core::PanicWithValue("mm/zone", "self-test: Dma32 zone returned a frame above 4 GiB", f);
         FreeZoneFrame(z, f);
         const ZoneStats after = ZoneStatsRead(z);
@@ -177,8 +187,17 @@ void ZoneSelfTest()
         }
     }
 
-    arch::SerialWrite("[mm/zone] self-test OK (4 zones × allocate + free + stats + ceiling verified).\n");
-    KLOG_INFO("mm/zone", "self-test OK (4 zones x allocate + free + stats verified)");
+    if (dma_skipped)
+    {
+        arch::SerialWrite(
+            "[mm/zone] self-test OK (Dma32/Normal/Mmio verified; Zone::Dma skipped — 0 free frames <16 MiB).\n");
+        KLOG_INFO("mm/zone", "self-test OK (Dma32/Normal/Mmio verified; Zone::Dma skipped - 0 free frames <16 MiB)");
+    }
+    else
+    {
+        arch::SerialWrite("[mm/zone] self-test OK (4 zones × allocate + free + stats + ceiling verified).\n");
+        KLOG_INFO("mm/zone", "self-test OK (4 zones x allocate + free + stats verified)");
+    }
 }
 
 } // namespace duetos::mm
