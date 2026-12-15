@@ -719,7 +719,7 @@ bool Ed25519Verify(const u8 pubkey[kEd25519PublicKeyBytes], const u8* msg, u32 m
 void Ed25519SelfTest()
 {
     // RFC 8032 §7.1 TEST 1: empty message "".
-    static constexpr u8 kTest1Pub[32] = {
+    [[maybe_unused]] static constexpr u8 kTest1Pub[32] = {
         0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a,
         0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
     };
@@ -732,12 +732,12 @@ void Ed25519SelfTest()
     KASSERT(Ed25519Verify(kTest1Pub, nullptr, 0, kTest1Sig), "crypto/ed25519", "RFC 8032 TEST 1 failed");
 
     // RFC 8032 §7.1 TEST 2: 1-byte message 0x72.
-    static constexpr u8 kTest2Pub[32] = {
+    [[maybe_unused]] static constexpr u8 kTest2Pub[32] = {
         0x3d, 0x40, 0x17, 0xc3, 0xe8, 0x43, 0x89, 0x5a, 0x92, 0xb7, 0x0a, 0xa7, 0x4d, 0x1b, 0x7e, 0xbc,
         0x9c, 0x98, 0x2c, 0xcf, 0x2e, 0xc4, 0x96, 0x8c, 0xc0, 0xcd, 0x55, 0xf1, 0x2a, 0xf4, 0x66, 0x0c,
     };
-    static constexpr u8 kTest2Msg[1] = {0x72};
-    static constexpr u8 kTest2Sig[64] = {
+    [[maybe_unused]] static constexpr u8 kTest2Msg[1] = {0x72};
+    [[maybe_unused]] static constexpr u8 kTest2Sig[64] = {
         0x92, 0xa0, 0x09, 0xa9, 0xf0, 0xd4, 0xca, 0xb8, 0x72, 0x0e, 0x82, 0x0b, 0x5f, 0x64, 0x25, 0x40,
         0xa2, 0xb2, 0x7b, 0x54, 0x16, 0x50, 0x3f, 0x8f, 0xb3, 0x76, 0x22, 0x23, 0xeb, 0xdb, 0x69, 0xda,
         0x08, 0x5a, 0xc1, 0xe4, 0x3e, 0x15, 0x99, 0x6e, 0x45, 0x8f, 0x36, 0x13, 0xd0, 0xf1, 0x1d, 0x8c,
@@ -747,11 +747,11 @@ void Ed25519SelfTest()
             "RFC 8032 TEST 2 failed");
 
     // RFC 8032 §7.1 TEST 3: 2-byte message 0xaf82.
-    static constexpr u8 kTest3Pub[32] = {
+    [[maybe_unused]] static constexpr u8 kTest3Pub[32] = {
         0xfc, 0x51, 0xcd, 0x8e, 0x62, 0x18, 0xa1, 0xa3, 0x8d, 0xa4, 0x7e, 0xd0, 0x02, 0x30, 0xf0, 0x58,
         0x08, 0x16, 0xed, 0x13, 0xba, 0x33, 0x03, 0xac, 0x5d, 0xeb, 0x91, 0x15, 0x48, 0x90, 0x80, 0x25,
     };
-    static constexpr u8 kTest3Msg[2] = {0xaf, 0x82};
+    [[maybe_unused]] static constexpr u8 kTest3Msg[2] = {0xaf, 0x82};
     static constexpr u8 kTest3Sig[64] = {
         0x62, 0x91, 0xd6, 0x57, 0xde, 0xec, 0x24, 0x02, 0x48, 0x27, 0xe6, 0x9c, 0x3a, 0xbe, 0x01, 0xa3,
         0x0c, 0xe5, 0x48, 0xa2, 0x84, 0x74, 0x3a, 0x44, 0x5e, 0x36, 0x80, 0xd7, 0xdb, 0x5a, 0xc3, 0xac,
@@ -773,7 +773,7 @@ void Ed25519SelfTest()
 
     // Negative 2: tampered message.
     {
-        const u8 bad_msg[2] = {0xaf, 0x83};
+        [[maybe_unused]] const u8 bad_msg[2] = {0xaf, 0x83};
         KASSERT(!Ed25519Verify(kTest3Pub, bad_msg, sizeof(bad_msg), kTest3Sig), "crypto/ed25519",
                 "tampered msg accepted");
     }
@@ -812,7 +812,7 @@ void Ed25519SelfTest()
         for (u32 i = 1; i < 31; ++i)
             noncanon_pub[i] = 0xff;
         noncanon_pub[31] = 0x7f;
-        u8 noncanon_sig[64] = {};
+        [[maybe_unused]] u8 noncanon_sig[64] = {};
         for (u32 i = 0; i < 32; ++i)
             noncanon_sig[i] = noncanon_pub[i];
         KASSERT(!Ed25519Verify(noncanon_pub, kTest2Msg, sizeof(kTest2Msg), noncanon_sig), "crypto/ed25519",
@@ -822,15 +822,15 @@ void Ed25519SelfTest()
     // Negative 6: identity public key (order 1) with load-bearing forgery
     // R = identity, S = 0 ([0]B == O == O + [k]O), and all-zero pubkey (order 4).
     {
-        u8 id_pub[32] = {};
+        [[maybe_unused]] u8 id_pub[32] = {};
         id_pub[0] = 0x01;
-        u8 id_sig[64] = {};
+        [[maybe_unused]] u8 id_sig[64] = {};
         id_sig[0] = 0x01;
         KASSERT(!Ed25519Verify(id_pub, kTest2Msg, sizeof(kTest2Msg), id_sig), "crypto/ed25519",
                 "identity pubkey accepted");
 
-        const u8 zero_pub[32] = {};
-        const u8 zero_sig[64] = {};
+        [[maybe_unused]] const u8 zero_pub[32] = {};
+        [[maybe_unused]] const u8 zero_sig[64] = {};
         KASSERT(!Ed25519Verify(zero_pub, kTest2Msg, sizeof(kTest2Msg), zero_sig), "crypto/ed25519",
                 "all-zero small-order pubkey accepted");
     }

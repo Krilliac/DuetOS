@@ -176,6 +176,15 @@ inline constexpr u32 kMaxHandshakeRsaWork = 65536;
 /// VerifyOcspResponseEx call.
 u32 LastVerifySigChecks();
 
+#if defined(DUETOS_HOST_TEST)
+/// Host-test hook: when non-zero, overrides the `server_distrust_after` cutoff
+/// on embedded trust-store anchors that carry a distrust-after date so host
+/// tests can deterministically exercise the `leaf.not_before > cutoff` skip
+/// in both `TrustAnchorVerifies` and `FindLeafIssuer`. Pass 0 to restore real
+/// store cutoffs.
+void SetHostTestDistrustAfterOverride(u64 cutoff_unix);
+#endif
+
 /// Verify a presented certificate against the embedded trust store.
 ///
 ///   leaf_der / leaf_len   The server's leaf certificate, DER.
@@ -289,13 +298,14 @@ bool GetCertRevocationInfo(const u8* cert_der, u32 cert_len, CertRevocationInfo*
 
 /// Locate the certificate that issued `leaf_der`: checks `explicit_anchor_der`
 /// (if given) or the embedded trust store first (matching `Verify*` so forged
-/// chain certs cannot exhaust the budget for an anchor-issued leaf), then the
-/// supplied chain in order. Selects the first candidate whose subject equals
-/// the leaf's issuer, is a usable CA valid at `now_unix` meeting the chain
-/// walk's EKU (`purpose`) and CA name-constraint filters, and whose key
-/// verifies the leaf's signature within the per-call verification budget.
-/// Returns false when no such issuer exists. `*out_der` aliases the chain /
-/// anchor / trust-store bytes (caller keeps those alive).
+/// chain certs cannot exhaust the budget for an anchor-issued leaf, and
+/// honouring `server_distrust_after` against `leaf.not_before` just like
+/// `TrustAnchorVerifies`), then the supplied chain in order. Selects the first
+/// candidate whose subject equals the leaf's issuer, is a usable CA valid at
+/// `now_unix` meeting the chain walk's EKU (`purpose`) and CA name-constraint
+/// filters, and whose key verifies the leaf's signature within the per-call
+/// verification budget. Returns false when no such issuer exists. `*out_der`
+/// aliases the chain / anchor / trust-store bytes (caller keeps those alive).
 bool FindLeafIssuer(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens,
                     u32 chain_count, u64 now_unix, const u8** out_der, u32* out_len,
                     const u8* explicit_anchor_der = nullptr, u32 explicit_anchor_len = 0,

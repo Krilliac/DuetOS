@@ -3069,12 +3069,22 @@ bool VerifyWithOptionalAnchor(const u8* leaf_der, u32 leaf_len, const u8* const*
     return finish(VerifyChainFromAnchor(leaf, leaf, chain_ders, chain_lens, chain_count, now_unix, 0, 0,
                                         explicit_anchor, purpose, &budget));
 }
+#if defined(DUETOS_HOST_TEST)
+u64 g_host_test_distrust_after_override = 0;
+#endif
 } // namespace
 
 u32 LastVerifySigChecks()
 {
     return __atomic_load_n(&g_last_verify_sig_checks, __ATOMIC_RELAXED);
 }
+
+#if defined(DUETOS_HOST_TEST)
+void SetHostTestDistrustAfterOverride(u64 cutoff_unix)
+{
+    __atomic_store_n(&g_host_test_distrust_after_override, cutoff_unix, __ATOMIC_RELAXED);
+}
+#endif
 
 bool Verify(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens, u32 chain_count,
             const char* hostname, u64 now_unix)
@@ -3476,7 +3486,13 @@ TrustAnchor TrustStoreAt(u32 i)
     if (i < kFixtureAnchorCount)
         return kFixtureAnchors[i];
     const rootstore::GeneratedRoot& g = rootstore::kGeneratedRoots[i - kFixtureAnchorCount];
-    return TrustAnchor{g.der, g.der_len, g.name, false, g.server_distrust_after, g.sha256};
+    u64 cutoff = g.server_distrust_after;
+#if defined(DUETOS_HOST_TEST)
+    const u64 override_cutoff = __atomic_load_n(&g_host_test_distrust_after_override, __ATOMIC_RELAXED);
+    if (override_cutoff != 0 && cutoff != 0)
+        cutoff = override_cutoff;
+#endif
+    return TrustAnchor{g.der, g.der_len, g.name, false, cutoff, g.sha256};
 }
 
 // Cheap pre-filter: the subject Name TLV of an anchor DER, located by a

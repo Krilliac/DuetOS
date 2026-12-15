@@ -176,24 +176,64 @@ collect_inventory() {
     done
 
     # --- STUB / GAP markers ---
-    STUB_COUNT=0
-    GAP_COUNT=0
+    # Fail loudly instead of publishing false 0s when Git cannot inspect the
+    # work tree (e.g. git missing from PATH, non-git directory, or MSYS path
+    # conversion disabled). Exit code 0 = matches found, 1 = zero matches;
+    # exit >= 2 is a fatal git-grep error.
+    count_git_grep() {
+        local git_cmd="$1" root="$2" pat="$3"
+        local out rc
+        set +e
+        out=$("$git_cmd" -C "$root" grep -nE "$pat" 2>/dev/null)
+        rc=$?
+        set -e
+        if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+            return 1
+        fi
+        if [ -z "$out" ]; then
+            printf '0\n'
+        else
+            printf '%s\n' "$out" | wc -l | tr -d '[:space:]'
+        fi
+    }
+
+    local stub_pattern='// ST''UB:'
+    local gap_pattern='// G''AP:'
+    local marker_git=""
+    local marker_root=""
     # A worktree's `.git` is a file. Prefer the current environment's Git,
-    # but a Windows-created worktree stores a `C:\...` gitdir path that WSL
-    # Git cannot follow. In that exact case use git.exe with a Windows root.
+    # falling back to cygpath (Git Bash/MSYS with MSYS_NO_PATHCONV=1) or
+    # git.exe + wslpath (WSL against a Windows-created worktree).
     if command -v git >/dev/null 2>&1 &&
        git -C "$PROJECT_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-        STUB_COUNT=$(cd "$PROJECT_ROOT" && git grep -nE '// STUB:' 2>/dev/null | wc -l)
-        GAP_COUNT=$(cd "$PROJECT_ROOT" && git grep -nE '// GAP:' 2>/dev/null | wc -l)
+        marker_git="git"
+        marker_root="$PROJECT_ROOT"
+    elif command -v git >/dev/null 2>&1 && command -v cygpath >/dev/null 2>&1; then
+        local win_root
+        win_root=$(cygpath -m "$PROJECT_ROOT")
+        if git -C "$win_root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            marker_git="git"
+            marker_root="$win_root"
+        fi
     elif command -v git.exe >/dev/null 2>&1 && command -v wslpath >/dev/null 2>&1; then
         local windows_root
-        local stub_pattern='// ST''UB:'
-        local gap_pattern='// G''AP:'
         windows_root=$(wslpath -w "$PROJECT_ROOT")
         if git.exe -C "$windows_root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-            STUB_COUNT=$(git.exe -C "$windows_root" grep -nE "$stub_pattern" 2>/dev/null | wc -l)
-            GAP_COUNT=$(git.exe -C "$windows_root" grep -nE "$gap_pattern" 2>/dev/null | wc -l)
+            marker_git="git.exe"
+            marker_root="$windows_root"
         fi
+    fi
+
+    if [ -z "$marker_git" ]; then
+        log_error "cannot count STUB/GAP markers: no working git work tree at '$PROJECT_ROOT' (refusing to write 0)" >&2
+        rm -f "$tmpfile"
+        exit 1
+    fi
+    if ! STUB_COUNT=$(count_git_grep "$marker_git" "$marker_root" "$stub_pattern") ||
+       ! GAP_COUNT=$(count_git_grep "$marker_git" "$marker_root" "$gap_pattern"); then
+        log_error "cannot count STUB/GAP markers: $marker_git grep failed in '$marker_root' (refusing to write 0)" >&2
+        rm -f "$tmpfile"
+        exit 1
     fi
 
     # --- Wiki pages ---
