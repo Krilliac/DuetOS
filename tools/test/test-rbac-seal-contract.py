@@ -23,7 +23,8 @@ WHY
         and `kNvIndexBaselineCounter`;
       - `SEALKEY.DAT` persists authenticated `rbac_counter_base`
         (`kFlagRbacCounterBound`) and `seal_store.cpp` parameterises one shared
-        `StoreLoadImpl` / `StoreSaveImpl` for both AUTH.DUE and RBAC.DUE;
+        `detail::SealStoreLoad` / `detail::SealStoreSave` for both AUTH.DUE and
+        RBAC.DUE;
       - `SealBootAttach` attaches `RBAC.DUE` (`RbacAttachSealedStore`) and calls
         `RbacSealedStoreUnavailable` on every locked/failure path;
       - `rbac_persist.cpp` refuses saves/loads when Unavailable, wipes the
@@ -65,8 +66,53 @@ def body(src: str, signature: str) -> str:
     return src[start : src.index("\n}", start) + 2]
 
 
+def _decode_c_escape(body_str: str) -> bytes:
+    """Decode C/C++ string or char literal escapes (\\xHH, octal \\NNN, standard escapes) to bytes."""
+    out = bytearray()
+    i = 0
+    n = len(body_str)
+    simple = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, "'": 39, '"': 34, "?": 63}
+    while i < n:
+        ch = body_str[i]
+        if ch != "\\" or i + 1 >= n:
+            out.append(ord(ch) & 0xFF)
+            i += 1
+            continue
+        nxt = body_str[i + 1]
+        if nxt in simple:
+            out.append(simple[nxt])
+            i += 2
+        elif nxt in ("x", "X"):
+            j = i + 2
+            while j < n and body_str[j] in "0123456789abcdefABCDEF":
+                j += 1
+            if j > i + 2:
+                out.append(int(body_str[i + 2 : j], 16) & 0xFF)
+                i = j
+            else:
+                out.append(ord(nxt))
+                i += 2
+        elif nxt in "01234567":
+            j = i + 1
+            while j < n and j < i + 4 and body_str[j] in "01234567":
+                j += 1
+            out.append(int(body_str[i + 1 : j], 8) & 0xFF)
+            i = j
+        else:
+            out.append(ord(nxt) & 0xFF)
+            i += 2
+    return bytes(out)
+
+
+_C_TOKEN_RE = re.compile(
+    r'"((?:[^"\\]|\\.)*)"'
+    r"|'((?:[^'\\]|\\.)+)'"
+    r"|\b(0[xX][0-9a-fA-F]+|0[0-7]+|\d+)[uUlL]*\b"
+)
+
+
 def contains_old_key_in_any_spelling(text: str) -> str | None:
-    """Detect the old constant key as a literal, split literal, char array, or byte list."""
+    """Detect the old constant key in plain, escaped, char-literal, or mixed byte-list form."""
     if OLD_KEY_ASCII in text:
         return "plain ASCII literal"
     if OLD_KEY_HEX in text.lower():
@@ -76,25 +122,37 @@ def contains_old_key_in_any_spelling(text: str) -> str | None:
     no_comments = re.sub(r"//[^\n]*", " ", text)
     no_comments = re.sub(r"/\*.*?\*/", " ", no_comments, flags=re.S)
 
-    # Concatenate adjacent string/char literals and punctuation-separated char tokens:
-    # catches {"d","u",...}, {'d','u','e',...}, "duetos-" "rbac-...", etc.
-    chars = re.findall(r"'([^'\\])'|\"([^\"]*)\"", no_comments)
-    joined_literals = "".join(c or s for c, s in chars)
-    if OLD_KEY_ASCII in joined_literals:
-        return "char-array or split string literal"
+    # Normalise every C string literal, char literal (incl. '\x64', '\144'), and
+    # integer byte literal (hex 0x64, octal 0144, decimal 100) into raw byte streams.
+    literal_bytes = bytearray()
+    mixed_bytes = bytearray()
+    for m in _C_TOKEN_RE.finditer(no_comments):
+        s_lit, c_lit, n_lit = m.groups()
+        if s_lit is not None:
+            b = _decode_c_escape(s_lit)
+            literal_bytes.extend(b)
+            mixed_bytes.extend(b)
+        elif c_lit is not None:
+            b = _decode_c_escape(c_lit)
+            literal_bytes.extend(b)
+            mixed_bytes.extend(b)
+        elif n_lit is not None:
+            try:
+                if n_lit.lower().startswith("0x"):
+                    val = int(n_lit, 16)
+                elif len(n_lit) > 1 and n_lit.startswith("0"):
+                    val = int(n_lit, 8)
+                else:
+                    val = int(n_lit, 10)
+            except ValueError:
+                continue
+            if 0 <= val <= 255:
+                mixed_bytes.append(val)
 
-    # Parse integer byte lists (hex 0x64 or decimal 100) into raw bytes and search.
-    nums: list[int] = []
-    for tok in re.findall(r"\b(?:0[xX][0-9a-fA-F]+|\d+)[uUlL]*\b", no_comments):
-        clean = tok.rstrip("uUlL")
-        try:
-            val = int(clean, 16) if clean.lower().startswith("0x") else int(clean, 10)
-        except ValueError:
-            continue
-        if 0 <= val <= 255:
-            nums.append(val)
-    if OLD_KEY_BYTES in bytes(nums):
-        return "numeric byte list (hex/decimal)"
+    if OLD_KEY_BYTES in literal_bytes:
+        return "escaped/split string or char literal"
+    if OLD_KEY_BYTES in mixed_bytes:
+        return "numeric or mixed char/int byte list"
     return None
 
 

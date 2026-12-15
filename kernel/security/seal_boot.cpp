@@ -392,7 +392,8 @@ const char* UnlockResultName(SealUnlockResult r)
     case SealUnlockResult::WrongVolume:
         return "key file belongs to another volume or install (copied)";
     case SealUnlockResult::Downgraded:
-        return "key file has no rollback protection but this TPM holds the rollback counter (substituted key file?)";
+        return "key file lacks an auth or RBAC rollback-counter flag while this TPM holds that rollback counter "
+               "(substituted or pre-upgrade key file; boot with sealkey=reprovision to recover)";
     case SealUnlockResult::AnchorUnknown:
         return "key file has no rollback protection and the TPM rollback counter could not be checked";
     }
@@ -515,6 +516,19 @@ SealProvisionResult Reprovision(const SealPlatform& p)
 {
     if (!core::RandomIsSeeded())
         return SealProvisionResult::NoEntropy;
+    // Probe/define the RBAC NV counter BEFORE deleting SEALKEY.DAT / AUTH.DUE:
+    // a TPM that refuses a second NV index must not lose the existing store
+    // and be stranded RAM-only.
+    if (p.rbac_counter_ensure != nullptr)
+    {
+        u64 rbac_probe = 0;
+        if (p.rbac_counter_ensure(p.ctx, &rbac_probe) != tpm::TpmNvError::None)
+        {
+            KLOG_WARN("seal", "re-provision aborted: TPM refused or failed the RBAC rollback counter; "
+                              "existing SEALKEY.DAT / AUTH.DUE / RBAC.DUE kept");
+            return SealProvisionResult::CounterUnavailable;
+        }
+    }
     if (!RemoveIfPresent(kRbacStoreStaging) || !RemoveIfPresent(kRbacStorePath) || !RemoveIfPresent(kStoreStaging) ||
         !RemoveIfPresent(kStorePath) || !RemoveIfPresent(kSealKeyPath))
     {

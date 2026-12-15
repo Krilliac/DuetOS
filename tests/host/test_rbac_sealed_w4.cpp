@@ -600,6 +600,159 @@ void TestCrossInstallSwapAndTamper()
     EXPECT_TRUE(RbacPersistenceBlocked());
 }
 
+// 6. W4-2c probes promoted to unit tests:
+//    - old-format SEALKEY.DAT (flags=1, no RBAC counter flag) unlocks with AUTH
+//      intact and saves RBAC.DUE unbound without defining the RBAC counter;
+//    - missing RBAC flag when RBAC NV counter exists returns Downgraded;
+//    - tampered rbac_counter_base (bytes 64..72) returns Tampered;
+//    - torn RBAC saves around NV increment (staging fail, increment fail with
+//      leftover .tmp, increment landed without rename) all recover cleanly;
+//    - old-key blob placed in the RAM-only backend is NOT loadable when unseeded.
+void TestW42cProbesAndTornSaves()
+{
+    // (a) Old-format SEALKEY.DAT (no rbac_counter_ensure at provision) unlocks
+    //     with AUTH intact and RBAC unbound.
+    {
+        Fake fake{};
+        g_fake = &fake;
+        g_rbac_ctr = RbacCounterFake{};
+        g_host_seeded = true;
+
+        SealPlatform old_p = Platform(); // rbac_counter_ensure == nullptr
+        SealUnlocked old_u{};
+        EXPECT_EQ(SealKeyProvision(old_p, SealMode::Tpm, nullptr, 0, Binding(20), &old_u),
+                  SealProvisionResult::Provisioned);
+        EXPECT_TRUE(old_u.meta.counter_bound);
+        EXPECT_FALSE(old_u.meta.rbac_counter_bound);
+        EXPECT_FALSE(g_rbac_ctr.defined);
+
+        SealUnlocked unlocked{};
+        u32 attempts = 0;
+        EXPECT_EQ(SealKeyUnlock(MakeMainFakePlatform(), Binding(20), nullptr, nullptr, &unlocked, &attempts),
+                  SealUnlockResult::Unlocked);
+        EXPECT_TRUE(unlocked.meta.counter_bound);
+        EXPECT_FALSE(unlocked.meta.rbac_counter_bound);
+
+        // RBAC saves and restores unbound without touching the TPM RBAC counter.
+        ResetRbacClean();
+        RbacInit();
+        SealRbacStoreState st{};
+        SealScratch scratch{};
+        RbacBridgeCtx ctx{&unlocked, &st, &scratch};
+        EXPECT_EQ(RbacAttachSealedStore(MakeBridge(&ctx)), RbacSealedAttach::Migrated);
+        EXPECT_FALSE(g_rbac_ctr.defined);
+        EXPECT_TRUE(fake.files.count(kRbacStorePath) == 1u);
+
+        // (b) If the RBAC NV counter now exists on the TPM, unlocking that
+        //     missing-flag SEALKEY.DAT returns Downgraded!
+        g_rbac_ctr.defined = true;
+        g_rbac_ctr.value = 100u;
+        SealUnlocked downgraded_out{};
+        EXPECT_EQ(SealKeyUnlock(MakeMainFakePlatform(), Binding(20), nullptr, nullptr, &downgraded_out, &attempts),
+                  SealUnlockResult::Downgraded);
+    }
+
+    // (c) Tampered rbac_counter_base (offset 64 in SEALKEY.DAT) returns Tampered.
+    {
+        Fake fake{};
+        g_fake = &fake;
+        g_rbac_ctr = RbacCounterFake{};
+        g_host_seeded = true;
+        SealUnlocked u{};
+        EXPECT_EQ(SealKeyProvision(MakeMainFakePlatform(), SealMode::Tpm, nullptr, 0, Binding(21), &u),
+                  SealProvisionResult::Provisioned);
+        fake.files[kSealKeyPath][64] ^= 0x01u;
+        SealUnlocked bad{};
+        u32 attempts = 0;
+        EXPECT_EQ(SealKeyUnlock(MakeMainFakePlatform(), Binding(21), nullptr, nullptr, &bad, &attempts),
+                  SealUnlockResult::Tampered);
+    }
+
+    // (d) Torn RBAC saves around the NV increment:
+    //     (i) increment fails before bumping (inc_mode=1) leaving .tmp -> reboot -> Migrated (drops stale .tmp)
+    //     (ii) increment lands without rename (fail_rename=1) -> reboot -> Restored (commits .tmp)
+    {
+        Fake fake{};
+        g_fake = &fake;
+        g_rbac_ctr = RbacCounterFake{};
+        g_host_seeded = true;
+        SealUnlocked u{};
+        EXPECT_EQ(SealKeyProvision(MakeMainFakePlatform(), SealMode::Tpm, nullptr, 0, Binding(22), &u),
+                  SealProvisionResult::Provisioned);
+
+        // (i) Increment fails without bumping counter, leaving RBAC.DUE.tmp on disk.
+        ResetRbacClean();
+        RbacInit();
+        g_rbac_ctr.inc_mode = 1;
+        SealRbacStoreState st{};
+        SealScratch scratch{};
+        RbacBridgeCtx ctx{&u, &st, &scratch};
+        EXPECT_EQ(RbacAttachSealedStore(MakeBridge(&ctx)), RbacSealedAttach::MigrationFailed);
+        EXPECT_EQ(fake.files.count(kRbacStoreStaging), 1u);
+        EXPECT_EQ(fake.files.count(kRbacStorePath), 0u);
+        EXPECT_EQ(g_rbac_ctr.value, 100u);
+
+        // Reboot: drops stale .tmp, seals live table -> Migrated!
+        g_rbac_ctr.inc_mode = 0;
+        ResetRbacClean();
+        RbacInit();
+        st = SealRbacStoreState{};
+        EXPECT_EQ(RbacAttachSealedStore(MakeBridge(&ctx)), RbacSealedAttach::Migrated);
+        EXPECT_EQ(g_rbac_ctr.value, 101u);
+        EXPECT_EQ(fake.files.count(kRbacStoreStaging), 0u);
+        EXPECT_EQ(fake.files.count(kRbacStorePath), 1u);
+
+        // (ii) Next save increments counter to 102, then rename fails -> RBAC.DUE.tmp holds epoch 102.
+        fake.fail_rename = 1;
+        RolePolicy rp{};
+        rp.cap_mask = 1ULL << static_cast<u32>(duetos::core::kCapFsRead);
+        for (u32 c = 0; c < duetos::core::kCapCount; ++c)
+            rp.grace_seconds[c] = RolePolicy::kUseDefault;
+        EXPECT_NE(RbacRegisterRole("torn_survivor", rp), kRbacRoleInvalid);
+        EXPECT_EQ(g_rbac_ctr.value, 102u);
+        EXPECT_EQ(fake.files.count(kRbacStoreStaging), 1u);
+
+        // Reboot commits RBAC.DUE.tmp (epoch 102) over RBAC.DUE -> Restored with "torn_survivor"!
+        ResetRbacClean();
+        RbacInit();
+        st = SealRbacStoreState{};
+        EXPECT_EQ(RbacAttachSealedStore(MakeBridge(&ctx)), RbacSealedAttach::Restored);
+        EXPECT_NE(RbacFindRole("torn_survivor"), kRbacRoleInvalid);
+        EXPECT_EQ(fake.files.count(kRbacStoreStaging), 0u);
+    }
+
+    // (e) Old-key blob placed in the RAM-only backend is NOT loadable when unseeded.
+    {
+        const std::vector<u8> old_blob = MakePlantedOldKeyEnvelope();
+        struct MemBackend
+        {
+            const std::vector<u8>* blob;
+        } mb{&old_blob};
+        RbacPersistenceBackend be{};
+        be.read = [](const char*, u8* out, u32 cap, u32* out_len, void* ctx) -> bool
+        {
+            const auto* m = static_cast<const MemBackend*>(ctx);
+            if (m->blob->size() > cap)
+                return false;
+            std::memcpy(out, m->blob->data(), m->blob->size());
+            *out_len = static_cast<u32>(m->blob->size());
+            return true;
+        };
+        be.write = [](const char*, const u8*, u32, void*) -> bool { return false; };
+        be.seal_key = nullptr;
+        be.ctx = &mb;
+
+        ResetRbacClean();
+        g_host_seeded = false;
+        RbacSetPersistenceBackend(&be);
+        RbacInit();
+        EXPECT_FALSE(RbacLoadPersisted());
+        EXPECT_EQ(RbacFindRole("rogue_injected"), kRbacRoleInvalid);
+        RbacSetPersistenceBackend(nullptr);
+        g_host_seeded = true;
+    }
+}
+
 } // namespace
 
 int main()
@@ -609,5 +762,6 @@ int main()
     TestCounterBaseSurvivalAndDeletionDetection();
     TestNoEntropyDeferredResealSucceeds();
     TestCrossInstallSwapAndTamper();
+    TestW42cProbesAndTornSaves();
     return finish_main("rbac_sealed_w4");
 }

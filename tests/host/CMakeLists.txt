@@ -2368,7 +2368,7 @@ target_sources(test_security_pentest_hardening PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/net/drsh/drsh_transport.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
-        "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac_persist.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac_persist.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/security/auth.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/security/password_hash.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"

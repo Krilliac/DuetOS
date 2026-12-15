@@ -82,7 +82,15 @@ and `RBAC.DUE` saves never desynchronise each other's rollback epoch.
 `SealKeyProvision` defines the RBAC counter alongside the auth counter and
 records its authenticated base (`rbac_counter_base`, `kFlagRbacCounterBound`)
 in `SEALKEY.DAT`, so an uncommitted first save never locks out the next boot
-while deletion of a committed `RBAC.DUE` still reads `RolledBack`. When no
+while deletion of a committed `RBAC.DUE` still reads `RolledBack`. On an
+upgraded install that still carries an older `SEALKEY.DAT` (without
+`kFlagRbacCounterBound`), `SEALKEY.DAT` and `AUTH.DUE` unlock normally while
+`RBAC.DUE` runs without rollback protection and logs a boot `WARN` on every
+boot until an operator re-provision (which probes/defines the RBAC counter
+before deleting any existing store file so a TPM refusing a second NV index
+never strands the machine); if the RBAC NV counter later appears on the TPM
+while `SEALKEY.DAT` still lacks `kFlagRbacCounterBound`, unlock refuses with
+`Downgraded` until re-provisioned. When no
 installed system volume is attached, RBAC stays RAM-only under a per-boot
 CSPRNG random key (no constant key, wiped on attach/unavailable). Because the
 pre-change constant-key RBAC store only ever lived on RamVol
