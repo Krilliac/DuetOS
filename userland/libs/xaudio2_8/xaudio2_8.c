@@ -485,9 +485,13 @@ static void xa2_source_drain(VoiceImpl* self)
             /* GAP: synchronous drain has no background engine thread, so an
              * XAUDIO2_LOOP_INFINITE buffer plays at most one pass per Start /
              * SubmitSourceBuffer drain (whether or not a callback is set) and
-             * stays queued until ExitLoop, Stop, or FlushSourceBuffers ends it;
-             * without this bound a callback that never calls ExitLoop would
-             * hang the app thread forever. */
+             * stays parked at queue_head. Calling ExitLoop arms exit so the
+             * parked buffer finishes one final pass (OnLoopEnd), plays any
+             * post-loop tail, and completes (OnBufferEnd / OnStreamEnd) on the
+             * next Start / SubmitSourceBuffer drain (or finishes the current
+             * drain immediately if called from inside OnLoopEnd). Stop pauses
+             * without clearing a pending ExitLoop; FlushSourceBuffers drops
+             * queued buffers and clears ExitLoop when no buffer stays active. */
             if (cur->started == 1u)
             {
                 cur->started = 2u;
@@ -560,8 +564,9 @@ static HRESULT source_Stop(VoiceImpl* self, UINT flags, UINT op)
     (void)op;
     if (!self)
         return DX_E_POINTER;
+    /* Stop pauses playback without removing queued buffers, so a pending
+     * ExitLoop must be preserved across Stop -> Start rather than cleared. */
     self->playing = 0u;
-    self->exit_loop = 0u;
     return DX_S_OK;
 }
 

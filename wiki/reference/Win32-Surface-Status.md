@@ -1665,7 +1665,8 @@ out-of-line runtime those headers import.
   Windows message table; a by-value catch of a heap-message exception leaks the
   message copy until `vcruntime140`'s `__std_exception_destroy` frees it (it is
   a no-op today); `uncaught_exception(s)` return 0. (`_Xregex_error` now emits
-  MSVC v143 per-`error_type` diagnostic messages for codes 0..14.)
+  MSVC v143 / VS 2022 17.13+ per-`error_type` diagnostic messages for codes
+  0..14.)
 
 Importing `vcruntime140.dll` (`_CxxThrowException`, `__current_exception`),
 `ntdll.dll` (`RtlLookupFunctionEntry`), and `kernel32.dll` (`FormatMessageA`,
@@ -3284,8 +3285,14 @@ inside a callback is folded into the running pass, never re-entered.
 when `LoopBegin + LoopLength > PlayBegin`), `OnLoopEnd`, and `ExitLoop` are
 implemented. GAP: because there is no engine thread, an `XAUDIO2_LOOP_INFINITE`
 buffer plays at most one pass per `Start` / `SubmitSourceBuffer` drain and
-stays queued until `ExitLoop`, `Stop`, or `FlushSourceBuffers` ends it so an
-infinite loop never hangs the app thread. Host test: `test_w3eg4_xaudio2`.
+stays parked at `queue_head` so an infinite loop never hangs the app thread.
+`ExitLoop` arms exit so the parked buffer finishes one final pass (`OnLoopEnd`),
+plays any post-loop tail, and completes (`OnBufferEnd` / `OnStreamEnd`) on the
+next `Start` / `SubmitSourceBuffer` drain (or immediately when called from
+inside `OnLoopEnd`). `Stop` pauses the voice without clearing a pending
+`ExitLoop` (`ExitLoop -> Stop -> Start` still completes the loop on resume);
+`FlushSourceBuffers` drops queued buffers and clears a pending `ExitLoop` when
+no buffer remains active. Host test: `test_w3eg4_xaudio2`.
 
 ### dsound.dll  (~370 LOC) — `DirectSoundCreate{,8}`, `DirectSoundEnumerateA/W`, `GetDeviceID`
 

@@ -1136,8 +1136,9 @@ __declspec(dllexport) NORETURN void msvcp_xruntime_error(const char* message)
 }
 
 /* MSVC STL regex_constants::error_type (0..14) diagnostic messages matching
- * microsoft/STL v143 (VS 2022 17.12+, post-microsoft/STL#5025) _Xregex_error
- * table, including legacy _Error_parse (13) and _Error_syntax (14). */
+ * microsoft/STL v143 (VS 2022 17.13+ / MSVC Build Tools 14.43+,
+ * post-microsoft/STL#5025) _Xregex_error table, including legacy _Error_parse
+ * (13) and _Error_syntax (14). */
 static const char* const k_regex_error_msgs[] = {
     "regex_error(error_collate): The expression contained an invalid collating element name.",
     "regex_error(error_ctype): The expression contained an invalid character class name.",
@@ -1355,11 +1356,12 @@ static void eptr_release(EptrBlock* b)
  * OOM fallback). refs == -1 marks it immortal so retain/release never free it. */
 typedef struct
 {
-    EptrBlock hdr;
+    _Alignas(16) EptrBlock hdr;
     u8 pad[EPTR_OBJECT_OFFSET - sizeof(EptrBlock)];
     ExcObj obj;
 } StaticBadAllocEptr;
 
+_Static_assert(_Alignof(StaticBadAllocEptr) == 16, "StaticBadAllocEptr must be 16-byte aligned");
 _Static_assert(__builtin_offsetof(StaticBadAllocEptr, obj) == EPTR_OBJECT_OFFSET,
                "StaticBadAllocEptr::obj must sit at EPTR_OBJECT_OFFSET");
 

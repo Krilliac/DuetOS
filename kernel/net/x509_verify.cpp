@@ -2060,39 +2060,50 @@ u32 BigIntBitLengthLocal(const crypto::BigInt& x)
     return bits;
 }
 
-bool IssuerSignsBudgeted(const ParsedCert& cert, const ParsedCert& issuer, VerifyBudget* budget)
+bool ChargeSignatureBudget(CertSigAlgo sig_algo, const ParsedCert& issuer, VerifyBudget* budget)
 {
-    if (!DnEquals(cert.issuer_dn, cert.issuer_dn_len, issuer.subject_dn, issuer.subject_dn_len))
-        return false;
-    if (budget != nullptr)
+    if (budget == nullptr)
+        return true;
+    if (budget->exhausted || budget->sig_checks >= kMaxHandshakeSigVerifies)
     {
-        if (budget->exhausted || budget->sig_checks >= kMaxHandshakeSigVerifies)
+        budget->exhausted = true;
+        return false;
+    }
+    u32 rsa_cost = 0u;
+    const bool is_rsa_sig = (sig_algo == CertSigAlgo::Sha256WithRsa || sig_algo == CertSigAlgo::Sha384WithRsa ||
+                             sig_algo == CertSigAlgo::RsaWithSha512 || sig_algo == CertSigAlgo::RsaPssWithSha256 ||
+                             sig_algo == CertSigAlgo::RsaPssWithSha384 || sig_algo == CertSigAlgo::RsaPssWithSha512);
+    if (is_rsa_sig && issuer.base.subject_rsa_present)
+    {
+        const u32 ebits = BigIntBitLengthLocal(issuer.base.subject_rsa.e);
+        const u32 nlimbs = issuer.base.subject_rsa.n.used;
+        const u64 prod = static_cast<u64>(ebits) * static_cast<u64>(nlimbs);
+        rsa_cost = (prod > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<u32>(prod);
+        if (rsa_cost > kMaxHandshakeRsaWork - budget->rsa_work)
         {
             budget->exhausted = true;
             return false;
         }
-        u32 rsa_cost = 0u;
-        const bool is_rsa_sig =
-            (cert.sig_algo == CertSigAlgo::Sha256WithRsa || cert.sig_algo == CertSigAlgo::Sha384WithRsa ||
-             cert.sig_algo == CertSigAlgo::RsaWithSha512 || cert.sig_algo == CertSigAlgo::RsaPssWithSha256 ||
-             cert.sig_algo == CertSigAlgo::RsaPssWithSha384 || cert.sig_algo == CertSigAlgo::RsaPssWithSha512);
-        if (is_rsa_sig && issuer.base.subject_rsa_present)
-        {
-            const u32 ebits = BigIntBitLengthLocal(issuer.base.subject_rsa.e);
-            const u32 nlimbs = issuer.base.subject_rsa.n.used;
-            const u64 prod = static_cast<u64>(ebits) * static_cast<u64>(nlimbs);
-            rsa_cost = (prod > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<u32>(prod);
-            if (rsa_cost > kMaxHandshakeRsaWork - budget->rsa_work)
-            {
-                budget->exhausted = true;
-                return false;
-            }
-        }
-        ++budget->sig_checks;
-        budget->rsa_work += rsa_cost;
     }
-    return VerifyRawSignature(cert.base.tbs, cert.base.tbs_len, cert.sig_algo, cert.base.signature,
-                              cert.base.signature_len, issuer);
+    ++budget->sig_checks;
+    budget->rsa_work += rsa_cost;
+    return true;
+}
+
+bool VerifyRawSignatureBudgeted(const u8* tbs, u32 tbs_len, CertSigAlgo sig_algo, const u8* sig, u32 sig_len,
+                                const ParsedCert& issuer, VerifyBudget* budget)
+{
+    if (!ChargeSignatureBudget(sig_algo, issuer, budget))
+        return false;
+    return VerifyRawSignature(tbs, tbs_len, sig_algo, sig, sig_len, issuer);
+}
+
+bool IssuerSignsBudgeted(const ParsedCert& cert, const ParsedCert& issuer, VerifyBudget* budget)
+{
+    if (!DnEquals(cert.issuer_dn, cert.issuer_dn_len, issuer.subject_dn, issuer.subject_dn_len))
+        return false;
+    return VerifyRawSignatureBudgeted(cert.base.tbs, cert.base.tbs_len, cert.sig_algo, cert.base.signature,
+                                      cert.base.signature_len, issuer, budget);
 }
 
 bool IssuerSigns(const ParsedCert& cert, const ParsedCert& issuer)
@@ -3079,10 +3090,16 @@ bool VerifyWithAnchorAndPurpose(const u8* leaf_der, u32 leaf_len, const u8* cons
                                 u32 anchor_len, KeyPurpose purpose)
 {
     if (anchor_der == nullptr || anchor_len == 0)
+    {
+        __atomic_store_n(&g_last_verify_sig_checks, 0u, __ATOMIC_RELAXED);
         return false;
+    }
     ParsedCert anchor{};
     if (!ParseOne(anchor_der, anchor_len, &anchor))
+    {
+        __atomic_store_n(&g_last_verify_sig_checks, 0u, __ATOMIC_RELAXED);
         return false;
+    }
     return VerifyWithOptionalAnchor(leaf_der, leaf_len, chain_ders, chain_lens, chain_count, hostname, now_unix,
                                     &anchor, purpose);
 }
@@ -3750,8 +3767,13 @@ RevocationStatus VerifyCrlForCertEx(const u8* cert_der, u32 cert_len, const u8* 
         return RevocationStatus::Invalid;
     if (issuer.ku_seen && (!issuer.ku_valid || !issuer.ku_crl_sign))
         return RevocationStatus::Invalid;
-    if (!IssuerSigns(cert, issuer))
+    VerifyBudget budget{};
+    auto record_checks = [&]() { __atomic_store_n(&g_last_verify_sig_checks, budget.sig_checks, __ATOMIC_RELAXED); };
+    if (!IssuerSignsBudgeted(cert, issuer, &budget))
+    {
+        record_checks();
         return RevocationStatus::Invalid;
+    }
 
     // CertificateList ::= SEQUENCE { tbsCertList, signatureAlgorithm, signatureValue }
     Element outer{};
@@ -3854,8 +3876,12 @@ RevocationStatus VerifyCrlForCertEx(const u8* cert_der, u32 cert_len, const u8* 
         return RevocationStatus::Invalid;
 
     // Verify CA signature over raw TBSCertList before trusting entries.
-    if (!VerifyRawSignature(tbs_raw, tbs_raw_len, sig_algo, sig_bs.value + 1, sig_bs.len - 1, issuer))
+    if (!VerifyRawSignatureBudgeted(tbs_raw, tbs_raw_len, sig_algo, sig_bs.value + 1, sig_bs.len - 1, issuer, &budget))
+    {
+        record_checks();
         return RevocationStatus::Invalid;
+    }
+    record_checks();
 
     // Optional revokedCertificates (SEQUENCE OF SEQUENCE { userCertificate, revocationDate, ... }).
     bool found_revoked = false;
@@ -4016,8 +4042,14 @@ RevocationStatus VerifyOcspResponseEx(const u8* cert_der, u32 cert_len, const u8
         return fail("issuer name mismatch");
     if (!HasUsableKey(issuer) || !IsUsableIssuer(issuer, 0) || !WithinValidity(issuer, now_unix))
         return fail("issuer unusable");
-    if (!IssuerSigns(cert, issuer))
-        return fail("issuer did not sign certificate");
+    VerifyBudget budget{};
+    auto fail_budgeted = [&](const char* why) -> RevocationStatus
+    {
+        __atomic_store_n(&g_last_verify_sig_checks, budget.sig_checks, __ATOMIC_RELAXED);
+        return fail(why);
+    };
+    if (!IssuerSignsBudgeted(cert, issuer, &budget))
+        return fail_budgeted("issuer did not sign certificate");
 
     // OCSPResponse ::= SEQUENCE { responseStatus ENUMERATED, responseBytes [0] EXPLICIT ResponseBytes OPTIONAL }
     Element resp_outer{};
@@ -4174,7 +4206,7 @@ RevocationStatus VerifyOcspResponseEx(const u8* cert_der, u32 cert_len, const u8
     // which matches the ResponderID.
     bool sig_verified = false;
     if (matches_responder_id(issuer) &&
-        VerifyRawSignature(tbs_raw, tbs_raw_len, sig_algo, sig_bs.value + 1, sig_bs.len - 1, issuer))
+        VerifyRawSignatureBudgeted(tbs_raw, tbs_raw_len, sig_algo, sig_bs.value + 1, sig_bs.len - 1, issuer, &budget))
     {
         sig_verified = true;
     }
@@ -4182,27 +4214,29 @@ RevocationStatus VerifyOcspResponseEx(const u8* cert_der, u32 cert_len, const u8
     {
         u32 coff = 0;
         u32 cert_count = 0;
-        while (coff < certs_seq.len && !sig_verified)
+        while (coff < certs_seq.len && !sig_verified && !budget.exhausted)
         {
             if (++cert_count > kMaxChainCerts)
-                return fail("too many responder certificates");
+                return fail_budgeted("too many responder certificates");
             Element ce{};
             if (!ReadStrict(certs_seq.value + coff, certs_seq.len - coff, &ce) || ce.tag != kTagSequence)
-                return fail("responder certificate framing");
+                return fail_budgeted("responder certificate framing");
             ParsedCert resp_cert{};
             if (ParseOne(certs_seq.value + coff, ce.header_len + ce.len, &resp_cert) && HasUsableKey(resp_cert) &&
                 WithinValidity(resp_cert, now_unix) && resp_cert.eku_seen && resp_cert.eku_valid &&
                 (resp_cert.eku_mask & kEkuOcspSigning) != 0 && matches_responder_id(resp_cert) &&
-                IssuerSigns(resp_cert, issuer) &&
-                VerifyRawSignature(tbs_raw, tbs_raw_len, sig_algo, sig_bs.value + 1, sig_bs.len - 1, resp_cert))
+                IssuerSignsBudgeted(resp_cert, issuer, &budget) &&
+                VerifyRawSignatureBudgeted(tbs_raw, tbs_raw_len, sig_algo, sig_bs.value + 1, sig_bs.len - 1, resp_cert,
+                                           &budget))
             {
                 sig_verified = true;
             }
             coff += ce.header_len + ce.len;
         }
     }
+    __atomic_store_n(&g_last_verify_sig_checks, budget.sig_checks, __ATOMIC_RELAXED);
     if (!sig_verified)
-        return fail("responder signature not verified by issuer or authorized delegate");
+        return fail_budgeted("responder signature not verified by issuer or authorized delegate");
 
     // Signed data is now trusted. producedAt may not be in the future.
     if (produced_unix > now_unix + skew)
@@ -4410,56 +4444,67 @@ RevocationStatus VerifyOcspResponseEx(const u8* cert_der, u32 cert_len, const u8
 
 bool FindLeafIssuer(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens,
                     u32 chain_count, u64 now_unix, const u8** out_der, u32* out_len, const u8* explicit_anchor_der,
-                    u32 explicit_anchor_len)
+                    u32 explicit_anchor_len, KeyPurpose purpose)
 {
+    VerifyBudget budget{};
+    auto finish = [&](bool ok) -> bool
+    {
+        __atomic_store_n(&g_last_verify_sig_checks, budget.sig_checks, __ATOMIC_RELAXED);
+        return ok;
+    };
+
     if (out_der == nullptr || out_len == nullptr)
-        return false;
+        return finish(false);
     *out_der = nullptr;
     *out_len = 0;
     if (leaf_der == nullptr || leaf_len == 0)
-        return false;
+        return finish(false);
     ParsedCert leaf{};
     if (!ParseOne(leaf_der, leaf_len, &leaf))
-        return false;
+        return finish(false);
 
-    // The leaf's ACTUAL cryptographic issuer: name chaining alone is not
-    // enough (an untrusted same-DN spoof could then vouch for a forged OCSP
-    // response), so IssuerSigns must hold.
+    // The leaf's ACTUAL cryptographic issuer: apply the chain walk's EKU and
+    // name-constraint filters before touching crypto, and charge every
+    // signature verify against the per-call handshake budget so forged
+    // same-DN issuers cannot trigger unbudgeted RSA/ECDSA work.
     auto is_leaf_issuer = [&](const ParsedCert& cand) -> bool
     {
-        return HasUsableKey(cand) && IsUsableIssuer(cand, 0) && WithinValidity(cand, now_unix) &&
+        return !budget.exhausted && HasUsableKey(cand) && IsUsableIssuer(cand, 0) && WithinValidity(cand, now_unix) &&
+               EkuPermits(cand, purpose) && CheckCaNameConstraints(cand, leaf) &&
                DnEquals(leaf.issuer_dn, leaf.issuer_dn_len, cand.subject_dn, cand.subject_dn_len) &&
-               IssuerSigns(leaf, cand);
+               IssuerSignsBudgeted(leaf, cand, &budget);
     };
 
     if (chain_ders != nullptr && chain_lens != nullptr)
     {
         const u32 count = chain_count > kMaxChainCerts ? kMaxChainCerts : chain_count;
-        for (u32 i = 0; i < count; ++i)
+        for (u32 i = 0; i < count && !budget.exhausted; ++i)
         {
             ParsedCert cand{};
             if (chain_ders[i] != nullptr && ParseOne(chain_ders[i], chain_lens[i], &cand) && is_leaf_issuer(cand))
             {
                 *out_der = chain_ders[i];
                 *out_len = chain_lens[i];
-                return true;
+                return finish(true);
             }
         }
     }
 
     if (explicit_anchor_der != nullptr && explicit_anchor_len > 0)
     {
+        if (budget.exhausted)
+            return finish(false);
         ParsedCert cand{};
         if (ParseOne(explicit_anchor_der, explicit_anchor_len, &cand) && is_leaf_issuer(cand))
         {
             *out_der = explicit_anchor_der;
             *out_len = explicit_anchor_len;
-            return true;
+            return finish(true);
         }
-        return false;
+        return finish(false);
     }
 
-    for (u32 i = 0; i < kTrustStoreCount; ++i)
+    for (u32 i = 0; i < kTrustStoreCount && !budget.exhausted; ++i)
     {
         const TrustAnchor anchor = TrustStoreAt(i);
         if (!AnchorSubjectMayMatch(anchor, leaf.issuer_dn, leaf.issuer_dn_len))
@@ -4469,10 +4514,10 @@ bool FindLeafIssuer(const u8* leaf_der, u32 leaf_len, const u8* const* chain_der
         {
             *out_der = anchor.der;
             *out_len = anchor.der_len;
-            return true;
+            return finish(true);
         }
     }
-    return false;
+    return finish(false);
 }
 
 RevocationStatus VerifyStapledOcspChainEx(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders,

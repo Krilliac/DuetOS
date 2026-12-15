@@ -153,7 +153,7 @@ documents the shipped client and its known limits.
   a second `::`) matches nothing rather than being retried as a DNS name.
 - The RSA `SubjectPublicKeyInfo` INTEGERs (modulus and exponent) must be
   strict DER: non-negative, minimal, and no longer than their buffer
-  (512 bytes for the modulus, 16 for the exponent). Nothing is truncated;
+  (512 bytes for the modulus, 32 for the exponent). Nothing is truncated;
   an over-long exponent used to be clamped to its leading 16 bytes, which
   made this parser accept a different key from the one the CA signed.
 - Embedded root store (`x509_verify.cpp:1063`–`1209`) — DigiCert, Amazon,
