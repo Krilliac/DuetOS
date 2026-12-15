@@ -532,7 +532,8 @@ set_tests_properties(duetos-boot-smoke PROPERTIES
     # all signatures land ~30 s in on KVM. 720 s = 600 s window +
     # ISO build + grading headroom; it only guards against the
     # harness itself wedging. A release/LTO build dir reports SKIP
-    # (those flavours log at Warn and cannot show the signatures).
+    # locally (those flavours log at Warn and cannot show the
+    # signatures); required CI turns that SKIP into a failure.
     TIMEOUT 720
     # Exit 2 is a local-developer convenience only: a missing qemu/ISO
     # prerequisite or environmental timeout reports SKIP. Required release
