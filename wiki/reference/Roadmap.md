@@ -716,7 +716,7 @@ not done.
   the pe-winapi smoke and host tests `b1m_msvcp140_istream` /
   `msvcp140_system_error_w4`. Still shims (each carries a `// STUB:` / `// GAP:`
   marker): `std::locale` and facet data, `fstream`, `wcin`,
-  `notify_all_at_thread_exit`, `regex_error` message text, and `ostream`
+  `notify_all_at_thread_exit`, and `ostream`
   basefield/precision formatting.
 - **Scope:** real `std::locale` / `facet` / `codecvt` / `ctype` classic-locale
   data; `basic_ios` / `fstream` over `kernel32` file APIs; `std::string`

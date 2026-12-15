@@ -12,8 +12,9 @@
  * through this TU.
  */
 
-#include "proc/linux_interp_fallback.h"
 #include "proc/spawn.h"
+
+#include "proc/linux_interp_fallback.h"
 
 #include "arch/x86_64/hypervisor.h"
 #include "arch/x86_64/serial.h"

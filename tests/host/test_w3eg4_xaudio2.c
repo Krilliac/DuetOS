@@ -282,12 +282,18 @@ int main(void)
     get_state(src, &queued, &played, &ctx);
     W2A_EXPECT(queued == 0);
 
-    /* W4-6 GAP #6: LoopBegin / LoopLength / LoopCount + OnLoopEnd + ExitLoop. */
+    /* W4-6 / W4-6b: LoopBegin / LoopLength / LoopCount + OnLoopEnd + ExitLoop. */
     {
         unsigned char bl[44];
-        /* Invalid loop bounds must be refused with XA2_E_INVALID_CALL. */
+        unsigned pb, pl, lb, ll, lc;
+
+        /* LoopCount == 0 with non-zero LoopBegin or LoopLength must be refused (MSDN). */
         make_buffer(bl, pcm, sizeof(pcm), 0, (void*)(size_t)'z');
-        unsigned pb = 8u, pl = 40u, lb = 4u, ll = 16u, lc = 1u; /* lb < pb */
+        pb = 0u;
+        pl = 40u;
+        lb = 4u;
+        ll = 0u;
+        lc = 0u;
         memcpy(bl + 16, &pb, 4);
         memcpy(bl + 20, &pl, 4);
         memcpy(bl + 24, &lb, 4);
@@ -295,12 +301,38 @@ int main(void)
         memcpy(bl + 32, &lc, 4);
         W2A_EXPECT(source_SubmitSourceBuffer(src, bl, NULL) == XA2_E_INVALID_CALL);
 
-        lb = 48u; /* lb == play_end */
+        lb = 0u;
+        ll = 8u;
         memcpy(bl + 24, &lb, 4);
+        memcpy(bl + 28, &ll, 4);
+        W2A_EXPECT(source_SubmitSourceBuffer(src, bl, NULL) == XA2_E_INVALID_CALL);
+
+        /* LoopBegin + LoopLength <= PlayBegin must be refused (MSDN rule). */
+        make_buffer(bl, pcm, sizeof(pcm), 0, (void*)(size_t)'z');
+        pb = 20u;
+        pl = 40u;
+        lb = 4u;
+        ll = 16u; /* lb + ll == 20 <= pb (20) */
+        lc = 1u;
+        memcpy(bl + 16, &pb, 4);
+        memcpy(bl + 20, &pl, 4);
+        memcpy(bl + 24, &lb, 4);
+        memcpy(bl + 28, &ll, 4);
+        memcpy(bl + 32, &lc, 4);
+        W2A_EXPECT(source_SubmitSourceBuffer(src, bl, NULL) == XA2_E_INVALID_CALL);
+
+        pb = 8u;
+        pl = 40u; /* play_end = 48 */
+        lb = 48u; /* lb == play_end */
+        ll = 4u;
+        memcpy(bl + 16, &pb, 4);
+        memcpy(bl + 20, &pl, 4);
+        memcpy(bl + 24, &lb, 4);
+        memcpy(bl + 28, &ll, 4);
         W2A_EXPECT(source_SubmitSourceBuffer(src, bl, NULL) == XA2_E_INVALID_CALL);
 
         lb = 40u;
-        ll = 16u; /* lb + ll > play_end (48) */
+        ll = 16u; /* lb + ll = 56 > play_end (48) */
         memcpy(bl + 24, &lb, 4);
         memcpy(bl + 28, &ll, 4);
         W2A_EXPECT(source_SubmitSourceBuffer(src, bl, NULL) == XA2_E_INVALID_CALL);
@@ -313,9 +345,41 @@ int main(void)
         memcpy(bl + 32, &lc, 4);
         W2A_EXPECT(source_SubmitSourceBuffer(src, bl, NULL) == XA2_E_INVALID_CALL);
 
-        /* Valid finite loop: PlayBegin=4, PlayLength=40 (4..44), LoopBegin=12,
-         * LoopLength=16 (12..28), LoopCount=2 -> plays intro(8)+loop(16) +
-         * 2*loop(32) + tail(16) = 72 frames, firing OnLoopEnd twice. */
+        /* MSDN: LoopBegin < PlayBegin is valid as long as LoopBegin + LoopLength > PlayBegin.
+         * PlayBegin=8, PlayLength=40 (8..48), LoopBegin=4, LoopLength=16 (4..20), LoopCount=2:
+         * pass1 [8..20) = 12 frames + 2 repeats of [4..20) = 32 + tail [20..48) = 28 -> 72 frames. */
+        make_buffer(bl, pcm, sizeof(pcm), 0, (void*)(size_t)'p');
+        pb = 8u;
+        pl = 40u;
+        lb = 4u;
+        ll = 16u;
+        lc = 2u;
+        memcpy(bl + 16, &pb, 4);
+        memcpy(bl + 20, &pl, 4);
+        memcpy(bl + 24, &lb, 4);
+        memcpy(bl + 28, &ll, 4);
+        memcpy(bl + 32, &lc, 4);
+        /* ExitLoop while idle must NOT poison the next submitted buffer. */
+        W2A_EXPECT(source_ExitLoop(src, 0) == DX_S_OK);
+        get_state(src, &queued, &played, &ctx);
+        played_before = played;
+        unsigned long long bytes_before = g_audio_bytes;
+        g_log[0] = 0;
+        g_loop_end_count = 0;
+        g_exit_loop_after = 0;
+        W2A_EXPECT(source_SubmitSourceBuffer(src, bl, NULL) == DX_S_OK);
+        W2A_EXPECT(source_Start(src, 0, 0) == DX_S_OK);
+        get_state(src, &queued, &played, &ctx);
+        W2A_EXPECT(queued == 0);
+        W2A_EXPECT(played == played_before + 72u);
+        W2A_EXPECT(g_audio_bytes == bytes_before + 72u * 4u);
+        W2A_EXPECT(g_loop_end_count == 2);
+        W2A_EXPECT(strcmp(g_log, "SpLpLpEp") == 0);
+        W2A_EXPECT(source_Stop(src, 0, 0) == DX_S_OK);
+
+        /* Valid finite loop with LoopBegin > PlayBegin:
+         * PlayBegin=4, PlayLength=40 (4..44), LoopBegin=12, LoopLength=16 (12..28), LoopCount=2:
+         * intro(8)+loop(16) + 2*loop(32) + tail(16) = 72 frames, OnLoopEnd x2. */
         make_buffer(bl, pcm, sizeof(pcm), 0, (void*)(size_t)'l');
         pb = 4u;
         pl = 40u;
@@ -329,7 +393,7 @@ int main(void)
         memcpy(bl + 32, &lc, 4);
         get_state(src, &queued, &played, &ctx);
         played_before = played;
-        const unsigned long long bytes_before = g_audio_bytes;
+        bytes_before = g_audio_bytes;
         g_log[0] = 0;
         g_loop_end_count = 0;
         g_exit_loop_after = 0;
@@ -343,8 +407,9 @@ int main(void)
         W2A_EXPECT(strcmp(g_log, "SlLlLlEl") == 0);
         W2A_EXPECT(source_Stop(src, 0, 0) == DX_S_OK);
 
-        /* Infinite loop (LoopCount = 255) exited cleanly from OnLoopEnd on the
-         * 3rd callback via ExitLoop -> 2 loop repeats + post-loop tail + StreamEnd. */
+        /* Infinite loop (LoopCount = 255) on a voice WITH a callback that does
+         * NOT call ExitLoop must NOT hang: synchronous drain bounds each pass to
+         * one loop iteration and leaves the buffer queued until ExitLoop ends it. */
         make_buffer(bl, pcm, sizeof(pcm), 0x40, (void*)(size_t)'i');
         pb = 0u;
         pl = 64u;
@@ -360,13 +425,31 @@ int main(void)
         played_before = played;
         g_log[0] = 0;
         g_loop_end_count = 0;
+        g_exit_loop_after = 0; /* callback does NOT call ExitLoop! */
+        g_exit_loop_voice = NULL;
+        W2A_EXPECT(source_SubmitSourceBuffer(src, bl, NULL) == DX_S_OK);
+        /* Pass 1: plays [0..48), fires OnBufferStart + OnLoopEnd, returns without hanging! */
+        W2A_EXPECT(source_Start(src, 0, 0) == DX_S_OK);
+        get_state(src, &queued, &played, &ctx);
+        W2A_EXPECT(queued == 1 && ctx == (void*)(size_t)'i');
+        W2A_EXPECT(played == played_before + 48u);
+        W2A_EXPECT(g_loop_end_count == 1);
+        W2A_EXPECT(strcmp(g_log, "SiLi") == 0);
+
+        /* Pass 2: another Start advances one more loop pass [16..48) without re-firing OnBufferStart. */
+        W2A_EXPECT(source_Start(src, 0, 0) == DX_S_OK);
+        get_state(src, &queued, &played, &ctx);
+        W2A_EXPECT(queued == 1);
+        W2A_EXPECT(played == played_before + 80u);
+        W2A_EXPECT(g_loop_end_count == 2);
+        W2A_EXPECT(strcmp(g_log, "SiLiLi") == 0);
+
+        /* Pass 3: OnLoopEnd calls ExitLoop -> plays [16..48), exits into tail [48..64), pops & fires StreamEnd. */
         g_exit_loop_after = 3;
         g_exit_loop_voice = src;
-        W2A_EXPECT(source_SubmitSourceBuffer(src, bl, NULL) == DX_S_OK);
         W2A_EXPECT(source_Start(src, 0, 0) == DX_S_OK);
         get_state(src, &queued, &played, &ctx);
         W2A_EXPECT(queued == 0);
-        /* 0..48 (48) + 2 repeats of 16..48 (64) + tail 48..64 (16) = 128 frames */
         W2A_EXPECT(played == played_before + 128u);
         W2A_EXPECT(g_loop_end_count == 3);
         W2A_EXPECT(strcmp(g_log, "SiLiLiLiEiX-") == 0);

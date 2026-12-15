@@ -262,48 +262,165 @@ bool ParsesWithRsaKey(const Bytes& der)
 // negative or non-minimal INTEGER was accepted as if it were canonical.
 void TestRsaSpkiIntegerGate()
 {
-    // 32-byte odd modulus with its top bit set, so DER needs the 0x00 pad.
-    Bytes mod_natural(32, 0x5A);
-    mod_natural[0] = 0xC1;
-    mod_natural[31] = 0x01;
-    Bytes mod_der{0x00};
-    mod_der.insert(mod_der.end(), mod_natural.begin(), mod_natural.end());
+    // 64-byte odd modulus (> 32-byte exponent cap) with its top bit set, so
+    // DER needs the 0x00 pad. Used to prove that a 33-byte exponent whose
+    // leading 32 bytes form a valid odd e < n is REFUSED, never clamped.
+    Bytes mod64_natural(64, 0x5A);
+    mod64_natural[0] = 0xC1;
+    mod64_natural[63] = 0x01;
+    Bytes mod64_der{0x00};
+    mod64_der.insert(mod64_der.end(), mod64_natural.begin(), mod64_natural.end());
+
+    // 32-byte odd modulus (top bit set -> DER 0x00 pad) for equal-length
+    // e == n and e > n boundary tests.
+    Bytes mod32_natural(32, 0x5A);
+    mod32_natural[0] = 0x81;
+    mod32_natural[31] = 0x01;
+    Bytes mod32_der{0x00};
+    mod32_der.insert(mod32_der.end(), mod32_natural.begin(), mod32_natural.end());
 
     const Bytes e65537{0x01, 0x00, 0x01};
-    Bytes e16(16, 0x00); // 16 bytes, odd, < n
-    e16[0] = 0x01;
-    e16[15] = 0x01;
-    Bytes e17(17, 0x00); // W4-6: >16-byte odd exponent < n now accepted without clamp
-    e17[0] = 0x01;
-    e17[15] = 0x02;
-    e17[16] = 0x03;
-    Bytes e_ge_n = mod_der;                      // e == n violates RFC 8017 e < n
-    Bytes e_over_cap(kBigIntBits / 8 + 1, 0x01); // exceeds kBigIntBits / 8 (must be rejected, not clamped)
-    e_over_cap[0] = 0x01;
+    Bytes e32(32, 0x00); // 32 bytes (CA/B ceiling 2^256-1), odd, < n
+    e32[0] = 0x01;
+    e32[30] = 0x02;
+    e32[31] = 0x03;
+    // 33 bytes (1 byte over cap) whose leading 32 bytes are a valid odd e < n
+    // (0x01..0x03): if the parser clamped instead of rejecting, this would pass!
+    Bytes e33(33, 0x00);
+    e33[0] = 0x01;
+    e33[31] = 0x03; // leading 32 bytes form valid odd e < mod64
+    e33[32] = 0x05;
 
-    EXPECT_TRUE(ParsesWithRsaKey(BuildRsaCert(mod_der, e65537)));
-    EXPECT_TRUE(ParsesWithRsaKey(BuildRsaCert(mod_der, e16)));
-    EXPECT_TRUE(ParsesWithRsaKey(BuildRsaCert(mod_der, e17)));                       // 17-byte odd e < n
-    EXPECT_FALSE(ParsesWithRsaKey(BuildRsaCert(mod_der, e_ge_n)));                   // e >= n refused
-    EXPECT_FALSE(ParsesWithRsaKey(BuildRsaCert(mod_der, e_over_cap)));               // > kBigIntBits/8 refused
-    EXPECT_FALSE(ParsesWithRsaKey(BuildRsaCert(mod_der, {0x81, 0x00, 0x01})));       // negative exponent
-    EXPECT_FALSE(ParsesWithRsaKey(BuildRsaCert(mod_der, {0x00, 0x01, 0x00, 0x01}))); // non-minimal exponent
-    EXPECT_FALSE(ParsesWithRsaKey(BuildRsaCert(mod_natural, e65537)));               // negative modulus
+    Bytes e_eq_n = mod32_der; // e == n (equal 32-byte length)
+    Bytes e_gt_n_natural = mod32_natural;
+    e_gt_n_natural[0] = 0xC1; // > 0x81, equal 32-byte length, odd
+    Bytes e_gt_n{0x00};
+    e_gt_n.insert(e_gt_n.end(), e_gt_n_natural.begin(), e_gt_n_natural.end());
+
+    EXPECT_TRUE(ParsesWithRsaKey(BuildRsaCert(mod64_der, e65537)));
+    EXPECT_TRUE(ParsesWithRsaKey(BuildRsaCert(mod64_der, e32)));                       // 32-byte CA/B ceiling
+    EXPECT_FALSE(ParsesWithRsaKey(BuildRsaCert(mod64_der, e33)));                      // 33 bytes refused (not clamped)
+    EXPECT_FALSE(ParsesWithRsaKey(BuildRsaCert(mod32_der, e_eq_n)));                   // e == n refused
+    EXPECT_FALSE(ParsesWithRsaKey(BuildRsaCert(mod32_der, e_gt_n)));                   // e > n equal length refused
+    EXPECT_FALSE(ParsesWithRsaKey(BuildRsaCert(mod64_der, {0x81, 0x00, 0x01})));       // negative exponent
+    EXPECT_FALSE(ParsesWithRsaKey(BuildRsaCert(mod64_der, {0x00, 0x01, 0x00, 0x01}))); // non-minimal exponent
+    EXPECT_FALSE(ParsesWithRsaKey(BuildRsaCert(mod64_natural, e65537)));               // negative modulus
     Bytes mod_padded{0x00, 0x00};
-    mod_padded.insert(mod_padded.end(), mod_natural.begin(), mod_natural.end());
+    mod_padded.insert(mod_padded.end(), mod64_natural.begin(), mod64_natural.end());
     EXPECT_FALSE(ParsesWithRsaKey(BuildRsaCert(mod_padded, e65537))); // non-minimal modulus
 
-    // The accepted 17-byte exponent is the exact value, not a 16-byte clamp.
+    // The accepted 32-byte exponent is the exact value, not a clamp.
     x509::Certificate c{};
-    const Bytes der = BuildRsaCert(mod_der, e17);
+    const Bytes der = BuildRsaCert(mod64_der, e32);
     EXPECT_EQ(x509::Parse(der.data(), static_cast<u32>(der.size()), &c), x509::Status::Ok);
-    u8 e_out[17] = {};
-    EXPECT_EQ(BigIntToBytesBE(c.subject_rsa.e, e_out, sizeof(e_out)), 17u);
-    EXPECT_TRUE(std::memcmp(e_out, e17.data(), 17) == 0);
+    u8 e_out[32] = {};
+    EXPECT_EQ(BigIntToBytesBE(c.subject_rsa.e, e_out, sizeof(e_out)), 32u);
+    EXPECT_TRUE(std::memcmp(e_out, e32.data(), 32) == 0);
 
     g_crypto_serial.clear();
     x509::X509SelfTest();
     EXPECT_TRUE(g_crypto_serial.find("[x509] PASS") != std::string::npos);
+}
+
+// W4-6b: build a v3 CA or leaf certificate with matching Subject/Issuer DN,
+// RSA-4096 key with caller-chosen exponent, and a garbage 512-byte signature,
+// to test the per-handshake signature-work budget deterministically.
+Bytes BuildV3BudgetCert(const Bytes& mod_der, const Bytes& exp_der, const char* subject_cn, const char* issuer_cn,
+                        bool is_ca, const char* san_dns)
+{
+    auto make_dn = [](const char* cn) -> Bytes
+    {
+        const u8 kOidCn[] = {0x55, 0x04, 0x03};
+        Bytes cn_bytes(reinterpret_cast<const u8*>(cn), reinterpret_cast<const u8*>(cn) + std::strlen(cn));
+        Bytes atv = Tlv(asn1::kTagSequence, Cat({Oid(kOidCn, sizeof(kOidCn)), Tlv(0x0C /* UTF8String */, cn_bytes)}));
+        return Tlv(asn1::kTagSequence, Tlv(asn1::kTagSet, atv));
+    };
+
+    const Bytes sig_algo =
+        Tlv(asn1::kTagSequence,
+            Cat({Oid(x509::kOidSha256WithRsa, sizeof(x509::kOidSha256WithRsa)), Tlv(asn1::kTagNull, {})}));
+    const Bytes rsa_key =
+        Tlv(asn1::kTagSequence, Cat({Tlv(asn1::kTagInteger, mod_der), Tlv(asn1::kTagInteger, exp_der)}));
+    const Bytes spki =
+        Tlv(asn1::kTagSequence,
+            Cat({Tlv(asn1::kTagSequence,
+                     Cat({Oid(x509::kOidRsaEncryption, sizeof(x509::kOidRsaEncryption)), Tlv(asn1::kTagNull, {})})),
+                 Tlv(asn1::kTagBitString, Cat({Bytes{0x00}, rsa_key}))}));
+    const Bytes nb{'2', '6', '0', '1', '0', '1', '0', '0', '0', '0', '0', '0', 'Z'};
+    const Bytes na{'3', '5', '0', '1', '0', '1', '0', '0', '0', '0', '0', '0', 'Z'};
+
+    Bytes exts_inner;
+    if (is_ca)
+    {
+        // BasicConstraints (2.5.29.19) critical, CA:TRUE
+        const u8 kOidBc[] = {0x55, 0x1D, 0x13};
+        const Bytes bc_val = Tlv(asn1::kTagSequence, Tlv(0x01 /* BOOLEAN */, {0xFF}));
+        exts_inner = Cat({exts_inner, Tlv(asn1::kTagSequence, Cat({Oid(kOidBc, sizeof(kOidBc)), Tlv(0x01, {0xFF}),
+                                                                   Tlv(asn1::kTagOctetString, bc_val)}))});
+        // KeyUsage (2.5.29.15) critical, keyCertSign (bit 5 -> 0x04 with 2 unused bits)
+        const u8 kOidKu[] = {0x55, 0x1D, 0x0F};
+        const Bytes ku_val = Tlv(asn1::kTagBitString, {0x02, 0x04});
+        exts_inner = Cat({exts_inner, Tlv(asn1::kTagSequence, Cat({Oid(kOidKu, sizeof(kOidKu)), Tlv(0x01, {0xFF}),
+                                                                   Tlv(asn1::kTagOctetString, ku_val)}))});
+    }
+    if (san_dns != nullptr)
+    {
+        // SAN (2.5.29.17) dNSName [2]
+        const u8 kOidSan[] = {0x55, 0x1D, 0x11};
+        Bytes dns_bytes(reinterpret_cast<const u8*>(san_dns),
+                        reinterpret_cast<const u8*>(san_dns) + std::strlen(san_dns));
+        const Bytes san_val = Tlv(asn1::kTagSequence, Tlv(0x82, dns_bytes));
+        exts_inner = Cat({exts_inner, Tlv(asn1::kTagSequence,
+                                          Cat({Oid(kOidSan, sizeof(kOidSan)), Tlv(asn1::kTagOctetString, san_val)}))});
+    }
+    const Bytes exts = Tlv(0xA3 /* [3] EXPLICIT */, Tlv(asn1::kTagSequence, exts_inner));
+    const Bytes ver = Tlv(0xA0 /* [0] EXPLICIT */, Tlv(asn1::kTagInteger, {0x02 /* v3 */}));
+    const Bytes tbs = Tlv(asn1::kTagSequence,
+                          Cat({ver, Tlv(asn1::kTagInteger, {0x42}), sig_algo, make_dn(issuer_cn),
+                               Tlv(asn1::kTagSequence, Cat({Tlv(asn1::kTagUtcTime, nb), Tlv(asn1::kTagUtcTime, na)})),
+                               make_dn(subject_cn), spki, exts}));
+    Bytes sig_body(513, 0x33);
+    sig_body[0] = 0x00; // unused bits
+    sig_body[1] = 0x01; // < modulus
+    const Bytes sig = Tlv(asn1::kTagBitString, sig_body);
+    return Tlv(asn1::kTagSequence, Cat({tbs, sig_algo, sig}));
+}
+
+void TestHandshakeVerifyBudget()
+{
+    // 512-byte (RSA-4096) odd modulus + 32-byte (256-bit) dense odd exponent:
+    // each verify costs 256 * 128 = 32768 work units, so kMaxHandshakeRsaWork
+    // (65536) allows at most 2 verifies on a forged 8-cert chain instead of 8.
+    Bytes mod4096(512, 0xAB);
+    mod4096[0] = 0xC1;
+    mod4096[511] = 0x01;
+    Bytes mod4096_der{0x00};
+    mod4096_der.insert(mod4096_der.end(), mod4096.begin(), mod4096.end());
+
+    Bytes dense_e32(32, 0xFF);
+    dense_e32[0] = 0x7F; // positive without extra 0x00 pad, 255-bit dense odd
+
+    const Bytes leaf = BuildV3BudgetCert(mod4096_der, dense_e32, "budget.test", "Forged CA", false, "budget.test");
+    const Bytes forged_ca = BuildV3BudgetCert(mod4096_der, dense_e32, "Forged CA", "Forged CA", true, nullptr);
+    const Bytes anchor = BuildV3BudgetCert(mod4096_der, {0x01, 0x00, 0x01}, "Other Root", "Other Root", true, nullptr);
+
+    const u8* chain_ders[8];
+    u32 chain_lens[8];
+    for (u32 i = 0; i < 8; ++i)
+    {
+        chain_ders[i] = forged_ca.data();
+        chain_lens[i] = static_cast<u32>(forged_ca.size());
+    }
+
+    constexpr u64 kNowBudget = 1893456000ull; // 2030-01-01T00:00:00Z
+    EXPECT_FALSE(net::x509::VerifyWithAnchor(leaf.data(), static_cast<u32>(leaf.size()), chain_ders, chain_lens, 8u,
+                                             "budget.test", kNowBudget, anchor.data(),
+                                             static_cast<u32>(anchor.size())));
+    const u32 checks = net::x509::LastVerifySigChecks();
+    // Must actually enter IssuerSignsBudgeted (>= 1) and stop at the RSA work
+    // budget (<= 2), well below the 8 forged certs supplied.
+    EXPECT_TRUE(checks >= 1u);
+    EXPECT_TRUE(checks <= 2u);
 }
 
 } // namespace
@@ -366,6 +483,7 @@ int main()
     TestAesConstantTimeSbox();
     TestGcmAadCap();
     TestRsaSpkiIntegerGate();
+    TestHandshakeVerifyBudget();
     TestIpLiteralHostMatching();
     return finish_main("crypto_hardening_w3s_d8");
 }

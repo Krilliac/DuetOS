@@ -1135,8 +1135,9 @@ __declspec(dllexport) NORETURN void msvcp_xruntime_error(const char* message)
     throw_class(CLS_RUNTIME_ERROR, message, 1, 0);
 }
 
-/* MSVC STL regex_constants::error_type (0..12) diagnostic messages matching
- * microsoft/STL's _Xregex_error table. */
+/* MSVC STL regex_constants::error_type (0..14) diagnostic messages matching
+ * microsoft/STL v143 (VS 2022 17.12+, post-microsoft/STL#5025) _Xregex_error
+ * table, including legacy _Error_parse (13) and _Error_syntax (14). */
 static const char* const k_regex_error_msgs[] = {
     "regex_error(error_collate): The expression contained an invalid collating element name.",
     "regex_error(error_ctype): The expression contained an invalid character class name.",
@@ -1145,7 +1146,7 @@ static const char* const k_regex_error_msgs[] = {
     "regex_error(error_brack): The expression contained mismatched [ and ].",
     "regex_error(error_paren): The expression contained mismatched ( and ).",
     "regex_error(error_brace): The expression contained mismatched { and }.",
-    "regex_error(error_badbrace): The expression contained an invalid range in a { expression }.",
+    "regex_error(error_badbrace): The expression contained an invalid range in a {} expression.",
     "regex_error(error_range): The expression contained an invalid character range, such as [b-a] in most encodings.",
     "regex_error(error_space): There was insufficient memory to convert the expression into a finite state machine.",
     "regex_error(error_badrepeat): One of *?+{ was not preceded by a valid regular expression.",
@@ -1153,6 +1154,8 @@ static const char* const k_regex_error_msgs[] = {
     "pre-set level.",
     "regex_error(error_stack): There was insufficient memory to determine whether the regular expression could match "
     "the specified character sequence.",
+    "regex_error(error_parse)",
+    "regex_error(error_syntax)",
 };
 
 static const char* msvcp_regex_error_msg(int error_type)
@@ -1352,8 +1355,13 @@ static void eptr_release(EptrBlock* b)
  * OOM fallback). refs == -1 marks it immortal so retain/release never free it. */
 typedef struct
 {
-    _Alignas(16) u8 raw[EPTR_OBJECT_OFFSET + sizeof(ExcObj)];
+    EptrBlock hdr;
+    u8 pad[EPTR_OBJECT_OFFSET - sizeof(EptrBlock)];
+    ExcObj obj;
 } StaticBadAllocEptr;
+
+_Static_assert(__builtin_offsetof(StaticBadAllocEptr, obj) == EPTR_OBJECT_OFFSET,
+               "StaticBadAllocEptr::obj must sit at EPTR_OBJECT_OFFSET");
 
 static StaticBadAllocEptr g_bad_alloc_eptr_storage;
 static volatile i32 g_bad_alloc_eptr_state; /* 0 = uninit, 1 = building, 2 = ready */
@@ -1362,18 +1370,18 @@ static EptrBlock* eptr_bad_alloc_singleton(void)
 {
     if (__atomic_load_n(&g_bad_alloc_eptr_state, __ATOMIC_ACQUIRE) == 2)
     {
-        return (EptrBlock*)g_bad_alloc_eptr_storage.raw;
+        return &g_bad_alloc_eptr_storage.hdr;
     }
     eh_ensure();
     i32 expected = 0;
     if (__atomic_compare_exchange_n(&g_bad_alloc_eptr_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
     {
-        EptrBlock* b = (EptrBlock*)g_bad_alloc_eptr_storage.raw;
-        for (u32 i = 0; i < sizeof(g_bad_alloc_eptr_storage.raw); ++i)
+        EptrBlock* b = &g_bad_alloc_eptr_storage.hdr;
+        ExcObj* obj = &g_bad_alloc_eptr_storage.obj;
+        for (u32 i = 0; i < sizeof(g_bad_alloc_eptr_storage); ++i)
         {
-            g_bad_alloc_eptr_storage.raw[i] = 0;
+            ((u8*)&g_bad_alloc_eptr_storage)[i] = 0;
         }
-        ExcObj* obj = (ExcObj*)eptr_block_object(b);
         obj->vptr = &g_vt[CLS_BAD_ALLOC][1];
         obj->what = "bad allocation";
         obj->do_free = 0;
@@ -1398,7 +1406,7 @@ static EptrBlock* eptr_bad_alloc_singleton(void)
     {
         msvcp_yield();
     }
-    return (EptrBlock*)g_bad_alloc_eptr_storage.raw;
+    return &g_bad_alloc_eptr_storage.hdr;
 }
 
 /* Capture a record (and, for a C++ throw, a copy of its object) into a

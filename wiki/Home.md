@@ -93,9 +93,9 @@ DuetOS is licensed under the terms in [`LICENSE`](../LICENSE).
 | DLL exports (approx) | 5633 |
 | Test files | 699 |
 | STUB markers | 100 |
-| GAP markers | 321 |
+| GAP markers | 322 |
 | Wiki pages | 141 |
-| *Last synced* | *2026-12-15 07:56* |
+| *Last synced* | *2026-12-15 08:07* |
 <!-- /AUTO:stats -->
 
 _Run `docs/sync-wiki.sh sync` to refresh this block from the live tree._

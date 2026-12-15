@@ -282,9 +282,12 @@ Sourced from live `// GAP:` markers — re-derive with
   software (`kernel/crypto/aes.cpp`); the kernel builds with `-mno-sse` and
   has no kernel-mode SIMD save/restore section yet, so AES-NI waits for that
   facility.
-- **RSA public exponent capped at 16 bytes** (`kernel/crypto/x509.cpp`) —
-  a larger (still valid, RFC 8017) exponent fails closed instead of
-  connecting; real CAs issue `e = 65537`.
+- **RSA public exponent capped at 32 bytes + per-handshake signature-work budget**
+  (`kernel/crypto/x509.cpp`, `kernel/net/x509_verify.cpp`) — exponents past the
+  CA/B Baseline Requirements ceiling ($2^{256}-1$, 32 bytes) or $\ge n$ fail closed;
+  `Verify*` enforces a per-handshake budget (`kMaxHandshakeSigVerifies = 12`,
+  `kMaxHandshakeRsaWork = 65536` cumulative `exp_bits * mod_limbs`) so hostile
+  forged chains cannot exhaust CPU before padding checks run.
 - **At most 32 extensions per certificate** — the duplicate-detection
   table is bounded, and a 33rd extension is refused rather than parsed
   with an incomplete duplicate check.

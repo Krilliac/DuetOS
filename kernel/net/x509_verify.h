@@ -159,6 +159,20 @@ inline constexpr u32 kMaxChainCerts = 8;
 /// intermediate CAs + root anchor).
 inline constexpr u32 kMaxChainDepth = 4;
 
+/// Per-handshake asymmetric signature-verification work budget. Comfortably
+/// covers a legitimate 4-deep chain (including RSA-4096 with fallback root
+/// tries) while stopping forged 8-cert DFS bombs and dense multi-byte RSA
+/// exponent CPU-exhaustion chains fail-closed.
+inline constexpr u32 kMaxHandshakeSigVerifies = 12;
+/// Cumulative RSA modular-exponentiation work cap (exponent_bits * mod_limbs)
+/// per Verify* call: e=65537 on RSA-4096 costs 17*128 = 2176 units (a 4-deep
+/// RSA-4096 chain uses 8704); a dense 256-bit RSA-4096 exponent costs 32768.
+inline constexpr u32 kMaxHandshakeRsaWork = 65536;
+
+/// Diagnostic: number of asymmetric signature checks executed by the most
+/// recent Verify / VerifyWithPurpose / VerifyWithAnchor* call.
+u32 LastVerifySigChecks();
+
 /// Verify a presented certificate against the embedded trust store.
 ///
 ///   leaf_der / leaf_len   The server's leaf certificate, DER.

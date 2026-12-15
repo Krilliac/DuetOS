@@ -193,11 +193,12 @@ within 10% of programmed HPET cadence).
   index+data transaction, and across `RtcWrite`'s whole SET-bit sequence
   so two writers never restore each other's frozen Status-B (deep-pass
   B14, `test_rtc_cmos_lock_w3u_a5`). Never taken from NMI context.
-- `SYS_ST_TO_FT` (`DoStToFt`) converts SYSTEMTIME through the Julian day
-  number (`util::JulianDayFromYmd`): every date in 1601-9999 is exact and
-  a day past its month's length (Feb 29 only in leap years) is rejected
-  (deep-pass B29 / B35, `test_time_systemtime_w3u_a5`). Years 10000-30827
-  are rejected by both directions (GAP).
+- `SYS_ST_TO_FT` (`DoStToFt`) and `SYS_FT_TO_ST` (`DoFtToSt`) convert
+  `SYSTEMTIME` through the Julian day number (`util::JulianDayFromYmd` /
+  `util::YmdFromJulianDay`): every date in MSDN's documented 1601-30827 range
+  is exact and a day past its month's length (Feb 29 only in leap years) or
+  past 30827-12-31 is rejected (deep-pass B29 / B35, `test_time_systemtime_w3u_a5`,
+  `test_w4_6_software_gaps`).
 
 ## Known Limits / GAPs
 

@@ -504,15 +504,32 @@ static void test_category_rtti(void)
     expect_cat_rtti(msvcp_system_category(), ".?AV_System_error_category@std@@");
 }
 
-/* W4-6 GAP #4: msvcp_xregex_error emits per-error_type diagnostic messages. */
+/* W4-6 / W4-6b: msvcp_xregex_error emits exact MSVC STL v143 per-error_type
+ * diagnostic messages for all 15 codes (0..14), plus "regex_error" fallback. */
 static void test_regex_error_messages(void)
 {
-    static const char* const k_tags[13] = {
-        "error_collate",   "error_ctype",      "error_escape",   "error_backref", "error_brack",
-        "error_paren",     "error_brace",      "error_badbrace", "error_range",   "error_space",
-        "error_badrepeat", "error_complexity", "error_stack",
+    static const char* const k_want[15] = {
+        "regex_error(error_collate): The expression contained an invalid collating element name.",
+        "regex_error(error_ctype): The expression contained an invalid character class name.",
+        "regex_error(error_escape): The expression contained an invalid escaped character, or a trailing escape.",
+        "regex_error(error_backref): The expression contained an invalid back reference.",
+        "regex_error(error_brack): The expression contained mismatched [ and ].",
+        "regex_error(error_paren): The expression contained mismatched ( and ).",
+        "regex_error(error_brace): The expression contained mismatched { and }.",
+        "regex_error(error_badbrace): The expression contained an invalid range in a {} expression.",
+        "regex_error(error_range): The expression contained an invalid character range, such as [b-a] in most "
+        "encodings.",
+        "regex_error(error_space): There was insufficient memory to convert the expression into a finite state "
+        "machine.",
+        "regex_error(error_badrepeat): One of *?+{ was not preceded by a valid regular expression.",
+        "regex_error(error_complexity): The complexity of an attempted match against a regular expression exceeded a "
+        "pre-set level.",
+        "regex_error(error_stack): There was insufficient memory to determine whether the regular expression could "
+        "match the specified character sequence.",
+        "regex_error(error_parse)",
+        "regex_error(error_syntax)",
     };
-    for (int code = 0; code < 13; ++code)
+    for (int code = 0; code < 15; ++code)
     {
         g_caught_kind = 0;
         if (setjmp(g_jmp) == 0)
@@ -525,14 +542,13 @@ static void test_regex_error_messages(void)
         W2A_EXPECT(g_thrown_obj.what != (const char*)0);
         if (g_thrown_obj.what)
         {
-            W2A_EXPECT(strcmp(g_thrown_obj.what, "regex_error") != 0);
-            W2A_EXPECT(strstr(g_thrown_obj.what, k_tags[code]) != (char*)0);
+            W2A_EXPECT(strcmp(g_thrown_obj.what, k_want[code]) == 0);
         }
         exc_dtor(&g_thrown_obj);
     }
 
     /* Out-of-range error_type falls back cleanly to "regex_error". */
-    const int bad_codes[2] = {-1, 99};
+    const int bad_codes[2] = {-1, 15};
     for (int i = 0; i < 2; ++i)
     {
         g_caught_kind = 0;

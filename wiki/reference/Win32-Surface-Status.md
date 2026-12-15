@@ -1594,8 +1594,9 @@ out-of-line runtime those headers import.
   Assign / Compare / Swap / ToBool / CurrentException / CopyException /
   Rethrow over a reference-counted control block that owns a copy of the
   in-flight record and thrown object; a pointer can be rethrown repeatedly.
-  GAP: a foreign (SEH) exception_ptr and an object over 1 KiB terminate on
-  rethrow; heap exhaustion while capturing yields a null exception_ptr.
+  Heap exhaustion while capturing returns an immortal pre-built
+  `std::bad_alloc` `exception_ptr`. GAP: a foreign (SEH) exception_ptr and an
+  object over 1 KiB terminate on rethrow.
 - **REAL: `std::_Lockit`.** One recursive mutex per lock kind (`_LOCK_LOCALE`
   ... spare slots) over `_Mtx_*`; both constructors, the destructor and the
   static `_Lockit_ctor/_dtor(int)` pair.
@@ -1661,10 +1662,10 @@ out-of-line runtime those headers import.
   `test_msvcp140_system_error_w4` and `msvcp_pe`. Remaining GAPs:
   `kernel32!FormatMessageA` currently ships canned US-English text only for
   Win32 codes 0, 2, 3, and 5 (plus a generic fallback) rather than the full
-  Windows message table; `regex_error::what()` returns the bare class name, not
-  MSVC's per-error text; a by-value catch of a heap-message exception leaks the
+  Windows message table; a by-value catch of a heap-message exception leaks the
   message copy until `vcruntime140`'s `__std_exception_destroy` frees it (it is
-  a no-op today); `uncaught_exception(s)` return 0.
+  a no-op today); `uncaught_exception(s)` return 0. (`_Xregex_error` now emits
+  MSVC v143 per-`error_type` diagnostic messages for codes 0..14.)
 
 Importing `vcruntime140.dll` (`_CxxThrowException`, `__current_exception`),
 `ntdll.dll` (`RtlLookupFunctionEntry`), and `kernel32.dll` (`FormatMessageA`,
@@ -3279,8 +3280,12 @@ takes the same lock in its voice or engine callback deadlocks here
 (on Windows the callbacks come from the XAudio2 engine thread, so
 that pattern only blocks briefly). A Submit / Start / Stop from
 inside a callback is folded into the running pass, never re-entered.
-GAP: buffer loops (LoopCount) play once. Host test:
-`test_w3eg4_xaudio2`.
+`LoopBegin` / `LoopLength` / `LoopCount` (including `LoopBegin < PlayBegin`
+when `LoopBegin + LoopLength > PlayBegin`), `OnLoopEnd`, and `ExitLoop` are
+implemented. GAP: because there is no engine thread, an `XAUDIO2_LOOP_INFINITE`
+buffer plays at most one pass per `Start` / `SubmitSourceBuffer` drain and
+stays queued until `ExitLoop`, `Stop`, or `FlushSourceBuffers` ends it so an
+infinite loop never hangs the app thread. Host test: `test_w3eg4_xaudio2`.
 
 ### dsound.dll  (~370 LOC) — `DirectSoundCreate{,8}`, `DirectSoundEnumerateA/W`, `GetDeviceID`
 
