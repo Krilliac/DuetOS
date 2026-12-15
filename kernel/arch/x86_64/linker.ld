@@ -191,14 +191,11 @@ SECTIONS
      * gen-kernel-blob.sh emits the embedded stage-1 ELF into the
      * .kernel_elf_blob input section.
      *
-     * Measured kernel image sizes already cover the entire 0..16 MiB
-     * legacy-ISA DMA window (and exceed 32 MiB):
-     *   - x86_64-debug:   _kernel_end_phys = 0x06E65000 (~110 MiB, .bss ~52.7 MB)
-     *   - x86_64-release: _kernel_end_phys = 0x04059000 (~64 MiB,  .bss ~44 MB)
-     * Because _kernel_end_phys is well past 16 MiB, `mm/zone`'s Zone::Dma
-     * (<16 MiB) has 0 free frames on standard builds (no driver depends on
-     * Zone::Dma; PCIe/VirtIO/GPU/storage/audio drivers use Zone::Dma32 or
-     * Zone::Normal).
+     * The linked kernel image extends past 16 MiB on every supported preset,
+     * covering the entire 0..16 MiB legacy-ISA DMA window (see
+     * wiki/kernel/Memory-Management.md for dated measurements). Because
+     * _kernel_end_phys is past 16 MiB, `mm/zone`'s Zone::Dma (<16 MiB) has
+     * 0 free frames on standard builds (no driver requests Zone::Dma).
      *
      * What the 32 MiB floor actually protects today:
      *   1. It is a FLOOR, not a hard AT(32M) pin. On current builds

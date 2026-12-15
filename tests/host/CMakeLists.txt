@@ -7418,7 +7418,15 @@ target_sources(test_w4_6_software_gaps PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel
 host_kernel_function(w4_6_software_gaps syscall/time_syscall.cpp "u64 RtcToFileTime" w4_6_rtc_to_filetime)
 host_kernel_function(w4_6_software_gaps syscall/time_syscall.cpp "void DoStToFt" w4_6_do_st_to_ft)
 host_kernel_function(w4_6_software_gaps syscall/time_syscall.cpp "void DoFtToSt" w4_6_do_ft_to_st)
-# w4-8: mm/zone explicit Zone::Dma boot state (DEBUG free-frame log, explicit SKIP on empty Dma without WARN, mandatory Dma32/Normal/populated-Dma ceiling enforcement).
+# w4-8 / w4-8b: real extracted FreeFramesInRange (frame_allocator.cpp),
+# ZoneSelfTest (zone.cpp), and DmaSelfTest (dma.cpp).
 add_host_test(mm_zone_w4)
 target_compile_definitions(test_mm_zone_w4 PRIVATE DUETOS_HOST_TEST=1)
-target_sources(test_mm_zone_w4 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/mm/zone.cpp")
+host_kernel_function(mm_zone_w4 mm/frame_allocator.cpp "u64 FreeFramesInRange" w4_8_free_frames_in_range)
+target_sources(
+    test_mm_zone_w4
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/mm/zone.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/mm/dma.cpp"
+)
+target_link_libraries(test_mm_zone_w4 PRIVATE Threads::Threads)

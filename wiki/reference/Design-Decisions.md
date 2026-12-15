@@ -16963,3 +16963,10 @@ Rejected:
 Rejected:
 - Listing each kill reason as its own forbidden substring. A `KillReason` added later would pass the smoke until someone edited the list; treating everything except `ExplicitExit` as a kill needs no edit.
 - Renaming the clean-exit log line so the old substring stops matching. The line is accurate (a clean exit really is finalized as a cooperative cancellation), and a guard that depends on the wording of an unrelated line breaks again the next time that line moves.
+
+### Zone::Dma accepted as empty; no kernel relocation below 16 MiB (2026-12-15, W4-8/W4-8b)
+The x86_64 kernel image extends past 16 MiB on every supported preset (dated measurements in `wiki/kernel/Memory-Management.md`), covering the entire `0..16 MiB` legacy-ISA DMA window so `Zone::Dma` has 0 free frames on normal boots. No driver requests `Zone::Dma` (drivers either request `Zone::Dma32` / `Zone::Normal` or call `AllocateFrame` / `AllocateContiguousFrames` directly). `ZoneSelfTest` logs `FreeFramesInRange(kZoneDmaCeiling)` once at `DEBUG`, and both `ZoneSelfTest` and `DmaSelfTest` gate on `FreeFramesInRange(kZoneDmaCeiling) == 0` before attempting any `Zone::Dma` allocation: an empty `Zone::Dma` emits an explicit `self-test SKIP` citing kernel image coverage with zero `WARN`s, while `Zone::Dma32` (`< 4 GiB`) and `Zone::Normal` allocation and ceiling checks remain mandatory (and `Zone::Dma` is still checked if a smaller build leaves free frames below 16 MiB).
+
+Rejected:
+- Relocating the kernel load address above 16 MiB or shrinking `.bss` below 16 MiB just to populate `Zone::Dma`. No hardware or virtual device in DuetOS needs legacy 24-bit ISA DMA, and relocating the Multiboot2/UEFI kernel base or splitting static `.bss` pools adds boot and maintenance risk for zero live callers.
+- Silently `WARN`-skipping `Zone::Dma` after a failed allocation. That logged spurious `WARN`s on every normal boot and masked real `Zone::Dma` failures when frames below 16 MiB existed.

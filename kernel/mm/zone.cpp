@@ -134,11 +134,10 @@ void ZoneSelfTest()
         const Zone z = static_cast<Zone>(i);
         if (z == Zone::Dma && dma_free == 0)
         {
-            // Standard x86_64 kernel images extend well past 16 MiB (~64 MiB
-            // release / ~110 MiB debug), covering the entire legacy-ISA DMA
-            // window. No driver depends on Zone::Dma; report an explicit SKIP
-            // instead of a misleading WARN, while keeping Dma32 and Normal
-            // ceiling checks mandatory below.
+            // The kernel image extends past 16 MiB on every supported preset,
+            // covering the entire legacy-ISA DMA window. No driver requests
+            // Zone::Dma; report an explicit SKIP instead of a misleading WARN,
+            // while keeping Dma32 and Normal ceiling checks mandatory below.
             dma_skipped = true;
             arch::SerialWrite("[mm/zone] self-test SKIP (Zone::Dma: 0 free frames <16 MiB; "
                               "kernel image covers legacy ISA DMA window)\n");
@@ -167,14 +166,10 @@ void ZoneSelfTest()
             core::PanicWithValue("mm/zone", "self-test: allocate returned null for available zone",
                                  static_cast<u64>(z));
         }
-        // Verify the per-zone physical-address ceiling actually
-        // holds: a frame from Zone::Dma must be below 16 MiB, a
-        // frame from Zone::Dma32 must be below 4 GiB. Normal has
-        // no ceiling.
-        if (z == Zone::Dma && f >= kZoneDmaCeiling)
-            core::PanicWithValue("mm/zone", "self-test: Dma zone returned a frame above 16 MiB", f);
-        if (z == Zone::Dma32 && f >= kZoneDma32Ceiling)
-            core::PanicWithValue("mm/zone", "self-test: Dma32 zone returned a frame above 4 GiB", f);
+        // Per-zone physical-address ceilings (f < kZoneDmaCeiling for Dma,
+        // f < kZoneDma32Ceiling for Dma32) are enforced by AllocateZoneFrame's
+        // runtime KASSERT_WITH_VALUE above on every allocation, including this
+        // self-test.
         FreeZoneFrame(z, f);
         const ZoneStats after = ZoneStatsRead(z);
         if (after.allocs != before.allocs + 1)

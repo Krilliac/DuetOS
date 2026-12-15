@@ -104,6 +104,10 @@ const char* ZoneName(Zone)
 {
     return "zone";
 }
+u64 FreeFramesInRange(PhysAddr)
+{
+    return 0;
+}
 } // namespace duetos::mm
 
 // ---- Recording fake IOMMU ----------------------------------------------------

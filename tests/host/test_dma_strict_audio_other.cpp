@@ -204,6 +204,10 @@ u64 FreeFramesCount()
 {
     return 1ULL << 20;
 }
+u64 FreeFramesInRange(PhysAddr)
+{
+    return 0;
+}
 } // namespace duetos::mm
 
 // ---- Recording fake IOMMU -------------------------------------------------------
