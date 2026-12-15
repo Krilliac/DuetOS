@@ -853,6 +853,92 @@ void TestBrowserHopCookiesFollowSession()
     EXPECT_TRUE(buf[0] == '\0');
     CookieJarClear();
 }
+
+// W4-3d: CookieHasMatch must agree with (CookieBuildHeader(...) > 0) across
+// the full host/Domain/Secure/SameSite/expiry/path/PSL/IP-literal matrix.
+void TestCookieHasMatchEquivalence()
+{
+    struct SeedCookie
+    {
+        const char* set_host;
+        const char* set_path;
+        const char* header;
+        bool set_secure;
+    };
+    static const SeedCookie kSeeds[] = {
+        {"app.example.com", "/app", "ho=1; Path=/app", false},
+        {"sub.example.com", "/", "dom=2; Domain=example.com; Path=/; Secure", true},
+        {"strict.example.com", "/", "ss_strict=3; Path=/; SameSite=Strict", true},
+        {"lax.example.com", "/", "ss_lax=4; Path=/; SameSite=Lax", false},
+        {"none.example.com", "/", "ss_none=5; Path=/; SameSite=None; Secure", true},
+        {"exp.example.com", "/", "exp=6; Path=/; Max-Age=100", false},
+        {"shop.example.co.uk", "/", "uk=7; Domain=example.co.uk; Path=/", false},
+        {"kobe.jp", "/", "psl=8; Domain=kobe.jp; Path=/", false},
+        {"127.0.0.1", "/", "ip4=9; Path=/", false},
+        {"[::1]", "/v6", "ip6=10; Path=/v6; Secure", true},
+    };
+    static const char* const kHosts[] = {
+        "app.example.com", "sub.example.com",  "other.example.com", "example.com",   "strict.example.com",
+        "lax.example.com", "none.example.com", "exp.example.com",   "example.co.uk", "www.example.co.uk",
+        "kobe.jp",         "a.foo.kobe.jp",    "127.0.0.1",         "[::1]",         "unrelated.invalid",
+    };
+    static const char* const kPaths[] = {"/", "/app", "/app/page", "/application", "/v6", "/v6/x"};
+    static const i64 kTimes[] = {kNow, kNow + 50, kNow + 100, kNow + 200};
+
+    // Test both individual cookies (so one matching cookie doesn't mask a
+    // mismatch on another) and the combined jar.
+    u32 true_cases = 0u;
+    u32 false_cases = 0u;
+    auto check_matrix = [&]()
+    {
+        char hdr[512];
+        for (const char* host : kHosts)
+        {
+            for (const char* path : kPaths)
+            {
+                for (i64 now : kTimes)
+                {
+                    for (int sec = 0; sec < 2; ++sec)
+                    {
+                        for (int same = 0; same < 2; ++same)
+                        {
+                            for (int top = 0; top < 2; ++top)
+                            {
+                                const bool has = CookieHasMatch(host, path, sec != 0, now, same != 0, top != 0);
+                                const u32 built =
+                                    CookieBuildHeader(host, path, sec != 0, now, same != 0, top != 0, hdr, sizeof(hdr));
+                                EXPECT_EQ(has, built > 0u);
+                                if (has)
+                                    ++true_cases;
+                                else
+                                    ++false_cases;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    for (const SeedCookie& sc : kSeeds)
+    {
+        CookieJarClear();
+        CookieSetFromHeader(sc.set_host, sc.set_path, sc.header, kNow, sc.set_secure);
+        check_matrix();
+    }
+
+    CookieJarClear();
+    for (const SeedCookie& sc : kSeeds)
+    {
+        CookieSetFromHeader(sc.set_host, sc.set_path, sc.header, kNow, sc.set_secure);
+    }
+    check_matrix();
+
+    // Ensure both matching and non-matching cells were exercised.
+    EXPECT_TRUE(true_cases > 100u);
+    EXPECT_TRUE(false_cases > 100u);
+    CookieJarClear();
+}
 } // namespace
 
 int main()
@@ -871,6 +957,7 @@ int main()
     TestPoolStaleRetryIdempotentOnly();
     TestCacheVaryAndAge();
     TestCacheRedirectAnd304();
+    TestCookieHasMatchEquivalence();
     // The on-target self-tests run against the same code.
     duetos::net::http::HttpSelfTest();
     duetos::net::http::HttpPoolSelfTest();

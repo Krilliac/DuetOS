@@ -1130,7 +1130,229 @@ void TestW43cFollowUpRules()
 }
 
 // ---------------------------------------------------------------------------
-// 8. Existing HttpPoolSelfTest() still passes cleanly.
+// 8. W4-3d follow-up tests:
+//    - Store-side skip of `scrubbing` slots under concurrent purge/invalidate
+//      (no thread_local std::string; catches concurrent SecureZeroLocal
+//      corruption when the skip is removed).
+//    - res.request_had_cookie guard in BOTH IsCacheableResponse and Store when
+//      cookie_has_any returns false but cookie_provider still emits a cookie.
+// ---------------------------------------------------------------------------
+void TestW43dScrubbingRaceAndCookieBypass()
+{
+    auto pool = std::make_unique<HttpConnectionPool>();
+    auto cache = std::make_unique<HttpResponseCache>();
+    pool->Reset();
+    cache->Reset();
+
+    // 8a. Direct check + multi-threaded Store vs Purge/Invalidate stress on
+    //     full-size bodies so SecureZeroLocal runs outside cache->lock while
+    //     Store writers race for slots.
+    {
+        HttpResult ok_res{};
+        ok_res.status_code = 200u;
+        std::strcpy(ok_res.reason, "OK");
+        std::strcpy(ok_res.headers[0].name, "Cache-Control");
+        std::strcpy(ok_res.headers[0].value, "max-age=600");
+        ok_res.header_count = 1u;
+
+        // Deterministic check: if every slot is currently marked scrubbing,
+        // Store must skip all of them and refuse to overwrite a scrubbing slot.
+        for (u32 i = 0u; i < kMaxCacheEntries; ++i)
+        {
+            cache->entries[i].in_use = false;
+            cache->entries[i].scrubbing = true;
+        }
+        const u8 small_body[] = "must-not-land-in-scrubbing-slot";
+        EXPECT_FALSE(cache->Store(HttpMethod::Get, "https://scrub-all.test/a", ok_res, small_body,
+                                  sizeof(small_body) - 1u, 7000u, 1u));
+        // Unpin only the last slot; Store must pick exclusively that slot.
+        cache->entries[kMaxCacheEntries - 1u].scrubbing = false;
+        EXPECT_TRUE(cache->Store(HttpMethod::Get, "https://scrub-one.test/a", ok_res, small_body,
+                                 sizeof(small_body) - 1u, 7001u, 1u));
+        EXPECT_TRUE(cache->entries[kMaxCacheEntries - 1u].in_use);
+        for (u32 i = 0u; i + 1u < kMaxCacheEntries; ++i)
+        {
+            EXPECT_FALSE(cache->entries[i].in_use);
+            cache->entries[i].scrubbing = false;
+        }
+        cache->Reset();
+
+        // Threaded race: 4 writer threads store/verify large patterned bodies
+        // while 2 scrubber threads hammer Invalidate and PurgeForSessionChange.
+        // Without `if (entries[i].scrubbing) continue;` in Store, a writer
+        // claims a slot still being zeroed by SecureZeroLocal outside the lock,
+        // corrupting body bytes observed on LookupAndMaterialize.
+        constexpr u32 kBodySize = kMaxCacheBodyBytes;
+        std::atomic<bool> stop{false};
+        std::atomic<u32> corruptions{0};
+        std::atomic<u64> gen{1};
+
+        constexpr u32 kWriters = 4u;
+        constexpr u32 kScrubbers = 2u;
+        std::vector<std::thread> threads;
+        threads.reserve(kWriters + kScrubbers);
+
+        for (u32 w = 0u; w < kWriters; ++w)
+        {
+            threads.emplace_back(
+                [w, &cache, &stop, &corruptions, &gen, ok_res]()
+                {
+                    auto write_buf = std::make_unique<u8[]>(kBodySize);
+                    auto read_buf = std::make_unique<u8[]>(kBodySize);
+                    const u8 tag = static_cast<u8>(0x41u + w);
+                    std::memset(write_buf.get(), tag, kBodySize);
+                    char url[64];
+                    std::snprintf(url, sizeof(url), "https://race.test/w%u", w);
+
+                    for (u32 iter = 0u; iter < 150u && !stop.load(std::memory_order_relaxed); ++iter)
+                    {
+                        const u64 g = gen.load(std::memory_order_acquire);
+                        (void)cache->Store(HttpMethod::Get, url, ok_res, write_buf.get(), kBodySize, 7100u + iter, g);
+
+                        HttpRequestSpec qspec{};
+                        qspec.method = HttpMethod::Get;
+                        qspec.body_buf = read_buf.get();
+                        qspec.body_cap = kBodySize;
+                        HttpResult qout{};
+                        bool mat = false;
+                        const auto st = cache->LookupAndMaterialize(HttpMethod::Get, url, 7100u + iter, g, qspec, &qout,
+                                                                    nullptr, 0u, &mat);
+                        if (st == HttpCacheLookupStatus::FreshHit && mat)
+                        {
+                            if (qout.body_len != kBodySize)
+                            {
+                                corruptions.fetch_add(1u, std::memory_order_relaxed);
+                            }
+                            else
+                            {
+                                for (u32 b = 0u; b < kBodySize; ++b)
+                                {
+                                    if (read_buf[b] != tag)
+                                    {
+                                        corruptions.fetch_add(1u, std::memory_order_relaxed);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+        }
+
+        for (u32 s = 0u; s < kScrubbers; ++s)
+        {
+            threads.emplace_back(
+                [s, &cache, &stop, &gen]()
+                {
+                    char url[64];
+                    for (u32 iter = 0u; iter < 150u && !stop.load(std::memory_order_relaxed); ++iter)
+                    {
+                        if (s == 0u)
+                        {
+                            std::snprintf(url, sizeof(url), "https://race.test/w%u", iter % kWriters);
+                            cache->Invalidate(url);
+                        }
+                        else
+                        {
+                            const u64 next_g = gen.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+                            cache->PurgeForSessionChange(next_g);
+                        }
+                    }
+                });
+        }
+
+        for (auto& th : threads)
+            th.join();
+        stop.store(true, std::memory_order_relaxed);
+        EXPECT_EQ(corruptions.load(), 0u);
+        cache->Reset();
+    }
+
+    // 8b. res.request_had_cookie must block caching in BOTH IsCacheableResponse
+    //     and Store even if cookie_has_any reported false before the request
+    //     and cookie_provider then sent a cookie on the wire.
+    {
+        MockHarness h;
+        pool->Reset();
+        cache->Reset();
+
+        // Direct IsCacheableResponse check (kills removing res.request_had_cookie at ~1545).
+        HttpResult direct_res{};
+        direct_res.status_code = 200u;
+        std::strcpy(direct_res.reason, "OK");
+        std::strcpy(direct_res.headers[0].name, "Cache-Control");
+        std::strcpy(direct_res.headers[0].value, "max-age=600");
+        direct_res.header_count = 1u;
+        direct_res.request_had_cookie = true;
+        const u8 direct_body[] = "cookie-protected";
+        EXPECT_FALSE(cache->IsCacheableResponse(HttpMethod::Get, direct_res, sizeof(direct_body) - 1u));
+
+        // End-to-end: cookie_has_any returns false, cookie_provider sends a cookie.
+        auto false_has_any = [](bool, const char*, const char*, void*) -> bool { return false; };
+        auto late_cookie_prov = [](bool, const char*, const char*, char* out, u32 cap, void*) -> u32
+        {
+            if (cap < 10u)
+                return 0u;
+            std::strcpy(out, "sid=late");
+            return 8u;
+        };
+
+        // Case 1: empty cache -> response with request_had_cookie must NOT be stored.
+        u8 buf[256] = {};
+        HttpResult res{};
+        bool from_cache = true;
+        h.next_response = MakeResp("200 OK", "Cache-Control: max-age=600\r\nConnection: close\r\n", "secret-user-doc");
+        auto spec = MakeGetSpec(true, "toctou.test", 443, "/profile", buf, sizeof(buf), 1u);
+        spec.cookie_has_any = false_has_any;
+        spec.cookie_provider = late_cookie_prov;
+        EXPECT_TRUE(HttpCachedPooledRequest(pool.get(), cache.get(), spec, MockConnect, MockClose, &h, 7500u, &res,
+                                            &from_cache));
+        EXPECT_FALSE(from_cache);
+        EXPECT_TRUE(res.request_had_cookie);
+        EXPECT_EQ(cache->LiveCount(), 0u);
+
+        // Case 2: pre-existing stale/revalidated entry -> Store must evict & scrub
+        // it when a subsequent 200 carried a cookie (kills removing
+        // res.request_had_cookie in Store's eviction branch at ~1721).
+        HttpResult seed_res{};
+        seed_res.status_code = 200u;
+        std::strcpy(seed_res.reason, "OK");
+        std::strcpy(seed_res.headers[0].name, "Cache-Control");
+        std::strcpy(seed_res.headers[0].value, "no-cache");
+        seed_res.header_count = 1u;
+        const u8 old_body[] = "PRIOR-CACHED-SECRET";
+        EXPECT_TRUE(cache->Store(HttpMethod::Get, "https://toctou.test/profile", seed_res, old_body,
+                                 sizeof(old_body) - 1u, 7510u, 1u));
+        u32 slot = kMaxCacheEntries;
+        for (u32 i = 0u; i < kMaxCacheEntries; ++i)
+        {
+            if (cache->entries[i].in_use)
+            {
+                slot = i;
+                break;
+            }
+        }
+        EXPECT_TRUE(slot < kMaxCacheEntries);
+        EXPECT_EQ(cache->LiveCount(), 1u);
+
+        h.next_response = MakeResp("200 OK", "Cache-Control: max-age=600\r\nConnection: close\r\n", "authed-v2");
+        res = HttpResult{};
+        EXPECT_TRUE(HttpCachedPooledRequest(pool.get(), cache.get(), spec, MockConnect, MockClose, &h, 7520u, &res,
+                                            &from_cache));
+        EXPECT_FALSE(from_cache);
+        EXPECT_TRUE(res.request_had_cookie);
+        EXPECT_EQ(cache->LiveCount(), 0u);
+        EXPECT_TRUE(BytesAllZero(cache->entries[slot].body, sizeof(cache->entries[slot].body)));
+
+        pool->CloseAll();
+        EXPECT_EQ(h.allocs.load(), h.frees.load());
+        EXPECT_EQ(h.double_frees.load(), 0);
+        EXPECT_EQ(h.lock_violations.load(), 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Existing HttpPoolSelfTest() still passes cleanly.
 // ---------------------------------------------------------------------------
 void TestExistingSelfTestStillPasses()
 {
@@ -1148,6 +1370,7 @@ int main()
     TestConcurrentPoolAndCache();
     TestW43bHardeningRules();
     TestW43cFollowUpRules();
+    TestW43dScrubbingRaceAndCookieBypass();
     TestExistingSelfTestStillPasses();
     return ::duetos_host_test::finish_main("http_pool_browser_w4");
 }
