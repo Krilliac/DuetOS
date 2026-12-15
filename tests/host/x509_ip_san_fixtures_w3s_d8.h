@@ -13,9 +13,9 @@
 // Regenerate (any OpenSSL 3.x):
 //   openssl genpkey -algorithm ed25519 -out ca.key
 //   openssl genpkey -algorithm ed25519 -out leaf.key
-//   openssl req -x509 -new -key ca.key -subj "/CN=DuetOS W3S-D8 IP SAN Test CA" -days 36500 \
+//   openssl req -x509 -new -key ca.key -subj "/CN=DuetOS W3S-D8 IP SAN Test CA" -days 36500
 //     -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
-//   openssl req -new -key leaf.key -subj <subject> | openssl x509 -req -CA ca.pem -CAkey ca.key \
+//   openssl req -new -key leaf.key -subj <subject> | openssl x509 -req -CA ca.pem -CAkey ca.key
 //     -set_serial <n> -days 36500 -extfile <ext>   # ext = the lines listed above
 //   openssl x509 -outform DER ... ; xxd -i
 

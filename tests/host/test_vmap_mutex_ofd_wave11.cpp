@@ -1531,7 +1531,7 @@ void TestKHeapCoalescing()
     void* ptrs[kBlocks]{};
     for (int i = 0; i < kBlocks; ++i)
     {
-        ptrs[i] = heap.Alloc(512ULL + static_cast<u64>(i) * 64ULL);
+        ptrs[i] = heap.Alloc(512ULL + static_cast<unsigned long long>(i) * 64ULL);
         EXPECT_NE(ptrs[i], nullptr);
     }
     for (int i = 0; i < kBlocks; i += 2)

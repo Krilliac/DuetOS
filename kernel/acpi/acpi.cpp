@@ -464,8 +464,8 @@ const Rsdp* FindRsdpInMultiboot(uptr info_phys)
     // MmFinalizePaging long before AcpiInit runs, so a raw
     // reinterpret_cast<MultibootInfoHeader*>(info_phys) dereference
     // here either silently hangs (VBox — first observed in PR #336's
-    // VBox boot of the 0e017192 ISO, captured at OneDrive Desktop\\
-    // DuetOS Logs\\serial.txt: boot wedged at [acpi] step=find-rsdp
+    // VBox boot of the 0e017192 ISO, captured at OneDrive
+    // Desktop\\DuetOS Logs\\serial.txt: boot wedged at [acpi] step=find-rsdp
     // with no further output) or surfaces as a late-boot #PF (the
     // shape boot_cmdline.cpp:38-45 documents at cr2=0x92000).
     //

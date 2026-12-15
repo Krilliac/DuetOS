@@ -527,15 +527,15 @@ void DoSgr(SessionState& s, const u16* params, u32 nparams)
         }
         else if (p == 22)
         {
-            s.cur_attr &= ~kAttrBold;
+            s.cur_attr = static_cast<u8>(s.cur_attr & ~kAttrBold);
         }
         else if (p == 24)
         {
-            s.cur_attr &= ~kAttrUnderline;
+            s.cur_attr = static_cast<u8>(s.cur_attr & ~kAttrUnderline);
         }
         else if (p == 27)
         {
-            s.cur_attr &= ~kAttrReverse;
+            s.cur_attr = static_cast<u8>(s.cur_attr & ~kAttrReverse);
         }
         else if (p >= 30 && p <= 37)
         {

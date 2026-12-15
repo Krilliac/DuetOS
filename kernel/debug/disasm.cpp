@@ -694,7 +694,7 @@ u8 DecodeOne(const u8* bytes, u64 available, u64 va, DecodedInsn* out)
     // ---- 0x70..0x7F: Jcc rel8 ----
     if (op >= 0x70 && op <= 0x7F)
     {
-        if (cur + 1 > available)
+        if (cur + 1u > available)
             return fail_db(op);
         const i8 rel = static_cast<i8>(bytes[cur]);
         ++cur;
@@ -871,7 +871,7 @@ u8 DecodeOne(const u8* bytes, u64 available, u64 va, DecodedInsn* out)
     }
     if (op == 0xC2)
     {
-        if (cur + 2 > available)
+        if (cur + 2u > available)
             return fail_db(op);
         const u16 imm = static_cast<u16>(static_cast<u32>(bytes[cur]) | (static_cast<u32>(bytes[cur + 1]) << 8u));
         cur += 2;
@@ -909,14 +909,14 @@ u8 DecodeOne(const u8* bytes, u64 available, u64 va, DecodedInsn* out)
             vp.rex_x = false;
             vp.rex_b = false;
             vp.rex_w = false;
-            vvvv = static_cast<u8>((~b1 >> 3) & 0x0Fu);
+            vvvv = static_cast<u8>((~static_cast<u32>(b1) >> 3) & 0x0Fu);
             vex_l = (b1 & 0x04u) != 0;
             pp = static_cast<u8>(b1 & 0x03u);
             mmmmm = 1;
         }
         else
         {
-            if (cur + 2 > available)
+            if (cur + 2u > available)
                 return fail_db(bytes[0]);
             const u8 b1 = bytes[cur++];
             const u8 b2 = bytes[cur++];
@@ -925,7 +925,7 @@ u8 DecodeOne(const u8* bytes, u64 available, u64 va, DecodedInsn* out)
             vp.rex_b = (b1 & 0x20u) == 0;
             mmmmm = static_cast<u8>(b1 & 0x1Fu);
             vp.rex_w = (b2 & 0x80u) != 0;
-            vvvv = static_cast<u8>((~b2 >> 3) & 0x0Fu);
+            vvvv = static_cast<u8>((~static_cast<u32>(b2) >> 3) & 0x0Fu);
             vex_l = (b2 & 0x04u) != 0;
             pp = static_cast<u8>(b2 & 0x03u);
         }
@@ -962,7 +962,7 @@ u8 DecodeOne(const u8* bytes, u64 available, u64 va, DecodedInsn* out)
             // Operands: dst=vvvv, src=rm, imm8.
             if (pp == 1 && (vop == 0x71 || vop == 0x72 || vop == 0x73))
             {
-                if (cur + 2 > available)
+                if (cur + 2u > available)
                     return fail_db(bytes[0]);
                 const ModRm mr = DecodeModRmByte(bytes[cur++], vp);
                 if (mr.mod != 3)
@@ -1396,7 +1396,7 @@ u8 DecodeOne(const u8* bytes, u64 available, u64 va, DecodedInsn* out)
     }
     if (op == 0xCD)
     {
-        if (cur + 1 > available)
+        if (cur + 1u > available)
             return fail_db(op);
         const u8 imm = bytes[cur];
         ++cur;
@@ -1422,7 +1422,7 @@ u8 DecodeOne(const u8* bytes, u64 available, u64 va, DecodedInsn* out)
     // ---- 0xE8 CALL rel32 / 0xE9 JMP rel32 / 0xEB JMP rel8 ----
     if (op == 0xE8 || op == 0xE9)
     {
-        if (cur + 4 > available)
+        if (cur + 4u > available)
             return fail_db(op);
         const i32 rel = static_cast<i32>(ReadImmU(&bytes[cur], 4));
         cur += 4;
@@ -1436,7 +1436,7 @@ u8 DecodeOne(const u8* bytes, u64 available, u64 va, DecodedInsn* out)
     }
     if (op == 0xEB)
     {
-        if (cur + 1 > available)
+        if (cur + 1u > available)
             return fail_db(op);
         const i8 rel = static_cast<i8>(bytes[cur]);
         ++cur;
@@ -1601,7 +1601,7 @@ u8 DecodeOne(const u8* bytes, u64 available, u64 va, DecodedInsn* out)
         // 0F 80..8F: Jcc rel32
         if (op2 >= 0x80 && op2 <= 0x8F)
         {
-            if (cur + 4 > available)
+            if (cur + 4u > available)
                 return fail_db(op);
             const i32 rel = static_cast<i32>(ReadImmU(&bytes[cur], 4));
             cur += 4;
@@ -2111,7 +2111,7 @@ u8 DecodeOne(const u8* bytes, u64 available, u64 va, DecodedInsn* out)
         // ---- SSE2 immediate shifts: 66 0F 71/72/73 /N ib (mod == 3) ----
         if ((op2 == 0x71 || op2 == 0x72 || op2 == 0x73) && p.osize && !p.rep && !p.repne)
         {
-            if (cur + 2 > available)
+            if (cur + 2u > available)
                 return fail_db(op);
             const ModRm mr = DecodeModRmByte(bytes[cur], p);
             if (mr.mod == 3)

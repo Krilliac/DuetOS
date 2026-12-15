@@ -3017,9 +3017,9 @@ bool VerifyWithAnchorAndPurpose(const u8* leaf_der, u32 leaf_len, const u8* cons
 // Fixture provenance (reproducible with host OpenSSL 3.x):
 //
 //   # Self-signed root CA (RSA-2048, SHA-256, ~20yr validity).
-//   openssl req -x509 -newkey rsa:2048 -nodes -keyout root.key \
-//       -out root.pem -days 7300 -sha256 -subj "/CN=DuetOS Test Root CA" \
-//       -addext "basicConstraints=critical,CA:TRUE" \
+//   openssl req -x509 -newkey rsa:2048 -nodes -keyout root.key
+//       -out root.pem -days 7300 -sha256 -subj "/CN=DuetOS Test Root CA"
+//       -addext "basicConstraints=critical,CA:TRUE"
 //       -addext "keyUsage=critical,keyCertSign,cRLSign"
 //   # Leaf for test.duetos.local with SAN, signed by the root via
 //   # `openssl ca` (copy_extensions=copy, ext v3_leaf carrying
@@ -3260,14 +3260,14 @@ constexpr u8 kFixtureLeaf2Der[] = {
 // (with SAN ec.test.duetos.local + *.ecwild.duetos.local). Provenance
 // (host OpenSSL 3.x):
 //   openssl ecparam -name prime256v1 -genkey -noout -out root.key
-//   openssl req -x509 -new -key root.key -sha256 -days 7300 \
-//       -subj "/CN=DuetOS ECDSA Test Root CA" \
-//       -addext "basicConstraints=critical,CA:TRUE" \
+//   openssl req -x509 -new -key root.key -sha256 -days 7300
+//       -subj "/CN=DuetOS ECDSA Test Root CA"
+//       -addext "basicConstraints=critical,CA:TRUE"
 //       -addext "keyUsage=critical,keyCertSign,cRLSign" -out root.pem
 //   openssl ecparam -name prime256v1 -genkey -noout -out leaf.key
 //   openssl req -new -key leaf.key -subj "/CN=ec.test.duetos.local" -out leaf.csr
 //   # leaf.ext: subjectAltName=DNS:ec.test.duetos.local,DNS:*.ecwild.duetos.local
-//   openssl x509 -req -in leaf.csr -CA root.pem -CAkey root.key \
+//   openssl x509 -req -in leaf.csr -CA root.pem -CAkey root.key
 //       -CAcreateserial -sha256 -days 7000 -extfile leaf.ext -out leaf.pem
 //   openssl verify -CAfile root.pem leaf.pem  => OK
 //

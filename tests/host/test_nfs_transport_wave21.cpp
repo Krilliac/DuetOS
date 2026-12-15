@@ -151,7 +151,7 @@ struct ScriptedNetBackend
         {
             return false;
         }
-        auto& s = self->socks[static_cast<usize>(handle)];
+        auto& s = self->socks[static_cast<std::size_t>(handle)];
         if (!s.open)
         {
             return false;
@@ -209,7 +209,7 @@ struct ScriptedNetBackend
         {
             return -1;
         }
-        auto& s = self->socks[static_cast<usize>(handle)];
+        auto& s = self->socks[static_cast<std::size_t>(handle)];
         if (!s.open)
         {
             return -1;
@@ -316,7 +316,7 @@ struct ScriptedNetBackend
         {
             return -1;
         }
-        auto& s = self->socks[static_cast<usize>(handle)];
+        auto& s = self->socks[static_cast<std::size_t>(handle)];
         if (!s.open)
         {
             return -1;
@@ -388,7 +388,7 @@ struct ScriptedNetBackend
         {
             return false;
         }
-        const auto& s = self->socks[static_cast<usize>(handle)];
+        const auto& s = self->socks[static_cast<std::size_t>(handle)];
         if (!s.open)
         {
             return false;
@@ -401,9 +401,9 @@ struct ScriptedNetBackend
         auto* self = static_cast<ScriptedNetBackend*>(ctx);
         if (handle >= 0 && static_cast<usize>(handle) < self->socks.size())
         {
-            self->socks[static_cast<usize>(handle)].open = false;
-            self->socks[static_cast<usize>(handle)].tcp_rx.clear();
-            self->socks[static_cast<usize>(handle)].udp_rx.clear();
+            self->socks[static_cast<std::size_t>(handle)].open = false;
+            self->socks[static_cast<std::size_t>(handle)].tcp_rx.clear();
+            self->socks[static_cast<std::size_t>(handle)].udp_rx.clear();
         }
     }
 

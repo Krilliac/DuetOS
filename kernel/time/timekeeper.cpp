@@ -683,7 +683,7 @@ u64 RealtimeFiletime()
 
     u64 days = 0;
     for (u32 y = 1970; y < t.year; ++y)
-        days += is_leap(y) ? 366 : 365;
+        days += is_leap(y) ? 366u : 365u;
     const u32 m = (t.month >= 1 && t.month <= 12) ? (t.month - 1) : 0;
     days += kDaysBeforeMonth[m];
     if (m >= 2 && is_leap(t.year))

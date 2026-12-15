@@ -32,7 +32,7 @@ void Car25519(gf o)
 // Constant-time conditional swap of p and q when b == 1.
 void Sel25519(gf p, gf q, int b)
 {
-    const i64 c = static_cast<i64>(ConstTimeBarrierU64(~(static_cast<u64>(b) - 1ull)));
+    const i64 c = static_cast<i64>(ConstTimeBarrierU64(~(static_cast<u64>(b) - u64{1})));
     for (int i = 0; i < 16; ++i)
     {
         i64 t = c & (p[i] ^ q[i]);

@@ -1178,7 +1178,7 @@ SemApplyResult SemTryApplyLocked(SemSet& s, const SemBuf* ops, u32 nops, u32* bl
             if (staged[sn] != 0)
             {
                 *block_idx_out = sn;
-                *block_nowait_out = (static_cast<u32>(ops[i].sem_flg) & kIpcNowait) != 0;
+                *block_nowait_out = (static_cast<u64>(static_cast<u16>(ops[i].sem_flg)) & kIpcNowait) != 0;
                 return SemApplyResult::WouldBlock;
             }
             continue;
@@ -1188,7 +1188,7 @@ SemApplyResult SemTryApplyLocked(SemSet& s, const SemBuf* ops, u32 nops, u32* bl
         if (next < 0)
         {
             *block_idx_out = sn;
-            *block_nowait_out = (static_cast<u32>(ops[i].sem_flg) & kIpcNowait) != 0;
+            *block_nowait_out = (static_cast<u64>(static_cast<u16>(ops[i].sem_flg)) & kIpcNowait) != 0;
             return SemApplyResult::WouldBlock;
         }
         if (next > kSemVmx)

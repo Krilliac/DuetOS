@@ -345,7 +345,7 @@ void TestDuetPkgIndexAndSemVer()
     EXPECT_TRUE(VerifyPkgPayloadDigest(idx.entries[1], reinterpret_cast<const u8*>(payload_blob.data()),
                                        static_cast<u32>(payload_blob.size())));
     std::string bad_payload = payload_blob;
-    bad_payload[0] ^= 0xFF;
+    bad_payload[0] = static_cast<char>(~bad_payload[0]);
     EXPECT_FALSE(VerifyPkgPayloadDigest(idx.entries[1], reinterpret_cast<const u8*>(bad_payload.data()),
                                         static_cast<u32>(bad_payload.size())));
 

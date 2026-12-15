@@ -79,10 +79,10 @@ consteval duetos::u32 EmbeddedPolicyPubkeyId()
     return static_cast<duetos::u32>(image::kPolicyBlob[trailer + 12u]) |
            (static_cast<duetos::u32>(image::kPolicyBlob[trailer + 13u]) << 8);
 }
-static_assert(kPrivOriginTrustRoot != nullptr,
+static_assert(kPrivOriginHasTrustRoot,
               "DUETOS_PRIV_ORIGIN_POLICY is set but this build has no privileged-origin root (a release build "
               "needs DUETOS_FW_TRUST_ROOT_HEADER)");
-static_assert(kPrivOriginTrustRoot == nullptr || EmbeddedPolicyPubkeyId() == kPrivOriginTrustRoot->pubkey_id,
+static_assert(!kPrivOriginHasTrustRoot || EmbeddedPolicyPubkeyId() == kPrivOriginTrustRoot->pubkey_id,
               "DUETOS_PRIV_ORIGIN_POLICY is not signed by this build's privileged-origin root (dev key id 1 in "
               "Debug, the DUETOS_FW_TRUST_ROOT_HEADER root otherwise)");
 #endif

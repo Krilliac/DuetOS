@@ -620,7 +620,7 @@ using namespace duetos::core;
 std::unique_ptr<Process> MakeTestProcess(mm::AddressSpace* as)
 {
     auto proc = std::make_unique<Process>();
-    std::memset(proc.get(), 0, sizeof(Process));
+    std::memset(static_cast<void*>(proc.get()), 0, sizeof(Process));
     proc->as = as;
     proc->pe_image_base = 0x140000000ULL;
     for (u64 i = 0; i < Process::kDllImageCap; ++i)

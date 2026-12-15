@@ -278,7 +278,9 @@ bool EmsaPssVerify(PssHash algo, const u8* mhash, const u8* em, u32 em_len, u32 
     const u32 top_zero_bits = 8u * em_len - em_bits;
     if (top_zero_bits >= 8u)
         return false;
-    const u8 forbidden_mask = (top_zero_bits == 0u) ? 0u : static_cast<u8>(0xFFu << (8u - top_zero_bits));
+    // Cast the whole ternary: a u32 `0u` arm mixed with a u8 arm promotes the
+    // result to u32, which GCC's -Wconversion rejects on the u8 initialisation.
+    const u8 forbidden_mask = static_cast<u8>((top_zero_bits == 0u) ? 0u : (0xFFu << (8u - top_zero_bits)));
     const u8 keep_mask = static_cast<u8>(~forbidden_mask);
 
     // Fold trailer (0xBC) and forbidden top bits into the constant-time

@@ -1398,9 +1398,9 @@ static inline int gdi32_32_dib_tile(const unsigned char* dib, int side, unsigned
                 if (bpp == 8u)
                     idx = row[x];
                 else if (bpp == 4u)
-                    idx = (row[x / 2] >> ((x & 1) ? 0 : 4)) & 0x0Fu;
+                    idx = (unsigned int)(row[x / 2] >> ((x & 1) ? 0 : 4)) & 0x0Fu;
                 else
-                    idx = (row[x / 8] >> (7 - (x & 7))) & 1u;
+                    idx = (unsigned int)(row[x / 8] >> (7 - (x & 7))) & 1u;
                 if (idx < colours)
                 {
                     const unsigned char* q = table + idx * 4u;

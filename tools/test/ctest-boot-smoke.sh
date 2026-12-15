@@ -178,12 +178,18 @@ fi
 # smoke timed out every time — including on a pristine main, which is what
 # proved it was the harness and not the kernel.
 #
-# The branch was not buying much anyway: this is an UPPER BOUND, not a fixed
-# wait. A real KVM host still emits its last signature in well under 60 s and
-# exits then, whatever the budget says. The only thing a larger budget costs
-# is how long a genuinely hung run takes to be declared dead. Trading that
-# against false failures on every slow-KVM host is not a good trade, so use
-# the slow-path budget unconditionally.
+# Use the slow-path budget unconditionally.
+#
+# This budget is a FIXED observation window, not an upper bound. The
+# comprehensive boot (boot=desktop pe-smokes=1, no DUETOS_SMOKE_PROFILE) has
+# no completion sentinel and never calls TestExit: once the desktop is up the
+# kernel keeps running, so QEMU always lives until the inner timeout (only a
+# panic exits earlier). On a real KVM host every expected signature is present
+# about 30 s in (Node1, x86_64-debug KASAN+UBSAN, 2026-12-15: last one at
+# t=30.5 s); the remaining time is a soak that still catches a late forbidden
+# signature (health ESCALATE, a delayed task kill). The grading below runs
+# after QEMU exits, so reaching the timeout is the NORMAL end of a passing run:
+# it only becomes an environment SKIP when a signature is still missing.
 #
 # DUETOS_TIMEOUT still overrides, which is how CI pins its own value.
 DEFAULT_INNER_TIMEOUT=600
@@ -204,6 +210,9 @@ DUETOS_SMOKE_ISO="${SMOKE_ISO}" \
 timed_out=0
 if [[ ${run_rc} -eq 124 ]] || grep -aqE 'terminating on signal 15.*\(timeout\)' "${SERIAL_LOG}"; then
     timed_out=1
+fi
+if [[ ${timed_out} -eq 1 ]]; then
+    echo "smoke: observation window closed at the ${DUETOS_TIMEOUT:-${DEFAULT_INNER_TIMEOUT}} s budget (expected: this boot has no completion sentinel)"
 fi
 
 # Expected signatures — every ring3 smoke probe prints its own
@@ -233,9 +242,9 @@ expected=(
     # the prefix unique to hello_winapi's sentinel exit code.
     "exit rc   val=0xbeef"
     # winkill (real-world MSVC windows-kill.exe) runs to a clean
-    # ring-3 spawn. Combined with the forbidden
-    # `name="ring3-winkill" reason=` below, this asserts the PE
-    # both spawned AND was not force-killed later.
+    # ring-3 spawn. Combined with the winkill kill-reason check
+    # after the forbidden loop, this asserts the PE both spawned AND
+    # was not force-killed later.
     'pe spawn name="ring3-winkill"'
     # windows-kill.exe's very first std::cout output routes
     # through our MSVCP140 sputn stub into SYS_WRITE(fd=1) and
@@ -329,13 +338,6 @@ forbidden=(
     "CurrentCpu LAPIC-resolved a non-kernel GSBASE"
     "[klog-persist] pending queue full"
     "[klog-persist] pending queue contention"
-    # Regression guard: winkill
-    # (real-world MSVC windows-kill.exe) runs start-to-finish
-    # as a ring-3 process and exits via ExitProcess(0). Any
-    # scheduler-initiated kill of it (tick-budget exhaustion,
-    # sandbox-denial threshold) or task-kill fault signals a
-    # regression in the Win32 subsystem / PE loader.
-    'name="ring3-winkill" reason='
     # Runtime health checker must stay clean on a normal boot.
     # Any ESCALATE line means a CR-bit / IDT / GDT / .text /
     # canary / stack-overflow finding fired — treat as a
@@ -458,6 +460,33 @@ for sig in "${forbidden[@]}"; do
         forbidden_hit=1
     fi
 done
+# Regression guard: winkill (real-world MSVC windows-kill.exe) runs
+# start-to-finish as a ring-3 process and exits through ExitProcess. Any
+# scheduler-initiated kill of it (tick budget, sandbox-denial threshold,
+# user fault, ...) or a loader reject (`[ring3] pe reject ... reason=`)
+# signals a regression in the Win32 subsystem / PE loader.
+#
+# This is NOT a fixed-string forbidden entry, because the scheduler logs
+# EVERY ring-3 exit, a clean one included, as
+#   [sched] finalizing task cancellation id=.. name="ring3-winkill" reason=ExplicitExit
+# (kernel/sched/sched.cpp FinalizeCurrentCancellation; since ecb52d3e
+# routed exits through the cooperative-cancellation path). The old
+# forbidden substring `name="ring3-winkill" reason=` predates that and
+# matched the clean exit on every boot. ExplicitExit is the single
+# normal-exit KillReason (kernel/sched/sched.h); every other reason,
+# including any added later, is a kill. Keep this regex in sync with
+# tools/test/test-boot-smoke-winkill-guard-contract.py.
+WINKILL_KILL_RE='name="ring3-winkill" reason=([^[:space:]]*)'
+WINKILL_CLEAN_REASON='ExplicitExit'
+while IFS= read -r line; do
+    if [[ "$line" =~ ${WINKILL_KILL_RE} ]] && [[ "${BASH_REMATCH[1]}" != "${WINKILL_CLEAN_REASON}" ]]; then
+        echo "FORBIDDEN (present): ring3-winkill ended abnormally (reason=${BASH_REMATCH[1]})"
+        echo "$line"
+        fail=1
+        forbidden_hit=1
+    fi
+done < <(grep -aF 'name="ring3-winkill" reason=' "${SERIAL_LOG}" || true)
+
 # UNRESOLVED: count any NOT in the allowed list. A single
 # unexpected UNRESOLVED fails the test.
 while IFS= read -r line; do

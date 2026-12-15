@@ -93,8 +93,18 @@ def single_root_per_build() -> None:
     release = trust[trust.find("#elif"):trust.find("#endif")]
     check(release != "" and "kFwDevTrustRoot" not in release,
           "priv_origin_policy_trust.h: a non-debug branch names the dev root")
-    check("kPrivOriginDevRootFlavour || !PrivOriginRootIsDevKey(kPrivOriginTrustRoot)" in trust,
+    check("kPrivOriginDevRootFlavour || !kPrivOriginHasTrustRoot || !PrivOriginRootIsDevKey(kPrivOriginTrustRoot)"
+          in trust,
           "priv_origin_policy_trust.h: the release static_assert against the dev key is gone")
+    # kPrivOriginHasTrustRoot stands in for `kPrivOriginTrustRoot != nullptr` (GCC rejects the
+    # pointer test in a constant expression). Pin it per branch: true for the dev and the
+    # production root, false only where the root is nullptr, so the assert above cannot be
+    # short-circuited by a wrong flag.
+    flags = re.findall(r"kPrivOriginHasTrustRoot = (true|false);\s*\n\s*inline constexpr const "
+                       r"core::FwTrustRoot\* kPrivOriginTrustRoot = ([^;]+);", trust)
+    check(flags == [("true", "&core::kFwDevTrustRoot"), ("true", "&core::kFwProductionTrustRoot"),
+                    ("false", "nullptr")],
+          "priv_origin_policy_trust.h: kPrivOriginHasTrustRoot does not match kPrivOriginTrustRoot in every branch")
     parse = read("kernel/web/priv_origin_policy.cpp")
     check("pkg.signature_pubkey_id != kPrivOriginTrustRoot->pubkey_id" in parse,
           "PrivOriginPolicyParse no longer binds the trailer pubkey id to the build's root")
