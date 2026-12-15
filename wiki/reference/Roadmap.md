@@ -699,24 +699,29 @@ not done.
 
 ### Real `msvcp140`
 
-- **Status:** concurrency, the `_X*` throwers, `__ExceptionPtr*`, `_Lockit` and
-  narrow cout/cin are real; locale, fstream and `std::system_error` are not.
+- **Status:** concurrency, the `_X*` throwers, `std::system_error` /
+  `error_category`, `__ExceptionPtr*`, `_Lockit` and narrow cout/cin (including
+  hex/octal/auto-base and exponent extraction) are real; locale and fstream are
+  not.
 - **Today:** `userland/libs/msvcp140/` (`msvcp140.c` + `msvcp140_throw.c`, built
   by `tools/build/build-msvcp140-dll.sh`) provides real `_Mtx_*` / `_Cnd_*` /
   `_Thrd_*` primitives over `SYS_WAIT_ON_ADDRESS` / `SYS_WAKE_BY_ADDRESS` /
-  `SYS_THREAD_CREATE`; the `std::_X*` helpers raise real C++ exceptions through
+  `SYS_THREAD_CREATE`; the `std::_X*` helpers and `_Throw_C_error` /
+  `_Throw_Cpp_error` raise real C++ exceptions (including 40-byte
+  `std::system_error` with `generic_category` / `system_category`, `_Syserror_map`,
+  `_Winerror_map`, `_Winerror_message`, and `__std_system_error_*`) through
   vcruntime140's `_CxxThrowException`; `__ExceptionPtr*` and `std::_Lockit` are
-  real; narrow `cout` / `cerr` / `clog` / `cin` with decimal number extraction.
-  Pinned by the `msvcp_pe` test PE in the pe-winapi smoke. Still shims
-  (each carries a `// STUB:` / `// GAP:` marker): `std::locale` and facet data,
-  `std::system_error` / `error_category` (`_Throw_C_error` throws
-  `runtime_error`), `fstream`, `wcin`, hex/octal and exponent number parsing,
-  `notify_all_at_thread_exit`, and `regex_error` message text.
+  real; narrow `cout` / `cerr` / `clog` / `cin` with decimal, hex, octal,
+  auto-base, and exponent number extraction. Pinned by the `msvcp_pe` test PE in
+  the pe-winapi smoke and host tests `b1m_msvcp140_istream` /
+  `msvcp140_system_error_w4`. Still shims (each carries a `// STUB:` / `// GAP:`
+  marker): `std::locale` and facet data, `fstream`, `wcin`,
+  `notify_all_at_thread_exit`, `regex_error` message text, and `ostream`
+  basefield/precision formatting.
 - **Scope:** real `std::locale` / `facet` / `codecvt` / `ctype` classic-locale
   data; `basic_ios` / `fstream` over `kernel32` file APIs; `std::string`
-  out-of-line members MSVC code imports; `std::system_error` with
-  `generic_category` / `system_category`; `<filesystem>` and `<regex>` error
-  plumbing; `wcin` and the remaining `ios_base` basefield formatting.
+  out-of-line members MSVC code imports; `<filesystem>` and `<regex>` error
+  plumbing; `wcin` and the remaining `ostream` `ios_base` basefield formatting.
 - **Acceptance:** a PE built with MSVC (or clang-cl) that uses `try/catch` on
   `std::out_of_range`, `std::locale("")`, `std::ifstream` and `std::regex`
   runs in the smoke harness and prints PASS; the matching rows in

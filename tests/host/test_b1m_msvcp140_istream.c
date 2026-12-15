@@ -21,11 +21,13 @@
 
 #define DUETOS_MSVCP140_HOST_TEST 1
 #define size_t msvcp_size_t
+#pragma push_macro("__declspec")
+#undef __declspec
 #define __declspec(x)
 static long long msvcp_random_bytes(void* buf, unsigned long long len);
 static void msvcp_random_device_failed(void) __attribute__((noreturn));
 #include "../../userland/libs/msvcp140/msvcp140.c"
-#undef __declspec
+#pragma pop_macro("__declspec")
 #undef size_t
 
 #include "w2a_c_check.h"
@@ -45,7 +47,11 @@ static void msvcp_random_device_failed(void)
 enum
 {
     kEof = 1,
-    kFail = 2
+    kFail = 2,
+    kFmtSkipws = 0x0001,
+    kFmtDec = 0x0200,
+    kFmtOct = 0x0400,
+    kFmtHex = 0x0800
 };
 
 static MsvcStreambufA g_sb;
@@ -239,10 +245,294 @@ static void test_double_inserter(void)
     W2A_EXPECT(f64_prints(-18446744073709551616.0, "-inf"));
 }
 
+static void test_hex_integers(void)
+{
+    char text[] = "0x1A 0Xff deadbeef -0x20 0 0g";
+    stream_reset(text, (int)strlen(text));
+    g_stream.ios.fmtfl = kFmtSkipws | kFmtHex;
+
+    int i = 0;
+    unsigned int u = 0;
+    msvcp_is_ext_i32(&g_stream, &i);
+    W2A_EXPECT(i == 0x1A);
+    W2A_EXPECT(state() == 0);
+
+    msvcp_is_ext_i32(&g_stream, &i);
+    W2A_EXPECT(i == 0xFF);
+    W2A_EXPECT(state() == 0);
+
+    msvcp_is_ext_u32(&g_stream, &u);
+    W2A_EXPECT(u == 0xDEADBEEFu);
+    W2A_EXPECT(state() == 0);
+
+    msvcp_is_ext_i32(&g_stream, &i);
+    W2A_EXPECT(i == -0x20);
+    W2A_EXPECT(state() == 0);
+
+    /* Bare "0" in hex is valid zero, not an incomplete "0x" prefix. */
+    i = 99;
+    msvcp_is_ext_i32(&g_stream, &i);
+    W2A_EXPECT(i == 0);
+    W2A_EXPECT(state() == 0);
+
+    /* "0g" in hex parses 0 and leaves 'g' unread. */
+    i = 99;
+    msvcp_is_ext_i32(&g_stream, &i);
+    W2A_EXPECT(i == 0);
+    W2A_EXPECT(state() == 0);
+    W2A_EXPECT(msvcp_is_peek(&g_stream) == 'g');
+
+    /* "0x" with no following hex digit must fail and store 0. */
+    char bare_prefix[] = "0x";
+    stream_reset(bare_prefix, (int)strlen(bare_prefix));
+    g_stream.ios.fmtfl = kFmtSkipws | kFmtHex;
+    i = 77;
+    msvcp_is_ext_i32(&g_stream, &i);
+    W2A_EXPECT(i == 0);
+    W2A_EXPECT((state() & kFail) != 0);
+
+    char bad_prefix[] = "0xZ";
+    stream_reset(bad_prefix, (int)strlen(bad_prefix));
+    g_stream.ios.fmtfl = kFmtSkipws | kFmtHex;
+    i = 77;
+    msvcp_is_ext_i32(&g_stream, &i);
+    W2A_EXPECT(i == 0);
+    W2A_EXPECT((state() & kFail) != 0);
+
+    /* 64-bit hex limit and overflow. */
+    char hex64[] = "0xFFFFFFFFFFFFFFFF 0x10000000000000000";
+    stream_reset(hex64, (int)strlen(hex64));
+    g_stream.ios.fmtfl = kFmtSkipws | kFmtHex;
+    unsigned long long ull = 0;
+    msvcp_is_ext_u64(&g_stream, &ull);
+    W2A_EXPECT(ull == 0xFFFFFFFFFFFFFFFFULL);
+    W2A_EXPECT((state() & kFail) == 0);
+    msvcp_is_ext_u64(&g_stream, &ull);
+    W2A_EXPECT(ull == 0xFFFFFFFFFFFFFFFFULL);
+    W2A_EXPECT((state() & kFail) != 0);
+}
+
+static void test_octal_integers(void)
+{
+    char text[] = "755 0755 -077 08";
+    stream_reset(text, (int)strlen(text));
+    g_stream.ios.fmtfl = kFmtSkipws | kFmtOct;
+
+    int i = 0;
+    msvcp_is_ext_i32(&g_stream, &i);
+    W2A_EXPECT(i == 0755);
+    W2A_EXPECT(state() == 0);
+
+    msvcp_is_ext_i32(&g_stream, &i);
+    W2A_EXPECT(i == 0755);
+    W2A_EXPECT(state() == 0);
+
+    msvcp_is_ext_i32(&g_stream, &i);
+    W2A_EXPECT(i == -077);
+    W2A_EXPECT(state() == 0);
+
+    /* "08" parses octal 0 and leaves '8' unread. */
+    i = 99;
+    msvcp_is_ext_i32(&g_stream, &i);
+    W2A_EXPECT(i == 0);
+    W2A_EXPECT(state() == 0);
+    W2A_EXPECT(msvcp_is_peek(&g_stream) == '8');
+
+    /* Leading '8' in octal has no valid digits -> failbit and 0. */
+    char non_oct[] = "89";
+    stream_reset(non_oct, (int)strlen(non_oct));
+    g_stream.ios.fmtfl = kFmtSkipws | kFmtOct;
+    i = 77;
+    msvcp_is_ext_i32(&g_stream, &i);
+    W2A_EXPECT(i == 0);
+    W2A_EXPECT((state() & kFail) != 0);
+}
+
+static void test_auto_base_integers(void)
+{
+    /* basefield == 0: 0x/0X -> hex, leading 0 -> octal, else decimal. */
+    char text[] = "0x2A 0X10 0755 0 42 08";
+    stream_reset(text, (int)strlen(text));
+    g_stream.ios.fmtfl = kFmtSkipws; /* basefield = 0 */
+
+    int i = 0;
+    msvcp_is_ext_i32(&g_stream, &i);
+    W2A_EXPECT(i == 42);
+    msvcp_is_ext_i32(&g_stream, &i);
+    W2A_EXPECT(i == 16);
+    msvcp_is_ext_i32(&g_stream, &i);
+    W2A_EXPECT(i == 0755);
+    i = 99;
+    msvcp_is_ext_i32(&g_stream, &i);
+    W2A_EXPECT(i == 0);
+    msvcp_is_ext_i32(&g_stream, &i);
+    W2A_EXPECT(i == 42);
+    i = 99;
+    msvcp_is_ext_i32(&g_stream, &i);
+    W2A_EXPECT(i == 0);
+    W2A_EXPECT(state() == 0);
+    W2A_EXPECT(msvcp_is_peek(&g_stream) == '8');
+
+    /* Decimal mode does NOT consume 0x as hex: stops at 'x'. */
+    char dec_hex[] = "0x10";
+    stream_reset(dec_hex, (int)strlen(dec_hex));
+    g_stream.ios.fmtfl = kFmtSkipws | kFmtDec;
+    i = 99;
+    msvcp_is_ext_i32(&g_stream, &i);
+    W2A_EXPECT(i == 0);
+    W2A_EXPECT(state() == 0);
+    W2A_EXPECT(msvcp_is_peek(&g_stream) == 'x');
+}
+
+static int approx_eq(double a, double b, double rel)
+{
+    double diff = a - b;
+    if (diff < 0.0)
+    {
+        diff = -diff;
+    }
+    double scale = b < 0.0 ? -b : b;
+    if (scale < 1.0)
+    {
+        scale = 1.0;
+    }
+    return diff <= rel * scale;
+}
+
+static void test_double_exponents(void)
+{
+    char text[] = "1.5e3 -2.5E-2 .5e+2 1e0 0.0e9999 6.022e23 1.25e-10";
+    stream_reset(text, (int)strlen(text));
+
+    double d = 0.0;
+    msvcp_is_ext_f64(&g_stream, &d);
+    W2A_EXPECT(d == 1500.0);
+    W2A_EXPECT(state() == 0);
+
+    msvcp_is_ext_f64(&g_stream, &d);
+    W2A_EXPECT(approx_eq(d, -0.025, 1e-12));
+    W2A_EXPECT(state() == 0);
+
+    msvcp_is_ext_f64(&g_stream, &d);
+    W2A_EXPECT(d == 50.0);
+    W2A_EXPECT(state() == 0);
+
+    msvcp_is_ext_f64(&g_stream, &d);
+    W2A_EXPECT(d == 1.0);
+    W2A_EXPECT(state() == 0);
+
+    msvcp_is_ext_f64(&g_stream, &d);
+    W2A_EXPECT(d == 0.0);
+    W2A_EXPECT(state() == 0);
+
+    msvcp_is_ext_f64(&g_stream, &d);
+    W2A_EXPECT(approx_eq(d, 6.022e23, 1e-12));
+    W2A_EXPECT(state() == 0);
+
+    msvcp_is_ext_f64(&g_stream, &d);
+    W2A_EXPECT(approx_eq(d, 1.25e-10, 1e-12));
+    W2A_EXPECT(state() == kEof);
+
+    /* Malformed exponent ("1.5e", "1e+", "1eX") must set failbit and store 0. */
+    char bad1[] = "1.5e";
+    stream_reset(bad1, (int)strlen(bad1));
+    d = 42.0;
+    msvcp_is_ext_f64(&g_stream, &d);
+    W2A_EXPECT(d == 0.0);
+    W2A_EXPECT((state() & kFail) != 0);
+
+    char bad2[] = "1e+";
+    stream_reset(bad2, (int)strlen(bad2));
+    d = 42.0;
+    msvcp_is_ext_f64(&g_stream, &d);
+    W2A_EXPECT(d == 0.0);
+    W2A_EXPECT((state() & kFail) != 0);
+
+    char bad3[] = "1eX";
+    stream_reset(bad3, (int)strlen(bad3));
+    d = 42.0;
+    msvcp_is_ext_f64(&g_stream, &d);
+    W2A_EXPECT(d == 0.0);
+    W2A_EXPECT((state() & kFail) != 0);
+
+    /* Double overflow -> +/-inf and failbit; underflow -> 0.0 and failbit. */
+    char ovf_pos[] = "1e309";
+    stream_reset(ovf_pos, (int)strlen(ovf_pos));
+    d = 0.0;
+    msvcp_is_ext_f64(&g_stream, &d);
+    W2A_EXPECT(d > 1.7e308 && d == __builtin_huge_val());
+    W2A_EXPECT((state() & kFail) != 0);
+
+    char ovf_neg[] = "-1e309";
+    stream_reset(ovf_neg, (int)strlen(ovf_neg));
+    d = 0.0;
+    msvcp_is_ext_f64(&g_stream, &d);
+    W2A_EXPECT(d < -1.7e308 && d == -__builtin_huge_val());
+    W2A_EXPECT((state() & kFail) != 0);
+
+    char udf[] = "1e-400";
+    stream_reset(udf, (int)strlen(udf));
+    d = 1.0;
+    msvcp_is_ext_f64(&g_stream, &d);
+    W2A_EXPECT(d == 0.0);
+    W2A_EXPECT((state() & kFail) != 0);
+
+    /* Float overflow from valid double exponent -> +inf and failbit. */
+    char f32_ovf[] = "1e40";
+    stream_reset(f32_ovf, (int)strlen(f32_ovf));
+    float f = 0.0f;
+    msvcp_is_ext_f32(&g_stream, &f);
+    W2A_EXPECT(f == __builtin_huge_valf());
+    W2A_EXPECT((state() & kFail) != 0);
+
+    /* Float underflow from valid non-zero double -> 0.0f and failbit. */
+    char f32_udf[] = "1e-50";
+    stream_reset(f32_udf, (int)strlen(f32_udf));
+    f = 1.0f;
+    msvcp_is_ext_f32(&g_stream, &f);
+    W2A_EXPECT(f == 0.0f);
+    W2A_EXPECT((state() & kFail) != 0);
+}
+
+static void* manip_hex(void* ios)
+{
+    msvcp_ios_setf2((MsvcBasicIos*)ios, kFmtHex, 0x0E00);
+    return ios;
+}
+
+static void* manip_oct(void* ios)
+{
+    msvcp_ios_setf2((MsvcBasicIos*)ios, kFmtOct, 0x0E00);
+    return ios;
+}
+
+static void test_ios_manipulators(void)
+{
+    char text[] = "1f 17";
+    stream_reset(text, (int)strlen(text));
+    int a = 0;
+    int b = 0;
+    msvcp_is_ext_manip_ios(&g_stream, manip_hex);
+    msvcp_is_ext_i32(&g_stream, &a);
+    msvcp_is_ext_manip_ios(&g_stream, manip_oct);
+    msvcp_is_ext_i32(&g_stream, &b);
+    W2A_EXPECT(a == 0x1F);
+    W2A_EXPECT(b == 017);
+    W2A_EXPECT(state() == kEof);
+
+    msvcp_ios_unsetf(&g_stream.ios, 0x0E00);
+    W2A_EXPECT((msvcp_ios_flags(&g_stream.ios) & 0x0E00) == 0);
+}
+
 int main(void)
 {
     test_integers_in_sequence();
     test_doubles();
+    test_hex_integers();
+    test_octal_integers();
+    test_auto_base_integers();
+    test_double_exponents();
+    test_ios_manipulators();
     test_failure_stores_zero();
     test_overflow_clamps();
     test_skipws_gate();

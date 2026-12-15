@@ -1991,6 +1991,43 @@ __declspec(dllexport) int msvcp_ios_flags(MsvcBasicIos* ios)
 {
     return ios ? ios->fmtfl : 0;
 }
+__declspec(dllexport) int msvcp_ios_flags_set(MsvcBasicIos* ios, int nf)
+{
+    if (!ios)
+    {
+        return 0;
+    }
+    int old = ios->fmtfl;
+    ios->fmtfl = nf & 0xFFFF;
+    return old;
+}
+__declspec(dllexport) int msvcp_ios_setf1(MsvcBasicIos* ios, int nf)
+{
+    if (!ios)
+    {
+        return 0;
+    }
+    int old = ios->fmtfl;
+    ios->fmtfl |= (nf & 0xFFFF);
+    return old;
+}
+__declspec(dllexport) int msvcp_ios_setf2(MsvcBasicIos* ios, int nf, int mask)
+{
+    if (!ios)
+    {
+        return 0;
+    }
+    int old = ios->fmtfl;
+    ios->fmtfl = (old & ~mask) | (nf & mask & 0xFFFF);
+    return old;
+}
+__declspec(dllexport) void msvcp_ios_unsetf(MsvcBasicIos* ios, int mask)
+{
+    if (ios)
+    {
+        ios->fmtfl &= ~mask;
+    }
+}
 __declspec(dllexport) long long msvcp_ios_width_get(MsvcBasicIos* ios)
 {
     return ios ? ios->wide : 0;
@@ -2387,10 +2424,29 @@ __declspec(dllexport) void* msvcp_is_read(void* self, char* dst, long long n)
 
 /* Shared numeric scanners behind operator>>(int&/unsigned&/long long&/
  * unsigned long long&/float&/double&). Scanner result: -1 the sentry failed (destination untouched), 0 no digit
- * was read (failbit set, destination becomes 0 as MSVC's num_get stores), 1 digits read. Integer overflow
- * clamps to the type limit and sets failbit, like strtol-based num_get. eofbit is set when input ends right
- * after the number. */
-// GAP: decimal only - no hex/octal (basefield), no exponent form, no locale grouping; double overflow is not clamped.
+ * was read or syntax failed (failbit set, destination becomes 0 as MSVC's num_get stores), 1 digits read.
+ * Integer scanner honours ios_base::basefield (dec=0x200, oct=0x400, hex=0x800, 0=auto 0x/0/dec) and clamps
+ * overflow to the type limit with failbit. Floating-point scanner supports decimal mantissa, fraction, and
+ * e/E exponent with +/-HUGE_VAL on overflow and 0.0 on underflow (both setting failbit). eofbit is set when
+ * input ends right after the number. */
+static int msvcp_digit_val(int c, int base)
+{
+    int d = -1;
+    if (c >= '0' && c <= '9')
+    {
+        d = c - '0';
+    }
+    else if (c >= 'a' && c <= 'f')
+    {
+        d = 10 + (c - 'a');
+    }
+    else if (c >= 'A' && c <= 'F')
+    {
+        d = 10 + (c - 'A');
+    }
+    return (d >= 0 && d < base) ? d : -1;
+}
+
 static int msvcp_is_scan_integer(void* self, int* neg_out, unsigned long long* mag_out, int* ovf_out)
 {
     MsvcBasicIos* ios = msvcp_ios_from_stream(self);
@@ -2411,19 +2467,62 @@ static int msvcp_is_scan_integer(void* self, int* neg_out, unsigned long long* m
         (void)msvcp_sb_a_sbumpc(sb);
         c = msvcp_sb_a_sgetc(sb);
     }
+    const int basefield = ios->fmtfl & 0x0E00;
+    int base = 10;
+    if (basefield == 0x0400)
+    {
+        base = 8;
+    }
+    else if (basefield == 0x0800)
+    {
+        base = 16;
+    }
+    else if (basefield == 0)
+    {
+        base = 0; /* auto-detect: 0x/0X -> 16, leading 0 -> 8, else 10 */
+    }
     int any = 0;
     int ovf = 0;
     unsigned long long v = 0;
-    while (c >= '0' && c <= '9')
+    if ((base == 16 || base == 0) && c == '0')
     {
-        const unsigned long long digit = (unsigned long long)(c - '0');
-        if (v > (0xFFFFFFFFFFFFFFFFULL - digit) / 10ULL)
+        (void)msvcp_sb_a_sbumpc(sb);
+        c = msvcp_sb_a_sgetc(sb);
+        if (c == 'x' || c == 'X')
+        {
+            (void)msvcp_sb_a_sbumpc(sb);
+            c = msvcp_sb_a_sgetc(sb);
+            base = 16;
+        }
+        else
+        {
+            any = 1;
+            if (base == 0)
+            {
+                base = 8;
+            }
+        }
+    }
+    else if (base == 0)
+    {
+        base = 10;
+    }
+    for (;;)
+    {
+        const int d = msvcp_digit_val(c, base);
+        if (d < 0)
+        {
+            break;
+        }
+        const unsigned long long digit = (unsigned long long)d;
+        const unsigned long long b = (unsigned long long)base;
+        if (v > (0xFFFFFFFFFFFFFFFFULL - digit) / b)
         {
             ovf = 1;
         }
         else
         {
-            v = v * 10ULL + digit;
+            v = v * b + digit;
         }
         any = 1;
         (void)msvcp_sb_a_sbumpc(sb);
@@ -2442,6 +2541,29 @@ static int msvcp_is_scan_integer(void* self, int* neg_out, unsigned long long* m
     *mag_out = v;
     *ovf_out = ovf;
     return 1;
+}
+
+static double msvcp_pow10_pos(int exp)
+{
+    static const double kSmall[16] = {
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    };
+    double r = kSmall[exp & 15];
+    int e = exp >> 4;
+    double base = 1e16;
+    while (e > 0)
+    {
+        if (e & 1)
+        {
+            r *= base;
+        }
+        e >>= 1;
+        if (e > 0)
+        {
+            base *= base;
+        }
+    }
+    return r;
 }
 
 static int msvcp_is_scan_double(void* self, double* out)
@@ -2465,10 +2587,25 @@ static int msvcp_is_scan_double(void* self, double* out)
         c = msvcp_sb_a_sgetc(sb);
     }
     int any = 0;
-    double val = 0.0;
+    int sig_digits = 0;
+    int dec_exp = 0;
+    unsigned long long sig = 0;
     while (c >= '0' && c <= '9')
     {
-        val = val * 10.0 + (double)(c - '0');
+        const int d = c - '0';
+        if (sig_digits == 0 && d == 0)
+        {
+            /* Leading zero: valid digit, no change to significant digits or exponent. */
+        }
+        else if (sig_digits < 19)
+        {
+            sig = sig * 10ULL + (unsigned long long)d;
+            ++sig_digits;
+        }
+        else if (dec_exp < 100000)
+        {
+            ++dec_exp;
+        }
         any = 1;
         (void)msvcp_sb_a_sbumpc(sb);
         c = msvcp_sb_a_sgetc(sb);
@@ -2477,17 +2614,64 @@ static int msvcp_is_scan_double(void* self, double* out)
     {
         (void)msvcp_sb_a_sbumpc(sb);
         c = msvcp_sb_a_sgetc(sb);
-        double scale = 1.0;
-        double frac = 0.0;
         while (c >= '0' && c <= '9')
         {
-            frac = frac * 10.0 + (double)(c - '0');
-            scale *= 10.0;
+            const int d = c - '0';
+            if (sig_digits == 0 && d == 0)
+            {
+                if (dec_exp > -100000)
+                {
+                    --dec_exp;
+                }
+            }
+            else if (sig_digits < 19)
+            {
+                sig = sig * 10ULL + (unsigned long long)d;
+                ++sig_digits;
+                if (dec_exp > -100000)
+                {
+                    --dec_exp;
+                }
+            }
             any = 1;
             (void)msvcp_sb_a_sbumpc(sb);
             c = msvcp_sb_a_sgetc(sb);
         }
-        val += frac / scale;
+    }
+    if (any && (c == 'e' || c == 'E'))
+    {
+        (void)msvcp_sb_a_sbumpc(sb);
+        c = msvcp_sb_a_sgetc(sb);
+        int exp_neg = 0;
+        if (c == '-' || c == '+')
+        {
+            exp_neg = (c == '-');
+            (void)msvcp_sb_a_sbumpc(sb);
+            c = msvcp_sb_a_sgetc(sb);
+        }
+        int exp_any = 0;
+        int exp_val = 0;
+        while (c >= '0' && c <= '9')
+        {
+            if (exp_val < 100000)
+            {
+                exp_val = exp_val * 10 + (c - '0');
+            }
+            exp_any = 1;
+            (void)msvcp_sb_a_sbumpc(sb);
+            c = msvcp_sb_a_sgetc(sb);
+        }
+        if (!exp_any)
+        {
+            if (c == -1)
+            {
+                ios->mystate |= 1;
+            }
+            ios->mystate |= 2;
+            *out = 0.0;
+            return 0;
+        }
+        dec_exp += exp_neg ? -exp_val : exp_val;
     }
     if (c == -1)
     {
@@ -2496,7 +2680,54 @@ static int msvcp_is_scan_double(void* self, double* out)
     if (!any)
     {
         ios->mystate |= 2;
+        *out = 0.0;
         return 0;
+    }
+    double val = 0.0;
+    if (sig != 0)
+    {
+        if (dec_exp > 308)
+        {
+            val = __builtin_huge_val();
+            ios->mystate |= 2;
+        }
+        else if (dec_exp > 0)
+        {
+            val = (double)sig * msvcp_pow10_pos(dec_exp);
+            if (val == __builtin_huge_val())
+            {
+                ios->mystate |= 2;
+            }
+        }
+        else if (dec_exp < 0)
+        {
+            const int p = -dec_exp;
+            if (p > 350)
+            {
+                val = 0.0;
+                ios->mystate |= 2;
+            }
+            else if (p > 308)
+            {
+                val = ((double)sig / msvcp_pow10_pos(300)) / msvcp_pow10_pos(p - 300);
+                if (val == 0.0)
+                {
+                    ios->mystate |= 2;
+                }
+            }
+            else
+            {
+                val = (double)sig / msvcp_pow10_pos(p);
+                if (val == 0.0)
+                {
+                    ios->mystate |= 2;
+                }
+            }
+        }
+        else
+        {
+            val = (double)sig;
+        }
     }
     *out = neg ? -val : val;
     return 1;
@@ -2623,9 +2854,27 @@ __declspec(dllexport) void* msvcp_is_ext_f32(void* self, float* out)
     }
     double v = 0.0;
     const int r = msvcp_is_scan_double(self, &v);
-    if (r >= 0)
+    if (r == 0)
     {
-        *out = (float)v;
+        *out = 0.0f;
+    }
+    else if (r == 1)
+    {
+        const double av = v < 0.0 ? -v : v;
+        if (av > 3.4028234663852886e+38)
+        {
+            *out = (v < 0.0) ? -__builtin_huge_valf() : __builtin_huge_valf();
+            msvcp_is_fail(self);
+        }
+        else
+        {
+            const float fv = (float)v;
+            if (v != 0.0 && fv == 0.0f)
+            {
+                msvcp_is_fail(self);
+            }
+            *out = fv;
+        }
     }
     return self;
 }
@@ -2642,6 +2891,16 @@ __declspec(dllexport) void* msvcp_is_ext_f64(void* self, double* out)
     if (r >= 0)
     {
         *out = v;
+    }
+    return self;
+}
+
+__declspec(dllexport) void* msvcp_is_ext_manip_ios(void* self, void* (*fn)(void*))
+{
+    MsvcBasicIos* ios = msvcp_ios_from_stream(self);
+    if (fn && ios)
+    {
+        (void)fn(ios);
     }
     return self;
 }

@@ -1616,20 +1616,23 @@ out-of-line runtime those headers import.
 - **REAL: narrow iostreams.** `std::cout`, `std::cerr`, `std::clog` write fd 1
   through `SYS_WRITE`; `std::cin` reads the kernel stdin ring through
   `SYS_STDIN_READ`. Extraction follows MSVC `num_get`: no digit stores 0 and
-  sets failbit, integer overflow clamps to the type limit and sets failbit,
-  a null destination fails the stream. Inserters for `int` / `unsigned` / `long long` /
-  `unsigned long long` / `float` / `double`, extractors for the same, `put` /
-  `write` / `read` / `peek`, `setw` (`setprecision` is stored but has no
-  effect on output). The base `streambuf` virtuals the DLL calls answer as the
-  STL base class does (eof from `overflow` / `underflow` / `pbackfail`,
-  `pos_type(-1)` from `seekoff` / `seekpos`). GAP: decimal only (no
-  hex/octal basefield, no exponent form), no `wcin`, no `std::getline`
-  instantiation, `cerr` is not a separate stream (it shares stdout), `cout`
-  does not honour `std::hex` / `showbase` and the other format flags, and
-  `double` prints as fixed point with up to four decimals (not `%g`); NaN
-  prints `nan`, an infinity or any finite value of magnitude >= 2^64 prints
-  `inf` / `-inf`, and a negative value that rounds to zero (including `-0.0`)
-  prints `-0`.
+  sets failbit, integer extraction honours `ios_base::basefield` (`dec`, `oct`,
+  `hex` with optional `0x`/`0X`, and `basefield == 0` auto-detect for `0x`/`0`/decimal)
+  and clamps overflow to the type limit with failbit, floating-point extraction
+  handles `e`/`E` exponents with `+/-HUGE_VAL` on overflow and `0.0` on underflow
+  (both setting failbit), and a null destination fails the stream. Inserters for
+  `int` / `unsigned` / `long long` / `unsigned long long` / `float` / `double`,
+  extractors for the same plus `ios_base` manipulators, `ios_base::flags` /
+  `setf` / `unsetf`, `put` / `write` / `read` / `peek`, `setw` (`setprecision` is
+  stored but has no effect on output). The base `streambuf` virtuals the DLL calls
+  answer as the STL base class does (eof from `overflow` / `underflow` / `pbackfail`,
+  `pos_type(-1)` from `seekoff` / `seekpos`). GAP: no locale digit grouping, no
+  `wcin`, no `std::getline` instantiation, `cerr` is not a separate stream (it
+  shares stdout), `cout` does not honour `std::hex` / `showbase` and the other
+  format flags, and `double` prints as fixed point with up to four decimals (not
+  `%g`); NaN prints `nan`, an infinity or any finite value of magnitude >= 2^64
+  prints `inf` / `-inf`, and a negative value that rounds to zero (including
+  `-0.0`) prints `-0`.
 - **REAL: `std::random_device`** (`?_Random_device@std@@YAIXZ`): 4 bytes from
   the kernel CSPRNG (`SYS_RANDOM_BYTES`); when the kernel cannot supply them it
   throws `std::runtime_error` through `_Xruntime_error` instead of returning a
@@ -1639,21 +1642,24 @@ out-of-line runtime those headers import.
   classic-locale shims (identity conversions, no real facet objects); `_Strcoll`
   / `_Strxfrm` compare bytes. `std::locale("")` and facet lookups beyond the
   classic set do not work.
-- **GAP: `std::system_error`.** `_Throw_Cpp_error(code)` takes MSVC's own
-  codes (0 busy, 1 invalid argument, 2 no such process, 3 not enough memory,
-  4 operation not permitted, 5 deadlock, 6 try again) and throws a
-  `std::runtime_error` with the STL's `thread0.cpp` message for that code;
-  `_Throw_C_error(code)` remaps a `_Thrd_*` result onto those codes the way
-  `thread0.cpp` does (nomem/timedout to try-again, busy to busy, error to
-  invalid argument; success or unknown aborts). There are no `error_category`
-  objects and the DLL throws `runtime_error` where the STL throws
-  `system_error` (`what()` is the bare message, where the STL's
-  `_System_error::_Makestr` appends `": "` and the category message), so
-  `catch (std::system_error&)` does not match. GAP: `regex_error::what()`
-  returns the bare class name, not MSVC's per-error text. GAP: a by-value
-  catch of a heap-message exception leaks the message copy until
-  `vcruntime140`'s `__std_exception_destroy` frees it (it is a no-op today). `_Syserror_map` /
-  `_Winerror_map` / `_Winerror_message` / `uncaught_exception(s)` return 0.
+- **REAL: `std::system_error` and `error_category`.** `generic_category()`,
+  `system_category()`, and `iostream_category()` expose MSVC x64's 16-byte
+  `error_category` layout (`_Addr` sentinels 3 / 7 / 5 so cross-module
+  `operator==` matches header-inline categories) and full 6-slot vftable
+  (`dtor`, `name`, `message`, `default_error_condition`,
+  `equivalent(error_code, int)`, `equivalent(int, error_condition)`).
+  `_Syserror_map`, `_Winerror_map`, `_Winerror_message`, and MSVC's
+  `__std_system_error_allocate_message` / `__std_system_error_deallocate_message` /
+  `__std_get_string_size_without_trailing_whitespace` implement the full
+  POSIX/Win32 tables. `_Throw_Cpp_error(code)` and `_Throw_C_error(code)` throw
+  a real 40-byte `std::system_error` (`system_error -> _System_error ->
+  runtime_error -> exception`) carrying `error_code(errc, generic_category())`
+  and MSVC's composed `"<msg>: <category message>"` `what()`, pinned by
+  `test_msvcp140_system_error_w4` and `msvcp_pe`. Remaining GAPs:
+  `regex_error::what()` returns the bare class name, not MSVC's per-error text;
+  a by-value catch of a heap-message exception leaks the message copy until
+  `vcruntime140`'s `__std_exception_destroy` frees it (it is a no-op today);
+  `uncaught_exception(s)` return 0.
 
 Importing `vcruntime140.dll` (`_CxxThrowException`, `__current_exception`) and
 `ntdll.dll` (`RtlLookupFunctionEntry`) makes `msvcp140.dll` load those two DLLs

@@ -6355,6 +6355,13 @@ if(NOT MSVC)
     target_compile_options(test_b1m_msvcp140_mtx_timedlock PRIVATE ${_b1m_msvcp140_host_flags})
     target_link_libraries(test_b1m_msvcp140_mtx_timedlock PRIVATE Threads::Threads)
     add_test(NAME b1m_msvcp140_mtx_timedlock COMMAND test_b1m_msvcp140_mtx_timedlock)
+
+    # W4-4: msvcp140 std::system_error, error_category (generic/system/iostream),
+    # _Syserror_map/_Winerror_map/_Winerror_message/__std_system_error_* ABI, and
+    # _Throw_C_error/_Throw_Cpp_error EH metadata + thrown object layout.
+    add_executable(test_msvcp140_system_error_w4 test_msvcp140_system_error_w4.c)
+    target_compile_options(test_msvcp140_system_error_w4 PRIVATE ${_b1m_msvcp140_host_flags})
+    add_test(NAME msvcp140_system_error_w4 COMMAND test_msvcp140_system_error_w4)
 endif()
 
 # sc: sealing console follow-up. kernel/security/seal_console.cpp compiled

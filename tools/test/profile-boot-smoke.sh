@@ -349,6 +349,8 @@ case "${PROFILE}" in
             "[msvcp] x-unwind-dtor: PASS"
             "[msvcp] x-regex-error: PASS"
             "[msvcp] throw-errors: PASS"
+            "[msvcp] system-error-cats: PASS"
+            "[msvcp] istream-numbers: PASS"
             "[msvcp] eptr-roundtrip: PASS"
             "[msvcp] eptr-extra: PASS"
             "[msvcp] cout-text: hello from std::cout"

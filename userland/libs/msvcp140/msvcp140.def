@@ -19,10 +19,16 @@ EXPORTS
     ?_Throw_C_error@std@@YAXH@Z                   = msvcp_throw_c_error
     ?_Throw_Cpp_error@std@@YAXH@Z                 = msvcp_throw_cpp_error
 
-    ; Err-map & exception-state helpers -> return 0 / NULL
-    ?_Syserror_map@std@@YAPEBDH@Z                 = msvcp_return_zero
-    ?_Winerror_map@std@@YAHH@Z                    = msvcp_return_zero
-    ?_Winerror_message@std@@YAKKPEADK@Z           = msvcp_return_zero
+    ; std::error_category / system_error ABI & err-map helpers (msvcp140_throw.c)
+    ?_Syserror_map@std@@YAPEBDH@Z                 = msvcp_syserror_map
+    ?_Winerror_map@std@@YAHH@Z                    = msvcp_winerror_map
+    ?_Winerror_message@std@@YAKKPEADK@Z           = msvcp_winerror_message
+    ?generic_category@std@@YAAEBVerror_category@1@XZ  = msvcp_generic_category
+    ?iostream_category@std@@YAAEBVerror_category@1@XZ = msvcp_iostream_category
+    ?system_category@std@@YAAEBVerror_category@1@XZ   = msvcp_system_category
+    __std_get_string_size_without_trailing_whitespace
+    __std_system_error_allocate_message
+    __std_system_error_deallocate_message
     ?uncaught_exception@std@@YA_NXZ               = msvcp_return_zero
     ?uncaught_exceptions@std@@YAHXZ               = msvcp_return_zero
     ?_Random_device@std@@YAIXZ                    = msvcp_random_device
@@ -162,6 +168,10 @@ EXPORTS
     ?tie@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_ostream@DU?$char_traits@D@std@@@2@XZ = msvcp_ios_tie
     ?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADXZ = msvcp_ios_fill
     ?flags@ios_base@std@@QEBAHXZ = msvcp_ios_flags
+    ?flags@ios_base@std@@QEAAHH@Z = msvcp_ios_flags_set
+    ?setf@ios_base@std@@QEAAHH@Z = msvcp_ios_setf1
+    ?setf@ios_base@std@@QEAAHHH@Z = msvcp_ios_setf2
+    ?unsetf@ios_base@std@@QEAAXH@Z = msvcp_ios_unsetf
     ?width@ios_base@std@@QEBA_JXZ = msvcp_ios_width_get
     ?width@ios_base@std@@QEAA_J_J@Z = msvcp_ios_width_set
     ?precision@ios_base@std@@QEAA_J_J@Z = msvcp_ios_prec_set
@@ -187,6 +197,9 @@ EXPORTS
     ??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ = msvcp_void_nop
     ??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ = msvcp_void_nop
     ??1?$basic_iostream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ = msvcp_void_nop
+    ??_D?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ = msvcp_void_nop
+    ??_D?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAXXZ = msvcp_void_nop
+    ??_D?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAAXXZ = msvcp_void_nop
 
     ; basic_ostream methods & inserters
     ?put@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@D@Z = msvcp_os_put
@@ -225,6 +238,7 @@ EXPORTS
     ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAN@Z = msvcp_is_ext_f64
     ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAM@Z = msvcp_is_ext_f32
     ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_K@Z = msvcp_is_ext_u64
+    ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z = msvcp_is_ext_manip_ios
 
     ; iomanip
     ?setw@std@@YA?AU?$_Smanip@_J@1@_J@Z = msvcp_setw
@@ -323,6 +337,10 @@ EXPORTS
     msvcp_ios_tie
     msvcp_ios_fill
     msvcp_ios_flags
+    msvcp_ios_flags_set
+    msvcp_ios_setf1
+    msvcp_ios_setf2
+    msvcp_ios_unsetf
     msvcp_ios_width_get
     msvcp_ios_width_set
     msvcp_ios_prec_set
@@ -390,6 +408,12 @@ EXPORTS
     msvcp_xregex_error
     msvcp_throw_c_error
     msvcp_throw_cpp_error
+    msvcp_syserror_map
+    msvcp_winerror_map
+    msvcp_winerror_message
+    msvcp_generic_category
+    msvcp_iostream_category
+    msvcp_system_category
     msvcp_eptr_create
     msvcp_eptr_destroy
     msvcp_eptr_copy
@@ -408,6 +432,7 @@ EXPORTS
     msvcp_is_ext_u32
     msvcp_is_ext_i64
     msvcp_is_ext_f64
+    msvcp_is_ext_manip_ios
     g_msvcp_id_cnt DATA
     g_msvcp_id_codecvt_a DATA
     g_msvcp_id_codecvt_w DATA

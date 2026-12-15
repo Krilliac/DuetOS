@@ -28,12 +28,14 @@
  * runs on top of the stack, so the temporary outlives the catch body;
  * the EH engine destroys it through ThrowInfo.pmfnUnwind afterwards.
  *
- * Object layout (x64, matches vcruntime_exception.h):
+ * Object layout (x64, matches vcruntime_exception.h / <system_error>):
  *     +0  vftable   [-1] = RTTICompleteObjectLocator, [0] = scalar
  *                   deleting dtor, [1] = what()
  *     +8  const char* _What
  *     +16 bool _DoFree          (message heap-owned, freed by the dtor)
- *     +24 error_type _Err       (std::regex_error only; size 32)
+ *     +24 error_type _Err       (std::regex_error, size 32) or
+ *         int _Mycode._Myval    (std::_System_error / std::system_error)
+ *     +32 const error_category* _Mycode._Mycat (std::system_error, size 40)
  */
 
 typedef unsigned char u8;
@@ -54,11 +56,19 @@ typedef long long i64;
  * Imports and DLL-internal helpers
  * ------------------------------------------------------------------ */
 
+#ifdef DUETOS_MSVCP140_HOST_TEST
+static char msvcp_host_image_base_anchor;
+#define __ImageBase msvcp_host_image_base_anchor
+static NORETURN void _CxxThrowException(void* object, const void* throw_info);
+static void** __current_exception(void);
+static void* RtlLookupFunctionEntry(u64 pc, u64* image_base, void* history);
+#else
 extern char __ImageBase;
 
 __declspec(dllimport) NORETURN void _CxxThrowException(void* object, const void* throw_info);
 __declspec(dllimport) void** __current_exception(void);
 __declspec(dllimport) void* RtlLookupFunctionEntry(u64 pc, u64* image_base, void* history);
+#endif
 
 #include "msvcp140_internal.h"
 
@@ -88,10 +98,563 @@ static i32 rva_of(const void* p)
 }
 
 /* ------------------------------------------------------------------
+ * std::error_category, _Syserror_map, _Winerror_map, _Winerror_message,
+ * and MSVC __std_system_error_* ABI helpers.
+ *
+ * Matches MSVC x64 <system_error> / syserror.cpp / syserror_import_lib.cpp:
+ *   - std::error_category is 16 bytes: { vptr, uintptr_t _Addr } where
+ *     _Generic_addr = 3, _Iostream_addr = 5, _System_addr = 7. MSVC's
+ *     inline operator== compares _Addr, so categories created inside
+ *     msvcp140.dll compare equal to header-inline instances in any PE.
+ *   - std::error_category vftable order (MSVC reverses overloaded virtuals):
+ *       [0] scalar/vector deleting dtor
+ *       [1] const char* name() const noexcept
+ *       [2] std::string message(int) const               (sret in RDX)
+ *       [3] error_condition default_error_condition(int) (sret in RDX)
+ *       [4] bool equivalent(const error_code&, int) const
+ *       [5] bool equivalent(int, const error_condition&) const
+ * ------------------------------------------------------------------ */
+
+enum
+{
+    MSVC_ERRCAT_GENERIC_ADDR = 3,
+    MSVC_ERRCAT_IOSTREAM_ADDR = 5,
+    MSVC_ERRCAT_SYSTEM_ADDR = 7
+};
+
+typedef struct MsvcErrorCategory MsvcErrorCategory;
+
+typedef struct
+{
+    i32 val;
+    i32 pad;
+    const MsvcErrorCategory* cat;
+} MsvcErrorCode;
+
+typedef struct
+{
+    i32 val;
+    i32 pad;
+    const MsvcErrorCategory* cat;
+} MsvcErrorCondition;
+
+struct MsvcErrorCategory
+{
+    const void* vptr;
+    u64 addr;
+};
+
+/* Release x64 MSVC std::string (32 bytes, SSO capacity 15). */
+typedef struct
+{
+    union
+    {
+        char buf[16];
+        char* ptr;
+    } bx;
+    u64 size;
+    u64 res;
+} MsvcString;
+
+_Static_assert(sizeof(MsvcErrorCategory) == 16, "MSVC std::error_category is 16 bytes on x64");
+_Static_assert(sizeof(MsvcErrorCode) == 16, "MSVC std::error_code is 16 bytes on x64");
+_Static_assert(sizeof(MsvcErrorCondition) == 16, "MSVC std::error_condition is 16 bytes on x64");
+_Static_assert(sizeof(MsvcString) == 32, "MSVC std::string is 32 bytes on x64");
+
+typedef struct
+{
+    i32 code;
+    const char* name;
+} SysErrEntry;
+
+/* MSVC xerrc.h + syserror.cpp _Sys_errtab[] (79 entries). */
+static const SysErrEntry k_sys_errtab[] = {
+    {0, "success"},
+    {1, "operation not permitted"},
+    {2, "no such file or directory"},
+    {3, "no such process"},
+    {4, "interrupted"},
+    {5, "io error"},
+    {6, "no such device or address"},
+    {7, "argument list too long"},
+    {8, "executable format error"},
+    {9, "bad file descriptor"},
+    {10, "no child process"},
+    {11, "resource unavailable try again"},
+    {12, "not enough memory"},
+    {13, "permission denied"},
+    {14, "bad address"},
+    {16, "device or resource busy"},
+    {17, "file exists"},
+    {18, "cross device link"},
+    {19, "no such device"},
+    {20, "not a directory"},
+    {21, "is a directory"},
+    {22, "invalid argument"},
+    {23, "too many files open in system"},
+    {24, "too many files open"},
+    {25, "inappropriate io control operation"},
+    {27, "file too large"},
+    {28, "no space on device"},
+    {29, "invalid seek"},
+    {30, "read only file system"},
+    {31, "too many links"},
+    {32, "broken pipe"},
+    {33, "argument out of domain"},
+    {34, "result out of range"},
+    {36, "resource deadlock would occur"},
+    {38, "filename too long"},
+    {39, "no lock available"},
+    {40, "function not supported"},
+    {41, "directory not empty"},
+    {42, "illegal byte sequence"},
+    {100, "address in use"},
+    {101, "address not available"},
+    {102, "address family not supported"},
+    {103, "connection already in progress"},
+    {104, "bad message"},
+    {105, "operation canceled"},
+    {106, "connection aborted"},
+    {107, "connection refused"},
+    {108, "connection reset"},
+    {109, "destination address required"},
+    {110, "host unreachable"},
+    {111, "identifier removed"},
+    {112, "operation in progress"},
+    {113, "already connected"},
+    {114, "too many symbolic link levels"},
+    {115, "message size"},
+    {116, "network down"},
+    {117, "network reset"},
+    {118, "network unreachable"},
+    {119, "no buffer space"},
+    {120, "no message available"},
+    {121, "no link"},
+    {122, "no message"},
+    {123, "no protocol option"},
+    {124, "no stream resources"},
+    {125, "not a stream"},
+    {126, "not connected"},
+    {127, "state not recoverable"},
+    {128, "not a socket"},
+    {129, "not supported"},
+    {130, "operation not supported"},
+    {132, "value too large"},
+    {133, "owner dead"},
+    {134, "protocol error"},
+    {135, "protocol not supported"},
+    {136, "wrong protocol type"},
+    {137, "stream timeout"},
+    {138, "timed out"},
+    {139, "text file busy"},
+    {140, "operation would block"},
+};
+
+typedef struct
+{
+    i32 win_code;
+    i32 posix_code;
+} WinErrEntry;
+
+/* MSVC syserror.cpp _Win_errtab[] (84 entries, Win32/WSA -> MSVC errc). */
+static const WinErrEntry k_win_errtab[] = {
+    {1, 40},      /* ERROR_INVALID_FUNCTION -> function_not_supported */
+    {2, 2},       /* ERROR_FILE_NOT_FOUND -> no_such_file_or_directory */
+    {3, 2},       /* ERROR_PATH_NOT_FOUND -> no_such_file_or_directory */
+    {4, 24},      /* ERROR_TOO_MANY_OPEN_FILES -> too_many_files_open */
+    {5, 13},      /* ERROR_ACCESS_DENIED -> permission_denied */
+    {6, 22},      /* ERROR_INVALID_HANDLE -> invalid_argument */
+    {8, 12},      /* ERROR_NOT_ENOUGH_MEMORY -> not_enough_memory */
+    {12, 13},     /* ERROR_INVALID_ACCESS -> permission_denied */
+    {14, 12},     /* ERROR_OUTOFMEMORY -> not_enough_memory */
+    {15, 19},     /* ERROR_INVALID_DRIVE -> no_such_device */
+    {16, 13},     /* ERROR_CURRENT_DIRECTORY -> permission_denied */
+    {17, 18},     /* ERROR_NOT_SAME_DEVICE -> cross_device_link */
+    {19, 13},     /* ERROR_WRITE_PROTECT -> permission_denied */
+    {20, 19},     /* ERROR_BAD_UNIT -> no_such_device */
+    {21, 11},     /* ERROR_NOT_READY -> resource_unavailable_try_again */
+    {25, 5},      /* ERROR_SEEK -> io_error */
+    {29, 5},      /* ERROR_WRITE_FAULT -> io_error */
+    {30, 5},      /* ERROR_READ_FAULT -> io_error */
+    {32, 13},     /* ERROR_SHARING_VIOLATION -> permission_denied */
+    {33, 39},     /* ERROR_LOCK_VIOLATION -> no_lock_available */
+    {39, 28},     /* ERROR_HANDLE_DISK_FULL -> no_space_on_device */
+    {50, 129},    /* ERROR_NOT_SUPPORTED -> not_supported */
+    {53, 2},      /* ERROR_BAD_NETPATH -> no_such_file_or_directory */
+    {55, 19},     /* ERROR_DEV_NOT_EXIST -> no_such_device */
+    {67, 2},      /* ERROR_BAD_NET_NAME -> no_such_file_or_directory */
+    {80, 17},     /* ERROR_FILE_EXISTS -> file_exists */
+    {82, 13},     /* ERROR_CANNOT_MAKE -> permission_denied */
+    {87, 22},     /* ERROR_INVALID_PARAMETER -> invalid_argument */
+    {109, 32},    /* ERROR_BROKEN_PIPE -> broken_pipe */
+    {110, 5},     /* ERROR_OPEN_FAILED -> io_error */
+    {111, 38},    /* ERROR_BUFFER_OVERFLOW -> filename_too_long */
+    {112, 28},    /* ERROR_DISK_FULL -> no_space_on_device */
+    {121, 138},   /* ERROR_SEM_TIMEOUT -> timed_out */
+    {123, 2},     /* ERROR_INVALID_NAME -> no_such_file_or_directory */
+    {131, 22},    /* ERROR_NEGATIVE_SEEK -> invalid_argument */
+    {142, 16},    /* ERROR_BUSY_DRIVE -> device_or_resource_busy */
+    {145, 41},    /* ERROR_DIR_NOT_EMPTY -> directory_not_empty */
+    {170, 16},    /* ERROR_BUSY -> device_or_resource_busy */
+    {183, 17},    /* ERROR_ALREADY_EXISTS -> file_exists */
+    {206, 38},    /* ERROR_FILENAME_EXCED_RANGE -> filename_too_long */
+    {212, 39},    /* ERROR_LOCKED -> no_lock_available */
+    {258, 138},   /* WAIT_TIMEOUT -> timed_out */
+    {267, 22},    /* ERROR_DIRECTORY -> invalid_argument */
+    {995, 105},   /* ERROR_OPERATION_ABORTED -> operation_canceled */
+    {998, 13},    /* ERROR_NOACCESS -> permission_denied */
+    {1011, 5},    /* ERROR_CANTOPEN -> io_error */
+    {1012, 5},    /* ERROR_CANTREAD -> io_error */
+    {1013, 5},    /* ERROR_CANTWRITE -> io_error */
+    {1237, 11},   /* ERROR_RETRY -> resource_unavailable_try_again */
+    {1460, 138},  /* ERROR_TIMEOUT -> timed_out */
+    {2401, 16},   /* ERROR_OPEN_FILES -> device_or_resource_busy */
+    {2404, 16},   /* ERROR_DEVICE_IN_USE -> device_or_resource_busy */
+    {4393, 22},   /* ERROR_REPARSE_TAG_INVALID -> invalid_argument */
+    {10004, 4},   /* WSAEINTR -> interrupted */
+    {10009, 9},   /* WSAEBADF -> bad_file_descriptor */
+    {10013, 13},  /* WSAEACCES -> permission_denied */
+    {10014, 14},  /* WSAEFAULT -> bad_address */
+    {10022, 22},  /* WSAEINVAL -> invalid_argument */
+    {10024, 24},  /* WSAEMFILE -> too_many_files_open */
+    {10035, 140}, /* WSAEWOULDBLOCK -> operation_would_block */
+    {10036, 112}, /* WSAEINPROGRESS -> operation_in_progress */
+    {10037, 103}, /* WSAEALREADY -> connection_already_in_progress */
+    {10038, 128}, /* WSAENOTSOCK -> not_a_socket */
+    {10039, 109}, /* WSAEDESTADDRREQ -> destination_address_required */
+    {10040, 115}, /* WSAEMSGSIZE -> message_size */
+    {10041, 136}, /* WSAEPROTOTYPE -> wrong_protocol_type */
+    {10042, 123}, /* WSAENOPROTOOPT -> no_protocol_option */
+    {10043, 135}, /* WSAEPROTONOSUPPORT -> protocol_not_supported */
+    {10045, 130}, /* WSAEOPNOTSUPP -> operation_not_supported */
+    {10047, 102}, /* WSAEAFNOSUPPORT -> address_family_not_supported */
+    {10048, 100}, /* WSAEADDRINUSE -> address_in_use */
+    {10049, 101}, /* WSAEADDRNOTAVAIL -> address_not_available */
+    {10050, 116}, /* WSAENETDOWN -> network_down */
+    {10051, 118}, /* WSAENETUNREACH -> network_unreachable */
+    {10052, 117}, /* WSAENETRESET -> network_reset */
+    {10053, 106}, /* WSAECONNABORTED -> connection_aborted */
+    {10054, 108}, /* WSAECONNRESET -> connection_reset */
+    {10055, 119}, /* WSAENOBUFS -> no_buffer_space */
+    {10056, 113}, /* WSAEISCONN -> already_connected */
+    {10057, 126}, /* WSAENOTCONN -> not_connected */
+    {10060, 138}, /* WSAETIMEDOUT -> timed_out */
+    {10061, 107}, /* WSAECONNREFUSED -> connection_refused */
+    {10063, 38},  /* WSAENAMETOOLONG -> filename_too_long */
+    {10065, 110}, /* WSAEHOSTUNREACH -> host_unreachable */
+};
+
+__declspec(dllexport) const char* msvcp_syserror_map(int errcode)
+{
+    for (u64 i = 0; i < sizeof(k_sys_errtab) / sizeof(k_sys_errtab[0]); ++i)
+    {
+        if (k_sys_errtab[i].code == errcode)
+        {
+            return k_sys_errtab[i].name;
+        }
+    }
+    return "unknown error";
+}
+
+__declspec(dllexport) int msvcp_winerror_map(int errcode)
+{
+    for (u64 i = 0; i < sizeof(k_win_errtab) / sizeof(k_win_errtab[0]); ++i)
+    {
+        if (k_win_errtab[i].win_code == errcode)
+        {
+            return k_win_errtab[i].posix_code;
+        }
+    }
+    return 0;
+}
+
+static const char* winerror_text(u32 msg_id)
+{
+    if (msg_id == 0)
+    {
+        return "The operation completed successfully.";
+    }
+    const int posix = msvcp_winerror_map((int)msg_id);
+    if (posix != 0)
+    {
+        return msvcp_syserror_map(posix);
+    }
+    return (const char*)0;
+}
+
+__declspec(dllexport) u64 __std_get_string_size_without_trailing_whitespace(const char* str, u64 size)
+{
+    if (!str)
+    {
+        return 0;
+    }
+    while (size != 0)
+    {
+        const char ch = str[size - 1];
+        if (ch != ' ' && ch != '\n' && ch != '\r' && ch != '\t' && ch != '\0')
+        {
+            break;
+        }
+        --size;
+    }
+    return size;
+}
+
+__declspec(dllexport) u32 msvcp_winerror_message(u32 msg_id, char* narrow, u32 size)
+{
+    if (!narrow || size == 0)
+    {
+        return 0;
+    }
+    const char* msg = winerror_text(msg_id);
+    if (!msg)
+    {
+        narrow[0] = '\0';
+        return 0;
+    }
+    u64 len = cstr_len(msg);
+    if (len >= (u64)size)
+    {
+        len = (u64)size - 1u;
+    }
+    mcopy(narrow, msg, len);
+    narrow[len] = '\0';
+    return (u32)__std_get_string_size_without_trailing_whitespace(narrow, len);
+}
+
+__declspec(dllexport) u64 __std_system_error_allocate_message(u32 msg_id, char** ptr_str)
+{
+    if (!ptr_str)
+    {
+        return 0;
+    }
+    *ptr_str = (char*)0;
+    const char* msg = winerror_text(msg_id);
+    if (!msg)
+    {
+        return 0;
+    }
+    const u64 len = cstr_len(msg);
+    char* copy = (char*)msvcp_alloc(len + 1u);
+    if (!copy)
+    {
+        return 0;
+    }
+    mcopy(copy, msg, len + 1u);
+    *ptr_str = copy;
+    return __std_get_string_size_without_trailing_whitespace(copy, len);
+}
+
+__declspec(dllexport) void __std_system_error_deallocate_message(char* str)
+{
+    if (str)
+    {
+        msvcp_free(str);
+    }
+}
+
+static MsvcString* msvc_string_init_cstr(MsvcString* out, const char* s)
+{
+    if (!out)
+    {
+        return (MsvcString*)0;
+    }
+    const char* src = s ? s : "";
+    const u64 len = cstr_len(src);
+    if (len <= 15u)
+    {
+        mcopy(out->bx.buf, src, len + 1u);
+        out->size = len;
+        out->res = 15u;
+        return out;
+    }
+    const u64 cap = len | 15u; /* MSVC _Alloc_mask = 15 -> multiple of 16 bytes allocated */
+    char* heap = (char*)msvcp_alloc(cap + 1u);
+    if (!heap)
+    {
+        out->bx.buf[0] = '\0';
+        out->size = 0;
+        out->res = 15u;
+        return out;
+    }
+    mcopy(heap, src, len + 1u);
+    out->bx.ptr = heap;
+    out->size = len;
+    out->res = cap;
+    return out;
+}
+
+static const MsvcErrorCategory g_generic_category;
+static const MsvcErrorCategory g_iostream_category;
+static const MsvcErrorCategory g_system_category;
+
+static void* errcat_dtor(void* self, u32 flags)
+{
+    (void)flags;
+    return self; /* immortal static singletons are never heap-freed */
+}
+
+static const char* generic_cat_name(const MsvcErrorCategory* self)
+{
+    (void)self;
+    return "generic";
+}
+
+static const char* iostream_cat_name(const MsvcErrorCategory* self)
+{
+    (void)self;
+    return "iostream";
+}
+
+static const char* system_cat_name(const MsvcErrorCategory* self)
+{
+    (void)self;
+    return "system";
+}
+
+static MsvcString* generic_cat_message(const MsvcErrorCategory* self, MsvcString* out, int errval)
+{
+    (void)self;
+    return msvc_string_init_cstr(out, msvcp_syserror_map(errval));
+}
+
+static MsvcString* iostream_cat_message(const MsvcErrorCategory* self, MsvcString* out, int errval)
+{
+    (void)self;
+    if (errval == 1)
+    {
+        return msvc_string_init_cstr(out, "iostream stream error");
+    }
+    return msvc_string_init_cstr(out, msvcp_syserror_map(errval));
+}
+
+static MsvcString* system_cat_message(const MsvcErrorCategory* self, MsvcString* out, int errval)
+{
+    (void)self;
+    const char* msg = winerror_text((u32)errval);
+    return msvc_string_init_cstr(out, msg ? msg : "unknown error");
+}
+
+static MsvcErrorCondition* errcat_default_error_condition(const MsvcErrorCategory* self, MsvcErrorCondition* out,
+                                                          int errval)
+{
+    if (out)
+    {
+        out->val = errval;
+        out->pad = 0;
+        out->cat = self;
+    }
+    return out;
+}
+
+static MsvcErrorCondition* system_cat_default_error_condition(const MsvcErrorCategory* self, MsvcErrorCondition* out,
+                                                              int errval)
+{
+    (void)self;
+    if (!out)
+    {
+        return (MsvcErrorCondition*)0;
+    }
+    out->pad = 0;
+    if (errval == 0)
+    {
+        out->val = 0;
+        out->cat = &g_generic_category;
+        return out;
+    }
+    const int posix = msvcp_winerror_map(errval);
+    if (posix == 0)
+    {
+        out->val = errval;
+        out->cat = &g_system_category;
+    }
+    else
+    {
+        out->val = posix;
+        out->cat = &g_generic_category;
+    }
+    return out;
+}
+
+/* Slot 4: virtual bool equivalent(const error_code&, int) const noexcept */
+static u8 errcat_equivalent_code(const MsvcErrorCategory* self, const MsvcErrorCode* code, int errval)
+{
+    if (!self || !code || !code->cat)
+    {
+        return 0;
+    }
+    return (self->addr == code->cat->addr && code->val == errval) ? 1u : 0u;
+}
+
+/* Slot 5: virtual bool equivalent(int, const error_condition&) const noexcept */
+static u8 errcat_equivalent_cond(const MsvcErrorCategory* self, int errval, const MsvcErrorCondition* cond)
+{
+    if (!self || !cond || !cond->cat)
+    {
+        return 0;
+    }
+    typedef MsvcErrorCondition* (*DefCondFn)(const MsvcErrorCategory*, MsvcErrorCondition*, int);
+    const void* const* vt = (const void* const*)self->vptr;
+    MsvcErrorCondition def;
+    ((DefCondFn)vt[3])(self, &def, errval);
+    return (def.cat && def.cat->addr == cond->cat->addr && def.val == cond->val) ? 1u : 0u;
+}
+
+/* vtables: index 0 is RTTI COL slot (unused by non-RTTI virtual calls); vptr points to &vt[1]. */
+static const void* const k_generic_cat_vt[7] = {
+    (const void*)0,
+    (const void*)errcat_dtor,
+    (const void*)generic_cat_name,
+    (const void*)generic_cat_message,
+    (const void*)errcat_default_error_condition,
+    (const void*)errcat_equivalent_code,
+    (const void*)errcat_equivalent_cond,
+};
+
+static const void* const k_iostream_cat_vt[7] = {
+    (const void*)0,
+    (const void*)errcat_dtor,
+    (const void*)iostream_cat_name,
+    (const void*)iostream_cat_message,
+    (const void*)errcat_default_error_condition,
+    (const void*)errcat_equivalent_code,
+    (const void*)errcat_equivalent_cond,
+};
+
+static const void* const k_system_cat_vt[7] = {
+    (const void*)0,
+    (const void*)errcat_dtor,
+    (const void*)system_cat_name,
+    (const void*)system_cat_message,
+    (const void*)system_cat_default_error_condition,
+    (const void*)errcat_equivalent_code,
+    (const void*)errcat_equivalent_cond,
+};
+
+static const MsvcErrorCategory g_generic_category = {&k_generic_cat_vt[1], MSVC_ERRCAT_GENERIC_ADDR};
+static const MsvcErrorCategory g_iostream_category = {&k_iostream_cat_vt[1], MSVC_ERRCAT_IOSTREAM_ADDR};
+static const MsvcErrorCategory g_system_category = {&k_system_cat_vt[1], MSVC_ERRCAT_SYSTEM_ADDR};
+
+__declspec(dllexport) const MsvcErrorCategory* msvcp_generic_category(void)
+{
+    return &g_generic_category;
+}
+
+__declspec(dllexport) const MsvcErrorCategory* msvcp_iostream_category(void)
+{
+    return &g_iostream_category;
+}
+
+__declspec(dllexport) const MsvcErrorCategory* msvcp_system_category(void)
+{
+    return &g_system_category;
+}
+
+/* ------------------------------------------------------------------
  * MSVC EH metadata (x64 layouts, all links are image-relative i32)
  * ------------------------------------------------------------------ */
 
-#define MAX_CHAIN 4 /* class + bases, deepest is regex_error -> runtime_error -> exception */
+#define MAX_CHAIN 4 /* class + bases: system_error -> _System_error -> runtime_error -> exception */
 
 typedef struct
 {
@@ -161,9 +724,14 @@ typedef struct
     const char* what;
     i32 do_free; /* bool, padded */
     i32 pad;
-    i32 err; /* regex_error only */
+    i32 err; /* regex_error::error_type OR _System_error::_Mycode._Myval */
     i32 pad2;
+    const MsvcErrorCategory* cat; /* _System_error::_Mycode._Mycat (size 40) */
 } ExcObj;
+
+_Static_assert(sizeof(ExcObj) == 40, "MSVC std::system_error is 40 bytes on x64");
+_Static_assert(__builtin_offsetof(ExcObj, err) == 24, "error_code._Myval sits at +24");
+_Static_assert(__builtin_offsetof(ExcObj, cat) == 32, "error_code._Mycat sits at +32");
 
 enum ExcClass
 {
@@ -175,6 +743,8 @@ enum ExcClass
     CLS_RUNTIME_ERROR,
     CLS_OVERFLOW_ERROR,
     CLS_REGEX_ERROR,
+    CLS_SYSTEM_ERROR_BASE,
+    CLS_SYSTEM_ERROR,
     CLS_BAD_ALLOC,
     CLS_BAD_FUNCTION_CALL,
     CLS_COUNT
@@ -196,6 +766,8 @@ static const ClassSpec k_class[CLS_COUNT] = {
     {".?AVruntime_error@std@@", CLS_EXCEPTION, 24},
     {".?AVoverflow_error@std@@", CLS_RUNTIME_ERROR, 24},
     {".?AVregex_error@std@@", CLS_RUNTIME_ERROR, 32},
+    {".?AV_System_error@std@@", CLS_RUNTIME_ERROR, 40},
+    {".?AVsystem_error@std@@", CLS_SYSTEM_ERROR_BASE, 40},
     {".?AVbad_alloc@std@@", CLS_EXCEPTION, 24},
     {".?AVbad_function_call@std@@", CLS_EXCEPTION, 24},
 };
@@ -290,6 +862,28 @@ static ExcObj* exc_copy32(ExcObj* dst, const ExcObj* src)
     return dst;
 }
 
+static ExcObj* exc_copy40(ExcObj* dst, const ExcObj* src)
+{
+    exc_copy_common(dst, src);
+    dst->err = src->err;
+    dst->pad2 = 0;
+    dst->cat = src->cat;
+    return dst;
+}
+
+static void* exc_copy_fn_for_size(u32 size)
+{
+    if (size == 40u)
+    {
+        return (void*)exc_copy40;
+    }
+    if (size == 32u)
+    {
+        return (void*)exc_copy32;
+    }
+    return (void*)exc_copy24;
+}
+
 static void eh_build(void)
 {
     for (int c = 0; c < CLS_COUNT; ++c)
@@ -320,7 +914,7 @@ static void eh_build(void)
             ct->pdisp = -1;
             ct->vdisp = 0;
             ct->size_or_offset = (i32)k_class[cls].size;
-            ct->copy_function = rva_of((k_class[cls].size == 32) ? (void*)exc_copy32 : (void*)exc_copy24);
+            ct->copy_function = rva_of(exc_copy_fn_for_size(k_class[cls].size));
             g_ca[c].types[j] = rva_of(ct);
 
             BaseClassDesc* bd = &g_bcd[c][j];
@@ -380,7 +974,7 @@ static void eh_ensure(void)
 /* Build the exception object on this frame and throw it. `message` is
  * duplicated onto the heap when `own` (the caller's buffer may be a
  * temporary std::string); static messages are referenced as-is. */
-static NORETURN void throw_class(int cls, const char* message, int own, int err)
+static NORETURN void throw_class_cat(int cls, const char* message, int own, int err, const MsvcErrorCategory* cat)
 {
     eh_ensure();
     ExcObj obj;
@@ -390,6 +984,7 @@ static NORETURN void throw_class(int cls, const char* message, int own, int err)
     obj.pad = 0;
     obj.err = err;
     obj.pad2 = 0;
+    obj.cat = cat;
     if (own && message)
     {
         char* copy = dup_cstr(message);
@@ -401,6 +996,11 @@ static NORETURN void throw_class(int cls, const char* message, int own, int err)
     }
     _CxxThrowException(&obj, &g_ti[cls]);
     DUET_USER_TRAP_UNREACHABLE();
+}
+
+static NORETURN void throw_class(int cls, const char* message, int own, int err)
+{
+    throw_class_cat(cls, message, own, err, (const MsvcErrorCategory*)0);
 }
 
 /* ------------------------------------------------------------------
@@ -448,21 +1048,29 @@ __declspec(dllexport) NORETURN void msvcp_xregex_error(int error_type)
     throw_class(CLS_REGEX_ERROR, "regex_error", 0, error_type);
 }
 
-/* _Throw_Cpp_error(int) takes MSVC's own error codes (microsoft/STL xthreads.h) and
- * uses the message from thread0.cpp's msgs[] table. _Throw_C_error(int) takes a
- * _Thrd_* result and remaps it to those codes as thread0.cpp does; success or an
- * unknown result aborts. DIFFERENCE: the STL throws std::system_error; this DLL
- * throws std::runtime_error carrying the bare message, so a PE's
- * `catch (const std::system_error&)` does NOT match here while
- * `catch (std::runtime_error&)` and `catch (std::exception&)` do. */
-static const char* const k_cpp_error_msgs[] = {
-    "device or resource busy",        /* 0 _BUSY */
-    "invalid argument",               /* 1 _INVALID_ARGUMENT */
-    "no such process",                /* 2 _NO_SUCH_PROCESS */
-    "not enough memory",              /* 3 _NOT_ENOUGH_MEMORY */
-    "operation not permitted",        /* 4 _OPERATION_NOT_PERMITTED */
-    "resource deadlock would occur",  /* 5 _RESOURCE_DEADLOCK_WOULD_OCCUR */
-    "resource unavailable try again", /* 6 _RESOURCE_UNAVAILABLE_TRY_AGAIN */
+/* _Throw_Cpp_error(int) takes MSVC's own error codes (microsoft/STL xthreads.h / thread0.cpp)
+ * and throws std::system_error(codes[code], std::generic_category(), msgs[code]).
+ * _System_error::_Makestr composes "<msg>: <category.message(code)>", which is static here so
+ * even not_enough_memory throws without heap allocation. _Throw_C_error(int) maps a _Thrd_*
+ * result onto those codes (success or unknown aborts via terminate). */
+static const char* const k_cpp_error_full_msgs[] = {
+    "device or resource busy: device or resource busy",             /* 0 _BUSY (EBUSY=16) */
+    "invalid argument: invalid argument",                           /* 1 _INVALID_ARGUMENT (EINVAL=22) */
+    "no such process: no such process",                             /* 2 _NO_SUCH_PROCESS (ESRCH=3) */
+    "not enough memory: not enough memory",                         /* 3 _NOT_ENOUGH_MEMORY (ENOMEM=12) */
+    "operation not permitted: operation not permitted",             /* 4 _OPERATION_NOT_PERMITTED (EPERM=1) */
+    "resource deadlock would occur: resource deadlock would occur", /* 5 _RESOURCE_DEADLOCK_WOULD_OCCUR (EDEADLK=36) */
+    "resource unavailable try again: resource unavailable try again", /* 6 _RESOURCE_UNAVAILABLE_TRY_AGAIN (EAGAIN=11) */
+};
+
+static const i32 k_cpp_error_posix[] = {
+    16, /* errc::device_or_resource_busy */
+    22, /* errc::invalid_argument */
+    3,  /* errc::no_such_process */
+    12, /* errc::not_enough_memory */
+    1,  /* errc::operation_not_permitted */
+    36, /* errc::resource_deadlock_would_occur */
+    11, /* errc::resource_unavailable_try_again */
 };
 
 enum
@@ -474,14 +1082,11 @@ enum
 
 __declspec(dllexport) NORETURN void msvcp_throw_cpp_error(int code)
 {
-    if (code < 0 || code >= (int)(sizeof(k_cpp_error_msgs) / sizeof(k_cpp_error_msgs[0])))
+    if (code < 0 || code >= (int)(sizeof(k_cpp_error_full_msgs) / sizeof(k_cpp_error_full_msgs[0])))
     {
         msvcp_terminate();
     }
-    // GAP: throws std::runtime_error where the STL throws std::system_error (a PE catching system_error will not
-    // match); there are no error_category objects, and what() is the bare message where the STL's
-    // _System_error::_Makestr appends ": " plus the category message - revisit with error_category support.
-    throw_class(CLS_RUNTIME_ERROR, k_cpp_error_msgs[code], 0, 0);
+    throw_class_cat(CLS_SYSTEM_ERROR, k_cpp_error_full_msgs[code], 0, k_cpp_error_posix[code], &g_generic_category);
 }
 
 __declspec(dllexport) NORETURN void msvcp_throw_c_error(int code)
