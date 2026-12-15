@@ -37,6 +37,7 @@ struct Fake
     u32 pcr_state = 1;           // the live PCR values, as one number
     bool define_refused = false; // NV_DefineSpace -> AuthFailed
     TpmNvError ensure_error = TpmNvError::None;
+    TpmNvError auth_only_ensure_error = TpmNvError::None;
     bool counter_defined = false;
     u64 counter = 0;
     u64 next_counter_after_define = 41; // a used TPM: counters start high

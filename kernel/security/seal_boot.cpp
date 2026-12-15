@@ -392,9 +392,17 @@ const char* UnlockResultName(SealUnlockResult r)
     case SealUnlockResult::WrongVolume:
         return "key file belongs to another volume or install (copied)";
     case SealUnlockResult::Downgraded:
-        return "key file lacks the auth (0x018D0E02) or RBAC (0x018D0E03) rollback-counter flag while this TPM holds "
+    {
+        // Tie the operator message directly to tpm_nv.h constants so the hex
+        // indices can never drift again.
+        static_assert(tpm::nv::kNvIndexRollbackCounter == 0x018D0E00u,
+                      "Update Downgraded operator message if kNvIndexRollbackCounter changes");
+        static_assert(tpm::nv::kNvIndexRbacRollbackCounter == 0x018D0E03u,
+                      "Update Downgraded operator message if kNvIndexRbacRollbackCounter changes");
+        return "key file lacks the auth (0x018D0E00) or RBAC (0x018D0E03) rollback-counter flag while this TPM holds "
                "that counter (substituted or pre-upgrade key file; boot with sealkey=reprovision and type "
                "REPROVISION on the local keyboard to recover)";
+    }
     case SealUnlockResult::AnchorUnknown:
         return "key file has no rollback protection and the TPM rollback counter could not be checked";
     }
