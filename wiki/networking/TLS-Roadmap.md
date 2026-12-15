@@ -282,12 +282,19 @@ Sourced from live `// GAP:` markers — re-derive with
   software (`kernel/crypto/aes.cpp`); the kernel builds with `-mno-sse` and
   has no kernel-mode SIMD save/restore section yet, so AES-NI waits for that
   facility.
-- **RSA public exponent capped at 32 bytes + per-handshake signature-work budget**
+- **RSA public exponent capped at 32 bytes + per-call signature-work budgets**
   (`kernel/crypto/x509.cpp`, `kernel/net/x509_verify.cpp`) — exponents past the
-  CA/B Baseline Requirements ceiling ($2^{256}-1$, 32 bytes) or $\ge n$ fail closed;
-  `Verify*` enforces a per-handshake budget (`kMaxHandshakeSigVerifies = 12`,
-  `kMaxHandshakeRsaWork = 65536` cumulative `exp_bits * mod_limbs`) so hostile
-  forged chains cannot exhaust CPU before padding checks run.
+  CA/B Baseline Requirements ceiling ($2^{256}-1$, 32 bytes) or $\ge n$ fail closed.
+  Each `Verify*`, `FindLeafIssuer`, `VerifyCrlForCertEx`, and
+  `VerifyOcspResponseEx` call enforces its own signature-work budget
+  (`kMaxHandshakeSigVerifies = 12`, `kMaxHandshakeRsaWork = 65536` cumulative
+  `exp_bits * mod_limbs`) — up to four per-call budgets across a full handshake
+  (measured worst case ~2.7 s on an accepted P-384 handshake across `Verify`,
+  `FindLeafIssuer`, and stapled OCSP). `FindLeafIssuer` checks the anchor /
+  trust store before untrusted chain certs (matching `Verify*` so forged chain
+  certs cannot exhaust its budget for an anchor-issued leaf) and applies the
+  chain walk's EKU (`purpose`) and `NameConstraints` filters before running
+  asymmetric crypto.
 - **At most 32 extensions per certificate** — the duplicate-detection
   table is bounded, and a 33rd extension is refused rather than parsed
   with an incomplete duplicate check.

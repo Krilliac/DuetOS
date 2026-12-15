@@ -473,6 +473,7 @@ int main(void)
         memcpy(bl + 32, &lc, 4);
         get_state(src, &queued, &played, &ctx);
         played_before = played;
+        reset_written_frames();
         g_log[0] = 0;
         g_loop_end_count = 0;
         g_exit_loop_after = 0; /* callback does NOT call ExitLoop! */
@@ -485,6 +486,7 @@ int main(void)
         W2A_EXPECT(played == played_before + 48u);
         W2A_EXPECT(g_loop_end_count == 1);
         W2A_EXPECT(strcmp(g_log, "SiLi") == 0);
+        W2A_EXPECT(g_written_frame_count == 48u);
 
         /* Pass 2: another Start advances one more loop pass [16..48) without re-firing OnBufferStart. */
         W2A_EXPECT(source_Start(src, 0, 0) == DX_S_OK);
@@ -493,6 +495,7 @@ int main(void)
         W2A_EXPECT(played == played_before + 80u);
         W2A_EXPECT(g_loop_end_count == 2);
         W2A_EXPECT(strcmp(g_log, "SiLiLi") == 0);
+        W2A_EXPECT(g_written_frame_count == 80u);
 
         /* Pass 3: OnLoopEnd calls ExitLoop -> plays [16..48), exits into tail [48..64), pops & fires StreamEnd. */
         g_exit_loop_after = 3;
@@ -503,6 +506,20 @@ int main(void)
         W2A_EXPECT(played == played_before + 128u);
         W2A_EXPECT(g_loop_end_count == 3);
         W2A_EXPECT(strcmp(g_log, "SiLiLiLiEiX-") == 0);
+        /* Verify exact PCM frame tags across all 3 passes of LOOP_INFINITE:
+         * pass1 [0..48), loop pass2 [16..48), loop pass3 [16..48), tail [48..64). */
+        W2A_EXPECT(g_written_frame_count == 128u);
+        if (g_written_frame_count == 128u)
+        {
+            for (UINT i = 0u; i < 48u; ++i)
+                W2A_EXPECT(g_written_frames[i] == 0x1000u + i);
+            for (UINT i = 0u; i < 32u; ++i)
+                W2A_EXPECT(g_written_frames[48u + i] == 0x1000u + 16u + i);
+            for (UINT i = 0u; i < 32u; ++i)
+                W2A_EXPECT(g_written_frames[80u + i] == 0x1000u + 16u + i);
+            for (UINT i = 0u; i < 16u; ++i)
+                W2A_EXPECT(g_written_frames[112u + i] == 0x1000u + 48u + i);
+        }
         g_exit_loop_after = 0;
         g_exit_loop_voice = NULL;
         W2A_EXPECT(source_Stop(src, 0, 0) == DX_S_OK);
