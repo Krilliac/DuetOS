@@ -2575,6 +2575,19 @@ static void msvcp_bi_zero(MsvcpBigInt* a)
     a->len = 0;
 }
 
+static void msvcp_bi_copy(MsvcpBigInt* dst, const MsvcpBigInt* src)
+{
+    const int n = src->len;
+    dst->len = n;
+    for (int i = 0; i < n; ++i)
+    {
+        dst->limbs[i] = src->limbs[i];
+        /* Prevent the optimizer from lowering this copy into a libc memcpy call
+         * in the freestanding PE DLL build. */
+        __asm__ volatile("" ::: "memory");
+    }
+}
+
 static void msvcp_bi_from_u32(MsvcpBigInt* a, unsigned int v)
 {
     if (v == 0u)
@@ -2835,7 +2848,7 @@ static __attribute__((noinline)) void msvcp_dec_to_ieee_exact(const unsigned cha
      * borderline subnormal values >= 2^prec_bits * 2^e2_min to normal). */
     for (;;)
     {
-        shifted = den;
+        msvcp_bi_copy(&shifted, &den);
         msvcp_bi_shl(&shifted, prec_bits);
         if (msvcp_bi_cmp(&num, &shifted) < 0)
         {
@@ -2846,7 +2859,7 @@ static __attribute__((noinline)) void msvcp_dec_to_ieee_exact(const unsigned cha
     }
 
     /* Binary long division for the exact prec_bits-bit quotient q and remainder num. */
-    shifted = den;
+    msvcp_bi_copy(&shifted, &den);
     msvcp_bi_shl(&shifted, prec_bits - 1);
     unsigned long long q = 0ULL;
     for (int bit = prec_bits - 1; bit >= 0; --bit)

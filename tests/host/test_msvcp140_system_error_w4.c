@@ -6,6 +6,7 @@
  * mock _CxxThrowException + msvcp_terminate (via setjmp/longjmp) and leak-checked
  * heap wrappers. */
 #include <setjmp.h>
+#include <stddef.h>
 #include <stdlib.h>
 
 #define DUETOS_MSVCP140_HOST_TEST 1

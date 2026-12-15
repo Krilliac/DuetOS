@@ -250,7 +250,7 @@ void DoFtToSt(arch::TrapFrame* frame)
         frame->rax = static_cast<u64>(-1);
         return;
     }
-    KLOG_TRACE_V("syscall/time", "DoFtToSt: produced SYSTEMTIME year", year);
+    KLOG_TRACE_V("syscall/time", "DoFtToSt: produced SYSTEMTIME year", st.year);
     frame->rax = 0;
 }
 
