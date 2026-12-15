@@ -50,6 +50,14 @@ Remaining scalability/portability follow-ons:
   [CPU Topology](../kernel/CPU-Topology.md) /
   [Scheduler](../kernel/Scheduler.md).)
 
+### AdaptiveMutex — strict multi-vCPU boot gate (residual)
+
+`AdaptiveMutex` delegates to `sched::Mutex` (see
+[Synchronization](../kernel/Synchronization.md)).
+
+- **Residual:** run the strict multi-vCPU boot gate for the `AdaptiveMutex`
+  surface, then delete.
+
 ### PS/2 scan-code ring — single-reader & `Cli()` handoff (residual)
 
 The SMP single-producer/single-consumer ring invariant (overflow drops newest)
@@ -916,6 +924,8 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
 - **.NET spike (DEFERRED by owner, 2026-07-29):** see
   [.NET / CLR hosting](#net--clr-hosting--deferred-owner-acknowledged-2026-07-29).
   Do NOT write a CLR; determine whether CoreCLR can be hosted as a guest PE.
+  **PROOF:** a managed hello-world runs, or a written account of the exact
+  blocker.
 
 ### Tier 2 — graphics and media
 

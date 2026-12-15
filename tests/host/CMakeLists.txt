@@ -224,6 +224,13 @@ add_test(
 )
 
 add_test(
+    NAME win32_handle_bands
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/check-handle-bands.py"
+            --root "${CMAKE_SOURCE_DIR}/../.."
+)
+
+add_test(
     NAME dll_def_exports
     COMMAND Python3::Interpreter
             "${CMAKE_SOURCE_DIR}/../../tools/test/check-dll-def-exports.py"
