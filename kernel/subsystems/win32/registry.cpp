@@ -293,7 +293,7 @@ struct DynRegKey
     bool in_use;
     u8 _pad[3];
     u32 generation;
-    u64 quota_owner; // DynKeyQuotaOwner of the creator this boot; 0 = restored from the hive
+    u64 quota_owner; // RegistryQuotaOwner of the creator this boot; 0 = restored from the hive
     char path_buf[kDynPathMax];
     RegKey key;
 };
@@ -841,7 +841,7 @@ static_assert(kDynKeyCap <= 255, "DynCreateResult::slots stores slot indices as 
 // EnumerateKey walks cleanly. All-or-nothing: the path, the number of free
 // slots and the owner's quota are checked before any slot is claimed, so a
 // refused create never leaves orphan parent keys behind. `quota_owner` is the
-// creator's DynKeyQuotaOwner (its kDynKeysPerProcess share is enforced) or 0
+// creator's RegistryQuotaOwner (its kDynKeysPerProcess share is enforced) or 0
 // for a hive restore (no quota). Caller holds g_sidecar_lock; `out` must not be
 // null.
 void CreateDynKeyLocked(u64 root, const char* path, u64 quota_owner, DynCreateResult* out)
@@ -1507,7 +1507,7 @@ i64 DoSetValue(arch::TrapFrame* frame)
     if (!committed)
     {
         if (over_quota)
-            KLOG_ONCE_WARN("subsystems/win32/registry", "per-process sidecar value quota reached");
+            KLOG_DEBUG("subsystems/win32/registry", "per-process sidecar value quota reached");
         return kNtStatusInsufficientResources;
     }
     TouchKeyLastWrite(key);
@@ -1634,7 +1634,7 @@ i64 DoDeleteValue(arch::TrapFrame* frame)
     if (exhausted)
     {
         if (over_quota)
-            KLOG_ONCE_WARN("subsystems/win32/registry", "per-process sidecar value quota reached");
+            KLOG_DEBUG("subsystems/win32/registry", "per-process sidecar value quota reached");
         return kNtStatusInsufficientResources;
     }
     if (mutated)
