@@ -571,6 +571,64 @@ bool CopyCachedResponseUnderLock(const HttpCacheEntry& entry, const HttpRequestS
     return status;
 }
 
+// Wipe sensitive response cache fields (body, headers, ETag, URL, reason)
+// using volatile writes so the compiler cannot elide the zeroing. Always
+// invoked OUTSIDE `cache->lock` on entries detached with `scrubbing = true`.
+void SecureZeroLocal(void* dst, usize len)
+{
+    volatile u8* p = static_cast<volatile u8*>(dst);
+    for (usize i = 0u; i < len; ++i)
+    {
+        p[i] = 0u;
+    }
+}
+
+void ScrubDetachedCacheEntries(HttpResponseCache* cache, const u32* idxs, u32 count)
+{
+    if (cache == nullptr || idxs == nullptr || count == 0u)
+    {
+        return;
+    }
+    for (u32 k = 0u; k < count; ++k)
+    {
+        HttpCacheEntry& e = cache->entries[idxs[k]];
+        SecureZeroLocal(e.url, sizeof(e.url));
+        SecureZeroLocal(e.reason, sizeof(e.reason));
+        SecureZeroLocal(e.etag, sizeof(e.etag));
+        SecureZeroLocal(e.headers, sizeof(e.headers));
+        SecureZeroLocal(e.body, sizeof(e.body));
+        e.status_code = 0u;
+        e.header_count = 0u;
+        e.body_len = 0u;
+        e.session_generation = 0u;
+        e.no_cache = false;
+        e.must_revalidate = false;
+        e.has_max_age = false;
+        e.max_age_secs = 0u;
+        e.initial_age_secs = 0u;
+        e.stored_at_sec = 0u;
+        e.last_accessed_seq = 0u;
+    }
+    PoolLockGuard guard(&cache->lock);
+    for (u32 k = 0u; k < count; ++k)
+    {
+        cache->entries[idxs[k]].scrubbing = false;
+    }
+}
+
+// Separate non-inlined frame so callers that supply `cookie_has_any` (such as
+// browser FetchUrl) or omit `cookie_provider` never pay for a 1 KB stack probe.
+[[gnu::noinline]] bool ProbeCookieProviderHasAny(HttpCookieProvider provider, bool https, const char* host,
+                                                 const char* path, void* ctx)
+{
+    char cookie_probe[kMaxCookieHeaderLen];
+    cookie_probe[0] = '\0';
+    const u32 cn = provider(https, host, path, cookie_probe, static_cast<u32>(sizeof(cookie_probe)), ctx);
+    const bool any = (cn > 0u && cookie_probe[0] != '\0');
+    SecureZeroLocal(cookie_probe, cn < sizeof(cookie_probe) ? cn : sizeof(cookie_probe));
+    return any;
+}
+
 [[gnu::noinline]] bool RefreshOn304AndMaterializeWithSink(HttpResponseCache* cache, const char* canonical_url,
                                                           const HttpResult& res_304, u64 now_sec,
                                                           u64 session_generation, const HttpRequestSpec& spec,
@@ -579,6 +637,8 @@ bool CopyCachedResponseUnderLock(const HttpCacheEntry& entry, const HttpRequestS
     u8 overflow_buf[kMaxCacheBodyBytes];
     u32 overflow_len = 0u;
     bool hit_ok = false;
+    u32 to_scrub[1] = {};
+    u32 scrub_count = 0u;
     {
         PoolLockGuard guard(&cache->lock);
         if (canonical_url == nullptr || canonical_url[0] == '\0' || res_304.status_code != 304u)
@@ -594,12 +654,15 @@ bool CopyCachedResponseUnderLock(const HttpCacheEntry& entry, const HttpRequestS
             }
             CacheControlDirectives cc304{};
             ParseResultCacheControl(res_304, &cc304);
-            if (cc304.no_store || cc304.is_private || res_304.has_set_cookie ||
-                res_304.FindHeader("Set-Cookie") != nullptr || !Merged304HeadersFitInCache(e, res_304))
+            if (cc304.no_store || cc304.is_private || res_304.has_set_cookie || res_304.request_had_cookie ||
+                res_304.trailer_count > 0u || res_304.FindHeader("Set-Cookie") != nullptr ||
+                !Merged304HeadersFitInCache(e, res_304))
             {
                 ++cache->stats.bypassed_no_store;
                 e.in_use = false;
-                return false;
+                e.scrubbing = true;
+                to_scrub[scrub_count++] = i;
+                break;
             }
             if (res_304.FindHeader("Cache-Control") != nullptr)
             {
@@ -639,6 +702,11 @@ bool CopyCachedResponseUnderLock(const HttpCacheEntry& entry, const HttpRequestS
             hit_ok = CopyCachedResponseUnderLock(e, spec, out, overflow_buf, sizeof(overflow_buf), &overflow_len);
             break;
         }
+    }
+    if (scrub_count > 0u)
+    {
+        ScrubDetachedCacheEntries(cache, to_scrub, scrub_count);
+        return false;
     }
     if (hit_ok && overflow_len > 0u)
     {
@@ -1410,33 +1478,47 @@ bool HttpPooledRequest(HttpConnectionPool* pool, const HttpRequestSpec& spec, Ht
 
 void HttpResponseCache::Reset()
 {
-    PoolLockGuard guard(&lock);
-    for (u32 i = 0u; i < kMaxCacheEntries; ++i)
+    u32 to_scrub[kMaxCacheEntries] = {};
+    u32 scrub_count = 0u;
     {
-        entries[i].in_use = false;
-        entries[i].body_len = 0u;
-        entries[i].header_count = 0u;
-        entries[i].url[0] = '\0';
+        PoolLockGuard guard(&lock);
+        for (u32 i = 0u; i < kMaxCacheEntries; ++i)
+        {
+            if (entries[i].in_use)
+            {
+                entries[i].in_use = false;
+                entries[i].scrubbing = true;
+                to_scrub[scrub_count++] = i;
+            }
+        }
+        stats = HttpCacheStats{};
+        seq = 0u;
+        active_generation = 0u;
     }
-    stats = HttpCacheStats{};
-    seq = 0u;
-    active_generation = 0u;
+    ScrubDetachedCacheEntries(this, to_scrub, scrub_count);
 }
 
 void HttpResponseCache::PurgeForSessionChange(u64 new_generation)
 {
-    PoolLockGuard guard(&lock);
-    for (u32 i = 0u; i < kMaxCacheEntries; ++i)
+    u32 to_scrub[kMaxCacheEntries] = {};
+    u32 scrub_count = 0u;
     {
-        entries[i].in_use = false;
-        entries[i].body_len = 0u;
-        entries[i].header_count = 0u;
-        entries[i].url[0] = '\0';
+        PoolLockGuard guard(&lock);
+        for (u32 i = 0u; i < kMaxCacheEntries; ++i)
+        {
+            if (entries[i].in_use)
+            {
+                entries[i].in_use = false;
+                entries[i].scrubbing = true;
+                to_scrub[scrub_count++] = i;
+            }
+        }
+        if (new_generation > active_generation)
+        {
+            active_generation = new_generation;
+        }
     }
-    if (new_generation > active_generation)
-    {
-        active_generation = new_generation;
-    }
+    ScrubDetachedCacheEntries(this, to_scrub, scrub_count);
 }
 
 bool HttpResponseCache::IsCacheableResponse(HttpMethod method, const HttpResult& res, u32 body_len,
@@ -1461,6 +1543,10 @@ bool HttpResponseCache::IsCacheableResponse(HttpMethod method, const HttpResult&
         return false;
     }
     if (res.has_set_cookie || res.request_had_cookie || res.FindHeader("Set-Cookie") != nullptr)
+    {
+        return false;
+    }
+    if (res.trailer_count > 0u)
     {
         return false;
     }
@@ -1616,201 +1702,221 @@ HttpCacheLookupStatus HttpResponseCache::LookupAndMaterialize(HttpMethod method,
 bool HttpResponseCache::Store(HttpMethod method, const char* canonical_url, const HttpResult& res, const u8* body,
                               u32 body_len, u64 now_sec, u64 session_generation)
 {
-    PoolLockGuard guard(&lock);
-    if (method != HttpMethod::Get)
+    u32 to_scrub[1] = {};
+    u32 scrub_count = 0u;
     {
-        ++stats.bypassed_method;
-        return false;
-    }
-    if (canonical_url == nullptr || canonical_url[0] == '\0' || StrLenLocal(canonical_url) >= kMaxCacheUrlLen ||
-        session_generation < active_generation)
-    {
-        return false;
-    }
-    CacheControlDirectives cc{};
-    ParseResultCacheControl(res, &cc);
-    if (cc.no_store || cc.is_private || res.has_set_cookie || res.request_had_cookie ||
-        res.FindHeader("Set-Cookie") != nullptr)
-    {
-        ++stats.bypassed_no_store;
-        for (u32 i = 0u; i < kMaxCacheEntries; ++i)
+        PoolLockGuard guard(&lock);
+        if (method != HttpMethod::Get)
         {
-            if (entries[i].in_use && entries[i].session_generation == session_generation &&
-                StrEqualLocal(entries[i].url, canonical_url))
+            ++stats.bypassed_method;
+            return false;
+        }
+        if (canonical_url == nullptr || canonical_url[0] == '\0' || StrLenLocal(canonical_url) >= kMaxCacheUrlLen ||
+            session_generation < active_generation)
+        {
+            return false;
+        }
+        CacheControlDirectives cc{};
+        ParseResultCacheControl(res, &cc);
+        if (cc.no_store || cc.is_private || res.has_set_cookie || res.request_had_cookie ||
+            res.FindHeader("Set-Cookie") != nullptr)
+        {
+            ++stats.bypassed_no_store;
+            for (u32 i = 0u; i < kMaxCacheEntries; ++i)
             {
-                entries[i].in_use = false;
-                entries[i].body_len = 0u;
-                entries[i].header_count = 0u;
-                entries[i].url[0] = '\0';
-                break;
+                if (entries[i].in_use && entries[i].session_generation == session_generation &&
+                    StrEqualLocal(entries[i].url, canonical_url))
+                {
+                    entries[i].in_use = false;
+                    entries[i].scrubbing = true;
+                    to_scrub[scrub_count++] = i;
+                    break;
+                }
             }
         }
-        return false;
-    }
-    if (res.body_truncated || body_len > kMaxCacheBodyBytes)
-    {
-        ++stats.bypassed_too_large;
-        return false;
-    }
-    if (!IsCacheableResponse(method, res, body_len, nullptr))
-    {
-        return false;
-    }
-    if (body_len > 0u && body == nullptr)
-    {
-        return false;
-    }
-
-    i32 existing = -1;
-    i32 free_slot = -1;
-    u32 lru_slot = 0u;
-    u64 lru_seq = 0xFFFFFFFFFFFFFFFFull;
-    for (u32 i = 0u; i < kMaxCacheEntries; ++i)
-    {
-        if (entries[i].in_use)
+        else if (res.body_truncated || body_len > kMaxCacheBodyBytes)
         {
-            if (entries[i].session_generation == session_generation && StrEqualLocal(entries[i].url, canonical_url))
-            {
-                existing = static_cast<i32>(i);
-                break;
-            }
-            if (entries[i].last_accessed_seq < lru_seq)
-            {
-                lru_seq = entries[i].last_accessed_seq;
-                lru_slot = i;
-            }
+            ++stats.bypassed_too_large;
+            return false;
         }
-        else if (free_slot < 0)
+        else if (!IsCacheableResponse(method, res, body_len, nullptr))
         {
-            free_slot = static_cast<i32>(i);
+            return false;
+        }
+        else if (body_len > 0u && body == nullptr)
+        {
+            return false;
+        }
+        else
+        {
+            i32 existing = -1;
+            i32 free_slot = -1;
+            i32 lru_slot = -1;
+            u64 lru_seq = 0xFFFFFFFFFFFFFFFFull;
+            for (u32 i = 0u; i < kMaxCacheEntries; ++i)
+            {
+                if (entries[i].scrubbing)
+                {
+                    continue;
+                }
+                if (entries[i].in_use)
+                {
+                    if (entries[i].session_generation == session_generation &&
+                        StrEqualLocal(entries[i].url, canonical_url))
+                    {
+                        existing = static_cast<i32>(i);
+                        break;
+                    }
+                    if (entries[i].last_accessed_seq < lru_seq)
+                    {
+                        lru_seq = entries[i].last_accessed_seq;
+                        lru_slot = static_cast<i32>(i);
+                    }
+                }
+                else if (free_slot < 0)
+                {
+                    free_slot = static_cast<i32>(i);
+                }
+            }
+
+            u32 target = 0u;
+            if (existing >= 0)
+            {
+                target = static_cast<u32>(existing);
+            }
+            else if (free_slot >= 0)
+            {
+                target = static_cast<u32>(free_slot);
+            }
+            else if (lru_slot >= 0)
+            {
+                target = static_cast<u32>(lru_slot);
+                ++stats.evictions;
+            }
+            else
+            {
+                return false;
+            }
+
+            HttpCacheEntry& dst = entries[target];
+            dst.in_use = true;
+            dst.session_generation = session_generation;
+            CopyStrLocal(dst.url, sizeof(dst.url), canonical_url);
+            dst.status_code = res.status_code;
+            CopyStrLocal(dst.reason, sizeof(dst.reason), res.reason);
+            const char* etag = res.FindHeader("ETag");
+            if (etag != nullptr)
+            {
+                CopyStrLocal(dst.etag, sizeof(dst.etag), etag);
+            }
+            else
+            {
+                dst.etag[0] = '\0';
+            }
+            const u32 hcount = res.header_count;
+            for (u32 i = 0u; i < hcount; ++i)
+            {
+                CopyStrLocal(dst.headers[i].name, sizeof(dst.headers[i].name), res.headers[i].name);
+                CopyStrLocal(dst.headers[i].value, sizeof(dst.headers[i].value), res.headers[i].value);
+            }
+            dst.header_count = hcount;
+            dst.body_len = body_len;
+            if (body_len > 0u)
+            {
+                CopyMemLocal(dst.body, body, body_len);
+            }
+            dst.no_cache = cc.no_cache;
+            dst.must_revalidate = cc.must_revalidate;
+            dst.has_max_age = cc.has_max_age;
+            dst.max_age_secs = cc.max_age_secs;
+            dst.initial_age_secs = ParseAgeSeconds(res.FindHeader("Age"));
+            dst.stored_at_sec = now_sec;
+            dst.last_accessed_seq = ++seq;
+            ++stats.stores;
+            return true;
         }
     }
-
-    u32 target = 0u;
-    if (existing >= 0)
-    {
-        target = static_cast<u32>(existing);
-    }
-    else if (free_slot >= 0)
-    {
-        target = static_cast<u32>(free_slot);
-    }
-    else
-    {
-        target = lru_slot;
-        ++stats.evictions;
-    }
-
-    HttpCacheEntry& dst = entries[target];
-    dst.in_use = true;
-    dst.session_generation = session_generation;
-    CopyStrLocal(dst.url, sizeof(dst.url), canonical_url);
-    dst.status_code = res.status_code;
-    CopyStrLocal(dst.reason, sizeof(dst.reason), res.reason);
-    const char* etag = res.FindHeader("ETag");
-    if (etag != nullptr)
-    {
-        CopyStrLocal(dst.etag, sizeof(dst.etag), etag);
-    }
-    else
-    {
-        dst.etag[0] = '\0';
-    }
-    const u32 hcount = res.header_count;
-    for (u32 i = 0u; i < hcount; ++i)
-    {
-        CopyStrLocal(dst.headers[i].name, sizeof(dst.headers[i].name), res.headers[i].name);
-        CopyStrLocal(dst.headers[i].value, sizeof(dst.headers[i].value), res.headers[i].value);
-    }
-    dst.header_count = hcount;
-    dst.body_len = body_len;
-    if (body_len > 0u)
-    {
-        CopyMemLocal(dst.body, body, body_len);
-    }
-    dst.no_cache = cc.no_cache;
-    dst.must_revalidate = cc.must_revalidate;
-    dst.has_max_age = cc.has_max_age;
-    dst.max_age_secs = cc.max_age_secs;
-    dst.initial_age_secs = ParseAgeSeconds(res.FindHeader("Age"));
-    dst.stored_at_sec = now_sec;
-    dst.last_accessed_seq = ++seq;
-    ++stats.stores;
-    return true;
+    ScrubDetachedCacheEntries(this, to_scrub, scrub_count);
+    return false;
 }
 
 bool HttpResponseCache::RefreshOn304(const char* canonical_url, const HttpResult& res_304, u64 now_sec,
                                      const HttpCacheEntry** out_entry, u64 session_generation)
 {
-    PoolLockGuard guard(&lock);
-    if (out_entry != nullptr)
+    u32 to_scrub[1] = {};
+    u32 scrub_count = 0u;
     {
-        *out_entry = nullptr;
-    }
-    if (canonical_url == nullptr || canonical_url[0] == '\0' || res_304.status_code != 304u)
-    {
-        return false;
-    }
-    for (u32 i = 0u; i < kMaxCacheEntries; ++i)
-    {
-        HttpCacheEntry& e = entries[i];
-        if (!e.in_use || e.session_generation != session_generation || !StrEqualLocal(e.url, canonical_url))
-        {
-            continue;
-        }
-        CacheControlDirectives cc304{};
-        ParseResultCacheControl(res_304, &cc304);
-        if (cc304.no_store || cc304.is_private || res_304.has_set_cookie ||
-            res_304.FindHeader("Set-Cookie") != nullptr || !Merged304HeadersFitInCache(e, res_304))
-        {
-            ++stats.bypassed_no_store;
-            e.in_use = false;
-            e.body_len = 0u;
-            e.header_count = 0u;
-            e.url[0] = '\0';
-            return false;
-        }
-        if (res_304.FindHeader("Cache-Control") != nullptr)
-        {
-            e.no_cache = cc304.no_cache;
-            e.must_revalidate = cc304.must_revalidate;
-            e.has_max_age = cc304.has_max_age;
-            e.max_age_secs = cc304.max_age_secs;
-        }
-        const char* new_etag = res_304.FindHeader("ETag");
-        if (new_etag != nullptr && new_etag[0] != '\0')
-        {
-            CopyStrLocal(e.etag, sizeof(e.etag), new_etag);
-        }
-        for (u32 h = 0u; h < res_304.header_count && h < kMaxHeaders; ++h)
-        {
-            bool updated = false;
-            for (u32 k = 0u; k < e.header_count && k < kMaxCacheHeaders; ++k)
-            {
-                if (StrEqualCiLocal(e.headers[k].name, res_304.headers[h].name))
-                {
-                    CopyStrLocal(e.headers[k].value, sizeof(e.headers[k].value), res_304.headers[h].value);
-                    updated = true;
-                    break;
-                }
-            }
-            if (!updated && e.header_count < kMaxCacheHeaders)
-            {
-                HttpCacheHeader& slot = e.headers[e.header_count++];
-                CopyStrLocal(slot.name, sizeof(slot.name), res_304.headers[h].name);
-                CopyStrLocal(slot.value, sizeof(slot.value), res_304.headers[h].value);
-            }
-        }
-        e.initial_age_secs = ParseAgeSeconds(res_304.FindHeader("Age"));
-        e.stored_at_sec = now_sec;
-        e.last_accessed_seq = ++seq;
-        ++stats.not_modified_304;
+        PoolLockGuard guard(&lock);
         if (out_entry != nullptr)
         {
-            *out_entry = &e;
+            *out_entry = nullptr;
         }
-        return true;
+        if (canonical_url == nullptr || canonical_url[0] == '\0' || res_304.status_code != 304u)
+        {
+            return false;
+        }
+        for (u32 i = 0u; i < kMaxCacheEntries; ++i)
+        {
+            HttpCacheEntry& e = entries[i];
+            if (!e.in_use || e.session_generation != session_generation || !StrEqualLocal(e.url, canonical_url))
+            {
+                continue;
+            }
+            CacheControlDirectives cc304{};
+            ParseResultCacheControl(res_304, &cc304);
+            if (cc304.no_store || cc304.is_private || res_304.has_set_cookie || res_304.request_had_cookie ||
+                res_304.trailer_count > 0u || res_304.FindHeader("Set-Cookie") != nullptr ||
+                !Merged304HeadersFitInCache(e, res_304))
+            {
+                ++stats.bypassed_no_store;
+                e.in_use = false;
+                e.scrubbing = true;
+                to_scrub[scrub_count++] = i;
+                break;
+            }
+            if (res_304.FindHeader("Cache-Control") != nullptr)
+            {
+                e.no_cache = cc304.no_cache;
+                e.must_revalidate = cc304.must_revalidate;
+                e.has_max_age = cc304.has_max_age;
+                e.max_age_secs = cc304.max_age_secs;
+            }
+            const char* new_etag = res_304.FindHeader("ETag");
+            if (new_etag != nullptr && new_etag[0] != '\0')
+            {
+                CopyStrLocal(e.etag, sizeof(e.etag), new_etag);
+            }
+            for (u32 h = 0u; h < res_304.header_count && h < kMaxHeaders; ++h)
+            {
+                bool updated = false;
+                for (u32 k = 0u; k < e.header_count && k < kMaxCacheHeaders; ++k)
+                {
+                    if (StrEqualCiLocal(e.headers[k].name, res_304.headers[h].name))
+                    {
+                        CopyStrLocal(e.headers[k].value, sizeof(e.headers[k].value), res_304.headers[h].value);
+                        updated = true;
+                        break;
+                    }
+                }
+                if (!updated && e.header_count < kMaxCacheHeaders)
+                {
+                    HttpCacheHeader& slot = e.headers[e.header_count++];
+                    CopyStrLocal(slot.name, sizeof(slot.name), res_304.headers[h].name);
+                    CopyStrLocal(slot.value, sizeof(slot.value), res_304.headers[h].value);
+                }
+            }
+            e.initial_age_secs = ParseAgeSeconds(res_304.FindHeader("Age"));
+            e.stored_at_sec = now_sec;
+            e.last_accessed_seq = ++seq;
+            ++stats.not_modified_304;
+            if (out_entry != nullptr)
+            {
+                *out_entry = &e;
+            }
+            return true;
+        }
     }
+    ScrubDetachedCacheEntries(this, to_scrub, scrub_count);
     return false;
 }
 
@@ -1821,94 +1927,107 @@ bool HttpResponseCache::RefreshOn304AndMaterialize(const char* canonical_url, co
     {
         return RefreshOn304AndMaterializeWithSink(this, canonical_url, res_304, now_sec, session_generation, spec, out);
     }
-    PoolLockGuard guard(&lock);
-    if (canonical_url == nullptr || canonical_url[0] == '\0' || res_304.status_code != 304u)
+    u32 to_scrub[1] = {};
+    u32 scrub_count = 0u;
     {
-        return false;
-    }
-    for (u32 i = 0u; i < kMaxCacheEntries; ++i)
-    {
-        HttpCacheEntry& e = entries[i];
-        if (!e.in_use || e.session_generation != session_generation || !StrEqualLocal(e.url, canonical_url))
+        PoolLockGuard guard(&lock);
+        if (canonical_url == nullptr || canonical_url[0] == '\0' || res_304.status_code != 304u)
         {
-            continue;
-        }
-        CacheControlDirectives cc304{};
-        ParseResultCacheControl(res_304, &cc304);
-        if (cc304.no_store || cc304.is_private || res_304.has_set_cookie ||
-            res_304.FindHeader("Set-Cookie") != nullptr || !Merged304HeadersFitInCache(e, res_304))
-        {
-            ++stats.bypassed_no_store;
-            e.in_use = false;
-            e.body_len = 0u;
-            e.header_count = 0u;
-            e.url[0] = '\0';
             return false;
         }
-        if (res_304.FindHeader("Cache-Control") != nullptr)
+        for (u32 i = 0u; i < kMaxCacheEntries; ++i)
         {
-            e.no_cache = cc304.no_cache;
-            e.must_revalidate = cc304.must_revalidate;
-            e.has_max_age = cc304.has_max_age;
-            e.max_age_secs = cc304.max_age_secs;
-        }
-        const char* new_etag = res_304.FindHeader("ETag");
-        if (new_etag != nullptr && new_etag[0] != '\0')
-        {
-            CopyStrLocal(e.etag, sizeof(e.etag), new_etag);
-        }
-        for (u32 h = 0u; h < res_304.header_count && h < kMaxHeaders; ++h)
-        {
-            bool updated = false;
-            for (u32 k = 0u; k < e.header_count && k < kMaxCacheHeaders; ++k)
+            HttpCacheEntry& e = entries[i];
+            if (!e.in_use || e.session_generation != session_generation || !StrEqualLocal(e.url, canonical_url))
             {
-                if (StrEqualCiLocal(e.headers[k].name, res_304.headers[h].name))
+                continue;
+            }
+            CacheControlDirectives cc304{};
+            ParseResultCacheControl(res_304, &cc304);
+            if (cc304.no_store || cc304.is_private || res_304.has_set_cookie || res_304.request_had_cookie ||
+                res_304.trailer_count > 0u || res_304.FindHeader("Set-Cookie") != nullptr ||
+                !Merged304HeadersFitInCache(e, res_304))
+            {
+                ++stats.bypassed_no_store;
+                e.in_use = false;
+                e.scrubbing = true;
+                to_scrub[scrub_count++] = i;
+                break;
+            }
+            if (res_304.FindHeader("Cache-Control") != nullptr)
+            {
+                e.no_cache = cc304.no_cache;
+                e.must_revalidate = cc304.must_revalidate;
+                e.has_max_age = cc304.has_max_age;
+                e.max_age_secs = cc304.max_age_secs;
+            }
+            const char* new_etag = res_304.FindHeader("ETag");
+            if (new_etag != nullptr && new_etag[0] != '\0')
+            {
+                CopyStrLocal(e.etag, sizeof(e.etag), new_etag);
+            }
+            for (u32 h = 0u; h < res_304.header_count && h < kMaxHeaders; ++h)
+            {
+                bool updated = false;
+                for (u32 k = 0u; k < e.header_count && k < kMaxCacheHeaders; ++k)
                 {
-                    CopyStrLocal(e.headers[k].value, sizeof(e.headers[k].value), res_304.headers[h].value);
-                    updated = true;
-                    break;
+                    if (StrEqualCiLocal(e.headers[k].name, res_304.headers[h].name))
+                    {
+                        CopyStrLocal(e.headers[k].value, sizeof(e.headers[k].value), res_304.headers[h].value);
+                        updated = true;
+                        break;
+                    }
+                }
+                if (!updated && e.header_count < kMaxCacheHeaders)
+                {
+                    HttpCacheHeader& slot = e.headers[e.header_count++];
+                    CopyStrLocal(slot.name, sizeof(slot.name), res_304.headers[h].name);
+                    CopyStrLocal(slot.value, sizeof(slot.value), res_304.headers[h].value);
                 }
             }
-            if (!updated && e.header_count < kMaxCacheHeaders)
+            e.initial_age_secs = ParseAgeSeconds(res_304.FindHeader("Age"));
+            e.stored_at_sec = now_sec;
+            e.last_accessed_seq = ++seq;
+            ++stats.not_modified_304;
+            if (e.body_len > spec.body_cap)
             {
-                HttpCacheHeader& slot = e.headers[e.header_count++];
-                CopyStrLocal(slot.name, sizeof(slot.name), res_304.headers[h].name);
-                CopyStrLocal(slot.value, sizeof(slot.value), res_304.headers[h].value);
+                return false;
             }
+            return CopyCachedResponseUnderLock(e, spec, out, nullptr, 0u, nullptr);
         }
-        e.initial_age_secs = ParseAgeSeconds(res_304.FindHeader("Age"));
-        e.stored_at_sec = now_sec;
-        e.last_accessed_seq = ++seq;
-        ++stats.not_modified_304;
-        if (e.body_len > spec.body_cap)
-        {
-            return false;
-        }
-        return CopyCachedResponseUnderLock(e, spec, out, nullptr, 0u, nullptr);
     }
+    ScrubDetachedCacheEntries(this, to_scrub, scrub_count);
     return false;
 }
 
 bool HttpResponseCache::Invalidate(const char* canonical_url, u64 session_generation)
 {
-    PoolLockGuard guard(&lock);
-    if (canonical_url == nullptr || canonical_url[0] == '\0')
+    u32 to_scrub[1] = {};
+    u32 scrub_count = 0u;
+    {
+        PoolLockGuard guard(&lock);
+        if (canonical_url == nullptr || canonical_url[0] == '\0')
+        {
+            return false;
+        }
+        for (u32 i = 0u; i < kMaxCacheEntries; ++i)
+        {
+            if (entries[i].in_use && entries[i].session_generation == session_generation &&
+                StrEqualLocal(entries[i].url, canonical_url))
+            {
+                entries[i].in_use = false;
+                entries[i].scrubbing = true;
+                to_scrub[scrub_count++] = i;
+                break;
+            }
+        }
+    }
+    if (scrub_count == 0u)
     {
         return false;
     }
-    for (u32 i = 0u; i < kMaxCacheEntries; ++i)
-    {
-        if (entries[i].in_use && entries[i].session_generation == session_generation &&
-            StrEqualLocal(entries[i].url, canonical_url))
-        {
-            entries[i].in_use = false;
-            entries[i].body_len = 0u;
-            entries[i].header_count = 0u;
-            entries[i].url[0] = '\0';
-            return true;
-        }
-    }
-    return false;
+    ScrubDetachedCacheEntries(this, to_scrub, scrub_count);
+    return true;
 }
 
 void HttpResponseCache::RecordRevalidation()
@@ -1966,15 +2085,13 @@ bool HttpCachedPooledRequest(HttpConnectionPool* pool, HttpResponseCache* cache,
 
     const bool has_authorization = (spec.authorization != nullptr && spec.authorization[0] != '\0');
     bool has_cookie = (spec.cookie_header != nullptr && spec.cookie_header[0] != '\0');
-    if (!has_cookie && spec.cookie_provider != nullptr)
+    if (!has_cookie && spec.cookie_has_any != nullptr)
     {
-        char cookie_probe[kMaxCookieHeaderLen];
-        cookie_probe[0] = '\0';
-        const u32 cn = spec.cookie_provider(https, host, path, cookie_probe, sizeof(cookie_probe), spec.cookie_ctx);
-        if (cn > 0u && cookie_probe[0] != '\0')
-        {
-            has_cookie = true;
-        }
+        has_cookie = spec.cookie_has_any(https, host, path, spec.cookie_ctx);
+    }
+    else if (!has_cookie && spec.cookie_provider != nullptr)
+    {
+        has_cookie = ProbeCookieProviderHasAny(spec.cookie_provider, https, host, path, spec.cookie_ctx);
     }
     const bool use_cache = (cache != nullptr && have_canon && !spec.bypass_cache && !has_authorization && !has_cookie);
 

@@ -900,7 +900,237 @@ void TestW43bHardeningRules()
 }
 
 // ---------------------------------------------------------------------------
-// 7. Existing HttpPoolSelfTest() still passes cleanly.
+// 7. W4-3c follow-ups: Acquire-side generation compare without purge, memory
+//    scrubbing outside the cache lock on Purge/Reset/Invalidate/no-store,
+//    304 drop on request_had_cookie, refusal to cache responses with trailers,
+//    and lightweight cookie_has_any query avoiding duplicate cookie_provider.
+// ---------------------------------------------------------------------------
+static bool BytesAllZero(const void* ptr, usize len)
+{
+    const u8* p = static_cast<const u8*>(ptr);
+    for (usize i = 0u; i < len; ++i)
+    {
+        if (p[i] != 0u)
+            return false;
+    }
+    return true;
+}
+
+void TestW43cFollowUpRules()
+{
+    auto pool = std::make_unique<HttpConnectionPool>();
+    auto cache = std::make_unique<HttpResponseCache>();
+    MockHarness h{};
+    pool->Reset(MockClose, &h);
+    cache->Reset();
+    h.pool = pool.get();
+    h.cache = cache.get();
+
+    // 7a. Acquire-side generation compare WITHOUT PurgeForSessionChange:
+    //     gen 1 pools an idle keep-alive connection; gen 2 must NOT acquire it
+    //     even if PurgeForSessionChange has not run yet.
+    {
+        HttpTransport tr1{};
+        h.next_response = MakeResp("200 OK", "Connection: keep-alive\r\n", "gen1-keepalive");
+        EXPECT_TRUE(MockConnect(true, "nogenpurge.test", 443, &tr1, &h));
+        HttpResult rel_res{};
+        rel_res.status_code = 200u;
+        rel_res.body_framing_complete = true;
+        EXPECT_TRUE(pool->Release(true, "nogenpurge.test", 443, tr1, rel_res, 1u, 6000u, /*session_generation=*/1u));
+        EXPECT_EQ(pool->LiveCount(), 1u);
+
+        // No PurgeForSessionChange! Gen 2 Acquire must miss the gen-1 slot.
+        HttpTransport got{};
+        u32 prior_uses = 99u;
+        EXPECT_FALSE(pool->Acquire(true, "nogenpurge.test", 443, 6005u, &got, &prior_uses, false, nullptr, 0u,
+                                   /*session_generation=*/2u));
+        EXPECT_EQ(pool->LiveCount(), 1u); // gen-1 slot still idle, untouched by gen 2
+
+        // Gen 1 itself CAN still acquire its own slot.
+        EXPECT_TRUE(pool->Acquire(true, "nogenpurge.test", 443, 6006u, &got, &prior_uses, false, nullptr, 0u,
+                                  /*session_generation=*/1u));
+        EXPECT_EQ(prior_uses, 1u);
+        MockClose(&got, &h);
+        EXPECT_EQ(pool->LiveCount(), 0u);
+    }
+
+    // 7b. PurgeForSessionChange, Reset, Invalidate, and no-store eviction must
+    //     wipe body, headers, ETag, and URL bytes in kernel memory (outside lock).
+    auto store_secret = [&](const char* url, u64 gen) -> u32
+    {
+        HttpResult r{};
+        r.status_code = 200u;
+        std::strcpy(r.reason, "OK");
+        std::strcpy(r.headers[0].name, "Cache-Control");
+        std::strcpy(r.headers[0].value, "max-age=600");
+        std::strcpy(r.headers[1].name, "ETag");
+        std::strcpy(r.headers[1].value, "\"secret-etag-v1\"");
+        std::strcpy(r.headers[2].name, "X-Secret");
+        std::strcpy(r.headers[2].value, "sensitive-header-token");
+        r.header_count = 3u;
+        const char* body = "SECRET-SESSION-PAYLOAD-BYTES";
+        EXPECT_TRUE(cache->Store(HttpMethod::Get, url, r, reinterpret_cast<const u8*>(body),
+                                 static_cast<u32>(std::strlen(body)), 6100u, gen));
+        for (u32 i = 0u; i < kMaxCacheEntries; ++i)
+        {
+            if (cache->entries[i].in_use && std::strcmp(cache->entries[i].url, url) == 0)
+                return i;
+        }
+        return kMaxCacheEntries;
+    };
+
+    // PurgeForSessionChange scrubs all fields.
+    u32 slot = store_secret("https://scrub.test/purge", 1u);
+    EXPECT_TRUE(slot < kMaxCacheEntries);
+    cache->PurgeForSessionChange(2u);
+    EXPECT_FALSE(cache->entries[slot].in_use);
+    EXPECT_FALSE(cache->entries[slot].scrubbing);
+    EXPECT_TRUE(BytesAllZero(cache->entries[slot].body, sizeof(cache->entries[slot].body)));
+    EXPECT_TRUE(BytesAllZero(cache->entries[slot].etag, sizeof(cache->entries[slot].etag)));
+    EXPECT_TRUE(BytesAllZero(cache->entries[slot].url, sizeof(cache->entries[slot].url)));
+    EXPECT_TRUE(BytesAllZero(cache->entries[slot].headers, sizeof(cache->entries[slot].headers)));
+
+    // Invalidate scrubs all fields.
+    slot = store_secret("https://scrub.test/inval", 2u);
+    EXPECT_TRUE(slot < kMaxCacheEntries);
+    EXPECT_TRUE(cache->Invalidate("https://scrub.test/inval", 2u));
+    EXPECT_FALSE(cache->entries[slot].in_use);
+    EXPECT_FALSE(cache->entries[slot].scrubbing);
+    EXPECT_TRUE(BytesAllZero(cache->entries[slot].body, sizeof(cache->entries[slot].body)));
+    EXPECT_TRUE(BytesAllZero(cache->entries[slot].etag, sizeof(cache->entries[slot].etag)));
+    EXPECT_TRUE(BytesAllZero(cache->entries[slot].headers, sizeof(cache->entries[slot].headers)));
+
+    // Reset scrubs all fields.
+    slot = store_secret("https://scrub.test/reset", 2u);
+    EXPECT_TRUE(slot < kMaxCacheEntries);
+    cache->Reset();
+    EXPECT_FALSE(cache->entries[slot].in_use);
+    EXPECT_FALSE(cache->entries[slot].scrubbing);
+    EXPECT_TRUE(BytesAllZero(cache->entries[slot].body, sizeof(cache->entries[slot].body)));
+    EXPECT_TRUE(BytesAllZero(cache->entries[slot].etag, sizeof(cache->entries[slot].etag)));
+
+    // no-store Store eviction scrubs all fields.
+    slot = store_secret("https://scrub.test/nostore", 1u);
+    EXPECT_TRUE(slot < kMaxCacheEntries);
+    {
+        HttpResult ns{};
+        ns.status_code = 200u;
+        std::strcpy(ns.headers[0].name, "Cache-Control");
+        std::strcpy(ns.headers[0].value, "no-store");
+        ns.header_count = 1u;
+        EXPECT_FALSE(cache->Store(HttpMethod::Get, "https://scrub.test/nostore", ns, nullptr, 0u, 6105u, 1u));
+        EXPECT_FALSE(cache->entries[slot].in_use);
+        EXPECT_FALSE(cache->entries[slot].scrubbing);
+        EXPECT_TRUE(BytesAllZero(cache->entries[slot].body, sizeof(cache->entries[slot].body)));
+        EXPECT_TRUE(BytesAllZero(cache->entries[slot].etag, sizeof(cache->entries[slot].etag)));
+    }
+
+    // 7c. RefreshOn304 & RefreshOn304AndMaterialize drop and scrub the entry
+    //     when res_304.request_had_cookie is true.
+    {
+        slot = store_secret("https://cookie304.test/item", 1u);
+        EXPECT_TRUE(slot < kMaxCacheEntries);
+        HttpResult res304{};
+        res304.status_code = 304u;
+        res304.request_had_cookie = true;
+        const HttpCacheEntry* entry_out = nullptr;
+        EXPECT_FALSE(cache->RefreshOn304("https://cookie304.test/item", res304, 6200u, &entry_out, 1u));
+        EXPECT_EQ(cache->LiveCount(), 0u);
+        EXPECT_TRUE(BytesAllZero(cache->entries[slot].body, sizeof(cache->entries[slot].body)));
+
+        // Same for RefreshOn304AndMaterialize.
+        slot = store_secret("https://cookie304.test/item2", 1u);
+        EXPECT_TRUE(slot < kMaxCacheEntries);
+        u8 out_buf[128] = {};
+        auto mat_spec = MakeGetSpec(true, "cookie304.test", 443, "/item2", out_buf, sizeof(out_buf), 1u);
+        HttpResult mat_out{};
+        EXPECT_FALSE(
+            cache->RefreshOn304AndMaterialize("https://cookie304.test/item2", res304, 6205u, 1u, mat_spec, &mat_out));
+        EXPECT_EQ(cache->LiveCount(), 0u);
+        EXPECT_TRUE(BytesAllZero(cache->entries[slot].body, sizeof(cache->entries[slot].body)));
+    }
+
+    // 7d. Store / IsCacheableResponse refuse responses that carried trailers.
+    {
+        HttpResult tr_res{};
+        tr_res.status_code = 200u;
+        std::strcpy(tr_res.reason, "OK");
+        std::strcpy(tr_res.headers[0].name, "Cache-Control");
+        std::strcpy(tr_res.headers[0].value, "max-age=600");
+        tr_res.header_count = 1u;
+        std::strcpy(tr_res.trailers[0].name, "X-Checksum");
+        std::strcpy(tr_res.trailers[0].value, "abc123");
+        tr_res.trailer_count = 1u;
+        const u8 body[] = "chunked-with-trailer";
+        EXPECT_FALSE(cache->IsCacheableResponse(HttpMethod::Get, tr_res, sizeof(body) - 1u));
+        EXPECT_FALSE(
+            cache->Store(HttpMethod::Get, "https://trailer.test/doc", tr_res, body, sizeof(body) - 1u, 6300u, 1u));
+        EXPECT_EQ(cache->LiveCount(), 0u);
+    }
+
+    // 7e. cookie_has_any avoids calling cookie_provider on a fresh cache hit,
+    //     and skips the cache when returning true.
+    {
+        cache->Reset();
+        u8 buf[256] = {};
+        HttpResult res{};
+        bool from_cache = false;
+        h.next_response = MakeResp("200 OK", "Cache-Control: max-age=600\r\nConnection: close\r\n", "fast-cached");
+        auto spec = MakeGetSpec(true, "hasany.test", 443, "/doc", buf, sizeof(buf), 1u);
+        EXPECT_TRUE(HttpCachedPooledRequest(pool.get(), cache.get(), spec, MockConnect, MockClose, &h, 6400u, &res,
+                                            &from_cache));
+        EXPECT_EQ(cache->LiveCount(), 1u);
+
+        struct CookieProbeState
+        {
+            bool has_cookie;
+            int has_calls;
+            int prov_calls;
+        } cps{false, 0, 0};
+        auto has_fn = [](bool, const char*, const char*, void* ctx) -> bool
+        {
+            auto* st = static_cast<CookieProbeState*>(ctx);
+            ++st->has_calls;
+            return st->has_cookie;
+        };
+        auto prov_fn = [](bool, const char*, const char*, char* out, u32 cap, void* ctx) -> u32
+        {
+            auto* st = static_cast<CookieProbeState*>(ctx);
+            ++st->prov_calls;
+            if (!st->has_cookie || cap < 8u)
+                return 0u;
+            std::strcpy(out, "k=v");
+            return 3u;
+        };
+
+        // No cookie -> cache hit, cookie_provider NOT invoked at all.
+        spec.cookie_has_any = has_fn;
+        spec.cookie_provider = prov_fn;
+        spec.cookie_ctx = &cps;
+        EXPECT_TRUE(HttpCachedPooledRequest(pool.get(), cache.get(), spec, MockConnect, MockClose, &h, 6405u, &res,
+                                            &from_cache));
+        EXPECT_TRUE(from_cache);
+        EXPECT_EQ(cps.has_calls, 1);
+        EXPECT_EQ(cps.prov_calls, 0);
+
+        // Cookie present -> cache bypassed, goes to network and invokes cookie_provider once (not twice!).
+        cps.has_cookie = true;
+        h.next_response = MakeResp("200 OK", "Cache-Control: max-age=600\r\nConnection: close\r\n", "authed-doc");
+        EXPECT_TRUE(HttpCachedPooledRequest(pool.get(), cache.get(), spec, MockConnect, MockClose, &h, 6410u, &res,
+                                            &from_cache));
+        EXPECT_FALSE(from_cache);
+        EXPECT_EQ(cps.has_calls, 2);
+        EXPECT_EQ(cps.prov_calls, 1); // called once by HttpRequest, NOT twice!
+    }
+
+    pool->CloseAll();
+    EXPECT_EQ(h.allocs.load(), h.frees.load());
+    EXPECT_EQ(h.double_frees.load(), 0);
+    EXPECT_EQ(h.lock_violations.load(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Existing HttpPoolSelfTest() still passes cleanly.
 // ---------------------------------------------------------------------------
 void TestExistingSelfTestStillPasses()
 {
@@ -917,6 +1147,7 @@ int main()
     TestTlsOwnershipAndCloseLifecycle();
     TestConcurrentPoolAndCache();
     TestW43bHardeningRules();
+    TestW43cFollowUpRules();
     TestExistingSelfTestStillPasses();
     return ::duetos_host_test::finish_main("http_pool_browser_w4");
 }

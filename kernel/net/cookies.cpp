@@ -1231,6 +1231,62 @@ duetos::u32 CookieBuildHeader(const char* host, const char* path, bool secure, d
                              cap);
 }
 
+bool CookieHasMatch(const char* host, const char* path, bool secure, duetos::i64 now_unix, bool is_same_site,
+                    bool is_top_level_safe_nav)
+{
+    if (host == nullptr || path == nullptr)
+    {
+        return false;
+    }
+    PslName host_scratch;
+    const char* host_site = nullptr;
+    duetos::u32 host_site_len = 0;
+    const bool host_has_site = RegistrableDomainOf(host, host_scratch, &host_site, &host_site_len);
+
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_jar_lock);
+    bool found = false;
+    for (duetos::u32 i = 0; i < kCookieJarCap; ++i)
+    {
+        const CookieEntry& e = g_jar[i];
+        if (e.m_slot_seq == 0)
+        {
+            continue;
+        }
+        if (e.m_expiry_unix != kExpirySession && e.m_expiry_unix <= now_unix)
+        {
+            continue;
+        }
+        if (e.m_secure && !secure)
+        {
+            continue;
+        }
+        if (e.m_same_site == CookieSameSite::Strict && !is_same_site)
+        {
+            continue;
+        }
+        if (e.m_same_site == CookieSameSite::Lax && !is_same_site && !is_top_level_safe_nav)
+        {
+            continue;
+        }
+        if (!DomainMatches(e.m_domain, e.m_host_only, host))
+        {
+            continue;
+        }
+        if (!e.m_host_only && (!host_has_site || !RegistrableDomainIs(e.m_domain, host_site, host_site_len)))
+        {
+            continue;
+        }
+        if (!PathMatches(e.m_path, path))
+        {
+            continue;
+        }
+        found = true;
+        break;
+    }
+    sync::SpinLockRelease(g_jar_lock, flags);
+    return found;
+}
+
 duetos::u32 CookieBuildHeader(const char* host, const char* path, bool secure, duetos::i64 now_unix, bool is_same_site,
                               bool is_top_level_safe_nav, char* out, duetos::u32 cap)
 {

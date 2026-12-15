@@ -244,6 +244,7 @@ struct HttpCacheHeader
 struct HttpCacheEntry
 {
     bool in_use = false;
+    bool scrubbing = false; // detached under lock; bytes being zeroed outside lock
     u64 session_generation = 0u;
     char url[kMaxCacheUrlLen] = {};
     u32 status_code = 0u;

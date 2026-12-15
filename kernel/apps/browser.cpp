@@ -2257,12 +2257,18 @@ sync::SpinLock g_browser_http_gen_lock = {
     .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassBrowserHttpGen};
 u64 g_browser_http_generation = 0;
 bool g_browser_http_pool_inited = false;
+bool g_browser_http_close_cb_set = false;
 
 void EnsureBrowserHttpPoolForSession(u64 session_generation)
 {
-    // Install BrowserHttpClose BEFORE publishing g_browser_http_pool_inited so
-    // no concurrent thread can ever pool a connection while on_close is null.
-    g_browser_http_pool.SetCloseCallback(BrowserHttpClose, nullptr);
+    // Install BrowserHttpClose once BEFORE publishing g_browser_http_pool_inited
+    // so no concurrent thread can ever pool a connection while on_close is null,
+    // without taking pool.lock on every steady-state fetch.
+    if (!__atomic_load_n(&g_browser_http_close_cb_set, __ATOMIC_ACQUIRE))
+    {
+        g_browser_http_pool.SetCloseCallback(BrowserHttpClose, nullptr);
+        __atomic_store_n(&g_browser_http_close_cb_set, true, __ATOMIC_RELEASE);
+    }
     bool need_purge = false;
     {
         const auto irq = sync::SpinLockAcquire(g_browser_http_gen_lock);
@@ -2396,6 +2402,14 @@ u32 BuildHopCookies(bool scheme_https, const char* host, const char* path, char*
     return net::CookieBuildHeader(host, path, scheme_https, cc->now, cc->same_site, cc->top_level_nav, buf, cap);
 }
 
+bool HasHopCookies(bool scheme_https, const char* host, const char* path, void* ctx)
+{
+    const auto* cc = static_cast<const CookieCtx*>(ctx);
+    if (cc == nullptr || core::AuthCurrentSession().generation != cc->session_generation)
+        return false;
+    return net::CookieHasMatch(host, path, scheme_https, cc->now, cc->same_site, cc->top_level_nav);
+}
+
 // SameSite request context for FetchUrl (RFC 6265bis section 5.2, D-S8).
 struct FetchSite
 {
@@ -2480,6 +2494,7 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
     spec.user_agent = "DuetOS-Browser/0.2";
     spec.accept = "text/html,*/*";
     spec.cookie_provider = BuildHopCookies;
+    spec.cookie_has_any = HasHopCookies;
     // The self-test injects a canned redirect harness; production
     // uses the socket-opening RedirectConnect + tracker.
     spec.on_connect = (injected_connect != nullptr) ? injected_connect : RedirectConnect;
@@ -9061,7 +9076,11 @@ void BrowserTeardownRemoteAssistant()
 
 void BrowserPurgeHttpState(duetos::u64 session_generation)
 {
-    g_browser_http_pool.SetCloseCallback(BrowserHttpClose, nullptr);
+    if (!__atomic_load_n(&g_browser_http_close_cb_set, __ATOMIC_ACQUIRE))
+    {
+        g_browser_http_pool.SetCloseCallback(BrowserHttpClose, nullptr);
+        __atomic_store_n(&g_browser_http_close_cb_set, true, __ATOMIC_RELEASE);
+    }
     {
         const auto irq = sync::SpinLockAcquire(g_browser_http_gen_lock);
         g_browser_http_pool_inited = true;

@@ -121,6 +121,11 @@ using HttpSetCookie = void (*)(const char* header_value, void* ctx);
 using HttpCookieProvider = u32 (*)(bool scheme_https, const char* host, const char* path, char* buf, u32 cap,
                                    void* ctx);
 
+// Optional lightweight check for whether `cookie_provider` would emit any
+// Cookie header for `(scheme_https, host, path)`, avoiding a 1 KB probe buffer
+// and duplicate header formatting when checking cache eligibility.
+using HttpCookieHasAny = bool (*)(bool scheme_https, const char* host, const char* path, void* ctx);
+
 // -----------------------------------------------------------------
 // Connect hook for redirect following. When a redirect points at a
 // host/port/scheme, HTTP needs a fresh transport. The caller
@@ -174,9 +179,10 @@ struct HttpRequestSpec
     HttpBodySink body_sink = nullptr;
     void* sink_ctx = nullptr;
 
-    // Cookie hooks (both receive cookie_ctx).
+    // Cookie hooks (all receive cookie_ctx).
     HttpSetCookie on_set_cookie = nullptr;
     HttpCookieProvider cookie_provider = nullptr;
+    HttpCookieHasAny cookie_has_any = nullptr;
     void* cookie_ctx = nullptr;
 };
 
