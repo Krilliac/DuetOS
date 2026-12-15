@@ -177,18 +177,23 @@ wired into `kernel/apps/browser.cpp::FetchUrl` via `HttpCachedPooledRequest`
 (W4-3 / US13). It replays only GET on a stale pooled connection, caches only
 `GET` responses without `Set-Cookie` (recorded in `HttpResult::has_set_cookie`
 even when consumed by `on_set_cookie`) for requests without `Authorization`
-and never when `Cache-Control` includes `no-store` or `private` (including
-`304` refreshes), skips `Vary` and redirected responses, counts `Age` in
-freshness, refreshes only from a first-hop `304`, and re-sends
-unconditionally when a `304` cannot refresh its entry. Cache keys include
-scheme, host, port, path+query and the auth-session generation;
-`ScrubDesktopState` calls `BrowserPurgeHttpState` beside `CookieJarClear()`
-on login, logout and `su`, purging both pool and cache. Privileged (pinned)
+or `Cookie` headers, never when `Cache-Control` includes `no-store` or
+`private` (including `304` refreshes), never when headers would be dropped or
+truncated past `kMaxCacheHeaders`/`kMaxCacheHeaderValueLen`, skips `Vary` and
+redirected responses, counts `Age` in freshness, refreshes only from a
+first-hop `304`, falls back to the network when a cached body exceeds
+`body_cap` without a `body_sink`, delivers `body_sink` strictly outside the
+cache lock, and re-sends unconditionally when a `304` cannot refresh its
+entry. Cache keys and pooled connection slots both carry the auth-session
+generation; `ScrubDesktopState` calls `BrowserPurgeHttpState` beside
+`CookieJarClear()` on login, logout and `su`, purging both pool and cache
+and rejecting late releases from older sessions. Privileged (pinned)
 origins bypass the response cache and reuse a pooled TLS connection only when
 its recorded leaf SPKI matches a pin. `TlsState` is owned by the connection
-and freed in `BrowserHttpClose` (`HttpClose`). Both tables are protected by
-`PoolLock` (`sync::SpinLock` in kernel), which is never held across network
-I/O or `on_close`.
+and freed in `BrowserHttpClose` (`HttpClose`). Both tables and the session
+latch are protected by lockdep-registered spinlocks (`kLockClassNetHttpPool`,
+`kLockClassNetHttpCache`, `kLockClassBrowserHttpGen`) never held across
+network I/O, `on_close`, or `body_sink`.
 
 ## Cookie Jar
 

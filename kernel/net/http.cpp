@@ -1402,6 +1402,10 @@ bool HttpRequest(const HttpRequestSpec& spec, HttpTransport* transport, HttpResu
             hop_cookie[sizeof(hop_cookie) - 1] = '\0';
             hop_spec.cookie_header = (cn > 0 && hop_cookie[0] != '\0') ? hop_cookie : nullptr;
         }
+        if (hop_spec.cookie_header != nullptr && hop_spec.cookie_header[0] != '\0')
+        {
+            out->request_had_cookie = true;
+        }
 
         // Reset per-response fields (keep redirect_count).
         out->status_code = 0;

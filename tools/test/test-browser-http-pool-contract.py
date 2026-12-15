@@ -74,12 +74,21 @@ class BrowserHttpPoolContract(unittest.TestCase):
     def test_pool_and_cache_enforce_security_rules_and_locking(self) -> None:
         self.assertIn("session_generation", POOL_H)
         self.assertIn("leaf_spki", POOL_H)
+        self.assertIn("kLockClassNetHttpPool", POOL_H)
+        self.assertIn("kLockClassNetHttpCache", POOL_H)
+        self.assertIn("kLockClassBrowserHttpGen", BROWSER_CPP)
+        self.assertNotIn("kLockClassUnclassified", POOL_H)
         is_cacheable = body(POOL_CPP, "bool HttpResponseCache::IsCacheableResponse(")
         self.assertIn("cc.is_private", is_cacheable)
         self.assertIn("res.has_set_cookie", is_cacheable)
+        self.assertIn("res.request_had_cookie", is_cacheable)
+        self.assertIn("HeadersFitInCache(res)", is_cacheable)
         cached_req = body(POOL_CPP, "bool HttpCachedPooledRequest(")
         self.assertIn("spec.bypass_cache", cached_req)
         self.assertIn("spec.authorization", cached_req)
+        self.assertIn("has_cookie", cached_req)
+        ensure = body(BROWSER_CPP, "void EnsureBrowserHttpPoolForSession(")
+        self.assertLess(ensure.index("SetCloseCallback(BrowserHttpClose"), ensure.index("g_browser_http_pool_inited = true"))
         # Pool and cache must carry locks.
         self.assertIn("PoolLock", POOL_H)
 

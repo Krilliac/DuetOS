@@ -209,6 +209,7 @@ struct HttpResult
     bool body_framing_complete = false;   // explicit CL/chunked/bodyless boundary cleanly reached
     bool stale_eof_before_status = false; // write fail or 0-byte EOF before status line (pooled retry cue)
     bool has_set_cookie = false;          // final response carried at least one Set-Cookie header
+    bool request_had_cookie = false;      // request carried a Cookie header on any hop
     bool has_leaf_spki = false;           // leaf SPKI recorded on the final transport (pooled or fresh)
     u8 leaf_spki[kHttpSpkiPinBytes] = {};
 

@@ -357,10 +357,12 @@ live path.
   for table ops, never across network I/O or `BrowserHttpClose`).
   `TlsState` is owned by the pooled connection and freed in
   `BrowserHttpClose`. Caching applies only to `GET` responses without
-  `Set-Cookie`, without a request `Authorization` header, and without
-  `Cache-Control: no-store` or `private`; keys carry the auth-session
-  generation and `ScrubDesktopState` calls `BrowserPurgeHttpState` alongside
-  `CookieJarClear()` on login, logout, and `su`. Privileged (pinned) origins
+  `Set-Cookie`, without a request `Authorization` or `Cookie` header, without
+  `Cache-Control: no-store` or `private`, and only when all response headers
+  fit without dropping or truncation; cache keys and pooled connections carry
+  the auth-session generation and `ScrubDesktopState` calls
+  `BrowserPurgeHttpState` alongside `CookieJarClear()` on login, logout, and
+  `su`. Privileged (pinned) origins
   always bypass the response cache and reuse a pooled TLS connection only
   when its recorded leaf SPKI matches one of the origin's pins.
 - **TLS trust:** HTTPS verifies the server's full chain against x509's

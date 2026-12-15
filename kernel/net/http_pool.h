@@ -53,11 +53,21 @@ using HttpClose = void (*)(HttpTransport* transport, void* ctx);
 // Table Lock (no network I/O or on_close callbacks may run while held)
 // ---------------------------------------------------------------------------
 
-struct PoolLock
+#if !defined(DUETOS_HOST_TEST)
+inline constexpr u16 kHttpPoolLockClass = sync::kLockClassNetHttpPool;
+inline constexpr u16 kHttpCacheLockClass = sync::kLockClassNetHttpCache;
+#else
+inline constexpr u16 kHttpPoolLockClass = 1u;
+inline constexpr u16 kHttpCacheLockClass = 2u;
+#endif
+
+template <u16 kClassId> struct PoolLock
 {
 #if !defined(DUETOS_HOST_TEST)
-    sync::SpinLock spin = {
-        .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
+    sync::SpinLock spin = {.next_ticket = 0,
+                           .now_serving = 0,
+                           .owner_cpu = 0xFFFFFFFFu,
+                           .class_id = static_cast<sync::LockClass>(kClassId)};
 
     sync::IrqFlags Lock() { return sync::SpinLockAcquire(spin); }
     void Unlock(sync::IrqFlags flags) { sync::SpinLockRelease(spin, flags); }
@@ -77,15 +87,15 @@ struct PoolLock
 #endif
 };
 
-struct PoolLockGuard
+template <u16 kClassId> struct PoolLockGuard
 {
-    PoolLock* lock;
+    PoolLock<kClassId>* lock;
 #if !defined(DUETOS_HOST_TEST)
     sync::IrqFlags flags;
 #else
     u64 flags;
 #endif
-    explicit PoolLockGuard(PoolLock* l) : lock(l), flags(l->Lock()) {}
+    explicit PoolLockGuard(PoolLock<kClassId>* l) : lock(l), flags(l->Lock()) {}
     ~PoolLockGuard() { lock->Unlock(flags); }
     PoolLockGuard(const PoolLockGuard&) = delete;
     PoolLockGuard& operator=(const PoolLockGuard&) = delete;
@@ -141,6 +151,7 @@ struct PooledConn
     bool scheme_https = false;
     char host[kMaxHostLen] = {};
     u16 port = 0u;
+    u64 session_generation = 0u;
     HttpTransport transport{};
     bool has_leaf_spki = false;
     u8 leaf_spki[kHttpSpkiPinBytes] = {};
@@ -167,36 +178,43 @@ struct HttpPoolStats
 
 struct HttpConnectionPool
 {
-    mutable PoolLock lock = {};
+    mutable PoolLock<kHttpPoolLockClass> lock = {};
     PooledConn slots[kMaxPooledConns] = {};
     HttpPoolStats stats = {};
     HttpClose on_close = nullptr;
     void* close_ctx = nullptr;
     u64 seq = 0u;
+    u64 active_generation = 0u;
 
     void Reset(HttpClose close_cb = nullptr, void* cb_ctx = nullptr);
+    /// Install `on_close` without discarding live pooled connections.
+    void SetCloseCallback(HttpClose close_cb, void* cb_ctx = nullptr);
     void CloseAll();
-    /// Purge all idle connections on auth-session change (su / login / logout).
-    void PurgeForSessionChange();
+    /// Purge all idle connections on auth-session change (su / login / logout)
+    /// and record the new active session generation so older in-flight fetches
+    /// cannot return stale-session connections to the pool.
+    void PurgeForSessionChange(u64 new_generation = 0u);
 
     /// Close and evict all idle connections whose `timeout_secs` has elapsed
     /// at `now_sec`. Returns number of connections closed.
     u32 PurgeExpired(u64 now_sec);
 
     /// Pop an idle connection for `(scheme_https, host, port)` if one is live
-    /// at `now_sec`. When `require_spki_pin` is true, only a pooled connection
-    /// whose recorded leaf SPKI matches one of `pins[0..pin_count-1]` may be
-    /// reused; otherwise returns false so the caller opens a fresh connection.
+    /// at `now_sec` and tagged with `session_generation` (>= active_generation).
+    /// When `require_spki_pin` is true, only a pooled connection whose recorded
+    /// leaf SPKI matches one of `pins[0..pin_count-1]` may be reused; otherwise
+    /// returns false so the caller opens a fresh connection.
     /// Transfers ownership of `*out_transport` to caller.
     bool Acquire(bool scheme_https, const char* host, u16 port, u64 now_sec, HttpTransport* out_transport,
                  u32* out_prior_uses = nullptr, bool require_spki_pin = false,
-                 const u8 (*pins)[kHttpSpkiPinBytes] = nullptr, u32 pin_count = 0u);
+                 const u8 (*pins)[kHttpSpkiPinBytes] = nullptr, u32 pin_count = 0u, u64 session_generation = 0u);
 
-    /// Return `transport` to the pool if `res` allows keep-alive and its
-    /// `Keep-Alive` max/timeout limits permit reuse; otherwise closes it via
-    /// `on_close` (always outside the pool lock). Returns `true` iff kept idle.
+    /// Return `transport` to the pool if `res` allows keep-alive, its
+    /// `session_generation >= active_generation`, and its `Keep-Alive`
+    /// max/timeout limits permit reuse; otherwise closes it via `on_close`
+    /// (always outside the pool lock). Returns `true` iff kept idle.
     bool Release(bool scheme_https, const char* host, u16 port, const HttpTransport& transport, const HttpResult& res,
-                 u32 uses_so_far, u64 now_sec);
+                 u32 uses_so_far, u64 now_sec, u64 session_generation = 0u);
 
     void RecordStaleEofRetry();
     u32 LiveCount() const;
@@ -267,7 +285,7 @@ struct HttpCacheStats
 
 struct HttpResponseCache
 {
-    mutable PoolLock lock = {};
+    mutable PoolLock<kHttpCacheLockClass> lock = {};
     HttpCacheEntry entries[kMaxCacheEntries] = {};
     HttpCacheStats stats = {};
     u64 seq = 0u;

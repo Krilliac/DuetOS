@@ -2254,37 +2254,34 @@ void BrowserHttpClose(net::http::HttpTransport* transport, void*)
 net::http::HttpConnectionPool g_browser_http_pool{};
 net::http::HttpResponseCache g_browser_http_cache{};
 sync::SpinLock g_browser_http_gen_lock = {
-    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
+    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassBrowserHttpGen};
 u64 g_browser_http_generation = 0;
 bool g_browser_http_pool_inited = false;
 
 void EnsureBrowserHttpPoolForSession(u64 session_generation)
 {
-    bool need_init = false;
-    bool gen_changed = false;
+    // Install BrowserHttpClose BEFORE publishing g_browser_http_pool_inited so
+    // no concurrent thread can ever pool a connection while on_close is null.
+    g_browser_http_pool.SetCloseCallback(BrowserHttpClose, nullptr);
+    bool need_purge = false;
     {
         const auto irq = sync::SpinLockAcquire(g_browser_http_gen_lock);
         if (!g_browser_http_pool_inited)
         {
             g_browser_http_pool_inited = true;
             g_browser_http_generation = session_generation;
-            need_init = true;
+            need_purge = true;
         }
         else if (g_browser_http_generation != session_generation)
         {
             g_browser_http_generation = session_generation;
-            gen_changed = true;
+            need_purge = true;
         }
         sync::SpinLockRelease(g_browser_http_gen_lock, irq);
     }
-    if (need_init)
+    if (need_purge)
     {
-        g_browser_http_pool.Reset(BrowserHttpClose, nullptr);
-        g_browser_http_cache.PurgeForSessionChange(session_generation);
-    }
-    else if (gen_changed)
-    {
-        g_browser_http_pool.PurgeForSessionChange();
+        g_browser_http_pool.PurgeForSessionChange(session_generation);
         g_browser_http_cache.PurgeForSessionChange(session_generation);
     }
 }
@@ -9064,22 +9061,14 @@ void BrowserTeardownRemoteAssistant()
 
 void BrowserPurgeHttpState(duetos::u64 session_generation)
 {
-    bool was_inited = false;
+    g_browser_http_pool.SetCloseCallback(BrowserHttpClose, nullptr);
     {
         const auto irq = sync::SpinLockAcquire(g_browser_http_gen_lock);
-        was_inited = g_browser_http_pool_inited;
         g_browser_http_pool_inited = true;
         g_browser_http_generation = session_generation;
         sync::SpinLockRelease(g_browser_http_gen_lock, irq);
     }
-    if (!was_inited)
-    {
-        g_browser_http_pool.Reset(BrowserHttpClose, nullptr);
-    }
-    else
-    {
-        g_browser_http_pool.PurgeForSessionChange();
-    }
+    g_browser_http_pool.PurgeForSessionChange(session_generation);
     g_browser_http_cache.PurgeForSessionChange(session_generation);
 }
 

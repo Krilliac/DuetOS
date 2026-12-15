@@ -376,19 +376,93 @@ bool SpkiMatchesPinSet(bool has_spki, const u8 spki[kHttpSpkiPinBytes], const u8
     return false;
 }
 
-bool MaterializeCachedResponse(const HttpCacheEntry& entry, const HttpRequestSpec& spec, HttpResult* out)
+// Verify every response header fits verbatim in HttpCacheEntry without
+// dropping headers or truncating values (prevents cache hits from losing
+// Content-Type / Content-Disposition or any other header).
+bool HeadersFitInCache(const HttpResult& res)
 {
+    if (res.header_count > kMaxCacheHeaders)
+    {
+        return false;
+    }
+    for (u32 i = 0u; i < res.header_count; ++i)
+    {
+        if (StrLenLocal(res.headers[i].name) >= kMaxHeaderNameLen)
+        {
+            return false;
+        }
+        if (StrLenLocal(res.headers[i].value) >= kMaxCacheHeaderValueLen)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Verify merging res_304's headers into `e` neither drops a header nor
+// truncates a value.
+bool Merged304HeadersFitInCache(const HttpCacheEntry& e, const HttpResult& res_304)
+{
+    u32 total = e.header_count;
+    for (u32 h = 0u; h < res_304.header_count && h < kMaxHeaders; ++h)
+    {
+        if (StrLenLocal(res_304.headers[h].name) >= kMaxHeaderNameLen ||
+            StrLenLocal(res_304.headers[h].value) >= kMaxCacheHeaderValueLen)
+        {
+            return false;
+        }
+        bool exists = false;
+        for (u32 k = 0u; k < e.header_count && k < kMaxCacheHeaders; ++k)
+        {
+            if (StrEqualCiLocal(e.headers[k].name, res_304.headers[h].name))
+            {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists)
+        {
+            ++total;
+            if (total > kMaxCacheHeaders)
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Copy live fields from `entry` into pre-zeroed `*out` and `spec.body_buf`
+// while holding the cache lock. NEVER zeroes the whole ~36 KB HttpResult and
+// NEVER invokes `spec.body_sink` under the lock: if `entry.body_len > spec.body_cap`
+// and `overflow_buf != nullptr`, the remaining bytes are copied into `overflow_buf`
+// for delivery after unlocking.
+bool CopyCachedResponseUnderLock(const HttpCacheEntry& entry, const HttpRequestSpec& spec, HttpResult* out,
+                                 u8* overflow_buf, u32 overflow_cap, u32* out_overflow_len)
+{
+    if (out_overflow_len != nullptr)
+    {
+        *out_overflow_len = 0u;
+    }
     if (out == nullptr)
     {
         return false;
     }
-    *out = HttpResult{};
+    // Populate only live fields of *out (avoids zeroing ~36 KB under IRQs-off
+    // and avoids copying HttpResult onto the kernel stack on 304 refresh).
     out->error = HttpError::None;
     out->status_code = entry.status_code;
     CopyStrLocal(out->reason, sizeof(out->reason), entry.reason);
     CopyStrLocal(out->final_url, sizeof(out->final_url), entry.url);
+    out->trailer_count = 0u;
+    out->body_len = 0u;
+    out->body_truncated = false;
     out->body_framing_complete = true;
     out->stale_eof_before_status = false;
+    out->has_set_cookie = false;
+    out->request_had_cookie = false;
+    out->has_leaf_spki = false;
+    out->redirect_count = 0u;
 
     const u32 hcount = (entry.header_count <= kMaxHeaders) ? entry.header_count : kMaxHeaders;
     for (u32 i = 0u; i < hcount; ++i)
@@ -413,19 +487,168 @@ bool MaterializeCachedResponse(const HttpCacheEntry& entry, const HttpRequestSpe
     }
     if (copied < entry.body_len)
     {
-        out->body_truncated = true;
-        if (spec.body_sink == nullptr)
+        const u32 rem = entry.body_len - copied;
+        if (overflow_buf == nullptr || rem > overflow_cap || out_overflow_len == nullptr)
         {
-            out->error = HttpError::BodyOverflow;
             return false;
         }
-        if (!spec.body_sink(entry.body + copied, entry.body_len - copied, spec.sink_ctx))
+        CopyMemLocal(overflow_buf, entry.body + copied, rem);
+        *out_overflow_len = rem;
+        out->body_truncated = true;
+    }
+    return true;
+}
+
+// Separate non-inlined frame so callers without a body_sink (e.g. FetchUrl)
+// pay zero extra stack bytes for the 4 KiB overflow staging buffer.
+[[gnu::noinline]] HttpCacheLookupStatus LookupAndMaterializeWithSink(
+    HttpResponseCache* cache, HttpMethod method, const char* canonical_url, u64 now_sec, u64 session_generation,
+    const HttpRequestSpec& spec, HttpResult* out, char* out_etag, u32 etag_cap, bool* out_materialized)
+{
+    u8 overflow_buf[kMaxCacheBodyBytes];
+    u32 overflow_len = 0u;
+    bool hit_ok = false;
+    HttpCacheLookupStatus status = HttpCacheLookupStatus::Miss;
+    {
+        PoolLockGuard guard(&cache->lock);
+        ++cache->stats.lookups;
+        if (method != HttpMethod::Get)
+        {
+            ++cache->stats.bypassed_method;
+            return HttpCacheLookupStatus::Miss;
+        }
+        if (canonical_url == nullptr || canonical_url[0] == '\0')
+        {
+            ++cache->stats.misses;
+            return HttpCacheLookupStatus::Miss;
+        }
+        for (u32 i = 0u; i < kMaxCacheEntries; ++i)
+        {
+            HttpCacheEntry& e = cache->entries[i];
+            if (!e.in_use || e.session_generation != session_generation || !StrEqualLocal(e.url, canonical_url))
+            {
+                continue;
+            }
+            e.last_accessed_seq = ++cache->seq;
+            if (out_etag != nullptr && etag_cap > 0u && e.etag[0] != '\0')
+            {
+                CopyStrLocal(out_etag, etag_cap, e.etag);
+            }
+            if (e.no_cache)
+            {
+                return HttpCacheLookupStatus::NeedsRevalidation;
+            }
+            const u64 resident = (now_sec >= e.stored_at_sec) ? (now_sec - e.stored_at_sec) : 0u;
+            const u64 age = e.initial_age_secs + resident;
+            if (e.has_max_age && age < static_cast<u64>(e.max_age_secs))
+            {
+                ++cache->stats.fresh_hits;
+                hit_ok = CopyCachedResponseUnderLock(e, spec, out, overflow_buf, sizeof(overflow_buf), &overflow_len);
+                status = HttpCacheLookupStatus::FreshHit;
+                break;
+            }
+            return HttpCacheLookupStatus::NeedsRevalidation;
+        }
+        if (status == HttpCacheLookupStatus::Miss)
+        {
+            ++cache->stats.misses;
+            return HttpCacheLookupStatus::Miss;
+        }
+    }
+    // Deliver overflow bytes to body_sink strictly OUTSIDE the cache lock.
+    if (hit_ok && overflow_len > 0u)
+    {
+        if (!spec.body_sink(overflow_buf, overflow_len, spec.sink_ctx))
+        {
+            out->error = HttpError::BodyOverflow;
+            hit_ok = false;
+        }
+    }
+    if (out_materialized != nullptr)
+    {
+        *out_materialized = hit_ok;
+    }
+    return status;
+}
+
+[[gnu::noinline]] bool RefreshOn304AndMaterializeWithSink(HttpResponseCache* cache, const char* canonical_url,
+                                                          const HttpResult& res_304, u64 now_sec,
+                                                          u64 session_generation, const HttpRequestSpec& spec,
+                                                          HttpResult* out)
+{
+    u8 overflow_buf[kMaxCacheBodyBytes];
+    u32 overflow_len = 0u;
+    bool hit_ok = false;
+    {
+        PoolLockGuard guard(&cache->lock);
+        if (canonical_url == nullptr || canonical_url[0] == '\0' || res_304.status_code != 304u)
+        {
+            return false;
+        }
+        for (u32 i = 0u; i < kMaxCacheEntries; ++i)
+        {
+            HttpCacheEntry& e = cache->entries[i];
+            if (!e.in_use || e.session_generation != session_generation || !StrEqualLocal(e.url, canonical_url))
+            {
+                continue;
+            }
+            CacheControlDirectives cc304{};
+            ParseResultCacheControl(res_304, &cc304);
+            if (cc304.no_store || cc304.is_private || res_304.has_set_cookie ||
+                res_304.FindHeader("Set-Cookie") != nullptr || !Merged304HeadersFitInCache(e, res_304))
+            {
+                ++cache->stats.bypassed_no_store;
+                e.in_use = false;
+                return false;
+            }
+            if (res_304.FindHeader("Cache-Control") != nullptr)
+            {
+                e.no_cache = cc304.no_cache;
+                e.must_revalidate = cc304.must_revalidate;
+                e.has_max_age = cc304.has_max_age;
+                e.max_age_secs = cc304.max_age_secs;
+            }
+            const char* new_etag = res_304.FindHeader("ETag");
+            if (new_etag != nullptr && new_etag[0] != '\0')
+            {
+                CopyStrLocal(e.etag, sizeof(e.etag), new_etag);
+            }
+            for (u32 h = 0u; h < res_304.header_count && h < kMaxHeaders; ++h)
+            {
+                bool updated = false;
+                for (u32 k = 0u; k < e.header_count && k < kMaxCacheHeaders; ++k)
+                {
+                    if (StrEqualCiLocal(e.headers[k].name, res_304.headers[h].name))
+                    {
+                        CopyStrLocal(e.headers[k].value, sizeof(e.headers[k].value), res_304.headers[h].value);
+                        updated = true;
+                        break;
+                    }
+                }
+                if (!updated && e.header_count < kMaxCacheHeaders)
+                {
+                    HttpCacheHeader& slot = e.headers[e.header_count++];
+                    CopyStrLocal(slot.name, sizeof(slot.name), res_304.headers[h].name);
+                    CopyStrLocal(slot.value, sizeof(slot.value), res_304.headers[h].value);
+                }
+            }
+            e.initial_age_secs = ParseAgeSeconds(res_304.FindHeader("Age"));
+            e.stored_at_sec = now_sec;
+            e.last_accessed_seq = ++cache->seq;
+            ++cache->stats.not_modified_304;
+            hit_ok = CopyCachedResponseUnderLock(e, spec, out, overflow_buf, sizeof(overflow_buf), &overflow_len);
+            break;
+        }
+    }
+    if (hit_ok && overflow_len > 0u)
+    {
+        if (!spec.body_sink(overflow_buf, overflow_len, spec.sink_ctx))
         {
             out->error = HttpError::BodyOverflow;
             return false;
         }
     }
-    return true;
+    return hit_ok;
 }
 
 } // namespace
@@ -743,18 +966,27 @@ void HttpConnectionPool::Reset(HttpClose close_cb, void* cb_ctx)
             if (slots[i].in_use)
             {
                 to_close[close_count++] = slots[i].transport;
-                slots[i] = PooledConn{};
+                slots[i].in_use = false;
+                slots[i].transport = HttpTransport{};
             }
         }
         stats = HttpPoolStats{};
         on_close = close_cb;
         close_ctx = cb_ctx;
         seq = 0u;
+        active_generation = 0u;
     }
     for (u32 i = 0u; i < close_count; ++i)
     {
         CloseTransportIfHooked(old_cb, old_ctx, &to_close[i]);
     }
+}
+
+void HttpConnectionPool::SetCloseCallback(HttpClose close_cb, void* cb_ctx)
+{
+    PoolLockGuard guard(&lock);
+    on_close = close_cb;
+    close_ctx = cb_ctx;
 }
 
 void HttpConnectionPool::CloseAll()
@@ -772,7 +1004,8 @@ void HttpConnectionPool::CloseAll()
             if (slots[i].in_use)
             {
                 to_close[close_count++] = slots[i].transport;
-                slots[i] = PooledConn{};
+                slots[i].in_use = false;
+                slots[i].transport = HttpTransport{};
             }
         }
     }
@@ -782,9 +1015,34 @@ void HttpConnectionPool::CloseAll()
     }
 }
 
-void HttpConnectionPool::PurgeForSessionChange()
+void HttpConnectionPool::PurgeForSessionChange(u64 new_generation)
 {
-    CloseAll();
+    HttpTransport to_close[kMaxPooledConns] = {};
+    u32 close_count = 0u;
+    HttpClose cb = nullptr;
+    void* ctx = nullptr;
+    {
+        PoolLockGuard guard(&lock);
+        cb = on_close;
+        ctx = close_ctx;
+        if (new_generation > active_generation)
+        {
+            active_generation = new_generation;
+        }
+        for (u32 i = 0u; i < kMaxPooledConns; ++i)
+        {
+            if (slots[i].in_use)
+            {
+                to_close[close_count++] = slots[i].transport;
+                slots[i].in_use = false;
+                slots[i].transport = HttpTransport{};
+            }
+        }
+    }
+    for (u32 i = 0u; i < close_count; ++i)
+    {
+        CloseTransportIfHooked(cb, ctx, &to_close[i]);
+    }
 }
 
 u32 HttpConnectionPool::PurgeExpired(u64 now_sec)
@@ -807,7 +1065,8 @@ u32 HttpConnectionPool::PurgeExpired(u64 now_sec)
             if (now_sec >= c.idle_since_sec && (now_sec - c.idle_since_sec) >= c.timeout_secs)
             {
                 to_close[purged++] = c.transport;
-                c = PooledConn{};
+                c.in_use = false;
+                c.transport = HttpTransport{};
                 ++stats.closed_expired;
             }
         }
@@ -821,7 +1080,7 @@ u32 HttpConnectionPool::PurgeExpired(u64 now_sec)
 
 bool HttpConnectionPool::Acquire(bool scheme_https, const char* host, u16 port, u64 now_sec,
                                  HttpTransport* out_transport, u32* out_prior_uses, bool require_spki_pin,
-                                 const u8 (*pins)[kHttpSpkiPinBytes], u32 pin_count)
+                                 const u8 (*pins)[kHttpSpkiPinBytes], u32 pin_count, u64 session_generation)
 {
     HttpTransport expired[kMaxPooledConns] = {};
     u32 expired_count = 0u;
@@ -831,7 +1090,7 @@ bool HttpConnectionPool::Acquire(bool scheme_https, const char* host, u16 port, 
     {
         PoolLockGuard guard(&lock);
         ++stats.acquires;
-        if (host == nullptr || host[0] == '\0' || out_transport == nullptr)
+        if (host == nullptr || host[0] == '\0' || out_transport == nullptr || session_generation < active_generation)
         {
             ++stats.pool_misses;
             return false;
@@ -841,10 +1100,16 @@ bool HttpConnectionPool::Acquire(bool scheme_https, const char* host, u16 port, 
         for (u32 i = 0u; i < kMaxPooledConns; ++i)
         {
             PooledConn& c = slots[i];
-            if (c.in_use && now_sec >= c.idle_since_sec && (now_sec - c.idle_since_sec) >= c.timeout_secs)
+            if (!c.in_use)
+            {
+                continue;
+            }
+            if (c.session_generation < active_generation ||
+                (now_sec >= c.idle_since_sec && (now_sec - c.idle_since_sec) >= c.timeout_secs))
             {
                 expired[expired_count++] = c.transport;
-                c = PooledConn{};
+                c.in_use = false;
+                c.transport = HttpTransport{};
                 ++stats.closed_expired;
             }
         }
@@ -854,7 +1119,7 @@ bool HttpConnectionPool::Acquire(bool scheme_https, const char* host, u16 port, 
         for (u32 i = 0u; i < kMaxPooledConns; ++i)
         {
             const PooledConn& c = slots[i];
-            if (!c.in_use)
+            if (!c.in_use || c.session_generation != session_generation)
             {
                 continue;
             }
@@ -882,7 +1147,8 @@ bool HttpConnectionPool::Acquire(bool scheme_https, const char* host, u16 port, 
             {
                 *out_prior_uses = picked.uses;
             }
-            picked = PooledConn{};
+            picked.in_use = false;
+            picked.transport = HttpTransport{};
             ++stats.pool_hits;
             hit = true;
         }
@@ -899,7 +1165,7 @@ bool HttpConnectionPool::Acquire(bool scheme_https, const char* host, u16 port, 
 }
 
 bool HttpConnectionPool::Release(bool scheme_https, const char* host, u16 port, const HttpTransport& transport,
-                                 const HttpResult& res, u32 uses_so_far, u64 now_sec)
+                                 const HttpResult& res, u32 uses_so_far, u64 now_sec, u64 session_generation)
 {
     HttpTransport tr_copy = transport;
     HttpTransport to_close[kMaxPooledConns + 1u] = {};
@@ -911,7 +1177,8 @@ bool HttpConnectionPool::Release(bool scheme_https, const char* host, u16 port, 
         PoolLockGuard guard(&lock);
         cb = on_close;
         ctx = close_ctx;
-        if (host == nullptr || host[0] == '\0' || tr_copy.read == nullptr || tr_copy.write == nullptr)
+        if (host == nullptr || host[0] == '\0' || tr_copy.read == nullptr || tr_copy.write == nullptr ||
+            session_generation < active_generation)
         {
             to_close[close_count++] = tr_copy;
         }
@@ -943,10 +1210,12 @@ bool HttpConnectionPool::Release(bool scheme_https, const char* host, u16 port, 
                 for (u32 i = 0u; i < kMaxPooledConns; ++i)
                 {
                     PooledConn& c = slots[i];
-                    if (c.in_use && now_sec >= c.idle_since_sec && (now_sec - c.idle_since_sec) >= c.timeout_secs)
+                    if (c.in_use && (c.session_generation < active_generation ||
+                                     (now_sec >= c.idle_since_sec && (now_sec - c.idle_since_sec) >= c.timeout_secs)))
                     {
                         to_close[close_count++] = c.transport;
-                        c = PooledConn{};
+                        c.in_use = false;
+                        c.transport = HttpTransport{};
                         ++stats.closed_expired;
                     }
                 }
@@ -981,11 +1250,11 @@ bool HttpConnectionPool::Release(bool scheme_https, const char* host, u16 port, 
                 }
 
                 PooledConn& slot = slots[target];
-                slot = PooledConn{};
                 slot.in_use = true;
                 slot.scheme_https = scheme_https;
                 CopyStrLocal(slot.host, sizeof(slot.host), host);
                 slot.port = port;
+                slot.session_generation = session_generation;
                 slot.transport = tr_copy;
                 slot.has_leaf_spki = tr_copy.has_leaf_spki;
                 CopyMemLocal(slot.leaf_spki, tr_copy.leaf_spki, kHttpSpkiPinBytes);
@@ -1069,7 +1338,7 @@ bool HttpPooledRequest(HttpConnectionPool* pool, const HttpRequestSpec& spec, Ht
     if (pool != nullptr)
     {
         from_pool = pool->Acquire(https, host, port, now_sec, &tr, &prior_uses, spec.require_spki_pin,
-                                  spec.required_spki_pins, spec.required_spki_pin_count);
+                                  spec.required_spki_pins, spec.required_spki_pin_count, spec.session_generation);
     }
     if (!from_pool)
     {
@@ -1118,7 +1387,8 @@ bool HttpPooledRequest(HttpConnectionPool* pool, const HttpRequestSpec& spec, Ht
 
     if (ok && pool != nullptr && out->redirect_count == 0u)
     {
-        if (!pool->Release(https, host, port, tr, *out, prior_uses + 1u, now_sec) && pool->on_close == nullptr)
+        if (!pool->Release(https, host, port, tr, *out, prior_uses + 1u, now_sec, spec.session_generation) &&
+            pool->on_close == nullptr)
         {
             CloseTransportIfHooked(on_close, conn_ctx, &tr);
         }
@@ -1143,7 +1413,10 @@ void HttpResponseCache::Reset()
     PoolLockGuard guard(&lock);
     for (u32 i = 0u; i < kMaxCacheEntries; ++i)
     {
-        entries[i] = HttpCacheEntry{};
+        entries[i].in_use = false;
+        entries[i].body_len = 0u;
+        entries[i].header_count = 0u;
+        entries[i].url[0] = '\0';
     }
     stats = HttpCacheStats{};
     seq = 0u;
@@ -1155,9 +1428,15 @@ void HttpResponseCache::PurgeForSessionChange(u64 new_generation)
     PoolLockGuard guard(&lock);
     for (u32 i = 0u; i < kMaxCacheEntries; ++i)
     {
-        entries[i] = HttpCacheEntry{};
+        entries[i].in_use = false;
+        entries[i].body_len = 0u;
+        entries[i].header_count = 0u;
+        entries[i].url[0] = '\0';
     }
-    active_generation = new_generation;
+    if (new_generation > active_generation)
+    {
+        active_generation = new_generation;
+    }
 }
 
 bool HttpResponseCache::IsCacheableResponse(HttpMethod method, const HttpResult& res, u32 body_len,
@@ -1181,7 +1460,11 @@ bool HttpResponseCache::IsCacheableResponse(HttpMethod method, const HttpResult&
     {
         return false;
     }
-    if (res.has_set_cookie || res.FindHeader("Set-Cookie") != nullptr)
+    if (res.has_set_cookie || res.request_had_cookie || res.FindHeader("Set-Cookie") != nullptr)
+    {
+        return false;
+    }
+    if (!HeadersFitInCache(res))
     {
         return false;
     }
@@ -1269,6 +1552,12 @@ HttpCacheLookupStatus HttpResponseCache::LookupAndMaterialize(HttpMethod method,
     {
         out_etag[0] = '\0';
     }
+    if (spec.body_sink != nullptr)
+    {
+        return LookupAndMaterializeWithSink(this, method, canonical_url, now_sec, session_generation, spec, out,
+                                            out_etag, etag_cap, out_materialized);
+    }
+
     PoolLockGuard guard(&lock);
     ++stats.lookups;
     if (method != HttpMethod::Get)
@@ -1302,8 +1591,15 @@ HttpCacheLookupStatus HttpResponseCache::LookupAndMaterialize(HttpMethod method,
         const u64 age = e.initial_age_secs + resident;
         if (e.has_max_age && age < static_cast<u64>(e.max_age_secs))
         {
+            // A fresh cached body larger than caller's body_cap (with no sink)
+            // falls back to the network rather than failing with BodyOverflow.
+            if (e.body_len > spec.body_cap)
+            {
+                ++stats.misses;
+                return HttpCacheLookupStatus::Miss;
+            }
             ++stats.fresh_hits;
-            const bool mat = MaterializeCachedResponse(e, spec, out);
+            const bool mat = CopyCachedResponseUnderLock(e, spec, out, nullptr, 0u, nullptr);
             if (out_materialized != nullptr)
             {
                 *out_materialized = mat;
@@ -1326,13 +1622,15 @@ bool HttpResponseCache::Store(HttpMethod method, const char* canonical_url, cons
         ++stats.bypassed_method;
         return false;
     }
-    if (canonical_url == nullptr || canonical_url[0] == '\0' || StrLenLocal(canonical_url) >= kMaxCacheUrlLen)
+    if (canonical_url == nullptr || canonical_url[0] == '\0' || StrLenLocal(canonical_url) >= kMaxCacheUrlLen ||
+        session_generation < active_generation)
     {
         return false;
     }
     CacheControlDirectives cc{};
     ParseResultCacheControl(res, &cc);
-    if (cc.no_store || cc.is_private || res.has_set_cookie || res.FindHeader("Set-Cookie") != nullptr)
+    if (cc.no_store || cc.is_private || res.has_set_cookie || res.request_had_cookie ||
+        res.FindHeader("Set-Cookie") != nullptr)
     {
         ++stats.bypassed_no_store;
         for (u32 i = 0u; i < kMaxCacheEntries; ++i)
@@ -1340,7 +1638,10 @@ bool HttpResponseCache::Store(HttpMethod method, const char* canonical_url, cons
             if (entries[i].in_use && entries[i].session_generation == session_generation &&
                 StrEqualLocal(entries[i].url, canonical_url))
             {
-                entries[i] = HttpCacheEntry{};
+                entries[i].in_use = false;
+                entries[i].body_len = 0u;
+                entries[i].header_count = 0u;
+                entries[i].url[0] = '\0';
                 break;
             }
         }
@@ -1401,7 +1702,6 @@ bool HttpResponseCache::Store(HttpMethod method, const char* canonical_url, cons
     }
 
     HttpCacheEntry& dst = entries[target];
-    dst = HttpCacheEntry{};
     dst.in_use = true;
     dst.session_generation = session_generation;
     CopyStrLocal(dst.url, sizeof(dst.url), canonical_url);
@@ -1412,7 +1712,11 @@ bool HttpResponseCache::Store(HttpMethod method, const char* canonical_url, cons
     {
         CopyStrLocal(dst.etag, sizeof(dst.etag), etag);
     }
-    const u32 hcount = (res.header_count < kMaxCacheHeaders) ? res.header_count : kMaxCacheHeaders;
+    else
+    {
+        dst.etag[0] = '\0';
+    }
+    const u32 hcount = res.header_count;
     for (u32 i = 0u; i < hcount; ++i)
     {
         CopyStrLocal(dst.headers[i].name, sizeof(dst.headers[i].name), res.headers[i].name);
@@ -1456,10 +1760,14 @@ bool HttpResponseCache::RefreshOn304(const char* canonical_url, const HttpResult
         }
         CacheControlDirectives cc304{};
         ParseResultCacheControl(res_304, &cc304);
-        if (cc304.no_store || cc304.is_private || res_304.has_set_cookie || res_304.FindHeader("Set-Cookie") != nullptr)
+        if (cc304.no_store || cc304.is_private || res_304.has_set_cookie ||
+            res_304.FindHeader("Set-Cookie") != nullptr || !Merged304HeadersFitInCache(e, res_304))
         {
             ++stats.bypassed_no_store;
-            e = HttpCacheEntry{};
+            e.in_use = false;
+            e.body_len = 0u;
+            e.header_count = 0u;
+            e.url[0] = '\0';
             return false;
         }
         if (res_304.FindHeader("Cache-Control") != nullptr)
@@ -1509,6 +1817,10 @@ bool HttpResponseCache::RefreshOn304(const char* canonical_url, const HttpResult
 bool HttpResponseCache::RefreshOn304AndMaterialize(const char* canonical_url, const HttpResult& res_304, u64 now_sec,
                                                    u64 session_generation, const HttpRequestSpec& spec, HttpResult* out)
 {
+    if (spec.body_sink != nullptr)
+    {
+        return RefreshOn304AndMaterializeWithSink(this, canonical_url, res_304, now_sec, session_generation, spec, out);
+    }
     PoolLockGuard guard(&lock);
     if (canonical_url == nullptr || canonical_url[0] == '\0' || res_304.status_code != 304u)
     {
@@ -1523,10 +1835,14 @@ bool HttpResponseCache::RefreshOn304AndMaterialize(const char* canonical_url, co
         }
         CacheControlDirectives cc304{};
         ParseResultCacheControl(res_304, &cc304);
-        if (cc304.no_store || cc304.is_private || res_304.has_set_cookie || res_304.FindHeader("Set-Cookie") != nullptr)
+        if (cc304.no_store || cc304.is_private || res_304.has_set_cookie ||
+            res_304.FindHeader("Set-Cookie") != nullptr || !Merged304HeadersFitInCache(e, res_304))
         {
             ++stats.bypassed_no_store;
-            e = HttpCacheEntry{};
+            e.in_use = false;
+            e.body_len = 0u;
+            e.header_count = 0u;
+            e.url[0] = '\0';
             return false;
         }
         if (res_304.FindHeader("Cache-Control") != nullptr)
@@ -1564,7 +1880,11 @@ bool HttpResponseCache::RefreshOn304AndMaterialize(const char* canonical_url, co
         e.stored_at_sec = now_sec;
         e.last_accessed_seq = ++seq;
         ++stats.not_modified_304;
-        return MaterializeCachedResponse(e, spec, out);
+        if (e.body_len > spec.body_cap)
+        {
+            return false;
+        }
+        return CopyCachedResponseUnderLock(e, spec, out, nullptr, 0u, nullptr);
     }
     return false;
 }
@@ -1581,7 +1901,10 @@ bool HttpResponseCache::Invalidate(const char* canonical_url, u64 session_genera
         if (entries[i].in_use && entries[i].session_generation == session_generation &&
             StrEqualLocal(entries[i].url, canonical_url))
         {
-            entries[i] = HttpCacheEntry{};
+            entries[i].in_use = false;
+            entries[i].body_len = 0u;
+            entries[i].header_count = 0u;
+            entries[i].url[0] = '\0';
             return true;
         }
     }
@@ -1642,7 +1965,18 @@ bool HttpCachedPooledRequest(HttpConnectionPool* pool, HttpResponseCache* cache,
     const bool have_canon = BuildCanonicalUrl(https, host, port, path, canonical_url, sizeof(canonical_url));
 
     const bool has_authorization = (spec.authorization != nullptr && spec.authorization[0] != '\0');
-    const bool use_cache = (cache != nullptr && have_canon && !spec.bypass_cache && !has_authorization);
+    bool has_cookie = (spec.cookie_header != nullptr && spec.cookie_header[0] != '\0');
+    if (!has_cookie && spec.cookie_provider != nullptr)
+    {
+        char cookie_probe[kMaxCookieHeaderLen];
+        cookie_probe[0] = '\0';
+        const u32 cn = spec.cookie_provider(https, host, path, cookie_probe, sizeof(cookie_probe), spec.cookie_ctx);
+        if (cn > 0u && cookie_probe[0] != '\0')
+        {
+            has_cookie = true;
+        }
+    }
+    const bool use_cache = (cache != nullptr && have_canon && !spec.bypass_cache && !has_authorization && !has_cookie);
 
     if (spec.method != HttpMethod::Get)
     {

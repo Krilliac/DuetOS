@@ -511,13 +511,15 @@ void TestPrivilegedOriginRules()
     HttpResult res{};
     bool from_cache = false;
 
-    // Seed a pooled TLS connection with leaf SPKI = pin_a, queued with two
-    // sequential HTTP/1.1 responses so the second request reuses the SAME conn.
+    // Seed a pooled TLS connection with leaf SPKI = pin_a, queued with THREE
+    // sequential HTTP/1.1 responses so a wrong reuse on request 3 (pin_b) would
+    // succeed and return "priv-wrong-pin-trap" instead of hitting stale EOF!
     const std::string r1 = MakeResp("200 OK", "Cache-Control: max-age=600\r\n", "priv-1");
     const std::string r2 = MakeResp("200 OK", "Cache-Control: max-age=600\r\n", "priv-2");
+    const std::string r3_trap = MakeResp("200 OK", "Cache-Control: max-age=600\r\n", "priv-wrong-pin-trap");
     h.provide_spki = true;
     std::memcpy(h.next_spki, pin_a, kHttpSpkiPinBytes);
-    h.next_responses = {r1, r2};
+    h.next_responses = {r1, r2, r3_trap};
 
     auto pspec = MakeGetSpec(true, "priv.example", 443, "/app", buf, sizeof(buf), 1u);
     pspec.bypass_cache = true;
@@ -531,6 +533,7 @@ void TestPrivilegedOriginRules()
     EXPECT_EQ(cache->LiveCount(), 0u); // bypass_cache -> never stored!
     EXPECT_EQ(pool->LiveCount(), 1u);
     EXPECT_EQ(h.connects.load(), 1);
+    EXPECT_EQ(pool->Stats().stale_eof_retries, 0u);
     EXPECT_TRUE(res.has_leaf_spki);
     EXPECT_EQ(std::memcmp(res.leaf_spki, pin_a, kHttpSpkiPinBytes), 0);
 
@@ -541,38 +544,50 @@ void TestPrivilegedOriginRules()
     EXPECT_EQ(cache->LiveCount(), 0u);
     EXPECT_EQ(h.connects.load(), 1); // reused!
     EXPECT_EQ(pool->Stats().pool_hits, 1u);
+    EXPECT_EQ(pool->Stats().stale_eof_retries, 0u);
     EXPECT_EQ(std::string(reinterpret_cast<char*>(buf), res.body_len), std::string("priv-2"));
     EXPECT_TRUE(res.has_leaf_spki);
     EXPECT_EQ(std::memcmp(res.leaf_spki, pin_a, kHttpSpkiPinBytes), 0);
 
-    // Third request requires pin_b while the pooled conn carries pin_a:
-    // MUST NOT reuse pin_a's connection — must open a fresh connection!
+    // Third request requires pin_b while the pooled conn carries pin_a (and STILL
+    // has r3_trap queued!): MUST NOT reuse pin_a's connection — pool_hits and
+    // stale_eof_retries MUST stay unchanged and a fresh pin_b conn must open!
     std::memcpy(pspec.required_spki_pins[0], pin_b, kHttpSpkiPinBytes);
     std::memcpy(h.next_spki, pin_b, kHttpSpkiPinBytes);
     h.next_response = MakeResp("200 OK", "Cache-Control: max-age=600\r\n", "priv-pin-b");
     EXPECT_TRUE(
         HttpCachedPooledRequest(pool.get(), cache.get(), pspec, MockConnect, MockClose, &h, 1010u, &res, &from_cache));
     EXPECT_FALSE(from_cache);
-    EXPECT_EQ(h.connects.load(), 2); // fresh connection opened!
+    EXPECT_EQ(h.connects.load(), 2);                // fresh connection opened!
+    EXPECT_EQ(pool->Stats().pool_hits, 1u);         // unchanged — pin_a conn NOT reused!
+    EXPECT_EQ(pool->Stats().stale_eof_retries, 0u); // no stale EOF fallback!
     EXPECT_EQ(std::string(reinterpret_cast<char*>(buf), res.body_len), std::string("priv-pin-b"));
     EXPECT_TRUE(res.has_leaf_spki);
     EXPECT_EQ(std::memcmp(res.leaf_spki, pin_b, kHttpSpkiPinBytes), 0);
 
-    // Also verify a pooled connection with NO recorded leaf SPKI is never reused
-    // for a pinned origin.
+    // Also verify a pooled connection with NO recorded leaf SPKI (also with a
+    // second valid response queued so wrong reuse would succeed!) is never
+    // reused for a pinned origin.
     pool->CloseAll();
     h.provide_spki = false;
-    h.next_response = MakeResp("200 OK", "", "unpinned");
+    h.next_responses = {MakeResp("200 OK", "", "unpinned-1"), MakeResp("200 OK", "", "unpinned-trap")};
     auto unpinned = MakeGetSpec(true, "priv.example", 443, "/other", buf, sizeof(buf), 1u);
     EXPECT_TRUE(HttpPooledRequest(pool.get(), unpinned, MockConnect, MockClose, &h, 1020u, &res));
     EXPECT_EQ(pool->LiveCount(), 1u);
     const int connects_before = h.connects.load();
+    const u64 hits_before = pool->Stats().pool_hits;
+    const u64 retries_before = pool->Stats().stale_eof_retries;
     h.provide_spki = true;
     std::memcpy(h.next_spki, pin_b, kHttpSpkiPinBytes);
     h.next_response = MakeResp("200 OK", "", "pinned-fresh");
     EXPECT_TRUE(
         HttpCachedPooledRequest(pool.get(), cache.get(), pspec, MockConnect, MockClose, &h, 1021u, &res, &from_cache));
     EXPECT_EQ(h.connects.load(), connects_before + 1);
+    EXPECT_EQ(pool->Stats().pool_hits, hits_before);
+    EXPECT_EQ(pool->Stats().stale_eof_retries, retries_before);
+    EXPECT_EQ(std::string(reinterpret_cast<char*>(buf), res.body_len), std::string("pinned-fresh"));
+    EXPECT_TRUE(res.has_leaf_spki);
+    EXPECT_EQ(std::memcmp(res.leaf_spki, pin_b, kHttpSpkiPinBytes), 0);
 
     pool->CloseAll();
     EXPECT_EQ(h.allocs.load(), h.frees.load());
@@ -716,7 +731,176 @@ void TestConcurrentPoolAndCache()
 }
 
 // ---------------------------------------------------------------------------
-// 6. Existing HttpPoolSelfTest() still passes cleanly.
+// 6. W4-3b fixes: header completeness (no dropped/truncated headers on hit),
+//    Cookie-carrying request cache bypass, pooled-connection generation tag,
+//    small body_cap network fallback, and body_sink unlocked delivery.
+// ---------------------------------------------------------------------------
+void TestW43bHardeningRules()
+{
+    auto pool = std::make_unique<HttpConnectionPool>();
+    auto cache = std::make_unique<HttpResponseCache>();
+    MockHarness h{};
+    h.pool = pool.get();
+    h.cache = cache.get();
+    pool->Reset(MockClose, &h);
+    cache->Reset();
+
+    u8 buf[512] = {};
+    HttpResult res{};
+    bool from_cache = false;
+
+    // 6a. BLOCKING 1: 12-header response with Content-Disposition: attachment
+    //     and Content-Type: application/octet-stream in positions 11-12 must
+    //     NOT lose those headers on a second fetch (either not cached or full).
+    std::string hdrs12 = "Cache-Control: max-age=600\r\n"
+                         "X-H1: v1\r\nX-H2: v2\r\nX-H3: v3\r\nX-H4: v4\r\n"
+                         "X-H5: v5\r\nX-H6: v6\r\nX-H7: v7\r\nX-H8: v8\r\n"
+                         "Content-Disposition: attachment; filename=\"dl.bin\"\r\n"
+                         "Content-Type: application/octet-stream\r\n"
+                         "Connection: close\r\n";
+    h.next_response = MakeResp("200 OK", hdrs12.c_str(), "<script>evil()</script>");
+    auto dl_spec = MakeGetSpec(false, "files.test", 80, "/dl", buf, sizeof(buf), 1u);
+    EXPECT_TRUE(HttpCachedPooledRequest(pool.get(), cache.get(), dl_spec, MockConnect, MockClose, &h, 5000u, &res,
+                                        &from_cache));
+    EXPECT_FALSE(from_cache);
+    EXPECT_TRUE(res.FindHeader("Content-Disposition") != nullptr);
+    EXPECT_TRUE(res.FindHeader("Content-Type") != nullptr);
+    EXPECT_EQ(cache->LiveCount(), 0u); // refused because > kMaxCacheHeaders!
+
+    EXPECT_TRUE(HttpCachedPooledRequest(pool.get(), cache.get(), dl_spec, MockConnect, MockClose, &h, 5005u, &res,
+                                        &from_cache));
+    EXPECT_FALSE(from_cache);
+    const char* cd2 = res.FindHeader("Content-Disposition");
+    const char* ct2 = res.FindHeader("Content-Type");
+    EXPECT_TRUE(cd2 != nullptr && std::strcmp(cd2, "attachment; filename=\"dl.bin\"") == 0);
+    EXPECT_TRUE(ct2 != nullptr && std::strcmp(ct2, "application/octet-stream") == 0);
+
+    // 6b. BLOCKING 1: Long header value (400 chars > kMaxCacheHeaderValueLen)
+    //     is never truncated on a second visit.
+    const std::string long_val(400u, 'z');
+    const std::string long_hdrs = "Cache-Control: max-age=600\r\nX-Long: " + long_val + "\r\nConnection: close\r\n";
+    h.next_response = MakeResp("200 OK", long_hdrs.c_str(), "long-hdr-body");
+    auto long_spec = MakeGetSpec(false, "files.test", 80, "/long", buf, sizeof(buf), 1u);
+    EXPECT_TRUE(HttpCachedPooledRequest(pool.get(), cache.get(), long_spec, MockConnect, MockClose, &h, 5010u, &res,
+                                        &from_cache));
+    EXPECT_EQ(cache->LiveCount(), 0u);
+    EXPECT_TRUE(HttpCachedPooledRequest(pool.get(), cache.get(), long_spec, MockConnect, MockClose, &h, 5015u, &res,
+                                        &from_cache));
+    EXPECT_FALSE(from_cache);
+    const char* got_long = res.FindHeader("X-Long");
+    EXPECT_TRUE(got_long != nullptr && std::string(got_long) == long_val);
+
+    // 6c. Cookie-carrying request (via cookie_header OR cookie_provider) must
+    //     neither hit the cache nor store its response in the cache.
+    h.next_response = MakeResp("200 OK", "Cache-Control: max-age=600\r\nConnection: close\r\n", "anon-home");
+    auto ck_spec = MakeGetSpec(true, "site.test", 443, "/home", buf, sizeof(buf), 1u);
+    EXPECT_TRUE(HttpCachedPooledRequest(pool.get(), cache.get(), ck_spec, MockConnect, MockClose, &h, 5020u, &res,
+                                        &from_cache));
+    EXPECT_EQ(cache->LiveCount(), 1u);
+
+    ck_spec.cookie_header = "session=secret";
+    h.next_response = MakeResp("200 OK", "Cache-Control: max-age=600\r\nConnection: close\r\n", "authed-home");
+    EXPECT_TRUE(HttpCachedPooledRequest(pool.get(), cache.get(), ck_spec, MockConnect, MockClose, &h, 5021u, &res,
+                                        &from_cache));
+    EXPECT_FALSE(from_cache);
+    EXPECT_EQ(std::string(reinterpret_cast<char*>(buf), res.body_len), std::string("authed-home"));
+
+    // Via cookie_provider returning a non-empty cookie on a fresh URL: NOT stored.
+    auto ck_prov = [](bool, const char*, const char*, char* out, u32 cap, void* ctx) -> u32
+    {
+        const char* val = static_cast<const char*>(ctx);
+        if (val == nullptr || val[0] == '\0')
+            return 0u;
+        const u32 n = static_cast<u32>(std::strlen(val));
+        if (n + 1u > cap)
+            return 0u;
+        std::memcpy(out, val, n + 1u);
+        return n;
+    };
+    auto ckp_spec = MakeGetSpec(true, "site.test", 443, "/dashboard", buf, sizeof(buf), 1u);
+    ckp_spec.cookie_provider = ck_prov;
+    ckp_spec.cookie_ctx = const_cast<char*>("sid=42");
+    h.next_response = MakeResp("200 OK", "Cache-Control: max-age=600\r\nConnection: close\r\n", "user-dash");
+    EXPECT_TRUE(HttpCachedPooledRequest(pool.get(), cache.get(), ckp_spec, MockConnect, MockClose, &h, 5022u, &res,
+                                        &from_cache));
+    EXPECT_FALSE(from_cache);
+    EXPECT_TRUE(res.request_had_cookie);
+    EXPECT_EQ(cache->LiveCount(), 1u); // /dashboard NOT stored!
+
+    // 6d. Pooled connection tagged with session_generation: old-session fetch
+    //     releasing AFTER PurgeForSessionChange(2) is closed, never pooled for gen 2!
+    pool->Reset(MockClose, &h);
+    pool->PurgeForSessionChange(2u);
+    HttpTransport old_tr{};
+    h.next_response = MakeResp("200 OK", "", "old-gen-resp");
+    EXPECT_TRUE(MockConnect(true, "gen.test", 443, &old_tr, &h));
+    HttpResult old_res{};
+    old_res.status_code = 200u;
+    old_res.body_framing_complete = true;
+    const int frees_before_old_rel = h.frees.load();
+    EXPECT_FALSE(pool->Release(true, "gen.test", 443, old_tr, old_res, 1u, 5030u, /*session_generation=*/1u));
+    EXPECT_EQ(pool->LiveCount(), 0u);
+    EXPECT_EQ(h.frees.load(), frees_before_old_rel + 1);
+
+    // 6e. Fresh cache hit larger than caller's body_cap (no sink) falls back to
+    //     network instead of returning BodyOverflow.
+    cache->Reset();
+    const std::string body200(200u, 'B');
+    h.next_response = MakeResp("200 OK", "Cache-Control: max-age=600\r\nConnection: close\r\n", body200.c_str());
+    auto big_spec = MakeGetSpec(false, "cap.test", 80, "/big", buf, sizeof(buf), 1u);
+    EXPECT_TRUE(HttpCachedPooledRequest(pool.get(), cache.get(), big_spec, MockConnect, MockClose, &h, 5040u, &res,
+                                        &from_cache));
+    EXPECT_EQ(cache->LiveCount(), 1u);
+
+    u8 small_buf[32] = {};
+    auto small_spec = MakeGetSpec(false, "cap.test", 80, "/big", small_buf, sizeof(small_buf), 1u);
+    // Network returns a 16-byte response on fallback (proving it fell back to wire, not BodyOverflow!).
+    h.next_response = MakeResp("200 OK", "Cache-Control: max-age=600\r\nConnection: close\r\n", "small-fallback16");
+    const int connects_before_fb = h.connects.load();
+    EXPECT_TRUE(HttpCachedPooledRequest(pool.get(), cache.get(), small_spec, MockConnect, MockClose, &h, 5041u, &res,
+                                        &from_cache));
+    EXPECT_FALSE(from_cache);
+    EXPECT_EQ(h.connects.load(), connects_before_fb + 1);
+    EXPECT_EQ(std::string(reinterpret_cast<char*>(small_buf), res.body_len), std::string("small-fallback16"));
+
+    // 6f. body_sink callback runs strictly OUTSIDE the cache lock and receives
+    //     all remaining bytes of a cached body.
+    cache->Reset();
+    h.next_response = MakeResp("200 OK", "Cache-Control: max-age=600\r\nConnection: close\r\n", body200.c_str());
+    EXPECT_TRUE(HttpCachedPooledRequest(pool.get(), cache.get(), big_spec, MockConnect, MockClose, &h, 5050u, &res,
+                                        &from_cache));
+    struct SinkCtx
+    {
+        HttpResponseCache* cache;
+        bool saw_locked;
+        std::string extra;
+    } sctx{cache.get(), false, {}};
+    auto sink_fn = [](const u8* data, u32 len, void* ctx) -> bool
+    {
+        auto* sc = static_cast<SinkCtx*>(ctx);
+        if (sc->cache->IsLocked())
+            sc->saw_locked = true;
+        sc->extra.append(reinterpret_cast<const char*>(data), len);
+        return true;
+    };
+    small_spec.body_sink = sink_fn;
+    small_spec.sink_ctx = &sctx;
+    EXPECT_TRUE(HttpCachedPooledRequest(pool.get(), cache.get(), small_spec, MockConnect, MockClose, &h, 5051u, &res,
+                                        &from_cache));
+    EXPECT_TRUE(from_cache);
+    EXPECT_FALSE(sctx.saw_locked);
+    EXPECT_EQ(res.body_len, 32u);
+    EXPECT_EQ(sctx.extra.size(), 168u);
+    EXPECT_EQ(std::string(reinterpret_cast<char*>(small_buf), 32u) + sctx.extra, body200);
+
+    pool->CloseAll();
+    EXPECT_EQ(h.allocs.load(), h.frees.load());
+    EXPECT_EQ(h.double_frees.load(), 0);
+    EXPECT_EQ(h.lock_violations.load(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// 7. Existing HttpPoolSelfTest() still passes cleanly.
 // ---------------------------------------------------------------------------
 void TestExistingSelfTestStillPasses()
 {
@@ -732,6 +916,7 @@ int main()
     TestPrivilegedOriginRules();
     TestTlsOwnershipAndCloseLifecycle();
     TestConcurrentPoolAndCache();
+    TestW43bHardeningRules();
     TestExistingSelfTestStillPasses();
     return ::duetos_host_test::finish_main("http_pool_browser_w4");
 }
