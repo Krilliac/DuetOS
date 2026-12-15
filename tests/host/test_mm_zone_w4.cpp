@@ -242,7 +242,7 @@ u64 RefFreeFramesInRange(const u8* bitmap, u64 bitmap_frames, u64 free_count, Ph
     u64 cnt = 0;
     for (u64 f = 0; f < hi; ++f)
     {
-        if (((bitmap[f >> 3] >> (f & 7u)) & 1u) == 0u)
+        if (((static_cast<unsigned>(bitmap[f >> 3]) >> (f & 7u)) & 1u) == 0u)
             ++cnt;
     }
     return cnt;
