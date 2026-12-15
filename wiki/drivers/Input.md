@@ -52,9 +52,14 @@ translator over the existing raw byte ring. `Ps2KeyboardReadChar`
 drains scan codes in task context, handles make/break edges, tracks
 LShift/RShift + Caps Lock, consumes 0xE0-prefixed extended scans
 silently, and returns only on a real press resolving to a printable
-US-QWERTY character. The IRQ path and `Ps2KeyboardRead` (raw bytes)
-remain untouched for any future consumer that needs set-2 decoding,
-debugger-side view, or alternate keymap.
+US-QWERTY character. The raw scan-code ring enforces a single-producer /
+single-consumer SMP invariant: the IRQ writes only `g_ring_head`,
+task-context readers write only `g_ring_tail`, and overflow drops the
+incoming (newest) scan code rather than advancing `g_ring_tail` from
+IRQ context. The IRQ path and `Ps2KeyboardRead` (raw bytes, single-reader
+with `Cli()` check-then-block handoff) remain untouched for any future
+consumer that needs set-2 decoding, debugger-side view, or alternate
+keymap.
 
 ### Auto-repeat suppression is VirtualBox-only (F-002)
 

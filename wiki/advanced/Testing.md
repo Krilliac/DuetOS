@@ -56,6 +56,22 @@ Examples seen on every healthy boot:
 Adversarial probes that try to break sandbox invariants, run as part
 of boot. See [Attack Simulation](../security/Attack-Simulation.md).
 
+## Contract & Fuzz Suites
+
+- **Static / structural contract checkers (`tools/test/check-*.py`, `test-*-contract.py`):**
+  run as hosted CTest targets alongside the C++ unit suites, including
+  `tools/test/check-handle-bands.py` (every declared `kWin32*Base` /
+  `kJobHandleBase` band covered in both `DoFileClose` and `ProcessRelease`),
+  `tools/test/check-syscall-arg-contracts.py` (`win32_syscall_arg_contracts`,
+  validating inline-asm syscall register argument contracts), `win32_syscall_numbers`,
+  `iphlpapi_socket_abi`, and `vulkan_vk_abi`.
+- **Fuzzing (`tests/fuzz/`, `tools/test/fuzz-all.sh`):** libFuzzer harnesses
+  with deterministic seed generators (`tests/fuzz/seeds/gen_*_seeds.py`) covering
+  ACPI/AML, ASN.1/X.509, TLS, image codecs (BMP/TGA/JPEG/PNG), USB class/HID/
+  CDC-ECM/RNDIS, filesystems, IPP/NFS/RDP/touchpad/kpatch, and the disassembler.
+  `.github/workflows/build.yml` runs a `fuzz` job (`FUZZ_SECONDS=90`) on every
+  push/PR.
+
 ## Coverage
 
 There is no coverage report yet. KASAN-equivalent in the kernel and

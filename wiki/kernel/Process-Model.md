@@ -72,7 +72,25 @@ self-handle pins a process forever and a mutual pair forms a cycle. The
 drop therefore runs at **last-task exit**, an earlier event than
 last-reference-drop: the reaper calls
 `core::ProcessDropOwnedProcessHandles` once
-`sched::SchedCountLiveTasksForProcess` reaches 0.
+`sched::SchedCountLiveTasksForProcess` reaches 0, and `ProcessRelease`
+also calls it idempotently early in teardown. `win32_proc_handles` uses an
+IRQ-safe owner lock: lookups take a target reference before dropping that
+lock, and close/drain detach rows under it before releasing. Owner Jobs
+drain at the last-task boundary, `SpawnEx` installs inherited stdio before
+the child task becomes runnable, and `KMutexAbandonOwnedByTask`
+force-releases mutexes held by a dying task (`WAIT_ABANDONED`, pinned by
+`tests/host/test_vmap_mutex_ofd_wave11.cpp`).
+
+Local and foreign Win32 thread-handle rows (`win32_thread_lock`) store the
+scheduler's immutable, non-reused TID rather than a raw `Task*` and resolve
+through the scheduler's locked task-lifetime boundary, with per-row
+generations preventing creator-cleanup ABA and a separate completion bit
+making an exit code of `STILL_ACTIVE` (259) waitable. Process-wide kill is
+linearized with spawn via a per-process monotonic Task-publication
+tombstone checked under `g_sched_lock`. `tools/test/check-handle-bands.py`
+enforces that every declared `kWin32*Base` / `kJobHandleBase` band is
+handled in both `DoFileClose` and `ProcessRelease` (or explicitly
+exempted).
 
 One consequence at the syscall surface: `NtMapViewOfSection` now returns
 `STATUS_NO_MEMORY` when the target's 8-entry view table is full, rather
