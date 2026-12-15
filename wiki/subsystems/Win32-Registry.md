@@ -6,7 +6,7 @@
 > persistence runs synchronously in the calling task
 >
 > **Maturity:** v0 — static well-known keys + 64 app-created keys +
-> 32-slot mutable sidecar, all persisted to FAT32
+> bounded growable 512-slot mutable sidecar, all persisted to FAT32
 
 ## Overview
 
@@ -25,8 +25,9 @@ that probe them at startup don't have to wait for I/O.
                 |
         +-------+---------+
         |                 |
-   static well-known      mutable sidecar pool (32 slots)
-   keys (in-image)               |
+   static well-known      mutable sidecar store (32 inline + KMalloc
+   keys (in-image)        chunks up to 512 slots, 128/spawn-tree quota)
+                                  |
                                   v
                        FAT32 /REGISTRY.HIV       <-- persistence
 ```
@@ -89,10 +90,16 @@ Use cases:
 - Userland CRTs that read `USERNAME` to populate `getenv("USER")`.
 - Debuggers that probe `CurrentBuild` to format symbols.
 
-## Mutable Sidecar Pool
+## Mutable Sidecar Store
 
 Runtime `RegSetValueExW` / `RegDeleteValueW` writes land in a
-**32-slot fixed-size pool**. Each slot is one `HiveSnapshot`:
+**bounded, growable 512-slot kernel-owned store** (`kSidecarPoolSize = 512`).
+The store starts with one static inline **32-slot chunk** (zero heap
+allocations during early boot and small workloads) and grows on demand in
+32-slot `KMalloc` chunks (`kSidecarChunkSize = 32`, up to `kSidecarMaxChunks
+= 16`) allocated and freed strictly outside `g_sidecar_lock`. Across the
+`registry.cpp` / `registry_hive.cpp` boundary, each slot is represented as a
+`HiveSnapshot`:
 
 ```cpp
 struct HiveSnapshot {
@@ -107,16 +114,26 @@ struct HiveSnapshot {
 };
 ```
 
-The pool's full state lives in RAM. Lookup is linear (32 slots —
-under a microsecond) and writes hit the same backing structure.
-Tombstones mark deletions so a subsequent read returns
+The store's full state lives in kernel RAM. Writes and lookups stay
+kernel-owned under `g_sidecar_lock`, and `SidecarReset()` scrubs and frees
+dynamically allocated chunks outside the spinlock back to the 32-slot inline
+chunk. Tombstones mark deletions so a subsequent read returns
 `ERROR_FILE_NOT_FOUND` rather than the static fallback.
 
-When the pool fills, a value write (or a delete that needs a tombstone)
-fails with `STATUS_INSUFFICIENT_RESOURCES`; nothing is evicted and no
-partial state is left. v0 keeps the pool deliberately small because the
-user-facing workload (settings app, a handful of compat shims) does not
-fill it.
+- **Per-spawn-tree value quota.** One spawn tree may hold at most **128 of
+  the 512 slots** (`kSidecarValuesPerProcess = kSidecarPoolSize / 4`),
+  charged to the creator's `ResourceDomain` (`RegistryQuotaOwner`, falling
+  back to pid when no valid domain is set) so spawning children does not buy
+  a fresh share. Both new values and new static-value tombstones count
+  against the quota. Overwriting an existing `(key, name)` value updates in
+  place without consuming a new slot, and deleting a non-static value (or
+  deleting its dynamic parent key) returns its slot to its creator's share,
+  whoever deletes it. Values restored from `REGISTRY.HIV` at boot carry
+  `quota_owner = 0` and count against the global 512 cap only.
+- **Bounded exhaustion.** Reaching the per-spawn-tree quota, the 512-slot
+  global cap, or a `KMalloc` chunk-allocation failure returns
+  `STATUS_INSUFFICIENT_RESOURCES` (`ERROR_NOT_ENOUGH_MEMORY`); nothing is
+  evicted and no partial state is left.
 
 A sidecar entry whose name matches a built-in value **shadows** it: a
 tombstone hides it, an override replaces it. Enumeration
@@ -264,7 +281,13 @@ re-save after a rollback that freed every claimed key, parent-generation
 re-check on delete by subkey, canonical paths at create / open / hive
 load, the per-spawn-tree quota (a child shares its parent's domain
 share), and a threaded create / set / delete stress over the real lock
-discipline).
+discipline), and `tests/host/test_registry_sidecar_growth_w4.cpp` (dynamic
+chunk growth past 32 slots up to 512, >32-value hive round-trip,
+per-spawn-tree 128-value quota across parent/child domains, tombstone quota
+enforcement, global exhaustion + `KMalloc` OOM refusal without partial
+state, preserved 16-key per-process share and `kCapFsWrite` gate, and
+multi-threaded growth verifying `KMalloc`/`KFree` never run under
+`g_sidecar_lock`).
 
 ## Capability Gates
 
@@ -330,14 +353,15 @@ issue this syscall.
 - **Per-key security descriptors** not modelled. Win32 always sees
   "anyone can read."
 - **Transactions** (`KTM`) not modelled.
-- **Hive size cap** — 32 sidecar slots; refusal once full. Increases
-  belong in a Roadmap entry.
+- **Hive size cap** — 512 sidecar value slots (128 per spawn tree) and 64
+  app-created keys (16 per spawn tree); refusal with
+  `STATUS_INSUFFICIENT_RESOURCES` once full.
 - **Path length cap** — 128 chars. Names — 64. Payload — 256 bytes.
-- **Key quota is per boot.** Keys restored from the hive have no
-  owner, so a spawn tree that is re-run on every boot can add 16 more
-  keys each boot; four boots can still fill the pool. Closing
-  that needs a durable owner (per-user, persisted in the `k|` record) —
-  a hive-format change (`// GAP:` at `kDynKeysPerProcess`).
+- **Key and value quotas are per boot.** Keys and values restored from the
+  hive carry `quota_owner = 0`, so a spawn tree re-run across reboots can
+  still accumulate more slots over multiple boots. Closing that needs a
+  durable per-user owner persisted in hive records — a hive-format change
+  (`// GAP:` at `kDynKeysPerProcess` and `kSidecarValuesPerProcess`).
 - **No persistence schema migration.** Format changes need a manual
   hive rewrite tool.
 - **No FAT32 root volume** — the registry is boot-volatile and

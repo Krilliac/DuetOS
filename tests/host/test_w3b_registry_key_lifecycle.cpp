@@ -129,6 +129,14 @@ void SerialWrite(const char*) {}
 
 namespace duetos::mm
 {
+void* KMalloc(u64 bytes)
+{
+    return bytes == 0 ? nullptr : std::malloc(static_cast<std::size_t>(bytes));
+}
+void KFree(void* ptr)
+{
+    std::free(ptr);
+}
 bool CopyToUser(void* user_dst, const void* kernel_src, u64 len)
 {
     if (user_dst == nullptr || kernel_src == nullptr)

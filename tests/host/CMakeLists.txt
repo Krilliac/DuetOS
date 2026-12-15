@@ -7401,3 +7401,12 @@ target_sources(test_http_pool_browser_w4 PRIVATE "${CMAKE_SOURCE_DIR}/../../kern
 host_kernel_function(http_pool_browser_w4 apps/browser.cpp "void BrowserHttpClose" w4_3_browser_http_close)
 target_link_libraries(test_http_pool_browser_w4 PRIVATE Threads::Threads)
 add_test(NAME browser_http_pool_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-browser-http-pool-contract.py")
+# w4-5: growable, bounded, per-spawn-tree quota-checked Win32 registry sidecar store (512 slots across on-demand 32-slot KMalloc chunks outside g_sidecar_lock, 128-value per-domain quota, 16-key share preserved, STATUS_INSUFFICIENT_RESOURCES on exhaustion/OOM, >32-value hive round-trip).
+add_host_test(registry_sidecar_growth_w4)
+target_compile_definitions(test_registry_sidecar_growth_w4 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_registry_sidecar_growth_w4
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/registry.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/registry_hive.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp")
+target_link_libraries(test_registry_sidecar_growth_w4 PRIVATE Threads::Threads)

@@ -728,33 +728,35 @@ not done.
   Win32-Surface-Status flip from STUB to REAL.
 - **Depends on:** SEH/unwind (landed); nothing else.
 
-### Registry beyond 32 slots, and `msi.dll` for real installers
+### Large registry payloads / durable quotas, and `msi.dll` for real installers
 
-- **Status:** deliberately small v0; no MSI at all.
-- **Today:** runtime writes land in a **32-slot** sidecar pool; paths are
-  capped at 128 chars, names at 64, payload at 256 bytes; a full pool fails the write
-  with `STATUS_INSUFFICIENT_RESOURCES` (`SidecarAlloc` returns null); app-created
-  keys share a 64-slot pool with a 16-key per-process, per-boot share
-  (`kDynKeysPerProcess`)
+- **Status:** sidecar value store grown to 512 slots with per-spawn-tree
+  quota; large payloads, >64 dynamic keys, durable cross-boot quota owners,
+  and MSI remain.
+- **Today:** runtime value writes land in a **bounded growable 512-slot**
+  sidecar store (32-slot static inline chunk + up to 15 on-demand `KMalloc`
+  chunks, **128-value per-spawn-tree quota** `kSidecarValuesPerProcess`);
+  paths stay capped at 128 chars, names at 64, payload at 256 bytes;
+  app-created keys stay in a 64-slot pool with a 16-key per-process,
+  per-boot share (`kDynKeysPerProcess`); exhaustion returns
+  `STATUS_INSUFFICIENT_RESOURCES`
   ([Win32 Registry](../subsystems/Win32-Registry.md); implementation
   `kernel/subsystems/win32/registry.cpp`, `registry_hive.cpp`, reached through
   `userland/libs/advapi32/advapi32.c`). There is no `msi` directory under
   `userland/libs/` and no `msiexec`.
-- **Scope:** (1) replace the fixed pool with a growable keyed store (hash by
-  full path, per-key value lists, bounded by a per-process and a global byte
-  quota) with a full store still failing the write
-  (never losing a value); raise
-  the 256-byte payload cap (installers write long `REG_MULTI_SZ` / blobs);
-  keep the persisted hive format versioned; the quota owner should be durable
-  (per user, persisted in the `k|` record) so it survives reboots; (2) `msi.dll` +
-  `msiexec.exe` implementing the installer-visible `MsiOpenDatabase`,
-  `MsiInstallProduct`, `MsiEnumProducts` family over a table/cabinet reader,
-  with file writes going through `SYS_FILE_WRITE` (cap-gated, per the
-  subsystem-isolation rules).
-- **Acceptance:** a host test inserting >1000 keys then reading all back and
-  surviving a hive save/load; a boot smoke that installs a small `.msi`
-  fixture and finds its files and `Uninstall` registry key.
-- **Depends on:** registry rework before `msi.dll`; the
+- **Scope:** (1) scale dynamic keys past 64 with hashed path lookup and a
+  byte-level quota, raise the 256-byte payload cap (installers write long
+  `REG_MULTI_SZ` / blobs), keep the persisted hive format versioned, and
+  persist durable per-user quota owners in hive records across reboots;
+  (2) `msi.dll` + `msiexec.exe` implementing the installer-visible
+  `MsiOpenDatabase`, `MsiInstallProduct`, `MsiEnumProducts` family over a
+  table/cabinet reader, with file writes going through `SYS_FILE_WRITE`
+  (cap-gated, per the subsystem-isolation rules).
+- **Acceptance:** a host test inserting >1000 keys and >256-byte payloads
+  then reading all back and surviving a hive save/load; a boot smoke that
+  installs a small `.msi` fixture and finds its files and `Uninstall`
+  registry key.
+- **Depends on:** remaining registry scale work before `msi.dll`; the
   [RBAC + elevation broker](#rbac--elevation-broker--v1-follow-ups) for
   per-machine installs.
 

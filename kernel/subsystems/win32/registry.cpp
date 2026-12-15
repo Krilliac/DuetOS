@@ -21,6 +21,7 @@
 #include "ipc/kevent.h"
 #include "ipc/kobject.h"
 #include "log/klog.h"
+#include "mm/kheap.h"
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "proc/resource_domain.h"
@@ -210,14 +211,25 @@ constexpr i64 kNtStatusRegistryIoFailed = static_cast<i64>(static_cast<u32>(0xC0
 // the same name as a static value shadows it for as long as the
 // sidecar entry lives.
 //
-// Cap: 32 sidecar entries shared across every key, every
-// process. The pool is global because the registry is global —
-// HKLM\Software\... is the same store from every caller's
-// perspective. 32 covers the ~ten common shell-config writes
-// we care about in v0. When the pool is full, a value write or a
-// shadowing delete fails with STATUS_INSUFFICIENT_RESOURCES (no silent
-// drop, no partial state).
-constexpr u32 kSidecarValueCap = 32;
+// Cap: bounded growable sidecar store up to 512 entries shared across
+// every key, every process. The store starts with one static inline
+// 32-slot chunk (zero heap use during early boot and small workloads)
+// and grows on demand in 32-slot KMalloc chunks strictly outside
+// g_sidecar_lock up to kSidecarMaxChunks * kSidecarChunkSize = 512.
+// A per-spawn-tree quota (kSidecarValuesPerProcess = 128, one quarter
+// of the global cap, charged to RegistryQuotaOwner) prevents a single
+// writer or its children from starving other processes; both per-process
+// quota exhaustion, global cap exhaustion, and KMalloc OOM fail the
+// write or shadowing delete with STATUS_INSUFFICIENT_RESOURCES (no
+// silent drop, no partial state).
+// GAP: like kDynKeysPerProcess, the value quota is per boot (restored
+// values carry quota_owner 0) and payloads stay capped at 256 bytes;
+// revisit with durable per-user owners and larger payloads in a future
+// hive format version.
+constexpr u32 kSidecarChunkSize = detail::kSidecarChunkSize;
+constexpr u32 kSidecarMaxChunks = 16;
+constexpr u32 kSidecarValueCap = kSidecarChunkSize * kSidecarMaxChunks;
+constexpr u32 kSidecarValuesPerProcess = kSidecarValueCap / 4;
 constexpr u32 kSidecarNameMax = 64;
 constexpr u32 kSidecarDataMax = 256;
 constexpr u32 kDynKeyCap = 64;
@@ -229,13 +241,14 @@ constexpr u32 kDynPathMax = 128;
 // leaves room for at least three other writers. Auto-created parent keys
 // count against the creating process too; keys restored from the hive at
 // boot have no owner (quota_owner 0) and count against nobody. The share is
-// charged to the creator's spawn-tree ResourceDomain (DynKeyQuotaOwner), not
+// charged to the creator's spawn-tree ResourceDomain (RegistryQuotaOwner), not
 // its pid: every child inherits the domain, so spawning children does not
 // reset the share.
 // GAP: the share is per boot (restored keys carry no owner), so a writer
 // re-run every boot can still fill the pool over four boots — revisit with a
 // durable per-user owner persisted in the hive's k| record.
 constexpr u32 kDynKeysPerProcess = kDynKeyCap / 4;
+static_assert(kDynKeysPerProcess == 16, "W4-5 invariant: keep 16-key per-process share");
 constexpr u32 kMaxRegWatches = 32;
 constexpr u32 kMaxRegWatchesPerProcess = 8;
 
@@ -258,11 +271,17 @@ struct SidecarValue
     bool in_use;
     bool tombstone; // true → this name is "deleted" and shadows any same-named static value
     u8 _pad[2];
+    u64 quota_owner;   // RegistryQuotaOwner of the creator this boot; 0 = restored from the hive
     const RegKey* key; // pointer into kRegKeys[] or g_dyn_keys[].key; unique per (root, path)
     u32 type;          // REG_*
     u32 size;          // bytes valid in data[]
     char name[kSidecarNameMax];
     u8 data[kSidecarDataMax];
+};
+
+struct SidecarChunk
+{
+    SidecarValue slots[kSidecarChunkSize];
 };
 
 // One app-created key. `generation` is bumped every time the slot is
@@ -283,9 +302,38 @@ constinit sync::SpinLock g_sidecar_lock{};
 constinit sync::SpinLock g_watch_lock{};
 constexpr u64 kRegHandleLockShards = 16;
 constinit sync::SpinLock g_reg_handle_locks[kRegHandleLockShards] = {};
-SidecarValue g_sidecar[kSidecarValueCap];
+SidecarChunk g_sidecar_inline_chunk{};
+SidecarChunk* g_sidecar_chunks[kSidecarMaxChunks] = {&g_sidecar_inline_chunk};
+u32 g_sidecar_chunk_count = 1;
 DynRegKey g_dyn_keys[kDynKeyCap];
 RegWatch g_watches[kMaxRegWatches] = {};
+
+// Caller holds g_sidecar_lock.
+u32 SidecarAllocatedSlotsLocked()
+{
+    return g_sidecar_chunk_count * kSidecarChunkSize;
+}
+
+// Caller holds g_sidecar_lock; `idx < SidecarAllocatedSlotsLocked()`.
+SidecarValue& SidecarSlotLocked(u32 idx)
+{
+    return g_sidecar_chunks[idx / kSidecarChunkSize]->slots[idx % kSidecarChunkSize];
+}
+
+void ZeroRegBytes(void* dst, u64 bytes);
+
+// Wipe a sidecar slot and release its quota charge. Caller holds g_sidecar_lock.
+void ClearSidecarSlotLocked(SidecarValue& sv)
+{
+    sv.in_use = false;
+    sv.tombstone = false;
+    sv.quota_owner = 0;
+    sv.key = nullptr;
+    ZeroRegBytes(sv.name, kSidecarNameMax);
+    sv.type = 0;
+    sv.size = 0;
+    ZeroRegBytes(sv.data, kSidecarDataMax);
+}
 
 // Per-key metadata: Win32 key class string (RegCreateKeyEx lpClass) and
 // last-write FILETIME. Indexed [0, kRegKeyCount) for static keys and
@@ -678,12 +726,12 @@ bool IsPredefinedRoot(u64 root)
            root == kHkeyCurrentConfig;
 }
 
-// Quota owner that a create by `proc` is charged to: its spawn-tree
-// ResourceDomain, which every child inherits (so a process cannot reset its
-// share by spawning children), or its pid when it has no valid domain. Domain
-// owners carry bit 63 and pids never do, so the two spaces cannot collide; 0
-// is reserved for "no owner" (hive restore).
-u64 DynKeyQuotaOwner(const core::Process* proc)
+// Quota owner that a key create or sidecar value allocation by `proc` is
+// charged to: its spawn-tree ResourceDomain, which every child inherits (so a
+// process cannot reset its share by spawning children), or its pid when it has
+// no valid domain. Domain owners carry bit 63 and pids never do, so the two
+// spaces cannot collide; 0 is reserved for "no owner" (hive restore).
+u64 RegistryQuotaOwner(const core::Process* proc)
 {
     static_assert(core::kResourceDomainCapacity <= 64u, "domain slot packs into bits 0..5");
     static_assert(core::kResourceDomainGenerationMaximum < (1ULL << 57), "generation packs into bits 6..62");
@@ -723,17 +771,13 @@ u32 ClaimDynSlotLocked(u64 root, const char* path, u32 len, u64 quota_owner)
 void FreeDynSlotLocked(u32 i)
 {
     const RegKey* key = &g_dyn_keys[i].key;
-    for (u32 s = 0; s < kSidecarValueCap; ++s)
+    const u32 cap = SidecarAllocatedSlotsLocked();
+    for (u32 s = 0; s < cap; ++s)
     {
-        if (g_sidecar[s].in_use && g_sidecar[s].key == key)
+        SidecarValue& sv = SidecarSlotLocked(s);
+        if (sv.in_use && sv.key == key)
         {
-            g_sidecar[s].in_use = false;
-            g_sidecar[s].tombstone = false;
-            g_sidecar[s].key = nullptr;
-            ZeroRegBytes(g_sidecar[s].name, kSidecarNameMax);
-            g_sidecar[s].type = 0;
-            g_sidecar[s].size = 0;
-            ZeroRegBytes(g_sidecar[s].data, kSidecarDataMax);
+            ClearSidecarSlotLocked(sv);
         }
     }
     g_dyn_keys[i].in_use = false;
@@ -986,28 +1030,84 @@ const RegKey* SlotForHandle(core::Process* proc, u64 handle, i64* fail_status = 
 
 // ---- Sidecar helpers ----
 
-SidecarValue* SidecarFind(const RegKey* key, const char* name)
+SidecarValue* SidecarFindLocked(const RegKey* key, const char* name)
 {
-    for (u32 i = 0; i < kSidecarValueCap; ++i)
+    const u32 cap = SidecarAllocatedSlotsLocked();
+    for (u32 i = 0; i < cap; ++i)
     {
-        if (!g_sidecar[i].in_use)
+        SidecarValue& sv = SidecarSlotLocked(i);
+        if (!sv.in_use)
             continue;
-        if (g_sidecar[i].key != key)
+        if (sv.key != key)
             continue;
-        if (PathEqualCi(g_sidecar[i].name, name))
-            return &g_sidecar[i];
+        if (PathEqualCi(sv.name, name))
+            return &sv;
     }
     return nullptr;
 }
 
-SidecarValue* SidecarAlloc()
+SidecarValue* SidecarFindFreeLocked()
 {
-    for (u32 i = 0; i < kSidecarValueCap; ++i)
+    const u32 cap = SidecarAllocatedSlotsLocked();
+    for (u32 i = 0; i < cap; ++i)
     {
-        if (!g_sidecar[i].in_use)
-            return &g_sidecar[i];
+        SidecarValue& sv = SidecarSlotLocked(i);
+        if (!sv.in_use)
+            return &sv;
     }
     return nullptr;
+}
+
+u32 SidecarCountOwnedLocked(u64 quota_owner)
+{
+    if (quota_owner == 0)
+        return 0;
+    u32 owned = 0;
+    const u32 cap = SidecarAllocatedSlotsLocked();
+    for (u32 i = 0; i < cap; ++i)
+    {
+        const SidecarValue& sv = SidecarSlotLocked(i);
+        if (sv.in_use && sv.quota_owner == quota_owner)
+            ++owned;
+    }
+    return owned;
+}
+
+// Grow the sidecar store by one 32-slot chunk on demand.
+// Lock-order rule: KMalloc and KFree run strictly OUTSIDE g_sidecar_lock.
+// Returns true if a free slot is now present (either from installing our fresh
+// chunk or because a peer grew/freed concurrently), false if the hard cap is
+// reached or KMalloc failed.
+bool TryGrowSidecarChunkUnlocked()
+{
+    auto* fresh = static_cast<SidecarChunk*>(duetos::mm::KMalloc(sizeof(SidecarChunk)));
+    if (fresh == nullptr)
+        return false;
+    ZeroRegBytes(fresh, sizeof(SidecarChunk));
+
+    SidecarChunk* to_free = nullptr;
+    bool have_room = false;
+    {
+        sync::SpinLockGuard guard(g_sidecar_lock);
+        if (SidecarFindFreeLocked() != nullptr)
+        {
+            to_free = fresh;
+            have_room = true;
+        }
+        else if (g_sidecar_chunk_count < kSidecarMaxChunks)
+        {
+            g_sidecar_chunks[g_sidecar_chunk_count++] = fresh;
+            have_room = true;
+        }
+        else
+        {
+            to_free = fresh;
+            have_room = false;
+        }
+    }
+    if (to_free != nullptr)
+        duetos::mm::KFree(to_free);
+    return have_room;
 }
 
 // ---- Op handlers ----
@@ -1208,7 +1308,7 @@ i64 DoQueryValue(arch::TrapFrame* frame)
     u8 sc_data[kSidecarDataMax] = {};
     {
         sync::SpinLockGuard guard(g_sidecar_lock);
-        if (const SidecarValue* sv = SidecarFind(key, name_buf); sv != nullptr)
+        if (const SidecarValue* sv = SidecarFindLocked(key, name_buf); sv != nullptr)
         {
             sc_found = true;
             sc_tombstone = sv->tombstone;
@@ -1337,43 +1437,79 @@ i64 DoSetValue(arch::TrapFrame* frame)
         }
     }
 
+    const u64 quota_owner = RegistryQuotaOwner(proc);
     u64 event_root = 0u;
     char event_path[kDynPathMax] = {};
     bool have_event_key = false;
+    bool committed = false;
+    bool over_quota = false;
+    for (;;)
     {
-        sync::SpinLockGuard guard(g_sidecar_lock);
-        // Re-check under the lock that applies the write: a delete since
-        // SlotForHandle must not leave a value attached to a freed slot.
-        if (!KeyHandleLiveLocked(key, key_gen))
+        bool need_grow = false;
         {
-            ZeroRegBytes(staged, sizeof(staged));
-            return kNtStatusKeyDeleted;
-        }
-        SidecarValue* sv = SidecarFind(key, name_buf);
-        if (sv == nullptr)
-        {
-            sv = SidecarAlloc();
-            if (sv == nullptr)
+            sync::SpinLockGuard guard(g_sidecar_lock);
+            // Re-check under the lock that applies the write: a delete since
+            // SlotForHandle (or during a KMalloc chunk growth) must not leave a
+            // value attached to a freed slot.
+            if (!KeyHandleLiveLocked(key, key_gen))
             {
                 ZeroRegBytes(staged, sizeof(staged));
-                return kNtStatusInsufficientResources;
+                return kNtStatusKeyDeleted;
             }
-            u32 i = 0;
-            for (; i + 1 < kSidecarNameMax && name_buf[i] != '\0'; ++i)
-                sv->name[i] = name_buf[i];
-            sv->name[i] = '\0';
-            sv->key = key;
-            sv->in_use = true;
+            SidecarValue* sv = SidecarFindLocked(key, name_buf);
+            if (sv == nullptr)
+            {
+                if (quota_owner != 0 && SidecarCountOwnedLocked(quota_owner) >= kSidecarValuesPerProcess)
+                {
+                    over_quota = true;
+                    break;
+                }
+                sv = SidecarFindFreeLocked();
+                if (sv == nullptr)
+                {
+                    if (g_sidecar_chunk_count < kSidecarMaxChunks)
+                    {
+                        need_grow = true;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+                else
+                {
+                    u32 i = 0;
+                    for (; i + 1 < kSidecarNameMax && name_buf[i] != '\0'; ++i)
+                        sv->name[i] = name_buf[i];
+                    sv->name[i] = '\0';
+                    sv->key = key;
+                    sv->quota_owner = quota_owner;
+                    sv->in_use = true;
+                }
+            }
+            if (!need_grow)
+            {
+                sv->tombstone = false;
+                sv->type = type;
+                sv->size = static_cast<u32>(size);
+                for (u32 i = 0; i < size; ++i)
+                    sv->data[i] = staged[i];
+                ZeroRegBytes(sv->data + size, kSidecarDataMax - size);
+                have_event_key = SnapshotKeyRootPathLocked(key, &event_root, event_path, sizeof(event_path));
+                committed = true;
+                break;
+            }
         }
-        sv->tombstone = false;
-        sv->type = type;
-        sv->size = static_cast<u32>(size);
-        for (u32 i = 0; i < size; ++i)
-            sv->data[i] = staged[i];
-        ZeroRegBytes(sv->data + size, kSidecarDataMax - size);
-        have_event_key = SnapshotKeyRootPathLocked(key, &event_root, event_path, sizeof(event_path));
+        if (!TryGrowSidecarChunkUnlocked())
+            break;
     }
     ZeroRegBytes(staged, sizeof(staged));
+    if (!committed)
+    {
+        if (over_quota)
+            KLOG_ONCE_WARN("subsystems/win32/registry", "per-process sidecar value quota reached");
+        return kNtStatusInsufficientResources;
+    }
     TouchKeyLastWrite(key);
     (void)RegistryHiveSave();
     if (have_event_key)
@@ -1415,55 +1551,91 @@ i64 DoDeleteValue(arch::TrapFrame* frame)
         }
     }
 
+    const u64 quota_owner = RegistryQuotaOwner(proc);
     bool mutated = false;
+    bool exhausted = false;
+    bool over_quota = false;
     u64 event_root = 0u;
     char event_path[kDynPathMax] = {};
     bool have_event_key = false;
+    for (;;)
     {
-        sync::SpinLockGuard guard(g_sidecar_lock);
-        if (!KeyHandleLiveLocked(key, key_gen))
-            return kNtStatusKeyDeleted;
-        SidecarValue* sv = SidecarFind(key, name_buf);
-        if (sv != nullptr)
+        bool need_grow = false;
         {
-            if (shadows_static)
+            sync::SpinLockGuard guard(g_sidecar_lock);
+            if (!KeyHandleLiveLocked(key, key_gen))
+                return kNtStatusKeyDeleted;
+            SidecarValue* sv = SidecarFindLocked(key, name_buf);
+            if (sv != nullptr)
             {
-                sv->tombstone = true;
-                sv->type = 0;
-                sv->size = 0;
-                ZeroRegBytes(sv->data, kSidecarDataMax);
+                if (shadows_static)
+                {
+                    sv->tombstone = true;
+                    sv->type = 0;
+                    sv->size = 0;
+                    ZeroRegBytes(sv->data, kSidecarDataMax);
+                }
+                else
+                {
+                    ClearSidecarSlotLocked(*sv);
+                }
+                mutated = true;
             }
-            else
+            else if (shadows_static)
             {
-                sv->in_use = false;
-                sv->tombstone = false;
-                sv->key = nullptr;
-                ZeroRegBytes(sv->name, kSidecarNameMax);
-                sv->type = 0;
-                sv->size = 0;
-                ZeroRegBytes(sv->data, kSidecarDataMax);
+                if (quota_owner != 0 && SidecarCountOwnedLocked(quota_owner) >= kSidecarValuesPerProcess)
+                {
+                    over_quota = true;
+                    exhausted = true;
+                    break;
+                }
+                SidecarValue* tomb = SidecarFindFreeLocked();
+                if (tomb == nullptr)
+                {
+                    if (g_sidecar_chunk_count < kSidecarMaxChunks)
+                    {
+                        need_grow = true;
+                    }
+                    else
+                    {
+                        exhausted = true;
+                        break;
+                    }
+                }
+                else
+                {
+                    u32 i = 0;
+                    for (; i + 1 < kSidecarNameMax && name_buf[i] != '\0'; ++i)
+                        tomb->name[i] = name_buf[i];
+                    tomb->name[i] = '\0';
+                    tomb->key = key;
+                    tomb->quota_owner = quota_owner;
+                    tomb->in_use = true;
+                    tomb->tombstone = true;
+                    tomb->type = 0;
+                    tomb->size = 0;
+                    ZeroRegBytes(tomb->data, kSidecarDataMax);
+                    mutated = true;
+                }
             }
-            mutated = true;
+            if (!need_grow)
+            {
+                if (mutated)
+                    have_event_key = SnapshotKeyRootPathLocked(key, &event_root, event_path, sizeof(event_path));
+                break;
+            }
         }
-        else if (shadows_static)
+        if (!TryGrowSidecarChunkUnlocked())
         {
-            SidecarValue* tomb = SidecarAlloc();
-            if (tomb == nullptr)
-                return kNtStatusInsufficientResources;
-            u32 i = 0;
-            for (; i + 1 < kSidecarNameMax && name_buf[i] != '\0'; ++i)
-                tomb->name[i] = name_buf[i];
-            tomb->name[i] = '\0';
-            tomb->key = key;
-            tomb->in_use = true;
-            tomb->tombstone = true;
-            tomb->type = 0;
-            tomb->size = 0;
-            ZeroRegBytes(tomb->data, kSidecarDataMax);
-            mutated = true;
+            exhausted = true;
+            break;
         }
-        if (mutated)
-            have_event_key = SnapshotKeyRootPathLocked(key, &event_root, event_path, sizeof(event_path));
+    }
+    if (exhausted)
+    {
+        if (over_quota)
+            KLOG_ONCE_WARN("subsystems/win32/registry", "per-process sidecar value quota reached");
+        return kNtStatusInsufficientResources;
     }
     if (mutated)
     {
@@ -1523,11 +1695,13 @@ i64 DoFlushKey(arch::TrapFrame* frame)
 // not be reported as well). Caller holds `g_sidecar_lock`.
 bool StaticValueShadowedLocked(const RegKey* key, const char* name)
 {
-    for (u32 i = 0; i < kSidecarValueCap; ++i)
+    const u32 cap = SidecarAllocatedSlotsLocked();
+    for (u32 i = 0; i < cap; ++i)
     {
-        if (!g_sidecar[i].in_use || g_sidecar[i].key != key)
+        const SidecarValue& sv = SidecarSlotLocked(i);
+        if (!sv.in_use || sv.key != key)
             continue;
-        if (PathEqualCi(g_sidecar[i].name, name))
+        if (PathEqualCi(sv.name, name))
             return true;
     }
     return false;
@@ -1593,15 +1767,16 @@ i64 DoEnumerateValue(arch::TrapFrame* frame)
         }
         if (!found)
         {
-            for (u32 i = 0; i < kSidecarValueCap; ++i)
+            const u32 cap = SidecarAllocatedSlotsLocked();
+            for (u32 i = 0; i < cap; ++i)
             {
-                if (!g_sidecar[i].in_use || g_sidecar[i].key != key)
+                const SidecarValue& sv = SidecarSlotLocked(i);
+                if (!sv.in_use || sv.key != key)
                     continue;
-                if (g_sidecar[i].tombstone)
+                if (sv.tombstone)
                     continue;
                 if (visible == index)
                 {
-                    const SidecarValue& sv = g_sidecar[i];
                     while (sv.name[name_chars] != '\0' && name_chars + 1 < kSidecarNameMax)
                     {
                         hit_name[name_chars] = sv.name[name_chars];
@@ -1894,17 +2069,19 @@ void MaxValueLensLocked(const RegKey* key, u32* max_name_chars, u32* max_data_by
         if (key->values[i].size > best_data)
             best_data = key->values[i].size;
     }
-    for (u32 i = 0; i < kSidecarValueCap; ++i)
+    const u32 cap = SidecarAllocatedSlotsLocked();
+    for (u32 i = 0; i < cap; ++i)
     {
-        if (!g_sidecar[i].in_use || g_sidecar[i].key != key)
+        const SidecarValue& sv = SidecarSlotLocked(i);
+        if (!sv.in_use || sv.key != key)
             continue;
-        if (g_sidecar[i].tombstone)
+        if (sv.tombstone)
             continue;
-        const u32 nl = StrLenAscii(g_sidecar[i].name);
+        const u32 nl = StrLenAscii(sv.name);
         if (nl > best_name)
             best_name = nl;
-        if (g_sidecar[i].size > best_data)
-            best_data = g_sidecar[i].size;
+        if (sv.size > best_data)
+            best_data = sv.size;
     }
     *max_name_chars = best_name;
     *max_data_bytes = best_data;
@@ -1962,9 +2139,11 @@ i64 DoQueryKey(arch::TrapFrame* frame)
             if (!StaticValueShadowedLocked(key, key->values[i].name))
                 ++visible_static;
         }
-        for (u32 i = 0; i < kSidecarValueCap; ++i)
+        const u32 cap = SidecarAllocatedSlotsLocked();
+        for (u32 i = 0; i < cap; ++i)
         {
-            if (g_sidecar[i].in_use && g_sidecar[i].key == key && !g_sidecar[i].tombstone)
+            const SidecarValue& sv = SidecarSlotLocked(i);
+            if (sv.in_use && sv.key == key && !sv.tombstone)
                 ++sidecar_count;
         }
         MaxValueLensLocked(key, &max_value_name_chars, &max_value_data_bytes);
@@ -2124,8 +2303,12 @@ bool RollbackCreatedKeysLocked(const DynCreateResult& created)
             continue;
         const RegKey* key = &g_dyn_keys[s].key;
         bool has_values = false;
-        for (u32 v = 0; v < kSidecarValueCap && !has_values; ++v)
-            has_values = g_sidecar[v].in_use && g_sidecar[v].key == key;
+        const u32 cap = SidecarAllocatedSlotsLocked();
+        for (u32 v = 0; v < cap && !has_values; ++v)
+        {
+            const SidecarValue& sv = SidecarSlotLocked(v);
+            has_values = sv.in_use && sv.key == key;
+        }
         if (has_values || CountSubkeysLocked(key) != 0)
         {
             kept = true;
@@ -2202,7 +2385,7 @@ i64 DoCreateKey(arch::TrapFrame* frame)
         // A parent deleted since SlotForHandle must not get a child.
         if (parent_key != nullptr && !KeyHandleLiveLocked(parent_key, parent_gen))
             return kNtStatusKeyDeleted;
-        CreateDynKeyLocked(root_sentinel, full_path, DynKeyQuotaOwner(proc), &created);
+        CreateDynKeyLocked(root_sentinel, full_path, RegistryQuotaOwner(proc), &created);
         key_gen = KeyGenerationLocked(created.key);
     }
     const RegKey* key = created.key;
@@ -2950,6 +3133,8 @@ namespace
 // (the public POD's cap is set to match registry.cpp's private
 // constants — see kSidecarPoolSize / sizes in registry.h).
 static_assert(kSidecarPoolSize == kSidecarValueCap, "registry.h kSidecarPoolSize must track kSidecarValueCap");
+static_assert(kSidecarValuesPerProcess == ::duetos::subsystems::win32::registry::kSidecarValuesPerProcess,
+              "registry.h kSidecarValuesPerProcess must track registry.cpp");
 static_assert(kDynKeyPoolSize == kDynKeyCap, "registry.h kDynKeyPoolSize must track kDynKeyCap");
 static_assert(sizeof(HiveKeySnapshot{}.path) == kDynPathMax, "HiveKeySnapshot.path must hold a dynamic key path");
 
@@ -2972,6 +3157,12 @@ void CopyAscii(char* dst, u32 cap, const char* src)
 
 } // namespace
 
+u32 SidecarAllocatedCapacity()
+{
+    sync::SpinLockGuard guard(g_sidecar_lock);
+    return SidecarAllocatedSlotsLocked();
+}
+
 bool SidecarSnapshotAt(u32 idx, HiveSnapshot* out)
 {
     if (out == nullptr || idx >= kSidecarValueCap)
@@ -2979,7 +3170,12 @@ bool SidecarSnapshotAt(u32 idx, HiveSnapshot* out)
         return false;
     }
     sync::SpinLockGuard guard(g_sidecar_lock);
-    const SidecarValue& sv = g_sidecar[idx];
+    if (idx >= SidecarAllocatedSlotsLocked())
+    {
+        *out = HiveSnapshot{};
+        return true;
+    }
+    const SidecarValue& sv = SidecarSlotLocked(idx);
     out->active = sv.in_use;
     out->tombstone = sv.tombstone;
     out->root = (sv.key != nullptr) ? sv.key->root : 0ULL;
@@ -3009,67 +3205,123 @@ bool SidecarRestoreOne(const HiveSnapshot* in)
     {
         return false;
     }
-    sync::SpinLockGuard guard(g_sidecar_lock);
-    const RegKey* key = LookupStaticKey(in->root, in->path);
-    if (key == nullptr)
+    for (;;)
     {
-        // A tombstone only hides a built-in value; on any other key it
-        // means nothing. A value whose key is missing re-creates the key:
-        // `k|` records restore app-created keys first, but hives written
-        // before those records existed carry only the values.
-        if (in->tombstone)
+        bool need_grow = false;
+        {
+            sync::SpinLockGuard guard(g_sidecar_lock);
+            const RegKey* key = LookupStaticKey(in->root, in->path);
+            if (key == nullptr)
+            {
+                key = LookupDynKeyLocked(in->root, in->path);
+            }
+            if (key == nullptr)
+            {
+                // A tombstone only hides a built-in value; on any other key it
+                // means nothing. A value whose key is missing re-creates the key:
+                // `k|` records restore app-created keys first, but hives written
+                // before those records existed carry values only. Ensure a
+                // sidecar slot exists (or grow first) before claiming a dynamic
+                // key so OOM / full sidecar never leaves an orphan key behind.
+                if (in->tombstone)
+                {
+                    return false;
+                }
+                if (SidecarFindFreeLocked() == nullptr)
+                {
+                    if (g_sidecar_chunk_count < kSidecarMaxChunks)
+                    {
+                        need_grow = true;
+                    }
+                    else
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    DynCreateResult created{};
+                    CreateDynKeyLocked(in->root, in->path, 0, &created);
+                    key = created.key;
+                    if (key == nullptr)
+                    {
+                        return false;
+                    }
+                }
+            }
+            if (!need_grow)
+            {
+                SidecarValue* sv = SidecarFindLocked(key, in->name);
+                if (sv == nullptr)
+                {
+                    sv = SidecarFindFreeLocked();
+                    if (sv == nullptr)
+                    {
+                        if (g_sidecar_chunk_count < kSidecarMaxChunks)
+                        {
+                            need_grow = true;
+                        }
+                        else
+                        {
+                            return false;
+                        }
+                    }
+                }
+                if (!need_grow)
+                {
+                    const u32 dlen = (in->size <= kSidecarDataMax) ? in->size : kSidecarDataMax;
+                    sv->in_use = true;
+                    sv->tombstone = in->tombstone;
+                    sv->quota_owner = 0; // restored from hive: counts against no boot-process quota
+                    sv->key = key;
+                    sv->type = in->type;
+                    sv->size = in->tombstone ? 0 : dlen;
+                    u32 i = 0;
+                    for (; i + 1 < kSidecarNameMax && in->name[i] != '\0'; ++i)
+                    {
+                        sv->name[i] = in->name[i];
+                    }
+                    sv->name[i] = '\0';
+                    for (u32 k = 0; k < sv->size; ++k)
+                    {
+                        sv->data[k] = in->data[k];
+                    }
+                    ZeroRegBytes(sv->data + sv->size, kSidecarDataMax - sv->size);
+                    return true;
+                }
+            }
+        }
+        if (!TryGrowSidecarChunkUnlocked())
         {
             return false;
         }
-        DynCreateResult created{};
-        CreateDynKeyLocked(in->root, in->path, 0, &created);
-        key = created.key;
-        if (key == nullptr)
-        {
-            return false;
-        }
     }
-    SidecarValue* sv = SidecarFind(key, in->name);
-    if (sv == nullptr)
-    {
-        sv = SidecarAlloc();
-        if (sv == nullptr)
-        {
-            return false;
-        }
-    }
-    const u32 dlen = (in->size <= kSidecarDataMax) ? in->size : kSidecarDataMax;
-    sv->in_use = true;
-    sv->tombstone = in->tombstone;
-    sv->key = key;
-    sv->type = in->type;
-    sv->size = in->tombstone ? 0 : dlen;
-    u32 i = 0;
-    for (; i + 1 < kSidecarNameMax && in->name[i] != '\0'; ++i)
-    {
-        sv->name[i] = in->name[i];
-    }
-    sv->name[i] = '\0';
-    for (u32 k = 0; k < sv->size; ++k)
-    {
-        sv->data[k] = in->data[k];
-    }
-    ZeroRegBytes(sv->data + sv->size, kSidecarDataMax - sv->size);
-    return true;
 }
 
 void SidecarReset()
 {
-    sync::SpinLockGuard guard(g_sidecar_lock);
-    for (u32 i = 0; i < kSidecarValueCap; ++i)
+    SidecarChunk* detached[kSidecarMaxChunks] = {};
+    u32 detached_count = 0;
     {
-        g_sidecar[i].in_use = false;
-        g_sidecar[i].tombstone = false;
-        g_sidecar[i].key = nullptr;
-        ZeroRegBytes(g_sidecar[i].name, kSidecarNameMax);
-        g_sidecar[i].type = 0;
-        g_sidecar[i].size = 0;
-        ZeroRegBytes(g_sidecar[i].data, kSidecarDataMax);
+        sync::SpinLockGuard guard(g_sidecar_lock);
+        const u32 cap = SidecarAllocatedSlotsLocked();
+        for (u32 i = 0; i < cap; ++i)
+        {
+            ClearSidecarSlotLocked(SidecarSlotLocked(i));
+        }
+        for (u32 c = 1; c < g_sidecar_chunk_count; ++c)
+        {
+            detached[detached_count++] = g_sidecar_chunks[c];
+            g_sidecar_chunks[c] = nullptr;
+        }
+        g_sidecar_chunk_count = 1;
+    }
+    for (u32 c = 0; c < detached_count; ++c)
+    {
+        if (detached[c] != nullptr)
+        {
+            duetos::mm::KFree(detached[c]);
+        }
     }
 }
 

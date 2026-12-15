@@ -169,8 +169,8 @@ namespace detail
 
 /// Public POD for the boundary between registry.cpp (which owns
 /// the sidecar internals) and registry_hive.cpp (which owns the
-/// FAT32 file format). Sized so a Snapshot[] array can be a
-/// stack-resident scratch on save.
+/// FAT32 file format). One HiveSnapshot is small enough for stack
+/// use; pool-sized arrays must live in static storage or the heap.
 struct HiveSnapshot
 {
     bool active;    // false ⇒ empty slot
@@ -184,10 +184,17 @@ struct HiveSnapshot
     u8 data[256];   // value payload
 };
 
-/// Sidecar pool capacity (== kSidecarValueCap inside registry.cpp).
-/// Exposed so registry_hive.cpp can size buffers without including
-/// the .cpp's private constants.
-inline constexpr u32 kSidecarPoolSize = 32;
+/// Chunk size and maximum sidecar pool capacity (== kSidecarValueCap
+/// inside registry.cpp). Starts with one inline chunk (32 slots) and
+/// grows on demand in 32-slot kernel-heap chunks up to kSidecarPoolSize.
+inline constexpr u32 kSidecarChunkSize = 32;
+inline constexpr u32 kSidecarPoolSize = 512;
+/// Per-spawn-tree value quota (one quarter of kSidecarPoolSize).
+inline constexpr u32 kSidecarValuesPerProcess = kSidecarPoolSize / 4;
+
+/// Currently allocated sidecar slot capacity (multiple of
+/// kSidecarChunkSize, in [kSidecarChunkSize, kSidecarPoolSize]).
+u32 SidecarAllocatedCapacity();
 
 /// Read slot `idx`. `out->active` reports occupancy. Pure read —
 /// no mutation, safe to call without holding any registry lock.

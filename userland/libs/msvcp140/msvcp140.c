@@ -2558,6 +2558,11 @@ static int msvcp_is_scan_integer(void* self, int* neg_out, unsigned long long* m
 
 #define MSVCP_FP_MAX_DIGITS 800
 #define MSVCP_BIGINT_LIMBS 144
+/* Worst-case BigInt bit-length across all clamped inputs (<= 800 stored digits
+ * + 1 sticky '5', leading_exp10 in [-325, 310]): num <= 801*log2(10) (~2661 b),
+ * den <= 1125*log2(5) + 51 (~2664 b), shifted <= den << 53 (~2717 b), well
+ * below 144 * 32 = 4608 bits so msvcp_bi_mul_add_u32 can never overflow limbs. */
+_Static_assert(MSVCP_BIGINT_LIMBS * 32 >= 2800, "MSVCP_BIGINT_LIMBS must exceed worst-case ~2717-bit decimal bound");
 
 typedef struct
 {
@@ -2592,6 +2597,8 @@ static void msvcp_bi_mul_add_u32(MsvcpBigInt* a, unsigned int mul, unsigned int 
         a->limbs[i] = (unsigned int)(prod & 0xFFFFFFFFULL);
         carry = prod >> 32;
     }
+    /* Bounded by _Static_assert above (~2,717 worst-case bits vs 4,608-bit
+     * capacity), so carry can never exceed MSVCP_BIGINT_LIMBS. */
     if (carry != 0ULL && a->len < MSVCP_BIGINT_LIMBS)
     {
         a->limbs[a->len++] = (unsigned int)carry;
