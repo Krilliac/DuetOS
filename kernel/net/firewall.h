@@ -184,6 +184,15 @@ const char* TcpStateName(TcpState s);
 Action FwEvaluate(Direction dir, Proto proto, Ipv4Address src_ip, Ipv4Address dst_ip, u16 src_port, u16 dst_port,
                   u8 tcp_flags, u32* matched_index);
 
+/// Egress verdict for one IPv4 fragment (MF set or offset != 0). The offset-0 fragment holds the real L4 header
+/// and is classified like any packet (`src_port`/`dst_port`/`tcp_flags` from it); when allowed, its
+/// (src, dst, protocol, IP ID) is remembered for 10 s. A non-first fragment (`first_fragment == false`) has no L4
+/// header, so its ports are never read: it is allowed only if the matching offset-0 fragment was allowed, else
+/// denied. `proto`/ports of a non-first fragment are ignored. Fixed 16-entry table; thread-safe.
+Action FwEvaluateEgressIpv4Fragment(u8 raw_proto, Ipv4Address src_ip, Ipv4Address dst_ip, u16 ident,
+                                    bool first_fragment, Proto proto, u16 src_port, u16 dst_port, u8 tcp_flags,
+                                    u32* matched_index);
+
 /// Evaluate one native IPv6 packet against explicit IPv6 CIDR/prefix rules
 /// (`is_ipv6 == true`), wildcard-IP port/proto rules, default policy, and
 /// exact 128-bit IPv6 conntrack entries. Native IPv6 rules and conntrack

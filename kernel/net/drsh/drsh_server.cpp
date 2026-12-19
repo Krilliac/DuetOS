@@ -473,6 +473,8 @@ void ServerTaskEntry(void* /*arg*/)
             duetos::sched::SchedSleepTicks(1);
             continue;
         }
+        // Interactive request/response: Nagle would park a keystroke echo behind the peer's delayed ACK.
+        duetos::net::SocketSetTcpNodelay(static_cast<u32>(accepted), true);
         if (!PasswordConfigured())
         {
             // Listener was running but the password got cleared

@@ -346,6 +346,8 @@ void CmdHttp(u32 argc, char** argv)
         ConsoleWriteln("HTTP: socket pool exhausted");
         return;
     }
+    // Small request/response flights: Nagle would park each tail behind the peer's delayed ACK (RFC 9293 3.7.4).
+    duetos::net::SocketSetTcpNodelay(static_cast<u32>(sock), true);
     if (!duetos::net::SocketConnect(static_cast<u32>(sock), dst, port))
     {
         duetos::net::SocketRelease(static_cast<u32>(sock));

@@ -443,8 +443,25 @@ bool IfaceTxForGeneration(u32 iface_index, u64 expected_generation, const void* 
                 tcp_flags = l4[13];
             }
         }
-        const firewall::Action verdict = firewall::FwEvaluate(firewall::Direction::Egress, proto, src_ip, dst_ip,
-                                                              src_port, dst_port, tcp_flags, nullptr);
+        // A fragment (MF set or offset != 0) is classified through the fragment table: only the offset-0
+        // fragment holds the L4 header, so ports are never read from a later one (they would be payload bytes
+        // the sender chose, letting a datagram dodge a UDP/TCP port rule).
+        const u16 frag_word = static_cast<u16>((u16(ip[6]) << 8) | u16(ip[7]));
+        const bool is_fragment = (frag_word & 0x3FFFu) != 0; // MF (0x2000) or a non-zero offset
+        const bool first_fragment = (frag_word & 0x1FFFu) == 0;
+        if (is_fragment && !first_fragment)
+        {
+            src_port = 0;
+            dst_port = 0;
+            tcp_flags = 0;
+        }
+        const firewall::Action verdict =
+            is_fragment
+                ? firewall::FwEvaluateEgressIpv4Fragment(ip[9], src_ip, dst_ip,
+                                                         static_cast<u16>((u16(ip[4]) << 8) | u16(ip[5])),
+                                                         first_fragment, proto, src_port, dst_port, tcp_flags, nullptr)
+                : firewall::FwEvaluate(firewall::Direction::Egress, proto, src_ip, dst_ip, src_port, dst_port,
+                                       tcp_flags, nullptr);
         if (verdict == firewall::Action::Deny)
         {
             interface_lifetime::FetchAdd(&g_interfaces[iface_index].counters.tx_dropped_firewall, 1);
@@ -1808,6 +1825,8 @@ bool Ipv4HandleIncoming(u32 iface_index, const void* frame, u64 len)
         Ipv4StatIncrement(&Ipv4Stats::rx_bad_checksum);
         return false;
     }
+    // GAP: no IPv4 reassembly - fragmented datagrams are dropped here while fragment TX exists (ip_fragment.h);
+    // a peer reply larger than one frame is lost - revisit with a bounded RFC 791 reassembly queue.
     // Reject fragmented IPv4 datagrams (MF=1 or fragment offset != 0). Without
     // IPv4 reassembly, non-initial fragments carry payload bytes at offset 0..3
     // that would spoof L4 ports past the firewall and into TCP/UDP/ICMP parsers.

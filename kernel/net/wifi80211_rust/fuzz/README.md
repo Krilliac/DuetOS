@@ -2,7 +2,7 @@
 
 Fuzzes the memory-safe Rust 802.11 management-frame walker
 (`kernel/net/wifi80211_rust/`, crate `duetos_wifi80211`) directly,
-through its 5 public FFI entry points — the same functions
+through its 4 public FFI entry points — the same functions
 `kernel/net/wireless/beacon.cpp::BeaconParse` calls into. See
 [`tests/fuzz/README.md`](../../../../tests/fuzz/README.md) for why
 these are the DuetOS parsers worth fuzzing (on-air, attacker-controlled
@@ -21,7 +21,9 @@ driver.
 | `fuzz_beacon_body` | `duetos_wifi80211_parse_beacon_body` | Beacon / Probe Response fixed 12-byte prefix (timestamp, interval, capability info) |
 | `fuzz_ie` | `duetos_wifi80211_parse_ie` | One Information-Element tag/length/payload step of the IE-list walker (first native-pointer-width input bytes select the start offset; see the target's source comment) |
 | `fuzz_country_ie` | `duetos_wifi80211_parse_country_ie` | 802.11d Country IE payload: alpha2 + environment + up to 16 sub-band triplets |
-| `fuzz_eapol_key` | `duetos_wifi80211_parse_eapol_key` | IEEE 802.1X-2010 EAPOL-Key descriptor (4-way handshake message) |
+
+EAPOL-Key frames are parsed in C++ (`kernel/net/wireless/eapol.cpp::EapolKeyParse`) and fuzzed by
+`tests/fuzz/fuzz_eapol.cpp`, not by this crate.
 
 Each target links the real `duetos_wifi80211` crate, so a Rust panic
 (index/overflow) surfaces as a libFuzzer crash, same as every other
@@ -40,7 +42,6 @@ cargo fuzz run fuzz_frame_header -- -max_total_time=60
 cargo fuzz run fuzz_beacon_body  -- -max_total_time=60
 cargo fuzz run fuzz_ie           -- -max_total_time=60
 cargo fuzz run fuzz_country_ie   -- -max_total_time=60
-cargo fuzz run fuzz_eapol_key    -- -max_total_time=60
 
 # Or build every target without running:
 cargo fuzz build
@@ -61,7 +62,7 @@ This has not been build- or run-verified in this change — the
 authoring environment is RAM-constrained and explicitly disallows
 `cargo build`/`cargo fuzz` for this task. `Cargo.toml` /
 `.cargo/config.toml` were checked with `python3 -c "import tomllib"`;
-the 5 `fuzz_targets/*.rs` files were checked with
+the 4 `fuzz_targets/*.rs` files were checked with
 `rustfmt --check --edition 2021` (syntax-tree parse, no dependency
 resolution) — both passed clean. `seeds/gen_seeds.py` was run and its
 output byte-shapes cross-checked against the parsers' documented
@@ -72,5 +73,5 @@ outstanding.
 ## Reproducing a crash
 
 ```bash
-cargo fuzz run fuzz_eapol_key artifacts/fuzz_eapol_key/crash-<sha1>
+cargo fuzz run fuzz_ie artifacts/fuzz_ie/crash-<sha1>
 ```

@@ -11,7 +11,9 @@
  */
 
 #include "net/socket.h"
+#include "net/ip_fragment.h"
 #include "net/ipv6.h"
+#include "net/ndp_resolve.h"
 #include "net/tcp.h"
 
 #include "core/panic.h"
@@ -319,13 +321,12 @@ u32 SelectIpv6Interface(u32 preferred)
     return kInvalidNetInterfaceIndex;
 }
 
-// Next-hop MAC for an IPv6 unicast destination on `iface_index`: the NDP
-// cache entry for `dst`, else (off-link candidates only -- never for a
-// link-local destination, which is always on-link) the default router's MAC
-// learned from its Router Advertisement. Same order as tcp::ConnectV6.
-// GAP: a cache miss does not send a Neighbor Solicitation, so the first send
-// to an on-link neighbour nobody has talked to fails -EHOSTUNREACH — revisit
-// with an NDP resolve queue in ipv6.cpp.
+// Next-hop MAC for an IPv6 unicast destination on `iface_index`: the NDP cache entry for `dst`; else
+// DecideIpv6NextHop (ndp_resolve.h): the default router's RA-learned MAC, an RFC 4861 solicitation of the router (its
+// MAC unknown), an RFC 4861 solicitation of a link-local `dst`, or failure for a global `dst` with no router (RFC 4943:
+// never assume on-link). Sleeps on the solicit paths: task context only, no spinlock held.
+// GAP: no pending-frame queue (RFC 4861 7.2.2) - first contact blocks the sender up to 3 x RetransTimer even for
+// MSG_DONTWAIT, and RA on-link prefixes (PIO L-bit) are not consulted - revisit with a queue flushed from NA ingest.
 bool ResolveIpv6UnicastNextHop(u32 iface_index, const Ipv6Address& dst, MacAddress* out_mac)
 {
 #if (!defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)) || defined(DUETOS_ENABLE_IPV6_WIRE_HOOK)
@@ -343,14 +344,27 @@ bool ResolveIpv6UnicastNextHop(u32 iface_index, const Ipv6Address& dst, MacAddre
         return true;
     }
     const bool link_local = dst.octets[0] == 0xFEu && (dst.octets[1] & 0xC0u) == 0x80u;
-    if (link_local)
-        return false;
     ipv6::SlaacInterfaceState slaac{};
-    if (ipv6::GlobalSlaacGetInterfaceState(iface_index, &slaac) && slaac.has_default_router &&
-        slaac.has_default_router_mac && valid_unicast(slaac.default_router_mac))
+    const bool have_slaac = ipv6::GlobalSlaacGetInterfaceState(iface_index, &slaac);
+    const bool has_router = have_slaac && slaac.has_default_router;
+    const bool has_router_mac = has_router && slaac.has_default_router_mac && valid_unicast(slaac.default_router_mac);
+    switch (ipv6::DecideIpv6NextHop(link_local, has_router, has_router_mac))
     {
+    case ipv6::NextHopPlan::UseRouterMac:
         *out_mac = slaac.default_router_mac;
         return true;
+    case ipv6::NextHopPlan::Fail:
+        return false;
+#if !defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)
+    case ipv6::NextHopPlan::SolicitRouter:
+        return Ipv6ResolveNeighbor(iface_index, slaac.default_router_ip, out_mac);
+    case ipv6::NextHopPlan::SolicitDst:
+        return Ipv6ResolveNeighbor(iface_index, dst, out_mac);
+#else
+    case ipv6::NextHopPlan::SolicitRouter:
+    case ipv6::NextHopPlan::SolicitDst:
+        return false; // hosted hook builds have no scheduler to sleep on
+#endif
     }
     return false;
 #else
@@ -406,6 +420,51 @@ struct SocketOperationPin
     explicit operator bool() const { return socket != nullptr; }
     Socket& mutable_socket() const { return *const_cast<Socket*>(socket); }
 };
+
+// Forward socket-level TCP options onto TCB(s). Call WITHOUT g_sock_lock: lock order is socket -> never TCP while
+// held. tcp::SetKeepAlive is idempotent, so a re-sync does not re-arm an already-running keep-alive.
+void ApplyStreamOptionsToTcbs(tcp::TcbId tcb, tcp::TcbId tcb6, bool nodelay, bool keepalive)
+{
+    const tcp::TcbId ids[2] = {tcb, tcb6};
+    for (const tcp::TcbId id : ids)
+    {
+        if (id == tcp::kInvalidTcbId)
+            continue;
+        (void)tcp::SetNoDelay(id, nodelay);
+        (void)tcp::SetKeepAlive(id, keepalive);
+    }
+}
+
+// Push the socket's SO_KEEPALIVE / TCP_NODELAY onto its TCB(s). Re-reads after the TCP calls and repeats while a
+// concurrent setter or connect/accept commit changed the snapshot, so the last writer always wins on the TCB.
+// Stale TcbIds are rejected by the generation check inside tcp::Set*. Caller holds a pin and NOT g_sock_lock.
+void SyncStreamOptions(SocketOperationPin& pin)
+{
+    for (u32 attempt = 0; attempt < 4; ++attempt)
+    {
+        tcp::TcbId tcb = tcp::kInvalidTcbId;
+        tcp::TcbId tcb6 = tcp::kInvalidTcbId;
+        bool nodelay = false;
+        bool keepalive = false;
+        u32 seq = 0;
+        {
+            sync::SpinLockGuard guard(g_sock_lock);
+            const Socket& s = pin.mutable_socket();
+            if (!s.in_use || s.closing || s.type != kSocketTypeStream)
+                return;
+            tcb = s.tcb;
+            tcb6 = s.tcb6;
+            nodelay = s.opt_tcp_nodelay;
+            keepalive = s.opt_keepalive;
+            seq = s.opt_seq;
+        }
+        ApplyStreamOptionsToTcbs(tcb, tcb6, nodelay, keepalive);
+        sync::SpinLockGuard guard(g_sock_lock);
+        const Socket& s = pin.mutable_socket();
+        if (!s.in_use || s.closing || (s.opt_seq == seq && s.tcb == tcb && s.tcb6 == tcb6))
+            return;
+    }
+}
 
 struct SocketSnapshot
 {
@@ -595,6 +654,8 @@ bool TakeSocketTeardownLocked(Socket& s, SocketTeardown& out)
         s.unix_path[i] = 0;
     s.opt_reuseaddr = false;
     s.opt_tcp_nodelay = false;
+    s.opt_keepalive = false;
+    s.opt_seq = 0;
     s.last_error = 0;
     s.opt_sndbuf = 65536;
     s.opt_rcvbuf = 65536;
@@ -681,6 +742,8 @@ void PublishSocketLocked(Socket& s, u16 domain, u16 type, SocketDgram* rx)
         s.unix_path[i] = 0;
     s.opt_reuseaddr = false;
     s.opt_tcp_nodelay = false;
+    s.opt_keepalive = false;
+    s.opt_seq = 0;
     s.last_error = 0;
     s.opt_sndbuf = 65536;
     s.opt_rcvbuf = 65536;
@@ -1509,6 +1572,7 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
         return false;
     }
     s.tcb = tcb;
+    ++s.opt_seq;
     s.peer_ip = peer_ip;
     s.peer_port = peer_port;
     s.iface_index = iface_index;
@@ -1521,6 +1585,7 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
     }
     ++g_stats.connects;
     sync::SpinLockRelease(g_sock_lock, flags);
+    SyncStreamOptions(pin);
     NotifySocketPollWake();
     return true;
 }
@@ -1590,6 +1655,9 @@ i32 SocketAcceptNonblocking(u32 listener_idx, Ipv4Address* out_peer_ip, u16* out
     // garbage IPv4 peer.
     const tcp::TcbId listener_tcbs[2] = {l.tcb, l.tcb6};
     const u16 listener_family = l.family;
+    // Accepted children inherit the listener's options (Linux / Winsock semantics).
+    const bool listener_nodelay = l.opt_tcp_nodelay;
+    const bool listener_keepalive = l.opt_keepalive;
     sync::SpinLockRelease(g_sock_lock, flags);
     Ipv4Address peer_ip{};
     Ipv6Address peer_ip6{};
@@ -1633,6 +1701,9 @@ i32 SocketAcceptNonblocking(u32 listener_idx, Ipv4Address* out_peer_ip, u16* out
     flags = sync::SpinLockAcquire(g_sock_lock);
     Socket& cs = g_pool[new_idx];
     cs.tcb = child;
+    cs.opt_tcp_nodelay = listener_nodelay;
+    cs.opt_keepalive = listener_keepalive;
+    ++cs.opt_seq;
     cs.peer_ip = peer_ip;
     if (child_v6)
         cs.peer_ip6 = peer_ip6;
@@ -1651,6 +1722,11 @@ i32 SocketAcceptNonblocking(u32 listener_idx, Ipv4Address* out_peer_ip, u16* out
         cs.bound = true;
     }
     sync::SpinLockRelease(g_sock_lock, flags);
+    {
+        SocketOperationPin child_pin(static_cast<u32>(new_idx));
+        if (child_pin)
+            SyncStreamOptions(child_pin);
+    }
     if (out_peer_ip != nullptr)
         *out_peer_ip = peer_ip;
     if (out_peer_port != nullptr)
@@ -1808,11 +1884,11 @@ i64 SocketSendDgram(u32 idx, Ipv4Address dst_ip, u16 dst_port, const u8* data, u
             NotifySocketPollWake();
         return static_cast<i64>(len);
     }
-    // GAP: no IPv4 fragmentation (a datagram must fit one Ethernet frame,
-    // 1472 payload bytes; larger ones get -EMSGSIZE instead of the old
-    // -ENETUNREACH from NetUdpSend) — revisit with IPv4 fragment TX.
-    if (len > kEthFrameMaxBytes - 14u - 20u - 8u)
+    // Datagrams past one Ethernet frame (1472 payload bytes) go out as IPv4 fragments (ip_fragment.h); only the
+    // IPv4 16-bit length field caps them.
+    if (len > kIpv4UdpMaxPayload)
         return -90; // -EMSGSIZE
+    const bool fits_one_frame = len <= kEthFrameMaxBytes - 14u - 20u - 8u;
     if (state.iface_index == kInvalidNetInterfaceIndex)
     {
         Ipv4InterfaceConfig config{};
@@ -1853,8 +1929,27 @@ i64 SocketSendDgram(u32 idx, Ipv4Address dst_ip, u16 dst_port, const u8* data, u
             for (u8& b : dst_mac.octets)
                 b = 0xFF;
     }
-    if (!NetUdpSend(interface.binding.iface_index, dst_mac, dst, port, src, state.local_port, data, len))
-        return -101;
+    if (fits_one_frame)
+    {
+        if (!NetUdpSend(interface.binding.iface_index, dst_mac, dst, port, src, state.local_port, data, len))
+            return -101;
+    }
+    else
+    {
+        UdpFragmentTx tx{};
+        tx.src_mac = interface.mac;
+        tx.dst_mac = dst_mac;
+        tx.is_ipv6 = false;
+        tx.src4 = src;
+        tx.dst4 = dst;
+        tx.src_port = state.local_port;
+        tx.dst_port = port;
+        tx.ttl = 64;
+        tx.payload = data;
+        tx.payload_len = len;
+        if (!IpSendUdpFragments(interface.binding.iface_index, tx))
+            return -101;
+    }
     {
         sync::SpinLockGuard guard(g_sock_lock);
         ++g_stats.dgram_tx;
@@ -2879,9 +2974,44 @@ void SocketSetTcpNodelay(u32 idx, bool enable)
 {
     if (idx >= kSocketPoolCap)
         return;
+    SocketOperationPin pin(idx);
+    if (!pin)
+        return;
+    {
+        sync::SpinLockGuard guard(g_sock_lock);
+        Socket& s = pin.mutable_socket();
+        if (!s.in_use || s.closing)
+            return;
+        s.opt_tcp_nodelay = enable;
+        ++s.opt_seq;
+    }
+    SyncStreamOptions(pin);
+}
+
+void SocketSetKeepAlive(u32 idx, bool enable)
+{
+    if (idx >= kSocketPoolCap)
+        return;
+    SocketOperationPin pin(idx);
+    if (!pin)
+        return;
+    {
+        sync::SpinLockGuard guard(g_sock_lock);
+        Socket& s = pin.mutable_socket();
+        if (!s.in_use || s.closing)
+            return;
+        s.opt_keepalive = enable;
+        ++s.opt_seq;
+    }
+    SyncStreamOptions(pin);
+}
+
+bool SocketGetKeepAlive(u32 idx)
+{
+    if (idx >= kSocketPoolCap)
+        return false;
     sync::SpinLockGuard guard(g_sock_lock);
-    if (g_pool[idx].in_use && !g_pool[idx].closing)
-        g_pool[idx].opt_tcp_nodelay = enable;
+    return g_pool[idx].in_use && !g_pool[idx].closing && g_pool[idx].opt_keepalive;
 }
 
 bool SocketGetTcpNodelay(u32 idx)
@@ -3166,7 +3296,11 @@ bool SocketConnectV6(u32 idx, const Ipv6Address& peer_ip6, u16 peer_port)
     const u32 iface_index = SelectIpv6Interface(bound_iface);
     if (iface_index == kInvalidNetInterfaceIndex)
         return false;
-    const tcp::TcbId tcb = tcp::ConnectV6(iface_index, peer_ip6, peer_port, bound_port);
+    // Resolve the next hop first (NDP solicit on a cache miss); g_sock_lock is not held here.
+    MacAddress peer_mac{};
+    const bool have_peer_mac = ResolveIpv6UnicastNextHop(iface_index, peer_ip6, &peer_mac);
+    const tcp::TcbId tcb =
+        tcp::ConnectV6(iface_index, peer_ip6, peer_port, bound_port, have_peer_mac ? &peer_mac : nullptr);
     if (tcb == tcp::kInvalidTcbId)
         return false;
     // Wait up to 10 s for the handshake to complete (same bound as IPv4).
@@ -3185,6 +3319,7 @@ bool SocketConnectV6(u32 idx, const Ipv6Address& peer_ip6, u16 peer_port)
         return false;
     }
     s.tcb = tcb;
+    ++s.opt_seq;
     s.peer_ip = {};
     s.peer_ip6 = peer_ip6;
     s.peer_port = peer_port;
@@ -3199,6 +3334,7 @@ bool SocketConnectV6(u32 idx, const Ipv6Address& peer_ip6, u16 peer_port)
     }
     ++g_stats.connects;
     sync::SpinLockRelease(g_sock_lock, flags);
+    SyncStreamOptions(pin);
     NotifySocketPollWake();
     return true;
 }
@@ -3298,10 +3434,11 @@ i64 SocketSendtoV6(u32 idx, const Ipv6Address& dst_ip6, u16 dst_port, const u8* 
             NotifySocketPollWake();
         return static_cast<i64>(len);
     }
-    // GAP: no IPv6 fragment header on TX (a datagram must fit one Ethernet
-    // frame, 1452 payload bytes) — revisit with IPv6 fragmentation.
-    if (len > kEthFrameMaxBytes - 14u - kIpv6HeaderBytes - 8u)
+    // Datagrams past one Ethernet frame (1452 payload bytes) go out with an RFC 8200 Fragment header
+    // (ip_fragment.h); only the IPv6 16-bit payload length caps them.
+    if (len > kIpv6UdpMaxPayload)
         return -90; // -EMSGSIZE
+    const bool fits_one_frame = len <= kEthFrameMaxBytes - 14u - kIpv6HeaderBytes - 8u;
 
     // Real IPv6 wire UDP TX through a bound interface.
     const u32 iface_index = SelectIpv6Interface(state.iface_index);
@@ -3335,8 +3472,31 @@ i64 SocketSendtoV6(u32 idx, const Ipv6Address& dst_ip6, u16 dst_port, const u8* 
         return -113; // -EHOSTUNREACH
     }
 
-    if (!Ipv6SendUdp(iface_index, dst_mac, dst, port, src6, state.local_port, data, len))
-        return -101;
+    if (fits_one_frame)
+    {
+        if (!Ipv6SendUdp(iface_index, dst_mac, dst, port, src6, state.local_port, data, len))
+            return -101;
+    }
+    else
+    {
+        NetInterfaceSnapshot interface{};
+        if (!NetStackAcquireInterface(iface_index, &interface))
+            return -100; // -ENETDOWN
+        DUETOS_DEFER(NetStackReleaseInterface(interface.binding));
+        UdpFragmentTx tx{};
+        tx.src_mac = interface.mac;
+        tx.dst_mac = dst_mac;
+        tx.is_ipv6 = true;
+        tx.src6 = src6;
+        tx.dst6 = dst;
+        tx.src_port = state.local_port;
+        tx.dst_port = port;
+        tx.ttl = 64;
+        tx.payload = data;
+        tx.payload_len = len;
+        if (!IpSendUdpFragments(iface_index, tx))
+            return -101;
+    }
     {
         sync::SpinLockGuard guard(g_sock_lock);
         ++g_stats.dgram_tx;

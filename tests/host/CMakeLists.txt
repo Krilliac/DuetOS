@@ -1319,6 +1319,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/p256.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
         "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp"
 )
@@ -1404,6 +1405,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/p256.cpp"
 )
 add_dependencies(test_tls13 duetos_tls13_host_rust)
 target_link_libraries(
@@ -1452,6 +1454,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/p256.cpp"
 )
 add_dependencies(test_tls12_ecdhe duetos_tls13_host_rust)
 target_link_libraries(
@@ -1494,6 +1497,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/p256.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/util/datetime.cpp"
 )
 add_dependencies(test_crypto_tls_wave12 duetos_tls13_host_rust)
@@ -1700,6 +1704,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/p256.cpp"
 )
 add_dependencies(test_tls_revocation duetos_tls13_host_rust)
 target_link_libraries(test_tls_revocation PRIVATE "${DUETOS_TLS13_HOST_STATICLIB}")
@@ -7442,3 +7447,81 @@ target_link_libraries(test_mm_zone_w4 PRIVATE Threads::Threads)
 # verbatim, plus a source-shape scan that installer.cpp arms and commits it).
 add_host_test(installer_partition_rollback_l02)
 target_compile_definitions(test_installer_partition_rollback_l02 PRIVATE DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+
+# L12: Nagle / sender SWS avoidance / bounded keep-alive on real TCBs (controllable tick clock), plus the pure
+# sender-policy decisions (tcp_send_policy.h).
+if(NOT MSVC)
+add_host_test(tcp_nagle_keepalive)
+target_compile_definitions(test_tcp_nagle_keepalive PRIVATE DUETOS_HOST_TEST=1)
+target_compile_options(
+    test_tcp_nagle_keepalive
+    PRIVATE
+        -Wno-conversion
+        -Wno-sign-conversion
+        -Wno-unused-variable
+        -Wno-unused-parameter
+)
+target_include_directories(
+    test_tcp_nagle_keepalive
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+)
+# Controllable TickCount() so TCP timer deadlines can expire; prepended after
+# host_shim so it shadows host_shim/time/tick.h for this target only.
+target_include_directories(
+    test_tcp_nagle_keepalive
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/w2i_tick_shim"
+)
+target_include_directories(
+    test_tcp_nagle_keepalive
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include"
+)
+target_sources(
+    test_tcp_nagle_keepalive
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
+        "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp"
+        "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp"
+)
+add_dependencies(test_tcp_nagle_keepalive duetos_net_parsers_host_rust)
+target_link_libraries(
+    test_tcp_nagle_keepalive
+    PRIVATE
+        Threads::Threads
+        "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+)
+set_property(
+    TARGET test_tcp_nagle_keepalive
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+)
+endif()
+add_host_test(tcp_send_policy)
+
+# L12: NDP address resolution (NS on a cache miss, bounded retries) on the real NdpCache.
+add_host_test(ipv6_ndp_resolve)
+target_compile_definitions(test_ipv6_ndp_resolve PRIVATE DUETOS_HOST_TEST=1)
+target_include_directories(
+    test_ipv6_ndp_resolve
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+)
+target_sources(
+    test_ipv6_ndp_resolve
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6_wire.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
+)
+
+# L12: constant-time NIST P-256 ECDH (RFC 5903 KATs, peer validation, scalar range).
+add_host_test(p256_ecdh)
+target_sources(test_p256_ecdh PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/crypto/p256.cpp")

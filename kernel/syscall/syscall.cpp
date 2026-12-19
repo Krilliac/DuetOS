@@ -78,6 +78,7 @@
 #include "loader/sxs_dll.h"
 #include "util/random.h"
 #include "mm/kheap.h"
+#include "net/dgram_stage.h"
 #include "fs/vfs.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
@@ -2922,11 +2923,26 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
         case kSockOpSendto:
         {
-            constexpr u64 kStageCap = 1500;
+            // An IP datagram socket may send more than one frame's payload (the stack fragments it);
+            // stream sockets keep the 1500-byte staging clamp.
+            const u32 pre_idx = static_cast<u32>(frame->rsi);
+            const bool ip_dgram = ::duetos::net::SocketTypeOf(pre_idx) == ::duetos::net::kSocketTypeDgram;
             u64 len = frame->r10;
-            if (len > kStageCap)
-                len = kStageCap;
-            u8 stage[kStageCap];
+            if (ip_dgram && len > ::duetos::net::kIpv6UdpMaxPayload)
+            {
+                rv = -90; // -EMSGSIZE
+                break;
+            }
+            const u64 stage_cap = ip_dgram ? ::duetos::net::kIpv6UdpMaxPayload : ::duetos::net::kDgramStageInline;
+            if (len > stage_cap)
+                len = stage_cap;
+            ::duetos::net::DgramStage staging;
+            u8* stage = staging.Acquire(len);
+            if (stage == nullptr)
+            {
+                rv = -12; // -ENOMEM
+                break;
+            }
             if (len > 0 && !mm::CopyFromUser(stage, reinterpret_cast<const void*>(frame->rdx), len))
             {
                 rv = -14; // -EFAULT
@@ -3214,6 +3230,59 @@ void SyscallDispatch(arch::TrapFrame* frame)
             // leaks; the ABI has no error return for this op).
             const ::duetos::net::SocketOwnedPin owned(static_cast<u32>(frame->rsi), caller_pid);
             rv = owned ? static_cast<i64>(::duetos::net::SocketPollEvents(owned.index())) : 0;
+            break;
+        }
+        case kSockOpSetOpt:
+        case kSockOpGetOpt:
+        {
+            // rsi = idx, rdx = level, r10 = name, r8 = i32 value. Pin first so a foreign / dead idx is -EBADF.
+            const ::duetos::net::SocketOwnedPin owned(static_cast<u32>(frame->rsi), caller_pid);
+            if (!owned)
+            {
+                rv = kSockEbadf;
+                break;
+            }
+            const u32 idx = owned.index();
+            constexpr u64 kWinSolSocket = 0xFFFF;
+            constexpr u64 kWinIpprotoTcp = 6;
+            const u64 level = frame->rdx;
+            const u64 name = frame->r10;
+            const bool set = (op == kSockOpSetOpt);
+            const bool value = (static_cast<u32>(frame->r8) != 0);
+            enum class Opt : u8
+            {
+                None,
+                KeepAlive,
+                ReuseAddr,
+                TcpNodelay,
+            } which = Opt::None;
+            if (level == kWinSolSocket && name == 0x0008)
+                which = Opt::KeepAlive;
+            else if (level == kWinSolSocket && name == 0x0004)
+                which = Opt::ReuseAddr;
+            else if (level == kWinIpprotoTcp && name == 0x0001)
+                which = Opt::TcpNodelay;
+            // GAP: other options (SO_LINGER, SO_RCVTIMEO, SO_RCVBUF, SIO_KEEPALIVE_VALS, ...) are accepted and
+            // ignored; get returns 0.
+            rv = 0;
+            if (which == Opt::None)
+                break;
+            if (set)
+            {
+                if (which == Opt::KeepAlive)
+                    ::duetos::net::SocketSetKeepAlive(idx, value);
+                else if (which == Opt::ReuseAddr)
+                    ::duetos::net::SocketSetReuseAddr(idx, value);
+                else
+                    ::duetos::net::SocketSetTcpNodelay(idx, value);
+            }
+            else
+            {
+                const bool cur = (which == Opt::KeepAlive)   ? ::duetos::net::SocketGetKeepAlive(idx)
+                                 : (which == Opt::ReuseAddr) ? ::duetos::net::SocketGetReuseAddr(idx)
+                                                             : ::duetos::net::SocketGetTcpNodelay(idx);
+                rv = cur ? 1 : 0;
+            }
             break;
         }
         default:

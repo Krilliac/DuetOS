@@ -34,6 +34,11 @@ bool Ipv6InterfaceHasAddress(u32 iface_index, const Ipv6Address& ip);
 /// available for global unicast destinations (falling back to link-local).
 Ipv6Address Ipv6SelectSourceAddress(u32 iface_index, const Ipv6Address& dst_ip);
 
+/// Resolve an on-link IPv6 neighbour, sending RFC 4861 Neighbor Solicitations on a cache miss and waiting up to
+/// 3 x 1 s for the NA. Sleeps: task context only, no spinlock held. Returns false when no NA arrives.
+/// Not available in hosted builds (no scheduler to sleep on).
+bool Ipv6ResolveNeighbor(u32 iface_index, const Ipv6Address& dst, MacAddress* out_mac);
+
 /// Copy up to `max_addrs` live SLAAC global unicast addresses assigned to
 /// `iface_index` into `out_addrs`. Returns the count written.
 u32 Ipv6InterfaceGlobalAddresses(u32 iface_index, Ipv6Address* out_addrs, u32 max_addrs);

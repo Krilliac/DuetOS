@@ -16978,3 +16978,41 @@ Four decisions for the installed-disk boot path (`kernel/fs/boot_slot.cpp`, `ins
 2. A half-promoted boot-slot file is recovered at boot from its verified `.tmp` (`installer::RecoverBootSlotFiles`), not by changing `Fat32ReplaceAtPathPreservingOld` to rename. That replace is shared with SESSION / REGISTRY / COOKIES and the installer, and a rename-based rewrite changes the on-disk window for all of them; recovery at load is how those callers already heal. Slot kernels are never promoted from a staging copy (their size is unknown, so a partial stage looks like a whole one, and a partial ELF in a fallback slot could be jumped into); an orphan copy for an unused slot is dropped, one for an active or pending slot is kept. Ruled out: promoting kernel staging by rename, and treating the final as authoritative whenever it exists (a cut-short final beside a whole `.tmp` is repaired).
 3. A lost slot record fails closed and is never rebuilt from `Default()`. Re-seeding resets `installed_epoch`, the anti-rollback floor, and drops a pending install, so a lost record (record file, its staging copy or a slot kernel on the ESP, but nothing loads) makes every automatic writer, `update commit`, `update apply` and `bootslot install` / `force-fail` return `InvalidSlotState`; `update rollback` / `bootslot rollback` is the explicit re-seed (epoch restarts, WARN). Ruled out: auto re-seeding from `Default()`, and carrying `max(installed_epoch)` from a TPM / NV anchor (none exists yet).
 4. `Install()` rolls back its partition devices, probed FAT32 volumes and mounts on every failure after the creates (`InstallPartitionRollback`, `fs/installer_rollback.h`). `Fat32ForgetVolume` is keyed on the block handle, so volumes are forgotten by partition handle, before the devices are unregistered. The partition cookies still leak (block-cookie-leak lane, GAP in the header).
+
+### Dead Rust duplicate parsers removed: EAPOL-Key, TCP option walker (2026-12-19, L12)
+`duetos_wifi80211_parse_eapol_key` and `duetos_parsers_tcp_walk_options` were written ahead of callers and parked in `KNOWN_UNCALLED` in `tools/test/test-rust-ingress-hardening-contract.py`, so cargo-fuzz effort and the wiki implied they protected the stack while the live parsers were elsewhere. EAPOL-Key stays in C++ `eapol.cpp` (its standalone host/fuzz targets must link without the Rust staticlib; fuzzed by `tests/fuzz/fuzz_eapol.cpp`). The TCP live path is `duetos_parsers_tcp_parse_options`, so the callback walker had no job.
+
+Rejected:
+- Wiring EapolKeyParse to the Rust export. It would force the standalone EAPOL targets to link the Rust staticlib and need a field-by-field differential shim (u64 replay counter vs bytes).
+- Keeping the exports allow-listed. Re-introducing either needs a live caller in the same commit plus a C++-vs-Rust differential test. Never park a name in `KNOWN_UNCALLED`; the contract now also fails on stale allow-list entries and on the removed names resurfacing.
+
+### TCP: Nagle on by default; SWS avoidance unconditional (2026-12-19, L12)
+Nagle is on for every stream socket (RFC 9293 SHLD-7, POSIX/Winsock parity); in-kernel TLS / HTTP / DRSH / wget / NFS senders opt out with `SocketSetTcpNodelay`. Sender SWS avoidance (MUST-38) is unconditional - TCP_NODELAY does not disable it - and its override timeout reuses the persist deadline, capped at 500 ms. Keep-alive uses fixed RFC 1122 defaults (2 h / 75 s / 9 probes, then RST); per-socket tuning stays a GAP.
+
+Rejected:
+- Nagle-off default: loses small-write coalescing for guest apps, and `TCP_NODELAY` would stay a no-op.
+- Implementing only MUST-38: leaves `TCP_NODELAY` meaningless.
+
+### Cross-origin redirects keep the cookie provider only on opt-in (2026-12-19, L12)
+`HttpRequest` drops the caller's static `cookie_header` and `authorization` on every cross-origin hop. The per-hop `cookie_provider` and `on_set_cookie` now survive it only when the spec sets `cross_origin_cookies` and a provider is installed, because only a provider re-keys host/path per hop. The browser opts in and tracks the chain's SameSite context itself (`BuildHopCookies`, sticky, schemeful); http.cpp has no site logic.
+
+Rejected:
+- Always keeping the provider across origins: other providers (wget, pool internals) would then send and store cookies with no SameSite chain tracking.
+- Keeping `on_set_cookie` without a provider: it would file the new origin's Set-Cookie under the old origin.
+
+## L12: UDP fragment TX classifies fragments through an admission table, not by guessing ports (2026-12-19)
+
+UDP datagrams larger than one frame are fragmented on TX (`net/ip_fragment.h`). The egress firewall reads the real UDP ports from fragment 0 only. For IPv4, `FwEvaluateEgressIpv4Fragment` remembers each allowed first fragment's (src, dst, protocol, IP ID) for 10 s in a 16-entry table, and a non-first fragment passes only when that record exists. IPv6 frames are not gated by `DuetosNetIfaceTx`, so `IpSendUdpFragments` runs one `FwEvaluateV6` for the whole datagram before sending any fragment.
+
+Rejected:
+- Reading ports at the IHL offset of every fragment (the old behaviour): a later fragment's "ports" are payload bytes the sender picks, so a datagram could dodge a UDP port deny rule.
+- Stateless conservative matching (deny any fragment if some port rule could match the address tuple): it blocks legitimate fragmented sends under default-deny egress with a port allow rule.
+
+## L12: advertise secp256r1 because TLS 1.3 HRR to it is handled, not refused (2026-12-19)
+
+The ClientHello now lists {x25519, secp256r1} through one shared `kClientSupportedGroups` (all builders, TLS 1.2-only and TLS 1.3-capable). Listing the group obliges the client to finish whatever a server picks from the list (RFC 8446 section 4.1.4), so the constant-time P-256 ECDH backs three paths: TLS 1.2 ECDHE (`named_curve` 0x0017, 65-byte point, CKE `0x41 || point`), a TLS 1.3 HRR that selects 0x0017 (CH2 with a single 65-byte share, ServerHello share validated on the curve), and nothing else. The first TLS 1.3 flight keeps one x25519 share. The Rust SKE and ServerHello views were widened (`point_len`, `[u8; 65]`); the P-256 scalar is rejection-sampled by `tls_socket.cpp` and wiped on every path that cannot use it. GAP: no secp384r1.
+
+Rejected:
+- Advertising secp256r1 while refusing an HRR that selects it: a server that ranks P-256 above x25519 would abort a connection that works today.
+- Dropping 0xC02B from the offer instead: loses lenient servers and gives no forward secrecy on TLS 1.2-only servers without x25519.
+- Reusing `net/ec.cpp`: its BigInt arithmetic is variable-time and verify-only, not safe for a secret ECDH scalar.

@@ -18,6 +18,7 @@
 #include "net/socket.h"
 #include "net/tcp.h"
 #include "net/tcp_internal.h"
+#include "net/tcp_send_policy.h"
 
 #include "drivers/net/net.h"
 #include "log/klog.h"
@@ -389,7 +390,10 @@ void ResetTcbStorage(Tcb& t)
     t.persist_backoff_ticks = 0;
     t.delack_pending = false;
     t.keepalive_on = false;
+    t.keepalive_unanswered = 0;
     t.nodelay = false;
+    t.sws_override = false;
+    t.max_snd_wnd = 0;
     t.peer_fin_seen = false;
     t.peer_fin_seq = 0;
     t.tx_closed = false;
@@ -1176,6 +1180,8 @@ TcbId ConnectV6(u32 iface_index, const Ipv6Address& dst_ip6, u16 dst_port, u16 l
         have_mac = true;
     }
 #if (!defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)) || defined(DUETOS_ENABLE_IPV6_WIRE_HOOK)
+    // GAP: this fallback is lookup-only (NDP cache, then router MAC) - callers that may face an uncached on-link
+    // neighbour resolve first via ResolveIpv6UnicastNextHop (socket.cpp) - revisit if tcp.cpp gains a non-socket caller.
     if (!have_mac)
     {
         ipv6::NdpEntry ndp_entry{};
@@ -1335,9 +1341,9 @@ sched::WaitQueue* SendWaitQueue(TcbId id)
     return (t == nullptr) ? nullptr : &t->write_wq;
 }
 
-// Stores the flag only: DrainSendBuffer has no Nagle path to switch off
-// (see the GAP there), and the socket layer keeps TCP_NODELAY in its own
-// opt_tcp_nodelay without calling this yet.
+// TCP_NODELAY. The socket layer forwards opt_tcp_nodelay here (SocketSetTcpNodelay and on every TCB a socket
+// commits, socket.cpp SyncStreamOptions). Nagle is on by default; NODELAY lets a sub-MSS tail go with data in flight.
+// Like Linux, switching NODELAY on pushes a tail Nagle was holding.
 bool SetNoDelay(TcbId id, bool on)
 {
     using namespace internal;
@@ -1346,16 +1352,14 @@ bool SetNoDelay(TcbId id, bool on)
     if (t == nullptr)
         return false;
     t->nodelay = on;
+    if (on)
+        DrainSendBuffer(*t, 0); // returns at once outside Established / CloseWait
     return true;
 }
 
-// Arms / disarms the keepalive probe consumed by the timer task
-// (tcp_timer.cpp). GAP: no caller — SO_KEEPALIVE is not plumbed: Linux
-// DoSetsockopt (syscall_socket.cpp) accepts the option and drops it, and
-// ws2_32 setsockopt ignores every option because SYS_SOCKET_OP has no
-// socket-option op, so no connection ever sends keepalives — revisit when a
-// socket-option op lands and the socket layer keeps an opt_keepalive it can
-// forward here (ledger row BS48 / SO_KEEPALIVE).
+// SO_KEEPALIVE. Arms / disarms the keep-alive the timer task runs (tcp_timer.cpp). Reached from Linux setsockopt
+// through the socket layer (SocketSetKeepAlive -> SyncStreamOptions). Idempotent: a re-sync of the current value must
+// not re-arm the idle deadline or forget unanswered probes.
 bool SetKeepAlive(TcbId id, bool on)
 {
     using namespace internal;
@@ -1363,11 +1367,11 @@ bool SetKeepAlive(TcbId id, bool on)
     Tcb* t = TcbFromId(id);
     if (t == nullptr)
         return false;
+    if (t->keepalive_on == on)
+        return true;
     t->keepalive_on = on;
-    if (on)
-        t->keepalive_deadline = NowTicks() + MsToTicks(60'000);
-    else
-        t->keepalive_deadline = 0;
+    t->keepalive_unanswered = 0;
+    t->keepalive_deadline = on ? NowTicks() + MsToTicks(kKeepAliveIdleMs) : 0;
     return true;
 }
 

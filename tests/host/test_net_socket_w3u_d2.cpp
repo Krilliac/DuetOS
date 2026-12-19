@@ -15,7 +15,8 @@
 //          or default router's MAC -- never ff:ff:ff:ff:ff:ff for unicast.
 //   D-BS19 a local datagram larger than the receive slot is refused with
 //          -EMSGSIZE and nothing is queued (AF_UNIX, IPv4/IPv6 loopback);
-//          a wire datagram that cannot fit one frame gets -EMSGSIZE too.
+//          a wire datagram past one frame is fragmented on TX (L12); only one past the
+//          IP length field (65507 / 65527 bytes) gets -EMSGSIZE.
 //   Stream ownership: a listening, connected or TCB-holding stream socket
 //          refuses a further connect()/listen() (the second TCB used to
 //          overwrite the first and leak it); a dual-stack listener's IPv6
@@ -31,6 +32,7 @@
 
 #include "host_test_helper.h"
 #include "net/firewall.h"
+#include "net/ip_fragment.h"
 #include "net/ipv6.h"
 #include "net/ipv6_wire.h"
 #include "net/socket.h"
@@ -45,6 +47,8 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+
+extern "C" bool DuetosNetIfaceTx(::duetos::u32 iface_index, const void* frame, ::duetos::u64 frame_len);
 
 namespace
 {
@@ -377,12 +381,12 @@ void TestBs19OversizedDatagramEmsgsize()
     SocketRelease(static_cast<u32>(r6));
     SocketRelease(static_cast<u32>(tx6));
 
-    // Wire: one frame holds 1472 payload bytes (no fragmentation).
+    // Wire: one frame holds 1472 payload bytes; 1473 is fragmented (L12), only the protocol maximum is refused.
     const size_t before = FrameCount();
-    EXPECT_EQ(SocketSendDgram(static_cast<u32>(tx), kPeerIp, 7000, big, 1473), -90);
-    EXPECT_EQ(FrameCount(), before);
     EXPECT_EQ(SocketSendDgram(static_cast<u32>(tx), kPeerIp, 7000, big, 1472), 1472);
     EXPECT_EQ(FrameCount(), before + 1);
+    EXPECT_EQ(SocketSendDgram(static_cast<u32>(tx), kPeerIp, 7000, big, 1473), 1473);
+    EXPECT_EQ(FrameCount(), before + 3);
     SocketRelease(static_cast<u32>(tx));
 }
 
@@ -681,6 +685,227 @@ void TestBs17Ipv6UdpSourceAndMac()
     EXPECT_EQ(SocketSendtoV6(static_cast<u32>(s), stranger, 9999, msg, sizeof(msg)), -113);
     EXPECT_EQ(FrameCount(), before);
     SocketRelease(static_cast<u32>(s));
+}
+
+// ---- L12: UDP fragmentation on TX ---------------------------------------
+
+u16 OnesSum(const u8* p, u32 n, u32 seed = 0)
+{
+    u32 sum = seed;
+    for (u32 i = 0; i + 1 < n; i += 2)
+        sum += (u32(p[i]) << 8) | p[i + 1];
+    if ((n & 1u) != 0)
+        sum += u32(p[n - 1]) << 8;
+    while ((sum >> 16) != 0)
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    return u16(sum);
+}
+
+std::vector<u8> Pattern(u32 n)
+{
+    std::vector<u8> v(n);
+    for (u32 i = 0; i < n; ++i)
+        v[i] = u8((i * 131u + 7u) ^ (i >> 8));
+    return v;
+}
+
+// Collects frames [from, FrameCount()) as IPv4 fragments of one datagram, checks the IP headers and
+// reassembles the UDP datagram (header + payload) by offset. Returns the fragment count.
+size_t ReassembleV4(size_t from, std::vector<u8>* udp, u16* ident_out)
+{
+    const size_t n = FrameCount();
+    size_t count = 0;
+    u16 ident = 0;
+    for (size_t i = from; i < n; ++i, ++count)
+    {
+        const std::vector<u8> f = FrameAt(i);
+        EXPECT_TRUE(f.size() >= 34 && f[12] == 0x08 && f[13] == 0x00 && f[14] == 0x45 && f[23] == 17);
+        if (f.size() < 34)
+            return 0;
+        EXPECT_EQ(OnesSum(f.data() + 14, 20), 0xFFFFu); // valid per-fragment header checksum
+        const u16 flags_off = u16((u16(f[20]) << 8) | f[21]);
+        EXPECT_EQ(flags_off & 0x4000u, 0u); // DF clear
+        const bool more = (flags_off & 0x2000u) != 0;
+        const u32 off = u32(flags_off & 0x1FFFu) * 8u;
+        EXPECT_EQ(more, i + 1 < n);
+        const u16 id = u16((u16(f[18]) << 8) | f[19]);
+        if (count == 0)
+            ident = id;
+        EXPECT_EQ(id, ident);
+        const u32 total = (u32(f[16]) << 8) | f[17];
+        EXPECT_EQ(u32(f.size()), 14u + total);
+        EXPECT_EQ(off, u32(count) * 1480u);
+        if (udp->size() < off + (total - 20))
+            udp->resize(off + (total - 20));
+        std::memcpy(udp->data() + off, f.data() + 34, total - 20);
+    }
+    *ident_out = ident;
+    return count;
+}
+
+bool UdpChecksumOk(const u8* src, const u8* dst, u32 addr_len, const std::vector<u8>& udp)
+{
+    u32 seed = 0;
+    for (u32 i = 0; i + 1 < addr_len; i += 2)
+    {
+        seed += (u32(src[i]) << 8) | src[i + 1];
+        seed += (u32(dst[i]) << 8) | dst[i + 1];
+    }
+    seed += 17u + u32(udp.size());
+    return OnesSum(udp.data(), u32(udp.size()), seed) == 0xFFFFu;
+}
+
+firewall::Rule DenyUdpEgressPort(u16 port)
+{
+    firewall::Rule r{};
+    r.active = true;
+    r.dir = firewall::Direction::Egress;
+    r.action = firewall::Action::Deny;
+    r.proto = firewall::Proto::Udp;
+    r.src = {{0, 0, 0, 0}, 0};
+    r.dst = {{0, 0, 0, 0}, 0};
+    r.src_port = {0, 0xFFFFu};
+    r.dst_port = {port, port};
+    return r;
+}
+
+void TestL12UdpFragmentTx()
+{
+    AnnounceRouter();
+    const std::vector<u8> big = Pattern(65527);
+    const i32 s = Dgram4();
+
+    // IPv4: 4000 bytes -> three fragments 1480 / 1480 / 1048 UDP bytes, same ID, valid checksums.
+    size_t before = FrameCount();
+    EXPECT_EQ(SocketSendDgram(static_cast<u32>(s), kPeerIp, 7000, big.data(), 4000), 4000);
+    EXPECT_EQ(FrameCount(), before + 3);
+    std::vector<u8> udp;
+    u16 ident = 0;
+    EXPECT_EQ(ReassembleV4(before, &udp, &ident), 3u);
+    EXPECT_EQ(udp.size(), 4008u);
+    if (udp.size() == 4008)
+    {
+        EXPECT_EQ(std::memcmp(udp.data() + 8, big.data(), 4000), 0);
+        EXPECT_EQ((u32(udp[4]) << 8) | udp[5], 4008u);
+        EXPECT_EQ((u32(udp[2]) << 8) | udp[3], 7000u);
+        EXPECT_TRUE(UdpChecksumOk(kHostIp.octets, kPeerIp.octets, 4, udp));
+    }
+    // 1473 bytes is the smallest datagram that needs two fragments.
+    before = FrameCount();
+    EXPECT_EQ(SocketSendDgram(static_cast<u32>(s), kPeerIp, 7000, big.data(), 1473), 1473);
+    EXPECT_EQ(FrameCount(), before + 2);
+
+    // IPv4 protocol maximum: 65507 sends, 65508 is -EMSGSIZE and sends nothing.
+    before = FrameCount();
+    EXPECT_EQ(SocketSendDgram(static_cast<u32>(s), kPeerIp, 7000, big.data(), 65507), 65507);
+    EXPECT_EQ(FrameCount(), before + 45);
+    before = FrameCount();
+    EXPECT_EQ(SocketSendDgram(static_cast<u32>(s), kPeerIp, 7000, big.data(), 65508), -90);
+    EXPECT_EQ(FrameCount(), before);
+    SocketRelease(static_cast<u32>(s));
+
+    // IPv6: Fragment header (next header 44), offsets 0 / 1448 / 2896, shared 32-bit ID.
+    const i32 s6 = Alloc(kSocketDomainInet6, kSocketTypeDgram);
+    EXPECT_TRUE(SocketBindV6(static_cast<u32>(s6), Ipv6Address{}, 47100));
+    before = FrameCount();
+    EXPECT_EQ(SocketSendtoV6(static_cast<u32>(s6), kOffLinkPeer, 9999, big.data(), 4000), 4000);
+    EXPECT_EQ(FrameCount(), before + 3);
+    if (FrameCount() == before + 3)
+    {
+        std::vector<u8> udp6;
+        u32 id0 = 0;
+        for (size_t i = 0; i < 3; ++i)
+        {
+            const std::vector<u8> f = FrameAt(before + i);
+            EXPECT_TRUE(f.size() >= 62 && f[12] == 0x86 && f[13] == 0xDD && f[20] == 44 && f[54] == 17);
+            const u32 off = u32((u16(f[56]) << 8) | f[57]) & 0xFFF8u;
+            const bool more = (f[57] & 1u) != 0;
+            const u32 id = (u32(f[58]) << 24) | (u32(f[59]) << 16) | (u32(f[60]) << 8) | u32(f[61]);
+            if (i == 0)
+                id0 = id;
+            EXPECT_EQ(id, id0);
+            EXPECT_EQ(off, u32(i) * 1448u);
+            EXPECT_EQ(more, i < 2);
+            const u32 plen = (u32(f[18]) << 8) | f[19];
+            EXPECT_EQ(u32(f.size()), 14u + 40u + plen);
+            if (udp6.size() < off + (plen - 8))
+                udp6.resize(off + (plen - 8));
+            std::memcpy(udp6.data() + off, f.data() + 62, plen - 8);
+        }
+        EXPECT_EQ(udp6.size(), 4008u);
+        if (udp6.size() == 4008)
+        {
+            EXPECT_EQ(std::memcmp(udp6.data() + 8, big.data(), 4000), 0);
+            const std::vector<u8> f0 = FrameAt(before);
+            EXPECT_TRUE(UdpChecksumOk(f0.data() + 22, f0.data() + 38, 16, udp6));
+        }
+    }
+    before = FrameCount();
+    EXPECT_EQ(SocketSendtoV6(static_cast<u32>(s6), kOffLinkPeer, 9999, big.data(), 65528), -90);
+    EXPECT_EQ(FrameCount(), before);
+    EXPECT_EQ(SocketSendtoV6(static_cast<u32>(s6), kOffLinkPeer, 9999, big.data(), 65527), 65527);
+    SocketRelease(static_cast<u32>(s6));
+}
+
+// A fragmented datagram must not slip past a UDP port rule, and a later fragment's payload bytes must never be
+// read as ports.
+void TestL12FragmentsCannotBypassPortRules()
+{
+    const std::vector<u8> big = Pattern(4000);
+    const u32 rule = firewall::FwAdd(DenyUdpEgressPort(7001));
+    EXPECT_TRUE(rule != firewall::kFwMaxRules);
+
+    // Denied port: the datagram is refused at fragment 0 and nothing reaches the wire.
+    const i32 s = Dgram4();
+    size_t before = FrameCount();
+    EXPECT_EQ(SocketSendDgram(static_cast<u32>(s), kPeerIp, 7001, big.data(), 4000), -101);
+    EXPECT_EQ(FrameCount(), before);
+    // Allowed port still goes out whole.
+    EXPECT_EQ(SocketSendDgram(static_cast<u32>(s), kPeerIp, 7000, big.data(), 4000), 4000);
+    EXPECT_EQ(FrameCount(), before + 3);
+    SocketRelease(static_cast<u32>(s));
+
+    // A forged non-first fragment (offset 185, MF clear) whose payload bytes look like an allowed port is
+    // refused: no admitted first fragment carries its (src, dst, proto, ID).
+    std::vector<u8> forged(14 + 20 + 100, 0);
+    std::memcpy(forged.data(), kPeerMac.octets, 6);
+    std::memcpy(forged.data() + 6, kHostMac.octets, 6);
+    forged[12] = 0x08;
+    forged[13] = 0x00;
+    u8* ip = forged.data() + 14;
+    ip[0] = 0x45;
+    ip[2] = 0;
+    ip[3] = 120;
+    ip[4] = 0xAB;
+    ip[5] = 0xCD;
+    ip[6] = 0x00;
+    ip[7] = 185; // offset 185 * 8 = 1480, MF clear
+    ip[8] = 64;
+    ip[9] = 17;
+    PutIp(ip + 12, kHostIp);
+    PutIp(ip + 16, kPeerIp);
+    ip[20 + 2] = u8(7000 >> 8); // "dst port" bytes = an allowed port
+    ip[20 + 3] = u8(7000 & 0xFF);
+    before = FrameCount();
+    EXPECT_FALSE(DuetosNetIfaceTx(0, forged.data(), forged.size()));
+    EXPECT_EQ(FrameCount(), before);
+    // Same for a denied-looking port: still refused (never reaches the wire either way).
+    ip[20 + 2] = u8(7001 >> 8);
+    ip[20 + 3] = u8(7001 & 0xFF);
+    EXPECT_FALSE(DuetosNetIfaceTx(0, forged.data(), forged.size()));
+    EXPECT_EQ(FrameCount(), before);
+
+    // IPv6: the same denied port is refused for a fragmented datagram and sends zero frames.
+    const i32 s6 = Alloc(kSocketDomainInet6, kSocketTypeDgram);
+    EXPECT_TRUE(SocketBindV6(static_cast<u32>(s6), Ipv6Address{}, 47101));
+    before = FrameCount();
+    EXPECT_EQ(SocketSendtoV6(static_cast<u32>(s6), kOffLinkPeer, 7001, big.data(), 4000), -101);
+    EXPECT_EQ(FrameCount(), before);
+    EXPECT_EQ(SocketSendtoV6(static_cast<u32>(s6), kOffLinkPeer, 7000, big.data(), 4000), 4000);
+    EXPECT_EQ(FrameCount(), before + 3);
+    SocketRelease(static_cast<u32>(s6));
+
+    firewall::FwRemove(rule);
 }
 
 // ---- Stream-socket TCB ownership ---------------------------------------
@@ -1034,6 +1259,8 @@ int main()
     TestBs13NativeIpv6Tcp();
     TestBs13Bs14Ipv6Connect();
     TestBs17Ipv6UdpSourceAndMac();
+    TestL12UdpFragmentTx();
+    TestL12FragmentsCannotBypassPortRules();
     TestDualStackTcb6Ownership();
     TestDualStackAcceptWake();
     TestWireTcpHalfCloseReportsFdWriteAndFdClose();

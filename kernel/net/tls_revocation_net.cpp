@@ -179,6 +179,8 @@ bool KernelHttpFetch(const char* url, const u8* post_body, u32 post_len, const c
         u32 idx;
         ~ReleaseSock() { SocketRelease(idx); }
     } release_sock{static_cast<u32>(sock)};
+    // Small request/response flights: Nagle would park each tail behind the peer's delayed ACK (RFC 9293 3.7.4).
+    SocketSetTcpNodelay(static_cast<u32>(sock), true);
     if (!SocketConnect(static_cast<u32>(sock), ip, port))
     {
         KLOG_WARN_S("net/tls-rev", "revocation fetch: connect failed", "host", spec->host);

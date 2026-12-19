@@ -114,10 +114,16 @@ using HttpSetCookie = void (*)(const char* header_value, void* ctx);
 // `cookie_header` is ignored while a provider is set. The provider also
 // tells the caller which target the following Set-Cookie headers belong
 // to: `host` / `path` point into HttpRequest's own buffers, hold this
-// hop's target until the next hop starts, and dangle once HttpRequest
-// returns. `path` is the request target (it may carry a `?query`).
-// Called with `cookie_ctx`. A cross-origin redirect disables it together
-// with `on_set_cookie` (no cookies ride a cross-origin hop).
+// hop's target until the next hop starts (HttpRequest rewrites them in
+// place for the next hop, so copy anything you need to compare against),
+// and dangle once HttpRequest returns. `path` is the request target (it
+// may carry a `?query`). Called with `cookie_ctx`.
+// Cross-origin redirect (host, port OR scheme differs): `cookie_header` and
+// `authorization` are always dropped. The provider and `on_set_cookie` are
+// dropped too UNLESS `cross_origin_cookies` is set and a provider is
+// installed; a provider that opts in must derive each hop's SameSite context
+// itself (schemeful: http->https is a site change; a chain that crosses
+// sites stays cross-site, RFC 6265bis section 5.2).
 using HttpCookieProvider = u32 (*)(bool scheme_https, const char* host, const char* path, char* buf, u32 cap,
                                    void* ctx);
 
@@ -184,6 +190,10 @@ struct HttpRequestSpec
     HttpCookieProvider cookie_provider = nullptr;
     HttpCookieHasAny cookie_has_any = nullptr;
     void* cookie_ctx = nullptr;
+    // Keep cookie_provider / on_set_cookie live across a cross-origin
+    // redirect (see HttpCookieProvider). Only for providers that track the
+    // redirect chain's SameSite context. Ignored without a cookie_provider.
+    bool cross_origin_cookies = false;
 };
 
 struct HttpHeader

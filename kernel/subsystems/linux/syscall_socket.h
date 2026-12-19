@@ -3,9 +3,9 @@
 /*
  * Cross-TU surface for the Linux BSD socket family. Handlers live
  * in syscall_socket.cpp and are dispatched from syscall.cpp's main
- * switch. The corresponding Win32 (ws2_32) thunks land in
- * subsystems/win32/winsock_syscall.cpp and reach the same socket
- * pool through its own native SYS_* numbers.
+ * switch. The Win32 ws2_32 DLL reaches the same socket pool through
+ * the native SYS_SOCKET_OP syscall (handler: kernel/syscall/syscall.cpp,
+ * `case SYS_SOCKET_OP:`).
  *
  * Read / write / close on a socket fd dispatch through state==6
  * arms in syscall_io.cpp / syscall_file.cpp respectively.

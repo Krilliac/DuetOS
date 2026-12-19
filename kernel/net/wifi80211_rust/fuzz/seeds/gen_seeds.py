@@ -54,23 +54,6 @@ def beacon_with_ssid(ssid: bytes) -> bytes:
     return bytes(buf)
 
 
-def eapol_key(body_overrides: dict = None) -> bytes:
-    # Mirrors `make_eapol_key` in ../src/lib.rs's test module: EAPOL
-    # header (version 2, type EAPOL-Key, 95-byte body length) + the
-    # 95-byte fixed EAPOL-Key descriptor prefix (nonce/iv/rsc/reserved/
-    # mic left zero-filled).
-    header = bytes([2, 0x03]) + (95).to_bytes(2, "big")
-    body = bytearray(95)
-    body[0] = 2  # Key Descriptor Type: RSN
-    body[1:3] = (0x008A).to_bytes(2, "big")  # Key Info
-    body[3:5] = (16).to_bytes(2, "big")  # Key Length
-    body[5:13] = (1).to_bytes(8, "big")  # Replay Counter
-    body[93:95] = (0).to_bytes(2, "big")  # Key Data Length
-    for off, val in (body_overrides or {}).items():
-        body[off : off + len(val)] = val
-    return header + bytes(body)
-
-
 def country_ie_triplets(prefix: bytes, triplets) -> bytes:
     buf = bytearray(prefix)
     for t in triplets:
@@ -133,24 +116,11 @@ def main() -> None:
     )
     write(root, "fuzz_country_ie", "too_short.bin", b"US")
 
-    # --- fuzz_eapol_key ---
-    write(root, "fuzz_eapol_key", "well_formed.bin", eapol_key())
-    wrong_type = bytearray(eapol_key())
-    wrong_type[1] = 0x01  # EAP packet, not EAPOL-Key
-    write(root, "fuzz_eapol_key", "wrong_type.bin", bytes(wrong_type))
-    write(root, "fuzz_eapol_key", "truncated.bin", bytes(10))
-    write(
-        root,
-        "fuzz_eapol_key",
-        "oversized_keydata.bin",
-        eapol_key({93: (0xFFFF).to_bytes(2, "big")}),
-    )
-
     total = sum(
         len(os.listdir(os.path.join(root, "corpus", t)))
-        for t in ("fuzz_frame_header", "fuzz_beacon_body", "fuzz_ie", "fuzz_country_ie", "fuzz_eapol_key")
+        for t in ("fuzz_frame_header", "fuzz_beacon_body", "fuzz_ie", "fuzz_country_ie")
     )
-    print(f"seeded {os.path.join(root, 'corpus')}: {total} files across 5 targets")
+    print(f"seeded {os.path.join(root, 'corpus')}: {total} files across 4 targets")
 
 
 if __name__ == "__main__":

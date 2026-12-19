@@ -1328,6 +1328,10 @@ struct CookieCtx
     bool same_site;
     bool top_level_nav;
     u64 session_generation;
+    // Redirect-chain state added to browser.cpp's CookieCtx (BuildHopCookies).
+    bool have_hop = false;
+    bool hop_https = false;
+    char hop_host[256] = {};
 };
 #include "w3s_e3_browser_on_set_cookie.inc"
 } // namespace duetos::apps::browser

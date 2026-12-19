@@ -2635,7 +2635,9 @@ exports per-process residency telemetry).
   `WSASetLastError`
 - `socket`, `closesocket`, `bind`, `listen`, `connect`,
   `accept`, `send`, `recv`, `sendto`, `recvfrom`, `shutdown`
-- `setsockopt`, `getsockopt`, `select`, `__WSAFDIsSet`,
+- `setsockopt`, `getsockopt` (REAL for `SO_KEEPALIVE`, `SO_REUSEADDR`, `TCP_NODELAY` via `SYS_SOCKET_OP`
+  `kSockOpSetOpt` / `kSockOpGetOpt`; every other option is still accepted and ignored - STUB),
+  `select`, `__WSAFDIsSet`,
   `ioctlsocket` (`FIONBIO` tracks a real per-socket
   non-blocking bit, emulated DLL-side via the poll mask),
   `getsockname`, `getpeername`

@@ -170,9 +170,14 @@ goes to the first hop only. Cookies are rebuilt for every same-origin hop
 through `HttpRequestSpec::cookie_provider`, so a login 302 that sets the
 session cookie is carried to the landing page. The browser's
 `BuildHopCookies` also re-keys `Set-Cookie` to the hop's path, and sends
-nothing once the auth session has changed during the chain (E-S7). GAP: a
-cross-origin hop sends none of its own cookies and stores none of its
-`Set-Cookie`. `http_pool.{h,cpp}` (keep-alive pool plus RFC 9111 cache) is
+nothing once the auth session has changed during the chain (E-S7). A
+cross-origin hop (host, port or scheme differs) always drops the caller's
+static `cookie_header` and `authorization`; the provider and `on_set_cookie`
+follow it only when the caller sets `cross_origin_cookies` (the browser does):
+the provider re-keys to the new origin, so that origin gets only its own jar
+entries and its `Set-Cookie` lands under it. The browser taints SameSite
+stickily once the chain crosses a site (schemeful: an http to https upgrade
+counts as a site change), so Strict cookies are withheld on later hops. `http_pool.{h,cpp}` (keep-alive pool plus RFC 9111 cache) is
 wired into `kernel/apps/browser.cpp::FetchUrl` via `HttpCachedPooledRequest`
 (W4-3 / US13). It replays only GET on a stale pooled connection, caches only
 `GET` responses without `Set-Cookie` (recorded in `HttpResult::has_set_cookie`
@@ -427,11 +432,19 @@ throughput display.
   datagrams from its peer, on every path (wire IPv4/IPv6, loopback,
   IPv4-mapped). Local datagram sends (AF_UNIX, 127/8, ::1) larger than
   `kSocketDgramPayloadCap` (1500) fail with -EMSGSIZE and queue nothing. Wire
-  sends larger than one frame (1472 bytes IPv4, 1452 IPv6) also get
-  -EMSGSIZE, since there is no fragmentation (GAP). IPv6 wire UDP uses an
+  sends larger than one frame (1472 bytes IPv4, 1452 IPv6) are fragmented on TX (`net/ip_fragment.h`: RFC 791 / RFC 8200
+  Fragment header, 1500-byte link MTU, random fragment ID); only a datagram past the IP length field (65507 IPv4, 65527
+  IPv6) gets -EMSGSIZE. The egress firewall classifies the real ports once on fragment 0 (IPv4: a bounded admission
+  table admits the later fragments of that one datagram; a forged non-first fragment is denied; IPv6: one
+  `FwEvaluateV6` for the whole datagram). GAP: no RX reassembly (inbound fragments are dropped) and no path-MTU
+  discovery. IPv6 wire UDP uses an
   RFC 6724 source address and the NDP neighbour's MAC, or the RA default
   router's MAC for off-link destinations; with neither it returns
-  -EHOSTUNREACH (GAP: a cache miss sends no Neighbor Solicitation).
+  -EHOSTUNREACH once a bounded solicit-and-wait (`Ipv6ResolveNeighbor`, `net/ndp_resolve.h`:
+  3 Neighbor Solicitations, one retransmit timer each) gets no Neighbor
+  Advertisement. A global destination is never assumed on-link (RFC 4943); an
+  off-link one resolves the router. GAP: no pending-packet queue, so the first
+  datagram after a miss waits inline in `connect`/`sendto` rather than parking.
   TCP: a port picked by bind() is the connection's source port. A pure IPv6
   listener (IPV6_V6ONLY or a native address) holds a `tcp::ListenV6` TCB; a
   dual-stack `[::]` listener holds an IPv4 TCB plus `Socket::tcb6`, both

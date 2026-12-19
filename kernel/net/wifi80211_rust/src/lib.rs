@@ -2,8 +2,10 @@
 //!
 //! Production crate. Covers the frame-control + 3-address header
 //! decode, the Information-Element list walker, the Beacon /
-//! Probe Response fixed body prefix decoder, and the EAPOL-Key
-//! (4-way handshake) frame header. The C++ MLME at
+//! Probe Response fixed body prefix decoder, and the 802.11d Country
+//! IE. EAPOL-Key frames are parsed in C++
+//! (`kernel/net/wireless/eapol.cpp`, fuzzed by `tests/fuzz/fuzz_eapol.cpp`).
+//! The C++ MLME at
 //! `kernel/net/wireless/` calls into this crate via the
 //! `duetos_wifi80211_*` FFI symbols.
 
@@ -52,28 +54,6 @@ pub struct DuetosWifiBeaconBody {
     pub _pad: [u8; 3],
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct DuetosWifiEapolKey {
-    pub key_descriptor_type: u8,
-    pub _pad0: u8,
-    pub key_info: u16,
-    pub key_length: u16,
-    pub _pad1: u16,
-    pub replay_counter: u64,
-    pub key_nonce: [u8; 32],
-    pub key_iv: [u8; 16],
-    pub key_rsc: [u8; 8],
-    pub key_reserved: [u8; 8],
-    pub key_mic: [u8; 16],
-    pub key_data_length: u16,
-    pub _pad2: u16,
-    /// Byte offset within the buffer where the KeyData blob starts.
-    pub key_data_offset: u32,
-    pub ok: u8,
-    pub _pad3: [u8; 7],
-}
-
 /// 802.11d Country Information Element §9.4.2.10. Triplets are
 /// stored inline (capped at 16) so the parser is allocation-free.
 /// Operating-triplet form (first_channel >= 201) is parsed but
@@ -117,12 +97,6 @@ impl Default for DuetosWifiCountryIe {
 
 const WIFI_FRAME_MIN: usize = 24;
 const BEACON_FIXED_BODY_BYTES: usize = 12;
-/// EAPOL-Key body lives below a 4-byte EAPOL header (IEEE 802.1X-2010 §11.4).
-const EAPOL_HEADER_BYTES: usize = 4;
-/// Minimum EAPOL-Key body before the variable-length KeyData blob:
-/// 1 (desc_type) + 2 (key_info) + 2 (key_len) + 8 (replay) + 32 (nonce)
-/// + 16 (iv) + 8 (rsc) + 8 (reserved) + 16 (mic) + 2 (key_data_len) = 95.
-const EAPOL_KEY_FIXED_BYTES: usize = 95;
 
 unsafe fn slice_from_raw(ptr: *const u8, len: usize, _scope: &()) -> Option<&[u8]> {
     if ptr.is_null() {
@@ -149,27 +123,8 @@ fn load_u16_le(buf: &[u8], off: usize) -> u16 {
 }
 
 #[inline]
-fn load_u16_be(buf: &[u8], off: usize) -> u16 {
-    u16::from_be_bytes([buf[off], buf[off + 1]])
-}
-
-#[inline]
 fn load_u64_le(buf: &[u8], off: usize) -> u64 {
     u64::from_le_bytes([
-        buf[off],
-        buf[off + 1],
-        buf[off + 2],
-        buf[off + 3],
-        buf[off + 4],
-        buf[off + 5],
-        buf[off + 6],
-        buf[off + 7],
-    ])
-}
-
-#[inline]
-fn load_u64_be(buf: &[u8], off: usize) -> u64 {
-    u64::from_be_bytes([
         buf[off],
         buf[off + 1],
         buf[off + 2],
@@ -286,46 +241,6 @@ fn parse_country_ie(buf: &[u8], out: &mut DuetosWifiCountryIe) -> bool {
     true
 }
 
-fn parse_eapol_key(buf: &[u8], out: &mut DuetosWifiEapolKey) -> bool {
-    // IEEE 802.1X EAPOL packet header:
-    //   [0]   Protocol Version (1 or 2)
-    //   [1]   Packet Type (0x03 = EAPOL-Key)
-    //   [2..4] Packet Body Length (big-endian)
-    //   [4..] Packet Body (the EAPOL-Key descriptor)
-    if buf.len() < EAPOL_HEADER_BYTES + EAPOL_KEY_FIXED_BYTES {
-        return false;
-    }
-    if buf[1] != 0x03 {
-        return false;
-    }
-    let body_len = load_u16_be(buf, 2) as usize;
-    if EAPOL_HEADER_BYTES + body_len > buf.len() {
-        return false;
-    }
-    if body_len < EAPOL_KEY_FIXED_BYTES {
-        return false;
-    }
-    let body = &buf[EAPOL_HEADER_BYTES..EAPOL_HEADER_BYTES + body_len];
-    out.key_descriptor_type = body[0];
-    // Key Info, Key Length, Replay Counter are big-endian in the
-    // 802.11 EAPOL-Key descriptor.
-    out.key_info = load_u16_be(body, 1);
-    out.key_length = load_u16_be(body, 3);
-    out.replay_counter = load_u64_be(body, 5);
-    out.key_nonce.copy_from_slice(&body[13..13 + 32]);
-    out.key_iv.copy_from_slice(&body[45..45 + 16]);
-    out.key_rsc.copy_from_slice(&body[61..61 + 8]);
-    out.key_reserved.copy_from_slice(&body[69..69 + 8]);
-    out.key_mic.copy_from_slice(&body[77..77 + 16]);
-    out.key_data_length = load_u16_be(body, 93);
-    if (out.key_data_length as usize) > body_len - EAPOL_KEY_FIXED_BYTES {
-        return false;
-    }
-    out.key_data_offset = (EAPOL_HEADER_BYTES + EAPOL_KEY_FIXED_BYTES) as u32;
-    out.ok = 1;
-    true
-}
-
 // ---------- FFI ----------
 
 /// # Safety
@@ -419,28 +334,6 @@ pub unsafe extern "C" fn duetos_wifi80211_parse_country_ie(
         return false;
     };
     parse_country_ie(slice, dst)
-}
-
-/// # Safety
-///
-/// Every non-null input pointer must remain readable for its paired length, and
-/// every non-null output pointer must remain writable for its declared C type.
-/// Input and output ranges must not alias for the duration of this call.
-#[no_mangle]
-pub unsafe extern "C" fn duetos_wifi80211_parse_eapol_key(
-    buf: *const u8,
-    len: usize,
-    out: *mut DuetosWifiEapolKey,
-) -> bool {
-    let mut out_scope = ();
-    let Some(dst) = (unsafe { out_init(out, &mut out_scope) }) else {
-        return false;
-    };
-    let buf_scope = ();
-    let Some(slice) = (unsafe { slice_from_raw(buf, len, &buf_scope) }) else {
-        return false;
-    };
-    parse_eapol_key(slice, dst)
 }
 
 #[cfg(test)]
@@ -567,62 +460,6 @@ mod tests {
         let buf = [0u8, 10, 1, 2, 3];
         let mut ie = DuetosWifiIe::default();
         assert!(!parse_ie(&buf, 0, &mut ie));
-    }
-
-    // ---- EAPOL-Key ----
-
-    fn make_eapol_key() -> [u8; 4 + 95] {
-        let mut buf = [0u8; 4 + 95];
-        // EAPOL header.
-        buf[0] = 2; // Version 2 (802.1X-2010)
-        buf[1] = 0x03; // Type = EAPOL-Key
-        buf[2..4].copy_from_slice(&95u16.to_be_bytes()); // body length
-                                                         // Body.
-        let body = &mut buf[4..];
-        body[0] = 2; // Key Descriptor Type: RSN
-        body[1..3].copy_from_slice(&0x008Au16.to_be_bytes()); // Key Info
-        body[3..5].copy_from_slice(&16u16.to_be_bytes()); // Key Length = 16
-        body[5..13].copy_from_slice(&1u64.to_be_bytes()); // Replay counter
-                                                          // Nonce, IV, RSC, reserved, MIC stay zero for the test.
-        body[93..95].copy_from_slice(&0u16.to_be_bytes()); // Key Data Length
-        buf
-    }
-
-    #[test]
-    fn eapol_key_decodes() {
-        let buf = make_eapol_key();
-        let mut out = DuetosWifiEapolKey::default();
-        assert!(parse_eapol_key(&buf, &mut out));
-        assert_eq!(out.key_descriptor_type, 2);
-        assert_eq!(out.key_info, 0x008A);
-        assert_eq!(out.key_length, 16);
-        assert_eq!(out.replay_counter, 1);
-        assert_eq!(out.key_data_length, 0);
-        assert_eq!(out.ok, 1);
-    }
-
-    #[test]
-    fn eapol_key_wrong_type_rejects() {
-        let mut buf = make_eapol_key();
-        buf[1] = 0x01; // EAP packet, not EAPOL-Key.
-        let mut out = DuetosWifiEapolKey::default();
-        assert!(!parse_eapol_key(&buf, &mut out));
-    }
-
-    #[test]
-    fn eapol_key_truncated_rejects() {
-        let buf = [0u8; 10];
-        let mut out = DuetosWifiEapolKey::default();
-        assert!(!parse_eapol_key(&buf, &mut out));
-    }
-
-    #[test]
-    fn eapol_key_oversized_keydata_rejects() {
-        let mut buf = make_eapol_key();
-        // Claim 0xFFFF bytes of KeyData but body length is fixed.
-        buf[4 + 93..4 + 95].copy_from_slice(&0xFFFFu16.to_be_bytes());
-        let mut out = DuetosWifiEapolKey::default();
-        assert!(!parse_eapol_key(&buf, &mut out));
     }
 
     // --- Country IE ---

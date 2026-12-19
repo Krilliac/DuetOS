@@ -183,7 +183,7 @@ the closest existing smoke before adding a new one.
 | `network2_smoke` | socket options (`SO_REUSEADDR` set/get), byte-order helpers, `inet_addr` / `inet_ntoa`, `ioctlsocket` |
 | `dns_smoke` | `gethostname`, `getaddrinfo` / `freeaddrinfo` |
 | `iphlpapi_smoke` | `GetAdaptersInfo`, `GetIpAddrTable`, `GetTcpTable`, `GetNetworkParams` |
-| `sock_opt_smoke` | `setsockopt` (`SO_KEEPALIVE`, `SO_RCVBUF`, `SO_SNDBUF`) reported `ACCEPTED-IGNORED`: ws2_32 accepts and ignores options (GAP: no socket-option op in `SYS_SOCKET_OP`) |
+| `sock_opt_smoke` | `SO_KEEPALIVE` and `TCP_NODELAY` set/get round trips (PASS); `SO_RCVBUF`, `SO_SNDBUF` report `ACCEPTED-IGNORED` (GAP: option not mapped) |
 | `select_smoke` | `select` on a fresh socket, `WSACreateEvent` / `WSACloseEvent` |
 | `asyn_smoke` | waitable timers (`CreateWaitableTimer`, `SetWaitableTimer`, `CancelWaitableTimer`) |
 | `winsock_ext_smoke` | `WSA*Event`, `WSAGetLastError`, `WSAAsyncSelect` over loopback, `WSAAddressToStringA` |

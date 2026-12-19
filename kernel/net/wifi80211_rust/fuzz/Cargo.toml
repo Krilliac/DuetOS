@@ -53,12 +53,5 @@ test = false
 doc = false
 bench = false
 
-[[bin]]
-name = "fuzz_eapol_key"
-path = "fuzz_targets/fuzz_eapol_key.rs"
-test = false
-doc = false
-bench = false
-
 # Detaches this crate from the repo-root workspace (see header comment).
 [workspace]

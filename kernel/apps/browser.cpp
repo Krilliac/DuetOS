@@ -2190,6 +2190,8 @@ FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::ht
         KLOG_ONCE_WARN("apps/browser", "socket pool exhausted on TCP open");
         return FetchStatus::ConnectFailed;
     }
+    // Small request/response flights: Nagle would park each tail behind the peer's delayed ACK (RFC 9293 3.7.4).
+    net::SocketSetTcpNodelay(static_cast<u32>(sock), true);
     if (!net::SocketConnect(static_cast<u32>(sock), ip, port))
     {
         net::SocketRelease(static_cast<u32>(sock));
@@ -2345,23 +2347,30 @@ bool RedirectConnect(bool scheme_https, const char* host, u16 port, net::http::H
 }
 
 // Set-Cookie hook: feed every response header value into the jar,
-// keyed by the request host + path the cookie ctx carries, with the
-// request's transport security and SameSite context (D-S4, D-S8).
-// Every hop that reaches this hook is same-origin with the first
-// (http.cpp clears on_set_cookie on a cross-origin or scheme-changing
-// redirect), so the first hop's security and SameSite context hold for
-// all of them; host/path are re-pointed at each hop's target by
-// BuildHopCookies before that hop's request goes out.
+// keyed by the target of the hop that produced it, with that hop's
+// transport security and the redirect chain's SameSite context (D-S4,
+// D-S8). FetchUrl opts in to cross-origin cookies
+// (spec.cross_origin_cookies), so http.cpp keeps this hook and
+// BuildHopCookies live across a redirect to another origin;
+// BuildHopCookies re-points host / path / https at each hop and
+// downgrades same_site once the chain crosses a site (a scheme change
+// counts: schemeful same-site), before that hop's request goes out.
 struct CookieCtx
 {
     const char* host;
     const char* path;
     i64 now;
     bool https;         // response arrived over TLS
-    bool same_site;     // initiator is same-site with the target
+    bool same_site;     // initiator and every hop so far are same-site with the target
     bool top_level_nav; // top-level GET navigation
     // Auth session generation when the fetch started (E-S7).
     u64 session_generation;
+    // Redirect-chain state owned by BuildHopCookies. hop_host is a COPY:
+    // HttpRequest rewrites the buffer `host` points at before the next
+    // hop's provider call (http.h HttpCookieProvider).
+    bool have_hop = false;
+    bool hop_https = false;
+    char hop_host[net::http::kMaxHostLen] = {};
 };
 
 void OnSetCookie(const char* header_value, void* ctx)
@@ -2380,15 +2389,29 @@ void OnSetCookie(const char* header_value, void* ctx)
 }
 
 // Per-hop Cookie provider (http.h HttpCookieProvider). HttpRequest calls
-// it before the first request and before every followed same-origin
-// redirect hop, so each hop carries the jar's cookies for ITS path,
-// including one the previous hop just set (a login 302 that sets the
-// session cookie the landing page needs). It also re-keys OnSetCookie to
-// the hop: `host` / `path` stay valid until the next hop starts, and the
-// ctx is not read after HttpRequest returns.
+// it before the first request and before every followed redirect hop,
+// same-origin or not (FetchUrl sets spec.cross_origin_cookies), so each hop
+// carries the jar's cookies for ITS host and path, including one the
+// previous hop just set (an SSO bounce that sets the session cookie the
+// landing page needs). A hop into another site makes the chain cross-site
+// from then on (RFC 6265bis section 5.2): the jar then withholds Strict
+// cookies and allows Lax ones only on a top-level navigation. It also
+// re-keys OnSetCookie to the hop: `host` / `path` stay valid until the next
+// hop starts, and the ctx is not read after HttpRequest returns.
 u32 BuildHopCookies(bool scheme_https, const char* host, const char* path, char* buf, u32 cap, void* ctx)
 {
     CookieCtx* cc = static_cast<CookieCtx*>(ctx);
+    if (cc->have_hop && !net::CookieIsSameSite(cc->hop_https, cc->hop_host, scheme_https, host))
+        cc->same_site = false; // sticky: once the chain crosses a site it stays cross-site
+    cc->have_hop = true;
+    cc->hop_https = scheme_https;
+    u32 n = 0;
+    while (host != nullptr && host[n] != '\0' && n + 1 < sizeof(cc->hop_host))
+    {
+        cc->hop_host[n] = host[n];
+        ++n;
+    }
+    cc->hop_host[n] = '\0';
     cc->host = host;
     cc->path = path;
     cc->https = scheme_https;
@@ -2502,6 +2525,10 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
     spec.body_buf = raw_buf;
     spec.body_cap = raw_cap;
     spec.on_set_cookie = OnSetCookie;
+    // BuildHopCookies tracks the redirect chain's SameSite context, so the
+    // jar may follow an SSO / OAuth bounce to another origin (http.h).
+    spec.cross_origin_cookies = true;
+    cookie_ctx.have_hop = false;
     spec.cookie_ctx = &cookie_ctx;
     spec.session_generation = session_generation;
 

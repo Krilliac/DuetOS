@@ -81,8 +81,11 @@ The repository now has one shared Rust foundation **and actual Rust subsystem co
 - `/kernel/drivers/usb/class_rust/` parses USB configuration/interface/endpoint
   descriptor streams for MSC, hub, UVC, and Bluetooth class-driver binding.
 - `/kernel/net/parsers_rust/` (`duetos_net_parsers`) wraps the DHCPv4 option
-  walker and the DNSv1 name skipper. C++ callers in `kernel/net/stack.cpp`
-  delegate `DhcpFindOption` and `DnsSkipName` through this crate.
+  walker, the DNSv1 name skipper, the TCP options parser
+  (`duetos_parsers_tcp_parse_options`, called by
+  `kernel/net/tcp_segment.cpp::ParseOptions`; SACK block extraction in
+  `ParseSackBlocks` is still C++) and the IPv4 header validity check. C++
+  callers in `kernel/net/stack.cpp` and `kernel/net/tcp_segment.cpp`.
 - `/kernel/drivers/usb/msc_scsi_rust/` (`duetos_usb_msc_scsi`) parses USB MSC
   SCSI INQUIRY / READ CAPACITY(10) / GET CONFIGURATION header / READ TOC
   header / READ DISC INFORMATION responses. The C++ MSC driver
@@ -147,8 +150,11 @@ The repository now has one shared Rust foundation **and actual Rust subsystem co
   I/O) stays C++. Continuously fuzzed by `tests/fuzz/fuzz_aml`.
 - `/kernel/net/wifi80211_rust/` (`duetos_wifi80211`) parses 802.11
   frame headers, Beacon / Probe Response body prefixes, the IE
-  (Information Element) list, and EAPOL-Key (4-way handshake)
-  descriptors. `kernel/net/wireless/beacon.cpp::BeaconParse`
+  (Information Element) list, and the 802.11d Country IE. EAPOL-Key
+  is parsed in C++ (`kernel/net/wireless/eapol.cpp`, fuzzed by
+  `tests/fuzz/fuzz_eapol.cpp`) so the standalone EAPOL host/fuzz
+  targets link without the Rust staticlib.
+  `kernel/net/wireless/beacon.cpp::BeaconParse`
   delegates the frame header, body, and IE walks to the crate.
   Fuzzed directly via `cargo fuzz` (not a `tests/fuzz/fuzz_*.cpp`
   harness — see `kernel/net/wifi80211_rust/fuzz/`), one target per
