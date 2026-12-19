@@ -833,8 +833,8 @@ void DrainSendBuffer(Tcb& t, u32 extra_cwnd)
         if (in_flight >= wnd)
             break;
         const u32 send_room = wnd - in_flight;
-        const SendDecisionInput decision{t.sndbuf_count, send_room, seg_cap, t.max_snd_wnd, in_flight, push,
-                                         t.sws_override};
+        const SendDecisionInput decision{t.sndbuf_count, send_room, seg_cap,       t.max_snd_wnd,
+                                         in_flight,      push,      t.sws_override};
         if (!SenderMaySend(decision))
         {
             sws_held = true;
@@ -912,7 +912,8 @@ void DrainSendBuffer(Tcb& t, u32 extra_cwnd)
         if (t.persist_deadline == 0)
         {
             const u32 override_ticks = MsToTicks(kSwsOverrideMs);
-            t.persist_backoff_ticks = (zero_window_stall || t.rto_ticks < override_ticks) ? t.rto_ticks : override_ticks;
+            t.persist_backoff_ticks =
+                (zero_window_stall || t.rto_ticks < override_ticks) ? t.rto_ticks : override_ticks;
             t.persist_deadline = NowTicks() + t.persist_backoff_ticks;
         }
     }

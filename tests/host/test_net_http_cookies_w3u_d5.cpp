@@ -470,8 +470,8 @@ void TestCrossOriginProviderOptIn()
         if (opt_in)
         {
             EXPECT_TRUE(log.hosts == "login.test other.test ");
-            EXPECT_TRUE(Contains(d.conns[0].sent, "Cookie: b=1")); // hop 1: the new origin's own cookie
-            EXPECT_FALSE(Contains(d.conns[0].sent, "a=1"));        // not the previous origin's
+            EXPECT_TRUE(Contains(d.conns[0].sent, "Cookie: b=1"));    // hop 1: the new origin's own cookie
+            EXPECT_FALSE(Contains(d.conns[0].sent, "a=1"));           // not the previous origin's
             EXPECT_TRUE(log.set_targets == "login.test other.test "); // each Set-Cookie filed under its origin
         }
         else

@@ -3279,7 +3279,8 @@ bool SocketConnectV6(u32 idx, const Ipv6Address& peer_ip6, u16 peer_port)
     // Resolve the next hop first (NDP solicit on a cache miss); g_sock_lock is not held here.
     MacAddress peer_mac{};
     const bool have_peer_mac = ResolveIpv6UnicastNextHop(iface_index, peer_ip6, &peer_mac);
-    const tcp::TcbId tcb = tcp::ConnectV6(iface_index, peer_ip6, peer_port, bound_port, have_peer_mac ? &peer_mac : nullptr);
+    const tcp::TcbId tcb =
+        tcp::ConnectV6(iface_index, peer_ip6, peer_port, bound_port, have_peer_mac ? &peer_mac : nullptr);
     if (tcb == tcp::kInvalidTcbId)
         return false;
     // Wait up to 10 s for the handshake to complete (same bound as IPv4).

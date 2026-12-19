@@ -20,7 +20,7 @@ void TestSenderPolicy()
 {
     // MUST-38: tiny window, lots queued, nothing in flight -> hold.
     EXPECT_FALSE(SenderMaySend(In(10000, 7, 0, false)));
-    EXPECT_FALSE(SenderMaySend(In(10000, 7, 0, true))); // NODELAY does not bypass SWS avoidance
+    EXPECT_FALSE(SenderMaySend(In(10000, 7, 0, true)));              // NODELAY does not bypass SWS avoidance
     EXPECT_TRUE(SenderMaySend(In(10000, 7, 0, false, 65535, true))); // override timeout releases it
     for (u32 u = 1; u < 1460; ++u)
         EXPECT_FALSE(SenderMaySend(In(100000, u, 0, true))); // no runt below min(MSS, 65535/2)

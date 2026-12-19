@@ -353,9 +353,12 @@ Sourced from live `// GAP:` markers — re-derive with
   established connection.
 - **`supported_groups` = { x25519 } only** (`tls13.cpp` GAP). A strict
   TLS 1.2 server whose ECDSA certificate sits on P-256/P-384 will not
-  select ECDHE-ECDSA (RFC 8422 §5.1). Advertising secp256r1 would let
-  servers pick an ECDHE group this client cannot compute, because there is
-  no constant-time P-256 ECDH. That is the change to make first.
+  select ECDHE-ECDSA (RFC 8422 §5.1). `kernel/crypto/p256.{h,cpp}` now
+  provides the constant-time P-256 ECDH primitive (RFC 5903 KATs in
+  `test_p256_ecdh`), but it is not yet advertised or wired: GAP until the
+  ClientHello, the TLS 1.2 ServerKeyExchange walker (named_curve 23, 65-byte
+  point) and the ClientKeyExchange builder use it, since advertising the group
+  first would let a server pick one the handshake cannot finish.
 
 ## Troubleshooting
 

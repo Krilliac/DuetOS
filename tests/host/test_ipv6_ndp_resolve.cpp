@@ -151,8 +151,8 @@ int TestUnsolicitedNaIsNotAdmitted()
     w.our_ip = Addr(0x01);
     u8 icmp[64] = {};
     usize icmp_len = 0;
-    ASSERT_TRUE(BuildNeighborAdvertisementIcmp(w.target, w.our_ip, w.target, 0x60u, &kPeerMac, icmp, sizeof(icmp),
-                                               &icmp_len));
+    ASSERT_TRUE(
+        BuildNeighborAdvertisementIcmp(w.target, w.our_ip, w.target, 0x60u, &kPeerMac, icmp, sizeof(icmp), &icmp_len));
     (void)w.cache.IngestNdpPacket(1, w.target, w.our_ip, 255, icmp, icmp_len, w.now);
     NdpEntry e{};
     EXPECT_FALSE(w.cache.Lookup(1, w.target, w.now, &e));

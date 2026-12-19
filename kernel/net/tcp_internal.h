@@ -260,8 +260,8 @@ struct Tcb
 
     // Options + RX flags.
     bool nodelay;
-    bool sws_override;  // SWS override timeout fired: release one held segment (DrainSendBuffer)
-    u32 max_snd_wnd;    // Max(SND.WND) seen; RFC 9293 3.8.6.2.1 Fs test (DrainSendBuffer)
+    bool sws_override; // SWS override timeout fired: release one held segment (DrainSendBuffer)
+    u32 max_snd_wnd;   // Max(SND.WND) seen; RFC 9293 3.8.6.2.1 Fs test (DrainSendBuffer)
     bool peer_fin_seen;
     u32 peer_fin_seq;
     bool tx_closed;

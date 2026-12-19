@@ -22,24 +22,24 @@ struct Pt
     Fe z;
 };
 
-constexpr Fe kP = {{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u,
-                    0xFFFFFFFFu}};
-constexpr Fe kN = {{0xFC632551u, 0xF3B9CAC2u, 0xA7179E84u, 0xBCE6FAADu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0x00000000u,
-                    0xFFFFFFFFu}};
-constexpr Fe kB = {{0x27D2604Bu, 0x3BCE3C3Eu, 0xCC53B0F6u, 0x651D06B0u, 0x769886BCu, 0xB3EBBD55u, 0xAA3A93E7u,
-                    0x5AC635D8u}};
-constexpr Fe kGx = {{0xD898C296u, 0xF4A13945u, 0x2DEB33A0u, 0x77037D81u, 0x63A440F2u, 0xF8BCE6E5u, 0xE12C4247u,
-                     0x6B17D1F2u}};
-constexpr Fe kGy = {{0x37BF51F5u, 0xCBB64068u, 0x6B315ECEu, 0x2BCE3357u, 0x7C0F9E16u, 0x8EE7EB4Au, 0xFE1A7F9Bu,
-                     0x4FE342E2u}};
+constexpr Fe kP = {
+    {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u, 0xFFFFFFFFu}};
+constexpr Fe kN = {
+    {0xFC632551u, 0xF3B9CAC2u, 0xA7179E84u, 0xBCE6FAADu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0x00000000u, 0xFFFFFFFFu}};
+constexpr Fe kB = {
+    {0x27D2604Bu, 0x3BCE3C3Eu, 0xCC53B0F6u, 0x651D06B0u, 0x769886BCu, 0xB3EBBD55u, 0xAA3A93E7u, 0x5AC635D8u}};
+constexpr Fe kGx = {
+    {0xD898C296u, 0xF4A13945u, 0x2DEB33A0u, 0x77037D81u, 0x63A440F2u, 0xF8BCE6E5u, 0xE12C4247u, 0x6B17D1F2u}};
+constexpr Fe kGy = {
+    {0x37BF51F5u, 0xCBB64068u, 0x6B315ECEu, 0x2BCE3357u, 0x7C0F9E16u, 0x8EE7EB4Au, 0xFE1A7F9Bu, 0x4FE342E2u}};
 // R mod p (Montgomery form of 1) and R^2 mod p (plain -> Montgomery conversion factor).
-constexpr Fe kOneMont = {{0x00000001u, 0x00000000u, 0x00000000u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFEu,
-                          0x00000000u}};
-constexpr Fe kR2 = {{0x00000003u, 0x00000000u, 0xFFFFFFFFu, 0xFFFFFFFBu, 0xFFFFFFFEu, 0xFFFFFFFFu, 0xFFFFFFFDu,
-                     0x00000004u}};
+constexpr Fe kOneMont = {
+    {0x00000001u, 0x00000000u, 0x00000000u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFEu, 0x00000000u}};
+constexpr Fe kR2 = {
+    {0x00000003u, 0x00000000u, 0xFFFFFFFFu, 0xFFFFFFFBu, 0xFFFFFFFEu, 0xFFFFFFFFu, 0xFFFFFFFDu, 0x00000004u}};
 // p - 2: the (public) Fermat inversion exponent.
-constexpr Fe kPMinus2 = {{0xFFFFFFFDu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u,
-                          0xFFFFFFFFu}};
+constexpr Fe kPMinus2 = {
+    {0xFFFFFFFDu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u, 0xFFFFFFFFu}};
 constexpr Fe kPlainOne = {{1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u}};
 
 // -p^-1 mod 2^32. p = 2^32 * (...) - 1 in its low limb, so p^-1 = -1 and the Montgomery constant is 1.

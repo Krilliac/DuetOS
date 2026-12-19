@@ -436,7 +436,11 @@ throughput display.
   -EMSGSIZE, since there is no fragmentation (GAP). IPv6 wire UDP uses an
   RFC 6724 source address and the NDP neighbour's MAC, or the RA default
   router's MAC for off-link destinations; with neither it returns
-  -EHOSTUNREACH (GAP: a cache miss sends no Neighbor Solicitation).
+  -EHOSTUNREACH once a bounded solicit-and-wait (`Ipv6ResolveNeighbor`, `net/ndp_resolve.h`:
+  3 Neighbor Solicitations, one retransmit timer each) gets no Neighbor
+  Advertisement. A global destination is never assumed on-link (RFC 4943); an
+  off-link one resolves the router. GAP: no pending-packet queue, so the first
+  datagram after a miss waits inline in `connect`/`sendto` rather than parking.
   TCP: a port picked by bind() is the connection's source port. A pure IPv6
   listener (IPV6_V6ONLY or a native address) holds a `tcp::ListenV6` TCB; a
   dual-stack `[::]` listener holds an IPv4 TCB plus `Socket::tcb6`, both
