@@ -16977,3 +16977,10 @@ Rejected:
 Rejected:
 - Wiring EapolKeyParse to the Rust export. It would force the standalone EAPOL targets to link the Rust staticlib and need a field-by-field differential shim (u64 replay counter vs bytes).
 - Keeping the exports allow-listed. Re-introducing either needs a live caller in the same commit plus a C++-vs-Rust differential test. Never park a name in `KNOWN_UNCALLED`; the contract now also fails on stale allow-list entries and on the removed names resurfacing.
+
+### TCP: Nagle on by default; SWS avoidance unconditional (2026-12-19, L12)
+Nagle is on for every stream socket (RFC 9293 SHLD-7, POSIX/Winsock parity); in-kernel TLS / HTTP / DRSH / wget / NFS senders opt out with `SocketSetTcpNodelay`. Sender SWS avoidance (MUST-38) is unconditional - TCP_NODELAY does not disable it - and its override timeout reuses the persist deadline, capped at 500 ms. Keep-alive uses fixed RFC 1122 defaults (2 h / 75 s / 9 probes, then RST); per-socket tuning stays a GAP.
+
+Rejected:
+- Nagle-off default: loses small-write coalescing for guest apps, and `TCP_NODELAY` would stay a no-op.
+- Implementing only MUST-38: leaves `TCP_NODELAY` meaningless.

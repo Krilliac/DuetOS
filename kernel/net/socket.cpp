@@ -407,6 +407,51 @@ struct SocketOperationPin
     Socket& mutable_socket() const { return *const_cast<Socket*>(socket); }
 };
 
+// Forward socket-level TCP options onto TCB(s). Call WITHOUT g_sock_lock: lock order is socket -> never TCP while
+// held. tcp::SetKeepAlive is idempotent, so a re-sync does not re-arm an already-running keep-alive.
+void ApplyStreamOptionsToTcbs(tcp::TcbId tcb, tcp::TcbId tcb6, bool nodelay, bool keepalive)
+{
+    const tcp::TcbId ids[2] = {tcb, tcb6};
+    for (const tcp::TcbId id : ids)
+    {
+        if (id == tcp::kInvalidTcbId)
+            continue;
+        (void)tcp::SetNoDelay(id, nodelay);
+        (void)tcp::SetKeepAlive(id, keepalive);
+    }
+}
+
+// Push the socket's SO_KEEPALIVE / TCP_NODELAY onto its TCB(s). Re-reads after the TCP calls and repeats while a
+// concurrent setter or connect/accept commit changed the snapshot, so the last writer always wins on the TCB.
+// Stale TcbIds are rejected by the generation check inside tcp::Set*. Caller holds a pin and NOT g_sock_lock.
+void SyncStreamOptions(SocketOperationPin& pin)
+{
+    for (u32 attempt = 0; attempt < 4; ++attempt)
+    {
+        tcp::TcbId tcb = tcp::kInvalidTcbId;
+        tcp::TcbId tcb6 = tcp::kInvalidTcbId;
+        bool nodelay = false;
+        bool keepalive = false;
+        u32 seq = 0;
+        {
+            sync::SpinLockGuard guard(g_sock_lock);
+            const Socket& s = pin.mutable_socket();
+            if (!s.in_use || s.closing || s.type != kSocketTypeStream)
+                return;
+            tcb = s.tcb;
+            tcb6 = s.tcb6;
+            nodelay = s.opt_tcp_nodelay;
+            keepalive = s.opt_keepalive;
+            seq = s.opt_seq;
+        }
+        ApplyStreamOptionsToTcbs(tcb, tcb6, nodelay, keepalive);
+        sync::SpinLockGuard guard(g_sock_lock);
+        const Socket& s = pin.mutable_socket();
+        if (!s.in_use || s.closing || (s.opt_seq == seq && s.tcb == tcb && s.tcb6 == tcb6))
+            return;
+    }
+}
+
 struct SocketSnapshot
 {
     bool bound = false;
@@ -595,6 +640,8 @@ bool TakeSocketTeardownLocked(Socket& s, SocketTeardown& out)
         s.unix_path[i] = 0;
     s.opt_reuseaddr = false;
     s.opt_tcp_nodelay = false;
+    s.opt_keepalive = false;
+    s.opt_seq = 0;
     s.last_error = 0;
     s.opt_sndbuf = 65536;
     s.opt_rcvbuf = 65536;
@@ -681,6 +728,8 @@ void PublishSocketLocked(Socket& s, u16 domain, u16 type, SocketDgram* rx)
         s.unix_path[i] = 0;
     s.opt_reuseaddr = false;
     s.opt_tcp_nodelay = false;
+    s.opt_keepalive = false;
+    s.opt_seq = 0;
     s.last_error = 0;
     s.opt_sndbuf = 65536;
     s.opt_rcvbuf = 65536;
@@ -1509,6 +1558,7 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
         return false;
     }
     s.tcb = tcb;
+    ++s.opt_seq;
     s.peer_ip = peer_ip;
     s.peer_port = peer_port;
     s.iface_index = iface_index;
@@ -1521,6 +1571,7 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
     }
     ++g_stats.connects;
     sync::SpinLockRelease(g_sock_lock, flags);
+    SyncStreamOptions(pin);
     NotifySocketPollWake();
     return true;
 }
@@ -1590,6 +1641,9 @@ i32 SocketAcceptNonblocking(u32 listener_idx, Ipv4Address* out_peer_ip, u16* out
     // garbage IPv4 peer.
     const tcp::TcbId listener_tcbs[2] = {l.tcb, l.tcb6};
     const u16 listener_family = l.family;
+    // Accepted children inherit the listener's options (Linux / Winsock semantics).
+    const bool listener_nodelay = l.opt_tcp_nodelay;
+    const bool listener_keepalive = l.opt_keepalive;
     sync::SpinLockRelease(g_sock_lock, flags);
     Ipv4Address peer_ip{};
     Ipv6Address peer_ip6{};
@@ -1633,6 +1687,9 @@ i32 SocketAcceptNonblocking(u32 listener_idx, Ipv4Address* out_peer_ip, u16* out
     flags = sync::SpinLockAcquire(g_sock_lock);
     Socket& cs = g_pool[new_idx];
     cs.tcb = child;
+    cs.opt_tcp_nodelay = listener_nodelay;
+    cs.opt_keepalive = listener_keepalive;
+    ++cs.opt_seq;
     cs.peer_ip = peer_ip;
     if (child_v6)
         cs.peer_ip6 = peer_ip6;
@@ -1651,6 +1708,11 @@ i32 SocketAcceptNonblocking(u32 listener_idx, Ipv4Address* out_peer_ip, u16* out
         cs.bound = true;
     }
     sync::SpinLockRelease(g_sock_lock, flags);
+    {
+        SocketOperationPin child_pin(static_cast<u32>(new_idx));
+        if (child_pin)
+            SyncStreamOptions(child_pin);
+    }
     if (out_peer_ip != nullptr)
         *out_peer_ip = peer_ip;
     if (out_peer_port != nullptr)
@@ -2879,9 +2941,44 @@ void SocketSetTcpNodelay(u32 idx, bool enable)
 {
     if (idx >= kSocketPoolCap)
         return;
+    SocketOperationPin pin(idx);
+    if (!pin)
+        return;
+    {
+        sync::SpinLockGuard guard(g_sock_lock);
+        Socket& s = pin.mutable_socket();
+        if (!s.in_use || s.closing)
+            return;
+        s.opt_tcp_nodelay = enable;
+        ++s.opt_seq;
+    }
+    SyncStreamOptions(pin);
+}
+
+void SocketSetKeepAlive(u32 idx, bool enable)
+{
+    if (idx >= kSocketPoolCap)
+        return;
+    SocketOperationPin pin(idx);
+    if (!pin)
+        return;
+    {
+        sync::SpinLockGuard guard(g_sock_lock);
+        Socket& s = pin.mutable_socket();
+        if (!s.in_use || s.closing)
+            return;
+        s.opt_keepalive = enable;
+        ++s.opt_seq;
+    }
+    SyncStreamOptions(pin);
+}
+
+bool SocketGetKeepAlive(u32 idx)
+{
+    if (idx >= kSocketPoolCap)
+        return false;
     sync::SpinLockGuard guard(g_sock_lock);
-    if (g_pool[idx].in_use && !g_pool[idx].closing)
-        g_pool[idx].opt_tcp_nodelay = enable;
+    return g_pool[idx].in_use && !g_pool[idx].closing && g_pool[idx].opt_keepalive;
 }
 
 bool SocketGetTcpNodelay(u32 idx)
@@ -3185,6 +3282,7 @@ bool SocketConnectV6(u32 idx, const Ipv6Address& peer_ip6, u16 peer_port)
         return false;
     }
     s.tcb = tcb;
+    ++s.opt_seq;
     s.peer_ip = {};
     s.peer_ip6 = peer_ip6;
     s.peer_port = peer_port;
@@ -3199,6 +3297,7 @@ bool SocketConnectV6(u32 idx, const Ipv6Address& peer_ip6, u16 peer_port)
     }
     ++g_stats.connects;
     sync::SpinLockRelease(g_sock_lock, flags);
+    SyncStreamOptions(pin);
     NotifySocketPollWake();
     return true;
 }

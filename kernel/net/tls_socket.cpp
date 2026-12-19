@@ -1502,6 +1502,8 @@ i32 TlsSocketConnect(TlsSocketState* s, const char* host, u32 ip_be, u16 port)
     peer.octets[1] = static_cast<u8>((ip_be >> 8) & 0xFF);
     peer.octets[2] = static_cast<u8>((ip_be >> 16) & 0xFF);
     peer.octets[3] = static_cast<u8>((ip_be >> 24) & 0xFF);
+    // Small request/response flights: Nagle would park each tail behind the peer's delayed ACK (RFC 9293 3.7.4).
+    SocketSetTcpNodelay(static_cast<u32>(idx), true);
     if (!SocketConnect(static_cast<u32>(idx), peer, port))
     {
         KLOG_WARN("net/tls-sock", "connect: TCP connect failed");

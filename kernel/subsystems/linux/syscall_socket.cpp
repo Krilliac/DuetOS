@@ -60,6 +60,7 @@ constexpr u64 kSoType = 3;
 constexpr u64 kSoError = 4;
 constexpr u64 kSoSndbuf = 7;
 constexpr u64 kSoRcvbuf = 8;
+constexpr u64 kSoKeepAlive = 9;
 constexpr u64 kSoRcvtimeo = 20;
 constexpr u64 kTcpNodelay = 1;
 constexpr u64 kIpv6V6Only = 26;
@@ -1149,10 +1150,20 @@ i64 DoSetsockopt(u64 fd, u64 level, u64 optname, u64 user_optval, u64 optlen)
                 ::duetos::net::SocketSetRecvTimeout(idx, ticks);
             }
         }
+        else if (optname == kSoKeepAlive && optlen >= sizeof(i32))
+        {
+            i32 val = 0;
+            if (!mm::CopyFromUser(&val, reinterpret_cast<const void*>(user_optval), sizeof(val)))
+                rc = kEFAULT;
+            else
+                ::duetos::net::SocketSetKeepAlive(idx, val != 0);
+        }
+        // GAP: SOL_SOCKET options other than SO_REUSEADDR / SO_KEEPALIVE / SO_SNDBUF / SO_RCVBUF / SO_RCVTIMEO
+        // (SO_LINGER, SO_SNDTIMEO, SO_BROADCAST, ...) are accepted and dropped with rc 0 - revisit per option as a
+        // ported binary depends on one.
     }
-    // GAP: SO_KEEPALIVE (and every SOL_SOCKET option not handled above) is accepted and dropped with rc 0;
-    // tcp::SetKeepAlive exists but the socket layer keeps no opt_keepalive to forward to it — revisit with the
-    // socket-option op (ledger row BS48 / SO_KEEPALIVE).
+    // GAP: TCP_KEEPIDLE / TCP_KEEPINTVL / TCP_KEEPCNT are accepted and dropped (fixed RFC 1122 defaults) - revisit
+    // with per-TCB keepalive tuning.
     else if (level == kIpprotoTcp && optname == kTcpNodelay && user_optval != 0 && optlen >= sizeof(i32))
     {
         i32 val = 0;
@@ -1196,6 +1207,8 @@ i64 DoGetsockopt(u64 fd, u64 level, u64 optname, u64 user_optval, u64 user_optle
             val = static_cast<i32>(::duetos::net::SocketGetBufSizes(idx, true));
         else if (optname == kSoRcvbuf)
             val = static_cast<i32>(::duetos::net::SocketGetBufSizes(idx, false));
+        else if (optname == kSoKeepAlive)
+            val = ::duetos::net::SocketGetKeepAlive(idx) ? 1 : 0;
     }
     else if (level == kIpprotoTcp && optname == kTcpNodelay)
     {

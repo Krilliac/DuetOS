@@ -156,7 +156,9 @@ struct Socket
     // Socket option state (SO_REUSEADDR, TCP_NODELAY, SO_ERROR, SO_SNDBUF, SO_RCVBUF).
     bool opt_reuseaddr;
     bool opt_tcp_nodelay;
-    u8 _pad_opt[2];
+    bool opt_keepalive; // SO_KEEPALIVE; forwarded to tcp::SetKeepAlive on every committed TCB
+    u8 _pad_opt[1];
+    u32 opt_seq; // bumped under g_sock_lock on every option store and every tcb/tcb6 commit
     i32 last_error;
     u32 opt_sndbuf;
     u32 opt_rcvbuf;
@@ -371,6 +373,10 @@ void SocketSetReuseAddr(u32 idx, bool enable);
 bool SocketGetReuseAddr(u32 idx);
 void SocketSetTcpNodelay(u32 idx, bool enable);
 bool SocketGetTcpNodelay(u32 idx);
+/// SO_KEEPALIVE. Stored on the socket and forwarded to its TCB(s) now and on every later connect / accept commit.
+/// Accepted children inherit the listener's value (Linux / Winsock semantics).
+void SocketSetKeepAlive(u32 idx, bool enable);
+bool SocketGetKeepAlive(u32 idx);
 i32 SocketConsumeError(u32 idx);
 void SocketSetBufSizes(u32 idx, bool is_send, u32 bytes);
 u32 SocketGetBufSizes(u32 idx, bool is_send);

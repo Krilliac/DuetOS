@@ -531,6 +531,8 @@ void DoHttpsFetch(const ParsedUrl& url, const char* dest)
         ConsoleWriteln("WGET: SocketAlloc failed");
         return;
     }
+    // Small request/response flights: Nagle would park each tail behind the peer's delayed ACK (RFC 9293 3.7.4).
+    duetos::net::SocketSetTcpNodelay(static_cast<u32>(sock), true);
     if (!duetos::net::SocketConnect(static_cast<u32>(sock), ip, url.port))
     {
         duetos::net::SocketRelease(static_cast<u32>(sock));
@@ -844,6 +846,8 @@ void CmdWget(u32 argc, char** argv)
         ConsoleWriteln("WGET: SocketAlloc failed (pool exhausted)");
         return;
     }
+    // Small request/response flights: Nagle would park each tail behind the peer's delayed ACK (RFC 9293 3.7.4).
+    duetos::net::SocketSetTcpNodelay(static_cast<u32>(sock), true);
     if (!duetos::net::SocketConnect(static_cast<u32>(sock), ip, url.port))
     {
         duetos::net::SocketRelease(static_cast<u32>(sock));

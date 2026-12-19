@@ -2190,6 +2190,8 @@ FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::ht
         KLOG_ONCE_WARN("apps/browser", "socket pool exhausted on TCP open");
         return FetchStatus::ConnectFailed;
     }
+    // Small request/response flights: Nagle would park each tail behind the peer's delayed ACK (RFC 9293 3.7.4).
+    net::SocketSetTcpNodelay(static_cast<u32>(sock), true);
     if (!net::SocketConnect(static_cast<u32>(sock), ip, port))
     {
         net::SocketRelease(static_cast<u32>(sock));

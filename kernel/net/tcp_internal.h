@@ -246,6 +246,7 @@ struct Tcb
     u64 timewait_deadline;
     u64 delack_deadline;
     u64 keepalive_deadline;
+    u8 keepalive_unanswered; // probes sent since the peer last sent an acceptable segment
     // Zero-window persist timer (RFC 9293 §3.8.6.1 / RFC 1122
     // §4.2.2.17). Armed by DrainSendBuffer when the peer advertises a
     // zero send window while we still have data queued; fired by the
@@ -259,6 +260,8 @@ struct Tcb
 
     // Options + RX flags.
     bool nodelay;
+    bool sws_override;  // SWS override timeout fired: release one held segment (DrainSendBuffer)
+    u32 max_snd_wnd;    // Max(SND.WND) seen; RFC 9293 3.8.6.2.1 Fs test (DrainSendBuffer)
     bool peer_fin_seen;
     u32 peer_fin_seq;
     bool tx_closed;
