@@ -3940,8 +3940,8 @@ void TestHrrSecp256r1()
         EXPECT_EQ(srv.hrr_count, 1u);
         EXPECT_TRUE(srv.ch2.has_p256_share); // the client really sent CH2, so the ServerHello was answered
         EXPECT_FALSE(srv.failed);
-        EXPECT_TRUE(sock->t13.err != nullptr &&
-                    std::strcmp(sock->t13.err, "server did not select the offered key share group") == 0);
+        EXPECT_TRUE(sock->conn.err != nullptr &&
+                    std::strcmp(sock->conn.err, "server did not select the offered key share group") == 0);
     }
 
     // 4. No HRR: the client offered only x25519, the server answers with a secp256r1 share and a full flight.
@@ -3958,8 +3958,8 @@ void TestHrrSecp256r1()
         EXPECT_FALSE(sock->t13.active);
         EXPECT_FALSE(srv.ch1.has_p256_share);
         EXPECT_FALSE(srv.failed);
-        EXPECT_TRUE(sock->t13.err != nullptr &&
-                    std::strcmp(sock->t13.err, "server did not select the offered key share group") == 0);
+        EXPECT_TRUE(sock->conn.err != nullptr &&
+                    std::strcmp(sock->conn.err, "server did not select the offered key share group") == 0);
     }
 }
 
