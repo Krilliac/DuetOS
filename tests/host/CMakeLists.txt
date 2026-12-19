@@ -7434,3 +7434,62 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/mm/dma.cpp"
 )
 target_link_libraries(test_mm_zone_w4 PRIVATE Threads::Threads)
+
+# L12: Nagle / sender SWS avoidance / bounded keep-alive on real TCBs (controllable tick clock), plus the pure
+# sender-policy decisions (tcp_send_policy.h).
+if(NOT MSVC)
+add_host_test(tcp_nagle_keepalive)
+target_compile_definitions(test_tcp_nagle_keepalive PRIVATE DUETOS_HOST_TEST=1)
+target_compile_options(
+    test_tcp_nagle_keepalive
+    PRIVATE
+        -Wno-conversion
+        -Wno-sign-conversion
+        -Wno-unused-variable
+        -Wno-unused-parameter
+)
+target_include_directories(
+    test_tcp_nagle_keepalive
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+)
+# Controllable TickCount() so TCP timer deadlines can expire; prepended after
+# host_shim so it shadows host_shim/time/tick.h for this target only.
+target_include_directories(
+    test_tcp_nagle_keepalive
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/w2i_tick_shim"
+)
+target_include_directories(
+    test_tcp_nagle_keepalive
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include"
+)
+target_sources(
+    test_tcp_nagle_keepalive
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
+        "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp"
+        "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp"
+)
+add_dependencies(test_tcp_nagle_keepalive duetos_net_parsers_host_rust)
+target_link_libraries(
+    test_tcp_nagle_keepalive
+    PRIVATE
+        Threads::Threads
+        "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+)
+set_property(
+    TARGET test_tcp_nagle_keepalive
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+)
+endif()
+add_host_test(tcp_send_policy)

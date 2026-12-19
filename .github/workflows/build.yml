@@ -212,6 +212,7 @@ jobs:
           python3 tools/test/test-native-syscall-dispatch-bijection.py
           python3 tools/test/test-rust-ffi-signatures.py
           python3 tools/test/test-rust-ingress-hardening-contract.py
+          python3 tools/test/test-tcp-option-plumbing-contract.py
           python3 tools/test/test-gen-service-manifest.py
           python3 tools/test/test-service-elf-load-image-contract.py
           python3 tools/test/test-service-bootstrap-stage-contract.py
