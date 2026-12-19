@@ -1319,6 +1319,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/p256.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
         "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp"
 )
@@ -1404,6 +1405,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/p256.cpp"
 )
 add_dependencies(test_tls13 duetos_tls13_host_rust)
 target_link_libraries(
@@ -1452,6 +1454,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/p256.cpp"
 )
 add_dependencies(test_tls12_ecdhe duetos_tls13_host_rust)
 target_link_libraries(
@@ -1494,6 +1497,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/p256.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/util/datetime.cpp"
 )
 add_dependencies(test_crypto_tls_wave12 duetos_tls13_host_rust)
@@ -1700,6 +1704,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/p256.cpp"
 )
 add_dependencies(test_tls_revocation duetos_tls13_host_rust)
 target_link_libraries(test_tls_revocation PRIVATE "${DUETOS_TLS13_HOST_STATICLIB}")

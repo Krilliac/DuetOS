@@ -128,6 +128,19 @@ def main():
     open(os.path.join(out, "server_hello_done.bin"), "wb").write(
         bytes([0x04]))  # selector only, no body
 
+    # sel=10 -> TlsParseServerKeyExchange: secp256r1 (named_curve 0x0017) with a
+    # 65-byte uncompressed point, then a sig_scheme + 4-byte signature.
+    point = bytes([0x04]) + bytes((0x40 + i) & 0xFF for i in range(64))
+    ske = (bytes([0x03, 0x00, 0x17, 65]) + point +
+           bytes([0x04, 0x03, 0x00, 0x04, 0xDE, 0xAD, 0xBE, 0xEF]))
+    open(os.path.join(out, "server_key_exchange_p256.bin"), "wb").write(
+        bytes([0x0A]) + ske)
+    # Same shape with the x25519 length, so both branches of the walker are seeded.
+    ske25519 = (bytes([0x03, 0x00, 0x1D, 32]) + bytes(range(0x20, 0x40)) +
+                bytes([0x04, 0x03, 0x00, 0x04, 0xDE, 0xAD, 0xBE, 0xEF]))
+    open(os.path.join(out, "server_key_exchange_x25519.bin"), "wb").write(
+        bytes([0x0A]) + ske25519)
+
     # sel=7 -> chain (record-then-handshake) on the same buffer.
     chain = record(22, handshake(1, client_hello_body()))
     open(os.path.join(out, "chain_record_handshake.bin"), "wb").write(

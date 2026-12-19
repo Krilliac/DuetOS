@@ -25,6 +25,7 @@
 #include "crypto/aes_gcm.h"
 #include "crypto/bigint.h"
 #include "crypto/hmac.h"
+#include "crypto/p256.h"
 #include "crypto/rsa.h"
 #include "crypto/sha256.h"
 #include "crypto/sha384.h"
@@ -38,6 +39,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -662,13 +664,13 @@ void TestSkeParserAndClientHello()
     u8 cr[kClientRandomBytes] = {};
     u8 buf[400];
     const u32 n0 = TlsBuildClientHelloBody(cr, buf, sizeof(buf));
-    EXPECT_EQ(n0, 77u);
+    EXPECT_EQ(n0, 79u);
     EXPECT_EQ(R16(buf + 35), 6u);
     EXPECT_EQ(R16(buf + 37), kCipherTlsEcdheEcdsaAes128GcmSha256);
     EXPECT_EQ(R16(buf + 39), kCipherTlsEcdheRsaAes128GcmSha256);
     EXPECT_EQ(R16(buf + 41), kCipherTlsRsaAes128GcmSha256);
     const u32 n1 = TlsBuildClientHelloBodyWithSni(cr, "ecdhe.duetos.test", buf, sizeof(buf));
-    EXPECT_EQ(n1, 77u + 9u + 17u);
+    EXPECT_EQ(n1, 79u + 9u + 17u);
     EXPECT_EQ(TlsBuildClientHelloBodyWithSni(cr, "ecdhe.duetos.test", buf, n1 - 1), 0u);
 }
 
@@ -699,6 +701,11 @@ struct Srv12Opts
     bool sentinel_tls11 = false;
     bool fragment_sh = false;
     bool split_records = false;
+    // secp256r1 ECDHE: the server answers with named_curve 0x0017 and a 65-byte uncompressed point.
+    bool use_p256 = false;
+    bool p256_compressed_point = false; // 33-byte 0x02 point under named_curve 0x0017 (must be rejected)
+    bool p256_sign_36_only = false;     // sign only the first 36 bytes of the 69-byte params (must be rejected)
+    bool p256_off_curve = false;        // valid-length 0x04 point that is not on the curve (must be rejected)
 };
 
 struct EcdheTestServer
@@ -709,6 +716,9 @@ struct EcdheTestServer
     u8 server_random[32] = {};
     u8 server_priv[32] = {};
     u8 server_pub[32] = {};
+    u8 server_p256_priv[32] = {};
+    u8 server_p256_pub[65] = {};
+    bool saw_p256_cke = false;
     u8 master_secret[48] = {};
     u8 client_key[16] = {};
     u8 server_key[16] = {};
@@ -735,6 +745,9 @@ struct EcdheTestServer
             std::memcpy(server_random + 24, sent, 8);
         }
         crypto::X25519Base(server_pub, server_priv);
+        for (u32 i = 0; i < 32; ++i)
+            server_p256_priv[i] = static_cast<u8>(0x11 + 3 * i);
+        crypto::P256PublicKey(server_p256_priv, server_p256_pub);
     }
 
     Bytes SignSkeParams(const Bytes& params) const
@@ -854,14 +867,37 @@ struct EcdheTestServer
         {
             Bytes params;
             P8(params, 3); // named_curve
-            P16(params, 0x001D);
-            P8(params, 32);
-            if (o.zero_server_x25519)
-                params.insert(params.end(), 32, 0x00);
+            if (o.use_p256)
+            {
+                P16(params, 0x0017);
+                if (o.p256_compressed_point)
+                {
+                    P8(params, 33);
+                    P8(params, 0x02);
+                    params.insert(params.end(), 32, 0x55);
+                }
+                else
+                {
+                    u8 pt[65];
+                    std::memcpy(pt, server_p256_pub, 65);
+                    if (o.p256_off_curve)
+                        pt[64] ^= 0x01;
+                    P8(params, 65);
+                    Append(params, pt, 65);
+                }
+            }
             else
-                Append(params, server_pub, 32);
+            {
+                P16(params, 0x001D);
+                P8(params, 32);
+                if (o.zero_server_x25519)
+                    params.insert(params.end(), 32, 0x00);
+                else
+                    Append(params, server_pub, 32);
+            }
 
-            Bytes sig = SignSkeParams(params);
+            Bytes sig = o.p256_sign_36_only ? SignSkeParams(Bytes(params.begin(), params.begin() + 36))
+                                            : SignSkeParams(params);
             if (o.tamper_ske_sig && !sig.empty())
                 sig[sig.size() / 2] ^= 0x01;
 
@@ -927,10 +963,22 @@ struct EcdheTestServer
         HandshakeView cke_hv{};
         if (!TlsPeekHandshake(cke_rv.payload, cke_rv.length, &cke_hv) || cke_hv.type != kHandshakeClientKeyExchange)
             return false;
-        if (cke_hv.length != 33 || cke_hv.body[0] != 32)
-            return false;
         u8 shared_pms[32];
-        crypto::X25519(shared_pms, server_priv, cke_hv.body + 1);
+        if (o.use_p256)
+        {
+            // RFC 8422 §5.7: ClientKeyExchange = 1-byte length (65) || uncompressed point.
+            if (cke_hv.length != 66 || cke_hv.body[0] != 65 || cke_hv.body[1] != 0x04)
+                return false;
+            saw_p256_cke = true;
+            if (!crypto::P256Ecdh(server_p256_priv, cke_hv.body + 1, shared_pms))
+                return false;
+        }
+        else
+        {
+            if (cke_hv.length != 33 || cke_hv.body[0] != 32)
+                return false;
+            crypto::X25519(shared_pms, server_priv, cke_hv.body + 1);
+        }
         TranscriptUpdate(&tr, cke_rv.payload, cke_rv.length);
         TlsMasterSecretEx(shared_pms, 32, client_random, server_random, master_secret);
         u8 kb[kKeyBlockBytes];
@@ -996,21 +1044,23 @@ struct VerifierGuard
     ~VerifierGuard() { TlsSocketSetVerifier(nullptr, nullptr); }
 };
 
-bool DriveHandshake(EcdheTestServer& srv, TlsSocketState& sock, const char* host = "ecdhe.duetos.test")
+bool DriveHandshake(EcdheTestServer& srv, TlsSocketState& sock, const char* host = "ecdhe.duetos.test",
+                    bool seed_p256 = true)
 {
     TlsTransport tr{&EcdheTestServer::TrRead, &EcdheTestServer::TrWrite, &srv};
-    u8 cr[32], pms[48], xpriv[32], sid[32];
+    u8 cr[32], pms[48], xpriv[32], sid[32], p256priv[32];
     for (u32 i = 0; i < 32; ++i)
     {
         cr[i] = static_cast<u8>(0x10 + i);
         xpriv[i] = static_cast<u8>(0x20 + i);
         sid[i] = static_cast<u8>(0x30 + i);
+        p256priv[i] = static_cast<u8>(0x71 + i);
     }
     pms[0] = 0x03;
     pms[1] = 0x03;
     for (u32 i = 2; i < 48; ++i)
         pms[i] = static_cast<u8>(0x40 + i);
-    return TlsSocketHandshakeWithKeys(&sock, tr, host, cr, pms, xpriv, sid);
+    return TlsSocketHandshakeWithKeysP256(&sock, tr, host, cr, pms, xpriv, sid, seed_p256 ? p256priv : nullptr);
 }
 
 void VerifyBidirectionalAppData(EcdheTestServer& srv, TlsSocketState& sock)
@@ -1019,6 +1069,10 @@ void VerifyBidirectionalAppData(EcdheTestServer& srv, TlsSocketState& sock)
     u8 zeros[32] = {};
     EXPECT_EQ(std::memcmp(sock.conn.client_x25519_priv, zeros, 32), 0);
     EXPECT_FALSE(sock.conn.client_x25519_priv_set);
+    // The unused / spent P-256 ephemeral must not survive the handshake either (x25519 server: wiped at SKE;
+    // secp256r1 server: wiped after the premaster).
+    EXPECT_EQ(std::memcmp(sock.conn.client_p256_priv, zeros, 32), 0);
+    EXPECT_FALSE(sock.conn.client_p256_priv_set);
 
     // Client -> Server encrypted app record.
     const u8 c2s[] = "GET /ecdhe-pfs HTTP/1.1\r\n\r\n";
@@ -1121,6 +1175,8 @@ void ExpectRejectedBeforeCke(const Srv12Opts& o)
     EXPECT_EQ(srv.writes, 1); // ClientHello ONLY; never transmitted CKE
     u8 zeros[32] = {};
     EXPECT_EQ(std::memcmp(sock->conn.client_x25519_priv, zeros, 32), 0);
+    EXPECT_EQ(std::memcmp(sock->conn.client_p256_priv, zeros, 32), 0);
+    EXPECT_FALSE(sock->conn.client_p256_priv_set);
 }
 
 void TestEcdheSecurityRejections()
@@ -1301,6 +1357,184 @@ void TestEcdheSecurityRejections()
     }
 }
 
+// Locate extension `type` in a ClientHello body (starting at legacy_version).
+bool FindHelloExt(const u8* body, u32 len, u16 type, const u8** data, u32* dlen)
+{
+    u32 o = 2 + 32;
+    if (o + 1 > len)
+        return false;
+    o += 1u + body[o];
+    if (o + 2 > len)
+        return false;
+    o += 2u + R16(body + o);
+    if (o + 1 > len)
+        return false;
+    o += 1u + body[o];
+    if (o + 2 > len)
+        return false;
+    const u32 ext_total = R16(body + o);
+    o += 2;
+    if (o + ext_total > len)
+        return false;
+    const u32 end = o + ext_total;
+    while (o + 4 <= end)
+    {
+        const u16 t = R16(body + o);
+        const u32 l = R16(body + o + 2);
+        o += 4;
+        if (o + l > end)
+            return false;
+        if (t == type)
+        {
+            *data = body + o;
+            *dlen = l;
+            return true;
+        }
+        o += l;
+    }
+    return false;
+}
+
+void ExpectGroupsExt(const u8* hello_body, u32 len, const char* what)
+{
+    const u8* d = nullptr;
+    u32 dl = 0;
+    const bool found = FindHelloExt(hello_body, len, 0x000A, &d, &dl);
+    EXPECT_TRUE(found);
+    if (!found)
+    {
+        std::fprintf(stderr, "no supported_groups in %s\n", what);
+        return;
+    }
+    // supported_groups = { x25519 (0x001D), secp256r1 (0x0017) } in every builder.
+    const u8 want[] = {0x00, 0x04, 0x00, 0x1D, 0x00, 0x17};
+    EXPECT_EQ(dl, sizeof(want));
+    if (dl == sizeof(want))
+        EXPECT_EQ(std::memcmp(d, want, sizeof(want)), 0);
+}
+
+void TestClientHelloAdvertisesSecp256r1()
+{
+    u8 cr[kClientRandomBytes] = {};
+    u8 buf[512];
+    u32 n = TlsBuildClientHelloBodyWithSni(cr, "ecdhe.duetos.test", buf, sizeof(buf));
+    EXPECT_TRUE(n > 0u);
+    ExpectGroupsExt(buf, n, "TlsBuildClientHelloBodyWithSni");
+    n = TlsBuildClientHelloBody(cr, buf, sizeof(buf));
+    EXPECT_TRUE(n > 0u);
+    ExpectGroupsExt(buf, n, "TlsBuildClientHelloBody");
+
+    u8 pub[32];
+    for (u32 i = 0; i < 32; ++i)
+        pub[i] = static_cast<u8>(0x80 + i);
+    u8 sid[32] = {};
+    u8 msg[2048];
+    n = Tls13BuildClientHelloOpts(cr, sid, 32, pub, "ecdhe.duetos.test", nullptr, 0, nullptr, 0, nullptr, false, msg,
+                                  sizeof(msg));
+    EXPECT_TRUE(n > 4u);
+    ExpectGroupsExt(msg + 4, n - 4, "Tls13BuildClientHelloOpts");
+    // The key_share stays a single x25519 entry (no secp256r1 share in the first flight).
+    const u8* ks = nullptr;
+    u32 ksl = 0;
+    EXPECT_TRUE(FindHelloExt(msg + 4, n - 4, 0x0033, &ks, &ksl));
+    EXPECT_EQ(ksl, 2u + 2u + 2u + 32u);
+    EXPECT_EQ(R16(ks + 2), 0x001Du);
+
+    n = Tls13BuildClientHello0Rtt(cr, sid, 32, pub, "ecdhe.duetos.test", false, false, nullptr, false, 0, msg,
+                                  sizeof(msg));
+    EXPECT_TRUE(n > 4u);
+    ExpectGroupsExt(msg + 4, n - 4, "Tls13BuildClientHello0Rtt");
+}
+
+void TestSecp256r1SkeParser()
+{
+    Bytes pt(65);
+    pt[0] = 0x04;
+    for (u32 i = 1; i < 65; ++i)
+        pt[i] = static_cast<u8>(i);
+    const Bytes sig = {0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02};
+    Bytes good = BuildSkeRaw(3, 0x0017, pt, kSigSchemeEcdsaSecp256r1Sha256, sig);
+    ServerKeyExchangeView ske{};
+    EXPECT_TRUE(TlsParseServerKeyExchange(good.data(), Len(good), &ske));
+    EXPECT_EQ(ske.named_curve, 0x0017u);
+    EXPECT_EQ(ske.params_len, 69u);
+    EXPECT_EQ(ske.point_len, 65u);
+    EXPECT_EQ(std::memcmp(ske.server_pubkey, pt.data(), 65), 0);
+    EXPECT_EQ(ske.signature, good.data() + 73);
+    for (u32 n = 0; n < Len(good); ++n)
+        EXPECT_FALSE(TlsParseServerKeyExchange(good.data(), n, &ske));
+    // Compressed prefix, 33-byte compressed form and a 32-byte (x25519-length) body under 0x0017 are rejected.
+    Bytes compressed = pt;
+    compressed[0] = 0x02;
+    EXPECT_FALSE(TlsParseServerKeyExchange(BuildSkeRaw(3, 0x0017, compressed, 0x0403, sig).data(),
+                                           Len(BuildSkeRaw(3, 0x0017, compressed, 0x0403, sig)), &ske));
+    Bytes c33(33, 0x11);
+    c33[0] = 0x02;
+    const Bytes c33_ske = BuildSkeRaw(3, 0x0017, c33, 0x0403, sig);
+    EXPECT_FALSE(TlsParseServerKeyExchange(c33_ske.data(), Len(c33_ske), &ske));
+    // A 65-byte point under x25519 is rejected.
+    const Bytes wrong_group = BuildSkeRaw(3, 0x001D, pt, 0x0403, sig);
+    EXPECT_FALSE(TlsParseServerKeyExchange(wrong_group.data(), Len(wrong_group), &ske));
+}
+
+void TestSecp256r1Ecdhe()
+{
+    VerifierGuard vg;
+
+    // 0xC02B (ECDSA) and 0xC02F (RSA) both complete over secp256r1 and round-trip app data.
+    for (int rsa = 0; rsa < 2; ++rsa)
+    {
+        Srv12Opts o;
+        o.use_p256 = true;
+        if (rsa != 0)
+        {
+            o.cipher = kCipherTlsEcdheRsaAes128GcmSha256;
+            o.cert_kind = ServerKeyKind::Rsa1024;
+            o.sig_scheme = kSigSchemeRsaPssRsaeSha256;
+        }
+        EcdheTestServer srv(o);
+        auto sock = std::make_unique<TlsSocketState>();
+        EXPECT_TRUE(DriveHandshake(srv, *sock));
+        EXPECT_TRUE(srv.saw_p256_cke);
+        EXPECT_EQ(sock->version, kVersionTls12);
+        EXPECT_EQ(sock->conn.server_group, kNamedGroupSecp256r1);
+        VerifyBidirectionalAppData(srv, *sock);
+    }
+
+    // The server selects secp256r1 but the caller seeded no P-256 scalar: fail closed before any CKE.
+    {
+        Srv12Opts o;
+        o.use_p256 = true;
+        EcdheTestServer srv(o);
+        auto sock = std::make_unique<TlsSocketState>();
+        EXPECT_FALSE(DriveHandshake(srv, *sock, "ecdhe.duetos.test", false));
+        EXPECT_EQ(sock->conn.state, State::Failed);
+        EXPECT_EQ(srv.writes, 1);
+        EXPECT_FALSE(srv.saw_p256_cke);
+    }
+
+    // Hostile SKE shapes, each validly signed except where noted: compressed point, off-curve point, and a signature
+    // over only the first 36 bytes of the 69-byte params.
+    {
+        Srv12Opts o;
+        o.use_p256 = true;
+        o.p256_compressed_point = true;
+        ExpectRejectedBeforeCke(o);
+    }
+    {
+        Srv12Opts o;
+        o.use_p256 = true;
+        o.p256_off_curve = true;
+        ExpectRejectedBeforeCke(o);
+    }
+    {
+        Srv12Opts o;
+        o.use_p256 = true;
+        o.p256_sign_36_only = true;
+        ExpectRejectedBeforeCke(o);
+    }
+}
+
 void TestBuiltInSelfTests()
 {
     const u32 before = g_selftest_probe_fails.load();
@@ -1318,6 +1552,9 @@ int main()
     TestSkeParserAndClientHello();
     TestEcdheHappyPaths();
     TestEcdheSecurityRejections();
+    TestClientHelloAdvertisesSecp256r1();
+    TestSecp256r1SkeParser();
+    TestSecp256r1Ecdhe();
     TestBuiltInSelfTests();
     return duetos_host_test::finish_main("tls12_ecdhe");
 }

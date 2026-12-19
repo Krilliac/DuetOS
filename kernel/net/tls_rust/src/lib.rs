@@ -72,17 +72,34 @@ pub struct DuetosTlsHandshakeView {
 /// Parsed TLS 1.2 ServerKeyExchange body (RFC 4492 / RFC 8422, X25519).
 /// `signature` points into the caller's `body` buffer and is valid only while
 /// that buffer is live. `params_len` is the byte length of `ServerECDHParams`
-/// at `body[0..params_len]` (always 36 for X25519: 1 curve_type + 2 named_curve
-/// + 1 point_len + 32 pubkey) over which the signature is computed.
+/// at `body[0..params_len]` (36 for X25519: 1 curve_type + 2 named_curve
+/// + 1 point_len + 32 pubkey; 69 for secp256r1 with a 65-byte point) over which
+/// the signature is computed.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct DuetosTlsServerKeyExchangeView {
     pub named_curve: u16,
     pub sig_scheme: u16,
     pub params_len: u32,
     pub sig_len: u16,
-    pub server_pubkey: [u8; 32],
+    /// Valid bytes of `server_pubkey`: 32 (x25519) or 65 (secp256r1, uncompressed).
+    pub point_len: u8,
+    pub server_pubkey: [u8; 65],
     pub signature: *const u8,
+}
+
+impl Default for DuetosTlsServerKeyExchangeView {
+    fn default() -> Self {
+        Self {
+            named_curve: 0,
+            sig_scheme: 0,
+            params_len: 0,
+            sig_len: 0,
+            point_len: 0,
+            server_pubkey: [0u8; 65],
+            signature: ptr::null(),
+        }
+    }
 }
 
 // SAFETY: Convert a (ptr, len) pair from the C ABI into a Rust
@@ -346,20 +363,26 @@ fn parse_server_key_exchange_core(s: &[u8]) -> Option<DuetosTlsServerKeyExchange
     let mut c = Cursor::new(s);
     // ServerECDHParams (RFC 4492 §5.4 / RFC 8422 §5.4):
     //   ECCurveType curve_type (3 = named_curve)
-    //   NamedCurve  namedcurve (0x001D = x25519)
-    //   opaque      public<1..2^8-1> (32 bytes for x25519)
+    //   NamedCurve  namedcurve (0x001D = x25519, 0x0017 = secp256r1)
+    //   opaque      public<1..2^8-1> (32 bytes for x25519; 65-byte uncompressed point for secp256r1)
     if c.u8()? != CURVE_TYPE_NAMED_CURVE {
         return None;
     }
     let named_curve = c.u16()?;
-    if named_curve != GROUP_X25519 {
-        return None;
-    }
+    let expected_point_len = match named_curve {
+        GROUP_X25519 => X25519_KEY_BYTES,
+        GROUP_SECP256R1 => P256_POINT_BYTES,
+        _ => return None,
+    };
     let point_len = usize::from(c.u8()?);
-    if point_len != X25519_KEY_BYTES {
+    if point_len != expected_point_len {
         return None;
     }
     let pubkey = c.take(point_len)?;
+    // RFC 8422 §5.4.1: only the uncompressed form (0x04) is offered in ec_point_formats.
+    if named_curve == GROUP_SECP256R1 && pubkey[0] != 0x04 {
+        return None;
+    }
     let params_len = u32::try_from(c.off).ok()?;
 
     // digitally-signed (RFC 5246 §4.7):
@@ -380,16 +403,18 @@ fn parse_server_key_exchange_core(s: &[u8]) -> Option<DuetosTlsServerKeyExchange
         sig_scheme,
         params_len,
         sig_len,
-        server_pubkey: [0u8; 32],
+        point_len: point_len as u8,
+        server_pubkey: [0u8; 65],
         signature: sig.as_ptr(),
     };
-    out.server_pubkey.copy_from_slice(pubkey);
+    out.server_pubkey[..point_len].copy_from_slice(pubkey);
     Some(out)
 }
 
-/// Parse a TLS 1.2 ServerKeyExchange body for ECDHE over X25519
+/// Parse a TLS 1.2 ServerKeyExchange body for ECDHE over X25519 or secp256r1
 /// (RFC 4492 §5.4 / RFC 8422 §5.4). Enforces `curve_type == 3`,
-/// `named_curve == 0x001D`, `point_len == 32`, `sig_len > 0`, and
+/// `named_curve == 0x001D` with `point_len == 32`, or `named_curve == 0x0017`
+/// with a 65-byte uncompressed point (leading 0x04), `sig_len > 0`, and
 /// exact fit to end of `body` (no trailing bytes). `*out` is written
 /// only on success.
 ///
@@ -430,6 +455,7 @@ pub unsafe extern "C" fn duetos_tls_parse_server_key_exchange(
 const VERSION_TLS13: u16 = 0x0304;
 const CIPHER_TLS_AES_128_GCM_SHA256: u16 = 0x1301;
 const GROUP_X25519: u16 = 0x001D;
+const GROUP_SECP256R1: u16 = 0x0017;
 const EXT_SERVER_NAME: u16 = 0;
 const EXT_STATUS_REQUEST: u16 = 5;
 const EXT_SUPPORTED_GROUPS: u16 = 10;
@@ -448,6 +474,7 @@ const EE_EARLY_DATA: u32 = 1 << 3;
 const EE_ALL_KNOWN: u32 = EE_SERVER_NAME | EE_SUPPORTED_GROUPS | EE_RECORD_SIZE_LIMIT | EE_EARLY_DATA;
 const MAX_EXTENSIONS: usize = 64;
 const X25519_KEY_BYTES: usize = 32;
+const P256_POINT_BYTES: usize = 65;
 const SESSION_ID_MAX: usize = 32;
 const MAX_INTERMEDIATES: usize = 8;
 const MAX_CERT_REQ_SIG_ALGS: usize = 16;
@@ -462,14 +489,14 @@ const HRR_RANDOM: [u8; SERVER_RANDOM_BYTES] = [
 /// Parsed TLS 1.3 ServerHello / HelloRetryRequest. Field order and
 /// layout mirror `DuetosTls13ServerHello` in `duetos_tls.h`.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct DuetosTls13ServerHello {
     pub random: [u8; 32],
     pub legacy_version: u16,
     pub selected_version: u16,
     pub cipher: u16,
     pub key_share_group: u16,
-    pub key_share: [u8; 32],
+    pub key_share: [u8; 65],
     pub has_key_share: u8,
     pub is_hrr: u8,
     pub session_id_len: u8,
@@ -480,6 +507,29 @@ pub struct DuetosTls13ServerHello {
     pub cookie: *const u8,
     pub has_psk: u8,
     pub _pad: [u8; 7],
+}
+
+impl Default for DuetosTls13ServerHello {
+    fn default() -> Self {
+        Self {
+            random: [0u8; 32],
+            legacy_version: 0,
+            selected_version: 0,
+            cipher: 0,
+            key_share_group: 0,
+            key_share: [0u8; 65],
+            has_key_share: 0,
+            is_hrr: 0,
+            session_id_len: 0,
+            session_id: [0u8; 32],
+            has_cookie: 0,
+            cookie_len: 0,
+            psk_identity: 0,
+            cookie: ptr::null(),
+            has_psk: 0,
+            _pad: [0u8; 7],
+        }
+    }
 }
 
 /// Parsed TLS 1.3 NewSessionTicket body (RFC 8446 §4.6.1). `nonce` and
@@ -672,11 +722,17 @@ fn parse_server_hello13_core(s: &[u8]) -> Option<DuetosTls13ServerHello> {
             let Some(kx) = d.take(usize::from(kx_len)) else {
                 return false;
             };
-            if d.remaining() != 0 || group != GROUP_X25519 || kx.len() != X25519_KEY_BYTES {
+            if d.remaining() != 0 {
+                return false;
+            }
+            // x25519: 32-byte u-coordinate; secp256r1: 65-byte uncompressed point (RFC 8446 §4.2.8.2).
+            let shape_ok = (group == GROUP_X25519 && kx.len() == X25519_KEY_BYTES)
+                || (group == GROUP_SECP256R1 && kx.len() == P256_POINT_BYTES && kx[0] == 0x04);
+            if !shape_ok {
                 return false;
             }
             out.key_share_group = group;
-            out.key_share.copy_from_slice(kx);
+            out.key_share[..kx.len()].copy_from_slice(kx);
             out.has_key_share = 1;
             true
         }
@@ -1552,7 +1608,7 @@ mod tests {
         assert_eq!(o.selected_version, 0x0304);
         assert_eq!(o.cipher, 0x1301);
         assert_eq!(o.key_share_group, 0x001D);
-        assert_eq!(o.key_share, [0xA5u8; 32]);
+        assert_eq!(o.key_share[..32], [0xA5u8; 32]);
         assert_eq!(o.has_key_share, 1);
         assert_eq!(o.is_hrr, 0);
         assert_eq!(o.session_id_len, 0);
@@ -1622,7 +1678,7 @@ mod tests {
         assert_eq!(o.selected_version, 0x0304);
         assert_eq!(o.key_share_group, 0x0017);
         assert_eq!(o.has_key_share, 0);
-        assert_eq!(o.key_share, [0u8; 32]);
+        assert_eq!(o.key_share, [0u8; 65]);
     }
 
     #[test]
@@ -1678,6 +1734,36 @@ mod tests {
                 "cipher {cipher:#x}"
             );
         }
+    }
+
+    #[test]
+    fn sh13_secp256r1_key_share_ok() {
+        let mut point = [0x5Au8; 65];
+        point[0] = 0x04;
+        let mut e = sv_ext();
+        e.extend_from_slice(&ext(51, &ks_data(0x0017, &point)));
+        let o = parse_sh13(&sh13(rnd(), &[], 0x1301, &e)).expect("secp256r1 ServerHello");
+        assert_eq!(o.key_share_group, 0x0017);
+        assert_eq!(o.has_key_share, 1);
+        assert_eq!(o.key_share, point);
+    }
+
+    #[test]
+    fn sh13_secp256r1_bad_point_rejects() {
+        let mut compressed = [0x5Au8; 65];
+        compressed[0] = 0x02;
+        let mut e = sv_ext();
+        e.extend_from_slice(&ext(51, &ks_data(0x0017, &compressed)));
+        assert!(parse_sh13(&sh13(rnd(), &[], 0x1301, &e)).is_none());
+        for len in [32usize, 33, 64, 66] {
+            let mut e = sv_ext();
+            e.extend_from_slice(&ext(51, &ks_data(0x0017, &vec![0x04u8; len])));
+            assert!(parse_sh13(&sh13(rnd(), &[], 0x1301, &e)).is_none(), "len {len}");
+        }
+        // a 65-byte share under x25519 is rejected
+        let mut e = sv_ext();
+        e.extend_from_slice(&ext(51, &ks_data(0x001D, &[0x04u8; 65])));
+        assert!(parse_sh13(&sh13(rnd(), &[], 0x1301, &e)).is_none());
     }
 
     #[test]
@@ -1929,15 +2015,15 @@ mod tests {
     fn sh13_struct_layout_matches_c_header() {
         assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, legacy_version), 32);
         assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, key_share), 40);
-        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, has_key_share), 72);
-        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, session_id), 75);
-        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, has_cookie), 107);
-        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, cookie_len), 108);
-        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, psk_identity), 110);
-        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, cookie), 112);
-        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, has_psk), 120);
-        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, _pad), 121);
-        assert_eq!(core::mem::size_of::<DuetosTls13ServerHello>(), 128);
+        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, has_key_share), 105);
+        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, session_id), 108);
+        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, has_cookie), 140);
+        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, cookie_len), 142);
+        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, psk_identity), 144);
+        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, cookie), 152);
+        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, has_psk), 160);
+        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, _pad), 161);
+        assert_eq!(core::mem::size_of::<DuetosTls13ServerHello>(), 168);
 
         assert_eq!(core::mem::offset_of!(DuetosTls13NewSessionTicket, ticket_lifetime), 0);
         assert_eq!(core::mem::offset_of!(DuetosTls13NewSessionTicket, ticket_age_add), 4);
@@ -2621,8 +2707,55 @@ mod tests {
         assert_eq!(view.sig_scheme, 0x0403);
         assert_eq!(view.params_len, 36);
         assert_eq!(view.sig_len, sig.len() as u16);
-        assert_eq!(view.server_pubkey, pubkey);
+        assert_eq!(view.server_pubkey[..32], pubkey);
         assert_eq!(view.signature, unsafe { body.as_ptr().add(40) });
+    }
+
+    fn p256_point(first: u8) -> [u8; 65] {
+        let mut p = [0u8; 65];
+        p[0] = first;
+        for (i, b) in p.iter_mut().enumerate().skip(1) {
+            *b = (0x40 + i) as u8;
+        }
+        p
+    }
+
+    #[test]
+    fn ske_valid_secp256r1_ok() {
+        let point = p256_point(0x04);
+        let sig = [0xAAu8, 0xBB, 0xCC];
+        let body = build_ske(3, 0x0017, &point, 0x0403, &sig);
+        let view = parse_ske(&body).expect("valid secp256r1 SKE");
+        assert_eq!(view.named_curve, 0x0017);
+        assert_eq!(view.params_len, 69);
+        assert_eq!(view.point_len, 65);
+        assert_eq!(view.server_pubkey, point);
+        assert_eq!(view.signature, unsafe { body.as_ptr().add(73) });
+    }
+
+    #[test]
+    fn ske_secp256r1_bad_point_shapes_reject() {
+        let sig = [0x77u8; 4];
+        // compressed prefix and hybrid prefix
+        for first in [0x02u8, 0x03, 0x06, 0x00] {
+            assert!(parse_ske(&build_ske(3, 0x0017, &p256_point(first), 0x0403, &sig)).is_none());
+        }
+        // wrong lengths for the group (32 is the x25519 length, 33 a compressed point)
+        for len in [0usize, 32, 33, 64, 66] {
+            let pk = vec![0x04u8; len];
+            assert!(parse_ske(&build_ske(3, 0x0017, &pk, 0x0403, &sig)).is_none());
+        }
+        // a 65-byte point under x25519 is rejected
+        assert!(parse_ske(&build_ske(3, 0x001D, &p256_point(0x04), 0x0403, &sig)).is_none());
+    }
+
+    #[test]
+    fn ske_view_layout_matches_c_header() {
+        assert_eq!(core::mem::offset_of!(DuetosTlsServerKeyExchangeView, sig_len), 8);
+        assert_eq!(core::mem::offset_of!(DuetosTlsServerKeyExchangeView, point_len), 10);
+        assert_eq!(core::mem::offset_of!(DuetosTlsServerKeyExchangeView, server_pubkey), 11);
+        assert_eq!(core::mem::offset_of!(DuetosTlsServerKeyExchangeView, signature), 80);
+        assert_eq!(core::mem::size_of::<DuetosTlsServerKeyExchangeView>(), 88);
     }
 
     #[test]
@@ -2642,7 +2775,7 @@ mod tests {
         for &ct in &[0u8, 1, 2, 4, 255] {
             assert!(parse_ske(&build_ske(ct, 0x001D, &pk, 0x0403, &sig)).is_none());
         }
-        // Non-x25519 named_curve (secp256r1 = 0x0017, secp384r1 = 0x0018, x448 = 0x001E)
+        // Unsupported named_curve (secp384r1 = 0x0018, x448 = 0x001E); secp256r1 needs a 65-byte point
         for &nc in &[0x0000u16, 0x0017, 0x0018, 0x001E] {
             assert!(parse_ske(&build_ske(3, nc, &pk, 0x0403, &sig)).is_none());
         }
@@ -2673,7 +2806,8 @@ mod tests {
             sig_scheme: 0x5678,
             params_len: 99,
             sig_len: 7,
-            server_pubkey: [0x99u8; 32],
+            point_len: 0,
+            server_pubkey: [0x99u8; 65],
             signature: ptr::null(),
         };
         assert!(!unsafe { duetos_tls_parse_server_key_exchange(ptr::null(), 44, &mut out) });

@@ -36,6 +36,7 @@
 #include "crypto/aes_gcm.h"
 #include "crypto/bigint.h"
 #include "crypto/hmac.h"
+#include "crypto/p256.h"
 #include "crypto/rsa.h"
 #include "crypto/sha256.h"
 #include "crypto/sha384.h"
@@ -872,6 +873,9 @@ struct ClientHelloInfo
     std::string sni;
     bool has_x25519_share = false;
     u8 x25519_share[32] = {};
+    bool has_p256_share = false;
+    u8 p256_share[65] = {};
+    u32 key_share_entries = 0;
     bool has_cookie = false;
     Bytes cookie;
     bool has_psk_modes = false;
@@ -973,6 +977,12 @@ ClientHelloInfo ParseClientHello(const u8* rec, u32 len)
                 so += 4;
                 if (so + kl > elen)
                     break;
+                ++ci.key_share_entries;
+                if (grp == 0x0017 && kl == 65)
+                {
+                    ci.has_p256_share = true;
+                    std::memcpy(ci.p256_share, d + so, 65);
+                }
                 if (grp == 0x001D && kl == 32)
                 {
                     ci.has_x25519_share = true;
@@ -1046,6 +1056,9 @@ struct Srv13Opts
     bool hrr_send_ccs = false;
     bool hrr_fragmented = false;
     bool double_hrr = false;
+    // Server side of secp256r1 key exchange: the ServerHello carries a 65-byte point and the shared secret is the
+    // X coordinate of server_p256_priv * the client share.
+    bool p256_server = false;
     bool wrong_session_echo = false;
     bool coalesce = true;
     bool fragment_cert = false;
@@ -1078,6 +1091,8 @@ struct Tls13TestServer : LoopServer
     ClientHelloInfo ch2;
     u8 server_priv[32];
     u8 server_pub[32];
+    u8 server_p256_priv[32];
+    u8 server_p256_pub[65];
     u8 server_random[32];
     Transcript tr{};
     Tls13KeySchedule ks{};
@@ -1104,6 +1119,9 @@ struct Tls13TestServer : LoopServer
             server_random[i] = static_cast<u8>(0xC0 + i);
         }
         crypto::X25519Base(server_pub, server_priv);
+        for (u32 i = 0; i < 32; ++i)
+            server_p256_priv[i] = static_cast<u8>(0x21 + 5 * i);
+        crypto::P256PublicKey(server_p256_priv, server_p256_pub);
     }
 
     void Fail(const char* w)
@@ -1143,7 +1161,7 @@ struct Tls13TestServer : LoopServer
     void HandleClientHello(const u8* buf, u32 len)
     {
         ch = ParseClientHello(buf, len);
-        if (!ch.ok || !ch.has_x25519_share)
+        if (!ch.ok || (!ch.has_x25519_share && !(o.p256_server && ch.has_p256_share)))
         {
             Fail("bad ClientHello");
             return;
@@ -1274,13 +1292,23 @@ struct Tls13TestServer : LoopServer
         P16(ext, 2);
         P16(ext, 0x0304);
         P16(ext, 0x0033);
-        P16(ext, 36);
-        P16(ext, 0x001D);
-        P16(ext, 32);
-        if (o.zero_key_share)
-            ext.insert(ext.end(), 32, 0);
+        if (o.p256_server)
+        {
+            P16(ext, 2 + 2 + 65);
+            P16(ext, 0x0017);
+            P16(ext, 65);
+            Append(ext, server_p256_pub, 65);
+        }
         else
-            Append(ext, server_pub, 32);
+        {
+            P16(ext, 36);
+            P16(ext, 0x001D);
+            P16(ext, 32);
+            if (o.zero_key_share)
+                ext.insert(ext.end(), 32, 0);
+            else
+                Append(ext, server_pub, 32);
+        }
         if (emit_sh_psk)
         {
             P16(ext, 0x0029);
@@ -1306,14 +1334,27 @@ struct Tls13TestServer : LoopServer
             out = Rec(22, sh_msg);
         }
         consumed = 0;
-        if (o.truncate_after_sh)
+        if (o.truncate_after_sh || (o.p256_server && !ch.has_p256_share))
             return;
 
         TranscriptUpdate(&tr, sh_msg.data(), Len(sh_msg));
         u8 hello_hash[32];
         TranscriptSnapshot(&tr, hello_hash);
         u8 shared[32];
-        crypto::X25519(shared, server_priv, ch.x25519_share);
+        if (o.p256_server)
+        {
+            // After an HRR selecting secp256r1 the second ClientHello carries exactly one share: 65 bytes, 0x04-led.
+            if (!ch.has_p256_share || ch.has_x25519_share || ch.key_share_entries != 1 || ch.p256_share[0] != 0x04 ||
+                !crypto::P256Ecdh(server_p256_priv, ch.p256_share, shared))
+            {
+                Fail("bad secp256r1 client share");
+                return;
+            }
+        }
+        else
+        {
+            crypto::X25519(shared, server_priv, ch.x25519_share);
+        }
         if (!Tls13DeriveHandshakeSecretsEx(&ks, psk_accepted_by_server ? o.expected_psk : nullptr, shared, hello_hash))
         {
             Fail("server key schedule");
@@ -1857,6 +1898,17 @@ bool Handshake(LoopServer& srv, TlsSocketState& sock, const char* host = kHost, 
 {
     TlsTransport t{PipeRead, PipeWrite, &srv};
     return TlsSocketHandshakeWithKeys(&sock, t, host, m.client_random, m.pms, m.x25519_priv, m.session_id);
+}
+
+// As Handshake, but also seeds a P-256 ephemeral scalar (the production TlsSocketHandshake always does).
+bool HandshakeP256(LoopServer& srv, TlsSocketState& sock, const char* host = kHost, const Material& m = Material())
+{
+    TlsTransport t{PipeRead, PipeWrite, &srv};
+    u8 p256_priv[32];
+    for (u32 i = 0; i < 32; ++i)
+        p256_priv[i] = static_cast<u8>(0x66 + i);
+    return TlsSocketHandshakeWithKeysP256(&sock, t, host, m.client_random, m.pms, m.x25519_priv, m.session_id,
+                                          p256_priv);
 }
 
 std::unique_ptr<TlsSocketState> NewSock()
@@ -2746,7 +2798,9 @@ void TestClientHelloBuilder()
     EXPECT_EQ(ci.suites[3], 0x009C);
     EXPECT_EQ(ci.sni, std::string("example.test"));
     EXPECT_TRUE(ci.versions.size() == 2 && ci.versions[0] == 0x0304 && ci.versions[1] == 0x0303);
-    EXPECT_TRUE(ci.groups.size() == 1 && ci.groups[0] == 0x001D);
+    // supported_groups = { x25519, secp256r1 }; the only key_share is still x25519.
+    EXPECT_TRUE(ci.groups.size() == 2 && ci.groups[0] == 0x001D && ci.groups[1] == 0x0017);
+    EXPECT_TRUE(ci.has_x25519_share && !ci.has_p256_share && ci.key_share_entries == 1);
     // One signature_algorithms list for every ClientHello builder (BS46): the
     // production hello offers ecdsa_secp521r1_sha512, which the TLS 1.3
     // CertificateVerify path verifies, exactly like the 0-RTT hello does.
@@ -3184,6 +3238,7 @@ void TestLoopbackNegative()
             o.hrr = true;
             o.hrr_wrong_cipher = true;
         });
+    add("serverhello-unsolicited-secp256r1-share", [](Srv13Opts& o) { o.p256_server = true; });
     add("serverhello-unexpected-psk", [](Srv13Opts& o) { o.force_sh_psk = true; });
     add("session-id-echo-mismatch", [](Srv13Opts& o) { o.wrong_session_echo = true; });
     add("certificate-request-unsupported", [](Srv13Opts& o) { o.send_cert_request = true; });
@@ -3805,6 +3860,74 @@ void TestHrrLoopback()
     }
 }
 
+// An HRR that selects secp256r1 (a group we advertise in supported_groups) must complete: ClientHello2 carries one
+// 65-byte secp256r1 share, the ServerHello answers with a 65-byte point and the (EC)DHE secret is the X coordinate.
+// Before secp256r1 was advertised the HRR failed closed; advertising it without this path would regress P-256-
+// preferring servers (RFC 8446 section 4.1.4 makes refusing a listed group a client defect).
+void TestHrrSecp256r1()
+{
+    // 1. Happy path: HRR(secp256r1) -> CH2(one P-256 share) -> ServerHello(P-256) -> Established + app data.
+    {
+        VerifierScope vs;
+        Srv13Opts o;
+        o.use_ec = true;
+        o.hrr = true;
+        o.hrr_group = 0x0017;
+        o.p256_server = true;
+        Tls13TestServer srv(o);
+        auto sock = NewSock();
+        EXPECT_TRUE(HandshakeP256(srv, *sock));
+        EXPECT_FALSE(srv.failed);
+        if (srv.failed)
+            std::fprintf(stderr, "server: %s\n", srv.why.c_str());
+        ExpectEstablished13(*sock);
+        EXPECT_EQ(srv.hrr_count, 1u);
+        EXPECT_EQ(srv.writes, 3); // CH1 -> CH2 -> ClientFinished
+        EXPECT_TRUE(srv.ch1.has_x25519_share && !srv.ch1.has_p256_share);
+        EXPECT_TRUE(srv.ch2.has_p256_share && !srv.ch2.has_x25519_share && srv.ch2.key_share_entries == 1);
+        EXPECT_EQ(srv.ch2.p256_share[0], 0x04);
+        EXPECT_TRUE(srv.ch2.groups.size() == 2 && srv.ch2.groups[1] == 0x0017);
+        // The TLS 1.2 machine's P-256 copy is dead as soon as TLS 1.3 is committed.
+        u8 zeros[32] = {};
+        EXPECT_EQ(std::memcmp(sock->conn.client_p256_priv, zeros, 32), 0);
+        EXPECT_FALSE(sock->conn.client_p256_priv_set);
+
+        const Bytes m = ToBytes("hrr-p256-roundtrip");
+        EXPECT_EQ(TlsSocketSend(sock.get(), m.data(), Len(m)), static_cast<i64>(m.size()));
+        EXPECT_TRUE(srv.app_received == m);
+        srv.SendApp(m);
+        EXPECT_TRUE(RecvAll(*sock) == m);
+    }
+
+    // 2. Without a seeded scalar the same HRR fails closed (writes == 1: ClientHello2 never sent).
+    {
+        VerifierScope vs;
+        Srv13Opts o;
+        o.use_ec = true;
+        o.hrr = true;
+        o.hrr_group = 0x0017;
+        o.p256_server = true;
+        Tls13TestServer srv(o);
+        auto sock = NewSock();
+        EXPECT_FALSE(Handshake(srv, *sock));
+        EXPECT_EQ(srv.writes, 1);
+    }
+
+    // 3. HRR selects secp256r1 but the ServerHello answers with an x25519 share: wrong group, rejected.
+    {
+        VerifierScope vs;
+        Srv13Opts o;
+        o.use_ec = true;
+        o.hrr = true;
+        o.hrr_group = 0x0017;
+        Tls13TestServer srv(o); // p256_server stays false: SH carries x25519
+        auto sock = NewSock();
+        const bool ok = HandshakeP256(srv, *sock);
+        EXPECT_FALSE(ok);
+        EXPECT_FALSE(sock->t13.active);
+    }
+}
+
 void TestPskResumptionLoopbackAndCache()
 {
     TlsSocketClearSessionCache();
@@ -4348,6 +4471,7 @@ int main()
     TestClientStartApi();
     TestReviewFixCycle1();
     TestHrrLoopback();
+    TestHrrSecp256r1();
     TestPskResumptionLoopbackAndCache();
     TestTls12SplitFlight();
     TestTls12RecvStream();

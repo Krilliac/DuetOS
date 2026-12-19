@@ -57,6 +57,18 @@ inline constexpr u16 kSigSchemeRsaPssRsaeSha256 = 0x0804;
 
 inline constexpr u32 kX25519KeyBytes = 32;
 
+// secp256r1 (NIST P-256) named group, RFC 8422 section 5.1.1 / RFC 8446 section 4.2.7. Peer and own public keys
+// travel as the 65-byte uncompressed point 0x04||X||Y; the private scalar is 32 bytes big-endian.
+inline constexpr u16 kNamedGroupX25519 = 0x001D;
+inline constexpr u16 kNamedGroupSecp256r1 = 0x0017;
+inline constexpr u32 kP256PointBytes = 65;
+inline constexpr u32 kP256ScalarBytes = 32;
+
+// supported_groups the client offers, in preference order. Every ClientHello builder (TLS 1.2-only in tls.cpp, the
+// TLS 1.3-capable ones in tls13.cpp) writes this one list so they cannot diverge. secp384r1 is a GAP: no
+// constant-time P-384 ECDH exists, so it is never advertised.
+inline constexpr u16 kClientSupportedGroups[] = {kNamedGroupX25519, kNamedGroupSecp256r1};
+
 inline constexpr bool IsEcdheCipher(u16 cipher)
 {
     return cipher == kCipherTlsEcdheEcdsaAes128GcmSha256 || cipher == kCipherTlsEcdheRsaAes128GcmSha256;
@@ -204,22 +216,23 @@ bool TlsPeekHandshake(const u8* buf, u32 len, HandshakeView* out);
 bool TlsParseServerHello(const u8* body, u32 len, u8 server_random[kServerRandomBytes], u16* out_cipher);
 
 /// Parsed TLS 1.2 ServerKeyExchange body (RFC 4492 §5.4 / RFC 8422 §5.4)
-/// for ephemeral X25519 key exchange. `signature` aliases the caller's
+/// for ephemeral X25519 or secp256r1 key exchange. `signature` aliases the caller's
 /// `body` buffer; `params_len` is the byte length of `ServerECDHParams`
-/// at `body[0..params_len]` (always 36 for X25519).
+/// at `body[0..params_len]` (36 for X25519, 69 for secp256r1).
 struct ServerKeyExchangeView
 {
     u16 named_curve;
     u16 sig_scheme;
     u32 params_len;
     u16 sig_len;
-    u8 server_pubkey[kX25519KeyBytes];
+    u8 point_len; // 32 (x25519) or 65 (secp256r1 uncompressed)
+    u8 server_pubkey[kP256PointBytes];
     const u8* signature;
 };
 
 /// Parse a ServerKeyExchange message body via the bounds-checked Rust
 /// ingress parser (`duetos_tls_parse_server_key_exchange`). Accepts only
-/// `curve_type == 3`, `named_curve == 0x001D` (x25519), 32-byte public key,
+/// `curve_type == 3`, `named_curve == 0x001D` (x25519, 32-byte key) or 0x0017 (secp256r1, 65-byte uncompressed point),
 /// non-zero signature length, and exact fit to end of `body`.
 bool TlsParseServerKeyExchange(const u8* body, u32 len, ServerKeyExchangeView* out);
 
@@ -242,6 +255,11 @@ bool TlsParseCertificateStatus(const u8* body, u32 len, const u8** out_ocsp_der,
 /// (RFC 8422 §5.7): 1-byte length (0x20) followed by the 32-byte client
 /// ephemeral X25519 public key (33 bytes total). Returns 33 or 0.
 u32 TlsBuildClientKeyExchangeEcdheBody(const u8 client_x25519_pub[kX25519KeyBytes], u8* dst, u32 cap);
+
+/// Build the ClientKeyExchange body for TLS 1.2 ECDHE over secp256r1 (RFC 8422 §5.7): 1-byte length (0x41) followed
+/// by the 65-byte uncompressed client point (66 bytes total). Returns 66, or 0 for a null argument, a short buffer,
+/// or a point that does not start with the uncompressed marker 0x04.
+u32 TlsBuildClientKeyExchangeEcdheP256Body(const u8 client_p256_pub[kP256PointBytes], u8* dst, u32 cap);
 
 // ---- client outbound: ClientKeyExchange ------------------------
 
@@ -391,9 +409,13 @@ struct Connection
     bool server_hello_seen;
     bool server_cert_seen;
     bool server_key_exchange_seen;
+    u16 server_group; // named group of the server ephemeral key (kNamedGroupX25519 / kNamedGroupSecp256r1)
     u8 server_x25519_pub[kX25519KeyBytes];
+    u8 server_p256_pub[kP256PointBytes];
     u8 client_x25519_priv[kX25519KeyBytes];
     bool client_x25519_priv_set;
+    u8 client_p256_priv[kP256ScalarBytes];
+    bool client_p256_priv_set;
     // Set by ConnectionStartWithClientHello (the TLS 1.3-capable path) so
     // DispatchServerHandshake enforces RFC 8446 §4.1.3 downgrade-sentinel
     // rejection even when a hostile peer splits ServerHello across records.
@@ -502,6 +524,12 @@ u32 ConnectionStartWithClientHello(Connection* c, const u8 client_random[kClient
 /// wiped immediately after deriving the master secret and in
 /// ConnectionWipeSecrets.
 void ConnectionSetEcdheKey(Connection* c, const u8 x25519_private[kX25519KeyBytes]);
+
+/// Seed the client's ephemeral secp256r1 private scalar (32-byte big-endian, caller-validated in [1, n-1] by
+/// rejection sampling; this TU stays RNG-free). Consumed only when the server's ServerKeyExchange selects
+/// secp256r1; wiped as soon as the server picks x25519 instead, after the premaster is derived, and in
+/// ConnectionWipeSecrets. Returns false (and stores nothing) for an out-of-range scalar.
+bool ConnectionSetP256Key(Connection* c, const u8 p256_private[kP256ScalarBytes]);
 
 /// Scrub every secret held by `c` (pre-master, master, write keys / IV
 /// salts) and the handshake reassembly buffer. Leaves `state` and `err`

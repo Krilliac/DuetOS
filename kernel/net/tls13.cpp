@@ -9,6 +9,7 @@
 #include "crypto/sha384.h"
 #include "crypto/sha512.h"
 #include "crypto/wipe.h"
+#include "crypto/p256.h"
 #include "crypto/x25519.h"
 #include "crypto/x509.h"
 #include "debug/probes.h"
@@ -134,6 +135,18 @@ void WriteClientSigAlgs(Writer* w)
     w->U16(kListBytes);
     for (const u16 scheme : kClientSigAlgs)
         w->U16(scheme);
+}
+
+// supported_groups (0x000A) carrying kClientSupportedGroups. Shared by every TLS 1.3-capable ClientHello builder
+// here (and mirrored by the TLS 1.2-only builder in tls.cpp through the same constant).
+void WriteClientSupportedGroups(Writer* w)
+{
+    constexpr u16 kListBytes = static_cast<u16>(2 * (sizeof(kClientSupportedGroups) / sizeof(kClientSupportedGroups[0])));
+    w->U16(0x000A);
+    w->U16(static_cast<u16>(2 + kListBytes));
+    w->U16(kListBytes);
+    for (const u16 group : kClientSupportedGroups)
+        w->U16(group);
 }
 
 } // namespace
@@ -806,7 +819,7 @@ bool Tls13HasDowngradeSentinel(const u8 server_random[kServerRandomBytes])
 // Rust-backed ingress parsers
 // ---------------------------------------------------------------------------
 
-static_assert(sizeof(DuetosTls13ServerHello) == 128, "DuetosTls13ServerHello ABI size mismatch");
+static_assert(sizeof(DuetosTls13ServerHello) == 168, "DuetosTls13ServerHello ABI size mismatch");
 static_assert(sizeof(DuetosTls13NewSessionTicket) == 32, "DuetosTls13NewSessionTicket ABI size mismatch");
 
 bool Tls13ParseServerHello(const u8* body, u32 len, Tls13ServerHello* out)
@@ -821,7 +834,7 @@ bool Tls13ParseServerHello(const u8* body, u32 len, Tls13ServerHello* out)
     out->selected_version = raw.selected_version;
     out->cipher = raw.cipher;
     out->key_share_group = raw.key_share_group;
-    CopyBytes13(out->key_share, raw.key_share, kTls13X25519Bytes);
+    CopyBytes13(out->key_share, raw.key_share, kP256PointBytes);
     out->has_key_share = raw.has_key_share != 0;
     out->is_hrr = raw.is_hrr != 0;
     out->session_id_len = raw.session_id_len;
@@ -969,12 +982,22 @@ u32 Tls13BuildClientHelloEx(const u8 client_random[kClientRandomBytes], const u8
                                      cookie_len, ticket, ticket_age_ms, prefix_transcript, false, dst, cap);
 }
 
-u32 Tls13BuildClientHelloOpts(const u8 client_random[kClientRandomBytes], const u8* session_id, u32 session_id_len,
-                              const u8 x25519_public[kTls13X25519Bytes], const char* hostname, const u8* cookie,
-                              u16 cookie_len, const Tls13ResumptionTicket* ticket, u32 ticket_age_ms,
-                              const Transcript* prefix_transcript, bool offer_status_request, u8* dst, u32 cap)
+namespace
 {
-    if (client_random == nullptr || x25519_public == nullptr || dst == nullptr)
+
+// Shared body of the TLS 1.3-capable ClientHello builders. `share_group` / `share` / `share_len` describe the single
+// key_share entry: x25519 (32 bytes) in the first flight, or secp256r1 (65-byte uncompressed point) in ClientHello2
+// after a HelloRetryRequest that selected 0x0017.
+u32 BuildClientHelloImpl(const u8 client_random[kClientRandomBytes], const u8* session_id, u32 session_id_len,
+                         u16 share_group, const u8* share, u32 share_len, const char* hostname, const u8* cookie,
+                         u16 cookie_len, const Tls13ResumptionTicket* ticket, u32 ticket_age_ms,
+                         const Transcript* prefix_transcript, bool offer_status_request, u8* dst, u32 cap)
+{
+    if (client_random == nullptr || share == nullptr || dst == nullptr)
+        return 0;
+    if (!((share_group == kGroupX25519 && share_len == kTls13X25519Bytes) ||
+          (share_group == kGroupSecp256r1 && share_len == kP256PointBytes)))
+        return 0;
         return 0;
     if (session_id_len != 0 && (session_id == nullptr || session_id_len > kTls13MaxSessionIdBytes))
         return 0;
@@ -1027,13 +1050,7 @@ u32 Tls13BuildClientHelloOpts(const u8 client_random[kClientRandomBytes], const 
         w.U16(static_cast<u16>(host_len));
         w.Bytes(reinterpret_cast<const u8*>(hostname), host_len);
     }
-    // GAP: supported_groups lists only x25519 while ECDHE-ECDSA (0xC02B) is offered; a strict TLS 1.2 server
-    // whose ECDSA certificate is on P-256/P-384 (RFC 8422 §5.1) will not pick that suite, and advertising
-    // secp256r1 would invite ECDHE groups this client cannot compute — revisit with constant-time P-256 ECDH.
-    w.U16(0x000A); // supported_groups = { x25519 }
-    w.U16(4);
-    w.U16(2);
-    w.U16(kGroupX25519);
+    WriteClientSupportedGroups(&w);
     w.U16(0x000B); // ec_point_formats = { uncompressed } (RFC 4492 / TLS 1.2 ECDHE)
     w.U16(2);
     w.U8(1);
@@ -1044,12 +1061,12 @@ u32 Tls13BuildClientHelloOpts(const u8 client_random[kClientRandomBytes], const 
     w.U8(4);
     w.U16(kVersionTls13);
     w.U16(kVersionTls12);
-    w.U16(0x0033); // key_share: one x25519 share
-    w.U16(2 + 2 + 2 + kTls13X25519Bytes);
-    w.U16(2 + 2 + kTls13X25519Bytes);
-    w.U16(kGroupX25519);
-    w.U16(kTls13X25519Bytes);
-    w.Bytes(x25519_public, kTls13X25519Bytes);
+    w.U16(0x0033); // key_share: exactly one share (x25519 first flight; secp256r1 after an HRR selecting it)
+    w.U16(static_cast<u16>(2 + 2 + 2 + share_len));
+    w.U16(static_cast<u16>(2 + 2 + share_len));
+    w.U16(share_group);
+    w.U16(static_cast<u16>(share_len));
+    w.Bytes(share, share_len);
 
     if (cookie_len > 0) // cookie (RFC 8446 §4.2.2)
     {
@@ -1146,6 +1163,18 @@ u32 Tls13BuildClientHelloOpts(const u8 client_random[kClientRandomBytes], const 
     return w.off;
 }
 
+} // namespace
+
+u32 Tls13BuildClientHelloOpts(const u8 client_random[kClientRandomBytes], const u8* session_id, u32 session_id_len,
+                              const u8 x25519_public[kTls13X25519Bytes], const char* hostname, const u8* cookie,
+                              u16 cookie_len, const Tls13ResumptionTicket* ticket, u32 ticket_age_ms,
+                              const Transcript* prefix_transcript, bool offer_status_request, u8* dst, u32 cap)
+{
+    return BuildClientHelloImpl(client_random, session_id, session_id_len, kGroupX25519, x25519_public,
+                                kTls13X25519Bytes, hostname, cookie, cookie_len, ticket, ticket_age_ms,
+                                prefix_transcript, offer_status_request, dst, cap);
+}
+
 u32 Tls13BuildClientHello(const u8 client_random[kClientRandomBytes], const u8* session_id, u32 session_id_len,
                           const u8 x25519_public[kTls13X25519Bytes], const char* hostname, u8* dst, u32 cap)
 {
@@ -1218,10 +1247,7 @@ u32 Tls13BuildClientHello0Rtt(const u8 client_random[kClientRandomBytes], const 
         w.U16(0);
         w.U16(0);
     }
-    w.U16(0x000A); // supported_groups = { x25519 }
-    w.U16(4);
-    w.U16(2);
-    w.U16(kGroupX25519);
+    WriteClientSupportedGroups(&w);
     WriteClientSigAlgs(&w);
     w.U16(0x002B); // supported_versions = { 1.3 }
     w.U16(3);
@@ -1634,6 +1660,8 @@ Tls13Result Fail(Tls13Client* c, const char* why)
     Tls13TrafficKeysWipe(&c->hs_write);
     Tls13SessionWipe(&c->session);
     Wipe(c->x25519_private, sizeof(c->x25519_private));
+    Wipe(c->p256_private, sizeof(c->p256_private));
+    c->p256_set = false;
     Tls13ResumptionTicketWipe(&c->psk_ticket);
     Wipe(c->hrr_cookie, sizeof(c->hrr_cookie));
     c->hrr_cookie_len = 0;
@@ -1672,10 +1700,15 @@ Tls13Result HandleServerHello(Tls13Client* c, const RecordView& rv, u8* out, u32
             return Fail(c, "duplicate HelloRetryRequest");
         if (sh.has_psk)
             return Fail(c, "HelloRetryRequest carried pre_shared_key");
-        if (sh.key_share_group != 0 && sh.key_share_group != kGroupX25519)
+        // RFC 8446 §4.2.8: the HRR may select any group from our supported_groups. We can compute x25519 and (when a
+        // scalar was seeded) secp256r1; a group we never listed is an illegal_parameter.
+        if (sh.key_share_group != 0 && sh.key_share_group != kGroupX25519 && sh.key_share_group != kGroupSecp256r1)
             return Fail(c, "HelloRetryRequest requested unsupported group");
-        if (!sh.has_cookie && sh.key_share_group != kGroupX25519)
+        if (sh.key_share_group == kGroupSecp256r1 && !c->p256_set)
+            return Fail(c, "HelloRetryRequest selected secp256r1 but no P-256 key was seeded");
+        if (!sh.has_cookie && sh.key_share_group == 0)
             return Fail(c, "empty HelloRetryRequest");
+        c->hrr_group = sh.key_share_group;
         if (sh.has_cookie)
         {
             if (sh.cookie == nullptr || sh.cookie_len == 0 || sh.cookie_len > kTls13MaxCookieBytes)
@@ -1717,15 +1750,33 @@ Tls13Result HandleServerHello(Tls13Client* c, const RecordView& rv, u8* out, u32
             Wipe(out, off);
             return Fail(c, "output buffer too small");
         }
-        u8 pub[kTls13X25519Bytes];
-        crypto::X25519Base(pub, c->x25519_private);
+        // The single key_share is x25519 unless the HRR selected secp256r1 (RFC 8446 §4.2.8: the new share MUST be
+        // for the selected group).
+        u8 pub[kP256PointBytes];
+        u32 pub_len = kTls13X25519Bytes;
+        u16 pub_group = kGroupX25519;
+        if (c->hrr_group == kGroupSecp256r1)
+        {
+            pub_group = kGroupSecp256r1;
+            pub_len = kP256PointBytes;
+            if (!crypto::P256PublicKey(c->p256_private, pub))
+            {
+                Wipe(pub, sizeof(pub));
+                Wipe(out, off);
+                return Fail(c, "P-256 public key derivation failed");
+            }
+        }
+        else
+        {
+            crypto::X25519Base(pub, c->x25519_private);
+        }
         const Tls13ResumptionTicket* psk_ptr = c->psk_offered ? &c->psk_ticket : nullptr;
         // RFC 8446 sec. 4.1.2: ClientHello2 repeats ClientHello1's extensions, so
         // a status_request offered in CH1 is offered again here.
-        const u32 ch2_len = Tls13BuildClientHelloOpts(c->client_random, c->session_id, c->session_id_len, pub,
-                                                      c->hostname, c->hrr_cookie_len > 0 ? c->hrr_cookie : nullptr,
-                                                      c->hrr_cookie_len, psk_ptr, c->psk_ticket_age_ms, &c->transcript,
-                                                      c->status_request_offered, out + off + 5, cap - off - 5);
+        const u32 ch2_len = BuildClientHelloImpl(
+            c->client_random, c->session_id, c->session_id_len, pub_group, pub, pub_len, c->hostname,
+            c->hrr_cookie_len > 0 ? c->hrr_cookie : nullptr, c->hrr_cookie_len, psk_ptr, c->psk_ticket_age_ms,
+            &c->transcript, c->status_request_offered, out + off + 5, cap - off - 5);
         Wipe(pub, sizeof(pub));
         if (ch2_len == 0 || ch2_len > kTls13MaxPlaintext)
         {
@@ -1746,8 +1797,11 @@ Tls13Result HandleServerHello(Tls13Client* c, const RecordView& rv, u8* out, u32
         return Tls13Result::NeedMore;
     }
 
-    if (!sh.has_key_share || sh.key_share_group != kGroupX25519)
-        return Fail(c, "server did not select x25519 key share");
+    // The selected group must be the one our (only) key_share was generated for: x25519 normally, secp256r1 only
+    // after an HRR that selected it. An unsolicited secp256r1 share (never sent) is rejected.
+    const u16 expected_group = (c->hrr_seen && c->hrr_group == kGroupSecp256r1) ? kGroupSecp256r1 : kGroupX25519;
+    if (!sh.has_key_share || sh.key_share_group != expected_group)
+        return Fail(c, "server did not select the offered key share group");
 
     const u8* psk = nullptr;
     if (sh.has_psk)
@@ -1765,7 +1819,19 @@ Tls13Result HandleServerHello(Tls13Client* c, const RecordView& rv, u8* out, u32
     CopyBytes13(c->server_random, sh.random, kServerRandomBytes);
 
     u8 shared[kTls13X25519Bytes];
-    crypto::X25519(shared, c->x25519_private, sh.key_share);
+    if (sh.key_share_group == kGroupSecp256r1)
+    {
+        // The share is a 65-byte point already shape-checked by the parser; P256Ecdh re-validates it on the curve.
+        if (!crypto::P256Ecdh(c->p256_private, sh.key_share, shared))
+        {
+            Wipe(shared, sizeof(shared));
+            return Fail(c, "invalid secp256r1 key_share");
+        }
+    }
+    else
+    {
+        crypto::X25519(shared, c->x25519_private, sh.key_share);
+    }
 
     TranscriptUpdate(&c->transcript, rv.payload, rv.length);
     u8 hello_hash[kTls13HashBytes];
@@ -1781,6 +1847,8 @@ Tls13Result HandleServerHello(Tls13Client* c, const RecordView& rv, u8* out, u32
         !Tls13DeriveTrafficKeys(c->ks.client_handshake_traffic_secret, &c->hs_write))
         return Fail(c, "handshake traffic key derivation failed");
     Wipe(c->x25519_private, sizeof(c->x25519_private));
+    Wipe(c->p256_private, sizeof(c->p256_private));
+    c->p256_set = false;
     c->state = Tls13State::WaitEncryptedExtensions;
     return Tls13Result::NeedMore;
 }
@@ -2209,6 +2277,9 @@ bool Tls13ClientInitRaw(Tls13Client* c, const u8 client_random[kClientRandomByte
         CopyBytes13(c->session_id, session_id, session_id_len);
     c->session_id_len = session_id_len;
     CopyBytes13(c->x25519_private, x25519_private, kTls13X25519Bytes);
+    Wipe(c->p256_private, sizeof(c->p256_private));
+    c->p256_set = false;
+    c->hrr_group = 0;
     TranscriptInit(&c->transcript);
     TranscriptUpdate(&c->transcript, ch_msg, ch_len);
     Tls13KeyScheduleWipe(&c->ks);
@@ -2384,6 +2455,15 @@ Tls13Result Tls13ClientFeedRecord(Tls13Client* c, const u8* rec, u32 rec_len, u8
     }
 }
 
+bool Tls13ClientSetP256Key(Tls13Client* c, const u8 p256_private[kP256ScalarBytes])
+{
+    if (c == nullptr || p256_private == nullptr || !crypto::P256PrivateIsValid(p256_private))
+        return false;
+    CopyBytes13(c->p256_private, p256_private, kP256ScalarBytes);
+    c->p256_set = true;
+    return true;
+}
+
 void Tls13ClientWipe(Tls13Client* c)
 {
     if (c == nullptr)
@@ -2393,6 +2473,8 @@ void Tls13ClientWipe(Tls13Client* c)
     Tls13TrafficKeysWipe(&c->hs_write);
     Tls13SessionWipe(&c->session);
     Wipe(c->x25519_private, sizeof(c->x25519_private));
+    Wipe(c->p256_private, sizeof(c->p256_private));
+    c->p256_set = false;
     Tls13ResumptionTicketWipe(&c->psk_ticket);
     Wipe(c->hrr_cookie, sizeof(c->hrr_cookie));
     c->hrr_cookie_len = 0;
