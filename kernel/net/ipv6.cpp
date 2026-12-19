@@ -341,6 +341,11 @@ bool Ipv6SendRouterSolicitation(u32 iface_index)
     frame[12] = 0x86u;
     frame[13] = 0xDDu;
 
+    // Egress policy: a Router Solicitation is configuration traffic, so an explicit ICMP deny rule stops it.
+    if (firewall::FwEvaluateIcmpv6(firewall::Direction::Egress, our_ll, all_routers, kIcmpv6RouterSolicit, 255u) ==
+        firewall::Action::Deny)
+        return false;
+
     Ipv6HeaderBuild(frame + 14, our_ll, all_routers, kIpProtoIcmpv6, static_cast<u16>(kRsLen), 255u);
     u8* rs = frame + 14 + kIpv6HeaderBytes;
     rs[0] = kIcmpv6RouterSolicit;
@@ -557,6 +562,10 @@ void SendEchoReply(u32 iface_index, const u8* eth, const Ipv6Header& hdr, const 
     const u64 frame_len = 14 + kIpv6HeaderBytes + icmp_len;
     if (frame_len > kEthFrameMaxBytes)
         return;
+    // Egress policy: the reply is classified like any other outbound ICMPv6.
+    if (firewall::FwEvaluateIcmpv6(firewall::Direction::Egress, our_ll, hdr.src, kIcmpv6EchoReply, 255u) ==
+        firewall::Action::Deny)
+        return;
     u8 reply[kEthFrameMaxBytes];
 
     // Ethernet: dst = inbound src MAC, src = our MAC, ethertype v6.
@@ -596,6 +605,11 @@ void SendNeighborAdvert(u32 iface_index, const u8* eth, const Ipv6Header& hdr, c
     constexpr u64 kNaLen = 4 + 4 + 16 + 8;
     const u64 frame_len = 14 + kIpv6HeaderBytes + kNaLen;
     if (frame_len > kEthFrameMaxBytes)
+        return;
+    // Egress policy: NA is covered by the ND allowance, but still goes through the one egress check so a future
+    // change to that allowance cannot leave this send path unguarded.
+    if (firewall::FwEvaluateIcmpv6(firewall::Direction::Egress, our_ll, hdr.src, kIcmpv6NeighborAdvert, 255u) ==
+        firewall::Action::Deny)
         return;
     u8 reply[kEthFrameMaxBytes];
 
@@ -821,6 +835,11 @@ bool Ipv6HandleIncoming(u32 iface_index, const void* frame, u64 len)
     switch (chain.upper_proto)
     {
     case kIpProtoIcmpv6:
+        // Ingress policy: classify before any ICMPv6 processing (echo, RA/SLAAC, ND). A message too short to carry a
+        // type byte falls through to HandleIcmpv6's own length check.
+        if (l4_len >= 1u && firewall::FwEvaluateIcmpv6(firewall::Direction::Ingress, hdr.src, hdr.dst, l4[0],
+                                                       hdr.hop_limit) == firewall::Action::Deny)
+            break;
         HandleIcmpv6(iface_index, eth, hdr, l4, l4_len);
         break;
     case kIpProtoUdp:

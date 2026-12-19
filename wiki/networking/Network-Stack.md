@@ -352,7 +352,9 @@ See [Shell Commands](../reference/Shell-Commands.md) for the full list.
   reads back `superseded = true` so its caller stops waiting at once.
   Every caller, including the browser's `ResolveHost` (which re-issues a
   superseded query at most 3 times inside its 5 s budget), uses the receipt
-  API.
+  API; the receipt-less `NetDnsQueryA(iface, ip, name)` / `NetDnsResultRead()`
+  pair (which returned whichever query was latest, even another PID's) no
+  longer exists, and the contract test fails if one is reintroduced.
   (Security audit ML-03, CWE-290.)
 - **NTP** places a random cookie in the client transmit timestamp and
   accepts a response only when the server echoes it as the originate
@@ -413,7 +415,11 @@ throughput display.
   `kernel/net/ipv6.cpp` + `kernel/net/socket.{h,cpp}` support real `AF_INET6`
   sockets (Linux `AF_INET6=10`, Win32 `AF_INET6=23` `sockaddr_in6`), `::1`
   loopback UDP/TCP, dual-stack `::ffff:a.b.c.d` (`IPV6_V6ONLY`), wire IPv6 UDP
-  TX/RX, ICMPv6 echo, and bounded RFC 8200 extension header parsing
+  TX/RX, ICMPv6 echo (every received ICMPv6 message is classified by
+  `FwEvaluateIcmpv6` before processing, and the echo reply, NA and RS sends
+  are classified on egress; the NS sent by `NdpResolveWithSolicit` is not
+  evaluated because its verdict would always be Allow; NS/NA with hop limit 255 are always allowed, RS/RA/Redirect obey
+  explicit `icmp` rules only), and bounded RFC 8200 extension header parsing
   (`Ipv6ParseExtensionHeaders`: Hop-by-Hop, Dest Options, Routing with
   RH0/non-zero `Segments Left` rejection, Fragment header drop/accounting).
   Wave 22 adds `kernel/net/ipv6_wire.{h,cpp}` (link-local EUI-64, RFC 4861

@@ -13,7 +13,7 @@
 
 DuetOS ships a packet filter in `kernel/net/firewall.{h,cpp}`, wired into
 the IPv4 ingress path (`Ipv4HandleIncoming`) and the IPv4 egress helper
-(`IfaceTx`), plus the IPv6 TCP/UDP send and receive paths in
+(`IfaceTx`), plus the IPv6 TCP/UDP/ICMPv6 send and receive paths in
 `kernel/net/ipv6.cpp`. The Start menu's **FIREWALL** entry renders the live rule
 table — direction, protocol, src/dst prefixes, action, and per-rule hit
 counters.
@@ -67,6 +67,20 @@ counters.
     `Ipv6HandleIncoming` (ingress TCP/UDP) call `FwEvaluate` for
     IPv4-mapped address pairs and the exact 128-bit `FwEvaluateV6`
     for native IPv6.
+  - **ICMPv6:** `FwEvaluateIcmpv6` classifies native ICMPv6 on ingress
+    (`Ipv6HandleIncoming`, before `HandleIcmpv6`) and on egress (echo
+    reply, Neighbor Advertisement and Router Solicitation sends; the
+    Neighbor Solicitation sent by `NdpResolveWithSolicit` is not
+    evaluated, its verdict would always be Allow). Neighbor
+    Solicitation / Advertisement with hop limit 255 are always allowed
+    (the ND allowance), so `firewall add in icmp ... deny` and
+    `firewall default in deny` do NOT stop ND. Router Solicitation,
+    Router Advertisement and Redirect with hop limit 255 obey explicit
+    rules but NOT the default policy: a default-deny host still accepts
+    an on-link RA (prefix, default router, RDNSS) unless an explicit
+    `icmp` deny rule exists. Everything else (echo, errors, ND with a
+    bad hop limit) is evaluated as `FwEvaluateV6(Proto::Icmp)`. No
+    conntrack entry is made for ICMPv6.
 - **Read access** (snapshot rules, observe per-rule hit
   counters, read aggregate `Stats`) is unprivileged — the
   rule list is configuration, not secrets, and the
@@ -121,6 +135,11 @@ firewall except <seq>                           — allow the denial with that l
 firewall except add <dir:proto:addr/mask:port>  — add an exception
 ```
 
+Note: an `icmp` deny rule does not block IPv6 Neighbor Solicitation /
+Advertisement (hop limit 255), and `default in deny` does not stop
+RS/RA/Redirect: only an explicit `icmp` deny stops those (see the ICMPv6
+hook above).
+
 Examples:
 
 ```
@@ -137,7 +156,7 @@ gate on the cap.
 
 ## Threading & Locking Model
 
-- **Verdicts** (`FwEvaluate` / `FwEvaluateV6` from `Ipv4HandleIncoming`,
+- **Verdicts** (`FwEvaluate` / `FwEvaluateV6` / `FwEvaluateIcmpv6` from `Ipv4HandleIncoming`,
   `IfaceTx`, `Ipv6SendTcpSegment`, `Ipv6SendUdp` and
   `Ipv6HandleIncoming`) run on the network RX/TX path — IRQ/softirq
   context for received frames, the sender's context on TX. They must not

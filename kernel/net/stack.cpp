@@ -412,8 +412,8 @@ bool IfaceTxForGeneration(u32 iface_index, u64 expected_generation, const void* 
 
     const auto* eth = static_cast<const u8*>(frame);
     const u16 ether_type = (u16(eth[12]) << 8) | u16(eth[13]);
-    // Only IPv4 traffic flows through the firewall in v0. ARP /
-    // other ethertypes pass straight through; ARP is the L2
+    // Only IPv4 traffic is evaluated here (IPv6 evaluates in ipv6.cpp).
+    // ARP / other ethertypes pass straight through; ARP is the L2
     // discovery mechanism the firewall depends on, denying it
     // would break every IPv4 path.
     if (ether_type == kEtherTypeIpv4 && frame_len >= 14 + 20)
@@ -3427,12 +3427,6 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, Dn
     return NetDnsQueryA(iface_index, resolver_ip, name, kDnsOwnerKernel, out_receipt);
 }
 
-bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name)
-{
-    DnsQueryReceipt receipt = kInvalidDnsQueryReceipt;
-    return NetDnsQueryA(iface_index, resolver_ip, name, kDnsOwnerKernel, &receipt);
-}
-
 DnsResult NetDnsResultRead(DnsQueryReceipt receipt)
 {
     if (!DnsQueryReceiptIsValid(receipt))
@@ -3462,16 +3456,6 @@ DnsResult NetDnsResultRead(DnsQueryReceipt receipt)
         result = DnsResult{.resolved = true, .ip = current.result_ip, .superseded = false};
     sync::SpinLockRelease(g_dns_lock, flags);
     return result;
-}
-
-DnsResult NetDnsResultRead()
-{
-    const sync::IrqFlags flags = sync::SpinLockAcquire(g_dns_lock);
-    const DnsStateSnapshot snapshot = DnsStateReadLocked();
-    const DnsQueryReceipt receipt{
-        .binding = snapshot.binding, .transaction = snapshot.transaction, .owner = snapshot.owner};
-    sync::SpinLockRelease(g_dns_lock, flags);
-    return NetDnsResultRead(receipt);
 }
 
 // ---------------------------------------------------------------

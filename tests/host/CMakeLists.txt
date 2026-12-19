@@ -8066,3 +8066,6 @@ add_test(
     COMMAND Python3::Interpreter
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-fs-watch-modify-publishers.py"
 )
+
+# LG-net-dns-firewall (B35): e1000 RCTL must carry MPE so solicited-node NS arrives.
+add_host_test(e1000_rctl_mpe)

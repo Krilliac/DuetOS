@@ -201,6 +201,14 @@ Action FwEvaluateEgressIpv4Fragment(u8 raw_proto, Ipv4Address src_ip, Ipv4Addres
 Action FwEvaluateV6(Direction dir, Proto proto, const Ipv6Address& src_ip, const Ipv6Address& dst_ip, u16 src_port,
                     u16 dst_port, u8 tcp_flags = 0, u32* matched_index = nullptr);
 
+/// Evaluate one native ICMPv6 message (`icmp_type` is its first byte, `hop_limit` the IPv6 header's). Neighbor
+/// Solicitation/Advertisement with hop limit 255 are always allowed (the ND allowance: no rule or default policy
+/// can deny address resolution). Router Solicitation/Advertisement/Redirect with hop limit 255 obey explicit
+/// `Proto::Icmp` rules only; the default policy does not apply to them, so default-deny keeps SLAAC working.
+/// Every other ICMPv6 message (echo, errors, ND with a bad hop limit) is `FwEvaluateV6(dir, Proto::Icmp, ...)`.
+Action FwEvaluateIcmpv6(Direction dir, const Ipv6Address& src_ip, const Ipv6Address& dst_ip, u8 icmp_type, u8 hop_limit,
+                        u32* matched_index = nullptr);
+
 struct Stats
 {
     u64 ingress_checked;

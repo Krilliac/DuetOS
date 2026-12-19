@@ -689,13 +689,9 @@ inline constexpr bool DnsQueryReceiptIsValid(DnsQueryReceipt receipt)
 /// labels, interface missing, or unresolved L2 destination
 /// after direct ARP + gateway fallback attempts.
 ///
-/// DEPRECATED: receipt-less; pair it only with the receipt-less
-/// NetDnsResultRead(), which may observe another caller's answer. Kept
-/// solely for kernel/apps/browser.cpp until it moves to the receipt API;
-/// every other caller uses the receipt overloads. (Not [[deprecated]]: the
-/// kernel builds with -Werror and the browser still calls it.)
-bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name);
-
+/// Only the receipt-bearing overloads exist: a caller that holds no receipt
+/// cannot tell its own answer from another caller's.
+///
 /// Receipt-bearing DNS query start on behalf of `owner` (a PID, or
 /// kDnsOwnerKernel). `*out_receipt` is invalidated first and receives the
 /// exact interface generation + transaction + owner only if the UDP binding
@@ -706,13 +702,6 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u6
 /// Receipt-bearing DNS query start for a kernel-internal caller
 /// (owner = kDnsOwnerKernel).
 bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, DnsQueryReceipt* out_receipt);
-
-/// Snapshot of the latest DNS query state.
-///
-/// DEPRECATED: it observes whichever query is latest, so it can return the
-/// answer to someone else's query. Kept solely for kernel/apps/browser.cpp
-/// until it moves to NetDnsResultRead(receipt).
-DnsResult NetDnsResultRead();
 
 /// Read only the result belonging to `receipt`. A stale interface generation,
 /// superseded transaction, foreign owner, pending query, or invalid receipt

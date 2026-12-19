@@ -78,6 +78,11 @@ separate backend-match and safe-probe gates control hardware access. Key
 properties, pinned by `tests/host/test_nic_ids.cpp` and
 `tools/test/test-nic-id-classification-contract.py`:
 
+- **e1000 receive filter (B35):** `E1000EnableDatapath` programs RCTL via
+  `E1000RxControlWord()` with MPE (multicast promiscuous), because the
+  driver zeroes the MTA on every reset; the NIC therefore delivers all
+  LAN multicast to the stack, which has no multicast group-membership
+  filter (GAP, see Design-Decisions "e1000 multicast (B35)").
 - **The e1000 family classifiers are explicit ID allow-lists**, not
   ranges, while the functional gate contains only `100E` and `10D3`.
   Intel's igb (82575/I210/I350), igc (I225/I226), ixgbe

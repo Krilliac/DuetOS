@@ -1439,11 +1439,6 @@ void SocketFdRelease(u32 idx)
     ::duetos::net::SocketRelease(idx);
 }
 
-void SocketFdRetain(u32 idx)
-{
-    ::duetos::net::SocketRetain(idx);
-}
-
 bool SocketFdReadReady(u32 idx)
 {
     return ::duetos::net::SocketStreamReadReady(idx);

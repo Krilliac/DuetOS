@@ -68,7 +68,7 @@ bool Tx(void* raw, u32 iface_index, const void* frame, u64 frame_len)
     (void)Ipv6StatsRead();
     (void)UdpStatsRead();
     (void)DhcpLeaseRead(iface_index);
-    (void)NetDnsResultRead();
+    (void)NetDnsResultRead(kInvalidDnsQueryReceipt);
     (void)NetNtpResultRead();
     (void)firewall::FwStatsRead();
     (void)firewall::FwLogTotalCount();
@@ -368,7 +368,6 @@ int main()
     assert(binding_b.generation != binding_a.generation);
     ExpectNoArp(dns_server);
     DispatchDnsResponse(stale_dns);
-    assert(!NetDnsResultRead().resolved);
     assert(!NetDnsResultRead(stale_dns_receipt).resolved);
 
     // The fixed NTP port is likewise tied to the exact B transaction.
@@ -662,7 +661,7 @@ int main()
                 (void)Ipv6StatsRead();
                 (void)UdpStatsRead();
                 (void)DhcpLeaseRead(0);
-                (void)NetDnsResultRead();
+                (void)NetDnsResultRead(kInvalidDnsQueryReceipt);
                 (void)NetNtpResultRead();
                 assert(!NetDnsResultRead(stale_dns_receipt).resolved);
                 assert(!NetDnsResultRead(obsolete_dns_receipt).resolved);
@@ -765,7 +764,6 @@ int main()
     assert(NetStackUnbindInterface(binding_d, 0) == NetInterfaceUnbindResult::Unbound);
     ExpectNoArp(dns_server);
     assert(!DhcpLeaseRead(0).valid);
-    assert(!NetDnsResultRead().resolved);
     assert(!NetNtpResultRead().synced);
     assert(!NetDnsResultRead(stale_dns_receipt).resolved);
     assert(!NetDnsResultRead(obsolete_dns_receipt).resolved);

@@ -44,10 +44,6 @@ i64 SocketFdWrite(u32 idx, u64 user_src, u64 len, bool nonblocking = false);
 // Called from syscall_file.cpp's DoClose dispatch arm.
 void SocketFdRelease(u32 idx);
 
-// Called from syscall_clone.cpp's DoFork to bump the refcount on
-// each socket the parent has open so the child inherits live handles.
-void SocketFdRetain(u32 idx);
-
 // Non-blocking readiness probes for poll/select/epoll_wait.
 bool SocketFdReadReady(u32 idx);
 bool SocketFdWriteReady(u32 idx);

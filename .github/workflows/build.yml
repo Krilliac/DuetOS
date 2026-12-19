@@ -324,6 +324,7 @@ jobs:
           python3 tools/test/test-service-dormant-readiness-contract.py
           python3 tools/test/test-shell-dispatch-commandset-contract.py
           python3 tools/test/test-socket-ownership-dns-receipt-contract.py
+          python3 tools/test/test-e1000-rctl-mpe-contract.py
           python3 tools/test/test-subsys-irqsave-contract.py
           python3 tools/test/test-subsystem-isolation-pipe-contract.py
           python3 tools/test/test-sysvol-unavailable-contract.py

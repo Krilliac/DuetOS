@@ -20,8 +20,9 @@ WHY
     D-S7  kSockOpResolveA, the shell nslookup/net-test/wget resolvers and the
           net smoke used the receipt-less NetDnsQueryA/NetDnsResultRead pair,
           which reads whichever query is current: a concurrent resolver's
-          answer. Only kernel/apps/browser.cpp may still use it (another lane
-          converts it).
+          answer. Every caller now holds a DnsQueryReceipt (browser.cpp too),
+          and the receipt-less overloads plus the caller-less
+          SocketFdRetain are deleted so they cannot come back.
     B-S21 F_ADD_SEALS returned success without enforcing any seal.
 
     The behavioural halves live in tests/host/test_net_socket_ownership_deep,
@@ -104,11 +105,45 @@ class SocketOwnershipDnsReceiptContract(unittest.TestCase):
             "shell/shell_network.cpp",
             "shell/shell_wget.cpp",
             "net/net_smoke.cpp",
+            "net/tls_revocation_net.cpp",
+            "apps/browser.cpp",
         ):
             src = read(rel)
             self.assertIsNone(receiptless_read.search(src), rel)
             for call in receiptless_query.finditer(src):
                 self.assertIn("&", call.group(0), f"{rel}: receipt-less {call.group(0)}")
+
+    def test_receiptless_dns_overloads_are_gone(self) -> None:
+        # No kernel source may call or declare the receipt-less pair.
+        receiptless_read = re.compile(r"NetDnsResultRead\(\s*\)")
+        for path in sorted(KERNEL.rglob("*")):
+            if path.suffix not in (".cpp", ".h", ".inc"):
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            self.assertIsNone(receiptless_read.search(text), f"{path.relative_to(ROOT)}: NetDnsResultRead()")
+        # Every declaration/definition of the pair in the stack takes a receipt.
+        decl_query = re.compile(r"^bool NetDnsQueryA\(([^;{]*)\)\s*[;{]", re.M)
+        decl_read = re.compile(r"^DnsResult NetDnsResultRead\(([^;{()]*)\)\s*[;{]", re.M)
+        for rel in ("net/stack.h", "net/stack.cpp"):
+            src = read(rel)
+            queries = decl_query.findall(src)
+            reads = decl_read.findall(src)
+            self.assertTrue(queries, f"{rel}: no NetDnsQueryA declaration found")
+            self.assertTrue(reads, f"{rel}: no NetDnsResultRead declaration found")
+            for args in queries:
+                self.assertIn("DnsQueryReceipt*", args, f"{rel}: receipt-less NetDnsQueryA({args})")
+            for args in reads:
+                self.assertIn("DnsQueryReceipt", args, f"{rel}: receipt-less NetDnsResultRead({args})")
+            for args in queries + reads:
+                self.assertNotRegex(
+                    args, r"DnsQueryReceipt\s*\*\s*\w*\s*=", f"{rel}: receipt parameter has a default ({args})"
+                )
+
+    def test_caller_less_socket_fd_retain_is_gone(self) -> None:
+        for rel in ("subsystems/linux/syscall_socket.cpp", "subsystems/linux/syscall_socket.h"):
+            self.assertNotIn("SocketFdRetain", read(rel), rel)
+        for path in sorted(KERNEL.rglob("*.cpp")):
+            self.assertNotIn("SocketFdRetain", path.read_text(encoding="utf-8", errors="replace"), str(path))
 
     def test_dns_receipt_carries_owner(self) -> None:
         header = read("net/stack.h")

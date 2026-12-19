@@ -1264,6 +1264,54 @@ Action FwEvaluateV6(Direction dir, Proto proto, const Ipv6Address& src_ip, const
     return verdict;
 }
 
+Action FwEvaluateIcmpv6(Direction dir, const Ipv6Address& src_ip, const Ipv6Address& dst_ip, u8 icmp_type, u8 hop_limit,
+                        u32* matched_index)
+{
+    // RFC 4861 ND messages (RS 133, RA 134, NS 135, NA 136, Redirect 137) are only valid with hop limit 255.
+    const bool nd_message = hop_limit == 255u && icmp_type >= 133u && icmp_type <= 137u;
+    if (!nd_message)
+        return FwEvaluateV6(dir, Proto::Icmp, src_ip, dst_ip, 0, 0, 0, matched_index);
+
+    // NS/NA are the link's address resolution: no rule and no default policy may deny them, or an ICMP deny rule
+    // would cut IPv6 off from its neighbours. RS/RA/Redirect change host configuration, so explicit rules apply to
+    // them, but the default policy does not (default-deny must not break SLAAC unless the operator says so).
+    const bool always_allowed = icmp_type == 135u || icmp_type == 136u;
+    const u64 now = ::duetos::time::TickCount();
+    u32 matched = kFwMaxRules;
+    Action verdict = Action::Allow;
+
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_firewall_lock);
+    if (dir == Direction::Ingress)
+        ++g_stats.ingress_checked;
+    else
+        ++g_stats.egress_checked;
+    if (!always_allowed)
+    {
+        for (u32 i = 0; i < kFwMaxRules; ++i)
+        {
+            if (!RuleMatchesV6(g_rules[i], dir, Proto::Icmp, src_ip, dst_ip, 0, 0))
+                continue;
+            matched = i;
+            ++g_rules[i].hits;
+            verdict = g_rules[i].action;
+            if (verdict == Action::Deny)
+            {
+                if (dir == Direction::Ingress)
+                    ++g_stats.ingress_denied;
+                else
+                    ++g_stats.egress_denied;
+                (void)LogDenialV6Locked(dir, Proto::Icmp, src_ip, dst_ip, 0, 0, i, now);
+            }
+            break;
+        }
+    }
+    sync::SpinLockRelease(g_firewall_lock, flags);
+
+    if (matched_index != nullptr)
+        *matched_index = matched;
+    return verdict;
+}
+
 Stats FwStatsRead()
 {
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_firewall_lock);

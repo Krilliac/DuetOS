@@ -22,6 +22,7 @@
 #include "net/cookies.h"
 #include "net/firewall.h"
 #include "net/http.h"
+#include "net/ipv6.h"
 #include "net/socket.h"
 #include "net/stack.h"
 #include "net/tcp.h"
@@ -2171,6 +2172,124 @@ void TestWave11Ipv6PrefixFirewallRules()
     firewall::FwInit();
 }
 
+// -----------------------------------------------------------------
+// S9: ICMPv6 ingress and egress go through the firewall (LG-net-dns-firewall)
+// -----------------------------------------------------------------
+void TestS9Icmpv6FirewallCoverage()
+{
+    ResetNetStackForTest();
+    firewall::FwInit();
+    firewall::ConntrackReset();
+
+    // Modified EUI-64 link-local address of kHostMac (RFC 4291 appendix A).
+    const Ipv6Address our_ll{{0xFE, 0x80, 0, 0, 0, 0, 0, 0, static_cast<u8>(kHostMac.octets[0] ^ 0x02),
+                              kHostMac.octets[1], kHostMac.octets[2], 0xFF, 0xFE, kHostMac.octets[3],
+                              kHostMac.octets[4], kHostMac.octets[5]}};
+    const Ipv6Address peer_ll{{0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0x50, 0x54, 0, 0xFF, 0xFE, 0xAA, 0xBB, 0xCC}};
+    const Ipv6Address all_nodes{{0xFF, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}};
+
+    // Build and inject one ICMPv6 message (`body` follows the 4-byte header).
+    auto inject =
+        [&](const Ipv6Address& src, const Ipv6Address& dst, u8 type, const u8* body, u32 body_len, u8 hop_limit)
+    {
+        u8 frame[160] = {};
+        std::memcpy(frame, kHostMac.octets, 6);
+        std::memcpy(frame + 6, kPeerMac.octets, 6);
+        frame[12] = 0x86;
+        frame[13] = 0xDD;
+        u8 msg[96] = {};
+        msg[0] = type;
+        std::memcpy(msg + 4, body, body_len);
+        const u32 msg_len = 4u + body_len;
+        const u16 ck = Ipv6PseudoChecksum(src, dst, 58, msg, msg_len);
+        msg[2] = static_cast<u8>(ck >> 8);
+        msg[3] = static_cast<u8>(ck & 0xFF);
+        const u64 hlen = Ipv6HeaderBuild(frame + 14, src, dst, 58, static_cast<u16>(msg_len), hop_limit);
+        std::memcpy(frame + 14 + hlen, msg, msg_len);
+        NetStackInjectRx(0, frame, 14 + hlen + msg_len);
+    };
+    const u8 echo_body[8] = {0, 1, 0, 1, 'p', 'i', 'n', 'g'};
+    u8 ns_body[20] = {};
+    std::memcpy(ns_body + 4, our_ll.octets, 16);
+    const u8 ra_body[12] = {64, 0, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 0};
+
+    auto deny_icmp = [&](firewall::Direction dir)
+    {
+        firewall::FwRuleV6 r{};
+        r.dir = dir;
+        r.proto = firewall::Proto::Icmp;
+        r.src_port = {0, 0xFFFFu};
+        r.dst_port = {0, 0xFFFFu};
+        r.action = firewall::Action::Deny;
+        return firewall::FwAddRuleV6(r);
+    };
+
+    // 0. Baseline with no rules: an echo request is answered.
+    {
+        const u32 tx0 = g_tx.ipv6_tx_count;
+        inject(peer_ll, our_ll, 128, echo_body, sizeof(echo_body), 64);
+        EXPECT_EQ(g_tx.ipv6_tx_count, tx0 + 1u);
+    }
+
+    // 1. Ingress deny ICMP: echo request and Router Advertisement are dropped
+    //    before HandleIcmpv6 (rx_icmpv6 does not move); a Neighbor
+    //    Solicitation (hop 255) still reaches ND and is answered.
+    const u32 deny_in = deny_icmp(firewall::Direction::Ingress);
+    EXPECT_TRUE(deny_in != firewall::kFwMaxRules);
+    {
+        const u32 tx0 = g_tx.ipv6_tx_count;
+        const u64 rx0 = Ipv6StatsRead().rx_icmpv6;
+        const u64 denied0 = firewall::FwStatsRead().ingress_denied;
+        inject(peer_ll, our_ll, 128, echo_body, sizeof(echo_body), 64);
+        inject(peer_ll, all_nodes, 134, ra_body, sizeof(ra_body), 255);
+        EXPECT_EQ(g_tx.ipv6_tx_count, tx0);
+        EXPECT_EQ(Ipv6StatsRead().rx_icmpv6, rx0);
+        EXPECT_EQ(firewall::FwStatsRead().ingress_denied, denied0 + 2u);
+
+        const u64 ns0 = Ipv6StatsRead().nd_solicit_rx;
+        inject(peer_ll, our_ll, 135, ns_body, sizeof(ns_body), 255);
+        EXPECT_EQ(Ipv6StatsRead().nd_solicit_rx, ns0 + 1u);
+        EXPECT_EQ(g_tx.ipv6_tx_count, tx0 + 1u);
+    }
+    firewall::FwRemove(deny_in);
+
+    // 2. Egress deny ICMP: the echo reply and the Router Solicitation are
+    //    refused; the Neighbor Advertisement answering a NS still goes out.
+    const u32 deny_out = deny_icmp(firewall::Direction::Egress);
+    EXPECT_TRUE(deny_out != firewall::kFwMaxRules);
+    {
+        const u32 tx0 = g_tx.ipv6_tx_count;
+        inject(peer_ll, our_ll, 128, echo_body, sizeof(echo_body), 64);
+        EXPECT_EQ(g_tx.ipv6_tx_count, tx0);
+        EXPECT_FALSE(Ipv6SendRouterSolicitation(0));
+        EXPECT_EQ(g_tx.ipv6_tx_count, tx0);
+        inject(peer_ll, our_ll, 135, ns_body, sizeof(ns_body), 255);
+        EXPECT_EQ(g_tx.ipv6_tx_count, tx0 + 1u);
+    }
+    firewall::FwRemove(deny_out);
+
+    // 3. Default-deny ingress must not break neighbour discovery: the NS is
+    //    answered, an echo request is dropped.
+    firewall::FwSetDefaultPolicy(firewall::Direction::Ingress, firewall::Action::Deny);
+    {
+        const u32 tx0 = g_tx.ipv6_tx_count;
+        inject(peer_ll, our_ll, 135, ns_body, sizeof(ns_body), 255);
+        EXPECT_EQ(g_tx.ipv6_tx_count, tx0 + 1u);
+        inject(peer_ll, our_ll, 128, echo_body, sizeof(echo_body), 64);
+        EXPECT_EQ(g_tx.ipv6_tx_count, tx0 + 1u);
+    }
+    firewall::FwSetDefaultPolicy(firewall::Direction::Ingress, firewall::Action::Allow);
+
+    // 4. With the rules gone everything flows again.
+    {
+        const u32 tx0 = g_tx.ipv6_tx_count;
+        inject(peer_ll, our_ll, 128, echo_body, sizeof(echo_body), 64);
+        EXPECT_EQ(g_tx.ipv6_tx_count, tx0 + 1u);
+        EXPECT_TRUE(Ipv6SendRouterSolicitation(0));
+    }
+    firewall::FwInit();
+}
+
 } // namespace
 
 int main()
@@ -2191,5 +2310,6 @@ int main()
     TestDhcpAckArpSeedingAndSpoofRejection();
     TestWave10Ipv6ConntrackAndLoopbackIsolation();
     TestWave11Ipv6PrefixFirewallRules();
+    TestS9Icmpv6FirewallCoverage();
     return duetos_host_test::finish_main("net_security_hardening");
 }

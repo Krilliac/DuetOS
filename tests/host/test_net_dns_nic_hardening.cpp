@@ -369,15 +369,16 @@ void TestDnsHardening()
     ResetStack();
     Ipv4Address out{};
 
+    DnsQueryReceipt bad_receipt = kInvalidDnsQueryReceipt;
     // 1. EncodeDnsName rejects empty, leading dot, double dot, control/space, >63B label.
-    EXPECT_FALSE(NetDnsQueryA(0, kDnsServerIp, ""));
-    EXPECT_FALSE(NetDnsQueryA(0, kDnsServerIp, "."));
-    EXPECT_FALSE(NetDnsQueryA(0, kDnsServerIp, ".example.com"));
-    EXPECT_FALSE(NetDnsQueryA(0, kDnsServerIp, "a..b.com"));
-    EXPECT_FALSE(NetDnsQueryA(0, kDnsServerIp, "bad host.com"));
-    EXPECT_FALSE(NetDnsQueryA(0, kDnsServerIp, "bad\nhost.com"));
+    EXPECT_FALSE(NetDnsQueryA(0, kDnsServerIp, "", &bad_receipt));
+    EXPECT_FALSE(NetDnsQueryA(0, kDnsServerIp, ".", &bad_receipt));
+    EXPECT_FALSE(NetDnsQueryA(0, kDnsServerIp, ".example.com", &bad_receipt));
+    EXPECT_FALSE(NetDnsQueryA(0, kDnsServerIp, "a..b.com", &bad_receipt));
+    EXPECT_FALSE(NetDnsQueryA(0, kDnsServerIp, "bad host.com", &bad_receipt));
+    EXPECT_FALSE(NetDnsQueryA(0, kDnsServerIp, "bad\nhost.com", &bad_receipt));
     const std::string long_label = std::string(64, 'a') + ".com";
-    EXPECT_FALSE(NetDnsQueryA(0, kDnsServerIp, long_label.c_str()));
+    EXPECT_FALSE(NetDnsQueryA(0, kDnsServerIp, long_label.c_str(), &bad_receipt));
     EXPECT_EQ(g_tx.tx_count, 0u);
 
     auto run_case = [&](const char* hostname, std::vector<u8> (*builder)(u16, const u8*, u32), Ipv4Address* res_out)
