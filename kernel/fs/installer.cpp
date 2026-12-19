@@ -28,6 +28,7 @@
 #include "fs/fat32.h"
 #include "fs/fat32_internal.h"
 #include "fs/gpt.h"
+#include "fs/installer_rollback.h"
 #include "fs/mount.h"
 #include "fs/ramfs.h"
 #include "fs/system_reserved.h"
@@ -617,6 +618,136 @@ bool PersistSlotState(const fat32::Volume* vol, const boot_slot::State& state)
     return PersistSlotStateWithRoot(vol, state, nullptr);
 }
 
+// Boot-time repair of a half-promoted boot-slot file. WriteFileReplacing ends
+// with Fat32ReplaceAtPathPreservingOld, which retires the final name before it
+// re-creates it, so a power cut (or a failed re-create) in between leaves the
+// final absent (or cut short) beside a verified, flushed `<name>.tmp`. Nothing
+// else promotes that copy: GRUB would find no grub.cfg and the updater would
+// read no record. For the three small files the copy is read back, checked
+// complete and promoted through the same replace (which resumes from a matching
+// staging copy). A staging copy that fails the check while the final is absent
+// holds nothing recoverable and would block every later replace of that name
+// (the replace refuses a non-matching staging file), so it is deleted.
+// Slot kernels are NOT promoted: their size is unknown here, so a partial
+// stage cannot be told from a whole one; the updater stages only the inactive
+// slot and flips `pending` after staging, so an orphan copy is never the only
+// bootable image. One for a slot the record does not use is dropped, one for an
+// active or pending slot is kept and reported.
+// Returns true when a valid record is on the volume afterwards, or when the
+// volume holds no boot-slot layout at all. Task context; a read-only volume is
+// left alone (returns false only when it holds a layout but no usable record).
+bool RecoverBootSlotFiles(const fat32::Volume* esp)
+{
+    namespace bs = fs::boot_slot;
+    if (esp == nullptr)
+        return false;
+    const auto regular = [&](const char* path, fat32::DirEntry* out) -> bool
+    { return fat32::Fat32LookupPath(esp, path, out) && (out->attributes & fat32::internal::kAttrDirectory) == 0; };
+    const auto record_valid = [](const u8* b, u64 n) -> bool
+    {
+        bs::State st{};
+        return n > 0 && b[n - 1] == '\n' && bs::Parse(b, n, &st) && st.valid;
+    };
+    const auto cfg_valid = [](const u8* b, u64 n) -> bool { return bs::GrubCfgLooksComplete(b, n); };
+    const auto env_valid = [](const u8* b, u64 n) -> bool
+    {
+        constexpr char kHeader[] = "# GRUB Environment Block\n";
+        if (n != bs::kGrubEnvBytes)
+            return false;
+        for (u64 i = 0; kHeader[i] != '\0'; ++i)
+        {
+            if (b[i] != static_cast<u8>(kHeader[i]))
+                return false;
+        }
+        return true;
+    };
+    u8 buf[bs::kGrubCfgWithRootCapacity];
+    // Whole-file read of a regular file no larger than `cap`; 0 on any failure.
+    const auto read_small = [&](const fat32::DirEntry& e, u64 cap) -> u64
+    {
+        if (e.size_bytes == 0 || e.size_bytes > cap || cap > sizeof(buf))
+            return 0;
+        const i64 n = fat32::Fat32ReadFile(esp, &e, buf, cap);
+        return n == static_cast<i64>(e.size_bytes) ? static_cast<u64>(n) : 0;
+    };
+    const bool writable = !fat32::Fat32VolumeIsReadOnly(esp);
+    SystemFileWriteScope system_scope(esp);
+
+    const auto promote = [&](const char* final_path, u64 cap, bool (*valid)(const u8*, u64))
+    {
+        char staging[260];
+        fat32::DirEntry se{};
+        fat32::DirEntry fe{};
+        if (!writable || !MakeStagingPath(final_path, staging, sizeof(staging)) || !regular(staging, &se))
+            return;
+        const bool final_present = regular(final_path, &fe);
+        if (final_present)
+        {
+            const u64 fn = read_small(fe, cap);
+            if (fn != 0 && valid(buf, fn))
+                return; // final is whole; the next WriteFileReplacing clears the stale staging copy
+        }
+        const u64 n = read_small(se, cap);
+        if (n == 0 || !valid(buf, n))
+        {
+            // Nothing recoverable. With the final absent this copy would make
+            // every later replace of the name fail, so drop it.
+            if (!final_present)
+                (void)fat32::Fat32DeleteAtPath(esp, staging);
+            return;
+        }
+        const fat32::Fat32ReplaceStatus st = fat32::Fat32ReplaceAtPathPreservingOld(esp, final_path, staging, buf, n);
+        if (st == fat32::Fat32ReplaceStatus::Committed || st == fat32::Fat32ReplaceStatus::CommittedStagingRetained)
+            core::LogWithString(core::LogLevel::Warn, "fs/installer", "boot-slot file promoted from staging copy",
+                                "path", final_path);
+        else
+            core::LogWithString(core::LogLevel::Warn, "fs/installer", "boot-slot file staging promotion failed", "path",
+                                final_path);
+    };
+    // Record first: it is the authority the other two derive from.
+    promote(bs::kSlotStateFilePath, 256, +record_valid);
+    promote(bs::kGrubCfgPath, bs::kGrubCfgWithRootCapacity, +cfg_valid);
+    promote(bs::kGrubEnvPath, bs::kGrubEnvBytes, +env_valid);
+
+    fat32::DirEntry rec_entry{};
+    bs::State rec{};
+    bool have_record = false;
+    if (regular(bs::kSlotStateFilePath, &rec_entry))
+    {
+        const u64 n = read_small(rec_entry, 256);
+        have_record = n != 0 && record_valid(buf, n) && bs::Parse(buf, n, &rec) && rec.valid;
+    }
+    if (writable && have_record)
+    {
+        const bs::Slot slots[2] = {bs::Slot::kA, bs::Slot::kB};
+        for (const bs::Slot s : slots)
+        {
+            const char* final_path = bs::SlotKernelPath(s);
+            char staging[260];
+            fat32::DirEntry e{};
+            if (final_path == nullptr || !MakeStagingPath(final_path, staging, sizeof(staging)) ||
+                !regular(staging, &e) || fat32::Fat32LookupPath(esp, final_path, &e))
+                continue;
+            if (rec.active == s || rec.pending == s)
+            {
+                static constinit bool s_kept_logged = false;
+                if (!__atomic_exchange_n(&s_kept_logged, true, __ATOMIC_RELAXED))
+                    core::LogWithString(core::LogLevel::Warn, "fs/installer",
+                                        "slot kernel missing; its staging copy is kept, not promoted", "path",
+                                        final_path);
+                continue;
+            }
+            (void)fat32::Fat32DeleteAtPath(esp, staging);
+            core::LogWithString(core::LogLevel::Warn, "fs/installer",
+                                "orphan slot-kernel staging copy dropped; re-apply the update", "path", final_path);
+        }
+    }
+    if (have_record)
+        return true;
+    fat32::DirEntry layout{};
+    return !fat32::Fat32LookupPath(esp, "/boot/grub", &layout);
+}
+
 const char* StatusName(Status s)
 {
     switch (s)
@@ -825,6 +956,10 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
     const u32 sys_handle = storage::PartitionBlockDeviceCreate("install_sys", block_handle, sys_first, sys_last);
     const u32 crash_handle =
         storage::PartitionBlockDeviceCreate("install_crash", block_handle, crash_first, crash_last);
+    // From here every early return unregisters whatever was created (devices,
+    // probed FAT32 volumes, mounts). Declared after owned_guard, so it is
+    // destroyed first: the devices go before their owned-region rows.
+    InstallPartitionRollback part_guard(esp_handle, sys_handle, crash_handle);
     if (esp_handle == storage::kBlockHandleInvalid || sys_handle == storage::kBlockHandleInvalid ||
         crash_handle == storage::kBlockHandleInvalid)
     {
@@ -950,6 +1085,7 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
         core::Log(core::LogLevel::Error, "fs/installer", "Install: VfsMount(/esp) failed");
         return Status::EspMountFailed;
     }
+    part_guard.mounts[0] = esp_mount;
     const FsType sys_fs_type = use_duetfs_system ? FsType::DuetFs : FsType::Fat32;
     const MountId sys_mount = VfsMount("/system", sys_fs_type, InstallerMountKey(sys_fs_type, sys_handle, sys_vol_idx));
     if (sys_mount == kInvalidMountId)
@@ -957,6 +1093,7 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
         core::Log(core::LogLevel::Error, "fs/installer", "Install: VfsMount(/system) failed");
         return Status::SystemMountFailed;
     }
+    part_guard.mounts[1] = sys_mount;
 
     out_report->disk_handle = block_handle;
     out_report->esp_handle = esp_handle;
@@ -975,6 +1112,7 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
     out_report->slot_b_staged = stage_report.slot_b_staged;
     out_report->duetfs_sentinel_written = duetfs_sentinel_written;
 
+    part_guard.Commit();
     owned_guard.Commit();
     core::Log(core::LogLevel::Info, "fs/installer", "Install: complete");
     return Status::Ok;

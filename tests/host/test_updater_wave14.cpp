@@ -24,6 +24,7 @@
 //   kernel/crypto/sha512.cpp
 //   kernel/crypto/ed25519.cpp
 
+#include "boot_slot_spinlock_shim.h"
 #include "crypto_host_shims.h"
 #include "fs/boot_slot.h"
 #include "fs/fat32.h"
@@ -421,6 +422,13 @@ bool PersistSlotStateWithRoot(const fat32::Volume* vol, const boot_slot::State& 
 bool PersistSlotState(const fat32::Volume* vol, const boot_slot::State& state)
 {
     return PersistSlotStateWithRoot(vol, state, nullptr);
+}
+
+// The boot-time staging repair is exercised against the real FAT32 driver in
+// test_system_reserved_w2r; this in-memory ESP never holds a half-promoted file.
+bool RecoverBootSlotFiles(const fat32::Volume*)
+{
+    return true;
 }
 
 // The boot-attempt grub.cfg reconcile is exercised by
@@ -940,6 +948,50 @@ void TestCommitRefusesUnbootedPendingSlot()
     EXPECT_EQ(bs::BeginInstall(staged, bs::Slot::kB).pending_epoch, 0ull);
 }
 
+// A slot record that existed but no longer loads is never rebuilt from
+// Default(): doing so resets installed_epoch (the anti-rollback floor), so an
+// epoch-1 bundle would be accepted again. Apply refuses with InvalidSlotState,
+// stages nothing and leaves the in-RAM floor alone; a damaged record is left
+// as it is for the operator.
+void TestLostRecordRefusesApply()
+{
+    namespace bs = duetos::fs::boot_slot;
+    using namespace duetos::fs::updater;
+
+    for (int damaged = 0; damaged < 2; ++damaged)
+    {
+        SeedInitialEsp(/*initial_epoch=*/5);
+        const std::string junk = "\x01\x02 not a slot record";
+        if (damaged != 0)
+        {
+            bs::State probe{};
+            EXPECT_FALSE(bs::Parse(reinterpret_cast<const u8*>(junk.data()), junk.size(), &probe));
+            g_esp.files[bs::kSlotStateFilePath].assign(junk.begin(), junk.end());
+        }
+        else
+        {
+            g_esp.files.erase(bs::kSlotStateFilePath); // kernel A still on the ESP
+        }
+        const u32 writes_before = g_esp.write_ops;
+        UpdateApplyResult res{};
+        EXPECT_EQ(
+            UpdaterApplyBundle(&g_esp.vol, kBundleEpoch2KernelOnly, sizeof(kBundleEpoch2KernelOnly), kKey1Pub, 0, &res),
+            UpdateStatus::InvalidSlotState);
+        EXPECT_EQ(res.status, UpdateStatus::InvalidSlotState);
+        EXPECT_EQ(g_esp.write_ops, writes_before);
+        EXPECT_TRUE(g_esp.files.find("/boot/duetos-kernel-b.elf") == g_esp.files.end());
+        EXPECT_TRUE(g_esp.files.find("/boot/duetos-kernel-b.elf.tmp") == g_esp.files.end());
+        EXPECT_EQ(bs::CurrentState().installed_epoch, 5ull);
+        EXPECT_EQ(UpdaterBeginBootAttempt(&g_esp.vol, bs::Slot::kA, nullptr), UpdateStatus::InvalidSlotState);
+        EXPECT_EQ(g_esp.write_ops, writes_before);
+        EXPECT_EQ(bs::CurrentState().installed_epoch, 5ull);
+        if (damaged != 0)
+            EXPECT_TRUE(ReadEspString(bs::kSlotStateFilePath) == junk);
+        else
+            EXPECT_TRUE(g_esp.files.find(bs::kSlotStateFilePath) == g_esp.files.end());
+    }
+}
+
 int main()
 {
     TestBuiltInSelfTests();
@@ -947,5 +999,6 @@ int main()
     TestAbApplyCommitRollbackAndZeroWriteFailClosed();
     TestCommitRefusesUnbootedPendingSlot();
     TestGrubCfgRootAndUuidFallback();
+    TestLostRecordRefusesApply();
     return ::duetos_host_test::finish_main("updater_wave14");
 }

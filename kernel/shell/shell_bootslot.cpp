@@ -60,15 +60,32 @@ bool PersistSlotState(const bs::State& st)
 }
 
 // The record a state-changing subcommand transitions from: the ESP's
-// /boot/duetos-slot.cfg when it holds one, else the in-RAM state.
-bs::State LoadSlotRecord()
+// /boot/duetos-slot.cfg when it holds one (after the boot-time staging
+// recovery), else the in-RAM state. `*record_lost` is set when the ESP shows a
+// record existed but it no longer loads; the returned state is then not a
+// record and install / force-fail must refuse (persisting it would reset the
+// anti-rollback epoch). `rollback` is the explicit re-seed.
+bs::State LoadSlotRecord(bool* record_lost)
 {
+    *record_lost = false;
     const auto* vol = ::duetos::fs::installer::FindBootSlotVolume();
     bs::State rec{};
-    if (vol != nullptr && ::duetos::fs::updater::UpdaterLoadEspState(vol, &rec) && rec.valid)
-        return rec;
+    if (vol != nullptr)
+    {
+        if (!::duetos::fs::updater::UpdaterResolveEspRecord(vol, &rec))
+        {
+            *record_lost = true;
+            return rec;
+        }
+        if (rec.valid)
+            return rec;
+    }
     return bs::CurrentState();
 }
+
+constexpr const char kRecordLostMsg[] =
+    "BOOTSLOT: the boot-slot record on the ESP is lost or unreadable; refusing to rebuild it. "
+    "BOOTSLOT ROLLBACK re-seeds it (the anti-rollback epoch restarts).";
 
 bs::Slot SlotFromArg(const char* arg)
 {
@@ -148,7 +165,13 @@ void CmdBootslot(u32 argc, char** argv)
         // staged the kernel image at the canonical SlotKernelPath
         // before invoking this command; we log the path for the
         // operator's benefit.
-        const auto cur = LoadSlotRecord();
+        bool record_lost = false;
+        const auto cur = LoadSlotRecord(&record_lost);
+        if (record_lost)
+        {
+            ConsoleWriteln(kRecordLostMsg);
+            return;
+        }
         const auto next = bs::BeginInstall(cur, target);
         if (!next.valid)
         {
@@ -169,7 +192,13 @@ void CmdBootslot(u32 argc, char** argv)
     {
         if (!RequireAdmin("BOOTSLOT"))
             return;
-        const auto cur = LoadSlotRecord();
+        bool record_lost = false;
+        auto cur = LoadSlotRecord(&record_lost);
+        if (record_lost)
+        {
+            ConsoleWriteln("BOOTSLOT ROLLBACK: re-seeding a lost boot-slot record (anti-rollback epoch restarts)");
+            cur = bs::Default();
+        }
         const auto next = bs::Rollback(cur);
         bs::SetCurrentState(next);
         if (!PersistSlotState(next))
@@ -189,7 +218,13 @@ void CmdBootslot(u32 argc, char** argv)
         // tries_remaining=0 and roll back to last_healthy on the
         // next boot. Useful for end-to-end rollback verification
         // from inside a running system.
-        auto cur = LoadSlotRecord();
+        bool record_lost = false;
+        auto cur = LoadSlotRecord(&record_lost);
+        if (record_lost)
+        {
+            ConsoleWriteln(kRecordLostMsg);
+            return;
+        }
         cur.tries_remaining = 0;
         bs::SetCurrentState(cur);
         if (!PersistSlotState(cur))

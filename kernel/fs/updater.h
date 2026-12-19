@@ -167,6 +167,16 @@ UpdateStatus VerifyBundleWithKeyTable(const u8* bundle, u64 bundle_len, const Tr
 /// Returns true if a valid on-disk state file was read and parsed.
 bool UpdaterLoadEspState(const fat32::Volume* esp_vol, boot_slot::State* out_state);
 
+/// The record the updater transitions from, after repairing a half-promoted
+/// record / grub.cfg / grubenv (`installer::RecoverBootSlotFiles`). Returns
+/// false -- and `*out_state` is Default() with valid=false -- when a record
+/// existed but no longer loads (the record, its staging copy or a slot kernel
+/// is on the ESP): callers must not persist over it, since rebuilding it from
+/// Default() would reset the anti-rollback epoch. `UpdaterRollback` is the
+/// explicit operator re-seed. Returns true for a loaded record and for a fresh
+/// ESP with no slot files (RAM fallback in `*out_state`).
+bool UpdaterResolveEspRecord(const fat32::Volume* esp_vol, boot_slot::State* out_state);
+
 /// Verify and apply a signed `DUPK` update bundle onto `esp_vol`:
 ///   1. Validates ESP writability and loads persisted slot state.
 ///   2. Enforces signature, payload SHA-256, structural bounds, and

@@ -5766,6 +5766,7 @@ target_sources(
 # before confirming health (epoch / pending survive) and charges a boot
 # attempt per pending-slot boot (tries reach 0, GRUB falls back, rollback).
 add_host_test(w2k_boot_slot_accounting)
+target_link_libraries(test_w2k_boot_slot_accounting PRIVATE Threads::Threads)
 target_sources(
     test_w2k_boot_slot_accounting
     PRIVATE
@@ -6013,6 +6014,7 @@ host_kernel_function(system_reserved_w2r fs/installer.cpp "bool HasBootLayout" w
 host_kernel_function(system_reserved_w2r fs/installer.cpp "u64 GenerateGrubCfg" w2r_inst_generate_grub_cfg)
 host_kernel_function(system_reserved_w2r fs/installer.cpp "bool PersistSlotStateWithRoot" w2r_inst_persist_slot_state_with_root)
 host_kernel_function(system_reserved_w2r fs/installer.cpp "bool StageBootArtifacts" w2r_inst_stage_boot_artifacts)
+host_kernel_function(system_reserved_w2r fs/installer.cpp "bool RecoverBootSlotFiles" w2r_inst_recover_boot_slot_files)
 # w2r slice 2: system-volume selection from the install record (SYSVOL.DAT,
 # fs/system_volume.cpp) on five RAM disks (three GPT partitions, two
 # whole-device), GPT registry and partition mapping stubbed; and the gate
@@ -7434,3 +7436,9 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/mm/dma.cpp"
 )
 target_link_libraries(test_mm_zone_w4 PRIVATE Threads::Threads)
+
+# L02 item 4: Install() unregisters the partition devices / FAT32 volumes /
+# mounts it created on every failure after the creates (RAII guard, compiled
+# verbatim, plus a source-shape scan that installer.cpp arms and commits it).
+add_host_test(installer_partition_rollback_l02)
+target_compile_definitions(test_installer_partition_rollback_l02 PRIVATE DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")

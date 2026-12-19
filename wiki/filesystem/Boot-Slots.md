@@ -114,6 +114,16 @@ ESP record is authoritative: the in-RAM copy is never persisted without
 loading the record first (the shell's `bootslot install / rollback /
 force-fail` transition the loaded record too).
 
+The in-RAM copy is guarded by a private leaf IRQ-saving spinlock inside
+`boot_slot.cpp` (`g_current_lock`): `CurrentState()` / `SetCurrentState()`
+each take it once, so a snapshot is always one whole `State`, never one torn
+between the boot, heartbeat and shell threads (the 24-byte struct used to be
+copied unlocked). It does not make `CurrentState -> modify -> SetCurrentState`
+atomic (only the boot-thread cmdline hand-off does that, before the heartbeat
+and shell run) and it does not serialise load / modify / persist of the ESP
+record. Test: `TestCurrentStateNeverTorn` (two writers, one reader; the TSan
+lane is the deterministic RED).
+
 The same cmdline parse latches the **running slot**
 (`boot_slot::BootRunningSlot()`, one atomic byte), kept apart from the
 record's `active`: while an install is pending they differ. The
@@ -329,20 +339,49 @@ the state file (GRUB script can't tokenise key=value text); instead
 the cfg is regenerated on every persist:
 
 ```
+insmod all_video         # video setup, copied from boot/grub/grub.cfg
+set gfxmode=1024x768x32
+set gfxpayload=keep
+function duetos_heap_headroom { ... }   # GRUB 2.12 EFI 1 MiB heap pad
 set timeout=3
 set default=0            # active slot (pending only via the grubenv counter)
 set fallback="2"         # legacy only; the counter branch puts a granted
                          # pending slot first: default=<pending>, fallback="<active> 2"
 menuentry "DuetOS (slot a)" {        # entry 0
     ... multiboot2 /boot/duetos-kernel-a.elf slot=a
+    duetos_heap_headroom
+    boot
 }
 menuentry "DuetOS (slot b)" {        # entry 1
     ... multiboot2 /boot/duetos-kernel-b.elf slot=b
+    duetos_heap_headroom
+    boot
 }
 menuentry "DuetOS (legacy single-kernel, system partition)" {  # entry 2
     ... multiboot2 /boot/duetos-kernel.elf
+    duetos_heap_headroom
+    boot
 }
 ```
+
+**GRUB 2.12 EFI heap headroom.** The generated cfg defines
+`duetos_heap_headroom` once (the same 1 MiB build-and-free string as
+`boot/grub/grub.cfg`) and calls it between `multiboot2` and `boot` in every
+entry. Without it GRUB x86_64-efi can call through the NULL
+`SystemTable->BootServices` after `ExitBootServices` (OVMF `#UD` at RIP
+~0x2129, no kernel banner), depending on the kernel image's size; the ISO
+config already carried the fix, the installed disk's generator did not.
+`kGrubVideoSetup` keeps the framebuffer request. Single source of truth:
+`kGrubHeapHeadroomFn`, `kGrubVideoSetup` and `kGrubEntryTail` in
+`boot_slot.cpp`; `tools/test/test-grub-heap-headroom-contract.py` decodes them
+against the ISO config's pad and refuses a second kernel generator, and
+`boot_slot::SelfTest` fails the boot if the generated cfg drops the call.
+A disk whose current grub.cfg still boots is rewritten on its next boot
+(`BootSlotGrubCfgCurrent` sees the mismatch); a disk that already dies in GRUB
+before the banner cannot run that rewrite and must be repaired from the ISO
+(boot it and re-run the installer or `bootslot` persist).
+GAP: what OVMF does after the `#UD` (reset into the A/B fallback, or hang) is
+not established here.
 
 `set default` is the active slot; while an install with
 `tries_remaining > 0` is in flight, the counter script below switches it
@@ -365,6 +404,19 @@ byte-for-byte read-back, then `BeginInstall` + `PersistSlotState`
 with the legacy system-partition kernel as the GRUB fallback
 chain's last resort. A failed stage/validate is non-fatal: the
 state stays `Default()` so GRUB never defaults to an empty slot.
+
+**Partition rollback.** `Install` creates the ESP, system and crash-dump
+partition block devices, then probes FAT32 volumes and mounts `/esp` and
+`/system`. `InstallPartitionRollback` (`fs/installer_rollback.h`) is armed right
+after the creates and undoes whatever exists on every later failure: `VfsUmount`
+the mounts, `Fat32ForgetVolume` the volumes, then `BlockDeviceUnregister` the
+devices in reverse order, all before the owned-region guard rolls the
+allow-list back. `Commit()` releases it when the install is whole. GAP: the
+partition cookies from `PartitionBlockDeviceCreate` are not freed by
+`BlockDeviceUnregister` and leak until the block-cookie-leak lane lands. The
+guard itself is host-tested (`test_installer_partition_rollback_l02`); that
+`Install` arms and commits it is pinned by a source-shape scan, since the full
+function needs the GPT / auth / scheduler stack.
 
 **The install grant.** The Production block write guard refuses writes to
 the protective MBR and GPT primary header of every whole disk, and the disk
@@ -400,6 +452,51 @@ boots that same image under OVMF from an NVMe ESP with the generated
 grub.cfg. `tools/test/installer-uefi-boot-smoke.sh` drives the whole flow
 (install from a GRUB ISO onto a blank NVMe disk, remove the ISO, boot the
 disk); see Known Limits for what still stops it.
+
+## Power-Cut Recovery
+
+The record, grub.cfg and grubenv are replaced through
+`installer::WriteFileReplacing` (stage `<name>.tmp`, verify, then
+`Fat32ReplaceAtPathPreservingOld`, which retires the final name before it
+re-creates it). A power cut in that window leaves the final name absent (or cut
+short) beside a complete `.tmp`. `installer::RecoverBootSlotFiles`
+(`UpdaterBeginBootAttempt` and every other updater entry via
+`ResolveCurrentStateForEsp`, as a kernel system-file writer) repairs it before
+the record is loaded:
+
+- the record, grub.cfg and grubenv are each promoted from a complete staging
+  copy when the final is missing or fails its completeness check (record:
+  parses and ends in LF; grub.cfg: `GrubCfgLooksComplete`; grubenv: 1024 B with
+  the header). The promotion is the same replace, which resumes from a matching
+  staging copy;
+- a staging copy that fails the check with the final absent holds nothing
+  recoverable and is deleted, otherwise the replace refuses every later write
+  of that name;
+- slot kernels are **never** promoted: their size is unknown, so a partial
+  stage cannot be told from a whole one. An orphan staging copy for a slot the
+  record does not use is dropped; one for the active or pending slot is kept
+  and reported.
+
+**A lost record fails closed.** When no record loads although the ESP shows one
+existed (the record file, its staging copy or a slot kernel is present),
+`ResolveCurrentStateForEsp` reports it lost. `UpdaterBeginBootAttempt`,
+`UpdaterConfirmBootHealthy`, `UpdaterConfirmHealthy`, `UpdaterApplyBundle*` and
+the shell's `bootslot install` / `force-fail` return `InvalidSlotState` and
+write nothing; the heartbeat treats it as terminal for the boot (no retry).
+Rebuilding it from `Default()` would reset `installed_epoch`, the anti-rollback
+floor. `update rollback` / `bootslot rollback` is the explicit operator
+re-seed (the epoch restarts, WARN). A fresh ESP with no slot files is not
+"lost" and still seeds `Default()`.
+
+Test: `TestBootSlotCrashPointRecovery` (test_system_reserved_w2r) cuts the
+power after every write of a persist on the real FAT32 driver and asserts the
+record equals the old or new one, grub.cfg a whole generated config, grubenv a
+full block, and that the next persist succeeds; `TestLostRecordNeverReseeded`
+(w2k) and `TestLostRecordRefusesApply` (wave14) cover the refusals.
+
+GAP: the replace itself is still delete + create (two windows), so GRUB can
+still find no grub.cfg for the boot that follows the cut; only the next
+DuetOS boot repairs it.
 
 ## Boot Self-Test
 

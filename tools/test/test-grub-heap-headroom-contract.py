@@ -11,9 +11,15 @@ WHY
     boots (2026-12-14). boot/grub/grub.cfg defines `duetos_heap_headroom`,
     which builds and frees a 1 MiB string after `multiboot2`; the generated
     grub.cfgs in tools/ inline the same line. A new generator or menu entry
-    that drops it brings the firmware #UD back, so this test pins it.
+    that drops it brings the firmware #UD back, so this test pins it. Installed
+    disks boot the grub.cfg that kernel/fs/boot_slot.cpp generates, not the
+    ISO one, so that generator is pinned here too.
 
 CHECKS
+    - kernel/fs/boot_slot.cpp's generator literals (function + entry tail)
+      match the canonical pad, every menuentry closes through the entry tail,
+      its video setup lines all appear in boot/grub/grub.cfg, and it is the
+      only kernel generator;
     - boot/grub/grub.cfg defines the function with the tested pad line, and
       the line after every `multiboot2 /boot/duetos-kernel.elf` calls it;
     - in every other file that emits such a line (tools/), the next line is
@@ -37,6 +43,19 @@ PAD_RE = re.compile(
     r'do set duetos_heap_pad="\\?\$\{duetos_heap_pad\}\\?\$\{duetos_heap_pad\}"; done; '
     r"unset duetos_heap_pad; unset duetos_heap_i"
 )
+BOOT_SLOT = ROOT / "kernel" / "fs" / "boot_slot.cpp"
+_C_ESCAPES = {"n": "\n", '"': '"', "\\": "\\"}
+
+
+def c_literal(src: str, name: str) -> str:
+    """Value of `constexpr const char <name>[] = ".." "..";` (adjacent literals joined)."""
+    m = re.search(name + r'\[\]\s*=\s*((?:\s*"(?:[^"\\\n]|\\.)*")+)\s*;', src)
+    if m is None:
+        raise AssertionError(f"{name} not found in {BOOT_SLOT.relative_to(ROOT)}")
+    raw = "".join(re.findall(r'"((?:[^"\\\n]|\\.)*)"', m.group(1)))
+    return re.sub(r"\\(.)", lambda e: _C_ESCAPES[e.group(1)], raw)
+
+
 MB_LINE = re.compile(r"^\s*multiboot2 /boot/duetos-kernel\.elf\b")
 # Files that only grep for, or patch, an existing multiboot2 line.
 NOT_GENERATORS = {
@@ -79,6 +98,39 @@ class GrubHeapHeadroomContract(unittest.TestCase):
                 if rel.endswith(".sh"):
                     unquoted = self._heredoc_unquoted(lines, i)
                     self.assertEqual("\\${" in pad, unquoted, f"{where}: heredoc quoting vs \\$ escape")
+
+    @staticmethod
+    def _generator_body(src: str) -> str:
+        start = src.index("u64 GrubCfgGenerateWithRoot(")
+        end = src.index("\n}\n", start)
+        return src[start:end]
+
+    def test_kernel_slot_generator(self) -> None:
+        src = BOOT_SLOT.read_text(encoding="utf-8")
+        func = c_literal(src, "kGrubHeapHeadroomFn")
+        self.assertRegex(func, r"\Afunction duetos_heap_headroom \{\n    " + PAD_RE.pattern + r"\n\}\n\Z")
+        self.assertEqual(c_literal(src, "kGrubEntryTail"), "\n    duetos_heap_headroom\n    boot\n}\n")
+        body = self._generator_body(src)
+        self.assertNotIn("    boot\\n", body, "a generated menuentry ends without duetos_heap_headroom")
+        self.assertGreaterEqual(body.count("kGrubEntryTail);"), 2, "slot and legacy entries must use the tail")
+        self.assertIn("kGrubHeapHeadroomFn);", body, "generator never emits the function definition")
+        self.assertIn("kGrubVideoSetup);", body, "generator never emits the video setup")
+
+    def test_kernel_video_setup_matches_iso(self) -> None:
+        src = BOOT_SLOT.read_text(encoding="utf-8")
+        iso = {line.strip() for line in GRUB_CFG.read_text(encoding="utf-8").splitlines()}
+        video = [line for line in c_literal(src, "kGrubVideoSetup").splitlines() if line.strip()]
+        self.assertGreater(len(video), 0)
+        for line in video:
+            self.assertIn(line.strip(), iso, f"kGrubVideoSetup line not in boot/grub/grub.cfg: {line!r}")
+
+    def test_kernel_has_one_grub_cfg_generator(self) -> None:
+        out = subprocess.run(
+            ["git", "-C", str(ROOT), "grep", "-lE", r'"[[:space:]]*multiboot2 (/boot/|")', "--", "kernel"],
+            capture_output=True, text=True, check=False,
+        ).stdout.split()
+        self.assertEqual(set(out), {"kernel/fs/boot_slot.cpp"},
+                         "a new kernel grub.cfg generator must reuse kGrubEntryTail and be added to this contract")
 
     @staticmethod
     def _heredoc_unquoted(lines: list[str], i: int) -> bool:
