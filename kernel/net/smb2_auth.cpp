@@ -96,7 +96,7 @@ inline usize LocalStrLen(const char* s)
     return n;
 }
 
-inline u32 Rotl32(u32 x, u32 n)
+DUETOS_NO_SANITIZE_WRAP inline u32 Rotl32(u32 x, u32 n)
 {
     return (x << n) | (x >> (32u - n));
 }

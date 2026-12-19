@@ -20,7 +20,7 @@ with a learned, fixed-point, online-adapting neural policy — without
 disturbing the actuators, which the kernel still owns.
 
 Full design + the 4-slice plan:
-[`docs/superpowers/specs/2026-06-10-autonomic-neural-policy-design.md`](../../docs/superpowers/specs/2026-06-10-autonomic-neural-policy-design.md).
+`docs/superpowers/specs/2026-06-10-autonomic-neural-policy-design.md` (not retained in tree; this page is the design summary).
 
 ```
 env-monitor tick → SenseInputs() → PolicyDecide(state, in, now) → AutonomicApply → Enqueue(feedback)

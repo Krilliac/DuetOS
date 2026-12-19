@@ -1,0 +1,69 @@
+name: DuetOS build cache
+description: >-
+  One place for the CI compile caches. Routes every CMake C/C++ compile through
+  ccache via the CMAKE_<LANG>_COMPILER_LAUNCHER environment variables (CMake
+  3.17 and later seed the cache variables from them at first configure, so
+  CMakePresets.json and local builds are untouched), and caches the pinned Rust
+  toolchain and cargo registry. A scheduled run sets CCACHE_DISABLE=1 and skips
+  both caches, so a weekly fully cold build catches stale-object bugs.
+  Needs ccache on PATH (apt-get install ccache in the calling job); pass
+  `enabled: 'false'` for a matrix leg that compiles nothing, so it neither
+  restores nor saves caches nor exports the compiler launchers; pass
+  `ccache: 'false'` for a job that never runs CMake (cargo-only, fuzz), so it
+  keeps the Rust cache but exports no ccache launcher.
+  Used by build.yml only: release.yml builds cold on purpose (provenance).
+  Pinned by tools/test/test-ci-build-cache-contract.py.
+inputs:
+  key:
+    description: Cache namespace, one per build tree (job, preset or sanitizer).
+    required: true
+  enabled:
+    description: "'false' turns the whole action into a no-op (legs that compile nothing)."
+    required: false
+    default: 'true'
+  ccache:
+    description: "'false' skips ccache (no launcher export, no ccache cache) but keeps the Rust cache."
+    required: false
+    default: 'true'
+runs:
+  using: composite
+  steps:
+    - name: Configure ccache
+      if: inputs.enabled != 'false' && inputs.ccache != 'false'
+      shell: bash
+      run: |
+        mkdir -p "$HOME/.ccache"
+        # No CCACHE_BASEDIR: ccache then hands the compiler base_dir-relative
+        # paths, which changes __FILE__ strings and DWARF paths, so a cached
+        # kernel would differ from an uncached one. Hosted runners always use
+        # the same $GITHUB_WORKSPACE, so absolute paths hash identically.
+        {
+          echo "CCACHE_DIR=$HOME/.ccache"
+          echo "CCACHE_COMPRESS=1"
+          echo "CCACHE_MAXSIZE=400M"
+          echo "CMAKE_C_COMPILER_LAUNCHER=ccache"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
+        } >> "$GITHUB_ENV"
+        if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+          echo "CCACHE_DISABLE=1" >> "$GITHUB_ENV"
+        fi
+    - name: Restore ccache
+      if: github.event_name != 'schedule' && inputs.enabled != 'false' && inputs.ccache != 'false'
+      uses: actions/cache@v4
+      with:
+        path: ~/.ccache
+        key: ccache-${{ inputs.key }}-${{ github.sha }}
+        restore-keys: |
+          ccache-${{ inputs.key }}-
+    - name: Restore Rust toolchain and cargo registry
+      if: github.event_name != 'schedule' && inputs.enabled != 'false'
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.rustup/toolchains
+          ~/.rustup/update-hashes
+          ~/.cargo/registry
+          ~/.cargo/git
+        key: rust-${{ inputs.key }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+        restore-keys: |
+          rust-${{ inputs.key }}-

@@ -34,3 +34,13 @@
 #ifndef DUETOS_NO_SANITIZE_WRAP
 #define DUETOS_NO_SANITIZE_WRAP
 #endif
+
+#if defined(DUETOS_UBSAN) && defined(__has_attribute)
+#if __has_attribute(no_sanitize)
+#define DUETOS_NO_SANITIZE_UWRAP __attribute__((no_sanitize("unsigned-shift-base", "unsigned-integer-overflow")))
+#endif
+#endif
+
+#ifndef DUETOS_NO_SANITIZE_UWRAP
+#define DUETOS_NO_SANITIZE_UWRAP
+#endif

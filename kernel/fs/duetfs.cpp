@@ -1112,7 +1112,8 @@ constinit sched::Mutex g_tracked_unlink_lock{};
 u64 NodeGenerationKey(u32 mount_handle, u32 node_id)
 {
     // +1 keeps the key non-zero (0 = empty bucket) for handle 0 / node 0.
-    return ((static_cast<u64>(mount_handle) + 1u) << 32) | node_id;
+    // The mask keeps handle 0xFFFFFFFF (+1 = 2^32) from shifting bits out of the u64.
+    return (((static_cast<u64>(mount_handle) + 1u) & 0xFFFFFFFFu) << 32) | node_id;
 }
 
 // Retire `node_id`: give it a fresh generation. False on OOM.

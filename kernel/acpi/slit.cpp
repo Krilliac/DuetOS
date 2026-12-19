@@ -1,6 +1,7 @@
 #include "acpi/slit.h"
 
 #include "acpi/acpi.h"
+#include "util/wrap_arith.h"
 #if !defined(DUETOS_HOST_TEST)
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
@@ -92,7 +93,7 @@ void FinalizeChecksum(u8* buf, u32 length)
     {
         sum = static_cast<u8>(sum + buf[i]);
     }
-    buf[9] = static_cast<u8>(0u - sum);
+    buf[9] = static_cast<u8>(util::WrapSub32(0u, sum));
 }
 #endif
 

@@ -4,17 +4,26 @@
 #   * check-format: enforce clang-format on kernel/ + userland/
 #   * build-debug:  freestanding x86_64 kernel, debug preset
 #   * build-release: same source, release preset
+#   * build-flavor-matrix: every other CMake preset (asserts, audit, LTO,
+#     debug-fast, UBSan trap, integer UBSan, KARL, AttackSim, conversion
+#     audit); coverage enforced by
+#     tools/test/test-ci-preset-coverage-contract.py
 #   * qemu-smoke:   boot the debug build in QEMU, grep the serial
 #                   log for expected boot signatures. Anything
 #                   missing (a crash, a #PF that wasn't expected,
 #                   a missing "hello-winapi" line) fails the job.
 #
+# Compile caches: every job that runs `cmake --build` (and the Rust jobs)
+# uses ./.github/actions/build-cache (ccache + rustup/cargo caches). The
+# weekly `schedule` run sets CCACHE_DISABLE=1 and skips both caches, so a
+# fully cold build catches stale-object bugs. release.yml never uses them.
+# Pinned by tools/test/test-ci-build-cache-contract.py.
+#
 # Inspired by SparkEngine's build.yml structure (multi-stage jobs,
-# dependency-cached artifacts) but massively trimmed — no sanitizer
-# configs (freestanding kernel, no libasan), no multi-OS matrix
-# (kernel only builds on Linux hosts today), no coverage (gcov
-# doesn't work against ring-0 code). Those land when they make
-# sense.
+# dependency-cached artifacts) but massively trimmed. The kernel itself
+# carries in-kernel sanitizers (UBSan/KASAN-equivalent in the debug preset);
+# there is no userland libasan runtime, no multi-OS matrix (kernel only
+# builds on Linux hosts today) and no gcov against ring-0 code.
 
 name: build
 on:
@@ -27,9 +36,17 @@ on:
       - 'wiki/**'
   pull_request:
     branches: [main]
+  # Weekly fully cold run (CCACHE_DISABLE=1, no cache restore): catches
+  # stale-object bugs a warm cache could hide. publish-rolling and the
+  # lifetime snapshot are guarded by github.event_name == 'push'.
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # event_name keeps a weekly schedule run (same ref as main) from cancelling
+  # an in-flight main push run, including publish-rolling.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -75,6 +92,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          key: check-rust
+          ccache: 'false'  # no CMake in this job
       - name: Install Rust toolchain
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
@@ -104,6 +125,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          key: x86_64-debug
       - name: Install toolchain
         run: |
           for attempt in 1 2 3 4; do
@@ -111,7 +135,7 @@ jobs:
             sleep $((attempt * 5))
           done
           for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ninja-build python3 \
+            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 \
                 grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools \
                 gcc-mingw-w64-x86-64 gcc-mingw-w64-i686; then break; fi
             if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
@@ -313,10 +337,21 @@ jobs:
           python3 tools/test/test-agent-guidance-drift-contract.py
           python3 tools/test/test-smoke-repro-loop-contract.py
           python3 tools/test/test-check-local-ctest-contract.py
+          python3 tools/test/test-gfx-clean-smoke-contract.py
+          python3 tools/test/test-ci-build-cache-contract.py
+          python3 tools/test/test-ci-preset-coverage-contract.py
+          python3 tools/test/test-publish-rolling-gate-contract.py
+          python3 tools/test/test-diff-boot-gate-contract.py
+          python3 tools/test/test-diff-boot-smoke-rc.py
+          python3 tools/test/test-check-ubsan-reports.py
+          python3 tools/test/test-check-wiki-links.py
       - name: Configure
         run: cmake --preset x86_64-debug
       - name: Build
         run: cmake --build build/x86_64-debug --parallel $(nproc)
+      - name: ccache stats
+        if: always()
+        run: ccache -s || true
       - name: Verify deterministic service package and typed binding
         run: cmake --build build/x86_64-debug --target duetos-service-package-verify --parallel 2
       - name: Upload kernel
@@ -335,6 +370,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          key: x86_64-release
       - name: Install toolchain
         run: |
           for attempt in 1 2 3 4; do
@@ -342,7 +380,7 @@ jobs:
             sleep $((attempt * 5))
           done
           for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ninja-build python3 \
+            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 \
                 grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools \
                 gcc-mingw-w64-x86-64 gcc-mingw-w64-i686; then break; fi
             if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
@@ -374,6 +412,9 @@ jobs:
         run: cmake --preset x86_64-release
       - name: Build
         run: cmake --build build/x86_64-release --parallel $(nproc)
+      - name: ccache stats
+        if: always()
+        run: ccache -s || true
       - name: Upload kernel
         uses: actions/upload-artifact@v4
         with:
@@ -382,6 +423,49 @@ jobs:
           path: |
             build/x86_64-release/duetos.iso
             build/x86_64-release/kernel/duetos-kernel.elf
+          retention-days: 7
+
+  # Idle-desktop frame-elision smoke: boots the DEBUG kernel under TCG (it
+  # relies on autologin=1, which owner decision 2 compiles out of release
+  # kernels; see the GAP in kernel/core/boot_bringup.cpp),
+  # reads `gfx stats` over COM1 twice and requires frames_composed AND
+  # frames_clean to climb (compositor alive + content-diff eliding).
+  # `gfx stats` is the ungated read arm; bare `gfx` needs an admin session
+  # and COM1 is never an admin line. Contract:
+  # tools/test/test-gfx-clean-smoke-contract.py.
+  gfx-clean-smoke:
+    name: gfx clean-frame smoke
+    runs-on: ubuntu-24.04
+    needs: build-debug
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install runtime tooling
+        run: |
+          for attempt in 1 2 3 4; do
+            if sudo apt-get update; then break; fi
+            sleep $((attempt * 5))
+          done
+          for attempt in 1 2 3 4; do
+            if sudo timeout 600 apt-get install -y qemu-system-x86 grub-common grub-pc-bin \
+                grub-efi-amd64-bin xorriso mtools ovmf python3; then break; fi
+            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
+            sleep $((attempt * 5))
+          done
+      - name: Download kernel artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: duetos-kernel-debug
+          path: build/x86_64-debug/
+      - name: Gfx clean-frame smoke
+        run: DUETOS_PRESET=x86_64-debug DUETOS_BOOT_TIMEOUT=480 tools/test/gfx-frames-clean-smoke.sh
+      - name: Upload serial log (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gfx-clean-serial-log
+          if-no-files-found: ignore
+          path: build/x86_64-debug/gfx-clean.serial.log
           retention-days: 7
 
   # aarch64 bring-up tier: build the QEMU `virt` kernel (debug + release,
@@ -397,6 +481,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          key: aarch64
       - name: Install toolchain + QEMU
         run: |
           for attempt in 1 2 3 4; do
@@ -404,7 +491,7 @@ jobs:
             sleep $((attempt * 5))
           done
           for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ninja-build python3 \
+            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 \
                 qemu-system-arm; then break; fi
             if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
             sleep $((attempt * 5))
@@ -422,6 +509,9 @@ jobs:
         run: |
           cmake --preset aarch64-release
           cmake --build --preset aarch64-release --parallel "$(nproc)"
+      - name: ccache stats
+        if: always()
+        run: ccache -s || true
       - name: QEMU virt smoke (all configurations)
         shell: bash
         run: |
@@ -494,6 +584,10 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          key: fuzz
+          ccache: 'false'  # no CMake in this job
       - name: Install toolchain
         run: |
           for attempt in 1 2 3 4; do sudo apt-get update && break; sleep $((attempt*5)); done
@@ -549,9 +643,18 @@ jobs:
             wifi80211-fuzz-artifacts/**
           retention-days: 7
 
-  # Build-flavor matrix: each non-default preset that exposes a
-  # distinct build axis (asserts, full audit, LTO, fast-debug).
-  # Each matrix entry builds AND smoke-boots its preset.
+  # Build-flavor matrix: every non-default preset that exposes a
+  # distinct build axis (asserts, full audit, LTO, fast-debug, UBSan trap
+  # mode, integer UBSan, KARL link randomisation, AttackSim, conversion
+  # audit). Entries with smoke: true build AND smoke-boot their preset;
+  # smoke: false entries are build-only (redteam escalates guards and is
+  # not a normal-boot build; conv is a non-fatal warning audit whose value
+  # is the compile itself).
+  #
+  # Coverage is enforced: tools/test/test-ci-preset-coverage-contract.py
+  # fails if any cache flag set by a CMakePresets.json preset is compiled by
+  # no preset a workflow names. Add new presets here in the same commit that
+  # adds them to CMakePresets.json.
   #
   # The smoke uses the `bringup` profile from
   # tools/test/profile-boot-smoke.sh — kernel reaches
@@ -571,16 +674,39 @@ jobs:
     name: build+smoke flavor (${{ matrix.preset }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      # Consumed only by DUETOS_KARL=ON presets (x86_64-release-karl). Job
+      # scope so a CMake re-run inside the Build step sees the same seed. It
+      # varies per run (still exercises randomised link order) but is
+      # logged, so a red run can be rebuilt with the identical link order.
+      DUETOS_KARL_SEED: ${{ github.run_id }}
     strategy:
       fail-fast: false
       matrix:
-        preset:
-          - x86_64-release-asserts
-          - x86_64-release-audit
-          - x86_64-release-lto
-          - x86_64-debug-fast
+        include:
+          - preset: x86_64-release-asserts
+            smoke: true
+          - preset: x86_64-release-audit
+            smoke: true
+          - preset: x86_64-release-lto
+            smoke: true
+          - preset: x86_64-debug-fast
+            smoke: true
+          - preset: x86_64-debug-ubsan-trap
+            smoke: true
+          - preset: x86_64-debug-san
+            smoke: true
+          - preset: x86_64-release-karl
+            smoke: true
+          - preset: x86_64-debug-redteam
+            smoke: false
+          - preset: x86_64-debug-conv
+            smoke: false
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          key: flavor-${{ matrix.preset }}
       - name: Install toolchain + QEMU
         run: |
           for attempt in 1 2 3 4; do
@@ -588,7 +714,7 @@ jobs:
             sleep $((attempt * 5))
           done
           for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ninja-build python3 \
+            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 \
                 qemu-system-x86 grub-common grub-pc-bin \
                 grub-efi-amd64-bin xorriso mtools ovmf \
                 gcc-mingw-w64-x86-64 gcc-mingw-w64-i686; then break; fi
@@ -618,6 +744,7 @@ jobs:
           rustup toolchain install "$CHANNEL" --profile minimal --component rust-src --target x86_64-unknown-none
 
       - name: Enable KVM access (~50× speedup vs TCG when present)
+        if: matrix.smoke
         run: |
           if [[ -e /dev/kvm ]]; then
             sudo chmod 666 /dev/kvm
@@ -626,9 +753,14 @@ jobs:
             echo "kvm_present=no — /dev/kvm not on this runner; TCG fallback"
           fi
       - name: Configure
-        run: cmake --preset ${{ matrix.preset }}
+        run: |
+          echo "DUETOS_KARL_SEED=${DUETOS_KARL_SEED}"
+          cmake --preset ${{ matrix.preset }}
       - name: Build
         run: cmake --build build/${{ matrix.preset }} --parallel $(nproc)
+      - name: ccache stats
+        if: always()
+        run: ccache -s || true
       - name: Upload flavor kernel
         # Mirrors build-debug / build-release: every flavor the
         # matrix builds produces a downloadable ISO + kernel ELF,
@@ -646,6 +778,7 @@ jobs:
           retention-days: 7
       - name: Smoke-boot bringup
         id: smoke
+        if: matrix.smoke
         shell: bash
         run: |
           # Use the bringup profile for the per-flavor matrix —
@@ -668,6 +801,12 @@ jobs:
           if [[ $rc -eq 1 ]]; then echo "::error::flavor=${{ matrix.preset }} regression"; fi
           if [[ $rc -eq 2 ]]; then echo "::error::required CI smoke attempted to skip"; rc=1; fi
           exit $rc
+      - name: UBSan integer report gate
+        # The bringup profile ignores [ubsan] reports, so a boot full of
+        # integer-sanitizer reports still passes the smoke above. Fail on any
+        # report that is not the runtime's own self-test output.
+        if: matrix.preset == 'x86_64-debug-san' && !cancelled()
+        run: python3 tools/check-ubsan-reports.py build/${{ matrix.preset }}/smoke-bringup.log
       - name: Upload serial logs (on failure)
         if: failure()
         uses: actions/upload-artifact@v4
@@ -677,6 +816,7 @@ jobs:
           path: |
             smoke-${{ matrix.preset }}.log
             build/${{ matrix.preset }}/smoke-bringup.log
+            build/${{ matrix.preset }}/kernel/*.symbols
             qemu.log
           retention-days: 7
 
@@ -900,15 +1040,18 @@ jobs:
     # the canonical sentinel streams pairwise. Catches the class of
     # bug a single-config qemu-smoke can't see — CPUID-gated paths,
     # UEFI-vs-SeaBIOS memory-map deltas, emulator-specific
-    # instruction modelling. Advisory until the matrix has shaken
-    # down (Bochs in particular is finicky on the GitHub-runner
-    # Bochs build), but its diff output is captured as an artefact
-    # so a regression is reviewable from the failed run alone.
+    # instruction modelling. BLOCKING (owner decision 16): the QEMU rows A-C
+    # converge because filter_canonical in tools/test/diff-boot-smoke.sh
+    # normalises the config-dependent values (timing, canary source, heap
+    # metrics, the legacy-only long-mode line, torn COM1 lines). The Bochs
+    # row D is advisory inside the script (it never changes the exit code);
+    # its logging is tracked in wiki/reference/Roadmap.md "diff-boot-smoke:
+    # Bochs row D". Pinned by tools/test/test-diff-boot-gate-contract.py and
+    # tools/test/test-diff-boot-smoke-rc.py.
     name: diff-boot-smoke (bringup)
     needs: build-debug
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    continue-on-error: true
     permissions:
       contents: read
     steps:
@@ -968,17 +1111,20 @@ jobs:
           rc=$?
           echo "::endgroup::"
           echo "rc=${rc}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### diff-boot-smoke rc=${rc}"
+            for d in build/x86_64-debug/diff-bringup-*/; do
+              echo "- $(basename "$d"): rc=$(cat "$d/rc" 2>/dev/null || echo missing)"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
           case ${rc} in
-            0) echo "::notice::diff-boot-smoke: matrix converged" ;;
-            1) echo "::warning::diff-boot-smoke: a row failed (rc=1)" ;;
-            2) echo "::warning::diff-boot-smoke: rows diverged (rc=2)" ;;
-            3) echo "::notice::diff-boot-smoke: skipped (env)" ;;
+            0) echo "::notice::diff-boot-smoke: matrix converged"; exit 0 ;;
+            1) echo "::error::diff-boot-smoke: a QEMU row failed (rc=1)" ;;
+            2) echo "::error::diff-boot-smoke: QEMU rows diverged (rc=2)" ;;
+            3) echo "::error::diff-boot-smoke: skipped (rc=3); this job installs every prerequisite, so a skip is a failure" ;;
+            *) echo "::error::diff-boot-smoke: unexpected rc=${rc}" ;;
           esac
-          # Advisory: don't fail the job. continue-on-error catches
-          # the eventual exit too, but this keeps the step status
-          # green so the CI summary doesn't read as red until the
-          # harness has stabilised.
-          exit 0
+          exit 1
       - name: Upload per-row logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -1070,6 +1216,12 @@ jobs:
           - duet-term-live-smoke.sh
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          key: tool-smokes
+          # Only the boot-slot leg compiles (the host test below, which also
+          # installs ccache); the other eight legs only boot QEMU.
+          enabled: ${{ matrix.smoke == 'bootslot-grubenv-smoke.sh' }}
       - name: Download debug build
         uses: actions/download-artifact@v4
         with:
@@ -1102,7 +1254,7 @@ jobs:
         if: matrix.smoke == 'bootslot-grubenv-smoke.sh'
         run: |
           for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-18 lld-18 cmake ninja-build; then break; fi
+            if sudo timeout 600 apt-get install -y clang-18 lld-18 cmake ccache ninja-build; then break; fi
             if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
             sleep $((attempt * 5))
           done
@@ -1174,6 +1326,9 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          key: installer-uefi-smoke
       - name: Install toolchain and runtime tooling
         run: |
           for attempt in 1 2 3 4; do
@@ -1181,7 +1336,7 @@ jobs:
             sleep $((attempt * 5))
           done
           for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ninja-build python3 \
+            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 \
                 grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools dosfstools gdisk \
                 gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 qemu-system-x86 ovmf; then break; fi
             if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
@@ -1262,6 +1417,9 @@ jobs:
         sanitizer: [asan-ubsan, thread]
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          key: host-tests-${{ matrix.sanitizer }}
       - name: Install host toolchain
         run: |
           for attempt in 1 2 3 4; do
@@ -1269,7 +1427,7 @@ jobs:
             sleep $((attempt * 5))
           done
           for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-18 lld-18 cmake ninja-build; then break; fi
+            if sudo timeout 600 apt-get install -y clang-18 lld-18 cmake ccache ninja-build; then break; fi
             if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
             sleep $((attempt * 5))
           done
@@ -1308,6 +1466,9 @@ jobs:
         run: grep -E '^CMAKE_(C|CXX)_COMPILER:' build/host-tests/CMakeCache.txt
       - name: Build
         run: cmake --build build/host-tests --parallel $(nproc)
+      - name: ccache stats
+        if: always()
+        run: ccache -s || true
       - name: Test
         run: ctest --test-dir build/host-tests --output-on-failure --parallel $(nproc)
 
@@ -1362,6 +1523,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          key: rust-host-tests
+          ccache: 'false'  # no CMake in this job
       - name: Install Rust toolchain
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
@@ -1388,6 +1553,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          key: pkg-host-tests
       - name: Install build dependencies
         run: |
           for attempt in 1 2 3 4; do
@@ -1395,7 +1563,7 @@ jobs:
             sleep $((attempt * 5))
           done
           for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y cmake ninja-build g++ pkg-config python3 tar libsodium-dev libcurl4-openssl-dev; then break; fi
+            if sudo timeout 600 apt-get install -y cmake ccache ninja-build g++ pkg-config python3 tar libsodium-dev libcurl4-openssl-dev; then break; fi
             if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
             sleep $((attempt * 5))
           done
@@ -1403,6 +1571,9 @@ jobs:
         run: cmake -S tools/pkg -B build/duet-pkg -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++
       - name: Build
         run: cmake --build build/duet-pkg --parallel "$(nproc)"
+      - name: ccache stats
+        if: always()
+        run: ccache -s || true
       - name: Test
         shell: bash
         run: |
@@ -1433,6 +1604,10 @@ jobs:
           [ "$bad" = 0 ]
 
   pre-publish-lifetime-snapshot:
+    # Gates (here and on publish-rolling) include build-aarch64, fuzz and
+    # build-flavor-matrix: a rolling channel must not publish a main that a
+    # sibling job already shows red. Pinned by
+    # tools/test/test-publish-rolling-gate-contract.py.
     # Snapshot current asset download counts into the persisted
     # lifetime tally BEFORE the rolling assets get deleted by
     # publish-rolling's overwrite_files: true. Without this step
@@ -1440,7 +1615,7 @@ jobs:
     # would be silently lost when the asset object is replaced.
     name: snapshot lifetime downloads
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [check-format, check-rust, build-debug, build-release, qemu-smoke, host-tests, ci-guards, rust-host-tests, pkg-host-tests]
+    needs: [check-format, check-rust, build-debug, build-release, build-aarch64, build-flavor-matrix, fuzz, qemu-smoke, host-tests, ci-guards, rust-host-tests, pkg-host-tests]
     uses: ./.github/workflows/lifetime-downloads.yml
     permissions:
       contents: write
@@ -1454,7 +1629,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [check-format, check-rust, build-debug, build-release, qemu-smoke, host-tests, ci-guards, rust-host-tests, pkg-host-tests, pre-publish-lifetime-snapshot]
+    needs: [check-format, check-rust, build-debug, build-release, build-aarch64, build-flavor-matrix, fuzz, qemu-smoke, host-tests, ci-guards, rust-host-tests, pkg-host-tests, pre-publish-lifetime-snapshot]
     permissions:
       contents: write
     steps:

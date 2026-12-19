@@ -1,6 +1,7 @@
 #pragma once
 
 #include "log/klog_pending_ring.h"
+#include "util/compiler.h"
 #include "util/types.h"
 
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -222,7 +223,7 @@ inline u32 AreaIndex(u32 area_bits)
 
 /// Coalescing identity for one line: valid bit, 43-bit hash, area index; the
 /// count field is zero. Hashes the same (truncated) bytes the ring persists.
-inline u64 CoalesceIdentity(u32 area_index, const char* line, u32 line_length)
+DUETOS_NO_SANITIZE_WRAP inline u64 CoalesceIdentity(u32 area_index, const char* line, u32 line_length)
 {
     using namespace policy_detail;
     const u32 length = line_length < kLineBytes ? line_length : kLineBytes;

@@ -345,7 +345,7 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
 ### Source-tree STUB / GAP markers
 
 Re-derive the live inventory directly from the tree rather than keeping a
-hand-copied line list here: `git grep -nE "// (STUB|GAP):"` (0 `FIX_NOTE_GAP`
+hand-copied line list here: `git grep -nE "// (STUB|GAP):" -- kernel userland drivers subsystems` (0 `FIX_NOTE_GAP`
 call sites remain in `kernel/`).
 
 ---
@@ -1112,17 +1112,6 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
   keystroke, enable) and DirectInput8 force-feedback effects are live;
   remaining non-FF `IDirectInputDevice8` methods in `userland/libs/dinput8/`
   carry `DX_HSTUB` (backlog: `ledger-roadmap:dinput8-hstub-residuals`).
-- **Content-diff frame elision smoke is stale.** `tools/test/gfx-frames-clean-smoke.sh`
-  (idle virtio-gpu desktop under OVMF; `frames_composed` and `frames_clean`
-  must both climb) fails on main: the COM1 shell answers its `gfx` with
-  `DENIED: GFX REQUIRES ADMIN` (the smoke never logs in as admin; seen on a
-  local KVM debug boot). Past that, the desktop wallpaper animates by default
-  (History 6.20), so an idle recompose repaints a dirty rect and is likely
-  counted as partial, not clean (not yet measured). Fix: a read-only counter
-  path the smoke can read without admin (or an admin login in the smoke),
-  boot the smoke with `motion=off`, then a CI job. Until then the
-  smoke is the one `PENDING_FIX` entry in `tools/test/test-tool-test-wiring.py`;
-  the change that wires it deletes that entry. PROOF: the smoke passes in CI.
 
 ### Tier 3 — hardware needed to be a daily driver
 
@@ -1300,6 +1289,18 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
   (full-handoff smoke) and ship it.
 - **Owner:** `kernel/security/kaslr.cpp`, `kernel/core/boot_bringup.cpp`,
   `boot/uefi/`.
+
+### diff-boot-smoke: Bochs row D (added 2026-12-19)
+
+- The QEMU rows A-C of `tools/test/diff-boot-smoke.sh` gate the job. The Bochs row D (`bochs-smoke.sh`) is advisory because on main it logs no `[smoke]` sentinels, so its canonical set is empty. Fix the Bochs serial capture (or the profile's Bochs path), then flip row D to `advisory=0` in the `ROWS` table and in `tools/test/test-diff-boot-gate-contract.py`. Exit: row D rc=0 with a canonical set equal to rows A-C on 10 consecutive main runs. Delete this item.
+
+### CI: gate publish-rolling on gfx-clean-smoke (added 2026-12-19)
+
+- Add `gfx-clean-smoke` to `needs:` of `publish-rolling` and `pre-publish-lifetime-snapshot` in `.github/workflows/build.yml`, and to the expected set in `tools/test/test-publish-rolling-gate-contract.py`. Exit: the job is green on 10 consecutive main runs (it has none yet). The smoke needs `autologin=1` and so runs the debug kernel; when owner decision 2 lands the release-kernel smokes stay unaffected. Delete this item.
+
+### Integer-UBSan: latent `i-- > 0` loops (added 2026-12-19)
+
+- `for (u32 i = n; i-- > 0;)` wraps `i` once when the loop finishes, which the `-fsanitize=integer` family reports. The bringup boot of `x86_64-debug-san` is clean (gated by `tools/check-ubsan-reports.py`); these sites run only in other profiles or on rare paths and are not yet rewritten as `for (u32 r = n; r > 0; --r) { const u32 i = r - 1; ... }`: `kernel/crypto/bigint.cpp` (lines 168, 185, 292, 402, 418, 482), `kernel/crypto/p256.cpp` (166, 326), `kernel/fs/fat32_write.cpp` (1184), `kernel/fs/gpt.cpp` (83), `kernel/fs/installer_rollback.h` (56, 69), `kernel/fs/system_volume.cpp` (182), `kernel/mm/slab.cpp` (245), `kernel/net/bluetooth/smp_crypto.cpp` (237, 402), `kernel/subsystems/win32/registry.cpp` (2299), and the `ipc`/`sysv_ipc`/`sock_iocp`/`thread_syscall` deadline helpers that still spell `static_cast<i64>(now - deadline) >= 0` (use `util::CounterReached` from `kernel/util/wrap_arith.h`). Exit: a multi-profile `x86_64-debug-san` sweep reports zero. Delete this item.
 
 ### AArch64 early-memory follow-ups
 

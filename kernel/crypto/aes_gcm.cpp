@@ -3,6 +3,7 @@
 #include "arch/x86_64/serial.h"
 #include "crypto/block_loop.h"
 #include "crypto/wipe.h"
+#include "util/compiler.h"
 
 namespace duetos::crypto
 {
@@ -26,7 +27,7 @@ inline void Xor16(u8* dst, const u8* a, const u8* b)
 // Z ^= V; then advance V by one bit (right-shift across the
 // 16-byte big-endian word, XOR with R = 0xE100... when the
 // shifted-out bit was 1).
-void GfMul(u8 Z[16], const u8 X[16], const u8 Y[16])
+DUETOS_NO_SANITIZE_WRAP void GfMul(u8 Z[16], const u8 X[16], const u8 Y[16])
 {
     u8 V[16];
     ScopeWipe wipe_v{V, sizeof(V)};

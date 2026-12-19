@@ -551,8 +551,9 @@ bool GptFindCrashDumpRegion(u32 block_handle, u64* first_lba_out, u64* sector_co
     // re-attached disk is re-probed, so the newest record of the handle is
     // its current table. (No generation check here: this runs on the panic
     // path, which must not take the block-registry lock.)
-    for (u32 di = g_disk_count; di-- > 0;)
+    for (u32 remaining = g_disk_count; remaining > 0; --remaining)
     {
+        const u32 di = remaining - 1;
         const Disk& d = g_disks[di];
         if (d.block_handle != block_handle)
         {

@@ -9,6 +9,7 @@
 #include "log/klog.h"
 #include "util/crc32.h"
 #include "util/random.h"
+#include "util/wrap_arith.h"
 #ifndef DUETOS_HOST_TEST
 #include "core/init.h"
 #include "sched/sched.h"
@@ -913,7 +914,7 @@ namespace
 
 // Changes when a non-RAM block device registers, detaches or is replaced
 // (device generations), so the settle window restarts.
-u64 BlockRegistryFingerprint()
+DUETOS_NO_SANITIZE_UWRAP u64 BlockRegistryFingerprint()
 {
     const u32 count = drivers::storage::BlockDeviceCount();
     u64 fp = count;

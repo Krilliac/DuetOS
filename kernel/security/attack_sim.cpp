@@ -10,6 +10,7 @@
 #include "security/canary.h"
 #include "sync/spinlock.h"
 #include "util/string.h"
+#include "util/wrap_arith.h"
 
 namespace duetos::security
 {
@@ -1089,7 +1090,7 @@ constinit AttackSimVtableFn g_attack_sim_vtable[4] = {
 
 } // namespace duetos::security
 
-extern "C" duetos::u64 AttackSimVtableHash()
+extern "C" DUETOS_NO_SANITIZE_UWRAP duetos::u64 AttackSimVtableHash()
 {
     constexpr duetos::u64 kFnvOffset = 0xcbf29ce484222325ULL;
     constexpr duetos::u64 kFnvPrime = 0x100000001b3ULL;

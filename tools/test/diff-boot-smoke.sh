@@ -56,8 +56,11 @@ PROFILE="$1"
 # the row's kernel-ELF lookup later.
 BIN_DIR="$(cd "$2" && pwd)"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-PROFILE_SCRIPT="${REPO_ROOT}/tools/test/profile-boot-smoke.sh"
-BOCHS_SCRIPT="${REPO_ROOT}/tools/test/bochs-smoke.sh"
+# DUETOS_DIFF_PROFILE_SCRIPT / DUETOS_DIFF_BOCHS_SCRIPT replace the row
+# runners; tools/test/test-diff-boot-smoke-rc.py drives the rc contract
+# below with stub runners instead of real emulators.
+PROFILE_SCRIPT="${DUETOS_DIFF_PROFILE_SCRIPT:-${REPO_ROOT}/tools/test/profile-boot-smoke.sh}"
+BOCHS_SCRIPT="${DUETOS_DIFF_BOCHS_SCRIPT:-${REPO_ROOT}/tools/test/bochs-smoke.sh}"
 
 if [[ ! -x "${PROFILE_SCRIPT}" ]]; then
     echo "SKIP: ${PROFILE_SCRIPT} not found" >&2
@@ -93,7 +96,7 @@ ROWS=(
     "A-qemu-tcg-qemu64-uefi|qemu|tcg|qemu64|0|0"
     "B-qemu-tcg-max-uefi|qemu|tcg|max|0|0"
     "C-qemu-tcg-qemu64-seabios|qemu|tcg|qemu64|1|0"
-    "D-bochs-core2-seabios|bochs|tcg|core2_penryn_t9600|1|0"
+    "D-bochs-core2-seabios|bochs|tcg|core2_penryn_t9600|1|1"
 )
 
 # Canonical-sentinel filter. Keeps only structured kernel output —
@@ -106,10 +109,28 @@ ROWS=(
 # Patterns intentionally narrow: anything not on this list is
 # considered noise. If you add a new structural sentinel to the
 # kernel, add a matching pattern here.
+#
+# Config-dependent values that are normalised on purpose (each one differs
+# between healthy rows, so keeping it would make the matrix diverge on every
+# run; a REAL divergence is a changed/missing/extra sentinel, not these):
+#   * `[boot] DuetOS kernel reached long mode.` exists only on the legacy
+#     (SeaBIOS, Multiboot2) entry path, so the line is dropped.
+#   * `phase=<name> complete t=<n> dur=<n>(ms|cyc(pre-clock))` carries wall or
+#     TSC time, and the unit flips with whether the clock is up yet.
+#   * `heap_used/heap_free/frames_free` in the metrics lines depend on the
+#     firmware memory map and boot-time allocations.
+#   * `stack canary randomized (source=...)` follows CPUID (rdseed on
+#     -cpu max, tsc-mixed on qemu64).
+#   * COM1 is shared by every CPU, so a klog line can land in the middle of a
+#     sentinel line; anything after an embedded `[t=...]` stamp on a
+#     non-klog line is cut, and the `[smoke] sched stats at entry:` and
+#     `[smoke] entered SleepAndExit` lines (counts already 0xX-normalised,
+#     torn by the same interleave) are reduced to their prefix.
 filter_canonical() {
     local src="$1"
     local dst="$2"
     grep -aE '^\[(smoke|boot|panic|panic-summary|health|bringup-tail|string-selftest|hexdump-selftest|fs/vfs|hello-pe|hello-winapi|vcruntime140|strings|heap|advapi|perf-counter|heap-resize|calc|files|clock|block|ring3|linux-smoke|linux-elf)\]|boot : metrics|^Hello from ring 3!|^DuetOS v0|^Windows Kill|^exit rc|^pe spawn|^queued task|PANIC|DUETOS CRASH|triple fault|UNRESOLVED' "${src}" \
+      | grep -av '^\[boot\] DuetOS kernel reached long mode\.' \
       | sed -E \
           -e 's/0x[0-9a-fA-F]+/0xX/g' \
           -e 's/\[t=[0-9]+\.[0-9]+ms\]/[t=Tms]/g' \
@@ -120,6 +141,12 @@ filter_canonical() {
           -e 's/(ctx_switches|ctx_sw)=[0-9]+/\1=N/g' \
           -e 's/serial=[0-9a-fA-F]+/serial=N/g' \
           -e 's/mac=([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}/mac=M/g' \
+          -e 's/ t=[0-9]+/ t=T/g' \
+          -e 's/dur=[0-9]+(cyc\(pre-clock\)|ms)?/dur=D/g' \
+          -e 's/(heap_used|heap_free|frames_free)=[0-9]+/\1=N/g' \
+          -e 's/(stack canary randomized \(source=)[A-Za-z0-9_-]+/\1S/' \
+          -e '/^\[t=Tms\]/!s/\[t=Tms\].*$//' \
+          -e 's/^(\[smoke\] (sched stats at entry:|entered SleepAndExit)).*$/\1/' \
       | LC_ALL=C sort -u > "${dst}"
 }
 
@@ -247,9 +274,11 @@ done
 # Any row reporting environment skip on its own (rc=2 from
 # profile-boot-smoke) is treated as a harness skip overall — we
 # can't compare what we couldn't run.
-for rc in "${ROW_RCS[@]}"; do
-    if [[ "${rc}" == "2" ]]; then
-        echo "SKIP: at least one row reported environment skip"
+# Advisory rows (Bochs) never decide the verdict, so their skip does not
+# turn the whole matrix into a skip either.
+for i in "${!ROW_RCS[@]}"; do
+    if [[ "${ROW_RCS[$i]}" == "2" && "${ROW_ADVISORY[$i]}" != "1" ]]; then
+        echo "SKIP: at least one gating row reported environment skip"
         exit 3
     fi
 done

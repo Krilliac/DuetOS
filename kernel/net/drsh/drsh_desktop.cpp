@@ -1,5 +1,6 @@
 #include "net/drsh/drsh_internal.h"
 #include "net/drsh/drsh_desktop_wire.h"
+#include "util/compiler.h"
 
 #include "drivers/input/ps2kbd.h"
 #include "drivers/video/framebuffer.h"
@@ -254,8 +255,9 @@ class BlockHashTable
 };
 
 // FNV-1a over the raw source bytes that feed the output block.
-u64 HashBlock(const u8* fb_base, u32 fb_pitch, const SourceFormat& fmt, u32 source_width, u32 source_height,
-              u32 output_width, u32 output_height, u32 bx, u32 by, u32 bw, u32 bh)
+DUETOS_NO_SANITIZE_WRAP u64 HashBlock(const u8* fb_base, u32 fb_pitch, const SourceFormat& fmt, u32 source_width,
+                                      u32 source_height, u32 output_width, u32 output_height, u32 bx, u32 by, u32 bw,
+                                      u32 bh)
 {
     u64 h = desktop_wire::kFnvOffset;
     for (u32 row = 0; row < bh; ++row)

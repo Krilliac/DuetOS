@@ -58,8 +58,7 @@ inline u32 Crc32Update(u32 crc, const u8* data, u32 len)
         crc ^= static_cast<u32>(data[i]);
         for (u32 bit = 0u; bit < 8u; ++bit)
         {
-            const u32 mask = 0u - (crc & 1u);
-            crc = (crc >> 1u) ^ (0xEDB88320u & mask);
+            crc = (crc >> 1u) ^ ((crc & 1u) != 0u ? 0xEDB88320u : 0u);
         }
     }
     return crc;

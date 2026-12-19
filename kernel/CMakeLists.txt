@@ -2442,6 +2442,12 @@ if(DUETOS_ENABLE_UBSAN)
     target_compile_options(duetos-kernel-stage1 PRIVATE ${DUETOS_UBSAN_FLAGS})
     target_compile_definitions(duetos-kernel          PRIVATE DUETOS_UBSAN=1)
     target_compile_definitions(duetos-kernel-stage1   PRIVATE DUETOS_UBSAN=1)
+    if(DUETOS_UBSAN_TRAP)
+        # kernel/diag/ubsan.cpp skips its deliberate-overflow preset smoke in
+        # trap mode (the first UB would be a real #UD, not a logged report).
+        target_compile_definitions(duetos-kernel        PRIVATE DUETOS_UBSAN_TRAP=1)
+        target_compile_definitions(duetos-kernel-stage1 PRIVATE DUETOS_UBSAN_TRAP=1)
+    endif()
 endif()
 
 # Integer-conversion audit (opt-in; x86_64-debug-conv preset).

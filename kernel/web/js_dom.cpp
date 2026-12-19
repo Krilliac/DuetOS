@@ -1,5 +1,6 @@
 #include "web/js_dom.h"
 
+#include "util/compiler.h"
 #include "util/string.h"
 #include "web/css.h"
 #include "web/html.h"
@@ -824,7 +825,7 @@ Result<bool> ElemHostSet(Interp& I, JsObject* self, const char* key, u32 keyLen,
 
 // Node pointer -> slot index. A 64-bit finalizer mix, because arena nodes
 // share their low (alignment) bits and their high bits.
-u32 WrapHash(const Node* node, u32 mask)
+DUETOS_NO_SANITIZE_WRAP u32 WrapHash(const Node* node, u32 mask)
 {
     u64 x = static_cast<u64>(reinterpret_cast<uptr>(node));
     x ^= x >> 33;
@@ -1873,8 +1874,9 @@ Result<void> DispatchEvent(Interp& I, DomCtx& ctx, Node* target, const char* typ
         ancestors[nAnc++] = cur;
 
     // Capture phase: outermost ancestor → toward the target (skips target).
-    for (u32 i = nAnc; i-- > 0;)
+    for (u32 remaining = nAnc; remaining > 0; --remaining)
     {
+        const u32 i = remaining - 1;
         JS_TRY(FireNodePhase(I, ctx, ancestors[i], type, /*wantCapture=*/true, eventVal, ev));
         if (ev->propagationStopped)
         {

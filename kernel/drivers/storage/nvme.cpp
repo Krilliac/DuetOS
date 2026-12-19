@@ -53,6 +53,7 @@
 #include "sched/sched.h"
 #include "security/driver_domain.h"
 #include "sync/spinlock.h"
+#include "util/wrap_arith.h"
 
 namespace duetos::drivers::storage
 {
@@ -353,7 +354,7 @@ u64 HpetDeadlineMs(u64 ms)
 
 bool HpetDeadlinePassed(u64 deadline)
 {
-    return static_cast<i64>(arch::HpetReadCounter() - deadline) >= 0;
+    return util::CounterReached(arch::HpetReadCounter(), deadline);
 }
 
 bool WaitReady(Controller& ctrl, u32 expected)

@@ -1,4 +1,5 @@
 #include "apps/trash.h"
+#include "util/compiler.h"
 
 #include "apps/trash_origin.h"
 #include "arch/x86_64/serial.h"
@@ -62,7 +63,7 @@ const char* LeafOf(const char* path)
 constexpr u64 kFnvOffset = 0xCBF29CE484222325ULL;
 constexpr u64 kFnvPrime = 0x100000001B3ULL;
 
-u64 Fnv1a(u64 h, const u8* p, u64 n)
+DUETOS_NO_SANITIZE_WRAP u64 Fnv1a(u64 h, const u8* p, u64 n)
 {
     for (u64 i = 0; i < n; ++i)
     {

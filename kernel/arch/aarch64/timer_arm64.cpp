@@ -4,6 +4,7 @@
 #include "arch/aarch64/mmu_arm64.h"
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
+#include "util/compiler.h"
 
 namespace duetos::arch::aarch64
 {
@@ -19,7 +20,8 @@ struct U128
     u64 lo;
 };
 
-U128 MulU64ToU128(u64 a, u64 b)
+// The 32-bit limb carry (`mid << 32`) drops its high half into `hi` by design.
+DUETOS_NO_SANITIZE_UWRAP U128 MulU64ToU128(u64 a, u64 b)
 {
     const u64 a_lo = a & 0xFFFFFFFFULL;
     const u64 a_hi = a >> 32u;

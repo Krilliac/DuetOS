@@ -1,5 +1,6 @@
 #pragma once
 
+#include "util/compiler.h"
 #include "util/types.h"
 
 /*
@@ -60,7 +61,7 @@ struct Core
 namespace detail
 {
 
-constexpr u64 Mix64(u64 x)
+DUETOS_NO_SANITIZE_WRAP constexpr u64 Mix64(u64 x)
 {
     // splitmix64 finalizer: cheap, full-avalanche.
     x ^= x >> 30;
@@ -71,7 +72,7 @@ constexpr u64 Mix64(u64 x)
     return x;
 }
 
-constexpr u32 KeyHome(const Core& c, u64 file_id, u64 index)
+DUETOS_NO_SANITIZE_WRAP constexpr u32 KeyHome(const Core& c, u64 file_id, u64 index)
 {
     return static_cast<u32>(Mix64(file_id * 0x9E3779B97F4A7C15ULL ^ index) & (c.table_size - 1u));
 }

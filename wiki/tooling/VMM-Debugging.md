@@ -509,5 +509,5 @@ Inherited from the v0 bridge:
 
 ## Spec / plan trail
 
-- Design: [`docs/superpowers/specs/2026-05-19-vmm-debugger-bridge-design.md`](../../docs/superpowers/specs/2026-05-19-vmm-debugger-bridge-design.md)
-- Plan: [`docs/superpowers/plans/2026-05-19-vmm-debugger-bridge.md`](../../docs/superpowers/plans/2026-05-19-vmm-debugger-bridge.md)
+- Design: `docs/superpowers/specs/2026-05-19-vmm-debugger-bridge-design.md` (not retained in tree; this page is the design summary)
+- Plan: `docs/superpowers/plans/2026-05-19-vmm-debugger-bridge.md` (not retained in tree)

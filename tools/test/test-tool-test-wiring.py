@@ -85,13 +85,8 @@ MANUAL_ONLY: dict[str, str] = {}
 # name wiki/reference/Roadmap.md. PENDING_FIX_CEILING pins the size like
 # MANUAL_ONLY_CEILING, and an entry that becomes wired fails the gate, so the
 # change that wires the smoke must delete its entry here.
-PENDING_FIX_CEILING = 1
-PENDING_FIX: dict[str, str] = {
-    "tools/test/gfx-frames-clean-smoke.sh": (
-        "fails on main: `gfx` is admin-gated on the COM1 shell, and the animated idle "
-        "desktop likely keeps frames_clean flat; see wiki/reference/Roadmap.md Tier 2"
-    ),
-}
+PENDING_FIX_CEILING = 0
+PENDING_FIX: dict[str, str] = {}
 
 
 def is_candidate(rel: str) -> bool:

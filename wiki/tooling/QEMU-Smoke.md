@@ -276,6 +276,17 @@ the configure in [Build System > Hosted Tests](Build-System.md#hosted-tests).
 These do not require QEMU. `ctest` in a preset tree runs the QEMU
 smokes on this page instead.
 
+## Gfx clean-frame smoke
+
+`tools/test/gfx-frames-clean-smoke.sh` boots the release kernel on an idle
+desktop under TCG, sends `gfx stats` over COM1 twice (8 s apart) and fails
+unless both `frames composed` and `frames clean` climb (exit 5; exit 4 if the
+counters never parse, exit 3 if `bringup-complete` never appears). CI runs it
+as the `gfx-clean-smoke` job in `build.yml` (needs `build-debug`: the smoke boots with autologin=1, which release kernels will not honour) and uploads
+`gfx-clean.serial.log` on failure. `gfx stats` is ungated because COM1 is never
+an admin line; bare `gfx` stays admin-only. Pinned by
+`tools/test/test-gfx-clean-smoke-contract.py`.
+
 ## Screenshot Capture
 
 `tools/qemu/screenshot.sh` and `tools/qemu/screenshot-theme.sh` boot

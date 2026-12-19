@@ -1,5 +1,6 @@
 #pragma once
 
+#include "util/compiler.h"
 #include "util/types.h"
 
 /*
@@ -50,7 +51,7 @@ inline constexpr u32 kKcfiFnv1aPrime = 0x01000193u;
 /// Compute a deterministic 32-bit FNV-1a type hash over a byte sequence.
 /// Used to derive Clang-style KCFI indirect-call type hashes from canonical
 /// function signature strings without runtime allocation.
-constexpr u32 KcfiTypeHashBytes(const u8* data, u32 len) noexcept
+DUETOS_NO_SANITIZE_WRAP constexpr u32 KcfiTypeHashBytes(const u8* data, u32 len) noexcept
 {
     if (data == nullptr || len == 0u)
     {
@@ -66,7 +67,7 @@ constexpr u32 KcfiTypeHashBytes(const u8* data, u32 len) noexcept
 }
 
 /// Compute a 32-bit FNV-1a type hash over a NUL-terminated signature string.
-constexpr u32 KcfiTypeHashString(const char* sig) noexcept
+DUETOS_NO_SANITIZE_WRAP constexpr u32 KcfiTypeHashString(const char* sig) noexcept
 {
     if (sig == nullptr || sig[0] == '\0')
     {

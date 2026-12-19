@@ -1,5 +1,6 @@
 #pragma once
 
+#include "util/compiler.h"
 #include "util/types.h"
 
 /*
@@ -49,7 +50,7 @@ inline constexpr u32 kInstallGrantMaxDevices = 64;
 
 /// FNV-1a over one 512-byte sector: the same function the disk health checker
 /// baselines boot sectors with (diag/runtime_checker.cpp HashSector).
-[[nodiscard]] constexpr u64 InstallGrantHashSector(const u8* sector)
+[[nodiscard]] DUETOS_NO_SANITIZE_WRAP constexpr u64 InstallGrantHashSector(const u8* sector)
 {
     constexpr u64 kFnvOffset = 0xcbf29ce484222325ULL;
     constexpr u64 kFnvPrime = 0x100000001b3ULL;

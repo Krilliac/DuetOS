@@ -37,6 +37,7 @@
 #include "mm/zone.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
+#include "util/wrap_arith.h"
 
 namespace duetos::drivers::storage
 {
@@ -443,7 +444,7 @@ u64 AhciHpetDeadlineMs(u64 ms)
 
 bool AhciHpetDeadlinePassed(u64 deadline)
 {
-    return static_cast<i64>(arch::HpetReadCounter() - deadline) >= 0;
+    return util::CounterReached(arch::HpetReadCounter(), deadline);
 }
 
 bool AhciPollMmio(volatile u8* port, u64 reg_off, u32 mask, u32 match, u64 budget_ms, u64 max_pause_iters)

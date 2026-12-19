@@ -111,6 +111,13 @@ else
     ok "every APIC ID read goes through LapicCurrentId()"
 fi
 
+section "GATE 5: wiki relative links resolve"
+if python3 tools/check-wiki-links.py; then
+    ok "every wiki relative link resolves"
+else
+    fail "dead wiki link(s) listed above"
+fi
+
 # ---------------------------------------------------------------------------
 # INFO — STUB/GAP inventory. CLAUDE.md treats this as the live gap audit
 # list. Not a gate (markers are expected to exist); surfaced so a run of
@@ -119,14 +126,15 @@ fi
 # linked worktrees, and root-owned containers never abort with rc=128.
 # ---------------------------------------------------------------------------
 section "INFO: STUB/GAP marker inventory"
+MARKER_SCAN_DIRS=(kernel userland drivers subsystems)
 scan_dirs=()
-for d in kernel userland drivers subsystems; do
+for d in "${MARKER_SCAN_DIRS[@]}"; do
     [[ -d "${d}" ]] && scan_dirs+=("${d}")
 done
 stub_n="$({ grep -rnE '// STUB:' "${scan_dirs[@]}" 2>/dev/null || true; } | wc -l | tr -d ' ')"
 gap_n="$({  grep -rnE '// GAP:'  "${scan_dirs[@]}" 2>/dev/null || true; } | wc -l | tr -d ' ')"
 printf 'STUB markers: %s\nGAP markers:  %s\n' "${stub_n}" "${gap_n}"
-printf '(refresh the list with: git grep -nE "// (STUB|GAP):")\n'
+printf '(refresh the list with: git grep -nE "// (STUB|GAP):" -- kernel userland drivers subsystems)\n'
 
 # ---------------------------------------------------------------------------
 # INFO — anti-bloat threshold report. CLAUDE.md thresholds are guidelines,

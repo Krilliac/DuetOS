@@ -22,7 +22,7 @@ whether the surface can sleep, and any IRQ-disable requirements.
 ## Capability / Privilege Surface
 
 If this subsystem is gated by `kCap*`, list the gates here and link to
-[`security/Capabilities.md`](../security/Capabilities.md).
+`security/Capabilities.md` (relative link from the new page).
 
 ## Key APIs and Types
 

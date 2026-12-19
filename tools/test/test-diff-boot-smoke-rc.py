@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Behavioural test of the diff-boot-smoke.sh exit-code contract.
+
+Drives the real script with stub row runners (DUETOS_DIFF_PROFILE_SCRIPT /
+DUETOS_DIFF_BOCHS_SCRIPT), so no emulator is needed. Pins:
+  - a Bochs (advisory row D) failure, skip or divergence never changes rc 0;
+  - a QEMU row failure gives rc 1;
+  - a QEMU A/B canonical divergence gives rc 2;
+  - a QEMU row environment skip gives rc 3;
+  - config-dependent timing/phase noise normalised by filter_canonical does
+    not diverge rows.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "tools/test/diff-boot-smoke.sh"
+
+# Stub profile runner: row identity comes from the env the matrix sets
+# (DUETOS_CPU=max -> B, DUETOS_LEGACY=1 -> C, else A). STUB_RC_<row> is the
+# exit status, STUB_EXTRA_<row> an extra sentinel line to log.
+QEMU_STUB = r"""#!/usr/bin/env bash
+profile="$1"; dir="$2"
+row=A
+[[ "${DUETOS_CPU:-}" == "max" ]] && row=B
+[[ "${DUETOS_LEGACY:-}" == "1" ]] && row=C
+rcvar="STUB_RC_${row}"; extravar="STUB_EXTRA_${row}"
+{
+  echo "[smoke] bringup-complete"
+  echo "[boot] kernel up"
+  case "${row}" in
+    A) echo "[boot] phase=sched complete t=58663 dur=57664ms"
+       echo "[boot] phase=paging complete t=0 dur=17245374586cyc(pre-clock)"
+       echo "[boot] stack canary randomized (source=tsc-mixed)"
+       echo "[t=1.5ms] [I] boot : metrics bringup-complete   heap_used=10   heap_free=20   frames_free=67693   ctx_switches=4"
+       echo "[smoke] sched stats at entry: live=0x1 sleeping=0x2" ;;
+    B) echo "[boot] phase=sched complete t=59361 dur=58314ms"
+       echo "[boot] phase=paging complete t=0 dur=14607999216cyc(pre-clock)"
+       echo "[boot] stack canary randomized (source=rdseed)"
+       echo "[t=1.9ms] [I] boot : metrics bringup-complete   heap_used=11   heap_free=21   frames_free=67694   ctx_switches=5"
+       echo "[smoke] sched stats at entry: live=0x1 sleeping=0x2" ;;
+    C) echo "[boot] DuetOS kernel reached long mode."
+       echo "[boot] phase=sched complete t=75662 dur=74581ms"
+       echo "[boot] phase=paging complete t=0 dur=18069510834cyc(pre-clock)"
+       echo "[boot] stack canary randomized (source=tsc-mixed)"
+       echo "[t=2.1ms] [I] boot : metrics bringup-complete   heap_used=12   heap_free=22   frames_free=65844   ctx_switches=6"
+       echo "[smoke] sched stats at entry: live=0x1 sleeping=0x2[t=88417.461ms] [I] cap-audit : syscall allow   nr=0x99" ;;
+  esac
+  [[ -n "${!extravar:-}" ]] && echo "${!extravar}"
+} > "${dir}/smoke-${profile}.log"
+exit "${!rcvar:-0}"
+"""
+
+BOCHS_STUB = r"""#!/usr/bin/env bash
+profile="$1"; dir="$2"
+{
+  echo "[smoke] bringup-complete"
+  [[ -n "${STUB_EXTRA_D:-}" ]] && echo "${STUB_EXTRA_D}"
+} > "${dir}/bochs-${profile}.log"
+exit "${STUB_RC_D:-0}"
+"""
+
+
+def write_exe(path: Path, text: str) -> None:
+    path.write_text(text, encoding="utf-8", newline="\n")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def run(case_env: dict[str, str]) -> tuple[int, str]:
+    tmp = Path(tempfile.mkdtemp(prefix="diffboot-"))
+    try:
+        bindir = tmp / "bin"
+        bindir.mkdir()
+        (bindir / "duetos.iso").write_bytes(b"iso")
+        stubs = tmp / "stubs"
+        stubs.mkdir()
+        write_exe(stubs / "qemu-system-x86_64", "#!/bin/sh\nexit 0\n")
+        write_exe(stubs / "profile.sh", QEMU_STUB)
+        write_exe(stubs / "bochs.sh", BOCHS_STUB)
+        env = dict(os.environ)
+        env["PATH"] = str(stubs) + os.pathsep + env.get("PATH", "")
+        env["DUETOS_DIFF_PROFILE_SCRIPT"] = str(stubs / "profile.sh")
+        env["DUETOS_DIFF_BOCHS_SCRIPT"] = str(stubs / "bochs.sh")
+        env.update(case_env)
+        p = subprocess.run(
+            ["bash", str(SCRIPT), "bringup", str(bindir)],
+            env=env, capture_output=True, text=True, timeout=120,
+        )
+        return p.returncode, p.stdout + p.stderr
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+CASES = [
+    ("all rows agree", {}, 0),
+    ("bochs fails (rc1) -> still 0", {"STUB_RC_D": "1"}, 0),
+    ("bochs skips (rc2) -> still 0", {"STUB_RC_D": "2"}, 0),
+    ("bochs canonical differs -> still 0", {"STUB_EXTRA_D": "[smoke] only-in-bochs"}, 0),
+    ("config-dependent noise (timing, canary source, metrics, long-mode line, torn line) is normalised", {}, 0),
+    ("QEMU row B fails -> 1", {"STUB_RC_B": "1"}, 1),
+    ("QEMU row C fails with bochs ok -> 1", {"STUB_RC_C": "1"}, 1),
+    ("QEMU A/B canonical diff -> 2", {"STUB_EXTRA_B": "[smoke] only-in-b"}, 2),
+    ("QEMU row env skip -> 3", {"STUB_RC_A": "2"}, 3),
+]
+
+
+def main() -> int:
+    if shutil.which("bash") is None or sys.platform == "win32":
+        print("SKIP: needs a POSIX bash (CI/Node1)")
+        return 0
+    bad = 0
+    for name, env, want in CASES:
+        rc, out = run(env)
+        status = "ok" if rc == want else "FAIL"
+        print(f"{status}: {name}: rc={rc} want={want}")
+        if rc != want:
+            bad += 1
+            print(out[-1500:])
+    if bad:
+        return 1
+    print(f"diff-boot rc contract: {len(CASES)} cases ok")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

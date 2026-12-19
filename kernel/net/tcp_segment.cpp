@@ -25,6 +25,7 @@
 #include "mm/kheap.h"
 #include "net/firewall.h"
 #include "sched/sched.h"
+#include "util/wrap_arith.h"
 #include "time/tick.h"
 #include "util/string.h"
 #include "util/compiler.h"
@@ -776,7 +777,7 @@ bool PawsReject(const Tcb& t, u32 seg_tsval, u8 flags, bool has_timestamp)
     if (static_cast<u8>(t.state) < static_cast<u8>(State::Established))
         return false;
     // Mod-2^32 compare: seg_tsval older than ts_recent ⇒ stale duplicate.
-    return static_cast<i32>(seg_tsval - t.ts_recent) < 0;
+    return static_cast<i32>(util::WrapSub32(seg_tsval, t.ts_recent)) < 0;
 }
 
 // Largest payload one data segment may carry. RFC 9293 3.7.1 /

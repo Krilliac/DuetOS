@@ -379,7 +379,9 @@ u64 UbsanReportsEmitted()
 // `x86_64-debug-ubsan` defines `DUETOS_UBSAN=1`); under any
 // other preset this is a no-op so the daily release build sees
 // no overhead. (D5-followup, 2026-04-27.)
-#if defined(DUETOS_UBSAN) && DUETOS_UBSAN
+// Skipped in trap mode (DUETOS_UBSAN_TRAP): the deliberate overflow would be a
+// real #UD at the first UB instead of a logged report.
+#if defined(DUETOS_UBSAN) && DUETOS_UBSAN && !(defined(DUETOS_UBSAN_TRAP) && DUETOS_UBSAN_TRAP)
 static void UbsanPresetSmoke()
 {
     arch::SerialWrite("[ubsan] preset smoke: triggering signed-integer overflow on purpose\n");
@@ -408,7 +410,7 @@ void UbsanSelfTest()
     }
     arch::SerialWrite("[ubsan] self-test OK (runtime linked + counter advanced).\n");
 
-#if defined(DUETOS_UBSAN) && DUETOS_UBSAN
+#if defined(DUETOS_UBSAN) && DUETOS_UBSAN && !(defined(DUETOS_UBSAN_TRAP) && DUETOS_UBSAN_TRAP)
     // Preset-only smoke: confirm the compiler instrumentation
     // reaches our handler. The Report() path advanced once
     // above; if instrumentation works, it advances again here.

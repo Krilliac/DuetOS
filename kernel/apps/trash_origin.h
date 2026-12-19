@@ -1,5 +1,6 @@
 #pragma once
 
+#include "util/compiler.h"
 #include "util/types.h"
 
 /*
@@ -80,7 +81,7 @@ inline bool PathIsSafe(const char* p, u32 len)
 
 /// "TRASH/META/<8 hex>.ORG" for trash leaf `leaf`. False (out untouched)
 /// for an empty leaf or `cap < kSidecarPathCap`.
-inline bool SidecarPath(const char* leaf, char* out, u32 cap)
+DUETOS_NO_SANITIZE_WRAP inline bool SidecarPath(const char* leaf, char* out, u32 cap)
 {
     if (leaf == nullptr || leaf[0] == '\0' || out == nullptr || cap < kSidecarPathCap)
         return false;

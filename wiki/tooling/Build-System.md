@@ -89,6 +89,14 @@ Dedicated single-axis presets mirror this:
 | `x86_64-debug-conv`  | `DUETOS_ENABLE_CONVERSION_AUDIT=ON` — `-Wconversion`/`-Wsign-conversion` as **non-fatal** warnings (compile-time analogue of the integer sanitizer; see the conversion-audit note below) |
 | `x86_64-debug-redteam` | `DUETOS_ATTACK_SIM=ON` — runs the AttackSim red-team suite at end of `kernel_main`. Escalates the security guard to Enforce and the block write-guard to Deny, which poisons every subsequent image-load / sensitive-LBA write for the session — **not a normal-boot build**. |
 
+Every cache flag a preset sets is compiled by CI: `build-flavor-matrix` in
+`.github/workflows/build.yml` builds `ubsan-trap`, `san` and `release-karl`
+(each also bringup-smoked) plus `redteam` and `conv` (build only), and
+`tools/test/test-ci-preset-coverage-contract.py` fails `build-debug` if a new
+preset adds a flag no CI-built preset compiles. Adding a preset? Add it to the
+matrix in the same commit. CI pins `DUETOS_KARL_SEED` to the run id, so a red
+KARL run is reproducible.
+
 Knobs deliberately **not** in the default debug preset, because they
 make the build unbootable or unusable rather than more-checked:
 
@@ -303,7 +311,7 @@ The host-test project undefines `NDEBUG` for every target (`add_compile_options(
 
 `gap_scan_selftest` (`tools/build/test_gap_scan.py`), `gpt_image_lfn` (`tools/test/test-gpt-image-lfn.py`) and `vmm_parser_vectors` (`tools/test/vmm-parser-vectors.py`) are ctest-registered, so they run in both host-tests CI lanes.
 
-`tool_test_wiring` (`tools/test/test-tool-test-wiring.py`) fails when a tracked `tools/build/test_*.py`, `tools/test/test-*.py`, `tools/test/*-vectors.py` or `tools/test/*-smoke.sh` is named by no `CMakeLists.txt`, workflow, or non-test `tools/` script. Contract tests that merely read a script, whole-line `#` comments (a sibling smoke's "see also" note, a commented-out step), workflow or shell `case` arm labels and `matrix.<key> == '...'` comparisons (they select a leg, they do not run it), and wiki pages do not count. `run-contract-tests.py` (below) is a local runner that no CI job calls, so each `tools/test/test-*.py` needs its own `add_test`. To register a new one, add an `add_test` here or a step in `build.yml`; a wiki mention is not enough. Only a smoke that needs physical hardware may go in the script's `MANUAL_ONLY` table, with a reason naming a wiki page; the table is empty and `MANUAL_ONLY_CEILING` pins its size at 0, so adding an entry fails the gate. QEMU/OVMF smokes belong in `tool-smokes`. A runnable smoke that fails on main for a reason tracked in the Roadmap may sit in `PENDING_FIX` (pinned by `PENDING_FIX_CEILING`, today 1: `gfx-frames-clean-smoke.sh`); the gate fails once a runner names an entry, so the change that wires the smoke deletes it.
+`tool_test_wiring` (`tools/test/test-tool-test-wiring.py`) fails when a tracked `tools/build/test_*.py`, `tools/test/test-*.py`, `tools/test/*-vectors.py` or `tools/test/*-smoke.sh` is named by no `CMakeLists.txt`, workflow, or non-test `tools/` script. Contract tests that merely read a script, whole-line `#` comments (a sibling smoke's "see also" note, a commented-out step), workflow or shell `case` arm labels and `matrix.<key> == '...'` comparisons (they select a leg, they do not run it), and wiki pages do not count. `run-contract-tests.py` (below) is a local runner that no CI job calls, so each `tools/test/test-*.py` needs its own `add_test`. To register a new one, add an `add_test` here or a step in `build.yml`; a wiki mention is not enough. Only a smoke that needs physical hardware may go in the script's `MANUAL_ONLY` table, with a reason naming a wiki page; the table is empty and `MANUAL_ONLY_CEILING` pins its size at 0, so adding an entry fails the gate. QEMU/OVMF smokes belong in `tool-smokes`. A runnable smoke that fails on main for a reason tracked in the Roadmap may sit in `PENDING_FIX` (pinned by `PENDING_FIX_CEILING`, today 0); the gate fails once a runner names an entry, so the change that wires the smoke deletes it.
 
 When a build tree is not available — low-memory host, missing Linux
 toolchain, or a `fleet-preflight` STOP — the `tools/test/test-*.py`
@@ -328,10 +336,41 @@ CI is wired in `.github/workflows/`:
 - `build.yml` runs format + debug/release builds and CI smoke checks. Its
   `publish-rolling` job is the **sole automatic publisher entered by a
   qualifying push to `main`** (documentation-only pushes are path-ignored).
-  Publication waits for format, Rust, debug, release, QEMU smoke, hosted tests,
+  Publication waits for format, Rust, debug, release, aarch64, the build-flavor
+  matrix, fuzz, QEMU smoke, hosted tests,
   the CI guard jobs (`ci-guards`, `rust-host-tests`, `pkg-host-tests`),
   and the pre-publish lifetime-download snapshot before replacing
   `latest-debug` and `latest-release`.
+- `docs.yml` runs on every push and pull request with no path filter:
+  `tools/check-wiki-nav.sh`, `tools/check-wiki-links.py` (every relative
+  markdown link under `wiki/` must resolve), the link-checker fixture test and
+  the STUB/GAP marker-scope contract. `tools/dev/invariant-check.sh` GATE 5
+  runs the same link check locally.
+- Build caches: every `build.yml` job that runs `cmake --build` uses
+  `.github/actions/build-cache` (ccache through the
+  `CMAKE_<LANG>_COMPILER_LAUNCHER` env vars, plus a rustup/cargo cache). A
+  weekly `schedule` run sets `CCACHE_DISABLE=1` and skips both caches, so a
+  cold build catches stale-object bugs. `release.yml` stays cache-free so
+  release artifacts never consume cache entries.
+  `tools/test/ccache-equivalence.sh` (run by hand, needs ccache) checks that a
+  ccache-cold and a ccache-warm kernel are byte-identical to an uncached one
+  (run on Node1, `x86_64-release`: identical sha256 for all three, 2026-12-19;
+  it pins `SOURCE_DATE_EPOCH` because the configure-time build date otherwise
+  differs per build). The action takes `enabled` and `ccache` inputs; a job that
+  uses it must apt-install ccache or pass `ccache: 'false'`. Pinned by
+  `tools/test/test-ci-build-cache-contract.py`.
+- `diff-boot-smoke` (differential boot matrix) is a blocking gate (owner
+  decision 16). QEMU rows A-C must pass and produce the same canonical sentinel
+  set; `filter_canonical` in `tools/test/diff-boot-smoke.sh` normalises the
+  values that legitimately differ between configs (phase timing and units,
+  heap/frame metrics, the canary entropy source, the legacy-only long-mode
+  line, COM1 lines torn by another CPU). The Bochs row D is advisory inside the
+  script: its failure, skip or divergence never changes the exit code (rc 0 pass,
+  1 a QEMU row failed, 2 divergence, 3 skip, which CI treats as a failure). A
+  step summary lists each row's rc. `DUETOS_DIFF_PROFILE_SCRIPT` and
+  `DUETOS_DIFF_BOCHS_SCRIPT` replace the row runners so
+  `tools/test/test-diff-boot-smoke-rc.py` can drive the rc contract with stubs.
+  Pinned by `tools/test/test-diff-boot-gate-contract.py`.
 - `workflow-lint.yml` runs `tools/test/check-workflow-contexts.py` (self-test,
   then every workflow: a job-level `env`/`if`/`runs-on`/`name` that uses a
   step-scoped context such as `runner.*` or `hashFiles()` makes GitHub reject

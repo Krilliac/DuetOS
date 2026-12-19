@@ -84,6 +84,7 @@
 #include "util/debug_assert.h"
 #include "util/string.h"
 #include "util/compiler.h"
+#include "util/wrap_arith.h"
 
 namespace duetos::subsystems::linux
 {
@@ -12998,7 +12999,7 @@ bool TlbMigratePinCurrentTo(u32 cpu_id)
         {
             return true;
         }
-        if (static_cast<i64>(SchedNowTicks() - deadline) >= 0)
+        if (util::CounterReached(SchedNowTicks(), deadline))
         {
             return false;
         }
@@ -13146,7 +13147,7 @@ bool RunTlbMigrateProbe(bool* skipped)
         {
             break;
         }
-        if (static_cast<i64>(SchedNowTicks() - deadline) >= 0)
+        if (util::CounterReached(SchedNowTicks(), deadline))
         {
             KLOG_WARN("sched/selftest", "tlb-migrate probe timed out");
             return false;
@@ -13250,7 +13251,7 @@ void SchedReaperRaceSelfTest()
             {
                 break;
             }
-            if (static_cast<i64>(SchedNowTicks() - drain_deadline) >= 0)
+            if (util::CounterReached(SchedNowTicks(), drain_deadline))
             {
                 reap_ok = false;
                 break;
@@ -13297,7 +13298,7 @@ void SchedReaperRaceSelfTest()
             const u64 ready_deadline = SchedNowTicks() + kReaperRaceTimeoutTicks;
             while (g_reaper_race_state.ready_count < spawned)
             {
-                if (static_cast<i64>(SchedNowTicks() - ready_deadline) >= 0)
+                if (util::CounterReached(SchedNowTicks(), ready_deadline))
                 {
                     churn_ok = false;
                     break;
@@ -13310,7 +13311,7 @@ void SchedReaperRaceSelfTest()
             const u64 exit_deadline = SchedNowTicks() + kReaperRaceTimeoutTicks;
             while (g_reaper_race_state.exiting_count < spawned)
             {
-                if (static_cast<i64>(SchedNowTicks() - exit_deadline) >= 0)
+                if (util::CounterReached(SchedNowTicks(), exit_deadline))
                 {
                     churn_ok = false;
                     break;
@@ -13333,7 +13334,7 @@ void SchedReaperRaceSelfTest()
                 {
                     break;
                 }
-                if (static_cast<i64>(SchedNowTicks() - reap_deadline) >= 0)
+                if (util::CounterReached(SchedNowTicks(), reap_deadline))
                 {
                     reap_ok = false;
                     break;

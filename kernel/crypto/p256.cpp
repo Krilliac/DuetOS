@@ -1,6 +1,7 @@
 #include "crypto/p256.h"
 
 #include "crypto/wipe.h"
+#include "util/compiler.h"
 
 namespace duetos::crypto
 {
@@ -46,7 +47,7 @@ constexpr Fe kPlainOne = {{1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u}};
 // -p^-1 mod 2^32. p = 2^32 * (...) - 1 in its low limb, so p^-1 = -1 and the Montgomery constant is 1.
 constexpr u32 kMontN0 = 1u;
 
-u32 MaskFromBit(u32 bit)
+DUETOS_NO_SANITIZE_WRAP u32 MaskFromBit(u32 bit)
 {
     return 0u - (bit & 1u);
 }

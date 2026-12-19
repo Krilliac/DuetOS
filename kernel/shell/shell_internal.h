@@ -602,6 +602,7 @@ void CmdBrightness(u32 argc, char** argv);
 void CmdHw(u32 argc, char** argv);
 void CmdGpu();
 void CmdGfx(u32 argc, char** argv);
+void CmdGfxStats();
 void CmdVbe(u32 argc, char** argv);
 void CmdDpms(u32 argc, char** argv);
 void CmdMonitor(u32 argc, char** argv);

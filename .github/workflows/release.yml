@@ -1,3 +1,6 @@
+# Release artifacts are deliberately built WITHOUT compile or toolchain caches,
+# so the promotion path never consumes cache entries (provenance). The build.yml
+# cache policy is pinned by tools/test/test-ci-build-cache-contract.py.
 name: release-channels
 
 on:

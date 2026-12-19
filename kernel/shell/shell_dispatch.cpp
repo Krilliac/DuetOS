@@ -2177,6 +2177,14 @@ void Dispatch(char* line)
     }
     if (StrEq(cmd, "gfx"))
     {
+        // Read-only frame counters carry no address or pixel content;
+        // ungated like the cpufreq read arm. COM1 is never an admin line
+        // (ShellLineIsAdmin) and the gfx-clean smoke reads these from COM1.
+        if (argc >= 2 && StrEq(argv[1], "stats"))
+        {
+            CmdGfxStats();
+            return;
+        }
         if (!RequireAdmin("GFX"))
             return;
         CmdGfx(argc, argv);

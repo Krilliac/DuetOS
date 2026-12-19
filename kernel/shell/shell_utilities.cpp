@@ -49,6 +49,7 @@
 #include "mm/frame_allocator.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
+#include "util/compiler.h"
 #include "util/random.h"
 
 #include "shell/shell.h"
@@ -431,6 +432,20 @@ void CmdUuid(u32 argc, char** argv)
     }
 }
 
+// FNV-1a 32-bit. Fast, no allocation, good enough for shell-level "did this
+// file change" sanity. The multiply wraps by design; only this helper is
+// exempt from the integer sanitizer, not CmdChecksum.
+DUETOS_NO_SANITIZE_UWRAP static u32 Fnv1a32(const char* data, u32 n)
+{
+    u32 h = 0x811C9DC5u;
+    for (u32 i = 0; i < n; ++i)
+    {
+        h ^= static_cast<u8>(data[i]);
+        h *= 0x01000193u;
+    }
+    return h;
+}
+
 void CmdChecksum(u32 argc, char** argv)
 {
     if (argc < 2)
@@ -446,14 +461,7 @@ void CmdChecksum(u32 argc, char** argv)
         ConsoleWriteln(argv[1]);
         return;
     }
-    // FNV-1a 32-bit. Fast, no allocation, good enough for
-    // shell-level "did this file change" sanity.
-    u32 h = 0x811C9DC5u;
-    for (u32 i = 0; i < n; ++i)
-    {
-        h ^= static_cast<u8>(scratch[i]);
-        h *= 0x01000193u;
-    }
+    const u32 h = Fnv1a32(scratch, n);
     ConsoleWrite("FNV1A32 ");
     WriteU64Hex(h, 8);
     ConsoleWriteChar(' ');

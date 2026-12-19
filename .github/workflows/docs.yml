@@ -1,0 +1,31 @@
+# Wiki doc checkers. Deliberately has NO paths filter: a rename of a code
+# file can break a wiki link, so every push and PR runs this (seconds).
+# sync-wiki.sh check is not run here (the Last-synced stamp always drifts).
+name: docs
+on:
+  push:
+    branches: [main, claude/**, codex/**]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docs:
+    name: wiki nav + links
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Wiki sidebar membership
+        run: bash tools/check-wiki-nav.sh
+      - name: Wiki relative links
+        run: python3 tools/check-wiki-links.py
+      - name: Link checker fixture test
+        run: python3 tools/test/test-check-wiki-links.py
+      - name: Marker scope contract
+        run: python3 tools/test/test-wiki-marker-scope-contract.py
+      - name: CI contract helper compiles
+        run: python3 -m py_compile tools/test/ci_workflow_lib.py

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "util/compiler.h"
 #include "util/types.h"
 
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -132,7 +133,7 @@ inline void AddRelaxed(u64* p, u64 v)
 
 // Positions and sequences never drift more than the capacity apart; decode
 // the modular delta without implementation-defined unsigned->signed casts.
-constexpr i64 SeqDiff(u64 sequence, u64 expected)
+DUETOS_NO_SANITIZE_WRAP constexpr i64 SeqDiff(u64 sequence, u64 expected)
 {
     const u64 delta = sequence - expected;
     if ((delta >> 63) == 0u)

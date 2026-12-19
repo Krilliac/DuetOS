@@ -199,6 +199,27 @@ void CmdGpu()
     }
 }
 
+void CmdGfxStats()
+{
+    // Read-only frame counters: no address, pixel or device content.
+    // The one format source for `gfx stats` and the head of `gfx`;
+    // tools/test/gfx-frames-clean-smoke.sh parses these two lines.
+    const auto rs = duetos::drivers::video::RenderStatsRead();
+    ConsoleWriteln("Render stats (since boot)");
+    ConsoleWrite("  frames composed:   ");
+    WriteU64Dec(rs.frames_composed);
+    ConsoleWriteChar('\n');
+    ConsoleWrite("  frames presented:  ");
+    WriteU64Dec(rs.frames_presented);
+    ConsoleWrite("  (clean=");
+    WriteU64Dec(rs.frames_clean);
+    ConsoleWrite(" partial=");
+    WriteU64Dec(rs.frames_partial);
+    ConsoleWrite(" full=");
+    WriteU64Dec(rs.frames_full);
+    ConsoleWrite(")\n");
+}
+
 void CmdGfx(u32 argc, char** argv)
 {
     // Subcommands: `gfx reset` clears the render-stats counters
@@ -214,9 +235,14 @@ void CmdGfx(u32 argc, char** argv)
             ConsoleWriteln("gfx: render stats reset");
             return;
         }
+        if (StrEq(argv[1], "stats"))
+        {
+            CmdGfxStats();
+            return;
+        }
         ConsoleWrite("gfx: unknown subcommand '");
         ConsoleWrite(argv[1]);
-        ConsoleWriteln("' (try: gfx, gfx reset)");
+        ConsoleWriteln("' (try: gfx, gfx stats, gfx reset)");
         return;
     }
 
@@ -454,20 +480,8 @@ void CmdGfx(u32 argc, char** argv)
     // Render stats — accumulated since boot (or since the last
     // RenderStatsReset). Reads as a one-shot snapshot, no
     // side effects.
+    CmdGfxStats();
     const auto rs = duetos::drivers::video::RenderStatsRead();
-    ConsoleWriteln("Render stats (since boot)");
-    ConsoleWrite("  frames composed:   ");
-    WriteU64Dec(rs.frames_composed);
-    ConsoleWriteChar('\n');
-    ConsoleWrite("  frames presented:  ");
-    WriteU64Dec(rs.frames_presented);
-    ConsoleWrite("  (clean=");
-    WriteU64Dec(rs.frames_clean);
-    ConsoleWrite(" partial=");
-    WriteU64Dec(rs.frames_partial);
-    ConsoleWrite(" full=");
-    WriteU64Dec(rs.frames_full);
-    ConsoleWrite(")\n");
     if (rs.surface_pixels_total != 0)
     {
         // Per-mille rather than percent so a 5% partial frame

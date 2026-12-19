@@ -16,18 +16,23 @@
 #   freeze (#288). The pair together is the freeze-proof signature.
 #
 # HOW
-#   Boots a single-entry smoke ISO (boot=desktop smoke=none autologin=1
+#   Boots a single-entry smoke ISO (boot=desktop smoke=none autologin=1 motion=off
+#   -- motion=off stops the animated wallpaper, which would otherwise make
+#   every idle recompose a partial frame, never a clean one --
 #   -> idle desktop, no PE smokes under an emulator) under QEMU with
 #   `-vga virtio` (the virtio-gpu backend whose host round-trip the
 #   elision removes), COM1 on a bidirectional unix socket. After the
-#   bringup-complete marker it drives the kernel serial shell: `gfx`,
-#   idle DUETOS_IDLE_SECS, `gfx` again, and diffs the two snapshots.
+#   bringup-complete marker it drives the kernel serial shell: `gfx stats`,
+#   idle DUETOS_IDLE_SECS, `gfx stats` again, and diffs the two snapshots.
+#   `gfx stats` (not bare `gfx`) because COM1 is never an admin line and
+#   bare `gfx` is RequireAdmin-gated; the stats arm is ungated read-only.
 #
 # USAGE
 #   tools/test/gfx-frames-clean-smoke.sh
 #
 # ENV
-#   DUETOS_PRESET     build preset (default x86_64-release)
+#   DUETOS_PRESET     build preset (default x86_64-debug; the boot uses autologin=1,
+#                     which release kernels will not honour)
 #   DUETOS_IDLE_SECS  idle window between the two gfx reads (default 8)
 #   DUETOS_BOOT_TIMEOUT  max secs to wait for bringup-complete (default 180)
 #   DUETOS_OVMF_CODE / DUETOS_OVMF_VARS  OVMF firmware overrides
@@ -39,7 +44,7 @@ set -euo pipefail
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
-PRESET="${DUETOS_PRESET:-x86_64-release}"
+PRESET="${DUETOS_PRESET:-x86_64-debug}"
 BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
 KERNEL_ELF="${BUILD_DIR}/kernel/duetos-kernel.elf"
 IDLE_SECS="${DUETOS_IDLE_SECS:-8}"
@@ -66,7 +71,7 @@ cat > "${STAGE}/boot/grub/grub.cfg" <<'EOF'
 set timeout=0
 set default=0
 menuentry "DuetOS — gfx-clean idle desktop" {
-    multiboot2 /boot/duetos-kernel.elf boot=desktop smoke=none autologin=1
+    multiboot2 /boot/duetos-kernel.elf boot=desktop smoke=none autologin=1 motion=off
     # GRUB 2.12 EFI heap headroom before boot; see boot/grub/grub.cfg.
     set duetos_heap_pad="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; for duetos_heap_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do set duetos_heap_pad="${duetos_heap_pad}${duetos_heap_pad}"; done; unset duetos_heap_pad; unset duetos_heap_i
     boot
@@ -100,7 +105,8 @@ qemu-system-x86_64 \
 QEMU_PID=$!
 trap 'kill "${QEMU_PID}" 2>/dev/null || true; rm -f "${SERIAL_SOCK}" "${MON_SOCK}"' EXIT
 
-python3 - "$SERIAL_SOCK" "$SERIAL_LOG" "$BOOT_TIMEOUT" "$IDLE_SECS" <<'PY'
+RC=0
+python3 - "$SERIAL_SOCK" "$SERIAL_LOG" "$BOOT_TIMEOUT" "$IDLE_SECS" <<'PY' || RC=$?
 import socket, sys, time, re, threading
 
 sock_path, log_path, boot_to, idle = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
@@ -160,7 +166,7 @@ def gfx_snapshot(tag):
         mark = len(buf)
     s.sendall(b"\n")
     time.sleep(0.4)
-    s.sendall(b"gfx\n")
+    s.sendall(b"gfx stats\n")
     end = time.time() + 25
     while time.time() < end:
         with lock:
@@ -200,6 +206,5 @@ if ok:
           % (dcomp, dclean))
 sys.exit(0 if ok else 5)
 PY
-RC=$?
 echo "[gfx-clean] serial log: ${SERIAL_LOG}"
 exit $RC

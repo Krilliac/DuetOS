@@ -4,7 +4,7 @@ This document is the narrative of how DuetOS got to where it is today.
 It's written for someone who's just landed in the repo and wants to know
 **why** each subsystem looks the way it does before reading the code.
 
-For day-to-day architectural reference, see [`ARCHITECTURE.md`](ARCHITECTURE.md).
+For day-to-day architectural reference, see [`Architecture-Overview.md`](Architecture-Overview.md).
 
 ---
 
@@ -1258,7 +1258,7 @@ master-off **firehose** captures experiments-in-progress). Shell:
 `autonomic mode|shields|weights|proposals`.
 
 Closed the 4-slice arc (design spec
-[`2026-06-10-autonomic-neural-policy-design.md`](../../docs/superpowers/specs/2026-06-10-autonomic-neural-policy-design.md);
+`2026-06-10-autonomic-neural-policy-design.md` (not retained in tree; the design is summarised in [Autonomic Policy](../kernel/Autonomic-Policy.md));
 subsystem page [`Autonomic-Policy`](../kernel/Autonomic-Policy.md)). Verified
 on QEMU under `autonomic=live`: all boot self-tests PASS
 (`[neural-policy]`, `[policy-shield]`, `[autonomic]`, `autonomic-feedback`,
