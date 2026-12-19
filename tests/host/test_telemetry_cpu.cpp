@@ -160,6 +160,5 @@ int main()
     // frame count keeps its precision rather than truncating to 0.
     EXPECT_EQ(static_cast<int>(tm::PresentFpsX10(3, 400, 100)), 7); // 0.75 -> 0.7
 
-    std::printf("[telemetry-cpu-host] PASS\n");
-    return 0;
+    return ::duetos_host_test::finish_main("telemetry_cpu");
 }

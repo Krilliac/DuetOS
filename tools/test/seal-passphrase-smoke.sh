@@ -19,7 +19,7 @@
 #      right one; expect exactly two "[seal] boot passphrase: " prompts and
 #      "[seal] auth store unlocked and restored".
 #   C. reboot and answer nothing: the 60 s prompt times out and the store is
-#      locked for this boot ("[seal] auth store locked: ... RAM-only"), files
+#      locked for this boot ("[seal] auth/RBAC stores locked: ... RAM-only"), files
 #      kept byte-identical.
 #   D. reboot and type the passphrase on the emulated i8042 (PS/2) keyboard
 #      through the QEMU monitor (`sendkey`, Shift for capitals), COM1 idle:
@@ -246,7 +246,7 @@ mtype -i "${DISK}@@${OFF}" ::/AUTH.DUE > "${WORK}/AUTH.B" 2>/dev/null
 SC="${WORK}/boot-c.serial.log"
 start_qemu "${SC}" "${WORK}/plain.iso"
 wait_count "${SC}" "[seal] boot passphrase: " 1 "${TIMEOUT}" || fail "boot C never asked for the boot passphrase"
-wait_count "${SC}" "[seal] auth store locked: " 1 180 || fail "boot C did not lock the store after the prompt timed out"
+wait_count "${SC}" "[seal] auth/RBAC stores locked: " 1 180 || fail "boot C did not lock the store after the prompt timed out"
 tr -d '\r' < "${SC}" | grep -aq "auth store unlocked and restored" && fail "boot C restored without a passphrase"
 wait_count "${SC}" "All subsystems online" 1 "${TIMEOUT}" || fail "boot C never finished bring-up"
 sleep 5

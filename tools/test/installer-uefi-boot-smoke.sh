@@ -15,14 +15,24 @@
 #      grant authorizes only its own PMBR / GPT writes), reads
 #      the blank disk's block handle from the boot log and types
 #      `install <handle> INSTALL` on COM1 (the serial input pump drives the
-#      shell). Waits until the install record (/SYSVOL.DAT, written last)
-#      is on the new ESP, then stops QEMU.
+#      shell). Waits for the installer's `fs/installer : Install: complete`
+#      log line with the install record (/SYSVOL.DAT) on the new ESP, then
+#      stops QEMU.
 #   3. Checks the disk from the host: GPT ESP present; /EFI/BOOT/BOOTX64.EFI
 #      is a GRUB image; grub.cfg and the 1024-byte grubenv exist.
 #   4. Boot 2 (OVMF, disk only, fresh NVRAM): firmware loads BOOTX64.EFI
 #      from the disk, GRUB boots an entry of the generated grub.cfg, and the
 #      kernel must come up ("[boot] cmdline:" + a boot-slot line or the
 #      bring-up tail).
+#
+# Failure detection: the install is complete only on the installer's own
+# `fs/installer : Install: complete` log line; a fatal `fs/installer : Install:
+# ... failed` Error line (or the shell's `install: failed`) fails the run at once.
+# A stage's own Error line (e.g. `fs/installer : StageBootArtifacts: ESP
+# boot-skeleton write failed`) does not match by itself; Install() follows it
+# with its own `Install: ESP boot-artifact staging failed`, which does.
+# The non-fatal Warn lines ending `(continuing)` (sentinel writes) do NOT fail
+# it: the installer carries on and still completes.
 #
 # The kernel must embed its own image for the installer to stage
 # (DUETOS_INSTALLER_KERNEL_EMBED=ON); the script refuses another build.
@@ -157,7 +167,7 @@ HANDLE="$(tr -d '\r' < "${S1}" | sed -n 's/^.*\[block\] registered name=nvme0n1 
 echo "${TAG} blank disk nvme0n1 handle=0x${HANDLE}; typing: install 0x${HANDLE} INSTALL"
 printf "install 0x%s INSTALL\r" "${HANDLE}" > "${WORK}/com1.in"
 
-# The ESP is GPT partition 1; the install record is the last file written.
+# The ESP is GPT partition 1 (where the install record /SYSVOL.DAT lands).
 esp_offset()
 {
     local first
@@ -168,8 +178,23 @@ installed=0
 left="${DUETOS_INSTALL_TIMEOUT:-3600}" # stages the ~84 MB debug kernel on /system and the ESP; slow under TCG
 while (( left > 0 )); do
     off="$(esp_offset)"
-    if [[ -n "${off}" ]] && mdir -i "${DISK}@@${off}" ::/SYSVOL.DAT >/dev/null 2>&1; then
+    # SYSVOL.DAT alone is not the finish line: the sysvol legacy migration can
+    # write it as soon as the new volumes register, long before the installer
+    # has staged the kernel and GRUB. The installer's own
+    # atomic kernel log line `fs/installer : Install: complete` is; the shell's
+    # `install: complete` can be split mid-word by interleaved COM1 log text.
+    if tr -d '\r' < "${S1}" | grep -qa "fs/installer : Install: complete" \
+        && [[ -n "${off}" ]] && mdir -i "${DISK}@@${off}" ::/SYSVOL.DAT >/dev/null 2>&1; then
         installed=1
+        break
+    fi
+    # A log line from another task can split the shell's text mid-word on COM1
+    # ("i[t=...]\nl: failed"), so also match the installer's own error line.
+    # "(continuing)" lines are non-fatal Warns (sentinel writes); the install
+    # still completes after them, so they must not count as a failure.
+    if tr -d '\r' < "${S1}" | grep -aE "(stall|nstall|install): failed|fs/installer : Install: .* failed" \
+        | grep -qav "(continuing)"; then
+        echo "${TAG} FAIL: the installer reported failure"
         break
     fi
     # mtools checks the FAT size against the cluster count; a volume it
@@ -185,7 +210,12 @@ done
 sleep 10 # let the final flush land before QEMU stops
 stop_qemu
 if (( ! installed )); then
-    echo "${TAG} FAIL: install did not complete (no /SYSVOL.DAT on the ESP)"
+    # Both halves of the finish line are checked above; name the one missing.
+    if tr -d '\r' < "${S1}" | grep -qa "fs/installer : Install: complete"; then
+        echo "${TAG} FAIL: the installer logged 'Install: complete' but /SYSVOL.DAT is not on the ESP (or no ESP partition was found)"
+    else
+        echo "${TAG} FAIL: install did not complete (no 'fs/installer : Install: complete' line on COM1)"
+    fi
     tr -d '\r' < "${S1}" | grep -aE "installer|denied" | tail -5
     DUETOS_KEEP_WORK=1
     exit 1

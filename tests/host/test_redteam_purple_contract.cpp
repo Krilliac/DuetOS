@@ -321,5 +321,5 @@ int main()
     TestPurpleTeamCoverageMath();
     TestGuiFuzzParsingAndExitCodes();
     TestAuthPentestContracts();
-    return 0;
+    return ::duetos_host_test::finish_main("redteam_purple_contract");
 }

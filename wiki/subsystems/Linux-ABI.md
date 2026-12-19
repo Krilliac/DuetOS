@@ -337,7 +337,7 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   `printf`, `malloc`, `pthread_create`/`join` and `dlopen`s
   `/usr/lib/libdynplugin.so`) and `tools/test/linux-dyn-smoke.sh` stages it with
   `DUETOS_STAGE_DIRS="=<tree>"`, boots with `elfexec=usr/bin/dyn_main` and greps
-  `[linux-dyn] RESULT PASS`. Before spawning, `ElfexecDeferredTask` and
+  `[linux-dyn] RESULT PASS` (run in CI by build.yml `tool-smokes`). Before spawning, `ElfexecDeferredTask` and
   `PeexecDeferredTask` in `kernel/core/boot_bringup.cpp` share one bounded wait
   (`WaitForBootExecMounts`). It waits until `BootBringupDevices` has finished
   its one-shot `/disk/N` mount loop (a release/acquire flag), FAT volume 0

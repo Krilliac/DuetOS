@@ -18,7 +18,6 @@
 
 #include "time/hpet_scale.h"
 
-#include <cstdio>
 
 using duetos::time::HpetTicksToNs;
 
@@ -105,6 +104,5 @@ int main()
     // just counter*100 with no remainder term.
     EXPECT_EQ(HpetTicksToNs(1'234'567ULL, kPeriodFs10MHz), 1'234'567ULL * 100ULL);
 
-    std::printf("[hpet-scale-host] PASS\n");
-    return 0;
+    return ::duetos_host_test::finish_main("hpet_scale");
 }

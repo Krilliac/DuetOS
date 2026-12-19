@@ -80,11 +80,15 @@ int main()
         EXPECT_FALSE(dec::MemorySlotIsEmpty(r.fmt(), kFullLength));
     }
 
-    // A 32 GiB module — still comfortably under the 0x7FFF escape.
+    // Largest plain-megabyte size below the 0x7FFF "use Extended Size" escape.
+    // A true 32 GiB module (32768 MB == 0x8000) cannot use this field: bit 15
+    // would select the kilobyte unit, so it must go through the Extended
+    // Size path (covered below). This case previously used 32768 and failed
+    // silently because main() returned 0 regardless of EXPECT_* results.
     {
         Record r(kFullLength);
-        r.PutU16(dec::kType17OffsetSize, 32768);
-        EXPECT_EQ(dec::DecodeMemorySizeBytes(r.fmt(), kFullLength), 32768ULL * kMiB);
+        r.PutU16(dec::kType17OffsetSize, 0x7FFE);
+        EXPECT_EQ(dec::DecodeMemorySizeBytes(r.fmt(), kFullLength), 32766ULL * kMiB);
     }
 
     // --- Size: kilobyte encoding (bit 15 set) -------------------------
@@ -220,6 +224,5 @@ int main()
         EXPECT_EQ(dec::DecodeMemorySizeBytes(r.fmt(), kFullLength), 258ULL * kMiB);
     }
 
-    std::printf("[smbios-type17-host] PASS\n");
-    return 0;
+    return ::duetos_host_test::finish_main("smbios_type17");
 }

@@ -1092,6 +1092,17 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
   keystroke, enable) and DirectInput8 force-feedback effects are live;
   remaining non-FF `IDirectInputDevice8` methods in `userland/libs/dinput8/`
   carry `DX_HSTUB` (backlog: `ledger-roadmap:dinput8-hstub-residuals`).
+- **Content-diff frame elision smoke is stale.** `tools/test/gfx-frames-clean-smoke.sh`
+  (idle virtio-gpu desktop under OVMF; `frames_composed` and `frames_clean`
+  must both climb) fails on main: the COM1 shell answers its `gfx` with
+  `DENIED: GFX REQUIRES ADMIN` (the smoke never logs in as admin; seen on a
+  local KVM debug boot). Past that, the desktop wallpaper animates by default
+  (History 6.20), so an idle recompose repaints a dirty rect and is likely
+  counted as partial, not clean (not yet measured). Fix: a read-only counter
+  path the smoke can read without admin (or an admin login in the smoke),
+  boot the smoke with `motion=off`, then a CI job. Until then the
+  smoke is the one `PENDING_FIX` entry in `tools/test/test-tool-test-wiring.py`;
+  the change that wires it deletes that entry. PROOF: the smoke passes in CI.
 
 ### Tier 3 — hardware needed to be a daily driver
 
@@ -1139,6 +1150,19 @@ disk quotas, and NFSv3 client have all landed — see owning pages under
   unmapped on truncate, no frame->PTE reverse map; backlog:
   `mm-proc-sched:truncate-mapped-sigbus`)
 - **NFSv3 physical server integration tests** (loopback/wire transport landed).
+- **Installer vs sysvol legacy migration race on a fresh ESP (about 1 run in 3).**
+  Symptom: `tools/test/installer-uefi-boot-smoke.sh` fails with `FAT link
+  invalid`, then `fs/installer : StageBootArtifacts: ESP boot-skeleton write
+  failed` (`kernel/fs/installer.cpp` `StageBootArtifacts`), then
+  `fs/installer : Install: ESP boot-artifact staging failed` (the line the
+  smoke's failure check matches), so no `/SYSVOL.DAT` lands on the new ESP. Cause under
+  investigation: the sysvol legacy migration (`kernel/fs/system_volume.cpp`)
+  writes the freshly formatted ESP while the installer
+  (`kernel/fs/installer.cpp`) is still staging it. Repro: run the smoke with a
+  `DUETOS_INSTALLER_KERNEL_EMBED=ON` kernel; it failed 1 of 3 runs on the
+  lane's measurement. PROOF: the smoke passes 10 runs in a row. The CI job
+  `installer-uefi-smoke` is a red-capable check (not a `publish-rolling` gate)
+  and can flake red until this lands; its serial logs upload as an artifact.
 
 ### Tier 5 — networking
 
@@ -1181,6 +1205,16 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 - **Checkpoint / restore (residual):** live multi-thread process
   freeze/rehydrate (`DKCP` codec, A/B VFS stream, and `SYS_CHECKPOINT_OP = 238`
   landed).
+- **env-monitor SCI arming vs the ~17 s headless auto-poweroff.** The
+  `env-monitor` task (Normal priority) only gets CPU once the boot task winds
+  down, which in a headless QEMU boot is about when a pre-existing automatic
+  ACPI poweroff fires (see [Environment](../kernel/Environment.md) "Live-test
+  caveat"). When it loses that race, `tools/test/env-powerbtn-smoke.sh` either
+  never sees `[acpi/sci] armed` or sees it too late to land the button press,
+  and SKIPs; CI sets `DUETOS_SMOKE_STRICT=1`, so the
+  `tool-smokes (env-powerbtn-smoke.sh)` leg then fails (exit 2). Fix: find what triggers the auto-poweroff and stop it in
+  the smoke boot, or arm the SCI before the boot task idles. PROOF: the strict
+  leg passes on 10 consecutive CI runs.
 
 ### Tier 7 — the differentiator
 

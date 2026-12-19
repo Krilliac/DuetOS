@@ -270,6 +270,9 @@ Passthrough and Off are unchanged; with no IOMMU or translation inactive every
 - **Smoke:** `IOMMU_STRICT=1 [IOMMU_INTREMAP=1] [IOMMU_FAULT_PROBE=1]
   IOMMU_VENDOR=intel|amd|none tools/test/iommu-smoke.sh`, plus the
   `IOMMU_MODE=passthrough` and `IOMMU_VIRTIO_PLATFORM=0` negative controls.
+  CI runs the default (`IOMMU_VENDOR=intel`, no strict/intremap) as a
+  `build.yml` `tool-smokes` leg; the strict, intremap, AMD and negative-control
+  variants are run by hand.
 
 ## Known Limits / GAPs / STUBs
 

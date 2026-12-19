@@ -38,7 +38,7 @@ fault family.
 
 | Script | Purpose |
 |---|---|
-| `tools/test/wsl-bringup-smoke.sh [profile]` | One-shot local smoke run |
+| `tools/test/profile-boot-smoke.sh <profile> build/x86_64-debug` | One-shot local smoke run |
 | `tools/test/wsl-bringup-repro.sh <max>` | Loop until fail, copy log to /mnt/c/.../bringup-fail.log |
 | `tools/test/wsl-bringup-capture-pass.sh <max>` | Counterpart — capture a PASSING log |
 | `tools/build/wsl-kernel-build.sh` | Build x86_64-release |

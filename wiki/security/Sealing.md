@@ -282,7 +282,8 @@ the flush and leave later keys to leak into the passphrase.
 Serial sentinels: `[seal] boot passphrase: `, `[seal] new boot
 passphrase: `, `[seal] repeat boot passphrase: `, `[seal] auth store
 unlocked and restored`, `[seal] auth store created from the current
-accounts`, `[seal] auth store locked: <reason>; accounts RAM-only this
+accounts`, `[seal] auth store locked: <reason>` (rollback-counter paths) and
+`[seal] auth/RBAC stores locked: <reason>; accounts and RBAC RAM-only this
 boot`.
 
 ## Known limits

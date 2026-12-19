@@ -4,8 +4,13 @@
 //
 // Each test_*.cpp defines `int main()` and uses `EXPECT_*` /
 // `ASSERT_*` macros to check invariants. A failed assertion prints
-// `<file>:<line>: FAIL: <message>` and increments a counter; main
-// returns the counter (so CTest reports failure on any miss).
+// `<file>:<line>: FAIL: <message>` and increments a counter. The counter
+// only reaches the exit code through finish_main(), so every main() that
+// uses EXPECT_* MUST end with
+//     return ::duetos_host_test::finish_main("<test name>");
+// A bare `return 0;` exits 0 with failed expectations and CTest stays
+// green. tools/test/test-host-test-exit-contract.py (ctest
+// host_test_exit_contract) enforces this; host_test_helper_selftest pins it.
 //
 // Why not gtest / Catch2: those are large dependencies whose value
 // scales with test volume. The tests/host/ tree at v0 has a handful

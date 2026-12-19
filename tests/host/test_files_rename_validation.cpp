@@ -146,5 +146,5 @@ int main()
         EXPECT_TRUE(msg != nullptr && msg[0] != '\0');
     }
 
-    return 0;
+    return ::duetos_host_test::finish_main("files_rename_validation");
 }

@@ -1020,6 +1020,217 @@ jobs:
             clang-tidy -p build/x86_64-debug "$f" --quiet 2>&1 || true
           done | head -200
 
+  tool-smokes:
+    # Standalone QEMU/OVMF smokes that are not profile-boot-smoke.sh profiles:
+    #   removable-media-boot-smoke.sh: GRUB standalone EFI on a GPT ESP
+    #     image booted as a virtio disk under OVMF (Removable-Media-Boot.md).
+    #   linux-dyn-smoke.sh: musl PT_INTERP + pthread + dlopen staged on the
+    #     FAT32 root (third_party/musl/README.md).
+    #   bootslot-early-charge-smoke.sh: a pending A/B slot spends a try even
+    #     when the kernel dies right after the storage mount.
+    #   bootslot-grubenv-smoke.sh: the real GRUB spends the tries from grubenv;
+    #     needs the test_w2k_boot_slot_accounting host binary (built below).
+    #   seal-passphrase-smoke.sh: sealed auth store, boot-passphrase path.
+    #   env-powerbtn-smoke.sh: QMP system_powerdown -> ACPI SCI -> S5.
+    #   usb-profiles-smoke.sh: the four USB profile images + OVMF recon boot.
+    #   iommu-smoke.sh: intel-iommu exposed; DMAR/VT-d decode + selftest, and
+    #     timer IRQs still delivered afterwards.
+    #   s3-cycle-smoke.sh: one ACPI S3 suspend, QMP system_wakeup, resume, and
+    #     post-resume liveness (SeaBIOS, s3test=smp).
+    # installer-uefi-boot-smoke.sh needs a kernel built with
+    # DUETOS_INSTALLER_KERNEL_EMBED=ON, so it has its own job below.
+    # Every smoke exits 2 when a prerequisite is missing. This job installs
+    # all of them, so 2 is a failure here like any other non-zero exit.
+    name: tool smoke (${{ matrix.smoke }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    needs: build-debug
+    strategy:
+      fail-fast: false
+      matrix:
+        smoke:
+          - removable-media-boot-smoke.sh
+          - linux-dyn-smoke.sh
+          - bootslot-early-charge-smoke.sh
+          - bootslot-grubenv-smoke.sh
+          - seal-passphrase-smoke.sh
+          - env-powerbtn-smoke.sh
+          - usb-profiles-smoke.sh
+          - iommu-smoke.sh
+          - s3-cycle-smoke.sh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download debug build
+        uses: actions/download-artifact@v4
+        with:
+          name: duetos-kernel-debug
+          path: build/x86_64-debug
+      - name: Install runtime tooling
+        run: |
+          for attempt in 1 2 3 4; do
+            if sudo apt-get update; then break; fi
+            sleep $((attempt * 5))
+          done
+          for attempt in 1 2 3 4; do
+            if sudo timeout 600 apt-get install -y qemu-system-x86 ovmf grub-common grub-pc-bin \
+                 grub-efi-amd64-bin xorriso mtools dosfstools parted gdisk musl musl-tools musl-dev; then break; fi
+            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
+            sleep $((attempt * 5))
+          done
+      - name: Enable KVM access
+        run: |
+          if [[ -e /dev/kvm ]]; then
+            sudo chmod 666 /dev/kvm
+            ls -l /dev/kvm
+            echo "kvm_present=yes"
+          else
+            echo "kvm_present=no - /dev/kvm not on this runner; TCG fallback"
+          fi
+      - name: Build the boot-slot host test
+        # bootslot-grubenv-smoke.sh generates its ESP files from the real
+        # generator: the test_w2k_boot_slot_accounting host binary.
+        if: matrix.smoke == 'bootslot-grubenv-smoke.sh'
+        run: |
+          for attempt in 1 2 3 4; do
+            if sudo timeout 600 apt-get install -y clang-18 lld-18 cmake ninja-build; then break; fi
+            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
+            sleep $((attempt * 5))
+          done
+          sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
+          sudo ln -sf /usr/bin/ld.lld-18 /usr/local/bin/ld.lld
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --default-toolchain none --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup show
+          cmake -S tests/host -B build/host-tests -G Ninja \
+            -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18
+          cmake --build build/host-tests --target test_w2k_boot_slot_accounting --parallel $(nproc)
+          test -x build/host-tests/test_w2k_boot_slot_accounting
+          echo "DUETOS_BOOTSLOT_HOST_TEST=$PWD/build/host-tests/test_w2k_boot_slot_accounting" >> "$GITHUB_ENV"
+      - name: Run ${{ matrix.smoke }}
+        env:
+          DUETOS_PRESET: x86_64-debug
+          # a SKIP must fail the leg (env-powerbtn-smoke.sh exits 2 on SKIP)
+          DUETOS_SMOKE_STRICT: '1'
+          # Smokes that work in mktemp dirs (seal-passphrase, bootslot-grubenv,
+          # usb-profiles, env-powerbtn, s3-cycle) put them here and keep them,
+          # so the upload step below has their serial logs.
+          TMPDIR: ${{ runner.temp }}/smoke-work
+          DUETOS_KEEP_WORK: '1'
+        run: |
+          mkdir -p "$TMPDIR"
+          case "${{ matrix.smoke }}" in
+            # forces a panic and idles to the run.sh timeout
+            bootslot-early-charge-smoke.sh) export DUETOS_TIMEOUT=300 ;;
+            # QEMU runs to this wall-clock cap by design (exit 124 is the normal end)
+            iommu-smoke.sh) export DUETOS_TIMEOUT=180 ;;
+            *) export DUETOS_TIMEOUT=600 ;;
+          esac
+          set +e
+          bash "tools/test/${{ matrix.smoke }}"
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::${{ matrix.smoke }} exited $rc (2 = environment skip; this job provisions everything, so a skip is a failure)"
+          fi
+          exit "$rc"
+      - name: Upload smoke logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tool-smoke-logs-${{ strategy.job-index }}
+          if-no-files-found: ignore
+          path: |
+            build/x86_64-debug/smoke-linux-dyn*.log
+            build/x86_64-debug/run-elf-*.log
+            build/x86_64-debug/smoke-removable-media.log
+            build/x86_64-debug/bootslot-early-charge.*.log
+            build/x86_64-debug/iommu-smoke-*.log
+            ${{ runner.temp }}/smoke-work/**/*.log
+            ${{ runner.temp }}/smoke-work/**/*.txt
+          retention-days: 7
+
+  installer-uefi-smoke:
+    # installer-uefi-boot-smoke.sh refuses a kernel that does not embed its own
+    # image (DUETOS_INSTALLER_KERNEL_EMBED=ON), which the shared debug artifact
+    # does not, so this job builds that kernel itself. Exit 2 (missing tool or
+    # non-embed build) is a failure here like any other non-zero exit.
+    name: installer UEFI boot smoke
+    runs-on: ubuntu-24.04
+    # Worst case: a cold kernel build plus 900 s (boot 1) + 3000 s (install) +
+    # 900 s (boot 2) under TCG. 120 min lets the smoke report its own verdict
+    # before the job timeout does.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain and runtime tooling
+        run: |
+          for attempt in 1 2 3 4; do
+            if sudo apt-get update; then break; fi
+            sleep $((attempt * 5))
+          done
+          for attempt in 1 2 3 4; do
+            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ninja-build python3 \
+                grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools dosfstools gdisk \
+                gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 qemu-system-x86 ovmf; then break; fi
+            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
+            sleep $((attempt * 5))
+          done
+          sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
+          sudo ln -sf /usr/bin/lld-link-18 /usr/local/bin/lld-link
+          sudo ln -sf /usr/bin/llvm-dlltool-18 /usr/local/bin/llvm-dlltool
+          sudo ln -sf /usr/bin/llvm-objcopy-18 /usr/local/bin/llvm-objcopy
+          sudo ln -sf /usr/bin/llvm-nm-18 /usr/local/bin/llvm-nm
+          sudo ln -sf /usr/bin/llvm-addr2line-18 /usr/local/bin/llvm-addr2line
+          sudo ln -sf /usr/bin/ld.lld-18 /usr/local/bin/ld.lld
+      - name: Provision pinned Rust toolchain
+        run: |
+          CHANNEL="$(awk -F'\"' '/^channel = /{print $2}' rust-toolchain.toml)"
+          if [ -z "$CHANNEL" ]; then
+            echo 'could not read channel from rust-toolchain.toml' >&2
+            exit 1
+          fi
+          rustup toolchain install "$CHANNEL" --profile minimal --component rust-src --target x86_64-unknown-none
+      - name: Enable KVM access
+        run: |
+          if [[ -e /dev/kvm ]]; then
+            sudo chmod 666 /dev/kvm
+            echo "kvm_present=yes"
+          else
+            echo "kvm_present=no - /dev/kvm not on this runner; TCG fallback"
+          fi
+      - name: Configure and build the installer-embed kernel
+        run: |
+          cmake --preset x86_64-debug -DDUETOS_INSTALLER_KERNEL_EMBED=ON
+          cmake --build build/x86_64-debug --target duetos-kernel --parallel $(nproc)
+      - name: Prepare smoke work dir
+        run: mkdir -p "${{ runner.temp }}/installer-uefi-work"
+      - name: Run installer-uefi-boot-smoke.sh
+        env:
+          TMPDIR: ${{ runner.temp }}/installer-uefi-work
+          DUETOS_KEEP_WORK: '1'
+          DUETOS_BOOT_TIMEOUT: '900'
+          DUETOS_INSTALL_TIMEOUT: '3000'
+        run: |
+          set +e
+          bash tools/test/installer-uefi-boot-smoke.sh
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::installer-uefi-boot-smoke.sh exited $rc (2 = environment skip; this job provisions everything, so a skip is a failure)"
+          fi
+          exit "$rc"
+      - name: Upload installer smoke logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-uefi-smoke-logs
+          if-no-files-found: ignore
+          path: |
+            ${{ runner.temp }}/installer-uefi-work/**/*.log
+          retention-days: 7
+
   host-tests:
     # Hosted unit tests under tests/host/ — built with the runner's
     # system clang/g++ + glibc, not the kernel freestanding

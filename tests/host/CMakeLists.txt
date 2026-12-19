@@ -80,6 +80,21 @@ if(NOT MSVC)
     endif()
 endif()
 
+# assert() must stay live in every configuration. Several suites
+# (test_config_proposal, test_inferred_gap, test_net_protocol_state_smp,
+# test_net_stack_restart, the helper in test_tcp_ecn_acceptability) use
+# <cassert> as their only check and return 0 unconditionally, so a
+# Release / RelWithDebInfo / MinSizeRel configure (which appends -DNDEBUG
+# via CMAKE_<LANG>_FLAGS_<CONFIG>) would turn them into vacuous passes.
+# Directory COMPILE_OPTIONS land after both the per-config flags and the
+# target DEFINES on the compiler command line, so this -U wins.
+# test_host_asserts_live pins it. Must precede every target below.
+if(MSVC)
+    add_compile_options(/UNDEBUG)
+else()
+    add_compile_options(-UNDEBUG)
+endif()
+
 # Make the kernel headers reachable from host-test sources via the
 # same include prefix the kernel uses (e.g. `#include "util/types.h"`).
 # Only headers that are arch-neutral and dependency-light should
@@ -132,6 +147,36 @@ add_test(
 )
 
 add_test(
+    NAME gap_scan_selftest
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/build/test_gap_scan.py"
+)
+
+# FAT32 8.3 alias / LFN wire format and on-disk directory layout produced by
+# tools/qemu/make-gpt-image.py (the image every disk-backed smoke boots).
+add_test(
+    NAME gpt_image_lfn
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-gpt-image-lfn.py"
+)
+
+# Every tools/build/test_*.py, tools/test/*-vectors.py and
+# tools/test/*-smoke.sh must be named by a runner (CMake, CI, or a non-test
+# tools/ script). A test nothing runs cannot catch a regression.
+add_test(
+    NAME tool_test_wiring
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-tool-test-wiring.py"
+            --root "${CMAKE_SOURCE_DIR}/../.."
+)
+add_test(
+    NAME tool_test_wiring_self_test
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-tool-test-wiring.py"
+            --self-test
+)
+
+add_test(
     NAME capability_access_static
     COMMAND Python3::Interpreter
             "${CMAKE_SOURCE_DIR}/../../tools/test/capability-access-static.py"
@@ -146,6 +191,16 @@ add_test(
     NAME include_tracked
     COMMAND Python3::Interpreter
             "${CMAKE_SOURCE_DIR}/../../tools/test/include-tracked-audit.py"
+            --root "${CMAKE_SOURCE_DIR}/../.."
+)
+
+# EXPECT_* only counts failures; the exit code comes from finish_main().
+# A test that ends in `return 0;` can never fail (six did, incl. the ECDSA
+# KAT). Fail any helper-using test TU that never returns finish_main.
+add_test(
+    NAME host_test_exit_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-host-test-exit-contract.py"
             --root "${CMAKE_SOURCE_DIR}/../.."
 )
 
@@ -258,6 +313,16 @@ add_test(
             "${CMAKE_SOURCE_DIR}/../../tools/test/vmm-gdb-packet-vectors.py"
 )
 
+# Pre-/post-hardening range predicates against the malformed ELF64 /
+# symbol-table / record-log / multiboot2 vectors the vmm-tests C++ suite
+# builds (that suite only runs on a WHP-capable Windows host).
+add_test(
+    NAME vmm_parser_vectors
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/vmm-parser-vectors.py"
+)
+set_tests_properties(vmm_parser_vectors gap_scan_selftest gpt_image_lfn PROPERTIES TIMEOUT 180)
+
 add_test(
     NAME kernel32_32_exports_complete
     COMMAND Python3::Interpreter
@@ -291,6 +356,8 @@ target_link_libraries(host_test_helper INTERFACE host_trace_scope_stub)
 #   2. Append `add_host_test(<thing>)` below.
 #   3. Cite the kernel TU it covers in the .cpp's top-of-file
 #      comment so the cross-reference is greppable.
+#   4. End main() with `return ::duetos_host_test::finish_main("<thing>");`
+#      when it uses EXPECT_* (host_test_exit_contract enforces it).
 # ---------------------------------------------------------------
 
 function(add_host_test name)
@@ -315,6 +382,22 @@ if(MINGW)
 endif()
 
 add_host_test(result)
+
+# Pins host_test_helper.h's exit contract: one failing EXPECT must exit
+# non-zero through finish_main(). WILL_FAIL inverts the verdict.
+add_host_test(host_test_helper_selftest)
+set_tests_properties(host_test_helper_selftest PROPERTIES WILL_FAIL TRUE)
+
+# Guard for the -UNDEBUG floor above. The target is built WITH NDEBUG
+# defined (the DEFINES half of what a Release configure injects) and fails
+# if the macro survives into the TU. The CMAKE_<LANG>_FLAGS_<CONFIG> half
+# relies on FLAGS preceding COMPILE_OPTIONS on the command line. On MSVC this
+# emits D9025 (overriding /DNDEBUG with /UNDEBUG) by design; do not remove
+# the define. D9025 is a command-line warning that /WX does not promote: cl
+# 19.44 and clang-cl 22 both compile `/W4 /WX /DNDEBUG /UNDEBUG` with NDEBUG
+# undefined.
+add_host_test(host_asserts_live)
+target_compile_definitions(test_host_asserts_live PRIVATE NDEBUG)
 add_host_test(drsh_desktop_wire)
 add_host_test(syscall_error)
 target_sources(test_syscall_error PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/syscall/error.cpp")

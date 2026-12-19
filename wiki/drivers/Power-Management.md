@@ -504,7 +504,8 @@ UP pre-device window), sets `DUETOS_ALLOW_REBOOT=1` and `DUETOS_LEGACY=1`,
 waits for `[suspend] entering S3`, confirms QEMU's run-state is `suspended`,
 delivers a QMP `system_wakeup` (`tools/qemu/qmp.sh wakeup`), then requires
 `[suspend] resumed from S3`, `[smp/s3] resumed APs=N/N` (for `s3test=smp`),
-continued post-resume output, and zero fault signatures afterwards.
+continued post-resume output, and zero fault signatures afterwards. CI runs it
+as a `build.yml` `tool-smokes` leg against the debug artifact.
 
 Two QEMU-specific notes, both learned the hard way:
 

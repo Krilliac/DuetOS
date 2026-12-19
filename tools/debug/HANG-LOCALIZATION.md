@@ -29,9 +29,9 @@ Helper scripts referenced by the prompt already exist:
   copies log to `/mnt/c/Users/natew/AppData/Local/Temp/bringup-fail.log`.
 - `tools/test/wsl-bringup-capture-pass.sh <max-attempts>` — counterpart,
   copies a passing log to `bringup-pass.log`.
-- `tools/test/wsl-bringup-smoke.sh [profile]` — single-shot wrapper that
-  sets `PATH=/usr/lib/llvm-18/bin:$PATH` so `profile-boot-smoke.sh` finds
-  its toolchain.
+- `tools/test/profile-boot-smoke.sh <profile> build/x86_64-debug` — single-shot
+  run (replaces the removed wsl-bringup-smoke.sh wrapper); put the LLVM 18 bin
+  dir on `PATH` first so it finds its toolchain.
 - `tools/build/wsl-kernel-build-debug.sh` — debug-preset build helper.
   **Critical:** the default `wsl-kernel-build.sh` builds the RELEASE
   preset; smoke loads the DEBUG ELF. Editing source then building only
@@ -177,7 +177,7 @@ STEP 8 — Fix at the SHARED primitive, not the call site:
 ==========================================================================
 STEP 9 — Validate with N consecutive runs:
   for i in {1..10}; do
-    bash tools/test/wsl-bringup-smoke.sh <profile> 2>&1 | tail -1
+    bash tools/test/profile-boot-smoke.sh <profile> build/x86_64-debug 2>&1 | tail -1
   done
   Pre-fix pass rate was P%. Post-fix should be > 95%. If you still see
   failures, recurse: the fix addressed one cause but there's another. Re-run

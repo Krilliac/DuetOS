@@ -120,6 +120,10 @@ command-line parity. Override `DUETOS_STATIC_IP`, `DUETOS_STATIC_IFACE`,
 `DUETOS_STATIC_IP=` explicitly to exercise the empty/DHCP path. A successful
 QEMU exit without the completion marker is still a failure.
 
+CI runs this smoke in `build.yml`'s `tool-smokes` job against the debug
+artifact. The qemu invocation prefers KVM and falls back to TCG. The serial log
+is kept as `build/<preset>/smoke-removable-media.log`.
+
 ## Secure Boot limitation
 
 The generated standalone GRUB EFI application is not signed by a key present

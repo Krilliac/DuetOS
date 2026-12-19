@@ -287,6 +287,14 @@ produces when it forgets a brand-new header. It compiles fine locally
 and breaks every clean checkout, so it is worth catching before the
 push, not in CI.
 
+`host_test_exit_contract` (`tools/test/test-host-test-exit-contract.py`) fails when a host test uses the counting `EXPECT_*` macros from `host_test_helper.h` but its `main()` never returns `duetos_host_test::finish_main()` (or reads `failure_count()`). Only `main()`'s own body counts; a helper function that returns `finish_main` does not reach the exit code unless `main()` returns its result. Those macros only increment a counter. The exit code, which is the only thing CTest reads, comes from `finish_main`, so a `main()` that ends in `return 0;` passes with failed expectations. Every helper-using test ends with `return ::duetos_host_test::finish_main("<name>");`. That call also prints the `PASS: <name>` line, so do not print an unconditional PASS of your own. `host_test_helper_selftest` (registered `WILL_FAIL`) pins the helper's contract with one deliberately failing expectation.
+
+The host-test project undefines `NDEBUG` for every target (`add_compile_options(-UNDEBUG)`, `/UNDEBUG` on MSVC). Several suites use bare `assert()` as their only check, and a `-DCMAKE_BUILD_TYPE=Release`/`RelWithDebInfo`/`MinSizeRel` configure would otherwise turn them into vacuous passes. `host_asserts_live` is built with `NDEBUG` explicitly defined and fails if the macro survives, so dropping or reordering the floor is caught in the default CI lane.
+
+`gap_scan_selftest` (`tools/build/test_gap_scan.py`), `gpt_image_lfn` (`tools/test/test-gpt-image-lfn.py`) and `vmm_parser_vectors` (`tools/test/vmm-parser-vectors.py`) are ctest-registered, so they run in both host-tests CI lanes.
+
+`tool_test_wiring` (`tools/test/test-tool-test-wiring.py`) fails when a tracked `tools/build/test_*.py`, `tools/test/test-*.py`, `tools/test/*-vectors.py` or `tools/test/*-smoke.sh` is named by no `CMakeLists.txt`, workflow, or non-test `tools/` script. Contract tests that merely read a script, whole-line `#` comments (a sibling smoke's "see also" note, a commented-out step), workflow or shell `case` arm labels and `matrix.<key> == '...'` comparisons (they select a leg, they do not run it), and wiki pages do not count. `run-contract-tests.py` (below) is a local runner that no CI job calls, so each `tools/test/test-*.py` needs its own `add_test`. To register a new one, add an `add_test` here or a step in `build.yml`; a wiki mention is not enough. Only a smoke that needs physical hardware may go in the script's `MANUAL_ONLY` table, with a reason naming a wiki page; the table is empty and `MANUAL_ONLY_CEILING` pins its size at 0, so adding an entry fails the gate. QEMU/OVMF smokes belong in `tool-smokes`. A runnable smoke that fails on main for a reason tracked in the Roadmap may sit in `PENDING_FIX` (pinned by `PENDING_FIX_CEILING`, today 1: `gfx-frames-clean-smoke.sh`); the gate fails once a runner names an entry, so the change that wires the smoke deletes it.
+
 When a build tree is not available — low-memory host, missing WSL
 toolchain, or a `fleet-preflight` STOP — the `tools/test/test-*.py`
 contract gates still run standalone, because they are static source
@@ -345,9 +353,19 @@ CI is wired in `.github/workflows/`:
   `DISABLED` property, and on fewer than 9 registered tests; the apt step
   installs `python3` and `tar` so no exit-77 skip is expected.
 - The `fuzz` job also runs `tools/test/fuzz-rust-wifi80211.sh`: it builds the
-  five `duetos_wifi80211` cargo-fuzz targets from a scratch copy (the repo-root
+  four `duetos_wifi80211` cargo-fuzz targets from a scratch copy (the repo-root
   `build-std` pin cannot be cleared by a nested cargo config), replays the
   checked-in corpus and fuzzes each target for 30 s.
+- `build.yml`'s `tool-smokes` job runs the standalone QEMU/OVMF smokes
+  `removable-media-boot`, `linux-dyn`, `bootslot-early-charge`,
+  `bootslot-grubenv` (builds the `test_w2k_boot_slot_accounting` host binary
+  first), `seal-passphrase`, `env-powerbtn`, `usb-profiles`, `iommu` and
+  `s3-cycle` (`tools/test/<name>-smoke.sh`) against the debug artifact, with QEMU, OVMF, GRUB-EFI, parted, mtools and
+  musl installed. Each leg runs with `TMPDIR` under the runner temp dir and
+  `DUETOS_KEEP_WORK=1` and uploads its serial logs as `tool-smoke-logs-<n>`. The `installer-uefi-smoke` job
+  builds its own `DUETOS_INSTALLER_KERNEL_EMBED=ON` kernel and runs
+  `installer-uefi-boot-smoke.sh`. A skip (exit 2) fails either job; the tool-smokes run step sets `DUETOS_SMOKE_STRICT=1` so `env-powerbtn-smoke.sh` exits 2 on SKIP. Neither
+  gates `publish-rolling`.
 - `release.yml` is the intentional promotion path. It runs only for `v*` tag
   pushes or manual dispatch, builds and smoke-gates the release assets, and can
   refresh `latest-debug`, `latest-release`, and `latest-flavors`. A push to

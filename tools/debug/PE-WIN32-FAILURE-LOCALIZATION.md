@@ -139,7 +139,7 @@ STEP 6 — Validate per smoke profile.
 
   for p in pe-hello pe-winapi pe-winkill; do
     for i in {1..10}; do
-      bash tools/test/wsl-bringup-smoke.sh $p 2>&1 | tail -1
+      bash tools/test/profile-boot-smoke.sh $p build/x86_64-debug 2>&1 | tail -1
     done
   done
 ```

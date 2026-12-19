@@ -36,8 +36,9 @@ int main()
 
     // EcSelfTest emits "[ec-selftest] PASS (...)" on success, or
     // "[ec-selftest] FAIL (<label>)" + returns early on any failed
-    // KAT / negative case. Assert we saw PASS and never FAIL.
+    // KAT / negative case. Assert we saw PASS and never FAIL; finish_main
+    // turns any failed expectation into a nonzero exit.
     EXPECT_TRUE(g_crypto_serial.find("[ec-selftest] FAIL") == std::string::npos);
     EXPECT_TRUE(g_crypto_serial.find("[ec-selftest] PASS") != std::string::npos);
-    return 0;
+    return ::duetos_host_test::finish_main("ec");
 }

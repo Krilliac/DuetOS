@@ -11,7 +11,7 @@ source is downloaded from any other location.
 | File staged | `/lib/x86_64-linux-musl/libc.so`, copied to the guest as `/lib/ld-musl-x86_64.so.1` (it is both the loader and libc; FAT32 has no symlinks, so it is a real copy) |
 | `libc.so` SHA-256 (1.2.4-2) | `6e8ff8ad02f4a3a0b70029577e2eb9df8f6526aea302a60a8d649874d6fa45ea` |
 | Build tool | `tools/build/build-linux-dyn-test.sh` (compiles `tests/fixtures/linux-dyn/` with `musl-gcc`, assembles the guest tree) |
-| Boot check | `tools/test/linux-dyn-smoke.sh` (greps `[linux-dyn] RESULT PASS`) |
+| Boot check | `tools/test/linux-dyn-smoke.sh` (greps `[linux-dyn] RESULT PASS`); run in CI by build.yml `tool-smokes` |
 
 MIT requires the copyright and permission notice to accompany copies of the
 software. The notice is shipped by the package itself at
