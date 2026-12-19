@@ -49,8 +49,29 @@ struct InstallPartitionRollback
     InstallPartitionRollback(InstallPartitionRollback&&) = delete;
     InstallPartitionRollback& operator=(InstallPartitionRollback&&) = delete;
 
-    // RED scaffold: no teardown yet.
-    ~InstallPartitionRollback() {}
+    ~InstallPartitionRollback()
+    {
+        if (!active)
+            return;
+        for (u32 i = 2; i-- > 0;)
+        {
+            if (mounts[i] != kInvalidMountId)
+                (void)VfsUmount(mounts[i]);
+        }
+        // Volumes first: Fat32ForgetVolume matches on the block handle and is a
+        // no-op for a handle that never got a volume (the DuetFS system
+        // partition, a partition whose probe never ran).
+        for (u32 i = 0; i < 2; ++i)
+        {
+            if (handles[i] != drivers::storage::kBlockHandleInvalid)
+                (void)fat32::Fat32ForgetVolume(handles[i]);
+        }
+        for (u32 i = 3; i-- > 0;)
+        {
+            if (handles[i] != drivers::storage::kBlockHandleInvalid)
+                (void)drivers::storage::BlockDeviceUnregister(handles[i]);
+        }
+    }
 
     void Commit() { active = false; }
 };

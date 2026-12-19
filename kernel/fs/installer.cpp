@@ -28,6 +28,7 @@
 #include "fs/fat32.h"
 #include "fs/fat32_internal.h"
 #include "fs/gpt.h"
+#include "fs/installer_rollback.h"
 #include "fs/mount.h"
 #include "fs/ramfs.h"
 #include "fs/system_reserved.h"
@@ -955,6 +956,10 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
     const u32 sys_handle = storage::PartitionBlockDeviceCreate("install_sys", block_handle, sys_first, sys_last);
     const u32 crash_handle =
         storage::PartitionBlockDeviceCreate("install_crash", block_handle, crash_first, crash_last);
+    // From here every early return unregisters whatever was created (devices,
+    // probed FAT32 volumes, mounts). Declared after owned_guard, so it is
+    // destroyed first: the devices go before their owned-region rows.
+    InstallPartitionRollback part_guard(esp_handle, sys_handle, crash_handle);
     if (esp_handle == storage::kBlockHandleInvalid || sys_handle == storage::kBlockHandleInvalid ||
         crash_handle == storage::kBlockHandleInvalid)
     {
@@ -1080,6 +1085,7 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
         core::Log(core::LogLevel::Error, "fs/installer", "Install: VfsMount(/esp) failed");
         return Status::EspMountFailed;
     }
+    part_guard.mounts[0] = esp_mount;
     const FsType sys_fs_type = use_duetfs_system ? FsType::DuetFs : FsType::Fat32;
     const MountId sys_mount = VfsMount("/system", sys_fs_type, InstallerMountKey(sys_fs_type, sys_handle, sys_vol_idx));
     if (sys_mount == kInvalidMountId)
@@ -1087,6 +1093,7 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
         core::Log(core::LogLevel::Error, "fs/installer", "Install: VfsMount(/system) failed");
         return Status::SystemMountFailed;
     }
+    part_guard.mounts[1] = sys_mount;
 
     out_report->disk_handle = block_handle;
     out_report->esp_handle = esp_handle;
@@ -1105,6 +1112,7 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
     out_report->slot_b_staged = stage_report.slot_b_staged;
     out_report->duetfs_sentinel_written = duetfs_sentinel_written;
 
+    part_guard.Commit();
     owned_guard.Commit();
     core::Log(core::LogLevel::Info, "fs/installer", "Install: complete");
     return Status::Ok;
