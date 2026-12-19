@@ -2975,6 +2975,11 @@ void BootBringupDevices(bool force_net_smoke)
     // or in polling mode.
     DUETOS_BOOT_SELFTEST(duetos::drivers::virtio::VirtioBlkSelfTest());
 
+    // MSI-X table windows of every routed device must be reusable
+    // (mm::MapMmioShared). Runs once net, xHCI, NVMe and virtio have all
+    // bound, so it checks routed functions only and maps nothing new.
+    DUETOS_BOOT_SELFTEST(duetos::drivers::pci::PciMsixMapSelfTest());
+
     // Crash-dump disk-persist self-test runs HERE — after NvmeInit,
     // AhciInit, AND GptSelfTest. It needs all three: the NVMe/AHCI
     // backends online, and the GPT disk registry populated (GptSelfTest

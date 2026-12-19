@@ -105,6 +105,13 @@ bool PciTryRescan();
 /// `[pci-rescan-selftest] PASS|FAIL` and fires `kBootSelftestFail` on failure.
 void PciRescanSelfTest();
 
+/// Boot self-test, run after the MSI-X drivers bind (virtio, net, xHCI,
+/// NVMe): every function a driver MSI-X-enabled must have its table window
+/// recorded (mm::MapMmioShared), so re-mapping it costs no MMIO arena. Maps
+/// nothing for unclaimed functions. Emits `[pci-msix-map-selftest]
+/// PASS|FAIL`; fires kBootSelftestFail on failure.
+void PciMsixMapSelfTest();
+
 /// Number of devices discovered by the most recent `PciEnumerate`.
 u64 PciDeviceCount();
 

@@ -55,7 +55,7 @@ void TestVirtOverlap()
     EXPECT_TRUE(MmioMapCacheInsert(c, 0xFEB00000ULL, 0x2000, kVa));
     EXPECT_TRUE(MmioMapCacheOverlapsVirt(c, kVa, 0x1000));
     EXPECT_TRUE(MmioMapCacheOverlapsVirt(c, kVa + 0x1FFF, 1));
-    EXPECT_TRUE(MmioMapCacheOverlapsVirt(c, kVa - 0x1000, 0x1001)); // tail touches the window
+    EXPECT_TRUE(MmioMapCacheOverlapsVirt(c, kVa - 0x1000, 0x1001));  // tail touches the window
     EXPECT_FALSE(MmioMapCacheOverlapsVirt(c, kVa - 0x1000, 0x1000)); // ends right before it
     EXPECT_FALSE(MmioMapCacheOverlapsVirt(c, kVa + 0x2000, 0x1000)); // starts right after it
     EXPECT_FALSE(MmioMapCacheOverlapsVirt(c, kVa, 0));

@@ -157,6 +157,12 @@ example `NvmeInit` matches class `01/08/02`.
   vector is allocated. Remappable-format MSI through the IOMMU
   interrupt-remapping table (`IommuAllocIntrRemapEntry`) is not wired
   yet (GAP in `pci.cpp`); a failed route returns its vector to the pool.
+  `PciMsixRouteSimple` maps the MSI-X table through `mm::MapMmioShared`,
+  so repeated binds of a device (one per virtio queue / config vector,
+  every driver restart or rescan) reuse one arena window. The post-bind
+  boot self-test `[pci-msix-map-selftest]` re-maps the table of every
+  function a driver MSI-X-enabled and fails if that costs any arena;
+  it never maps an unclaimed function.
 
 GPU discovery uses class `0x03` (display controller). The probe
 records BAR0 (framebuffer), BAR2 (config / I/O), and the capability

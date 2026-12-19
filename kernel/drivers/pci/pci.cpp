@@ -678,6 +678,39 @@ void PciMsixFunctionUnmask(DeviceAddress addr)
     return vector;
 }
 
+namespace
+{
+
+struct MsixTableMap
+{
+    volatile u8* base; // VA of the first table entry
+    u64 phys;          // physical address of the first table entry
+};
+
+// Map (or reuse) the MSI-X table window of `addr`. The table sits at a
+// firmware-fixed BAR offset, so every route of the device (per-queue virtio
+// vectors, config vectors, driver restarts, rescans) shares one arena
+// mapping (mm::MapMmioShared) instead of bump-allocating a fresh VA per
+// call. The BAR is read once; the caller gets both addresses.
+::duetos::core::Result<MsixTableMap> MapMsixTable(DeviceAddress addr, const MsixInfo& info)
+{
+    using ::duetos::core::Err;
+    using ::duetos::core::ErrorCode;
+    const Bar bar = PciReadBar(addr, info.table_bir);
+    if (bar.size == 0 || bar.is_io)
+        return Err{ErrorCode::IoError};
+    const u64 table_bytes = u64(info.table_size) * sizeof(MsixEntry);
+    if (u64(info.table_offset) > bar.size || table_bytes > bar.size - u64(info.table_offset))
+        return Err{ErrorCode::InvalidArgument};
+    const u64 phys = bar.address + info.table_offset;
+    void* virt = mm::MapMmioShared(phys, table_bytes);
+    if (virt == nullptr)
+        return Err{ErrorCode::OutOfMemory};
+    return MsixTableMap{static_cast<volatile u8*>(virt), phys};
+}
+
+} // namespace
+
 ::duetos::core::Result<MsixRoute> PciMsixRouteSimple(DeviceAddress addr, u16 entry_index, u8 lapic_id, u8 vector)
 {
     using ::duetos::core::Err;
@@ -691,30 +724,13 @@ void PciMsixFunctionUnmask(DeviceAddress addr)
     if (entry_index >= out.info.table_size)
         return Err{ErrorCode::InvalidArgument};
 
-    const Bar bar = PciReadBar(addr, out.info.table_bir);
-    if (bar.size == 0 || bar.is_io)
-        return Err{ErrorCode::IoError};
-
-    const u64 table_bytes = u64(out.info.table_size) * sizeof(MsixEntry);
-    if (u64(out.info.table_offset) > bar.size || table_bytes > bar.size - u64(out.info.table_offset))
-        return Err{ErrorCode::InvalidArgument};
-
-    // We only need the table region itself, not the whole BAR. Map
-    // exactly table_size × 16-byte entries from (bar.address +
-    // table_offset). Pad up to a 4 KiB page so MapMmio is happy
-    // (its alignment guard rounds to page granularity anyway).
-    constexpr u64 kPageMask = 0xFFFu;
-    const u64 region_phys = bar.address + out.info.table_offset;
-    u64 region_bytes = table_bytes;
-    const u64 region_phys_aligned = region_phys & ~kPageMask;
-    const u64 leading_pad = region_phys - region_phys_aligned;
-    region_bytes = (region_bytes + leading_pad + kPageMask) & ~kPageMask;
-    void* virt = mm::MapMmio(region_phys_aligned, region_bytes);
-    if (virt == nullptr)
-        return Err{ErrorCode::OutOfMemory};
-    auto* table = reinterpret_cast<volatile u8*>(virt) + leading_pad;
-    out.table_base = table;
-    out.table_phys = region_phys;
+    // Only the table region itself, not the whole BAR, through the shared
+    // arena table: a rebind of the same device reuses the mapping.
+    auto table = MapMsixTable(addr, out.info);
+    if (!table.has_value())
+        return Err{table.error()};
+    out.table_base = table.value().base;
+    out.table_phys = table.value().phys;
     out.table_size = out.info.table_size;
 
     PciMsixSetEntry(out.table_base, out.table_size, entry_index, lapic_id, vector);
@@ -1636,6 +1652,58 @@ void PciRescanSelfTest()
     arch::SerialWrite(" devices=");
     arch::SerialWriteHex(devices_before);
     arch::SerialWrite(")\n");
+}
+
+void PciMsixMapSelfTest()
+{
+    // Only functions a driver already MSI-X-enabled (every enabler routes
+    // through PciMsixRouteSimple first): their table window must already be
+    // recorded, so this map creates no mapping and costs no arena. Unclaimed
+    // and ME/PSP-fenced functions are never mapped here. Pre-fix the route
+    // path called mm::MapMmio per bind, so this first lookup would allocate.
+    constexpr u8 kCapIdMsix = 0x11;
+    constexpr u16 kMsixEnable = 1u << 15;
+    u32 checked = 0;
+    bool ok = true;
+    for (u64 i = 0; i < PciDeviceCount() && ok; ++i)
+    {
+        Device d{};
+        if (!PciDeviceSnapshot(i, &d))
+            continue;
+        const u8 cap = PciFindCapability(d.addr, kCapIdMsix);
+        if (cap == 0)
+            continue;
+        if ((PciConfigRead16(d.addr, static_cast<u8>(cap + 2u)) & kMsixEnable) == 0)
+            continue;
+        MsixInfo info{};
+        if (!PciMsixFind(d.addr, &info))
+            continue;
+        bool leg_ok = false;
+        // A peer MapMmio on another CPU may move the cursor between the two
+        // reads; retry once and fail only if the window really was missing.
+        for (u32 attempt = 0; attempt < 2u && !leg_ok; ++attempt)
+        {
+            const u64 before = mm::PagingStatsRead().mmio_arena_used_bytes;
+            auto m = MapMsixTable(d.addr, info);
+            const u64 after = mm::PagingStatsRead().mmio_arena_used_bytes;
+            leg_ok = m.has_value() && after == before;
+        }
+        if (!leg_ok)
+        {
+            ok = false;
+            KLOG_WARN_V("drivers/pci", "MSI-X table of a routed function was not reusable; bus", d.addr.bus);
+        }
+        ++checked;
+    }
+    if (ok)
+    {
+        arch::SerialWrite("[pci-msix-map-selftest] PASS (tables=");
+        arch::SerialWriteHex(checked);
+        arch::SerialWrite(")\n");
+        return;
+    }
+    arch::SerialWrite("[pci-msix-map-selftest] FAIL (routed MSI-X table re-map consumed arena)\n");
+    KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x4D58u /* 'MX' */);
 }
 
 } // namespace duetos::drivers::pci

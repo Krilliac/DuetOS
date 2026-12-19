@@ -104,6 +104,16 @@ W^X.
 `MapMmio` always sets `kPageCacheDisable` (PCD); `kKernelData` does not
 (cacheable RAM is the default; opting out is the special case).
 
+The MMIO arena is a bump allocator and never reclaims VA. Code that maps
+the same firmware-fixed window more than once (MSI-X tables, virtio
+capability regions, anything a driver restart or PCI rescan re-runs) uses
+`mm::MapMmioShared`. It returns an existing covering `kKernelMmio`
+mapping from a 128-slot table (`kernel/mm/mmio_map_cache.h`) and
+allocates only on first use; lookup, bump and map run under the paging
+lock, so two first-time callers never double-map. A full table still maps
+(unrecorded, logged once). Shared VAs stay mapped for the whole boot:
+`UnmapMmio` refuses a range that overlaps one and logs a WARN.
+
 Splitting 2 MiB PS pages into 4 KiB PTEs is **not** supported in v0 —
 the boot direct map never wants 4 KiB granularity, and there are no
 other PS users.

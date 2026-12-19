@@ -17306,3 +17306,11 @@ Rejected:
 - Blocking RSCN on the mutex. RSCN runs from UI input dispatch; a fault-domain restart in flight would stall the UI, so it reports `RESCAN: BUSY, RETRY` instead.
 - Separate teardown and enumerate fault-domain hooks. Between the two hooks a snapshot reader would see an empty table.
 - A double-buffered table publish. References from `PciDevice` would still be overwritten one cycle later. A generation counter that validates old references is deferred until hot-plug removes a device under a bound driver; no reader needs it yet.
+
+### MMIO arena reuse is one kernel-owned table, not per-driver caches (2026-12-19, claude/fl-l18-pci-iommu-virtio)
+`mm::MapMmioShared` records each page-aligned window it maps in a 128-slot table under the paging lock and hands back the existing VA for any range inside a recorded window. `PciMsixRouteSimple` maps MSI-X tables through it (one map per bind used to burn at least a page of the 512 MiB bump arena for good), and virtio's private capability cache was deleted in favour of it. `UnmapMmio` refuses a range that overlaps a shared window.
+
+Rejected:
+- A VA free list in `UnmapMmio`. No caller unmaps a firmware-fixed window, and a free list needs size-class fragmentation handling plus cross-CPU TLB-reclaim barriers for an arena the shared table already keeps flat.
+- A private MSI-X cache in pci.cpp. It would be a third copy of the virtio/virtio-gpu pattern, with its own lock outside the paging lock, so two first-time callers could still double-map.
+- Checking reuse in `PciRescanSelfTest` before drivers bind. That maps every MSI-X function, including unclaimed and ME/PSP-fenced coprocessor functions, and proves nothing about the route path. The check runs after the binds and only on functions a driver already MSI-X-enabled.

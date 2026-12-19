@@ -446,7 +446,8 @@ gate (`kCapFsRead` on `read()` against a virtio-blk-backed file,
   only the matched function's worker through its `DriverWorkerLease`.
   Shutdown parks
   and releases queues/frames for `input`, `console`, `balloon`, and
-  `rng`, and reuses cached BAR capability MMIO mappings on re-init while
+  `rng`, and reuses BAR capability MMIO mappings on re-init through
+  `mm::MapMmioShared` (the former private virtio cap cache is gone) while
   leaving live `vblk0` mounts and `"drivers/net"`-owned `virtio-net`
   undisturbed.
 - **scsi / vsock** have class drivers with a synchronous command / packet

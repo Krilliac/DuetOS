@@ -97,8 +97,12 @@ Bar PciReadBar(DeviceAddress, u8 index)
 {
     if (index != 1u)
         return Bar{};
-    return Bar{.address = 0xFEB00000ULL, .size = 0x4000u, .is_io = false, .is_64bit = false,
-               .is_prefetchable = false, ._pad = false};
+    return Bar{.address = 0xFEB00000ULL,
+               .size = 0x4000u,
+               .is_io = false,
+               .is_64bit = false,
+               .is_prefetchable = false,
+               ._pad = false};
 }
 void PciMsixSetEntry(volatile void*, u16, u16, u8, u8) {}
 void PciMsixUnmaskEntry(volatile void*, u16, u16) {}
@@ -145,8 +149,8 @@ void TestRebindReusesTableMapping()
         EXPECT_TRUE(again.value().table_base == first.value().table_base);
         EXPECT_EQ(again.value().table_phys, first.value().table_phys);
     }
-    EXPECT_EQ(g_fresh_maps, 1u);       // pre-fix: 4 (one MapMmio per route)
-    EXPECT_EQ(g_cursor, after_first);  // pre-fix: the arena grew per route
+    EXPECT_EQ(g_fresh_maps, 1u);      // pre-fix: 4 (one MapMmio per route)
+    EXPECT_EQ(g_cursor, after_first); // pre-fix: the arena grew per route
     EXPECT_EQ(g_enable_calls, 4u);
 
     // The table VA keeps the sub-page offset of the table.
