@@ -287,6 +287,10 @@ bool AuthSelfTestAdminPassword(char* out, u32 cap);
 bool AuthIsAuthenticated();
 
 /// NUL-terminated username of the active session, or "" if none.
+/// Display and diagnostics only: the pointer aliases the live session slot,
+/// which a later login rewrites, so it may change after return. An authority
+/// decision (role gate, password re-entry, per-user path) must use
+/// AuthCurrentSessionUser and re-check the snapshot generation before acting.
 const char* AuthCurrentUserName();
 
 /// Role of the active session. Returns Guest if no session.

@@ -33,7 +33,6 @@
 namespace duetos::security
 {
 
-using duetos::core::AuthCurrentUserName;
 using duetos::core::AuthIsAuthenticated;
 using duetos::core::AuthVerify;
 using duetos::core::Cap;
@@ -487,6 +486,16 @@ BrokerOutcome BrokerRequestElevation(const BrokerRequest& req)
                 KLOG_DEBUG_V("broker", "prompt cooldown armed (cancelled) for pid", req.proc->pid);
             }
             return BrokerOutcome::Cancelled;
+        }
+        // Checked before AuthVerify: when another console replaced the session
+        // while the prompt was up, the typed text is not `user`'s password and
+        // must neither count as a failed attempt against that account nor be
+        // verified for it.
+        if (duetos::core::AuthCurrentSession().generation != session.generation)
+        {
+            ZeroBuf(pw, sizeof(pw));
+            KLOG_WARN("broker", "elevation denied: session changed during the prompt");
+            return BrokerOutcome::NoSession;
         }
         if (AuthVerify(user, pw))
         {

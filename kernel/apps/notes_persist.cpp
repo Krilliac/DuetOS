@@ -86,19 +86,15 @@ bool DesktopSessionUser(char* out, duetos::u32 cap)
     if (out == nullptr || cap == 0)
         return false;
     out[0] = '\0';
-    // AuthCurrentUserName points into the live session slot. Every write
-    // to that slot moves the generation under the auth lock, so equal
-    // generations around the copy mean the copy is one session's name.
-    const duetos::core::AuthSessionSnapshot before = duetos::core::AuthCurrentSession();
-    if (!duetos::core::AuthSnapshotOwnedByLine(before, duetos::core::AuthChannel::Local))
+    // One g_auth_lock hold: the name and the console the session was opened
+    // on belong to the same session (no unlocked read of the live slot).
+    const duetos::core::AuthSessionSnapshot session = duetos::core::AuthCurrentSessionUser(out, cap);
+    if (!duetos::core::AuthSnapshotOwnedByLine(session, duetos::core::AuthChannel::Local) || out[0] == '\0')
+    {
+        out[0] = '\0';
         return false;
-    const char* name = duetos::core::AuthCurrentUserName();
-    u32 i = 0;
-    for (; name != nullptr && name[i] != '\0' && i + 1 < cap; ++i)
-        out[i] = name[i];
-    out[i] = '\0';
-    const duetos::core::AuthSessionSnapshot after = duetos::core::AuthCurrentSession();
-    return after.generation == before.generation && out[0] != '\0';
+    }
+    return true;
 }
 
 bool SaveAtomic(const char* tmp_path, const char* dst_path)

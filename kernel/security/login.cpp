@@ -1104,17 +1104,18 @@ bool LoginDesktopFollowSession()
     {
         ScrubDesktopState();
     }
-    // The account name is read outside the snapshot; a write landing in
-    // between leaves the owner unnamed, which only means a later screen
-    // lock of this session cannot keep the state.
+    // The account name is copied under one auth-lock hold with its
+    // generation; a session change since `session` was taken leaves the
+    // owner unnamed, which only means a later screen lock of this session
+    // cannot keep the state.
     char user[kUsernameFieldMax] = {};
     if (session.active)
     {
-        const char* name = AuthCurrentUserName();
-        CopyName(user, (name != nullptr) ? name : "", kUsernameFieldMax);
-        if (AuthCurrentSession().generation != session.generation)
+        char name[kUsernameFieldMax] = {};
+        const AuthSessionSnapshot named = AuthCurrentSessionUser(name, sizeof(name));
+        if (named.generation == session.generation)
         {
-            user[0] = '\0';
+            CopyName(user, name, kUsernameFieldMax);
         }
     }
     BindDesktopToSession(session.generation, user);
@@ -1406,8 +1407,9 @@ void LoginLock()
     // stored mode: after an autologin=1 boot that is the zero value Tty, and
     // a TTY gate on the desktop leaves the windows taking mouse clicks.
     const LoginMode mode = GateModeForDisplay();
-    const char* active = AuthCurrentUserName();
-    if (active != nullptr && active[0] != '\0')
+    char active[kUsernameFieldMax] = {};
+    (void)AuthCurrentSessionUser(active, sizeof(active));
+    if (active[0] != '\0')
     {
         g_login.locked = true;
         CopyName(g_login.locked_user, active, kUsernameFieldMax);
