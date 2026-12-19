@@ -204,14 +204,16 @@ inline constexpr u64 kGrubEnvBytes = 1024;
 inline constexpr u8 kGrubEnvTriesMax = 3;
 
 /// `GrubCfgGenerate` never needs more than this many bytes of
-/// output buffer (three static menuentries, header comments and the
-/// grubenv try-budget script).
-inline constexpr u64 kGrubCfgCapacity = 2048;
+/// output buffer (video setup, the GRUB EFI heap-headroom function,
+/// three static menuentries, header comments and the grubenv
+/// try-budget script).
+inline constexpr u64 kGrubCfgCapacity = 3072;
 
 /// `GrubCfgGenerateWithRoot` never needs more than this many bytes of
-/// output buffer (three menuentries with `search --no-floppy` + UUIDs/hints
-/// and the grubenv try-budget script).
-inline constexpr u64 kGrubCfgWithRootCapacity = 3072;
+/// output buffer (video setup, heap-headroom function, three menuentries
+/// with `search --no-floppy` + UUIDs/hints and the grubenv try-budget
+/// script).
+inline constexpr u64 kGrubCfgWithRootCapacity = 4096;
 
 /// Optional GRUB root-device / UUID search configuration for
 /// `GrubCfgGenerateWithRoot`. Eliminates the hardcoded `(hd0,gptN)`
@@ -230,9 +232,12 @@ struct GrubRootConfig
 /// nullptr for invalid slots.
 const char* SlotKernelPath(Slot s);
 
-/// Generate the full /boot/grub/grub.cfg payload for `state`:
+/// Generate the full /boot/grub/grub.cfg payload for `state`: a top-level
+/// video setup and the `duetos_heap_headroom` function (GRUB 2.12 EFI heap
+/// pad, same text as boot/grub/grub.cfg), then
 /// one menuentry per slot (entry 0 = slot A, entry 1 = slot B)
-/// plus a legacy single-kernel entry (entry 2, system partition).
+/// plus a legacy single-kernel entry (entry 2, system partition). Every
+/// entry calls `duetos_heap_headroom` between `multiboot2` and `boot`.
 /// `set default` points at the slot the state machine wants booted
 /// next — `pending` while an install is in flight with tries left,
 /// otherwise `active`. `set fallback` lists the opposite slot and

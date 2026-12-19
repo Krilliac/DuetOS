@@ -481,6 +481,36 @@ const char* SlotKernelPath(Slot s)
 namespace
 {
 
+// GRUB 2.12 x86_64-efi heap headroom, the same text as boot/grub/grub.cfg (see
+// the comment there and tools/test/test-grub-heap-headroom-contract.py). The
+// multiboot2 `boot` path calls ExitBootServices (OVMF clears
+// SystemTable->BootServices) and only then allocates the relocator's scratch
+// arrays; with no free heap block left GRUB calls through the NULL pointer and
+// OVMF reports #UD at RIP ~0x2129 before the kernel banner. Building and
+// freeing a 1 MiB string after `multiboot2` leaves a free block big enough.
+// Every installed disk boots this generated file, so it must carry the fix.
+constexpr const char kGrubHeapHeadroomFn[] =
+    "function duetos_heap_headroom {\n"
+    "    set duetos_heap_pad=\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"; "
+    "for duetos_heap_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; "
+    "do set duetos_heap_pad=\"${duetos_heap_pad}${duetos_heap_pad}\"; done; "
+    "unset duetos_heap_pad; unset duetos_heap_i\n"
+    "}\n";
+
+// Video setup lines copied from boot/grub/grub.cfg (the contract test requires
+// every line to appear there): load every video driver, request the mode the
+// kernel's multiboot2 framebuffer tag asks for, and keep it across the
+// hand-off so the kernel gets a framebuffer (otherwise the desktop is blank).
+constexpr const char kGrubVideoSetup[] =
+    "insmod all_video\n"
+    "set gfxmode=1024x768x32\n"
+    "set gfxpayload=keep\n";
+
+// Every generated menuentry ends with this tail: reserve the heap headroom
+// after `multiboot2`, then boot. The contract test requires that no other
+// literal in the generator ends an entry with a bare `boot`.
+constexpr const char kGrubEntryTail[] = "\n    duetos_heap_headroom\n    boot\n}\n";
+
 // menuentry index inside the generated grub.cfg. Slot A is always
 // entry 0, slot B entry 1; the legacy single-kernel entry is 2.
 char EntryIndexChar(Slot s)
@@ -607,7 +637,10 @@ u64 GrubCfgGenerateWithRoot(const State& state, const GrubRootConfig* root_cfg, 
     pos = AppendStr(buf, buf_cap, pos,
                     "# DuetOS GRUB configuration — generated from the boot-slot state\n"
                     "# (/boot/duetos-slot.cfg). Regenerated on every slot-state change;\n"
-                    "# do not hand-edit.\n"
+                    "# do not hand-edit.\n");
+    pos = AppendStr(buf, buf_cap, pos, kGrubVideoSetup);
+    pos = AppendStr(buf, buf_cap, pos, kGrubHeapHeadroomFn);
+    pos = AppendStr(buf, buf_cap, pos,
                     "set timeout=3\n"
                     "set default=");
     // With a pending install that has budget left, GRUB's own counter
@@ -682,7 +715,7 @@ u64 GrubCfgGenerateWithRoot(const State& state, const GrubRootConfig* root_cfg, 
         pos = AppendStr(buf, buf_cap, pos, SlotKernelPath(s));
         pos = AppendStr(buf, buf_cap, pos, " slot=");
         pos = AppendStr(buf, buf_cap, pos, Name(s));
-        pos = AppendStr(buf, buf_cap, pos, "\n    boot\n}\n");
+        pos = AppendStr(buf, buf_cap, pos, kGrubEntryTail);
     }
     // Legacy single-kernel entry — the system partition's
     // /boot/duetos-kernel.elf staged by the installer's sentinel
@@ -694,9 +727,8 @@ u64 GrubCfgGenerateWithRoot(const State& state, const GrubRootConfig* root_cfg, 
                     "    insmod part_gpt\n"
                     "    insmod fat\n");
     pos = append_root_clause(pos, sys_hint, sys_uuid, "/boot/duetos-kernel.elf");
-    pos = AppendStr(buf, buf_cap, pos,
-                    "    multiboot2 /boot/duetos-kernel.elf\n"
-                    "    boot\n}\n");
+    pos = AppendStr(buf, buf_cap, pos, "    multiboot2 /boot/duetos-kernel.elf");
+    pos = AppendStr(buf, buf_cap, pos, kGrubEntryTail);
     return (pos >= buf_cap) ? 0 : pos;
 }
 
@@ -926,6 +958,31 @@ void SelfTest()
     if (!Contains(cfg, cfg_n, "/boot/duetos-kernel-a.elf slot=a") ||
         !Contains(cfg, cfg_n, "/boot/duetos-kernel-b.elf slot=b"))
         ::duetos::core::Panic("fs/boot_slot", "self-test: cfg slot entries malformed");
+    {
+        // GRUB 2.12 EFI heap headroom (boot/grub/grub.cfg): the function is
+        // defined once and every one of the three entries calls it between
+        // `multiboot2` and `boot`.
+        constexpr char kCall[] = "\n    duetos_heap_headroom\n    boot\n";
+        constexpr char kDef[] = "function duetos_heap_headroom {\n";
+        auto match_at = [&](u64 i, const char* needle) -> bool
+        {
+            for (u64 k = 0; needle[k] != '\0'; ++k)
+            {
+                if (i + k >= cfg_n || cfg[i + k] != static_cast<u8>(needle[k]))
+                    return false;
+            }
+            return true;
+        };
+        u32 calls = 0;
+        u32 defs = 0;
+        for (u64 i = 0; i < cfg_n; ++i)
+        {
+            calls += match_at(i, kCall) ? 1u : 0u;
+            defs += match_at(i, kDef) ? 1u : 0u;
+        }
+        if (defs != 1 || calls != 3)
+            ::duetos::core::Panic("fs/boot_slot", "self-test: grub.cfg lacks GRUB EFI heap headroom");
+    }
     State pending_b = BeginInstall(Default(), Slot::kB);
     const u64 cfg_pb = GrubCfgGenerate(pending_b, cfg, sizeof(cfg));
     // Pending B: active A by default, legacy only as the static fallback;
