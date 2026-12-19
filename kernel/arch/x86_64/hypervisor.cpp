@@ -114,10 +114,12 @@ namespace
 // So `inb(0xE9) == 0xE9` is a clean Bochs-only signal.
 //
 // The diff-boot harness's bochs row enables port_e9_hack in its
-// generated bochsrc; without that the probe silently misses Bochs
-// (and the kernel falls back to "bare metal" defaults, including
-// the production-grade 100k PBKDF2 iteration count that turns
-// boot into a multi-minute affair under Bochs's 50M-IPS pacing).
+// generated bochsrc; without that the probe silently misses Bochs and
+// the kernel treats it as bare metal (VMM-gated trims, such as the cheap
+// KDF profile of a boot-self-test build, then do not apply and boot
+// becomes a multi-minute affair under Bochs's 50M-IPS pacing). The
+// cheap KDF profile is keyed on a boot-self-test build under a VMM
+// (password_hash.cpp PasswordKdfCheapProfile), never on the VMM alone.
 bool DetectBochsViaPortE9()
 {
     return Inb(0xE9) == 0xE9;
@@ -137,8 +139,8 @@ void HypervisorProbe()
         // Secondary probe: Bochs doesn't set leaf 1 ECX[31] but
         // does answer port 0xE9 reads with 0xE9. Worth checking
         // before declaring bare metal — the difference matters
-        // for downstream code that wants to dial back PBKDF2,
-        // skip pentest brute-force probes, etc.
+        // for downstream code that wants to skip pentest
+        // brute-force probes, trim self-tests, etc.
         if (DetectBochsViaPortE9())
         {
             g_info.kind = HypervisorKind::Bochs;

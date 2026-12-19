@@ -29,12 +29,14 @@
  *     u8  channel     — 0 = control, 1..N = open channels
  *     u16 length      — big-endian, length of `payload` (0..kDrshMaxPayload)
  *     u8  payload[length]
- *     u8  mac[16]     — HMAC-SHA256(session_mac_key, hdr || payload)[:16]
+ *     u8  mac[16]     — HMAC-SHA256(mac_key_<dir>, dir || seq_be64 || hdr || payload)[:16]
  *
  *   Payload is encrypted with AES-128-CTR under session_enc_key with a
  *   per-direction monotonic counter; the header (type/channel/length)
  *   is in the clear so the receiver can frame-parse, but is fed into
- *   the MAC so it can't be tampered with. This is straightforward
+ *   the MAC so it can't be tampered with. The MAC also covers an implicit
+ *   direction label and frame sequence number (never on the wire), so replay,
+ *   reflection and drop end the session. This is straightforward
  *   encrypt-then-MAC framing — same shape used by IPsec / SSH BCS.
  *
  * Handshake (peer roles are server S / client C):
@@ -48,7 +50,8 @@
  *     S verifies; on success derives session keys:
  *           kdf_in       = nonce_s || nonce_c
  *           session_enc_key  = HMAC-SHA256(pmk, "DRSH-ENC" || kdf_in)[:16]
- *           session_mac_key  = HMAC-SHA256(pmk, "DRSH-MAC" || kdf_in)[:32]
+ *           session_mac_s2c  = HMAC-SHA256(pmk, "DRSH-MSC" || kdf_in)[:32]
+ *           session_mac_c2s  = HMAC-SHA256(pmk, "DRSH-MCS" || kdf_in)[:32]
  *           session_ctr_s2c  = HMAC-SHA256(pmk, "DRSH-IVS" || kdf_in)[:16]
  *           session_ctr_c2s  = HMAC-SHA256(pmk, "DRSH-IVC" || kdf_in)[:16]
  *     S -> C : DrshAuthOk
@@ -79,7 +82,9 @@ namespace duetos::net::drsh
 // ---------------------------------------------------------------
 
 inline constexpr u32 kDrshMagic = 0x44525348; // "DRSH"
-inline constexpr u16 kDrshVersion = 0x0001;
+// v2: the frame MAC binds a direction label and a per-direction sequence
+// number and keys are split per direction (a v1 client fails cleanly at HELLO).
+inline constexpr u16 kDrshVersion = 0x0002;
 inline constexpr u16 kDrshDefaultPort = 4322;
 inline constexpr u32 kDrshMaxSessions = 8;
 

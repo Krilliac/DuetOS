@@ -221,27 +221,27 @@ bool g_restored_public_key = false;
 u8 g_fallback_sealed_blob[kAuthPersistedEnvelopeCap] = {};
 u32 g_fallback_sealed_len = 0;
 
-// A "decoy" V2 record kept for constant-time verifies against
-// inputs that have no real account behind them. PasswordHashVerifyV2
-// always runs the full KDF chain then a constant-time compare, so
-// calling it with the decoy burns the same wall-clock as a real
-// verify and the return value is discarded. The decoy is PBKDF2 —
-// not Argon2id — so the decoy path costs PBKDF2-iterations CPU
-// rather than an Argon2id memory allocation per unknown-user verify,
-// which keeps boot self-test wall-clock predictable and avoids
-// kheap churn on the brute-force probe loop.
+// A "decoy" V2 record kept for constant-time verifies against inputs that
+// have no real account behind them (unknown user, locked account,
+// password-less account). PasswordHashVerifyV2 always runs the full KDF
+// chain then a constant-time compare, and the result is discarded; what
+// matters is the cost.
 //
-// AuthInit re-anchors the iteration count to the runtime
-// PasswordDefaultIterations() (emulator vs production); the
-// constinit initialiser uses the production value at compile time
-// because constinit needs a constant.
-constinit duetos::security::PasswordHashRecordV2 g_decoy_record = {
-    duetos::security::kPasswordRecordV2Version,
-    duetos::security::PasswordAlgorithm::Pbkdf2HmacSha256,
-    {0}, // salt
-    {0}, // hash
-    {{duetos::security::kPasswordDefaultIterations, {0, 0, 0}}},
-};
+// AuthInit fills it with PasswordHashCreateDecoyV2: Argon2id with exactly
+// the cost parameters PasswordHashCreateV2 stamps on a new account, so an
+// unknown or locked name answers in the time a wrong password against a
+// real account does. A PBKDF2 decoy would answer ~100x slower and become a
+// username / lockout timing oracle. Zero until AuthInit runs (fails the
+// version check immediately; no account exists then, and g_initialized
+// refuses calls). Re-drawn on every AuthInit. Guarded by g_auth_lock.
+//
+// GAP: an account whose stored record has a non-default cost (legacy PBKDF2,
+// a PBKDF2 record from PasswordHashCreateV2's heap-pressure fallback -- both
+// re-hashed only on the next successful login -- or Argon2id params sealed
+// under an older profile) verifies at a different cost than the decoy.
+// Revisit with a cost-equalising pad once the kheap allows a single larger
+// Argon2id profile.
+constinit duetos::security::PasswordHashRecordV2 g_decoy_record = {};
 
 void SecureZero(void* ptr, usize len)
 {
@@ -929,12 +929,10 @@ bool SavePersistedHeld(bool replace_unreadable, const ReplaceAuthority* authorit
 
 void AuthInit()
 {
-    // Re-anchor the PBKDF2 decoy iteration count to the runtime
-    // value of PasswordDefaultIterations(). The constinit
-    // initialiser hard-codes the production count because constinit
-    // needs a compile-time constant; the runtime function returns
-    // the cheaper emulator count under any VMM.
-    const u32 decoy_iters = duetos::security::PasswordDefaultIterations();
+    // Decoy with the same algorithm + cost as a new account record (see
+    // g_decoy_record). Drawn outside g_auth_lock (RandomFillBytes).
+    duetos::security::PasswordHashRecordV2 decoy{};
+    duetos::security::PasswordHashCreateDecoyV2(&decoy);
 
     // Boot self-test builds seed the self-test credential until the window
     // closes; everything else gets a random one-time password (A-S3).
@@ -983,7 +981,7 @@ void AuthInit()
     // clean fail-closed baseline before probing persisted sealed storage.
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);
-        g_decoy_record.params.pbkdf2.iterations = decoy_iters;
+        g_decoy_record = decoy;
         for (u32 i = 0; i < kAuthMaxAccounts; ++i)
         {
             SecureZero(&g_accounts[i], sizeof(Account));
@@ -1018,6 +1016,7 @@ void AuthInit()
     NotifySessionChange();
     SecureZero(&default_admin, sizeof(Account));
     SecureZero(&default_guest, sizeof(Account));
+    SecureZero(&decoy, sizeof(decoy));
 
     // Attempt to load and authenticate any persisted sealed account snapshot
     // (/system/secrets/auth.duet or an installed custom backend). If valid and
@@ -1217,6 +1216,16 @@ bool AuthIsAdmin()
     return g_session.active && g_session.role == AuthRole::Admin;
 }
 
+#if defined(DUETOS_HOST_TEST)
+// Host tests only: a copy of the constant-cost decoy record. Declared in the
+// test TU; not part of the kernel image.
+duetos::security::PasswordHashRecordV2 AuthDecoyRecordForTest()
+{
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    return g_decoy_record;
+}
+#endif
+
 namespace
 {
 
@@ -1341,15 +1350,17 @@ bool VerifyImpl(const char* username, const char* password, bool one_time_only)
         return false;
     }
 
-    // Successful verify. Lazy-migration outside g_auth_lock: if the stored
-    // record is the older PBKDF2 algorithm tag, re-hash with the current
-    // default (Argon2id) and install under lock.
+    // Successful verify. Lazy-migration outside g_auth_lock: a record below
+    // the current KDF defaults (PBKDF2, or Argon2id with memory / time below
+    // today's defaults) is re-hashed and installed under lock. Only a result
+    // that meets the defaults is installed: an Argon2id derive that fell back
+    // to PBKDF2 under heap pressure must not replace a memory-hard record.
     bool upgraded = false;
     sec::PasswordHashRecordV2 upgraded_rec{};
-    if (snap.has_password && snap.record.algorithm != sec::PasswordAlgorithm::Argon2id && pw_len > 0)
+    if (snap.has_password && sec::PasswordHashBelowDefaults(snap.record) && pw_len > 0)
     {
         sec::PasswordHashCreateV2(pw, pw_len, &upgraded_rec);
-        upgraded = true;
+        upgraded = !sec::PasswordHashBelowDefaults(upgraded_rec);
     }
     SecureZero(&snap, sizeof(Account));
 

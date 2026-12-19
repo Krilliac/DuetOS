@@ -271,18 +271,24 @@ v1$<salt_hex>$<digest_hex>
 v2$argon2id$m=<KiB>,t=<iters>,p=<lanes>$<salt_b64>$<digest_b64>
 ```
 
-On a successful login against a V1 record, the kernel **lazily
-upgrades** the on-disk hash to V2 — the user supplied the plaintext,
-the new V2 hash gets written before the session is handed off. That
-means an account is upgraded the first time the user logs in after V2
-ships; no operator action required.
+On a successful login against a record that is below the current KDF
+defaults (`PasswordHashBelowDefaults`: a V1 / PBKDF2 record, or Argon2id
+with memory or time cost below `PasswordArgon2idDefaults()`), the kernel
+**lazily re-hashes** it with the current defaults — the user supplied the
+plaintext, the new hash is installed before the session is handed off. A
+re-hash that fell back to PBKDF2 under heap pressure is never installed
+over an Argon2id record. An account is upgraded the first time the user
+logs in after the defaults rise; no operator action required.
 
-The bare-metal vs emulator iteration counts differ because PBKDF2 has
-no parameter that scales with memory — on QEMU, 600 k iters at the
-HPET cadence is slow enough to annoy the boot smoke profile. The
-runtime detects the hypervisor flag and picks the right count. V2
-Argon2id avoids the problem because its parameters are stored in the
-record itself.
+The cheap profile (64 KiB / t=2 Argon2id, 1000 PBKDF2 iterations) exists
+because 600 k PBKDF2 iterations at the HPET cadence are slow enough to
+annoy the boot smoke profile on QEMU. It is chosen only when
+`PasswordKdfCheapProfile()` is true: a boot-self-test build
+(`kBootSelfTests`) that is also running under a hypervisor
+(`IsEmulator()`). Every other image, bare metal or VM, creates production
+records; the hypervisor flag alone never lowers the cost. Argon2id
+parameters are stored in the record itself, so older records still
+verify.
 
 ## Account Table
 

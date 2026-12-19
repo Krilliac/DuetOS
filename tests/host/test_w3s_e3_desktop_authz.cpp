@@ -36,6 +36,7 @@
 // a handshake on another task could hand its pin to this connection.
 #include "host_test_helper.h"
 #include "util/types.h"
+#include "time/realtime_floor.h"
 
 #include <cctype>
 #include <cstdio>
@@ -367,6 +368,18 @@ void SetTimezoneOffsetMinutes(i32 minutes)
 {
     g_tz_minutes = minutes;
 }
+// LSEC-sec-crypto: the NTP apply path checks the SNTP time against the RTC
+// (real NtpStepAllowed from time/realtime_floor.h). The fake RTC reads the
+// same instant as the fake SNTP reply, so the step is plausible.
+constexpr u64 kFakeNowUnix = 1800000000ull;
+u64 RealtimeFiletime()
+{
+    return (kFiletimeToUnixOffsetSecs + kFakeNowUnix) * kFiletimeTicksPerSecond;
+}
+u64 RealtimeUnixFloored()
+{
+    return kFakeNowUnix;
+}
 } // namespace duetos::time
 
 namespace duetos::arch
@@ -428,6 +441,10 @@ namespace duetos::apps::settings
 {
 bool g_ntp_enabled = false;
 char g_ntp_status[40] = "NTP: OFF";
+void SetNtpStatusOn(const char* detail)
+{
+    std::snprintf(g_ntp_status, sizeof(g_ntp_status), "NTP: ON (%s)", detail);
+}
 #include "w3s_e3_dt_key.inc"
 } // namespace duetos::apps::settings
 

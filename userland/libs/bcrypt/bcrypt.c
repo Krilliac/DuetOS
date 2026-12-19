@@ -2,7 +2,10 @@
  * userland/libs/bcrypt/bcrypt.c — minimal CNG implementation.
  * Hashes: SHA-1, SHA-256/384/512 and MD5 (real implementations), each
  * also as RFC 2104 HMAC via BCRYPT_ALG_HANDLE_HMAC_FLAG. Symmetric:
- * AES-CBC/ECB. Unknown algorithms are refused (STATUS_NOT_FOUND /
+ * AES-128/256 CBC/ECB, no padding: other chaining modes (GCM, CCM, CFB),
+ * BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO and BCRYPT_BLOCK_PADDING are
+ * refused with STATUS_NOT_SUPPORTED, never downgraded to plain CBC.
+ * Unknown algorithms are refused (STATUS_NOT_FOUND /
  * STATUS_NOT_SUPPORTED), never served by a placeholder digest.
  * BCryptGenRandom is RDRAND-backed, otherwise the kernel CSPRNG
  * (SYS_RANDOM_BYTES).
@@ -619,6 +622,11 @@ typedef struct
     unsigned char round_keys[240];
     int rounds;
     unsigned int chain_mode;
+    /* Handle generation: bumped by BCryptDestroyKey before the slot is released,
+     * carried in the high 32 bits of the key handle (same scheme as the hash
+     * handles), so a destroyed key's handle never resolves to the next key
+     * placed in this slot. */
+    unsigned int gen;
 } AesKeySlot;
 
 static HashSlot g_hash_slots[BCRYPT_MAX_HASH_SLOTS];
@@ -1052,23 +1060,32 @@ __declspec(dllexport) NTSTATUS BCryptDestroyHash(HANDLE h)
 
 static AesKeySlot g_aes_keys[BCRYPT_MAX_AES_KEYS];
 
+/* Key slot lifecycle: in_use 0 = free, 2 = being built or torn down (no
+ * lookup resolves it), 1 = live. */
+
+/* Handle layout, same as the hash handles: low 32 bits = BASE +
+ * slot*STRIDE + 1, high 32 bits = the slot generation at issue time. */
 static HANDLE make_key_handle(unsigned int slot)
 {
-    return (HANDLE)(ULONG_PTR)(BCRYPT_KEY_HANDLE_BASE + ((ULONG_PTR)slot * BCRYPT_KEY_HANDLE_STRIDE) + 1ULL);
+    return (HANDLE)(ULONG_PTR)(((ULONG_PTR)g_aes_keys[slot].gen << 32) |
+                               (BCRYPT_KEY_HANDLE_BASE + ((ULONG_PTR)slot * BCRYPT_KEY_HANDLE_STRIDE) + 1ULL));
 }
 
 static AesKeySlot* key_slot_from_handle(HANDLE h)
 {
-    const ULONG_PTR v = (ULONG_PTR)h;
+    const ULONG_PTR v = (ULONG_PTR)h & 0xFFFFFFFFULL;
+    const unsigned int gen = (unsigned int)((ULONG_PTR)h >> 32);
     if (v < BCRYPT_KEY_HANDLE_BASE)
         return 0;
     const ULONG_PTR off = v - BCRYPT_KEY_HANDLE_BASE;
-    const unsigned int slot = (unsigned int)(off / BCRYPT_KEY_HANDLE_STRIDE);
-    const unsigned int tag = (unsigned int)(off % BCRYPT_KEY_HANDLE_STRIDE);
+    const ULONG_PTR slot = off / BCRYPT_KEY_HANDLE_STRIDE;
+    const ULONG_PTR tag = off % BCRYPT_KEY_HANDLE_STRIDE;
     if (slot >= BCRYPT_MAX_AES_KEYS || tag != 1)
         return 0;
     AesKeySlot* k = &g_aes_keys[slot];
-    return k->in_use ? k : 0;
+    if (k->in_use != 1 || k->gen != gen)
+        return 0;
+    return k;
 }
 
 __declspec(dllexport) NTSTATUS BCryptGenerateSymmetricKey(HANDLE alg, HANDLE* out_key, unsigned char* key_obj,
@@ -1087,12 +1104,17 @@ __declspec(dllexport) NTSTATUS BCryptGenerateSymmetricKey(HANDLE alg, HANDLE* ou
 
     for (unsigned int i = 0; i < BCRYPT_MAX_AES_KEYS; ++i)
     {
-        if (__sync_bool_compare_and_swap(&g_aes_keys[i].in_use, 0, 1))
+        /* 0 -> 2 reserves the slot. Lookups resolve only in_use == 1, so the
+         * handle goes live after the key schedule is complete, and a racing
+         * BCryptDestroyKey (CAS 1 -> 2) cannot wipe a half-built key. */
+        if (__sync_bool_compare_and_swap(&g_aes_keys[i].in_use, 0, 2))
         {
             AesKeySlot* slot = &g_aes_keys[i];
             slot->rounds = aes_key_expansion(secret, (unsigned int)secret_len, slot->round_keys);
             slot->chain_mode = BCRYPT_CHAIN_CBC;
             *out_key = make_key_handle(i);
+            __sync_synchronize();
+            slot->in_use = 1;
             return STATUS_SUCCESS;
         }
     }
@@ -1103,12 +1125,35 @@ __declspec(dllexport) NTSTATUS BCryptGenerateSymmetricKey(HANDLE alg, HANDLE* ou
 __declspec(dllexport) NTSTATUS BCryptDestroyKey(HANDLE k)
 {
     AesKeySlot* slot = key_slot_from_handle(k);
-    if (slot != 0)
-    {
-        __sync_synchronize();
-        slot->in_use = 0;
-    }
+    if (slot == 0)
+        return STATUS_INVALID_HANDLE;
+    /* 1 -> 2 claims the teardown: a racing destroy of the same handle loses
+     * the CAS and reports an invalid handle. Lookups require in_use == 1,
+     * so nothing resolves the slot while it is wiped. */
+    if (!__sync_bool_compare_and_swap(&slot->in_use, 1, 2))
+        return STATUS_INVALID_HANDLE;
+    bcrypt_wipe(slot->round_keys, sizeof(slot->round_keys));
+    slot->rounds = 0;
+    slot->chain_mode = BCRYPT_CHAIN_CBC;
+    slot->gen = slot->gen + 1u;
+    __sync_synchronize();
+    slot->in_use = 0;
     return STATUS_SUCCESS;
+}
+
+/* True iff the UTF-16 value is exactly `name`: it either ends at value_len
+ * or is NUL-terminated within it. Never reads past value_len. */
+static int chain_mode_value_is(const unsigned char* value, ULONG value_len, const char* name)
+{
+    const wchar_t16* w = (const wchar_t16*)value;
+    const ULONG units = value_len / 2u;
+    ULONG i = 0;
+    for (; name[i] != '\0'; ++i)
+    {
+        if (i >= units || w[i] != (wchar_t16)(unsigned char)name[i])
+            return 0;
+    }
+    return i == units || w[i] == 0;
 }
 
 __declspec(dllexport) NTSTATUS BCryptSetProperty(HANDLE h, const wchar_t16* prop, unsigned char* value, ULONG value_len,
@@ -1122,13 +1167,16 @@ __declspec(dllexport) NTSTATUS BCryptSetProperty(HANDLE h, const wchar_t16* prop
     AesKeySlot* slot = key_slot_from_handle(h);
     if (slot != 0 && wstr_eq(prop, "ChainingMode"))
     {
-        if (value == 0 || value_len < 2)
+        if (value == 0 || value_len < 2 || (value_len & 1u))
             return STATUS_INVALID_PARAMETER;
-        const wchar_t16* w = (const wchar_t16*)value;
-        if (wstr_eq(w, "ChainingModeECB"))
+        if (chain_mode_value_is(value, value_len, "ChainingModeCBC"))
+            slot->chain_mode = BCRYPT_CHAIN_CBC;
+        else if (chain_mode_value_is(value, value_len, "ChainingModeECB"))
             slot->chain_mode = BCRYPT_CHAIN_ECB;
         else
-            slot->chain_mode = BCRYPT_CHAIN_CBC; // default + explicit "ChainingModeCBC"
+            /* GAP: GCM / CCM / CFB (BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO) are not implemented;
+             * refused, never downgraded to unauthenticated CBC. Revisit when an AEAD caller lands. */
+            return STATUS_NOT_SUPPORTED;
         return STATUS_SUCCESS;
     }
     return STATUS_NOT_FOUND;
@@ -1138,13 +1186,16 @@ __declspec(dllexport) NTSTATUS BCryptEncrypt(HANDLE k, unsigned char* in, ULONG 
                                              unsigned char* iv, ULONG iv_len, unsigned char* out, ULONG out_len,
                                              ULONG* used, ULONG flags)
 {
-    (void)padding_info;
-    (void)flags;
     if (used)
         *used = 0;
     AesKeySlot* key = key_slot_from_handle(k);
     if (key == 0)
         return STATUS_INVALID_PARAMETER;
+    /* GAP: no BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO (GCM/CCM tags) and no BCRYPT_BLOCK_PADDING (PKCS#7):
+     * refused rather than silently ignored, so a caller never gets an untagged or unpadded result it
+     * believes is authenticated or padded. Revisit with the AEAD / padding slice. */
+    if (padding_info != 0 || flags != 0)
+        return STATUS_NOT_SUPPORTED;
     if (in == 0)
         return STATUS_INVALID_PARAMETER;
     if (in_len == 0 || (in_len & 15u))
@@ -1187,13 +1238,16 @@ __declspec(dllexport) NTSTATUS BCryptDecrypt(HANDLE k, unsigned char* in, ULONG 
                                              unsigned char* iv, ULONG iv_len, unsigned char* out, ULONG out_len,
                                              ULONG* used, ULONG flags)
 {
-    (void)padding_info;
-    (void)flags;
     if (used)
         *used = 0;
     AesKeySlot* key = key_slot_from_handle(k);
     if (key == 0)
         return STATUS_INVALID_PARAMETER;
+    /* GAP: no BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO (GCM/CCM tags) and no BCRYPT_BLOCK_PADDING (PKCS#7):
+     * refused rather than silently ignored, so a caller never gets an untagged or unpadded result it
+     * believes is authenticated or padded. Revisit with the AEAD / padding slice. */
+    if (padding_info != 0 || flags != 0)
+        return STATUS_NOT_SUPPORTED;
     if (in == 0)
         return STATUS_INVALID_PARAMETER;
     if (in_len == 0 || (in_len & 15u))

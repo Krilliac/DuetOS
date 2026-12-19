@@ -119,6 +119,18 @@ bool ok = timekeeper::TscCalibrated();     // was TSC promoted?
   klog's wall-clock prefix uses a once-at-boot RTC anchor plus elapsed time.
 - `RealtimeBrokenDown` is the same realtime in Y/M/D/H/M/S form for the UI
   (clock app, file modtime display).
+- `RealtimeUnixFloored` is the wall clock for TRUST decisions (x509 validity
+  windows in `BrowserCertVerify`, OCSP / CRL freshness in
+  `tls_revocation_net.cpp`): the RTC as Unix seconds, never earlier than
+  `kRealtimeFloorUnix` in [`time/realtime_floor.h`](../../kernel/time/realtime_floor.h)
+  (a rolled-back or unreadable RTC reads as the floor; a one-shot WARN marks
+  the clamp). The same header holds the pure helpers behind the SNTP policy:
+  `NtpSecondsToUnix` era-pivots the 32-bit NTP seconds on the floor (so the
+  2036 rollover converts and a forged "years ago" reply becomes a far-future
+  value), and `NtpStepAllowed` is the only gate between an SNTP reply and the
+  RTC (nothing below the floor; at most 48 h from a plausible RTC). Release
+  checklist: bump `kRealtimeFloorUnix` (never backwards, cut date minus about
+  90 days) and the `static_assert` in `tests/host/test_realtime_floor.cpp`.
 
 ## Wall Clock Baseline
 

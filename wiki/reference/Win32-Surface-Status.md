@@ -2920,9 +2920,22 @@ GAP: `BCryptHashData` slots and the AES key slot are
 single-threaded (one global of each), so concurrent hashing
 or encryption breaks.
 
-MISSING: AES-GCM (no AEAD wrapper), PKCS#7 padding (caller
-must pre-pad to 16-byte boundary), RSA / ECC key import /
-sign / verify, key derivation (`BCryptDeriveKeyPBKDF2` etc.).
+Fail-closed contract (LSEC-sec-crypto): `SetProperty(ChainingMode)`
+accepts only the exact `ChainingModeCBC` / `ChainingModeECB` values;
+any other mode (GCM, CCM, CFB) returns `STATUS_NOT_SUPPORTED` and
+leaves the key unchanged, never a silent downgrade to CBC. `Encrypt` /
+`Decrypt` with a non-NULL `pPaddingInfo`
+(`BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO`) or non-zero flags
+(`BCRYPT_BLOCK_PADDING`) return `STATUS_NOT_SUPPORTED`. Key handles
+carry a per-slot generation: `BCryptDestroyKey` wipes the key
+schedule, a stale or double-destroyed handle returns
+`STATUS_INVALID_HANDLE`, and a stale handle never aliases the next key
+placed in the slot.
+
+MISSING: AES-GCM / CCM (no AEAD wrapper; refused with
+`STATUS_NOT_SUPPORTED`), PKCS#7 padding (caller must pre-pad to a
+16-byte boundary; `BCRYPT_BLOCK_PADDING` is refused), RSA / ECC key
+import / sign / verify, key derivation (`BCryptDeriveKeyPBKDF2` etc.).
 
 ---
 

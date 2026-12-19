@@ -49,6 +49,7 @@
 #include "sched/sched.h"
 #include "sync/lockdep.h"
 #include "sync/spinlock.h"
+#include "time/realtime_floor.h"
 #include "util/string.h"
 #include "util/compiler.h"
 #include "util/random.h"
@@ -3496,9 +3497,6 @@ constinit UdpBindingReceipt g_ntp_udp_binding = kInvalidUdpBindingReceipt;
 constinit sync::SpinLock g_ntp_lock = {
     .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
 constexpr u16 kNtpEphemeralPort = 32123;
-// NTP epoch (1900-01-01) → Unix epoch (1970-01-01) offset in
-// seconds. 70 years × 365.25 × 86400 rounded to the right value.
-constexpr u64 kNtpToUnixEpochOffset = 2208988800ULL;
 
 struct NtpStateSnapshot
 {
@@ -3553,18 +3551,25 @@ void NtpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, c
     if (originate != snapshot.request_cookie)
         return;
     // Transmit Timestamp — bytes 40..47. Top 32 bits = NTP seconds
-    // since 1900, bottom 32 bits = fractional seconds.
+    // of the current NTP era, bottom 32 bits = fractional seconds.
     u64 ntp_secs = 0;
     for (u32 i = 0; i < 4; ++i)
         ntp_secs = (ntp_secs << 8) | u64(b[40 + i]);
     u32 ntp_frac = 0;
     for (u32 i = 0; i < 4; ++i)
         ntp_frac = (ntp_frac << 8) | u32(b[44 + i]);
-    if (ntp_secs < kNtpToUnixEpochOffset)
-        return; // unsynchronized server
+    if (ntp_secs == 0)
+        return; // RFC 5905: a zero transmit timestamp means unsynchronized
 
-    const NtpResult result{
-        .synced = true, .unix_secs = ntp_secs - kNtpToUnixEpochOffset, .fractional_secs = ntp_frac, .stratum = stratum};
+    // Era-pivoted on the release floor (time/realtime_floor.h): the result is
+    // never before the floor, so a forged "years ago" reply cannot surface as
+    // a rollback, and the 2036 era rollover converts correctly. Plausibility
+    // against the RTC is the applier's job (apps/settings_datetime.cpp,
+    // NtpStepAllowed).
+    const NtpResult result{.synced = true,
+                           .unix_secs = ::duetos::time::NtpSecondsToUnix(static_cast<u32>(ntp_secs)),
+                           .fractional_secs = ntp_frac,
+                           .stratum = stratum};
     state_flags = sync::SpinLockAcquire(g_ntp_lock);
     const NtpStateSnapshot current = NtpStateReadLocked();
     if (current.pending && current.transaction == snapshot.transaction &&

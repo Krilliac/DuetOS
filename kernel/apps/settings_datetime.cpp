@@ -13,6 +13,8 @@
 #include "net/stack.h"
 #include "security/auth.h"
 #include "sched/sched.h"
+#include "time/realtime_floor.h"
+#include "time/timekeeper.h"
 #include "time/timezone.h"
 
 namespace duetos::apps::settings
@@ -165,6 +167,16 @@ void AppendSignedDec(char* out, u32 cap, u32* o, i32 v)
     }
     while (n > 0 && *o + 1 < cap)
         out[(*o)++] = tmp[--n];
+}
+
+// "NTP: ON (<detail>)" into g_ntp_status.
+void SetNtpStatusOn(const char* detail)
+{
+    u32 o = 0;
+    AppendStr(g_ntp_status, sizeof(g_ntp_status), &o, "NTP: ON (");
+    AppendStr(g_ntp_status, sizeof(g_ntp_status), &o, detail);
+    AppendStr(g_ntp_status, sizeof(g_ntp_status), &o, ")");
+    g_ntp_status[o] = '\0';
 }
 
 void Draw(u32 x, u32 y, u32 w, u32 h)
@@ -474,27 +486,7 @@ bool Key(char c)
             duetos::net::Ipv4Address srv{{216, 239, 35, 0}};
             // Update status to "querying" immediately so the panel
             // shows activity on the next frame.
-            g_ntp_status[0] = 'N';
-            g_ntp_status[1] = 'T';
-            g_ntp_status[2] = 'P';
-            g_ntp_status[3] = ':';
-            g_ntp_status[4] = ' ';
-            g_ntp_status[5] = 'O';
-            g_ntp_status[6] = 'N';
-            g_ntp_status[7] = ' ';
-            g_ntp_status[8] = '(';
-            g_ntp_status[9] = 'q';
-            g_ntp_status[10] = 'u';
-            g_ntp_status[11] = 'e';
-            g_ntp_status[12] = 'r';
-            g_ntp_status[13] = 'y';
-            g_ntp_status[14] = 'i';
-            g_ntp_status[15] = 'n';
-            g_ntp_status[16] = 'g';
-            g_ntp_status[17] = '.';
-            g_ntp_status[18] = '.';
-            g_ntp_status[19] = '.';
-            g_ntp_status[20] = '\0';
+            SetNtpStatusOn("querying...");
             duetos::drivers::video::NotifyShow("NTP: querying...");
             u32 iface_index = duetos::net::kInvalidNetInterfaceIndex;
             duetos::net::Ipv4InterfaceConfig config{};
@@ -503,16 +495,7 @@ bool Key(char c)
             if (!sent)
             {
                 // ARP miss / iface not bound — record but don't crash.
-                g_ntp_status[8] = 'n';
-                g_ntp_status[9] = 'o';
-                g_ntp_status[10] = ' ';
-                g_ntp_status[11] = 'r';
-                g_ntp_status[12] = 'o';
-                g_ntp_status[13] = 'u';
-                g_ntp_status[14] = 't';
-                g_ntp_status[15] = 'e';
-                g_ntp_status[16] = ')';
-                g_ntp_status[17] = '\0';
+                SetNtpStatusOn("no route");
                 duetos::drivers::video::NotifyShow("NTP: no route to server");
             }
             else
@@ -528,6 +511,25 @@ bool Key(char c)
                     const auto r = duetos::net::NetNtpResultRead();
                     if (r.synced)
                     {
+                        // SNTP is unauthenticated: an on-path responder that saw
+                        // the request cookie can answer first. Refuse a time
+                        // below the release floor or a step far from the
+                        // current RTC; the admin sets such a clock by hand (S).
+                        // GAP: no NTS / multi-source agreement, so a forged
+                        //      step within kNtpMaxStepSecs still lands -- revisit
+                        //      with authenticated time (Roadmap: Authenticated time).
+                        // Serial only here: this runs under the compositor lock.
+                        const u64 rtc_unix = duetos::time::FiletimeToUnixSeconds(duetos::time::RealtimeFiletime());
+                        if (!duetos::time::NtpStepAllowed(r.unix_secs, rtc_unix))
+                        {
+                            SetNtpStatusOn("implausible time");
+                            duetos::drivers::video::NotifyShowKind(
+                                "NTP: reply rejected (implausible time); set the clock with S",
+                                duetos::drivers::video::NotifyKind::Warning);
+                            duetos::arch::SerialWrite("[settings-datetime] NTP reply rejected: below release floor or "
+                                                      "too far from RTC\n");
+                            break;
+                        }
                         // Convert unix_secs → RTC fields.
                         // unix_secs is seconds since 1970-01-01.
                         // We compute a rough UTC decomposition:
@@ -604,15 +606,7 @@ bool Key(char c)
                         }
                         else
                         {
-                            g_ntp_status[8] = 'r';
-                            g_ntp_status[9] = 't';
-                            g_ntp_status[10] = 'c';
-                            g_ntp_status[11] = ' ';
-                            g_ntp_status[12] = 'e';
-                            g_ntp_status[13] = 'r';
-                            g_ntp_status[14] = 'r';
-                            g_ntp_status[15] = ')';
-                            g_ntp_status[16] = '\0';
+                            SetNtpStatusOn("rtc err");
                             duetos::drivers::video::NotifyShow("NTP: RTC write failed");
                         }
                         break;
@@ -622,15 +616,7 @@ bool Key(char c)
                 const auto r2 = duetos::net::NetNtpResultRead();
                 if (!r2.synced)
                 {
-                    g_ntp_status[8] = 't';
-                    g_ntp_status[9] = 'i';
-                    g_ntp_status[10] = 'm';
-                    g_ntp_status[11] = 'e';
-                    g_ntp_status[12] = 'o';
-                    g_ntp_status[13] = 'u';
-                    g_ntp_status[14] = 't';
-                    g_ntp_status[15] = ')';
-                    g_ntp_status[16] = '\0';
+                    SetNtpStatusOn("timeout");
                     duetos::drivers::video::NotifyShow("NTP: no response (timeout)");
                 }
             }
@@ -717,31 +703,7 @@ void DateTimeSetNtpEnabled(bool enabled)
     }
     else
     {
-        g_ntp_status[0] = 'N';
-        g_ntp_status[1] = 'T';
-        g_ntp_status[2] = 'P';
-        g_ntp_status[3] = ':';
-        g_ntp_status[4] = ' ';
-        g_ntp_status[5] = 'O';
-        g_ntp_status[6] = 'N';
-        g_ntp_status[7] = ' ';
-        g_ntp_status[8] = '(';
-        g_ntp_status[9] = 'n';
-        g_ntp_status[10] = 'o';
-        g_ntp_status[11] = 't';
-        g_ntp_status[12] = ' ';
-        g_ntp_status[13] = 'y';
-        g_ntp_status[14] = 'e';
-        g_ntp_status[15] = 't';
-        g_ntp_status[16] = ' ';
-        g_ntp_status[17] = 's';
-        g_ntp_status[18] = 'y';
-        g_ntp_status[19] = 'n';
-        g_ntp_status[20] = 'c';
-        g_ntp_status[21] = 'e';
-        g_ntp_status[22] = 'd';
-        g_ntp_status[23] = ')';
-        g_ntp_status[24] = '\0';
+        SetNtpStatusOn("not yet synced");
     }
 }
 

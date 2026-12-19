@@ -79,6 +79,12 @@ void TimekeeperResume();
 /// returns a usable value.
 u64 RealtimeFiletime();
 
+/// Wall clock in Unix seconds for TRUST decisions (certificate validity,
+/// revocation freshness): the RTC, never earlier than
+/// time/realtime_floor.h kRealtimeFloorUnix (a rolled-back or unreadable
+/// RTC reads as the floor). Not for display, cookies or file times.
+u64 RealtimeUnixFloored();
+
 /// Broken-down wall-clock time. Mirrors the Win32 SYSTEMTIME ABI
 /// shape (16 bytes, 8 packed u16s) but lives here so non-Win32
 /// callers don't have to reach into `subsystems/win32/`. Field

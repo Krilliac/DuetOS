@@ -1858,7 +1858,10 @@ i64 NowUnix()
 // leaf DER + the intermediate chain it sent + the hostname;
 // net::x509::Verify wants the same shape plus a wall-clock. The two
 // chain-parameter triples line up 1:1, so we forward them verbatim and
-// supply NowUnix() for the validity window. This verifies the server's
+// supply time::RealtimeUnixFloored() for the validity window: the RTC, but
+// never before the release floor (time/realtime_floor.h), so a clock rolled
+// back (e.g. by a forged SNTP reply) cannot revive certificates that
+// expired before this kernel was cut. This verifies the server's
 // full chain against x509's embedded trust store — the Mozilla NSS / CCADB
 // server-auth root set generated from certdata.txt by
 // tools/build/gen-root-store.py (x509_root_store_generated.h, with NSS
@@ -1955,7 +1958,7 @@ priv::SpkiPin g_last_verified_spki{};
 bool BrowserCertVerify(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens,
                        u32 chain_count, const char* hostname, void* /*ctx*/)
 {
-    const u64 now = static_cast<u64>(NowUnix());
+    const u64 now = duetos::time::RealtimeUnixFloored();
     if (!net::x509::Verify(leaf_der, leaf_len, chain_ders, chain_lens, chain_count, hostname, now))
         return false;
     priv::SpkiPin pin{};

@@ -304,6 +304,12 @@ add_test(
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-drsh-agent.py"
 )
 
+add_test(
+    NAME drsh_wire_kat
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-drsh-wire-kat.py"
+)
+
 # The VMM's own vmm-tests target only builds on a WHP-capable
 # Windows host; this models the same GDB packet length rules in
 # Python so the untrusted-socket contract is checked everywhere.
@@ -1814,6 +1820,7 @@ add_host_test(inferred_gap)
 # HPET tick->ns scaling is a freestanding header (time/hpet_scale.h),
 # so this needs no kernel TU. Pins the u64-overflow-at-5.12h fix.
 add_host_test(hpet_scale)
+add_host_test(realtime_floor)
 add_host_test(thunk_retirement_policy)
 add_host_test(pe_unwind_bounds)
 # Demand-grown ring-3 stacks: the reservation planner and the #PF
@@ -5513,6 +5520,7 @@ if(NOT MSVC)
         ntdll_rng
         crypt32
         bcrypt
+        bcrypt_symmetric
         winhttp
         wininet
         uuid_rpcrt4
@@ -7980,4 +7988,69 @@ target_sources(
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/net/http.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
+
+# LSEC-sec-crypto: the cheap KDF profile is keyed on a boot-self-test build
+# under a VMM (never VMM presence alone) and weak Argon2id records re-hash.
+add_host_test(password_kdf_profile)
+target_sources(test_password_kdf_profile PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/password_hash.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+
+# LSEC-sec-crypto: the login decoy record has the same KDF algorithm and cost
+# as a new account record. Same sources as auth_persist_wave22.
+add_host_test(auth_decoy)
+target_compile_definitions(
+    test_auth_decoy
+    PRIVATE
+        DUETOS_HOST_TEST=1
+        DUETOS_FIX_JOURNAL_OFF=1
+        DUETOS_W2G_AUTH_WINDOW_TEST=1
+)
+target_sources(
+    test_auth_decoy
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/auth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/password_hash.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac_persist.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_auth_decoy PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+target_link_libraries(test_auth_decoy PRIVATE Threads::Threads)
+
+# LSEC-sec-crypto: DRSH authenticated frames bind direction + sequence
+# (replay, reflection and drop are detected). Real drsh_auth / drsh_crypto.
+add_host_test(drsh_frame)
+target_sources(test_drsh_frame PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/drsh/drsh_auth.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/drsh/drsh_crypto.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+
+# LSEC-sec-crypto: the trust-clock call sites (BrowserCertVerify, RevocationNowUnix,
+# NtpOnUdp, Settings NTP apply) still use the floored clock helpers.
+add_test(
+    NAME trust_clock_wiring_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-trust-clock-wiring-contract.py"
 )

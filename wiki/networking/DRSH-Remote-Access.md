@@ -195,10 +195,14 @@ Specifically, DRSH provides:
   derived from PMK + both-side nonces).
 - **Per-frame integrity** (HMAC-SHA256-128 over the cleartext header
   and the ciphertext; encrypt-then-MAC; constant-time tag compare).
-- **Replay protection** in two ways: each direction's AES-CTR counter
-  is monotone within a session, so an earlier frame replayed mid-
-  session fails the MAC; cross-session replays fail because the
-  session keys themselves are derived from fresh nonces.
+- **Replay, reflection and drop protection** (protocol version 2): each
+  direction has its own MAC key and a 64-bit frame sequence number that
+  advances on every authenticated frame, zero-length ones included. The
+  MAC input starts with a direction label and that sequence, so a
+  replayed, reflected, dropped or reordered frame fails the MAC and the
+  session is torn down. Cross-session replays fail because the session
+  keys themselves are derived from fresh nonces. A version-1 client is
+  refused at HELLO.
 - **No password exfil**: the password never crosses the wire, only an
   HMAC-SHA256 response under a PBKDF2-derived PMK salted with the
   server's per-session nonce.
@@ -256,7 +260,7 @@ DRSH does **not** provide:
 | `channel` | 1 | 0 = control, 1 = shell, 2 = desktop |
 | `length` | 2 BE | Payload length, 0..4096 |
 | `payload` | `length` | AES-CTR ciphertext (cleartext pre-auth) |
-| `MAC` | 16 | HMAC-SHA256(mac_key, type ‖ channel ‖ length ‖ payload)[:16] |
+| `MAC` | 16 | HMAC-SHA256(mac_key_dir, dir ‖ seq_be64 ‖ type ‖ channel ‖ length ‖ payload)[:16]; `dir` (`S`/`C`) and `seq` are implicit, never on the wire |
 
 Pre-handshake frames (HELLO, CHALLENGE, AUTH, AUTH_FAIL) carry a
 zero MAC — the keys to compute one don't exist yet. Their contents
@@ -301,7 +305,8 @@ C -> S : AUTH          { hmac_response[32] }
 S verifies (constant-time compare). On success it derives:
 
   session_enc_key  = HMAC-SHA256(pmk, "DRSH-ENC" || nonce_s || nonce_c)[:16]
-  session_mac_key  = HMAC-SHA256(pmk, "DRSH-MAC" || nonce_s || nonce_c)[:32]
+  session_mac_s2c  = HMAC-SHA256(pmk, "DRSH-MSC" || nonce_s || nonce_c)[:32]
+  session_mac_c2s  = HMAC-SHA256(pmk, "DRSH-MCS" || nonce_s || nonce_c)[:32]
   session_ctr_s2c  = HMAC-SHA256(pmk, "DRSH-IVS" || nonce_s || nonce_c)[:16]
   session_ctr_c2s  = HMAC-SHA256(pmk, "DRSH-IVC" || nonce_s || nonce_c)[:16]
 
@@ -388,7 +393,7 @@ plaintext, and covers the brute-force lockout state machine. Emits one
 explicit `PASS` line so CI can grep for it:
 
 ```
-[net/drsh-selftest] PASS (frame round-trip + lockout)
+[net/drsh-selftest] PASS (frame round-trip + integrity + lockout)
 ```
 
 ## Reading the source

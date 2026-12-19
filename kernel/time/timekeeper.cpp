@@ -24,6 +24,7 @@
 #include "time/clocksource.h"
 #include "time/cyclic.h"
 #include "time/hpet_scale.h"
+#include "time/realtime_floor.h"
 #include "time/tick.h"
 #include "time/tsc_calibrate.h"
 #include "util/types.h"
@@ -695,6 +696,16 @@ u64 RealtimeFiletime()
 
     const u64 seconds = total_days * 86400ULL + u64(t.hour) * 3600 + u64(t.minute) * 60 + u64(t.second);
     return seconds * 10'000'000ULL;
+}
+
+u64 RealtimeUnixFloored()
+{
+    const u64 raw = FiletimeToUnixSeconds(RealtimeFiletime());
+    if (raw < kRealtimeFloorUnix)
+    {
+        KLOG_ONCE_WARN("time", "RTC reads before the release floor; trust decisions use the floor (set the clock)");
+    }
+    return ClampToRealtimeFloor(raw);
 }
 
 namespace

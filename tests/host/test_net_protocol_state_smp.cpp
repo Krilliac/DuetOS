@@ -198,7 +198,7 @@ void DispatchNtpResponse(const OutboundDatagram& request)
     response[1] = 2;
     for (u32 i = 0; i < 8; ++i)
         response[24 + i] = request.payload[40 + i];
-    constexpr u32 ntp_seconds = 2208988800u + 12345u;
+    constexpr u32 ntp_seconds = 2208988800u + 1800000000u; // after the release floor
     response[40] = static_cast<u8>(ntp_seconds >> 24);
     response[41] = static_cast<u8>(ntp_seconds >> 16);
     response[42] = static_cast<u8>(ntp_seconds >> 8);
@@ -699,7 +699,7 @@ int main()
             [ntp_receipt]
             {
                 const NtpResult result = NetNtpResultRead(ntp_receipt);
-                return result.synced && result.unix_secs == 12345 && result.stratum == 2;
+                return result.synced && result.unix_secs == 1800000000ull && result.stratum == 2;
             }));
 
         assert(DhcpStart(0));

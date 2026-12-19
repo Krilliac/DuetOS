@@ -335,6 +335,7 @@ struct DnsResponderState
 {
     std::vector<u8> (*builder)(u16 tx_id, const u8* qsec, u32 qsec_len) = nullptr;
     u32 queries_seen = 0;
+    u64 unix_secs = 1800000000ull; // reply time; must be at or after the release floor
 };
 
 void DnsTxResponderHook(u32 iface_index, const u8* frame, u64 len, void* user)
@@ -725,6 +726,7 @@ struct NtpResponderState
     u8 li_vn_mode = 0x24; // LI=0, VN=4, Mode=4
     u8 stratum = 2;
     u32 queries_seen = 0;
+    u64 unix_secs = 1800000000ull; // reply time; must be at or after the release floor
 };
 
 void NtpTxResponderHook(u32 iface_index, const u8* frame, u64 len, void* user)
@@ -742,7 +744,7 @@ void NtpTxResponderHook(u32 iface_index, const u8* frame, u64 len, void* user)
     rep[0] = st->li_vn_mode;
     rep[1] = st->stratum;
     std::memcpy(rep + 24, req + 40, 8); // echo client tx timestamp as originate
-    constexpr u32 kSecs = 2208988800u + 1700000000u;
+    const u32 kSecs = static_cast<u32>(2208988800ull + st->unix_secs);
     rep[40] = static_cast<u8>(kSecs >> 24);
     rep[41] = static_cast<u8>(kSecs >> 16);
     rep[42] = static_cast<u8>(kSecs >> 8);
@@ -754,9 +756,9 @@ void NtpTxResponderHook(u32 iface_index, const u8* frame, u64 len, void* user)
 void TestNtpHardening()
 {
     ResetStack();
-    auto run_ntp = [&](u8 li, u8 vn, u8 mode, u8 stratum, u64* unix_out)
+    auto run_ntp = [&](u8 li, u8 vn, u8 mode, u8 stratum, u64* unix_out, u64 reply_unix = 1800000000ull)
     {
-        NtpResponderState st{static_cast<u8>((li << 6) | (vn << 3) | mode), stratum, 0};
+        NtpResponderState st{static_cast<u8>((li << 6) | (vn << 3) | mode), stratum, 0, reply_unix};
         g_tx.hook = NtpTxResponderHook;
         g_tx.hook_user = &st;
         NtpQueryReceipt receipt = kInvalidNtpQueryReceipt;
@@ -779,7 +781,11 @@ void TestNtpHardening()
     EXPECT_FALSE(run_ntp(0, 4, 4, 0, &ts));  // Stratum 0 (Kiss-o'-Death)
     EXPECT_FALSE(run_ntp(0, 4, 4, 16, &ts)); // Stratum 16 (unsynchronized)
     EXPECT_TRUE(run_ntp(0, 4, 4, 2, &ts));   // Valid NTPv4 server reply
-    EXPECT_EQ(ts, 1700000000ull);
+    EXPECT_EQ(ts, 1800000000ull);
+    // A reply claiming a time before the release floor is era-pivoted to a
+    // far-future value (never surfaced as a rollback); Settings refuses it.
+    EXPECT_TRUE(run_ntp(0, 4, 4, 2, &ts, 1700000000ull));
+    EXPECT_EQ(ts, 1700000000ull + (1ull << 32));
 }
 
 // =================================================================
