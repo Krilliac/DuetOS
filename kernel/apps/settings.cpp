@@ -1,6 +1,5 @@
 #include "apps/settings.h"
 
-#include "acpi/acpi.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/rtc.h"
 #include "arch/x86_64/serial.h"
@@ -179,8 +178,8 @@ void DoTzUp()
     // recorded state still matches the user's request, which makes
     // the inspect-shell history coherent.
     duetos::drivers::gpu::DpmsSetState(duetos::drivers::gpu::DpmsState::Off);
-    duetos::acpi::AcpiShutdown();
-    duetos::arch::Halt();
+    // KernelHalt flushes storage first (power/shutdown.h), then S5.
+    duetos::core::KernelHalt();
 }
 
 [[noreturn]] void DoReboot()

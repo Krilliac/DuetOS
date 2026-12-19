@@ -50,6 +50,18 @@ point, `NvmeReadSmartLog` included, enters the in-flight scope before it checks
 `nvme.cpp`). `ResumeController` also assumes a single caller. Host test:
 `tests/host/test_storage_nvme_cid_timeout_deep.cpp`, which pins both orders.
 
+**Normal shutdown notification (L03).** Before a reboot or power-off,
+`NvmeShutdownPrepare` (a `ControllerOff` shutdown hook, see
+[Power Management](Power-Management.md#shutdown-preparation-storage-flush))
+takes every controller offline, waits up to 2 s for in-flight I/O to
+drain, writes CC.SHN=01b and waits for CSTS.SHST=10b (shutdown processing
+complete) within `NvmeShutdownBudgetMs` (5 s floor; RTD3E is not cached
+yet, so the floor is what applies). `NvmeSuspendPrepare` sends the same
+notification before it clears CC.EN, and refuses the suspend (rolling
+back) if the controller never reports SHST=10b. Resume needs nothing new:
+`ResumeController` writes a fresh CC with SHN=00b. Bit helpers:
+`kernel/drivers/storage/nvme_shutdown.h`.
+
 `kernel/drivers/storage/nvme.cpp`.
 
 - Polling admin queue (used only during bring-up); **MSI-X
@@ -116,6 +128,15 @@ needed for "files survive a power cut" — that bar is cleared.
   installer's 32-sector entries writes and RAID member I/O work on SATA.
   A failed write may have written its earlier chunks. Host test:
   `tests/host/test_storage_ahci_chunked_xfer_w3u_c1.cpp`.
+
+**Shutdown and suspend (L03).** `AhciShutdownPrepare` (a `ControllerOff`
+shutdown hook) takes each online port offline under its port lock (a 2 s
+try-lock, so a stuck owner cannot hang the reset), issues FLUSH CACHE EXT,
+then STANDBY IMMEDIATE (0xE0) on power-off only so the drive parks its
+heads before power drops, and stops the port engine. `AhciSuspendPrepare`
+flushes each port before it stops the engines and refuses the suspend if a
+flush fails. Both honour `no-disk-write`. GAP: STANDBY IMMEDIATE is proven
+only against QEMU's emulated disk.
 
 Pending: NCQ (slots 0..31 concurrent reads via FPDMA Queued),
 hotplug, port multipliers. None needed for read+write+flush

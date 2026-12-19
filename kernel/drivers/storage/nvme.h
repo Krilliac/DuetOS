@@ -2,6 +2,7 @@
 
 #include "drivers/storage/nvme_ns.h"
 #include "drivers/storage/nvme_quirks.h"
+#include "power/shutdown.h"
 #include "power/suspend.h"
 #include "util/types.h"
 
@@ -99,12 +100,21 @@ bool NvmeNoDiskWriteEnabled();
 void NvmeTeardown();
 
 /// S3 suspend hooks. Prepare refuses when any I/O is in flight; otherwise
-/// disables CC.EN (waiting for CSTS.RDY=0), masks MSI-X, and clears PCI BME
-/// while retaining mapped MMIO and DMA queue/staging buffers. Resume
-/// re-programs the controller over existing MMIO/DMA buffers without calling
+/// sends the normal shutdown notification (CC.SHN=01b, CSTS.SHST=10b; a
+/// controller that does not complete it refuses the suspend), disables
+/// CC.EN (waiting for CSTS.RDY=0), masks MSI-X, and clears PCI BME while
+/// retaining mapped MMIO and DMA queue/staging buffers. Resume re-programs
+/// the controller over existing MMIO/DMA buffers without calling
 /// `mm::MapMmio` or allocating frames.
 ::duetos::power::SuspendVerdict NvmeSuspendPrepare();
 void NvmeSuspendResume();
+
+/// Shutdown hook (power/shutdown.h, ControllerOff phase; reboot and
+/// power-off): close I/O admission, drain in-flight commands (bounded,
+/// 2 s), then CC.SHN=01b and poll CSTS.SHST==10b (bounded, 5 s). Prints
+/// `[nvme] shutdown-notify ctrl=N shst=S`. Controllers stay offline
+/// afterwards; late I/O fails cleanly. Process context.
+void NvmeShutdownPrepare(::duetos::power::ShutdownKind kind);
 
 /// Boot-time self-test: if an NVMe block device exists, reads
 /// LBA 0 and asserts the first 8 bytes match the marker

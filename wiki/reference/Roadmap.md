@@ -407,8 +407,7 @@ call sites remain in `kernel/`).
   polled, so hotplug behind hubs is not detected (backlog:
   `drivers-net-usb:hub-downstream-hotplug`). Also open: block cookie leak on
   `BlockDeviceRegister` failure (backlog:
-  `gap-error-path-resource-leaks:block-cookie-leak`) and no device flush at
-  reboot/halt (backlog: `gap-boot-install-update-power:shutdown-no-device-flush`).
+  `gap-error-path-resource-leaks:block-cookie-leak`).
 
 ### Ownership write-chokepoint — populate the registry + flip to Deny
 
@@ -1134,6 +1133,26 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
 - **Power management (residuals):** SeaBIOS S3 (including NVMe/AHCI/NIC
   quiesce+resume and SMP AP park/resume) is live; UEFI/OVMF S3 resume is
   unproven (OVMF never re-enters the waking vector) and S0ix is untouched.
+- **S3 resume participants for xHCI, HDA, display, virtio-blk, SDHCI,
+  USB4, the IOMMU and the TPM:** each now vetoes S3 (`VetoScope::S3Only`,
+  `kernel/power/suspend_vetoes.cpp`), so UI Sleep refuses by name on any
+  machine that has one. Lifting a veto needs a real prepare/resume pair:
+  xHCI ring + port re-init, HDA CORB/RIRB + stream + codec restore,
+  display mode-set restore, virtio-blk virtqueue re-init, SDHCI host +
+  card re-init, USB4 NHI ring restore, IOMMU register save/restore, and a
+  TPM participant that sends `TPM2_Shutdown(STATE)` (a new allow-listed
+  command in `tpm_wire.h`) so the wake resumes with `Startup(STATE)`.
+  Before the display veto is lifted, the class scan must become
+  default-deny (veto any PCI function no participant claims). PROOF:
+  `s3-cycle-smoke.sh` with the veto removed still resumes, and the device
+  works after wake.
+- **TPM2_Shutdown(CLEAR) on reboot / power-off:** no shutdown hook sends
+  it, so every reboot and halt counts as a disorderly shutdown for the
+  TPM's dictionary-attack accounting. Needs `kCcShutdown` on the
+  `tpm_wire.h` allow-list and a `ControllerOff` hook in
+  `power/shutdown_hooks.cpp`. PROOF: a swtpm QEMU boot whose
+  `[shutdown] prepare done` is preceded by a successful TPM2_Shutdown
+  response.
 - **CPU frequency scaling — idle governors & silicon proof:** reading,
   P-state selection, clamped EPP, and `IpiCallEach` broadcast are live behind
   `cpufreq=tune` + `kCapPowerTune`; remaining work: enabling HWP where

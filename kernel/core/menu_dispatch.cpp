@@ -88,7 +88,8 @@ void MenuReboot()
         return;
     }
     duetos::arch::SerialWrite("[ui] menu fire reboot\n");
-    duetos::core::SessionRestoreSave();
+    // KernelReboot saves the session and flushes storage first
+    // (power/shutdown.h "session-restore" hook).
     duetos::core::KernelReboot();
 }
 
@@ -101,7 +102,7 @@ void MenuShutdown()
         return;
     }
     duetos::arch::SerialWrite("[ui] menu fire shutdown\n");
-    duetos::core::SessionRestoreSave();
+    // KernelHalt saves the session and flushes storage first.
     duetos::core::KernelHalt();
 }
 

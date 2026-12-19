@@ -75,13 +75,45 @@ struct Veto
 {
     const char* name;
     const char* reason;
+    VetoScope scope;
 };
 
 constinit Participant g_participants[kMaxParticipants]{};
 constinit u32 g_participant_count = 0;
 constinit Veto g_vetoes[kMaxVetoes]{};
 constinit u32 g_veto_count = 0;
+
+// Sticky overflow latches (fail closed): a veto PowerSuspendVeto could not
+// store still refuses every mode it covered. `g_veto_overflow` refuses S3
+// (any dropped veto); `g_veto_overflow_all_modes` also refuses S0ix (a
+// dropped AllModes veto). Boot-time registration only, like g_veto_count.
+constinit bool g_veto_overflow = false;
+constinit bool g_veto_overflow_all_modes = false;
+constexpr const char* kVetoOverflowName = "veto-table-overflow";
 constinit S0ixStateMachine g_s0ix_machine{};
+
+// Pre-prepare storage flush (PowerSuspendSetStorageFlush) and the name of
+// whatever refused the last attempt (PowerSuspendLastRefuser). Both point
+// at boot-installed functions / static strings; accessed atomically so a
+// UI reader on another CPU never sees a torn pointer.
+constinit SuspendStorageFlushFn g_storage_flush = nullptr;
+constinit const char* g_last_refuser = nullptr;
+
+void SetLastRefuser(const char* name)
+{
+    __atomic_store_n(&g_last_refuser, name, __ATOMIC_RELEASE);
+}
+
+// Commit in-RAM filesystem state and device write caches BEFORE any
+// participant prepare runs: the storage prepares take their devices
+// offline, so a flush issued after them would fail. A suspend that never
+// wakes (battery dies in S3) then loses nothing that reached RAM first.
+void FlushStorageBeforePrepare()
+{
+    const SuspendStorageFlushFn flush = __atomic_load_n(&g_storage_flush, __ATOMIC_ACQUIRE);
+    if (flush != nullptr)
+        (void)flush();
+}
 
 #if defined(DUETOS_HOST_TEST)
 bool HostDefaultS0ixDsm(const Lps0DsmCall& call, void*)
@@ -340,19 +372,32 @@ bool PowerSuspendRegister(const char* name, SuspendVerdict (*prepare)(), void (*
     return true;
 }
 
-bool PowerSuspendVeto(const char* name, const char* reason)
+bool PowerSuspendVeto(const char* name, const char* reason, VetoScope scope)
 {
     if (name == nullptr || reason == nullptr)
         return false;
     if (g_veto_count >= kMaxVetoes)
     {
-        // A dropped veto would silently ALLOW a suspend that should
-        // have been refused, so this is an error, not a warning.
-        KLOG_ERROR_S("power/suspend", "veto table full — suspend gating incomplete", "name", name);
+        // A dropped veto must not silently ALLOW a suspend that should
+        // have been refused: latch the overflow so the gate still refuses.
+        KLOG_ERROR_S("power/suspend", "veto table full -- overflow latched, suspend refused", "name", name);
+        g_veto_overflow = true;
+        if (scope == VetoScope::AllModes)
+            g_veto_overflow_all_modes = true;
         return false;
     }
-    g_vetoes[g_veto_count++] = Veto{name, reason};
+    g_vetoes[g_veto_count++] = Veto{name, reason, scope};
     return true;
+}
+
+void PowerSuspendSetStorageFlush(SuspendStorageFlushFn fn)
+{
+    __atomic_store_n(&g_storage_flush, fn, __ATOMIC_RELEASE);
+}
+
+const char* PowerSuspendLastRefuser()
+{
+    return __atomic_load_n(&g_last_refuser, __ATOMIC_ACQUIRE);
 }
 
 FadtS0ixCapabilities PowerProbeFadtS0ix()
@@ -390,7 +435,8 @@ SuspendMode PowerSuspendModeProbe()
 
 SuspendOutcome PowerSuspendCheck(SuspendMode* out_mode)
 {
-    if (g_veto_count != 0 && out_mode == nullptr)
+    const bool vetoed = g_veto_count != 0 || g_veto_overflow;
+    if (vetoed && out_mode == nullptr)
         return SuspendOutcome::DeviceRefused;
 
     u8 typa = 0;
@@ -403,7 +449,7 @@ SuspendOutcome PowerSuspendCheck(SuspendMode* out_mode)
         *out_mode = ClassifySuspendMode(has_s3, has_facs, s0ix.low_power_s0_idle_capable);
     }
 
-    if (g_veto_count != 0)
+    if (vetoed)
         return SuspendOutcome::DeviceRefused;
     if (!has_s3)
         return SuspendOutcome::NoAcpiSleepState;
@@ -414,17 +460,24 @@ SuspendOutcome PowerSuspendCheck(SuspendMode* out_mode)
 
 SuspendOutcome PowerSuspendToRam()
 {
+    SetLastRefuser(nullptr);
     const SuspendOutcome gate = PowerSuspendCheck();
     if (gate != SuspendOutcome::Cycled)
     {
         KLOG_WARN_S("power/suspend", "suspend refused", "reason", SuspendOutcomeName(gate));
         if (gate == SuspendOutcome::DeviceRefused)
+        {
+            // S3 refuses on a veto of any scope; name the first one.
+            SetLastRefuser(g_veto_count != 0 ? g_vetoes[0].name : kVetoOverflowName);
             PowerSuspendReport();
+        }
         return gate;
     }
 
     if (!acpi::AcpiSleepTypeFor(3, &g_s3_typa, &g_s3_typb))
         return SuspendOutcome::NoAcpiSleepState;
+
+    FlushStorageBeforePrepare();
 
 #if !defined(DUETOS_HOST_TEST)
     // Migrate and pin the caller onto BSP (CPU 0) before quiescing drivers or
@@ -440,6 +493,7 @@ SuspendOutcome PowerSuspendToRam()
     const char* refuser = CollectVerdicts();
     if (refuser != nullptr)
     {
+        SetLastRefuser(refuser);
         KLOG_WARN_S("power/suspend", "suspend refused by driver", "name", refuser);
         return SuspendOutcome::DeviceRefused;
     }
@@ -573,6 +627,7 @@ bool PowerS0ixVeto(const char* name, const char* reason)
 
 S0ixOutcome PowerEnterS0ix(u32 wake_mask, const S0ixPlatformHooks* hooks, u32 idle_budget_ms)
 {
+    SetLastRefuser(nullptr);
     if (g_s0ix_machine.State() != S0ixState::Active)
     {
         KLOG_WARN_S("power/s0ix", "S0ix transition did not complete", "outcome",
@@ -604,11 +659,24 @@ S0ixOutcome PowerEnterS0ix(u32 wake_mask, const S0ixPlatformHooks* hooks, u32 id
     const S0ixPlatformHooks& active_hooks = (hooks != nullptr) ? *hooks : g_host_default_s0ix_hooks;
 #endif
 
-    // Honor permanent PowerSuspendVeto entries before preparing any driver.
-    if (g_veto_count != 0u)
+    // Honor permanent all-mode PowerSuspendVeto entries before preparing
+    // any driver. S3-only vetoes describe state lost with device power;
+    // S0ix keeps every device in D0, so they do not apply here. An
+    // all-mode veto the full table dropped still refuses.
+    if (g_veto_overflow_all_modes)
     {
-        g_s0ix_machine.RecordExternalVeto(g_vetoes[0].name, 0u);
-        KLOG_WARN_S("power/s0ix", "S0ix refused by suspend veto", "name", g_vetoes[0].name);
+        SetLastRefuser(kVetoOverflowName);
+        g_s0ix_machine.RecordExternalVeto(kVetoOverflowName, 0u);
+        KLOG_WARN_S("power/s0ix", "S0ix refused by suspend veto", "name", kVetoOverflowName);
+        return S0ixOutcome::DeviceVetoed;
+    }
+    for (u32 v = 0u; v < g_veto_count; ++v)
+    {
+        if (g_vetoes[v].scope != VetoScope::AllModes)
+            continue;
+        SetLastRefuser(g_vetoes[v].name);
+        g_s0ix_machine.RecordExternalVeto(g_vetoes[v].name, 0u);
+        KLOG_WARN_S("power/s0ix", "S0ix refused by suspend veto", "name", g_vetoes[v].name);
         return S0ixOutcome::DeviceVetoed;
     }
 
@@ -619,6 +687,8 @@ S0ixOutcome PowerEnterS0ix(u32 wake_mask, const S0ixPlatformHooks* hooks, u32 id
         KLOG_WARN_S("power/s0ix", "S0ix transition did not complete", "outcome", S0ixOutcomeName(vetoed));
         return vetoed;
     }
+
+    FlushStorageBeforePrepare();
 
     // Run registered PowerSuspendRegister prepare callbacks in registration order.
     // On any Refuse verdict, roll back already-prepared participants in strict
@@ -634,6 +704,7 @@ S0ixOutcome PowerEnterS0ix(u32 wake_mask, const S0ixPlatformHooks* hooks, u32 id
                 {
                     g_participants[k - 1u].resume();
                 }
+                SetLastRefuser(g_participants[i].name);
                 g_s0ix_machine.RecordExternalVeto(g_participants[i].name, prepared_count);
                 KLOG_WARN_S("power/s0ix", "S0ix refused by driver prepare", "name", g_participants[i].name);
                 return S0ixOutcome::DeviceVetoed;
@@ -740,7 +811,8 @@ void PowerSuspendReport()
         KLOG_INFO_S("power/suspend", "participant", "name", g_participants[i].name);
     for (u32 i = 0; i < g_veto_count; ++i)
     {
-        KLOG_INFO_S("power/suspend", "veto", "name", g_vetoes[i].name);
+        KLOG_INFO_S("power/suspend", g_vetoes[i].scope == VetoScope::S3Only ? "veto (S3 only)" : "veto (S3 + S0ix)",
+                    "name", g_vetoes[i].name);
         KLOG_INFO_S("power/suspend", "veto reason", "reason", g_vetoes[i].reason);
     }
 }
@@ -795,6 +867,12 @@ void PowerSuspendSelfTest(bool run_live_cycle)
     if (PowerSuspendCheck() != SuspendOutcome::DeviceRefused)
         PanicWithValue("power/suspend", "registered veto did not block the gate", g_veto_count);
     g_veto_count = vetoes_before;
+    // An S3-only veto must bind the S3 gate exactly like an all-mode one.
+    if (!PowerSuspendVeto("selftest-s3only", "transient S3-only veto proving the gate binds", VetoScope::S3Only))
+        PanicWithValue("power/suspend", "could not register the S3-only probe veto", g_veto_count);
+    if (PowerSuspendCheck() != SuspendOutcome::DeviceRefused)
+        PanicWithValue("power/suspend", "S3-only veto did not block the S3 gate", g_veto_count);
+    g_veto_count = vetoes_before;
     if (g_veto_count != 0 && PowerSuspendCheck() != SuspendOutcome::DeviceRefused)
         PanicWithValue("power/suspend", "pre-existing veto stopped binding", g_veto_count);
 
@@ -846,6 +924,8 @@ void PowerSuspendResetForHostTest()
         g_vetoes[i] = {};
     g_participant_count = 0;
     g_veto_count = 0;
+    g_veto_overflow = false;
+    g_veto_overflow_all_modes = false;
     g_s3_typa = 0;
     g_s3_typb = 0;
     g_host_smp_prepare = nullptr;
@@ -853,6 +933,8 @@ void PowerSuspendResetForHostTest()
     g_host_smp_parked_count = nullptr;
     g_host_fadt_present = false;
     g_host_fadt_flags = 0u;
+    g_storage_flush = nullptr;
+    g_last_refuser = nullptr;
     g_s0ix_machine.Reset();
 }
 

@@ -10,14 +10,19 @@
  * guaranteed-last-resort. Each step logs at Warn so the serial
  * log makes it clear which path actually reset the machine.
  *
- * NEVER returns. Safe to call from any context, though by the
- * time this runs any outstanding DMA / device state should have
- * been quiesced — this is a hard reset, not a clean shutdown.
+ * NEVER returns. Both KernelReboot and KernelHalt first run
+ * power::PowerShutdownPrepare (power/shutdown.h): session + klog
+ * persist, a flush of every block device's write cache, NVMe normal
+ * shutdown, and (power-off only) ATA STANDBY IMMEDIATE. That step is
+ * skipped inside a kernel panic or with interrupts off, so these stay
+ * safe to call from any context; such a caller simply gets the hard
+ * reset without the flush.
  *
- * Context: kernel. The only consumer today is intended to be a
- * diagnostic / emergency-reset path; a proper shutdown sequence
- * (stop tasks → flush caches → sync filesystems → ACPI S5) comes
- * when AML support lands.
+ * Context: kernel. Every reboot / power-off entry point (shell, Start
+ * menu, settings, ACPI power button, A/B slot rollback) must go
+ * through these two functions, never straight to acpi::AcpiReset /
+ * acpi::AcpiShutdown, or it skips the flush
+ * (tools/test/test-power-shutdown-wiring-contract.py pins this).
  */
 
 namespace duetos::core

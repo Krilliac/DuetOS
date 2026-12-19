@@ -4,6 +4,7 @@
 #include "arch/x86_64/cpu.h"
 #include "diag/fix_journal.h"
 #include "log/klog.h"
+#include "power/shutdown.h"
 
 namespace duetos::core
 {
@@ -27,6 +28,10 @@ void SpinShortDelay()
 
 [[noreturn]] void KernelReboot()
 {
+    // Persist session + klog, flush every device write cache, send NVMe
+    // CC.SHN. Skipped under a panic or with interrupts off; a concurrent
+    // caller waits for the first one's flush (power/shutdown.h).
+    (void)power::PowerShutdownPrepare(power::ShutdownKind::Reboot);
     Log(LogLevel::Warn, "core/reboot", "reboot requested — trying ACPI FADT reset");
 
     // 1. ACPI FADT RESET_REG. The firmware-defined path, honoured
@@ -89,6 +94,8 @@ void SpinShortDelay()
 
 [[noreturn]] void KernelHalt()
 {
+    // Same preparation as reboot, plus ATA STANDBY IMMEDIATE: power is cut.
+    (void)power::PowerShutdownPrepare(power::ShutdownKind::PowerOff);
     Log(LogLevel::Warn, "core/halt", "shutdown requested — trying ACPI S5");
 
     // 1. ACPI S5 via the AML _S5_ extractor + PM1A/PM1B write.

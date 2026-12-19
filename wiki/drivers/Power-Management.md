@@ -35,6 +35,9 @@ gating slice; see [ACPI](../kernel/ACPI.md) for the deferred work.
 |------|---------|
 | [`drivers/power/power.h`](../../kernel/drivers/power/power.h) / `.cpp` | Boot snapshot: AC, battery presence, thermal, chassis type |
 | [`power/reboot.h`](../../kernel/power/reboot.h) / `reboot.cpp` | `KernelReboot()` + `KernelHalt()` — terminal paths |
+| [`power/shutdown.h`](../../kernel/power/shutdown.h) / `shutdown.cpp` | Phase-ordered shutdown hooks, `PowerShutdownPrepare`, `PowerFlushStorage` |
+| [`power/shutdown_hooks.cpp`](../../kernel/power/shutdown_hooks.cpp) | The platform's hooks: session restore, klog persist, block flush, NVMe CC.SHN, AHCI standby |
+| [`power/suspend_vetoes.cpp`](../../kernel/power/suspend_vetoes.cpp) | S3-only vetoes for controllers with no suspend participant |
 
 ## Boot Snapshot
 
@@ -81,7 +84,52 @@ Consumers:
 
 [`power/reboot.h`](../../kernel/power/reboot.h) declares two
 `[[noreturn]]` functions. They are the **only** way out of the kernel
-once boot finishes.
+once boot finishes: the shell `reboot` / `shutdown` commands, the
+Start-menu and Settings Restart / Shut Down entries and the ACPI power
+button all call them. `tools/test/test-power-shutdown-wiring-contract.py`
+fails if any other `.cpp`, `.h` or `.inc` under `kernel/` calls
+`acpi::AcpiReset` / `acpi::AcpiShutdown`, writes the chipset reset port
+`0xCF9`, pulses the 8042 reset (`0x64` <- `0xFE`), writes a QEMU soft-off
+port (`0x604`, `0xB004`, `0x4004`), or triple-faults through `lidt` +
+`int3` / `ud2`. `kernel/acpi/` and `kernel/diag/bsod.cpp` (the panic path,
+which must not run mutex-taking flush hooks) are the only exceptions.
+
+### Shutdown preparation (storage flush)
+
+Both functions first call `power::PowerShutdownPrepare(kind)`, which runs
+the hooks registered with `PowerShutdownRegister(name, phase, hook)` in
+phase order, then registration order within a phase:
+
+| Phase | Hook (`PowerShutdownInit`) | Job |
+|---|---|---|
+| `Filesystem` | `session-restore` | `SessionRestoreSave()` (was a per-menu-entry call) |
+| `Filesystem` | `klog-persist` | `KlogPersistFlush()`, retried while another writer holds it |
+| `BlockFlush` | `block-flush` | `BlockDeviceFlush` on every live whole device (partitions and RAM disks skipped) |
+| `ControllerOff` | `nvme-shn` | `NvmeShutdownPrepare`: takes the controllers offline, drains in-flight I/O (2 s), writes CC.SHN=01b and waits for CSTS.SHST=10b |
+| `ControllerOff` | `ahci-standby` | `AhciShutdownPrepare`: per online port, FLUSH CACHE EXT, then STANDBY IMMEDIATE on power-off only, then the port engine stops |
+
+Rules:
+
+- **One-shot.** A second or concurrent caller runs nothing; a concurrent
+  one waits until the first caller's hooks have finished, so a second
+  CPU cannot reset the chipset mid-flush.
+- **Skipped under panic or with interrupts off.** The hooks take
+  sleeping mutexes and wait on device completions; on those paths
+  `[shutdown] prepare skipped panic` / `... irqs-off` is printed and the
+  reset goes ahead unflushed. A skip does not consume the latch.
+- The NVMe wait budget is the 5 s floor (`NvmeShutdownBudgetMs`; RTD3E is
+  not cached yet), bounded by HPET with a pause-count fallback.
+- The shell `halt` command runs the same preparation before parking the
+  CPU. GAP: the APs keep running tasks with storage offline; revisit
+  with an SMP stop-all IPI.
+
+Serial sentinels (one line each): `[shutdown] prepare kind=reboot|poweroff`,
+`[shutdown] block-flush flushed=F failed=X unsupported=U`,
+`[nvme] shutdown-notify ctrl=N shst=2`,
+`[ahci] shutdown quiesce ports=P flushed=F standby=S`,
+`[shutdown] prepare done hooks=N`. `tools/test/shutdown-flush-smoke.sh`
+presses the ACPI power button over QMP and requires them, in that order,
+before the S5 write. Host test: `tests/host/test_power_shutdown.cpp`.
 
 ### `KernelReboot()`
 
@@ -131,6 +179,7 @@ The shell exposes:
 - `reboot` — calls `KernelReboot()`.
 - `shutdown` — calls `KernelHalt()` (the name aligns with Unix-side
   expectations; the ACPI literature would call this S5).
+- `halt` — runs the shutdown preparation, then parks the boot CPU.
 
 Both commands are gated on `kCapPower` (a coarse "may control
 machine power state" capability — see
@@ -464,7 +513,24 @@ falsy value: `SLP_TYP == 0` is a legal encoding, so "firmware declares
 no `\_S3`" is carried by a bool return, never by a zero.
 
 Drivers opt in with `PowerSuspendRegister(name, prepare, resume)` or
-opt out with `PowerSuspendVeto(name, reason)`. Today:
+opt out with `PowerSuspendVeto(name, reason, scope)`. `scope` is
+`VetoScope::AllModes` (the default; blocks S3 and S0ix) or
+`VetoScope::S3Only` (a controller that loses its state in S3 but keeps it
+in S0ix, where the device stays powered). `PowerSuspendLastRefuser()`
+names whoever refused the last attempt, and the UI Sleep notice shows it
+(`device-refused: xhci`).
+
+Before any participant prepares, S3 and S0ix run the storage flush
+(`PowerFlushStorage`: the shutdown `Filesystem` and `BlockFlush` hooks,
+never `ControllerOff`), printing `[power] storage flush hooks=N`. The NVMe
+prepare also sends a normal-shutdown notification (`[nvme] suspend-notify
+ctrl=N shst=2`) and the AHCI prepare flushes each port's write cache
+(`[ahci] suspend-flush ports=P flushed=F`); a failure of either refuses
+the suspend and rolls the driver back. `s3-cycle-smoke.sh` (`s3test=smp`)
+requires both lines before `[suspend] entering S3`, and
+`test-power-shutdown-wiring-contract.py` pins that the notify / flush
+comes before CC.EN is cleared and before the AHCI engines stop.
+Today:
 
 | Driver | Status |
 |---|---|
@@ -472,6 +538,43 @@ opt out with `PowerSuspendVeto(name, reason)`. Today:
 | PS/2 keyboard, PS/2 mouse | participants — `Ps2KeyboardResume` / `Ps2MouseResume` re-run the 8042 bring-up and re-route the IOAPIC pin |
 | block storage (NVMe / AHCI) | participants — `NvmeSuspendPrepare`/`Resume` (with BAR0 restore if PCI reset cleared it) and `AhciSuspendPrepare`/`Resume`, zero-`MapMmio` re-init with busy-I/O refusal rollback |
 | NIC | participant — `NetSuspendPrepare`/`Resume` zero-`MapMmio` ring/controller re-init |
+| xHCI (PCI 0C/03/30) | S3-only veto — no save / re-init of the command, event and transfer rings |
+| HD Audio (PCI 04/03) | S3-only veto — no CORB/RIRB, stream or codec restore |
+| display (PCI 03/xx, incl. virtio-gpu) | S3-only veto — no mode-set or framebuffer restore |
+| virtio-blk (1AF4:1001 / 1042) | S3-only veto — no virtqueue re-init |
+| SDHCI (PCI 08/05) | S3-only veto — no host controller / card re-init; the SD block device would be dead after wake |
+| USB4 NHI (PCI 0C/03/40) | S3-only veto — no NHI ring / router restore |
+| IOMMU (when detected) | S3-only veto — no remapping register save/restore |
+| TPM (when started) | S3-only veto — no `TPM2_Shutdown(STATE)` is sent, so firmware runs `Startup(CLEAR)` on wake and resets the PCRs that sealed secrets depend on (CVE-2018-6622 class) |
+
+The vetoes come from `PowerSuspendVetoUnmanagedDevices()` (a PCI class scan
+through `ClassifyUnmanagedSuspendDevice`, plus the IOMMU and TPM checks), which
+`kmain` calls after the boot-time live S3 self-tests (`s3test=`), so those
+tests still exercise the storage and NIC participants. Each prints
+`[suspend] S3 veto: <name>`. GAP: drop a row when its driver registers a
+real participant.
+
+The class scan is a **denylist**: it vetoes the drivers known to keep
+state with no restore path. Controllers DuetOS has no driver for (EHCI,
+UHCI, OHCI) hold no kernel state and are not listed. A new driver that
+binds a PCI class missing from the classifier and registers nothing is
+still read as consent. Today every real machine has a display adapter,
+which vetoes S3 on its own. GAP: switch the scan to default-deny (veto any
+enumerated function that no participant claims and no allowlist covers)
+before the display veto is lifted.
+
+The veto table holds 16 entries. A veto that does not fit is not dropped
+silently: `PowerSuspendVeto` latches an overflow that refuses S3 (and
+S0ix, when the dropped veto was `AllModes`), naming
+`veto-table-overflow`.
+
+`s3test=veto` makes `kmain` attempt one S3 right after the scan and print
+`[suspend-selftest] post-veto outcome=<outcome> refuser=<name>`.
+`tools/test/s3-veto-smoke.sh` boots QEMU (which always has xHCI and a
+display adapter) with it and requires `device-refused`, a named refuser,
+one veto line each for `xhci` and `display`, and no `[suspend] entering S3`. The clock needs no participant: `HpetResume` calls
+`time::TimekeeperResume`, which rebases the clocksources above the
+monotonic high-water mark, and wall time reads the CMOS RTC on every call.
 
 ### UI Sleep: S3 or S0ix
 
@@ -483,7 +586,9 @@ vector, S0ix Modern Standby when the FADT advertises
 dispatcher still runs the S3 gate, so the notification shows the precise
 refusal (`device-refused`, `no-acpi-s3-package`, `no-waking-vector`),
 never a blanket one. A refusal is never turned into a fallback to the
-other mode.
+other mode. S0ix honours only `AllModes` vetoes, so on an S0ix platform the
+S3-only rows above do not block Sleep. Host test:
+`tests/host/test_power_suspend_gating.cpp`.
 
 S0ix wake attribution: the kernel deep-idle hook reports only causes it
 observed and that were armed (`S0ixCompleteIdleWake`). Today the only

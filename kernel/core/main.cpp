@@ -766,6 +766,21 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
         DUETOS_BOOT_SELFTEST(duetos::power::PowerSuspendSelfTest(true));
     }
 
+    // Controllers whose driver has no S3 restore path (xHCI, HDA, display,
+    // virtio-blk, IOMMU) veto S3 from here on, so UI Sleep refuses and names
+    // them instead of waking a deaf, blank machine. Registered AFTER the
+    // boot-time live S3 self-tests above: those prove the suspend / resume
+    // mechanics and the storage + NIC participants on QEMU, whose default
+    // machine always has a display adapter. S0ix is unaffected.
+    duetos::power::PowerSuspendVetoUnmanagedDevices();
+
+    // `s3test=veto` (tools/test/s3-veto-smoke.sh): one S3 attempt with the
+    // vetoes above in place must refuse and name a vetoing controller.
+    if (CmdlineMatches(cmdline, "s3test", "veto"))
+    {
+        duetos::power::PowerSuspendVetoSelfTest();
+    }
+
     // `stress=cpu|mem|mix|spin` arms the stress driver in
     // kernel/diag/stress_driver.cpp. No-op when the token is absent, so a
     // normal boot pays nothing. Tunables come from the same cmdline:

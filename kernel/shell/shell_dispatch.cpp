@@ -50,6 +50,7 @@
 #include "diag/cleanroom_trace.h"
 #include "diag/crprobe.h"
 #include "power/reboot.h"
+#include "power/shutdown.h"
 #include "security/auth.h"
 #include "security/exploit_regression.h"
 #include "shell/shell_internal.h"
@@ -716,11 +717,15 @@ void CmdRepeat(u32 argc, char** argv)
 
 [[noreturn]] void CmdHaltNow()
 {
-    ConsoleWriteln("HALTING. SAFE TO POWER OFF.");
     duetos::arch::SerialWrite("[shell] user invoked halt\n");
-    // Infinite "cli; hlt" via arch::Halt. The scheduler will
-    // never run again on this CPU. For multi-CPU this would
-    // need an NMI broadcast; v0 is single-CPU so this is fine.
+    // "Safe to power off" is only true once the session and klog are
+    // persisted and every device write cache is flushed (NVMe CC.SHN,
+    // ATA STANDBY IMMEDIATE): the operator is about to pull the power.
+    (void)duetos::power::PowerShutdownPrepare(duetos::power::ShutdownKind::PowerOff);
+    ConsoleWriteln("HALTING. SAFE TO POWER OFF.");
+    // Infinite "cli; hlt" via arch::Halt on THIS CPU only.
+    // GAP: APs keep running tasks; storage is offline, so their periodic persist writes fail -- revisit with an SMP
+    // stop-all IPI.
     duetos::arch::Halt();
 }
 

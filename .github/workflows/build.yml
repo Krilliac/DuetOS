@@ -1192,6 +1192,10 @@ jobs:
     #   duet-term-live-smoke.sh: ring-3 terminal window, keyboard -> PTY -> shell, Ctrl+C.
     #   s3-cycle-smoke.sh: one ACPI S3 suspend, QMP system_wakeup, resume, and
     #     post-resume liveness (SeaBIOS, s3test=smp).
+    #   shutdown-flush-smoke.sh: QMP power button -> KernelHalt flushes the block
+    #     devices, NVMe CC.SHN and AHCI standby before the S5 write.
+    #   s3-veto-smoke.sh: s3test=veto; with xHCI + display present S3 refuses,
+    #     names the vetoing controller and never writes SLP_TYP.
     # installer-uefi-boot-smoke.sh needs a kernel built with
     # DUETOS_INSTALLER_KERNEL_EMBED=ON, so it has its own job below.
     # Every smoke exits 2 when a prerequisite is missing. This job installs
@@ -1214,13 +1218,15 @@ jobs:
           - iommu-smoke.sh
           - s3-cycle-smoke.sh
           - duet-term-live-smoke.sh
+          - shutdown-flush-smoke.sh
+          - s3-veto-smoke.sh
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/build-cache
         with:
           key: tool-smokes
           # Only the boot-slot leg compiles (the host test below, which also
-          # installs ccache); the other eight legs only boot QEMU.
+          # installs ccache); the other eleven legs only boot QEMU.
           enabled: ${{ matrix.smoke == 'bootslot-grubenv-smoke.sh' }}
       - name: Download debug build
         uses: actions/download-artifact@v4

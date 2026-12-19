@@ -1,0 +1,143 @@
+/*
+ * DuetOS -- the platform's shutdown hooks (power/shutdown.h).
+ *
+ * One place that wires the storage stack into the shutdown registry, so
+ * a reviewer sees the whole pre-reset sequence at once:
+ *
+ *   Filesystem     session-restore (SESSION.CFG), klog-persist (KERNEL.LOG)
+ *   BlockFlush     block-flush: BlockDeviceFlush on every live whole device
+ *                  (virtio-blk, NVMe, AHCI, USB MSC, RAID, ...)
+ *   ControllerOff  nvme-shn (CC.SHN normal shutdown), ahci-standby
+ *                  (flush + STANDBY IMMEDIATE on power-off + port stop)
+ *
+ * It also installs PowerFlushStorage as the S3 / S0ix pre-prepare flush.
+ *
+ * Kernel only. Context: boot, single-threaded bring-up, after the storage
+ * drivers attach.
+ */
+
+#include "power/shutdown.h"
+
+#include "arch/x86_64/serial.h"
+#include "core/session_restore.h"
+#include "drivers/storage/ahci.h"
+#include "drivers/storage/block.h"
+#include "drivers/storage/nvme.h"
+#include "log/klog.h"
+#include "log/klog_persist.h"
+#include "power/suspend.h"
+#include "sched/sched.h"
+
+namespace duetos::power
+{
+
+namespace
+{
+
+void SessionRestoreHook(ShutdownKind /*kind*/)
+{
+    core::SessionRestoreSave();
+}
+
+void KlogPersistHook(ShutdownKind /*kind*/)
+{
+    // KlogPersistFlush returns false only while another process-context
+    // caller (the 1 Hz UI ticker) owns the single-consumer gate. Retry a
+    // bounded number of times so the last lines before the reset land.
+    constexpr u32 kMaxAttempts = 64;
+    for (u32 attempt = 0; attempt < kMaxAttempts; ++attempt)
+    {
+        if (core::KlogPersistFlush())
+            return;
+        sched::SchedYield();
+    }
+    KLOG_WARN("power/shutdown", "klog persist busy; last log lines may not reach KERNEL.LOG");
+}
+
+void AppendDec(char* buf, u32 cap, u32* len, u32 v)
+{
+    char digits[10];
+    u32 n = 0;
+    do
+    {
+        digits[n++] = static_cast<char>('0' + (v % 10u));
+        v /= 10u;
+    } while (v != 0u && n < sizeof(digits));
+    while (n > 0u && *len + 1u < cap)
+        buf[(*len)++] = digits[--n];
+}
+
+void AppendStr(char* buf, u32 cap, u32* len, const char* s)
+{
+    for (u32 i = 0; s[i] != '\0' && *len + 1u < cap; ++i)
+        buf[(*len)++] = s[i];
+}
+
+// Commit every block device's volatile write cache. Partition views
+// forward to their parent and RAM disks have nothing to commit, so only
+// live whole devices are flushed (once each). Devices stay online.
+void BlockFlushAllHook(ShutdownKind /*kind*/)
+{
+    using namespace drivers::storage;
+    u32 flushed = 0;
+    u32 failed = 0;
+    u32 unsupported = 0;
+    const u32 count = BlockDeviceCount();
+    for (u32 h = 0; h < count; ++h)
+    {
+        if (!BlockDeviceIsAlive(h) || BlockDeviceIsPartition(h) || BlockDeviceIsRamBacked(h))
+            continue;
+        const i32 rc = BlockDeviceFlush(h);
+        if (rc < 0)
+        {
+            ++failed;
+            KLOG_WARN_S("power/shutdown", "block flush failed", "dev", BlockDeviceName(h));
+        }
+        else if (rc == kBlockFlushUnsupported)
+        {
+            ++unsupported;
+        }
+        else
+        {
+            ++flushed;
+        }
+    }
+
+    // Structural sentinel, one write (the shutdown smoke greps it).
+    char line[96];
+    constexpr u32 kTextCap = sizeof(line) - 1u; // one byte kept for '\n'
+    u32 len = 0;
+    AppendStr(line, kTextCap, &len, "[shutdown] block-flush flushed=");
+    AppendDec(line, kTextCap, &len, flushed);
+    AppendStr(line, kTextCap, &len, " failed=");
+    AppendDec(line, kTextCap, &len, failed);
+    AppendStr(line, kTextCap, &len, " unsupported=");
+    AppendDec(line, kTextCap, &len, unsupported);
+    line[len++] = '\n';
+    line[len] = '\0';
+    arch::SerialWrite(line);
+}
+
+} // namespace
+
+void PowerShutdownInit()
+{
+    static bool s_done = false;
+    if (s_done)
+        return;
+    s_done = true;
+
+    // Order within a phase is registration order: the session file is
+    // written before the klog flush, so its log lines persist too.
+    PowerShutdownRegister("session-restore", ShutdownPhase::Filesystem, &SessionRestoreHook);
+    PowerShutdownRegister("klog-persist", ShutdownPhase::Filesystem, &KlogPersistHook);
+    PowerShutdownRegister("block-flush", ShutdownPhase::BlockFlush, &BlockFlushAllHook);
+    PowerShutdownRegister("nvme-shn", ShutdownPhase::ControllerOff, &drivers::storage::NvmeShutdownPrepare);
+    PowerShutdownRegister("ahci-standby", ShutdownPhase::ControllerOff, &drivers::storage::AhciShutdownPrepare);
+
+    // S3 / S0ix entry flushes through the same Filesystem + BlockFlush
+    // hooks before any participant prepare takes storage offline.
+    PowerSuspendSetStorageFlush(&PowerFlushStorage);
+}
+
+} // namespace duetos::power

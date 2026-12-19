@@ -44,6 +44,7 @@
 #include "diag/kdbg.h"
 #include "drivers/pci/pci.h"
 #include "drivers/storage/block.h"
+#include "drivers/storage/nvme_shutdown.h"
 #include "fs/gpt.h"
 #include "log/klog.h"
 #include "mm/dma.h"
@@ -443,6 +444,86 @@ bool WaitReady(Controller& ctrl, u32 expected)
         }
         CpuPause();
     }
+}
+
+// NVMe normal shutdown (drivers/storage/nvme_shutdown.h): CC.SHN = 01b,
+// then poll CSTS.SHST until "complete", bounded by an HPET deadline of
+// `budget_ms` (pause-count fallback without HPET). The caller has closed
+// I/O admission and drained in-flight commands. Polls MMIO only: no lock,
+// no sleep. Returns true once the controller reports shutdown complete,
+// or when there is nothing to shut down (CC.EN clear: a disabled
+// controller holds no dirty cache). `*out_csts` receives the last CSTS.
+// Afterwards the controller accepts no I/O until CC.EN is cycled
+// (ResumeController clears EN, waits RDY=0, and writes a fresh CC).
+bool NvmeNormalShutdown(Controller& ctrl, u64 budget_ms, u32* out_csts)
+{
+    *out_csts = kMmioGone;
+    if (ctrl.mmio == nullptr)
+    {
+        return false;
+    }
+    const u32 cc = Reg32(ctrl, kRegCc);
+    u32 csts = Reg32(ctrl, kRegCsts);
+    *out_csts = csts;
+    if (cc == kMmioGone || NvmeCstsGone(csts))
+    {
+        return false;
+    }
+    if ((cc & kCcEnable) == 0u)
+    {
+        return true;
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    Reg32(ctrl, kRegCc) = NvmeCcWithNormalShutdown(cc);
+
+    const bool have_hpet = HpetOnline();
+    const u64 deadline = have_hpet ? HpetDeadlineMs(budget_ms) : 0;
+    u64 pause_iters = 0;
+    for (;;)
+    {
+        csts = Reg32(ctrl, kRegCsts);
+        *out_csts = csts;
+        if (NvmeCstsShutdownDone(csts))
+        {
+            return true;
+        }
+        if (NvmeCstsGone(csts))
+        {
+            return false;
+        }
+        const bool expired = have_hpet ? HpetDeadlinePassed(deadline) : (++pause_iters >= kFallbackPauseBudget);
+        if (expired)
+        {
+            csts = Reg32(ctrl, kRegCsts);
+            *out_csts = csts;
+            return NvmeCstsShutdownDone(csts);
+        }
+        CpuPause();
+    }
+}
+
+// One raw-serial sentinel per controller, built in a stack buffer and
+// written with ONE call (the shutdown smoke greps `shst=2`; SHST is
+// printed as a single decimal digit, never hex).
+void NvmeShutdownSentinel(const char* what, u32 ctrl_idx, u32 csts)
+{
+    char line[64];
+    constexpr u32 kTextCap = sizeof(line) - 1u; // one byte kept for '\n'
+    u32 len = 0;
+    auto put = [&](const char* s)
+    {
+        for (u32 i = 0; s[i] != '\0' && len + 1u < kTextCap; ++i)
+            line[len++] = s[i];
+    };
+    put("[nvme] ");
+    put(what);
+    put(" ctrl=");
+    line[len++] = static_cast<char>('0' + (ctrl_idx % 10u));
+    put(" shst=");
+    line[len++] = (csts == kMmioGone) ? '?' : static_cast<char>('0' + NvmeCstsShutdownState(csts));
+    line[len++] = '\n';
+    line[len] = '\0';
+    arch::SerialWrite(line);
 }
 
 void ZeroFrame(mm::PhysAddr phys)
@@ -3318,6 +3399,30 @@ void NvmeTeardown()
         return ::duetos::power::SuspendVerdict::Refuse;
     }
 
+    // Admission is closed and nothing is in flight: send every live
+    // controller the normal shutdown notification so it commits its
+    // volatile write cache before power goes away. A controller that does
+    // not complete it refuses the suspend; the ones already notified are
+    // re-initialised through the normal resume path (ResumeController
+    // cycles CC.EN, which clears the shutdown state).
+    for (u32 c = 0u; c < g_ctrl_count && c < kMaxNvmeControllers; ++c)
+    {
+        Controller& ctrl = g_ctrls[c];
+        if (!ctrl.suspended_online)
+        {
+            continue;
+        }
+        u32 csts = kMmioGone;
+        if (!NvmeNormalShutdown(ctrl, NvmeShutdownBudgetMs(0u), &csts))
+        {
+            NvmeShutdownSentinel("suspend-notify", c, csts);
+            KLOG_WARN_2V("drivers/nvme", "suspend refused: normal shutdown did not complete", "ctrl", c, "csts", csts);
+            NvmeSuspendResume();
+            return ::duetos::power::SuspendVerdict::Refuse;
+        }
+        NvmeShutdownSentinel("suspend-notify", c, csts);
+    }
+
     for (u32 c = 0u; c < g_ctrl_count && c < kMaxNvmeControllers; ++c)
     {
         Controller& ctrl = g_ctrls[c];
@@ -3370,6 +3475,67 @@ void NvmeSuspendResume()
     if (any_resumed)
     {
         KLOG_INFO("drivers/nvme", "S3 resume complete (existing MMIO + DMA rings restored)");
+    }
+}
+
+void NvmeShutdownPrepare(::duetos::power::ShutdownKind /*kind*/)
+{
+    // NVMe gets the normal shutdown notification on reboot AND power-off
+    // (Linux nvme_dev_disable parity): it is what makes the controller
+    // persist its volatile write cache and close the unsafe-shutdown count.
+    if (!g_nvme_init_done || g_ctrl_count == 0u)
+    {
+        return;
+    }
+
+    // 1. Close admission exactly as NvmeSuspendPrepare does: `online`
+    //    false makes every new Read / Write / Flush / admin entry refuse,
+    //    and `suspended` keeps the health / hotplug polls away for good.
+    for (u32 c = 0u; c < g_ctrl_count && c < kMaxNvmeControllers; ++c)
+    {
+        Controller& ctrl = g_ctrls[c];
+        ctrl.suspended_online = __atomic_load_n(&ctrl.online, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&ctrl.suspended, true, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&ctrl.online, false, __ATOMIC_SEQ_CST);
+    }
+
+    // 2. Drain commands already admitted (bounded). Yield rather than spin:
+    //    the in-flight task may need this CPU to reap its completion.
+    const bool have_hpet = HpetOnline();
+    const u64 drain_deadline = have_hpet ? HpetDeadlineMs(2000) : 0;
+    u64 drain_iters = 0;
+    while (__atomic_load_n(&g_nvme_in_flight, __ATOMIC_SEQ_CST) != 0u ||
+           __atomic_load_n(&g_nvme_lifecycle_busy, __ATOMIC_SEQ_CST) != 0u)
+    {
+        if (have_hpet ? HpetDeadlinePassed(drain_deadline) : (++drain_iters >= 200'000ULL))
+        {
+            KLOG_WARN_V("drivers/nvme", "shutdown: in-flight commands did not drain; notifying anyway",
+                        __atomic_load_n(&g_nvme_in_flight, __ATOMIC_ACQUIRE));
+            break;
+        }
+        sched::SchedYield();
+    }
+
+    // 3. CC.SHN = 01b, poll CSTS.SHST == 10b, per controller that was live.
+    // RTD3E is not cached at Identify time, so the budget is the 5 s floor.
+    for (u32 c = 0u; c < g_ctrl_count && c < kMaxNvmeControllers; ++c)
+    {
+        Controller& ctrl = g_ctrls[c];
+        if (!ctrl.suspended_online)
+        {
+            continue;
+        }
+        u32 csts = kMmioGone;
+        const bool done = NvmeNormalShutdown(ctrl, NvmeShutdownBudgetMs(0u), &csts);
+        NvmeShutdownSentinel("shutdown-notify", c, csts);
+        if (done)
+        {
+            KLOG_INFO_V("drivers/nvme", "shutdown complete (CSTS.SHST=2); ctrl", c);
+        }
+        else
+        {
+            KLOG_WARN_2V("drivers/nvme", "shutdown notification did not complete", "ctrl", c, "csts", csts);
+        }
     }
 }
 

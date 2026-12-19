@@ -20,6 +20,7 @@
 #include "env/autonomic.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
+#include "power/reboot.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
 
@@ -267,15 +268,16 @@ void EmitBanner(const SystemEnvironment& e)
         if (sp.power_button)
         {
             // The power/sleep button is a request to shut down.
-            // AcpiShutdown evaluates `\_S5` AML — legal here
-            // (task/process context). On QEMU this exits the
-            // guest; if it returns (no `\_S5`, missing PM1) we
-            // keep monitoring rather than spin.
+            // KernelHalt flushes storage (power/shutdown.h) and
+            // then evaluates `\_S5` AML -- legal here (task/process
+            // context, interrupts on). On QEMU this exits the guest;
+            // without a usable S5 it parks the CPU, because storage
+            // is already offline by then.
             // Raw structural sentinel (terminal, rare): the
             // boot-log analyzer + the power-button smoke gate on
             // this; a redundant KLOG line would just double it.
             arch::SerialWrite("[env/sci] power button -> ACPI shutdown\n");
-            (void)acpi::AcpiShutdown();
+            core::KernelHalt();
         }
 
         // Any GPE that fired could be the EC's GPE (the firmware

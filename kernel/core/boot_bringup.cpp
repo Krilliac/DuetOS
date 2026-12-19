@@ -384,6 +384,7 @@
 #include "log/klog.h"
 #include "log/klog_persist.h"
 #include "power/reboot.h"
+#include "power/shutdown.h"
 #include "power/suspend.h"
 #include "security/login.h"
 #include "core/boot_cmdline.h"
@@ -2928,6 +2929,12 @@ void BootBringupDevices(bool force_net_smoke)
                                         duetos::drivers::storage::AhciSuspendResume);
     duetos::power::PowerSuspendRegister("net", duetos::drivers::net::NetSuspendPrepare,
                                         duetos::drivers::net::NetSuspendResume);
+
+    // Orderly reboot / power-off (power/shutdown.h): KernelReboot and
+    // KernelHalt run these hooks before touching the chipset (session +
+    // klog persist, block-layer flush, NVMe CC.SHN, AHCI standby). Also
+    // installs the same flush ahead of S3 / S0ix driver prepare.
+    duetos::power::PowerShutdownInit();
 
     // Security event ring + IR runbook: stand up the structured
     // event surface BEFORE any wall TU starts publishing. Storage

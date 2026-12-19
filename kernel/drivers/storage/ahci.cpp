@@ -112,6 +112,10 @@ constexpr u8 kAtaCmdReadDmaExt = 0x25;
 constexpr u8 kAtaCmdWriteDmaExt = 0x35;
 constexpr u8 kAtaCmdFlushCacheExt = 0xEA;
 constexpr u8 kAtaCmdDataSetManagement = 0x06;
+// ACS STANDBY IMMEDIATE: the drive commits its write cache, parks the
+// heads and spins down. Not a media write, so it is allowed under
+// no-disk-write.
+constexpr u8 kAtaCmdStandbyImmediate = 0xE0;
 constexpr u8 kAtaDsmFeatureTrim = 0x01;
 constexpr u16 kAtaDsmRangeBytes = 8;
 
@@ -1371,6 +1375,17 @@ void BuildNonDataCmd(Port& p, u8 ata_cmd)
     tbl->cfis.device = 1u << 6;
 }
 
+// FLUSH CACHE EXT on slot 0. Caller holds p.lock and owns slot 0 (the
+// port is online or admission is closed with nothing in flight). Uses the
+// IRQ-aware wait while controller MSI / PxIE are armed, so a TFES the ISR
+// already RW1C-cleared (latched in irq_status_latched) is still seen;
+// IssueSlot0 falls back to polling without MSI.
+bool PortFlushCacheLocked(Port& p)
+{
+    BuildNonDataCmd(p, kAtaCmdFlushCacheExt);
+    return IssueSlot0(p, /*allow_irq=*/true);
+}
+
 i32 AhciBlockFlush(void* cookie)
 {
     KDBG(Storage, "drivers/ahci", "AhciBlockFlush");
@@ -1383,8 +1398,7 @@ i32 AhciBlockFlush(void* cookie)
     PortLockScope guard(p->lock);
     if (!__atomic_load_n(&p->online, __ATOMIC_SEQ_CST))
         return -1;
-    BuildNonDataCmd(*p, kAtaCmdFlushCacheExt);
-    if (!IssueSlot0(*p, /*allow_irq=*/true))
+    if (!PortFlushCacheLocked(*p))
     {
         if (AhciPortVanished(p->regs))
             AhciMarkGone(*p, "flush");
@@ -2144,6 +2158,54 @@ void AhciTeardown()
     KLOG_INFO("drivers/ahci", "teardown — all SATA ports offline");
 }
 
+namespace
+{
+
+struct SentinelField
+{
+    const char* key;
+    u32 value;
+};
+
+// Structural power-path sentinel, `<head> k1=v1 k2=v2 ...`, written with
+// ONE serial call so peer CPUs' klog cannot split it (the shutdown and S3
+// smokes grep it).
+void AhciPowerSentinel(const char* head, const SentinelField* fields, u32 count)
+{
+    char line[80];
+    u32 len = 0;
+    auto put = [&](const char* s)
+    {
+        for (u32 k = 0; s[k] != '\0' && len + 2u < sizeof(line); ++k)
+            line[len++] = s[k];
+    };
+    auto put_dec = [&](u32 v)
+    {
+        char digits[10];
+        u32 n = 0;
+        do
+        {
+            digits[n++] = static_cast<char>('0' + (v % 10u));
+            v /= 10u;
+        } while (v != 0u && n < sizeof(digits));
+        while (n > 0u && len + 2u < sizeof(line))
+            line[len++] = digits[--n];
+    };
+    put(head);
+    for (u32 i = 0; i < count; ++i)
+    {
+        put(" ");
+        put(fields[i].key);
+        put("=");
+        put_dec(fields[i].value);
+    }
+    line[len++] = '\n';
+    line[len] = '\0';
+    arch::SerialWrite(line);
+}
+
+} // namespace
+
 ::duetos::power::SuspendVerdict AhciSuspendPrepare()
 {
     if (!g_init_done || g_port_count == 0u)
@@ -2165,6 +2227,47 @@ void AhciTeardown()
             g_ports[i].suspended_online = false;
         }
         return ::duetos::power::SuspendVerdict::Refuse;
+    }
+
+    // S3 removes drive power: commit each drive's volatile write cache
+    // first. Admission is closed and nothing is in flight, so slot 0 is
+    // ours; MSI / PxIE are still armed, hence the IRQ-aware wait. A failed
+    // flush refuses the suspend and reopens every port recovery did not
+    // detach.
+    if (AhciWriteMutationAllowed(AhciNoDiskWriteEnabled()))
+    {
+        bool flush_failed = false;
+        u32 flush_ports = 0u;
+        u32 flushed = 0u;
+        for (u32 i = 0u; i < g_port_count && !flush_failed; ++i)
+        {
+            Port& p = g_ports[i];
+            if (!p.suspended_online || p.regs == nullptr || p.scratch_virt == nullptr || p.hba_owns_slot0)
+                continue;
+            ++flush_ports;
+            PortLockScope guard(p.lock);
+            if (PortFlushCacheLocked(p))
+            {
+                ++flushed;
+            }
+            else
+            {
+                KLOG_WARN_V("drivers/ahci", "suspend refused: FLUSH CACHE EXT failed; port", p.port_idx);
+                flush_failed = true;
+            }
+        }
+        const SentinelField flush_fields[] = {{"ports", flush_ports}, {"flushed", flushed}};
+        AhciPowerSentinel("[ahci] suspend-flush", flush_fields, 2u);
+        if (flush_failed)
+        {
+            for (u32 i = 0u; i < g_port_count; ++i)
+            {
+                if (g_ports[i].suspended_online && !g_ports[i].detached && !g_ports[i].hba_owns_slot0)
+                    __atomic_store_n(&g_ports[i].online, true, __ATOMIC_RELEASE);
+                g_ports[i].suspended_online = false;
+            }
+            return ::duetos::power::SuspendVerdict::Refuse;
+        }
     }
 
     for (u32 c = 0u; c < kMaxControllers; ++c)
@@ -2277,6 +2380,85 @@ void AhciSuspendResume()
         }
     }
     KLOG_INFO("drivers/ahci", "S3 resume complete (existing MMIO + DMA buffers restored)");
+}
+
+namespace
+{
+
+// Shutdown never sleeps on a port mutex: the caller may hold other locks
+// (the compositor mutex on the menu path), and a holder of p.lock is an
+// in-flight command that finishes within IssueSlot0's bounded budget.
+// Spin a try-lock against a 2 s deadline instead.
+bool AhciShutdownTryLock(sched::Mutex& m)
+{
+    const bool have_hpet = AhciHpetOnline();
+    const u64 deadline = have_hpet ? AhciHpetDeadlineMs(2000) : 0;
+    u64 iters = 0;
+    while (!sched::MutexTryLock(&m))
+    {
+        if (have_hpet ? AhciHpetDeadlinePassed(deadline) : (++iters >= 20'000'000ULL))
+            return false;
+        CpuPause();
+    }
+    return true;
+}
+
+} // namespace
+
+void AhciShutdownPrepare(::duetos::power::ShutdownKind kind)
+{
+    if (!g_init_done || g_ahci_suspended)
+        return;
+    const bool allow_flush = AhciWriteMutationAllowed(AhciNoDiskWriteEnabled());
+    const bool power_off = (kind == ::duetos::power::ShutdownKind::PowerOff);
+    u32 ports = 0;
+    u32 flushed = 0;
+    u32 parked = 0;
+    for (u32 i = 0; i < g_port_count; ++i)
+    {
+        Port& p = g_ports[i];
+        if (!__atomic_load_n(&p.online, __ATOMIC_ACQUIRE))
+            continue;
+        if (!AhciShutdownTryLock(p.lock))
+        {
+            KLOG_WARN_V("drivers/ahci", "shutdown: port busy past budget; cache not flushed, port", p.port_idx);
+            continue;
+        }
+        // Close admission first: a writer queued on p.lock sees offline.
+        const bool was_online = __atomic_exchange_n(&p.online, false, __ATOMIC_SEQ_CST);
+        if (was_online && p.regs != nullptr && p.scratch_virt != nullptr && !p.hba_owns_slot0)
+        {
+            ++ports;
+            if (allow_flush)
+            {
+                if (PortFlushCacheLocked(p))
+                    ++flushed;
+                else
+                    KLOG_WARN_V("drivers/ahci", "shutdown: FLUSH CACHE EXT failed; port", p.port_idx);
+            }
+            // Reboot keeps media powered: spinning a disk down only to spin
+            // it up again is wasted wear (Linux sd_shutdown parity).
+            // Slot0FailedLocked may have taken the port away above.
+            if (power_off && !p.hba_owns_slot0 && !AhciPortVanished(p.regs))
+            {
+                BuildNonDataCmd(p, kAtaCmdStandbyImmediate);
+                if (IssueSlot0(p, /*allow_irq=*/true))
+                    ++parked;
+                else
+                    KLOG_WARN_V("drivers/ahci", "shutdown: STANDBY IMMEDIATE failed; port", p.port_idx);
+            }
+            if (!p.hba_owns_slot0 && Reg(p.regs, kPortRegSsts) != kMmioGone)
+            {
+                Reg(p.regs, kPortRegIe) = 0u;
+                PortStop(p.regs);
+            }
+        }
+        sched::MutexUnlock(&p.lock);
+    }
+
+    // Structural sentinel, one write (the shutdown smoke greps it).
+    const SentinelField fields[] = {{"ports", ports}, {"flushed", flushed}, {"standby", parked}};
+    AhciPowerSentinel("[ahci] shutdown quiesce", fields, 3u);
 }
 
 void AhciSelfTest()

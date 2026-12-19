@@ -7907,3 +7907,27 @@ if(NOT MSVC)
     )
     set_tests_properties(virtio_console_probe_unwind PROPERTIES TIMEOUT 60)
 endif()
+
+# L03 power: orderly shutdown preparation (power/shutdown.cpp): phase order,
+# latch with a waiting concurrent caller, panic / IRQs-off skip, repeatable
+# storage flush; NVMe CC.SHN / CSTS.SHST helpers (drivers/storage/nvme_shutdown.h).
+add_host_test(power_shutdown)
+target_compile_definitions(test_power_shutdown PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_power_shutdown PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/power/shutdown.cpp")
+target_link_libraries(test_power_shutdown PRIVATE Threads::Threads)
+# L03 power: S3-only vetoes for unmanaged controllers (ClassifyUnmanagedSuspendDevice,
+# VetoScope), the named refuser, and the storage flush ahead of S3 / S0ix prepare.
+add_host_test(power_suspend_gating)
+target_compile_definitions(test_power_suspend_gating PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_power_suspend_gating
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/power/suspend.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/power/s0ix_state.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/power/shutdown.cpp"
+)
+add_test(
+    NAME power_shutdown_wiring_contract
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-power-shutdown-wiring-contract.py"
+)

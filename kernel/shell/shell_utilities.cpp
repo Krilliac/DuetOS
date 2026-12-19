@@ -11,7 +11,7 @@
  *   mode                display-mode query
  *   history             reads the hoisted history ring
  *   sleep               scheduler tick block
- *   shutdown            ACPI S5 + halt fallback
+ *   shutdown            storage flush + ACPI S5 + halt fallback (KernelHalt)
  *   color               ConsoleSetColours
  *   rand                kernel entropy pool
  *   uuid                UuidV4 / UuidFormat
@@ -31,7 +31,6 @@
 
 #include "shell/shell_internal.h"
 
-#include "acpi/acpi.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/cpu_info.h"
 #include "arch/x86_64/rtc.h"
@@ -47,6 +46,7 @@
 #include "log/klog.h"
 #include "log/klog_persist.h"
 #include "mm/frame_allocator.h"
+#include "power/reboot.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
 #include "util/compiler.h"
@@ -261,21 +261,12 @@ void CmdSleep(u32 argc, char** argv)
 
 [[noreturn]] void CmdShutdownNow()
 {
-    ConsoleWriteln("SHUTDOWN: evaluating AML \\_S5 + writing PM1a...");
+    ConsoleWriteln("SHUTDOWN: flushing storage, then evaluating AML \\_S5 + writing PM1a...");
     duetos::arch::SerialWrite("[shell] user invoked shutdown\n");
-    // Flush any last bytes by driving a dummy serial write
-    // before the PM1 write that may cut power mid-instruction.
-    if (duetos::acpi::AcpiShutdown())
-    {
-        // AcpiShutdown returns true only on never-reached paths;
-        // v0 implementation always returns after the write. Fall
-        // through.
-    }
-    // Firmware didn't honour S5 (most common on QEMU TCG unless
-    // -machine pc / q35 + the _PTS method runs, which we skip).
-    // Fall back to reboot, then halt if that also fails.
-    ConsoleWriteln("SHUTDOWN: S5 not honoured; falling back to halt.");
-    duetos::arch::Halt();
+    // KernelHalt flushes storage (power/shutdown.h) before the S5
+    // write, then falls back to the QEMU PM ports and finally parks
+    // the CPU if the firmware does not honour S5.
+    duetos::core::KernelHalt();
 }
 
 void CmdColor(u32 argc, char** argv)
