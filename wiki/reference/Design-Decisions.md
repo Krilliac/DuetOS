@@ -16984,3 +16984,10 @@ Nagle is on for every stream socket (RFC 9293 SHLD-7, POSIX/Winsock parity); in-
 Rejected:
 - Nagle-off default: loses small-write coalescing for guest apps, and `TCP_NODELAY` would stay a no-op.
 - Implementing only MUST-38: leaves `TCP_NODELAY` meaningless.
+
+### Cross-origin redirects keep the cookie provider only on opt-in (2026-12-19, L12)
+`HttpRequest` drops the caller's static `cookie_header` and `authorization` on every cross-origin hop. The per-hop `cookie_provider` and `on_set_cookie` now survive it only when the spec sets `cross_origin_cookies` and a provider is installed, because only a provider re-keys host/path per hop. The browser opts in and tracks the chain's SameSite context itself (`BuildHopCookies`, sticky, schemeful); http.cpp has no site logic.
+
+Rejected:
+- Always keeping the provider across origins: other providers (wget, pool internals) would then send and store cookies with no SameSite chain tracking.
+- Keeping `on_set_cookie` without a provider: it would file the new origin's Set-Cookie under the old origin.

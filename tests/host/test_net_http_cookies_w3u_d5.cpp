@@ -408,6 +408,99 @@ void TestPerHopCookies()
     CookieJarClear();
 }
 
+// L12 (net-core:http-cross-origin-redirect-cookies): with spec.cross_origin_cookies a provider survives a
+// cross-origin hop (re-keyed to the new origin), Set-Cookie lands under the origin that sent it, and the caller's
+// static Cookie / Authorization never cross. Without the flag (default) the provider and hook are dropped.
+struct XoLog
+{
+    std::string hosts;       // host the provider was called for, per hop
+    std::string set_targets; // host current when on_set_cookie fired, per Set-Cookie
+    const char* cur_host = nullptr;
+};
+
+u32 XoProvide(bool, const char* host, const char*, char* buf, u32 cap, void* ctx)
+{
+    XoLog* l = static_cast<XoLog*>(ctx);
+    l->cur_host = host;
+    l->hosts += host;
+    l->hosts += ' ';
+    const char* v = (std::strcmp(host, "other.test") == 0) ? "b=1" : "a=1";
+    const u32 n = static_cast<u32>(std::strlen(v));
+    if (n + 1 > cap)
+        return 0;
+    std::memcpy(buf, v, n + 1);
+    return n;
+}
+
+void XoSet(const char*, void* ctx)
+{
+    XoLog* l = static_cast<XoLog*>(ctx);
+    l->set_targets += l->cur_host;
+    l->set_targets += ' ';
+}
+
+void TestCrossOriginProviderOptIn()
+{
+    for (const bool opt_in : {true, false})
+    {
+        auto res = std::make_unique<HttpResult>();
+        Conn first;
+        first.resp = "HTTP/1.1 302 Found\r\nLocation: http://other.test/\r\nSet-Cookie: a=1\r\n"
+                     "Content-Length: 0\r\n\r\n";
+        Dialer d;
+        d.conns[0].resp = "HTTP/1.1 200 OK\r\nSet-Cookie: b=1\r\nContent-Length: 0\r\n\r\n";
+        HttpTransport tr = TransportOf(&first);
+        XoLog log;
+        HttpRequestSpec spec{};
+        Put(spec.url, "http://login.test/");
+        spec.on_connect = Dial;
+        spec.connect_ctx = &d;
+        spec.cookie_provider = XoProvide;
+        spec.on_set_cookie = XoSet;
+        spec.cookie_ctx = &log;
+        spec.authorization = "Bearer secret";
+        spec.cross_origin_cookies = opt_in;
+        EXPECT_TRUE(HttpRequest(spec, &tr, res.get()));
+        EXPECT_TRUE(res->status_code == 200 && res->redirect_count == 1);
+        // Hop 0 always carries login.test's cookie and the caller's Authorization.
+        EXPECT_TRUE(Contains(first.sent, "a=1"));
+        EXPECT_TRUE(Contains(first.sent, "Authorization: Bearer secret"));
+        // Authorization (origin-bound) never crosses, opt-in or not.
+        EXPECT_FALSE(Contains(d.conns[0].sent, "Authorization"));
+        if (opt_in)
+        {
+            EXPECT_TRUE(log.hosts == "login.test other.test ");
+            EXPECT_TRUE(Contains(d.conns[0].sent, "Cookie: b=1")); // hop 1: the new origin's own cookie
+            EXPECT_FALSE(Contains(d.conns[0].sent, "a=1"));        // not the previous origin's
+            EXPECT_TRUE(log.set_targets == "login.test other.test "); // each Set-Cookie filed under its origin
+        }
+        else
+        {
+            EXPECT_TRUE(log.hosts == "login.test ");
+            EXPECT_FALSE(Contains(d.conns[0].sent, "Cookie:"));
+            EXPECT_TRUE(log.set_targets == "login.test "); // the cross-origin Set-Cookie is dropped
+        }
+    }
+
+    // on_set_cookie without a provider is dropped even when opted in: nothing re-keys it to the new origin.
+    auto res = std::make_unique<HttpResult>();
+    Conn first;
+    first.resp = "HTTP/1.1 302 Found\r\nLocation: http://other.test/\r\nContent-Length: 0\r\n\r\n";
+    Dialer d;
+    d.conns[0].resp = "HTTP/1.1 200 OK\r\nSet-Cookie: b=1\r\nContent-Length: 0\r\n\r\n";
+    HttpTransport tr = TransportOf(&first);
+    XoLog log;
+    HttpRequestSpec spec{};
+    Put(spec.url, "http://login.test/");
+    spec.on_connect = Dial;
+    spec.connect_ctx = &d;
+    spec.on_set_cookie = XoSet;
+    spec.cookie_ctx = &log;
+    spec.cross_origin_cookies = true;
+    EXPECT_TRUE(HttpRequest(spec, &tr, res.get()));
+    EXPECT_TRUE(log.set_targets.empty());
+}
+
 bool JarSends(const char* host, const char* path, const char* needle)
 {
     char out[1024] = {};
@@ -785,6 +878,10 @@ struct CookieCtx
     bool same_site;
     bool top_level_nav;
     u64 session_generation;
+    // Redirect-chain state added to browser.cpp's CookieCtx (BuildHopCookies).
+    bool have_hop = false;
+    bool hop_https = false;
+    char hop_host[256] = {};
 };
 #include "w3u_d5_browser_on_set_cookie.inc"
 #include "w3u_d5_browser_build_hop_cookies.inc"
@@ -1015,6 +1112,7 @@ int main()
     TestHostHeaderPort();
     TestInterimResponses();
     TestPerHopCookies();
+    TestCrossOriginProviderOptIn();
     TestCookiePathAndMaxAge();
     TestJarSaveIsStaged();
     TestJarSaveAfterRecovery();

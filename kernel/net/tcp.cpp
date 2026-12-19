@@ -1180,6 +1180,8 @@ TcbId ConnectV6(u32 iface_index, const Ipv6Address& dst_ip6, u16 dst_port, u16 l
         have_mac = true;
     }
 #if (!defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)) || defined(DUETOS_ENABLE_IPV6_WIRE_HOOK)
+    // GAP: this fallback is lookup-only (NDP cache, then router MAC) - callers that may face an uncached on-link
+    // neighbour resolve first via ResolveIpv6UnicastNextHop (socket.cpp) - revisit if tcp.cpp gains a non-socket caller.
     if (!have_mac)
     {
         ipv6::NdpEntry ndp_entry{};

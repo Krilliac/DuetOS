@@ -127,5 +127,26 @@ class TcpOptionPlumbingContract(unittest.TestCase):
         self.assertNotIn("GAP: no sender-side silly-window avoidance", seg)
 
 
+class Ipv6NdpResolveContract(unittest.TestCase):
+    def test_next_hop_solicits_on_cache_miss(self) -> None:
+        sock = read("kernel/net/socket.cpp")
+        hop = body(sock, "ResolveIpv6UnicastNextHop")
+        self.assertIn("DecideIpv6NextHop(", hop)
+        self.assertIn("Ipv6ResolveNeighbor(", hop)
+        self.assertNotIn("GAP: a cache miss does not send a Neighbor Solicitation", sock)
+
+    def test_wrapper_runs_the_resolver_with_global_cache(self) -> None:
+        wrapper = body(read("kernel/net/ipv6.cpp"), "Ipv6ResolveNeighbor")
+        self.assertIn("NdpResolveWithSolicit(", wrapper)
+
+    def test_v6_connect_resolves_before_tcp(self) -> None:
+        connect = body(read("kernel/net/socket.cpp"), "SocketConnectV6")
+        resolve = connect.find("ResolveIpv6UnicastNextHop(")
+        tcp_call = connect.find("tcp::ConnectV6(")
+        self.assertNotEqual(resolve, -1)
+        self.assertNotEqual(tcp_call, -1)
+        self.assertLess(resolve, tcp_call)
+
+
 if __name__ == "__main__":
     unittest.main()

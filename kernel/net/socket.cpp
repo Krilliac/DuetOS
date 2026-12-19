@@ -12,6 +12,7 @@
 
 #include "net/socket.h"
 #include "net/ipv6.h"
+#include "net/ndp_resolve.h"
 #include "net/tcp.h"
 
 #include "core/panic.h"
@@ -319,13 +320,12 @@ u32 SelectIpv6Interface(u32 preferred)
     return kInvalidNetInterfaceIndex;
 }
 
-// Next-hop MAC for an IPv6 unicast destination on `iface_index`: the NDP
-// cache entry for `dst`, else (off-link candidates only -- never for a
-// link-local destination, which is always on-link) the default router's MAC
-// learned from its Router Advertisement. Same order as tcp::ConnectV6.
-// GAP: a cache miss does not send a Neighbor Solicitation, so the first send
-// to an on-link neighbour nobody has talked to fails -EHOSTUNREACH — revisit
-// with an NDP resolve queue in ipv6.cpp.
+// Next-hop MAC for an IPv6 unicast destination on `iface_index`: the NDP cache entry for `dst`; else
+// DecideIpv6NextHop (ndp_resolve.h): the default router's RA-learned MAC, an RFC 4861 solicitation of the router (its
+// MAC unknown), an RFC 4861 solicitation of a link-local `dst`, or failure for a global `dst` with no router (RFC 4943:
+// never assume on-link). Sleeps on the solicit paths: task context only, no spinlock held.
+// GAP: no pending-frame queue (RFC 4861 7.2.2) - first contact blocks the sender up to 3 x RetransTimer even for
+// MSG_DONTWAIT, and RA on-link prefixes (PIO L-bit) are not consulted - revisit with a queue flushed from NA ingest.
 bool ResolveIpv6UnicastNextHop(u32 iface_index, const Ipv6Address& dst, MacAddress* out_mac)
 {
 #if (!defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)) || defined(DUETOS_ENABLE_IPV6_WIRE_HOOK)
@@ -343,14 +343,27 @@ bool ResolveIpv6UnicastNextHop(u32 iface_index, const Ipv6Address& dst, MacAddre
         return true;
     }
     const bool link_local = dst.octets[0] == 0xFEu && (dst.octets[1] & 0xC0u) == 0x80u;
-    if (link_local)
-        return false;
     ipv6::SlaacInterfaceState slaac{};
-    if (ipv6::GlobalSlaacGetInterfaceState(iface_index, &slaac) && slaac.has_default_router &&
-        slaac.has_default_router_mac && valid_unicast(slaac.default_router_mac))
+    const bool have_slaac = ipv6::GlobalSlaacGetInterfaceState(iface_index, &slaac);
+    const bool has_router = have_slaac && slaac.has_default_router;
+    const bool has_router_mac = has_router && slaac.has_default_router_mac && valid_unicast(slaac.default_router_mac);
+    switch (ipv6::DecideIpv6NextHop(link_local, has_router, has_router_mac))
     {
+    case ipv6::NextHopPlan::UseRouterMac:
         *out_mac = slaac.default_router_mac;
         return true;
+    case ipv6::NextHopPlan::Fail:
+        return false;
+#if !defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)
+    case ipv6::NextHopPlan::SolicitRouter:
+        return Ipv6ResolveNeighbor(iface_index, slaac.default_router_ip, out_mac);
+    case ipv6::NextHopPlan::SolicitDst:
+        return Ipv6ResolveNeighbor(iface_index, dst, out_mac);
+#else
+    case ipv6::NextHopPlan::SolicitRouter:
+    case ipv6::NextHopPlan::SolicitDst:
+        return false; // hosted hook builds have no scheduler to sleep on
+#endif
     }
     return false;
 #else
@@ -3263,7 +3276,10 @@ bool SocketConnectV6(u32 idx, const Ipv6Address& peer_ip6, u16 peer_port)
     const u32 iface_index = SelectIpv6Interface(bound_iface);
     if (iface_index == kInvalidNetInterfaceIndex)
         return false;
-    const tcp::TcbId tcb = tcp::ConnectV6(iface_index, peer_ip6, peer_port, bound_port);
+    // Resolve the next hop first (NDP solicit on a cache miss); g_sock_lock is not held here.
+    MacAddress peer_mac{};
+    const bool have_peer_mac = ResolveIpv6UnicastNextHop(iface_index, peer_ip6, &peer_mac);
+    const tcp::TcbId tcb = tcp::ConnectV6(iface_index, peer_ip6, peer_port, bound_port, have_peer_mac ? &peer_mac : nullptr);
     if (tcb == tcp::kInvalidTcbId)
         return false;
     // Wait up to 10 s for the handshake to complete (same bound as IPv4).

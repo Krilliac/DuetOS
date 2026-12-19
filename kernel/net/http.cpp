@@ -1486,15 +1486,21 @@ bool HttpRequest(const HttpRequestSpec& spec, HttpTransport* transport, HttpResu
             (prev_https == https) && (prev_port == port) && StrEqualCaseInsensitive(prev_host, host);
         if (!same_origin)
         {
-            // Never forward the previous origin's Cookie header or attribute
-            // the new origin's Set-Cookie headers back to the original origin.
-            // GAP: the cross-origin target's OWN cookies are not sent and its
-            // Set-Cookie is not stored either - revisit when the provider
-            // carries a SameSite-aware redirect-chain context.
+            // A caller-supplied Cookie / Authorization value was built for the
+            // previous origin: it never rides a cross-origin hop.
             hop_spec.cookie_header = nullptr;
             hop_spec.authorization = nullptr;
-            hop_spec.on_set_cookie = nullptr;
-            hop_spec.cookie_provider = nullptr;
+            // The per-hop provider re-keys itself (and on_set_cookie's target)
+            // to the new origin at the top of the next iteration, so it may
+            // follow the redirect - but only when the caller opted in, i.e. its
+            // provider derives the chain's SameSite context. on_set_cookie
+            // without a provider has nothing to re-key it and would file the new
+            // origin's Set-Cookie under the old one, so it is dropped with it.
+            if (!hop_spec.cross_origin_cookies || hop_spec.cookie_provider == nullptr)
+            {
+                hop_spec.on_set_cookie = nullptr;
+                hop_spec.cookie_provider = nullptr;
+            }
         }
         // A validator names one resource: the caller's If-None-Match is for
         // the URL it asked for, never for the redirect target, so a 304 from

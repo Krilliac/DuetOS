@@ -7493,3 +7493,18 @@ set_property(
 )
 endif()
 add_host_test(tcp_send_policy)
+
+# L12: NDP address resolution (NS on a cache miss, bounded retries) on the real NdpCache.
+add_host_test(ipv6_ndp_resolve)
+target_compile_definitions(test_ipv6_ndp_resolve PRIVATE DUETOS_HOST_TEST=1)
+target_include_directories(
+    test_ipv6_ndp_resolve
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+)
+target_sources(
+    test_ipv6_ndp_resolve
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6_wire.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
+)

@@ -81,6 +81,7 @@ i32 SocketAlloc(u16, u16)
     return -1;
 }
 void SocketRelease(u32) {}
+void SocketSetTcpNodelay(u32, bool) {}
 bool SocketConnect(u32, Ipv4Address, u16)
 {
     return false;

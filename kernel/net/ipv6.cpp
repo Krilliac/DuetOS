@@ -22,6 +22,7 @@
 #include "net/firewall.h"
 #include "net/ipv6.h"
 #include "net/ipv6_wire.h"
+#include "net/ndp_resolve.h"
 #include "net/socket.h"
 #include "net/stack.h"
 #include "net/tcp.h"
@@ -29,6 +30,9 @@
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
 #include "sync/lockdep.h"
+#if !defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)
+#include "sched/sched.h"
+#endif
 #include "sync/spinlock.h"
 #if (!defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)) || defined(DUETOS_ENABLE_IPV6_WIRE_HOOK)
 #include "time/tick.h"
@@ -246,6 +250,55 @@ Ipv6Address Ipv6SelectSourceAddress(u32 iface_index, const Ipv6Address& dst_ip)
 #endif
     return our_ll;
 }
+
+#if !defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)
+namespace
+{
+// RFC 4861 sec. 10 RETRANS_TIMER = 1000 ms at the 100 Hz scheduler tick.
+constexpr u64 kNdpRetransTicks = 100;
+
+bool NdpIoLookup(void*, u32 iface_index, const Ipv6Address& ip, u64 now, ipv6::NdpEntry* out)
+{
+    return ipv6::GlobalNdpLookup(iface_index, ip, now, out);
+}
+
+bool NdpIoBegin(void*, u32 iface_index, const Ipv6Address& ip, u64 now)
+{
+    return ipv6::GlobalNdpBeginResolve(iface_index, ip, now);
+}
+
+bool NdpIoTx(void* ctx, const u8* frame, usize len)
+{
+    return DuetosNetIfaceTx(*static_cast<const u32*>(ctx), frame, len);
+}
+
+u64 NdpIoNow(void*)
+{
+    return time::TickCount();
+}
+
+void NdpIoSleep(void*, u64 ticks)
+{
+    sched::SchedSleepTicks(ticks);
+}
+} // namespace
+
+bool Ipv6ResolveNeighbor(u32 iface_index, const Ipv6Address& dst, MacAddress* out_mac)
+{
+    if (out_mac == nullptr || !InterfaceIsBound(iface_index))
+        return false;
+    const MacAddress our_mac = InterfaceMac(iface_index);
+    // RFC 4861 sec. 7.2.2: the NS source is the source of the packet that prompted it.
+    const Ipv6Address src = Ipv6SelectSourceAddress(iface_index, dst);
+    if (Ipv6AddressIsZero(src))
+        return false;
+    u32 ctx_iface = iface_index;
+    const ipv6::NdpSolicitIo io{&NdpIoLookup, &NdpIoBegin, &NdpIoTx, &NdpIoNow, &NdpIoSleep, &ctx_iface};
+    const ipv6::NdpResolveStatus st =
+        ipv6::NdpResolveWithSolicit(iface_index, our_mac, src, dst, kNdpRetransTicks, io, out_mac);
+    return st == ipv6::NdpResolveStatus::Resolved;
+}
+#endif
 
 u32 Ipv6InterfaceGlobalAddresses(u32 iface_index, Ipv6Address* out_addrs, u32 max_addrs)
 {
