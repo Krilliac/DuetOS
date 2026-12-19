@@ -9,70 +9,59 @@
  *   LockFile / UnlockFile (skipped)
  *   GetFileInformationByHandle
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[fs2_smoke] starting\r\n");
+    SmokeOut("[fs2_smoke] starting\r\n");
 
     HANDLE f =
         CreateFileW(L"/etc/version", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    Out("[fs2_smoke] CreateFileW         = ");
+    SmokeOut("[fs2_smoke] CreateFileW         = ");
     if (f == INVALID_HANDLE_VALUE)
     {
-        Out("FAIL\r\n");
-        Out("[fs2_smoke] done\r\n");
-        Out("[ring3-fs2-smoke] FAIL open\r\n");
-        ExitProcess(1);
+        SmokeFail("FAIL\r\n");
+        SmokeOut("[fs2_smoke] done\r\n");
+        SmokeAbort("ring3-fs2-smoke", "open");
     }
-    Out("PASS\r\n");
+    SmokeOut("PASS\r\n");
 
     /* GetFileType. */
     DWORD type = GetFileType(f);
-    Out("[fs2_smoke] GetFileType         = ");
-    Out(type != FILE_TYPE_UNKNOWN ? "PASS\r\n" : "FAIL/STUB\r\n");
+    SmokeOut("[fs2_smoke] GetFileType         = ");
+    SmokeExpect(type != FILE_TYPE_UNKNOWN, "PASS\r\n", "FAIL\r\n");
 
     /* GetFileSize. */
     DWORD hi = 0;
     DWORD lo = GetFileSize(f, &hi);
-    Out("[fs2_smoke] GetFileSize         = ");
-    Out(lo != INVALID_FILE_SIZE ? "PASS\r\n" : "FAIL/STUB\r\n");
+    SmokeOut("[fs2_smoke] GetFileSize         = ");
+    SmokeExpect(lo != INVALID_FILE_SIZE, "PASS\r\n", "FAIL\r\n");
 
     /* GetFileTime. */
     {
         FILETIME c, a, w;
         BOOL ok = GetFileTime(f, &c, &a, &w);
-        Out("[fs2_smoke] GetFileTime         = ");
-        Out(ok ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[fs2_smoke] GetFileTime         = ");
+        SmokeExpect(ok, "PASS\r\n", "FAIL\r\n");
     }
 
     /* GetFileInformationByHandle. */
     {
         BY_HANDLE_FILE_INFORMATION info = {0};
         BOOL ok = GetFileInformationByHandle(f, &info);
-        Out("[fs2_smoke] GetFileInformationByHandle = ");
-        Out(ok ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[fs2_smoke] GetFileInformationByHandle = ");
+        SmokeExpect(ok, "PASS\r\n", "FAIL\r\n");
     }
 
     /* FlushFileBuffers. */
     {
         BOOL ok = FlushFileBuffers(f);
-        Out("[fs2_smoke] FlushFileBuffers    = ");
-        Out("PASS (returned)\r\n");
+        SmokeOut("[fs2_smoke] FlushFileBuffers    = ");
+        SmokeOut("returned\r\n");
         (void)ok;
     }
 
     CloseHandle(f);
-    Out("[fs2_smoke] done\r\n");
-    ExitProcess(0);
+    SmokeOut("[fs2_smoke] done\r\n");
+    SmokeFinish("ring3-fs2-smoke");
 }

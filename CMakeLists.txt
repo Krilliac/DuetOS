@@ -542,6 +542,26 @@ set_tests_properties(duetos-boot-smoke PROPERTIES
     SKIP_RETURN_CODE 2
 )
 
+# PE-compat smoke verdict contract - static check that every mingw battery
+# smoke derives its "[ring3-<name>] PASS|FAIL" verdict from counted checks
+# (userland/apps/smoke_common.h) instead of printing PASS unconditionally,
+# and that the boot drivers forbid a failed battery row. Source scan only.
+add_test(NAME duetos-smoke-verdict-contract
+    COMMAND python3 "${CMAKE_SOURCE_DIR}/tools/test/test-smoke-verdict-contract.py" --strict "${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(duetos-smoke-verdict-contract PROPERTIES
+    LABELS "contract;smoke"
+    TIMEOUT 60
+)
+
+add_test(NAME duetos-boot-smoke-pe-compat-gate-contract
+    COMMAND python3 "${CMAKE_SOURCE_DIR}/tools/test/test-boot-smoke-pe-compat-gate-contract.py"
+)
+set_tests_properties(duetos-boot-smoke-pe-compat-gate-contract PROPERTIES
+    LABELS "contract;smoke"
+    TIMEOUT 60
+)
+
 # Experimental direct-UEFI loader smoke — runs BOOTX64.EFI under
 # qemu+OVMF and verifies the Phase A..B.3 markers and the kernel's
 # entry_uefi handoff marker reach COM1. Sister of duetos-boot-smoke (which

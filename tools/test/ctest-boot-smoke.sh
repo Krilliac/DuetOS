@@ -63,6 +63,8 @@ fi
 BIN_DIR="$1"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 RUN_SCRIPT="${REPO_ROOT}/tools/qemu/run.sh"
+# shellcheck source=tools/test/pe-compat-gate.sh
+source "${REPO_ROOT}/tools/test/pe-compat-gate.sh"
 
 if [[ ! -x "${RUN_SCRIPT}" ]]; then
     skip_or_fail "${RUN_SCRIPT} not found"
@@ -323,6 +325,10 @@ expected=(
     # its absence means the battery's queueing path regressed
     # (an early panic, an early return, a guard that fired).
     '[pe-compat-smoke] battery complete'
+    # Aggregator summary. REQUIRED (and failed=N graded below): without it a row
+    # that hangs without a verdict holds back the summary and every 'fail name='
+    # line until after QEMU is killed, and the gate would pass on silence.
+    '[pe-compat-smoke] passed='
 )
 
 # Forbidden signatures — anything indicating an unhandled
@@ -357,8 +363,15 @@ forbidden=(
     # test. That is safe here specifically because no string in
     # kernel/ or userland/ matches "] FAIL" followed by another
     # letter — i.e. there is no "] FAILED" / "] FAILURE" to collide
-    # with. Re-check that if a new diagnostic adds one.
+    # with. Re-check that if a new diagnostic adds one. The PE-compat smokes
+    # (userland/apps/smoke_common.h) keep that invariant: a failing row
+    # prints "[ring3-<name>] FAIL" (SmokeFinish) or "[ring3-<name>] FAIL
+    # <reason>" (SmokeAbort), never "FAILED".
     '] FAIL'
+    # PE-compat battery row that reported FAIL or never printed a verdict:
+    # the aggregator prints "[pe-compat-smoke] fail name=<label> why=...",
+    # lowercase "fail", which the '] FAIL' entry above does not match.
+    '[pe-compat-smoke] fail name='
 )
 # Allowed UNRESOLVED sources: windows-kill.exe imports a pile
 # of dbghelp / advapi32 / vcruntime functions we don't stub
@@ -486,6 +499,18 @@ while IFS= read -r line; do
         forbidden_hit=1
     fi
 done < <(grep -aF 'name="ring3-winkill" reason=' "${SERIAL_LOG}" || true)
+
+# PE-compat battery summary: failed>0 is a regression (the per-row 'fail name='
+# lines are forbidden above, but the count is graded independently so a row
+# whose fail line was lost still fails the gate). A MISSING summary is already
+# reported by expected[] and, on timeout, takes the SKIP tier.
+pe_compat_verdict="$(pe_compat_summary_verdict "${SERIAL_LOG}")"
+if [[ "${pe_compat_verdict}" == failed=* ]]; then
+    echo "FORBIDDEN (present): [pe-compat-smoke] summary reports ${pe_compat_verdict}"
+    grep -aE '\[pe-compat-smoke\] passed=' "${SERIAL_LOG}" | tail -1
+    fail=1
+    forbidden_hit=1
+fi
 
 # UNRESOLVED: count any NOT in the allowed list. A single
 # unexpected UNRESOLVED fails the test.

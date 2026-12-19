@@ -281,6 +281,10 @@ case "${PROFILE}" in
             "[delayload_pe] delay-call-returns-real-values: PASS"
             "[delayload_pe] helper-not-invoked: PASS"
             "[delayload_pe] RESULT PASS"
+            # sync_smoke (spawned in the PeHello block of ring3_smoke.cpp). Its
+            # failure line "[sync_smoke] RESULT FAIL" does not match the "] FAIL"
+            # forbidden pattern, so the PASS line must be named here.
+            "[sync_smoke] RESULT PASS"
         )
         ;;
     pe-winapi)

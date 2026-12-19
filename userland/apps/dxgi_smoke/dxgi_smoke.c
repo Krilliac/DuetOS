@@ -1,47 +1,39 @@
 /*
- * dxgi_smoke — exercise DXGI factory / adapter enumeration.
+ * dxgi_smoke — DXGI factory creation.
  *
- *   CreateDXGIFactory / CreateDXGIFactory1
- *   IDXGIFactory::EnumAdapters (skipped — needs vtable call)
- *
- * v0: every DXGI entry returns E_NOTIMPL. Smoke value =
- * "doesn't trap when D3D-using app initialises".
+ *   CreateDXGIFactory / CreateDXGIFactory1 must succeed and hand back a
+ *   non-NULL IDXGIFactory that releases cleanly. Adapter enumeration and
+ *   swap chains are covered by the d3d11 / dx_demo smokes.
  */
-#include <windows.h>
+#include "smoke_common.h"
 
 extern long __stdcall CreateDXGIFactory(const void* iid, void** factory);
 extern long __stdcall CreateDXGIFactory1(const void* iid, void** factory);
 
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
-
 static const GUID kIidDxgiFactory = {0x7b7166ec, 0x21c7, 0x44ae, {0xb2, 0x1a, 0xc9, 0xae, 0x32, 0x1a, 0xe3, 0x69}};
+
+static void ReleaseUnknown(void* obj)
+{
+    if (obj != NULL)
+        ((IUnknown*)obj)->lpVtbl->Release((IUnknown*)obj);
+}
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[dxgi_smoke] starting\r\n");
+    SmokeOut("[dxgi_smoke] starting\r\n");
 
     void* factory = NULL;
     long hr = CreateDXGIFactory(&kIidDxgiFactory, &factory);
-    Out("[dxgi_smoke] CreateDXGIFactory      = ");
-    /* PASS = call returned (without trap). Either S_OK with handle
-     * or a clean failure HRESULT both count. */
-    Out("PASS (returned)\r\n");
-    (void)hr;
+    SmokeOut("[dxgi_smoke] CreateDXGIFactory      = ");
+    SmokeExpect(hr >= 0 && factory != NULL, "PASS\r\n", "FAIL\r\n");
+    ReleaseUnknown(factory);
 
+    factory = NULL;
     long hr2 = CreateDXGIFactory1(&kIidDxgiFactory, &factory);
-    Out("[dxgi_smoke] CreateDXGIFactory1     = ");
-    Out("PASS (returned)\r\n");
-    (void)hr2;
+    SmokeOut("[dxgi_smoke] CreateDXGIFactory1     = ");
+    SmokeExpect(hr2 >= 0 && factory != NULL, "PASS\r\n", "FAIL\r\n");
+    ReleaseUnknown(factory);
 
-    Out("[dxgi_smoke] done\r\n");
-    Out("[ring3-dxgi-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[dxgi_smoke] done\r\n");
+    SmokeFinish("ring3-dxgi-smoke");
 }

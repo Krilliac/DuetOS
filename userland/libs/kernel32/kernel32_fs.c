@@ -2298,8 +2298,12 @@ __declspec(dllexport) void* GlobalLock(HANDLE h)
 
 __declspec(dllexport) BOOL GlobalUnlock(HANDLE h)
 {
+    /* Lock counts are not tracked (handle == pointer), so the count is
+     * always 0 after an unlock: Win32 reports that as FALSE with
+     * GetLastError() == NO_ERROR. TRUE would mean "still locked". */
     (void)h;
-    return 1;
+    SetLastError(0u /* NO_ERROR */);
+    return 0;
 }
 
 __declspec(dllexport) SIZE_T GlobalSize(HANDLE h)

@@ -9,7 +9,7 @@
  *   CoRegisterClassObject / CoRevokeClassObject
  *   Unknown CLSID failure as REGDB_E_CLASSNOTREG
  */
-#include <windows.h>
+#include "smoke_common.h"
 #include <objbase.h>
 
 const IID kIidIUnknown = {0x00000000, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
@@ -136,16 +136,6 @@ static const IClassFactoryVtbl g_test_factory_vtbl = {TestFactory_QueryInterface
                                                       TestFactory_LockServer};
 static TestFactory g_test_factory = {&g_test_factory_vtbl, 1};
 
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
-
 static void OutHex(unsigned long long v)
 {
     static const char hex[] = "0123456789abcdef";
@@ -155,23 +145,23 @@ static void OutHex(unsigned long long v)
     for (int i = 0; i < 16; ++i)
         buf[2 + i] = hex[(v >> ((15 - i) * 4)) & 0xF];
     buf[18] = '\0';
-    Out(buf);
+    SmokeOut(buf);
 }
 
 static void ReportHr(const char* name, int ok, HRESULT hr)
 {
-    Out(name);
+    SmokeOut(name);
     if (ok)
-        Out("PASS hr=");
+        SmokeOut("PASS hr=");
     else
-        Out("FAIL hr=");
+        SmokeFail("FAIL hr=");
     OutHex((unsigned long long)(ULONG)hr);
-    Out("\r\n");
+    SmokeOut("\r\n");
 }
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[com_smoke] starting\r\n");
+    SmokeOut("[com_smoke] starting\r\n");
 
     HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     ReportHr("[com_smoke] CoInitializeEx first   = ", hr == S_OK, hr);
@@ -182,10 +172,10 @@ void __cdecl mainCRTStartup(void)
 
     {
         void* p = CoTaskMemAlloc(256);
-        Out("[com_smoke] CoTaskMemAlloc(256)    = ");
+        SmokeOut("[com_smoke] CoTaskMemAlloc(256)    = ");
         if (p == NULL)
         {
-            Out("FAIL\r\n");
+            SmokeFail("FAIL\r\n");
         }
         else
         {
@@ -193,7 +183,7 @@ void __cdecl mainCRTStartup(void)
             ((unsigned char*)p)[255] = 0xCD;
             p = CoTaskMemRealloc(p, 512);
             int ok = p != NULL && ((unsigned char*)p)[0] == 0xAB && ((unsigned char*)p)[255] == 0xCD;
-            Out(ok ? "PASS\r\n" : "FAIL (corrupt)\r\n");
+            SmokeExpect(ok, "PASS\r\n", "FAIL (corrupt)\r\n");
             CoTaskMemFree(p);
         }
     }
@@ -202,8 +192,8 @@ void __cdecl mainCRTStartup(void)
         const CLSID test_id = {0xdeadbeef, 0x1234, 0x5678, {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11}};
         LPOLESTR str = NULL;
         HRESULT r = StringFromCLSID(&test_id, &str);
-        Out("[com_smoke] StringFromCLSID         = ");
-        Out(r == S_OK && str != NULL ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[com_smoke] StringFromCLSID         = ");
+        SmokeExpect(r == S_OK && str != NULL, "PASS\r\n", "FAIL\r\n");
         if (str != NULL)
             CoTaskMemFree(str);
     }
@@ -252,9 +242,8 @@ void __cdecl mainCRTStartup(void)
 
     CoUninitialize();
     CoUninitialize();
-    Out("[com_smoke] CoUninitialize          = PASS (returned)\r\n");
+    SmokeOut("[com_smoke] CoUninitialize          = returned\r\n");
 
-    Out("[com_smoke] done\r\n");
-    Out("[ring3-com-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[com_smoke] done\r\n");
+    SmokeFinish("ring3-com-smoke");
 }

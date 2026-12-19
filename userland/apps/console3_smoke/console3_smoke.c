@@ -9,44 +9,33 @@
  *   GetConsoleProcessList
  *   AttachConsole / DetachConsole (skipped)
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[console3_smoke] starting\r\n");
+    SmokeOut("[console3_smoke] starting\r\n");
 
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
 
     BOOL fl = FlushConsoleInputBuffer(in);
-    Out("[console3_smoke] FlushConsoleInputBuffer = ");
-    Out("PASS (returned)\r\n");
+    SmokeOut("[console3_smoke] FlushConsoleInputBuffer = ");
+    SmokeOut("returned\r\n");
     (void)fl;
 
     /* GetConsoleWindow — could return NULL on emulator. */
     HWND hw = GetConsoleWindow();
-    Out("[console3_smoke] GetConsoleWindow      = ");
-    Out("PASS (returned)\r\n");
+    SmokeOut("[console3_smoke] GetConsoleWindow      = ");
+    SmokeOut("returned\r\n");
     (void)hw;
 
     /* GetConsoleProcessList. */
     {
         DWORD pids[8];
         DWORD c = GetConsoleProcessList(pids, 8);
-        Out("[console3_smoke] GetConsoleProcessList = ");
-        Out(c >= 1 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[console3_smoke] GetConsoleProcessList = ");
+        SmokeExpect(c >= 1, "PASS\r\n", "FAIL\r\n");
     }
 
-    Out("[console3_smoke] done\r\n");
-    Out("[ring3-console3-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[console3_smoke] done\r\n");
+    SmokeFinish("ring3-console3-smoke");
 }

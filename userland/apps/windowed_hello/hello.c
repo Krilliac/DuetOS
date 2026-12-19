@@ -189,6 +189,10 @@ void mainCRTStartup(void)
     HANDLE hwnd =
         CreateWindowExA(0, "DuetWindow", "WINDOWED HELLO", WS_OVERLAPPEDWINDOW, 500, 400, 420, 220, 0, 0, 0, 0);
 
+    /* Verdict inputs: every one must hold for the row to report PASS. */
+    int have_dc = 0;
+    int timers_match = 0;
+
     if (hwnd)
     {
         ShowWindow(hwnd, SW_SHOW);
@@ -199,6 +203,7 @@ void mainCRTStartup(void)
         HDC dc = GetDC(hwnd);
         if (dc)
         {
+            have_dc = 1;
             /* Background wash. Brush tag carries the COLORREF in
              * its low 24 bits so the kernel side can recover. */
             HBRUSH bg = CreateSolidBrush(RGB(0x20, 0x30, 0x50));
@@ -263,6 +268,7 @@ void mainCRTStartup(void)
          * we know DispatchMessage actually invoked our proc. */
         const unsigned dispatched_timers = (unsigned)GetWindowLongPtrA(hwnd, GWLP_USERDATA);
         dbg_uint("[odbg] windowed_hello: wndproc ", dispatched_timers);
+        timers_match = (got_timer > 0 && dispatched_timers == got_timer);
 
         /* InvalidateRect → WM_PAINT round-trip. */
         InvalidateRect(hwnd, 0, 1);
@@ -313,9 +319,16 @@ void mainCRTStartup(void)
      * screenshot-settle Sleep so the verdict scanner does not stall
      * 17 s on this row. */
     {
-        static const char verdict[] = "[ring3-windowed-hello] PASS\r\n";
+        /* The verdict depends on what this process observed: a window,
+         * a client DC, and every dispatched WM_TIMER reaching the WndProc. */
+        static const char pass[] = "[ring3-windowed-hello] PASS\r\n";
+        static const char fail[] = "[ring3-windowed-hello] FAIL\r\n";
+        const int ok = (hwnd != 0) && have_dc && timers_match;
         DWORD written = 0;
-        WriteFile(GetStdHandle((DWORD)-11), verdict, sizeof(verdict) - 1, &written, 0);
+        if (ok)
+            WriteFile(GetStdHandle((DWORD)-11), pass, sizeof(pass) - 1, &written, 0);
+        else
+            WriteFile(GetStdHandle((DWORD)-11), fail, sizeof(fail) - 1, &written, 0);
     }
 
     /* Screenshot settle window. */

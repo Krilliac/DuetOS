@@ -12,9 +12,9 @@
  * A second write to the same page must NOT trigger another exception
  * (the guard was already consumed).
  *
- * Exit 0 + "[ring3-guard-smoke] PASS" on success.
+ * Exit 0 and the ring3-guard-smoke PASS verdict on success.
  */
-#include <windows.h>
+#include "smoke_common.h"
 
 extern void* RtlAddVectoredExceptionHandler(unsigned long First, void* Handler);
 extern unsigned long RtlRemoveVectoredExceptionHandler(void* Handle);
@@ -22,15 +22,6 @@ extern unsigned long RtlRemoveVectoredExceptionHandler(void* Handle);
 #define EXC_GUARD_PAGE 0x80000001UL
 #define VEH_CONTINUE_EXECUTION (-1)
 #define VEH_CONTINUE_SEARCH (0)
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0, len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
 
 static void OutHex(unsigned long long v)
 {
@@ -40,7 +31,7 @@ static void OutHex(unsigned long long v)
     for (int i = 0; i < 16; ++i)
         buf[2 + i] = "0123456789abcdef"[(v >> ((15 - i) * 4)) & 0xF];
     buf[18] = 0;
-    Out(buf);
+    SmokeOut(buf);
 }
 
 /* State shared between the main thread and the VEH handler. */
@@ -90,16 +81,15 @@ static long __attribute__((ms_abi)) veh_guard_handler(void* ExceptionInfo)
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[guard_smoke] starting\r\n");
+    SmokeOut("[guard_smoke] starting\r\n");
     int fail = 0;
 
     /* Register our Vectored Exception Handler first-in-line. */
     void* veh = RtlAddVectoredExceptionHandler(1u, (void*)&veh_guard_handler);
     if (veh == 0)
     {
-        Out("[guard_smoke] VEH register failed\r\n");
-        Out("[ring3-guard-smoke] FAIL\r\n");
-        ExitProcess(1);
+        SmokeOut("[guard_smoke] VEH register failed\r\n");
+        SmokeAbort("ring3-guard-smoke", "");
     }
 
     /* Allocate a single page with PAGE_GUARD. */
@@ -107,13 +97,12 @@ void __cdecl mainCRTStartup(void)
         (volatile int*)VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | 0x100 /* PAGE_GUARD */);
     if (ptr == NULL)
     {
-        Out("[guard_smoke] VirtualAlloc failed\r\n");
-        Out("[ring3-guard-smoke] FAIL\r\n");
-        ExitProcess(1);
+        SmokeOut("[guard_smoke] VirtualAlloc failed\r\n");
+        SmokeAbort("ring3-guard-smoke", "");
     }
-    Out("[guard_smoke] guard page at ");
+    SmokeOut("[guard_smoke] guard page at ");
     OutHex((unsigned long long)ptr);
-    Out("\r\n");
+    SmokeOut("\r\n");
 
     /* ---- Test 1: write triggers STATUS_GUARD_PAGE_VIOLATION ---- */
     g_guard_hits = 0;
@@ -125,28 +114,28 @@ void __cdecl mainCRTStartup(void)
 
     if (g_guard_hits == 1 && g_guard_code == EXC_GUARD_PAGE)
     {
-        Out("[guard_smoke] guard-exception-delivered: PASS\r\n");
+        SmokeOut("[guard_smoke] guard-exception-delivered: PASS\r\n");
     }
     else
     {
-        Out("[guard_smoke] guard-exception-delivered: FAIL (hits=");
+        SmokeFail("[guard_smoke] guard-exception-delivered: FAIL (hits=");
         OutHex((unsigned long long)g_guard_hits);
-        Out(" code=");
+        SmokeOut(" code=");
         OutHex((unsigned long long)g_guard_code);
-        Out(")\r\n");
+        SmokeOut(")\r\n");
         fail = 1;
     }
 
     /* Verify the access type (1 = write). */
     if (g_guard_access_type == 1)
     {
-        Out("[guard_smoke] access-type-write: PASS\r\n");
+        SmokeOut("[guard_smoke] access-type-write: PASS\r\n");
     }
     else
     {
-        Out("[guard_smoke] access-type-write: FAIL (got ");
+        SmokeFail("[guard_smoke] access-type-write: FAIL (got ");
         OutHex(g_guard_access_type);
-        Out(")\r\n");
+        SmokeOut(")\r\n");
         fail = 1;
     }
 
@@ -156,15 +145,15 @@ void __cdecl mainCRTStartup(void)
         unsigned long long base = (unsigned long long)ptr;
         if (va >= base && va < base + 4096)
         {
-            Out("[guard_smoke] fault-va: PASS\r\n");
+            SmokeOut("[guard_smoke] fault-va: PASS\r\n");
         }
         else
         {
-            Out("[guard_smoke] fault-va: FAIL (va=");
+            SmokeFail("[guard_smoke] fault-va: FAIL (va=");
             OutHex(va);
-            Out(" base=");
+            SmokeOut(" base=");
             OutHex(base);
-            Out(")\r\n");
+            SmokeOut(")\r\n");
             fail = 1;
         }
     }
@@ -172,11 +161,11 @@ void __cdecl mainCRTStartup(void)
     /* Verify the value was actually written. */
     if (*ptr == 0x42)
     {
-        Out("[guard_smoke] value-written: PASS\r\n");
+        SmokeOut("[guard_smoke] value-written: PASS\r\n");
     }
     else
     {
-        Out("[guard_smoke] value-written: FAIL\r\n");
+        SmokeFail("[guard_smoke] value-written: FAIL\r\n");
         fail = 1;
     }
 
@@ -185,18 +174,17 @@ void __cdecl mainCRTStartup(void)
     *ptr = 0x43;
     if (g_guard_hits == before)
     {
-        Out("[guard_smoke] guard-one-shot: PASS\r\n");
+        SmokeOut("[guard_smoke] guard-one-shot: PASS\r\n");
     }
     else
     {
-        Out("[guard_smoke] guard-one-shot: FAIL (guard fired twice)\r\n");
+        SmokeFail("[guard_smoke] guard-one-shot: FAIL (guard fired twice)\r\n");
         fail = 1;
     }
 
     RtlRemoveVectoredExceptionHandler(veh);
     VirtualFree((void*)ptr, 0, MEM_RELEASE);
 
-    Out(fail ? "[guard_smoke] RESULT FAIL\r\n" : "[guard_smoke] RESULT PASS\r\n");
-    Out(fail ? "[ring3-guard-smoke] FAIL\r\n" : "[ring3-guard-smoke] PASS\r\n");
-    ExitProcess(fail ? 1u : 0u);
+    SmokeExpect(!(fail), "[guard_smoke] RESULT PASS\r\n", "[guard_smoke] RESULT FAIL\r\n");
+    SmokeFinish("ring3-guard-smoke");
 }

@@ -15,59 +15,49 @@
  * the underlying ws2_32 surface works, so a wininet failure
  * here usually points at the wininet thunk layer.
  */
-#include <windows.h>
+#include "smoke_common.h"
 #include <wininet.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[wininet_smoke] starting\r\n");
+    SmokeOut("[wininet_smoke] starting\r\n");
 
     HINTERNET sess = InternetOpenA("DuetOS-mini/1.0", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
-    Out("[wininet_smoke] InternetOpenA      = ");
+    SmokeOut("[wininet_smoke] InternetOpenA      = ");
     if (sess == NULL)
     {
-        Out("FAIL (NULL session)\r\n");
-        Out("[ring3-wininet-smoke] FAIL internetopen\r\n");
-        ExitProcess(1);
+        SmokeFail("FAIL (NULL session)\r\n");
+        SmokeAbort("ring3-wininet-smoke", "internetopen");
     }
-    Out("PASS\r\n");
+    SmokeOut("PASS\r\n");
 
     HINTERNET req = InternetOpenUrlA(sess, "http://www.google.com/", NULL, 0,
                                      INTERNET_FLAG_NO_AUTO_REDIRECT | INTERNET_FLAG_NO_COOKIES, 0);
-    Out("[wininet_smoke] InternetOpenUrlA   = ");
+    SmokeOut("[wininet_smoke] InternetOpenUrlA   = ");
     if (req == NULL)
     {
-        Out("FAIL (NULL request)\r\n");
+        /* Environmental (DNS/connect), not an API-shape failure: the row
+         * passes on the checks that did run, and says so. */
+        SmokeOut("SKIP (NULL request, environmental)\r\n");
         InternetCloseHandle(sess);
-        Out("[ring3-wininet-smoke] PASS\r\n"); /* environmental (DNS/connect), not an API-shape failure */
-        ExitProcess(2);
+        SmokeFinish("ring3-wininet-smoke");
     }
-    Out("PASS\r\n");
+    SmokeOut("PASS\r\n");
 
     char buf[128];
     DWORD got = 0;
     BOOL ok = InternetReadFile(req, buf, sizeof(buf) - 1, &got);
-    Out("[wininet_smoke] InternetReadFile   = ");
+    SmokeOut("[wininet_smoke] InternetReadFile   = ");
     if (!ok || got == 0)
     {
-        Out("FAIL (no body)\r\n");
+        SmokeFail("FAIL (no body)\r\n");
     }
     else
     {
         if (got >= sizeof(buf))
             got = sizeof(buf) - 1;
         buf[got] = '\0';
-        Out("PASS got ");
+        SmokeOut("PASS got ");
         char num[8];
         DWORD n = got;
         int len = 0;
@@ -86,8 +76,8 @@ void __cdecl mainCRTStartup(void)
                 num[len++] = rev[r - 1 - j];
         }
         num[len] = '\0';
-        Out(num);
-        Out(" bytes\r\n");
+        SmokeOut(num);
+        SmokeOut(" bytes\r\n");
         /* Truncate at first newline for log readability. */
         for (int i = 0; i < (int)got; ++i)
             if (buf[i] == '\r' || buf[i] == '\n')
@@ -95,14 +85,13 @@ void __cdecl mainCRTStartup(void)
                 buf[i] = '\0';
                 break;
             }
-        Out("[wininet_smoke] reply: ");
-        Out(buf);
-        Out("\r\n");
+        SmokeOut("[wininet_smoke] reply: ");
+        SmokeOut(buf);
+        SmokeOut("\r\n");
     }
 
     InternetCloseHandle(req);
     InternetCloseHandle(sess);
-    Out("[wininet_smoke] done\r\n");
-    Out("[ring3-wininet-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[wininet_smoke] done\r\n");
+    SmokeFinish("ring3-wininet-smoke");
 }

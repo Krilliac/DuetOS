@@ -8,27 +8,17 @@
  *   GetStartupInfoW
  *   IsImmersiveProcess (Win10+; usually FALSE)
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[proc3_smoke] starting\r\n");
+    SmokeOut("[proc3_smoke] starting\r\n");
 
     /* OpenProcess on self. */
     DWORD pid = GetCurrentProcessId();
     HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pid);
-    Out("[proc3_smoke] OpenProcess(self)    = ");
-    Out(h != NULL ? "PASS\r\n" : "FAIL/STUB\r\n");
+    SmokeOut("[proc3_smoke] OpenProcess(self)    = ");
+    SmokeExpect(h != NULL, "PASS\r\n", "FAIL\r\n");
     if (h != NULL)
         CloseHandle(h);
 
@@ -37,18 +27,17 @@ void __cdecl mainCRTStartup(void)
         STARTUPINFOW si = {0};
         si.cb = sizeof(si);
         GetStartupInfoW(&si);
-        Out("[proc3_smoke] GetStartupInfoW      = ");
-        Out(si.cb >= sizeof(si) ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[proc3_smoke] GetStartupInfoW      = ");
+        SmokeExpect(si.cb >= sizeof(si), "PASS\r\n", "FAIL\r\n");
     }
 
     /* GetCommandLineA — should be non-NULL. */
     {
         LPSTR cl = GetCommandLineA();
-        Out("[proc3_smoke] GetCommandLineA      = ");
-        Out(cl != NULL && cl[0] != '\0' ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[proc3_smoke] GetCommandLineA      = ");
+        SmokeExpect(cl != NULL && cl[0] != '\0', "PASS\r\n", "FAIL\r\n");
     }
 
-    Out("[proc3_smoke] done\r\n");
-    Out("[ring3-proc3-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[proc3_smoke] done\r\n");
+    SmokeFinish("ring3-proc3-smoke");
 }

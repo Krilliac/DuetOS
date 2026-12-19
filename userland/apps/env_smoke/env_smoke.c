@@ -13,17 +13,7 @@
  * %Var%, the env block contains at least one '=' and is double-NUL
  * terminated.
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 static int StrEqA(const char* a, const char* b)
 {
@@ -39,50 +29,50 @@ static int StrEqA(const char* a, const char* b)
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[env_smoke] starting\r\n");
+    SmokeOut("[env_smoke] starting\r\n");
 
     /* Set + Get round-trip (W). */
     {
         BOOL set = SetEnvironmentVariableW(L"DUETOS_TEST", L"hello42");
-        Out("[env_smoke] SetEnvironmentVariableW   = ");
-        Out(set ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[env_smoke] SetEnvironmentVariableW   = ");
+        SmokeExpect(set, "PASS\r\n", "FAIL\r\n");
 
         WCHAR buf[32] = {0};
         DWORD n = GetEnvironmentVariableW(L"DUETOS_TEST", buf, 32);
-        Out("[env_smoke] GetEnvironmentVariableW   = ");
+        SmokeOut("[env_smoke] GetEnvironmentVariableW   = ");
         if (n > 0 && buf[0] == 'h' && buf[1] == 'e' && buf[2] == 'l' && buf[3] == 'l' && buf[4] == 'o')
-            Out("PASS (round-trip)\r\n");
+            SmokeOut("PASS (round-trip)\r\n");
         else
-            Out("FAIL\r\n");
+            SmokeFail("FAIL\r\n");
     }
 
     /* Set + Get round-trip (A). */
     {
         BOOL set = SetEnvironmentVariableA("DUETOS_TEST_A", "world99");
-        Out("[env_smoke] SetEnvironmentVariableA   = ");
-        Out(set ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[env_smoke] SetEnvironmentVariableA   = ");
+        SmokeExpect(set, "PASS\r\n", "FAIL\r\n");
 
         char buf[32] = {0};
         DWORD n = GetEnvironmentVariableA("DUETOS_TEST_A", buf, 32);
-        Out("[env_smoke] GetEnvironmentVariableA   = ");
-        Out(n > 0 && StrEqA(buf, "world99") ? "PASS (round-trip)\r\n" : "FAIL\r\n");
+        SmokeOut("[env_smoke] GetEnvironmentVariableA   = ");
+        SmokeExpect(n > 0 && StrEqA(buf, "world99"), "PASS (round-trip)\r\n", "FAIL\r\n");
     }
 
     /* Get on a non-existent var should return 0. */
     {
         WCHAR buf[8];
         DWORD n = GetEnvironmentVariableW(L"DUETOS_NOPE", buf, 8);
-        Out("[env_smoke] GetEnvironmentVariableW(?)= ");
-        Out(n == 0 ? "PASS (not found)\r\n" : "FAIL (false positive)\r\n");
+        SmokeOut("[env_smoke] GetEnvironmentVariableW(?)= ");
+        SmokeExpect(n == 0, "PASS (not found)\r\n", "FAIL (false positive)\r\n");
     }
 
     /* GetEnvironmentStringsW — block must end with double-NUL. */
     {
         LPWCH env = GetEnvironmentStringsW();
-        Out("[env_smoke] GetEnvironmentStringsW   = ");
+        SmokeOut("[env_smoke] GetEnvironmentStringsW   = ");
         if (env == NULL)
         {
-            Out("FAIL (NULL)\r\n");
+            SmokeFail("FAIL (NULL)\r\n");
         }
         else
         {
@@ -98,7 +88,7 @@ void __cdecl mainCRTStartup(void)
                 }
                 ++i;
             }
-            Out(found_term ? "PASS (terminated)\r\n" : "FAIL (no double-NUL)\r\n");
+            SmokeExpect(found_term, "PASS (terminated)\r\n", "FAIL (no double-NUL)\r\n");
             FreeEnvironmentStringsW(env);
         }
     }
@@ -107,15 +97,14 @@ void __cdecl mainCRTStartup(void)
     {
         WCHAR out_buf[64] = {0};
         DWORD n = ExpandEnvironmentStringsW(L"plain", out_buf, 64);
-        Out("[env_smoke] ExpandEnvironmentStringsW = ");
+        SmokeOut("[env_smoke] ExpandEnvironmentStringsW = ");
         if (n > 0 && out_buf[0] == 'p' && out_buf[1] == 'l' && out_buf[2] == 'a' && out_buf[3] == 'i' &&
             out_buf[4] == 'n')
-            Out("PASS (literal preserved)\r\n");
+            SmokeOut("PASS (literal preserved)\r\n");
         else
-            Out("FAIL\r\n");
+            SmokeFail("FAIL\r\n");
     }
 
-    Out("[env_smoke] done\r\n");
-    Out("[ring3-env-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[env_smoke] done\r\n");
+    SmokeFinish("ring3-env-smoke");
 }

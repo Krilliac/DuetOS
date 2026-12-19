@@ -11,17 +11,7 @@
  *   CompareFileTime
  *   GetTimeZoneInformation
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 static void OutDec(unsigned long long v)
 {
@@ -42,51 +32,51 @@ static void OutDec(unsigned long long v)
             buf[len++] = rev[r - 1 - j];
     }
     buf[len] = '\0';
-    Out(buf);
+    SmokeOut(buf);
 }
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[datetime_smoke] starting\r\n");
+    SmokeOut("[datetime_smoke] starting\r\n");
 
     /* GetSystemTime — UTC SYSTEMTIME. */
     SYSTEMTIME st = {0};
     GetSystemTime(&st);
-    Out("[datetime_smoke] GetSystemTime         = ");
+    SmokeOut("[datetime_smoke] GetSystemTime         = ");
     if (st.wYear > 1900 && st.wMonth >= 1 && st.wMonth <= 12)
     {
-        Out("PASS Y=");
+        SmokeOut("PASS Y=");
         OutDec((unsigned long long)st.wYear);
-        Out(" M=");
+        SmokeOut(" M=");
         OutDec((unsigned long long)st.wMonth);
-        Out(" D=");
+        SmokeOut(" D=");
         OutDec((unsigned long long)st.wDay);
-        Out("\r\n");
+        SmokeOut("\r\n");
     }
     else
     {
-        Out("FAIL/STUB\r\n");
+        SmokeFail("FAIL\r\n");
     }
 
     /* GetLocalTime — should match in DuetOS (no time zone yet). */
     SYSTEMTIME lt = {0};
     GetLocalTime(&lt);
-    Out("[datetime_smoke] GetLocalTime          = ");
-    Out(lt.wYear > 1900 ? "PASS\r\n" : "FAIL/STUB\r\n");
+    SmokeOut("[datetime_smoke] GetLocalTime          = ");
+    SmokeExpect(lt.wYear > 1900, "PASS\r\n", "FAIL\r\n");
 
     /* SystemTimeToFileTime + FileTimeToSystemTime round-trip. */
     {
         FILETIME ft = {0};
         BOOL ok = SystemTimeToFileTime(&st, &ft);
-        Out("[datetime_smoke] SystemTimeToFileTime  = ");
-        Out(ok ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[datetime_smoke] SystemTimeToFileTime  = ");
+        SmokeExpect(ok, "PASS\r\n", "FAIL\r\n");
 
         if (ok)
         {
             SYSTEMTIME st2 = {0};
             BOOL ok2 = FileTimeToSystemTime(&ft, &st2);
-            Out("[datetime_smoke] FileTimeToSystemTime  = ");
-            Out(ok2 && st2.wYear == st.wYear && st2.wMonth == st.wMonth ? "PASS (round-trip)\r\n" : "FAIL/STUB\r\n");
+            SmokeOut("[datetime_smoke] FileTimeToSystemTime  = ");
+            SmokeExpect(ok2 && st2.wYear == st.wYear && st2.wMonth == st.wMonth, "PASS (round-trip)\r\n", "FAIL\r\n");
         }
     }
 
@@ -96,19 +86,18 @@ void __cdecl mainCRTStartup(void)
         GetSystemTimeAsFileTime(&ft);
         FILETIME ft_copy = ft;
         LONG r = CompareFileTime(&ft, &ft_copy);
-        Out("[datetime_smoke] CompareFileTime self  = ");
-        Out(r == 0 ? "PASS (equal)\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[datetime_smoke] CompareFileTime self  = ");
+        SmokeExpect(r == 0, "PASS (equal)\r\n", "FAIL\r\n");
     }
 
     /* GetTimeZoneInformation. */
     {
         TIME_ZONE_INFORMATION tzi = {0};
         DWORD r = GetTimeZoneInformation(&tzi);
-        Out("[datetime_smoke] GetTimeZoneInformation= ");
-        Out(r != TIME_ZONE_ID_INVALID ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[datetime_smoke] GetTimeZoneInformation= ");
+        SmokeExpect(r != TIME_ZONE_ID_INVALID, "PASS\r\n", "FAIL\r\n");
     }
 
-    Out("[datetime_smoke] done\r\n");
-    Out("[ring3-datetime-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[datetime_smoke] done\r\n");
+    SmokeFinish("ring3-datetime-smoke");
 }

@@ -77,6 +77,7 @@
 #include "generated_comctl32_32_dll.h"
 #include "generated_comdlg32_dll.h"
 #include "generated_comdlg32_32_dll.h"
+#include "generated_comtest_dll.h"
 #include "generated_crypt32_dll.h"
 #include "generated_crypt32_32_dll.h"
 #include "generated_customdll.h"
@@ -1097,6 +1098,10 @@ const PreloadEntry kPreloadTable[] = {
     {"rpcrt4.dll", fs::generated::kBinRpcrt4DllBytes, fs::generated::kBinRpcrt4DllBytes_len,
      /*essential=*/false},
     {"d3dcompiler_47.dll", fs::generated::kBinD3dcompiler47DllBytes, fs::generated::kBinD3dcompiler47DllBytes_len,
+     /*essential=*/false},
+    // comtest.dll: in-proc COM server for com3_smoke (CLSID_ComTest in ole32
+    // CLSID-to-DLL table). Demand-loaded by LoadLibrary: no other PE imports it.
+    {"comtest.dll", fs::generated::kBinComtestDllBytes, fs::generated::kBinComtestDllBytes_len,
      /*essential=*/false},
     {"mmdevapi.dll", fs::generated::kBinMmdevapiDllBytes, fs::generated::kBinMmdevapiDllBytes_len,
      /*essential=*/false},

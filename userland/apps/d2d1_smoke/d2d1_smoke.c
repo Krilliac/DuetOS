@@ -5,33 +5,23 @@
  *   ID2D1HwndRenderTarget::CreateSolidColorBrush
  *   ID2D1HwndRenderTarget::BeginDraw / Clear / FillRectangle / EndDraw
  */
-#include <windows.h>
+#include "smoke_common.h"
 
 extern long D2D1CreateFactory(UINT type, const GUID* riid, const void* options, void** out);
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0, len = 0;
-    while (s[len])
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
 
 static const GUID kIidFactory = {0x06152247, 0x6f50, 0x465a, {0x92, 0x45, 0x11, 0x8b, 0xfd, 0x3b, 0x60, 0x07}};
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[d2d1_smoke] starting\r\n");
+    SmokeOut("[d2d1_smoke] starting\r\n");
 
     void* factory = NULL;
     long hr = D2D1CreateFactory(0 /*SINGLE_THREADED*/, &kIidFactory, NULL, &factory);
-    Out("[d2d1_smoke] D2D1CreateFactory       = ");
-    Out((hr == 0 && factory) ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[d2d1_smoke] D2D1CreateFactory       = ");
+    SmokeExpect((hr == 0 && factory), "PASS\r\n", "FAIL\r\n");
     if (!factory)
     {
-        Out("[ring3-d2d1-smoke] FAIL createfactory\r\n");
-        ExitProcess(1);
+        SmokeAbort("ring3-d2d1-smoke", "createfactory");
     }
 
     void** f_vt = *(void***)factory;
@@ -56,8 +46,8 @@ void __cdecl mainCRTStartup(void)
     void* rt = NULL;
     typedef long (*PFN_CRT)(void*, const void*, const void*, void**);
     hr = ((PFN_CRT)f_vt[14])(factory, rt_props, hwnd_props, &rt);
-    Out("[d2d1_smoke] CreateHwndRenderTarget = ");
-    Out((hr == 0 && rt) ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[d2d1_smoke] CreateHwndRenderTarget = ");
+    SmokeExpect((hr == 0 && rt), "PASS\r\n", "FAIL\r\n");
 
     if (rt)
     {
@@ -69,31 +59,31 @@ void __cdecl mainCRTStartup(void)
         void* brush = NULL;
         typedef long (*PFN_CSB)(void*, const void*, const void*, void**);
         hr = ((PFN_CSB)rt_vt[8])(rt, color, NULL, &brush);
-        Out("[d2d1_smoke] CreateSolidColorBrush  = ");
-        Out((hr == 0 && brush) ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[d2d1_smoke] CreateSolidColorBrush  = ");
+        SmokeExpect((hr == 0 && brush), "PASS\r\n", "FAIL\r\n");
 
         /* slot 48 = BeginDraw (SDK ID2D1RenderTarget order) */
         typedef void (*PFN_BD)(void*);
         ((PFN_BD)rt_vt[48])(rt);
-        Out("[d2d1_smoke] BeginDraw              = PASS (returned)\r\n");
+        SmokeOut("[d2d1_smoke] BeginDraw              = returned\r\n");
 
         /* slot 47 = Clear(color) */
         float bg[4] = {0.0f, 0.0f, 0.5f, 1.0f}; /* dark blue */
         typedef void (*PFN_Clr)(void*, const void*);
         ((PFN_Clr)rt_vt[47])(rt, bg);
-        Out("[d2d1_smoke] Clear(dark blue)       = PASS (returned)\r\n");
+        SmokeOut("[d2d1_smoke] Clear(dark blue)       = returned\r\n");
 
         /* slot 17 = FillRectangle(rect, brush)  rect = 4x float */
         float rect[4] = {10.0f, 10.0f, 100.0f, 100.0f};
         typedef void (*PFN_FR)(void*, const void*, void*);
         ((PFN_FR)rt_vt[17])(rt, rect, brush);
-        Out("[d2d1_smoke] FillRectangle          = PASS (returned)\r\n");
+        SmokeOut("[d2d1_smoke] FillRectangle          = returned\r\n");
 
         /* slot 49 = EndDraw(tag1, tag2) */
         typedef long (*PFN_ED)(void*, void*, void*);
         hr = ((PFN_ED)rt_vt[49])(rt, NULL, NULL);
-        Out("[d2d1_smoke] EndDraw                = ");
-        Out((hr == 0) ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[d2d1_smoke] EndDraw                = ");
+        SmokeExpect((hr == 0), "PASS\r\n", "FAIL\r\n");
 
         if (brush)
         {
@@ -106,7 +96,6 @@ void __cdecl mainCRTStartup(void)
 
     typedef unsigned long (*PFN_Rel)(void*);
     ((PFN_Rel)f_vt[2])(factory);
-    Out("[d2d1_smoke] done\r\n");
-    Out("[ring3-d2d1-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[d2d1_smoke] done\r\n");
+    SmokeFinish("ring3-d2d1-smoke");
 }

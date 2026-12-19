@@ -96,6 +96,10 @@ forbidden=(
     # entry in ctest-boot-smoke.sh: ~370 "[<tag>] FAIL" sites across
     # 105 selftests, none of which could fail a boot before this.
     "] FAIL"
+    # PE-compat battery row that reported FAIL or never printed a verdict
+    # (the aggregator prints "[pe-compat-smoke] fail name=<label> why=...",
+    # lowercase "fail", which the "] FAIL" entry above does not match).
+    "[pe-compat-smoke] fail name="
 )
 
 case "${PROFILE}" in

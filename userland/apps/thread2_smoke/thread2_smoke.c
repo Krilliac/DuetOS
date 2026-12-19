@@ -13,24 +13,14 @@
  *   InitializeSRWLock / AcquireSRWLockExclusive / Release
  *   InitOnceExecuteOnce
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 /*
  * Emit `label` + `verdict` as ONE write.
  *
  * The kernel's write syscall is line-atomic per call (it drives COM1 with a
  * single SerialWriteN holding the port lock), but that guarantees nothing
- * ACROSS calls. Emitting a verdict as `Out(label); Out(verdict);` leaves a
+ * ACROSS calls. Emitting a verdict as `SmokeOut(label); SmokeOut(verdict);` leaves a
  * window in which another CPU's klog lands between the two, splitting the
  * logical line in the serial log.
  *
@@ -54,6 +44,8 @@ static void OutVerdict(const char* label, const char* verdict)
     for (DWORD j = 0; verdict[j] != '\0' && i < sizeof(line) - 1; ++j)
         line[i++] = verdict[j];
     WriteConsoleA(GetStdHandle(STD_OUTPUT_HANDLE), line, i, &n, 0);
+    if (verdict[0] == 'F')
+        InterlockedIncrement(&g_smoke_failures);
 }
 
 typedef struct ExitCodeCanary
@@ -106,7 +98,7 @@ static BOOL CALLBACK init_once_fn(PINIT_ONCE io, PVOID p, PVOID* ctx)
 void __cdecl mainCRTStartup(void)
 {
     BOOL retirement_ok = TRUE;
-    Out("[thread2_smoke] starting\r\n");
+    SmokeOut("[thread2_smoke] starting\r\n");
 
     /*
      * Keep the worker live until the main thread has observed
@@ -138,18 +130,18 @@ void __cdecl mainCRTStartup(void)
         /* GetThreadPriority. */
         int pri = GetThreadPriority(t);
         OutVerdict("[thread2_smoke] GetThreadPriority     = ",
-                   pri != THREAD_PRIORITY_ERROR_RETURN ? "PASS\r\n" : "FAIL/STUB\r\n");
+                   pri != THREAD_PRIORITY_ERROR_RETURN ? "PASS\r\n" : "FAIL\r\n");
 
         /* SetThreadPriority. */
         BOOL sp = SetThreadPriority(t, THREAD_PRIORITY_NORMAL);
-        OutVerdict("[thread2_smoke] SetThreadPriority     = ", sp ? "PASS\r\n" : "FAIL/STUB\r\n");
+        OutVerdict("[thread2_smoke] SetThreadPriority     = ", sp ? "PASS\r\n" : "FAIL\r\n");
 
         if (g_worker_release == NULL || !SetEvent(g_worker_release))
             retirement_ok = FALSE;
 
         /* Wait for finish. */
         DWORD r = WaitForSingleObject(t, 5000);
-        OutVerdict("[thread2_smoke] WaitForSingleObject(t)= ", r == WAIT_OBJECT_0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        OutVerdict("[thread2_smoke] WaitForSingleObject(t)= ", r == WAIT_OBJECT_0 ? "PASS\r\n" : "FAIL\r\n");
         if (r != WAIT_OBJECT_0)
             retirement_ok = FALSE;
 
@@ -158,7 +150,7 @@ void __cdecl mainCRTStartup(void)
         BOOL gec = GetExitCodeThread(t, &completed.value);
         OutVerdict("[thread2_smoke] GetExitCodeThread     = ",
                    gec && completed.value == 0x42 && ExitCodeCanariesIntact(&completed) ? "PASS (0x42)\r\n"
-                                                                                        : "FAIL/STUB\r\n");
+                                                                                        : "FAIL\r\n");
         if (!gec || completed.value != 0x42 || !ExitCodeCanariesIntact(&completed) || g_ran == 0)
             retirement_ok = FALSE;
 
@@ -216,17 +208,17 @@ void __cdecl mainCRTStartup(void)
         InitializeSRWLock(&l);
         AcquireSRWLockExclusive(&l);
         ReleaseSRWLockExclusive(&l);
-        Out("[thread2_smoke] SRWLock cycle         = PASS (returned)\r\n");
+        SmokeOut("[thread2_smoke] SRWLock cycle         = returned\r\n");
     }
 
     /* InitOnceExecuteOnce. */
     {
         INIT_ONCE io = INIT_ONCE_STATIC_INIT;
         BOOL ran = InitOnceExecuteOnce(&io, init_once_fn, NULL, NULL);
-        OutVerdict("[thread2_smoke] InitOnceExecuteOnce   = ", ran ? "PASS\r\n" : "FAIL/STUB\r\n");
+        OutVerdict("[thread2_smoke] InitOnceExecuteOnce   = ", ran ? "PASS\r\n" : "FAIL\r\n");
     }
 
-    Out("[thread2_smoke] done\r\n");
-    Out(retirement_ok ? "[ring3-thread2-smoke] PASS\r\n" : "[ring3-thread2-smoke] FAIL\r\n");
-    ExitProcess(retirement_ok ? 0 : 1);
+    SmokeOut("[thread2_smoke] done\r\n");
+    SmokeExpect(retirement_ok, "", "[pe-smoke-verdict] label=ring3-thread2-smoke condition-failed \r\n");
+    SmokeFinish("ring3-thread2-smoke");
 }

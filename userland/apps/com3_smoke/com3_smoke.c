@@ -8,7 +8,7 @@
  *
  * Also validates CoGetMalloc returns a usable IMalloc.
  */
-#include <windows.h>
+#include "smoke_common.h"
 #include <objbase.h>
 
 /* CLSID_ComTest — {1234ABCD-0001-0001-0001-000000000001}. Must match
@@ -17,29 +17,15 @@ const CLSID kClsidComTest = {0x1234ABCD, 0x0001, 0x0001, {0x00, 0x01, 0x00, 0x00
 const IID kIidIUnknown = {0x00000000, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
 const IID kIidIClassFactory = {0x00000001, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
 
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
-
-static int g_pass = 1;
-
 static void Check(const char* label, int ok)
 {
-    Out(label);
-    Out(ok ? "PASS\r\n" : "FAIL\r\n");
-    if (!ok)
-        g_pass = 0;
+    SmokeOut(label);
+    SmokeExpect(ok, "PASS\r\n", "FAIL\r\n");
 }
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[com3_smoke] starting\r\n");
+    SmokeOut("[com3_smoke] starting\r\n");
 
     /* 1. Initialize COM in MTA mode. */
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -102,8 +88,7 @@ void __cdecl mainCRTStartup(void)
 
     /* 7. CoUninitialize. */
     CoUninitialize();
-    Out("[com3_smoke] CoUninitialize            = PASS\r\n");
+    SmokeOut("[com3_smoke] CoUninitialize            = returned\r\n");
 
-    Out(g_pass ? "[ring3-com3-smoke] PASS\r\n" : "[ring3-com3-smoke] FAIL\r\n");
-    ExitProcess(0);
+    SmokeFinish("ring3-com3-smoke");
 }

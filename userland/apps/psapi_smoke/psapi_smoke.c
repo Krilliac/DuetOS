@@ -15,18 +15,8 @@
  * to userland — likely partially STUB today. Those calls that
  * succeed should at minimum identify our own PID.
  */
-#include <windows.h>
+#include "smoke_common.h"
 #include <psapi.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
 
 static void OutDec(unsigned long long v)
 {
@@ -47,28 +37,28 @@ static void OutDec(unsigned long long v)
             buf[len++] = rev[r - 1 - j];
     }
     buf[len] = '\0';
-    Out(buf);
+    SmokeOut(buf);
 }
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[psapi_smoke] starting\r\n");
+    SmokeOut("[psapi_smoke] starting\r\n");
 
     /* EnumProcesses. */
     {
         DWORD pids[64];
         DWORD bytes = 0;
         BOOL ok = EnumProcesses(pids, sizeof(pids), &bytes);
-        Out("[psapi_smoke] EnumProcesses           = ");
+        SmokeOut("[psapi_smoke] EnumProcesses           = ");
         if (ok)
         {
-            Out("PASS count=");
+            SmokeOut("PASS count=");
             OutDec(bytes / sizeof(DWORD));
-            Out("\r\n");
+            SmokeOut("\r\n");
         }
         else
         {
-            Out("FAIL\r\n");
+            SmokeFail("FAIL\r\n");
         }
     }
 
@@ -78,16 +68,16 @@ void __cdecl mainCRTStartup(void)
         HMODULE mods[32];
         DWORD bytes = 0;
         BOOL ok = EnumProcessModules(me, mods, sizeof(mods), &bytes);
-        Out("[psapi_smoke] EnumProcessModules      = ");
+        SmokeOut("[psapi_smoke] EnumProcessModules      = ");
         if (ok)
         {
-            Out("PASS modules=");
+            SmokeOut("PASS modules=");
             OutDec(bytes / sizeof(HMODULE));
-            Out("\r\n");
+            SmokeOut("\r\n");
         }
         else
         {
-            Out("FAIL\r\n");
+            SmokeFail("FAIL\r\n");
         }
     }
 
@@ -96,16 +86,16 @@ void __cdecl mainCRTStartup(void)
         PROCESS_MEMORY_COUNTERS pmc = {0};
         pmc.cb = sizeof(pmc);
         BOOL ok = GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc));
-        Out("[psapi_smoke] GetProcessMemoryInfo    = ");
-        Out(ok ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[psapi_smoke] GetProcessMemoryInfo    = ");
+        SmokeExpect(ok, "PASS\r\n", "FAIL\r\n");
     }
 
     /* GetProcessImageFileNameW. */
     {
         WCHAR path[260] = {0};
         DWORD n = GetProcessImageFileNameW(GetCurrentProcess(), path, 260);
-        Out("[psapi_smoke] GetProcessImageFileNameW= ");
-        Out(n > 0 ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[psapi_smoke] GetProcessImageFileNameW= ");
+        SmokeExpect(n > 0, "PASS\r\n", "FAIL\r\n");
     }
 
     /* GetPerformanceInfo. Counts are page units except PageSize. */
@@ -113,19 +103,19 @@ void __cdecl mainCRTStartup(void)
         PERFORMANCE_INFORMATION perf = {0};
         perf.cb = sizeof(perf);
         BOOL ok = GetPerformanceInfo(&perf, sizeof(perf));
-        Out("[psapi_smoke] GetPerformanceInfo     = ");
+        SmokeOut("[psapi_smoke] GetPerformanceInfo     = ");
         if (ok && perf.cb == sizeof(perf) && perf.PageSize > 0 && perf.PhysicalTotal > 0 && perf.CommitLimit > 0)
         {
-            Out("PASS pages=");
+            SmokeOut("PASS pages=");
             OutDec(perf.PhysicalTotal);
-            Out("\r\n");
+            SmokeOut("\r\n");
         }
         else
         {
-            Out("FAIL/STUB\r\n");
+            SmokeFail("FAIL\r\n");
         }
     }
 
-    Out("[psapi_smoke] done\r\n");
-    ExitProcess(0);
+    SmokeOut("[psapi_smoke] done\r\n");
+    SmokeExit();
 }

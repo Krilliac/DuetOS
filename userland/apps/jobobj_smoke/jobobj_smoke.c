@@ -7,7 +7,7 @@
  * membership after last-handle close, empty-Job termination, and stale
  * generation rejection through CloseHandle.
  */
-#include <windows.h>
+#include "smoke_common.h"
 
 typedef char job_basic_accounting_must_be_48_bytes[(sizeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION) == 48) ? 1 : -1];
 typedef char job_basic_and_io_must_be_96_bytes[(sizeof(JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION) == 96) ? 1 : -1];
@@ -36,22 +36,12 @@ void* memset(void* dst, int value, unsigned long long size)
     return dst;
 }
 
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteFile(h, s, len, &n, 0);
-}
-
 static void Fail(const char* stage)
 {
-    Out("[jobobj_smoke] FAIL: ");
-    Out(stage);
-    Out("\r\n");
-    ExitProcess(1);
+    SmokeFail("[jobobj_smoke] FAIL: ");
+    SmokeOut(stage);
+    SmokeOut("\r\n");
+    SmokeFinish("ring3-jobobj-smoke");
 }
 
 static void Check(BOOL condition, const char* stage)
@@ -70,7 +60,7 @@ void __cdecl mainCRTStartup(void)
     BOOL in_job = TRUE;
     HANDLE self = GetCurrentProcess();
 
-    Out("[jobobj_smoke] starting\r\n");
+    SmokeOut("[jobobj_smoke] starting\r\n");
 
     Check(GetExitCodeProcess(self, &exit_code) && exit_code == STILL_ACTIVE,
           "GetExitCodeProcess self not STILL_ACTIVE");
@@ -173,7 +163,6 @@ void __cdecl mainCRTStartup(void)
     Check(TerminateJobObject(empty_job, 0x4A4F42UL), "empty Job termination");
     Check(CloseHandle(empty_job), "terminated empty Job close");
 
-    Out("[jobobj_smoke] done\r\n");
-    Out("[ring3-jobobj-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[jobobj_smoke] done\r\n");
+    SmokeFinish("ring3-jobobj-smoke");
 }

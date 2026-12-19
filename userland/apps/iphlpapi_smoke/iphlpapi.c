@@ -14,18 +14,8 @@
  * iphlpapi thunks being wired through to net::Interface /
  * net::SocketGet / net::DhcpLeaseRead — likely partial today.
  */
-#include <windows.h>
+#include "smoke_common.h"
 #include <iphlpapi.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
 
 static void OutDec(unsigned long v)
 {
@@ -46,37 +36,37 @@ static void OutDec(unsigned long v)
             buf[len++] = rev[r - 1 - j];
     }
     buf[len] = '\0';
-    Out(buf);
+    SmokeOut(buf);
 }
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[iphlpapi_smoke] starting\r\n");
+    SmokeOut("[iphlpapi_smoke] starting\r\n");
 
     /* Step 1: GetAdaptersInfo. */
     {
         IP_ADAPTER_INFO info[8];
         ULONG sz = sizeof(info);
         DWORD rc = GetAdaptersInfo(info, &sz);
-        Out("[iphlpapi_smoke] GetAdaptersInfo    = ");
+        SmokeOut("[iphlpapi_smoke] GetAdaptersInfo    = ");
         if (rc == ERROR_SUCCESS)
         {
             int count = 0;
             for (IP_ADAPTER_INFO* p = info; p != NULL; p = p->Next)
                 ++count;
-            Out("PASS adapters=");
+            SmokeOut("PASS adapters=");
             OutDec((unsigned long)count);
-            Out("\r\n");
+            SmokeOut("\r\n");
         }
         else if (rc == ERROR_NO_DATA)
         {
-            Out("PASS (no adapters reported)\r\n");
+            SmokeOut("PASS (no adapters reported)\r\n");
         }
         else
         {
-            Out("FAIL rc=");
+            SmokeFail("FAIL rc=");
             OutDec(rc);
-            Out("\r\n");
+            SmokeOut("\r\n");
         }
     }
 
@@ -86,18 +76,18 @@ void __cdecl mainCRTStartup(void)
         ULONG sz = sizeof(buf);
         PMIB_IPADDRTABLE tbl = (PMIB_IPADDRTABLE)buf;
         DWORD rc = GetIpAddrTable(tbl, &sz, FALSE);
-        Out("[iphlpapi_smoke] GetIpAddrTable     = ");
+        SmokeOut("[iphlpapi_smoke] GetIpAddrTable     = ");
         if (rc == ERROR_SUCCESS)
         {
-            Out("PASS rows=");
+            SmokeOut("PASS rows=");
             OutDec((unsigned long)tbl->dwNumEntries);
-            Out("\r\n");
+            SmokeOut("\r\n");
         }
         else
         {
-            Out("FAIL rc=");
+            SmokeFail("FAIL rc=");
             OutDec(rc);
-            Out("\r\n");
+            SmokeOut("\r\n");
         }
     }
 
@@ -107,18 +97,18 @@ void __cdecl mainCRTStartup(void)
         DWORD sz = sizeof(buf);
         PMIB_TCPTABLE tbl = (PMIB_TCPTABLE)buf;
         DWORD rc = GetTcpTable(tbl, &sz, FALSE);
-        Out("[iphlpapi_smoke] GetTcpTable        = ");
+        SmokeOut("[iphlpapi_smoke] GetTcpTable        = ");
         if (rc == ERROR_SUCCESS)
         {
-            Out("PASS rows=");
+            SmokeOut("PASS rows=");
             OutDec((unsigned long)tbl->dwNumEntries);
-            Out("\r\n");
+            SmokeOut("\r\n");
         }
         else
         {
-            Out("FAIL rc=");
+            SmokeFail("FAIL rc=");
             OutDec(rc);
-            Out("\r\n");
+            SmokeOut("\r\n");
         }
     }
 
@@ -128,22 +118,21 @@ void __cdecl mainCRTStartup(void)
         ULONG sz = sizeof(buf);
         FIXED_INFO* info = (FIXED_INFO*)buf;
         DWORD rc = GetNetworkParams(info, &sz);
-        Out("[iphlpapi_smoke] GetNetworkParams   = ");
+        SmokeOut("[iphlpapi_smoke] GetNetworkParams   = ");
         if (rc == ERROR_SUCCESS)
         {
-            Out("PASS host=\"");
-            Out(info->HostName);
-            Out("\"\r\n");
+            SmokeOut("PASS host=\"");
+            SmokeOut(info->HostName);
+            SmokeOut("\"\r\n");
         }
         else
         {
-            Out("FAIL rc=");
+            SmokeFail("FAIL rc=");
             OutDec(rc);
-            Out("\r\n");
+            SmokeOut("\r\n");
         }
     }
 
-    Out("[iphlpapi_smoke] done\r\n");
-    Out("[ring3-iphlpapi-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[iphlpapi_smoke] done\r\n");
+    SmokeFinish("ring3-iphlpapi-smoke");
 }

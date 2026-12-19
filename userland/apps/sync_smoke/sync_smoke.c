@@ -14,16 +14,7 @@
  * All built on the kernel address-keyed wait. Exit 0 = full PASS.
  */
 #define _WIN32_WINNT 0x0A00 /* Win10: WaitOnAddress + condition vars */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0, len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 /* ---- A. CONDITION_VARIABLE + CRITICAL_SECTION ---- */
 static CRITICAL_SECTION g_cs;
@@ -51,7 +42,7 @@ static int test_condvar(void)
     HANDLE t = CreateThread(0, 0, consumer, 0, 0, 0);
     if (t == 0)
     {
-        Out("[sync_smoke] condvar: FAIL (CreateThread)\r\n");
+        SmokeFail("[sync_smoke] condvar: FAIL (CreateThread)\r\n");
         return 1;
     }
     Sleep(50); /* let the consumer reach the wait */
@@ -63,10 +54,10 @@ static int test_condvar(void)
     CloseHandle(t);
     if (g_consumed == 1)
     {
-        Out("[sync_smoke] condvar: PASS\r\n");
+        SmokeOut("[sync_smoke] condvar: PASS\r\n");
         return 0;
     }
-    Out("[sync_smoke] condvar: FAIL (not consumed)\r\n");
+    SmokeFail("[sync_smoke] condvar: FAIL (not consumed)\r\n");
     return 1;
 }
 
@@ -91,7 +82,7 @@ static int test_waitonaddr(void)
     HANDLE t = CreateThread(0, 0, waiter, 0, 0, 0);
     if (t == 0)
     {
-        Out("[sync_smoke] waitonaddr: FAIL (CreateThread)\r\n");
+        SmokeFail("[sync_smoke] waitonaddr: FAIL (CreateThread)\r\n");
         return 1;
     }
     Sleep(50);
@@ -101,10 +92,10 @@ static int test_waitonaddr(void)
     CloseHandle(t);
     if (g_waiter_done == 1 && g_word == 1)
     {
-        Out("[sync_smoke] waitonaddr: PASS\r\n");
+        SmokeOut("[sync_smoke] waitonaddr: PASS\r\n");
         return 0;
     }
-    Out("[sync_smoke] waitonaddr: FAIL\r\n");
+    SmokeFail("[sync_smoke] waitonaddr: FAIL\r\n");
     return 1;
 }
 
@@ -116,21 +107,21 @@ static int test_initonce(void)
     void* ctx = (void*)0;
     if (!InitOnceBeginInitialize(&once, 0, &pending, &ctx) || !pending)
     {
-        Out("[sync_smoke] initonce: FAIL (first begin)\r\n");
+        SmokeFail("[sync_smoke] initonce: FAIL (first begin)\r\n");
         return 1;
     }
     if (!InitOnceComplete(&once, 0, (void*)0))
     {
-        Out("[sync_smoke] initonce: FAIL (complete)\r\n");
+        SmokeFail("[sync_smoke] initonce: FAIL (complete)\r\n");
         return 1;
     }
     pending = TRUE;
     if (!InitOnceBeginInitialize(&once, 0, &pending, &ctx) || pending)
     {
-        Out("[sync_smoke] initonce: FAIL (second begin should not be pending)\r\n");
+        SmokeFail("[sync_smoke] initonce: FAIL (second begin should not be pending)\r\n");
         return 1;
     }
-    Out("[sync_smoke] initonce: PASS\r\n");
+    SmokeOut("[sync_smoke] initonce: PASS\r\n");
     return 0;
 }
 
@@ -203,7 +194,7 @@ static int test_srw_shared(void)
             WaitForSingleObject(t2, INFINITE);
             CloseHandle(t2);
         }
-        Out("[sync_smoke] srw_shared: FAIL (CreateThread)\r\n");
+        SmokeFail("[sync_smoke] srw_shared: FAIL (CreateThread)\r\n");
         return 1;
     }
 
@@ -215,17 +206,17 @@ static int test_srw_shared(void)
     /* After both readers release, exclusive acquire must succeed cleanly. */
     if (!TryAcquireSRWLockExclusive(&g_srw_shared))
     {
-        Out("[sync_smoke] srw_shared: FAIL (lock still held after release)\r\n");
+        SmokeFail("[sync_smoke] srw_shared: FAIL (lock still held after release)\r\n");
         return 1;
     }
     ReleaseSRWLockExclusive(&g_srw_shared);
 
     if (g_srw_shared_fail == 0 && g_srw_readers_verified == 2)
     {
-        Out("[sync_smoke] srw_shared: PASS\r\n");
+        SmokeOut("[sync_smoke] srw_shared: PASS\r\n");
         return 0;
     }
-    Out("[sync_smoke] srw_shared: FAIL (readers did not overlap)\r\n");
+    SmokeFail("[sync_smoke] srw_shared: FAIL (readers did not overlap)\r\n");
     return 1;
 }
 
@@ -262,13 +253,13 @@ static int test_srw_exclusive(void)
 
     if (!TryAcquireSRWLockExclusive(&g_srw_excl))
     {
-        Out("[sync_smoke] srw_exclusive: FAIL (initial try)\r\n");
+        SmokeFail("[sync_smoke] srw_exclusive: FAIL (initial try)\r\n");
         return 1;
     }
     if (TryAcquireSRWLockExclusive(&g_srw_excl) || TryAcquireSRWLockShared(&g_srw_excl))
     {
         ReleaseSRWLockExclusive(&g_srw_excl);
-        Out("[sync_smoke] srw_exclusive: FAIL (contended try succeeded)\r\n");
+        SmokeFail("[sync_smoke] srw_exclusive: FAIL (contended try succeeded)\r\n");
         return 1;
     }
     ReleaseSRWLockExclusive(&g_srw_excl);
@@ -287,7 +278,7 @@ static int test_srw_exclusive(void)
             WaitForSingleObject(t2, INFINITE);
             CloseHandle(t2);
         }
-        Out("[sync_smoke] srw_exclusive: FAIL (CreateThread)\r\n");
+        SmokeFail("[sync_smoke] srw_exclusive: FAIL (CreateThread)\r\n");
         return 1;
     }
 
@@ -298,10 +289,10 @@ static int test_srw_exclusive(void)
 
     if (g_srw_excl_violation == 0 && g_srw_excl_counter == 128)
     {
-        Out("[sync_smoke] srw_exclusive: PASS\r\n");
+        SmokeOut("[sync_smoke] srw_exclusive: PASS\r\n");
         return 0;
     }
-    Out("[sync_smoke] srw_exclusive: FAIL (exclusion violated)\r\n");
+    SmokeFail("[sync_smoke] srw_exclusive: FAIL (exclusion violated)\r\n");
     return 1;
 }
 
@@ -371,7 +362,7 @@ static int test_srw_condvar_shared(void)
             WaitForSingleObject(t2, INFINITE);
             CloseHandle(t2);
         }
-        Out("[sync_smoke] srw_condvar_shared: FAIL (CreateThread)\r\n");
+        SmokeFail("[sync_smoke] srw_condvar_shared: FAIL (CreateThread)\r\n");
         return 1;
     }
 
@@ -392,16 +383,16 @@ static int test_srw_condvar_shared(void)
 
     if (g_srw_cv_fail == 0 && g_srw_cv_verified == 2)
     {
-        Out("[sync_smoke] srw_condvar_shared: PASS\r\n");
+        SmokeOut("[sync_smoke] srw_condvar_shared: PASS\r\n");
         return 0;
     }
-    Out("[sync_smoke] srw_condvar_shared: FAIL\r\n");
+    SmokeFail("[sync_smoke] srw_condvar_shared: FAIL\r\n");
     return 1;
 }
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[sync_smoke] starting\r\n");
+    SmokeOut("[sync_smoke] starting\r\n");
     int fail = 0;
     fail |= test_condvar();
     fail |= test_waitonaddr();
@@ -409,7 +400,7 @@ void __cdecl mainCRTStartup(void)
     fail |= test_srw_shared();
     fail |= test_srw_exclusive();
     fail |= test_srw_condvar_shared();
-    Out(fail ? "[sync_smoke] RESULT FAIL\r\n" : "[sync_smoke] RESULT PASS\r\n");
-    Out("[sync_smoke] done\r\n");
-    ExitProcess(fail ? 1u : 0u);
+    SmokeExpect(!(fail), "[sync_smoke] RESULT PASS\r\n", "[sync_smoke] RESULT FAIL\r\n");
+    SmokeOut("[sync_smoke] done\r\n");
+    SmokeExit();
 }

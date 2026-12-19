@@ -11,17 +11,7 @@
  *
  * v0: malloc/HeapAlloc work. Validation / introspection mostly STUB.
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 static int CheckAllocations(HANDLE ph)
 {
@@ -41,13 +31,13 @@ static int CheckAllocations(HANDLE ph)
         blocks[i] = HeapAlloc(ph, 0, size);
         if (!blocks[i])
         {
-            Out("[heap_smoke] FAIL allocating simultaneous heap blocks\r\n");
+            SmokeFail("[heap_smoke] FAIL allocating simultaneous heap blocks\r\n");
             ok = 0;
             break;
         }
         if (((SIZE_T)blocks[i] & 15) != 0)
         {
-            Out("[heap_smoke] FAIL HeapAlloc alignment\r\n");
+            SmokeFail("[heap_smoke] FAIL HeapAlloc alignment\r\n");
             ok = 0;
         }
         if (i >= odd_count)
@@ -60,14 +50,14 @@ static int CheckAllocations(HANDLE ph)
     {
         if (blocks[i][0] != (unsigned char)(0x10 + i) || blocks[i][block_size - 1] != (unsigned char)(0xE0 - i))
         {
-            Out("[heap_smoke] FAIL 320 KiB heap sentinels\r\n");
+            SmokeFail("[heap_smoke] FAIL 320 KiB heap sentinels\r\n");
             ok = 0;
         }
     }
     for (unsigned i = 0; i < count && blocks[i]; ++i)
         if (!HeapFree(ph, 0, blocks[i]))
         {
-            Out("[heap_smoke] FAIL HeapFree after growth\r\n");
+            SmokeFail("[heap_smoke] FAIL HeapFree after growth\r\n");
             ok = 0;
         }
     return ok;
@@ -76,31 +66,31 @@ static int CheckAllocations(HANDLE ph)
 void __cdecl mainCRTStartup(void)
 {
     int all_ok = 1;
-    Out("[heap_smoke] starting\r\n");
+    SmokeOut("[heap_smoke] starting\r\n");
 
     HANDLE ph = GetProcessHeap();
-    Out("[heap_smoke] GetProcessHeap     = ");
-    Out(ph != NULL ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[heap_smoke] GetProcessHeap     = ");
+    SmokeExpect(ph != NULL, "PASS\r\n", "FAIL\r\n");
     if (!ph)
-        ExitProcess(1);
+        SmokeFinish("ring3-heap-smoke");
 
     /* HeapAlloc + HeapSize. */
     unsigned char* p = HeapAlloc(ph, 0, 256);
-    Out("[heap_smoke] HeapAlloc(256)     = ");
-    Out(p != NULL ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[heap_smoke] HeapAlloc(256)     = ");
+    SmokeExpect(p != NULL, "PASS\r\n", "FAIL\r\n");
     all_ok &= p != NULL;
 
     if (p != NULL)
     {
         SIZE_T sz = HeapSize(ph, 0, p);
-        Out("[heap_smoke] HeapSize           = ");
+        SmokeOut("[heap_smoke] HeapSize           = ");
         int size_ok = sz != (SIZE_T)-1 && sz >= 256;
-        Out(size_ok ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeExpect(size_ok, "PASS\r\n", "FAIL\r\n");
         all_ok &= size_ok;
 
         BOOL valid = HeapValidate(ph, 0, p);
-        Out("[heap_smoke] HeapValidate       = ");
-        Out(valid ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[heap_smoke] HeapValidate       = ");
+        SmokeExpect(valid, "PASS\r\n", "FAIL\r\n");
         all_ok &= valid != FALSE;
 
         for (unsigned i = 0; i < 256; ++i)
@@ -117,8 +107,8 @@ void __cdecl mainCRTStartup(void)
         else
             all_ok = 0;
         unsigned char* q = HeapReAlloc(ph, HEAP_ZERO_MEMORY, p, 1024);
-        Out("[heap_smoke] HeapReAlloc(1024)  = ");
-        Out(q != NULL ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[heap_smoke] HeapReAlloc(1024)  = ");
+        SmokeExpect(q != NULL, "PASS\r\n", "FAIL\r\n");
 
         if (q)
         {
@@ -130,7 +120,7 @@ void __cdecl mainCRTStartup(void)
                     contents_ok = 0;
             }
             if (!contents_ok)
-                Out("[heap_smoke] FAIL HeapReAlloc prefix or zeroed tail\r\n");
+                SmokeFail("[heap_smoke] FAIL HeapReAlloc prefix or zeroed tail\r\n");
             all_ok &= contents_ok;
             p = q;
         }
@@ -143,8 +133,8 @@ void __cdecl mainCRTStartup(void)
     /* HeapCompact. */
     {
         SIZE_T n = HeapCompact(ph, 0);
-        Out("[heap_smoke] HeapCompact        = ");
-        Out("PASS (returned)\r\n");
+        SmokeOut("[heap_smoke] HeapCompact        = ");
+        SmokeOut("returned\r\n");
         (void)n;
     }
 
@@ -152,18 +142,16 @@ void __cdecl mainCRTStartup(void)
     {
         HANDLE bufs[8];
         DWORD n = GetProcessHeaps(8, bufs);
-        Out("[heap_smoke] GetProcessHeaps    = ");
-        Out(n > 0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[heap_smoke] GetProcessHeaps    = ");
+        SmokeExpect(n > 0, "PASS\r\n", "FAIL\r\n");
         all_ok &= n > 0;
     }
 
     all_ok &= CheckAllocations(ph);
-    Out("[heap_smoke] done\r\n");
+    SmokeOut("[heap_smoke] done\r\n");
     if (!all_ok)
     {
-        Out("[ring3-heap-smoke] FAIL\r\n");
-        ExitProcess(1);
+        SmokeAbort("ring3-heap-smoke", "");
     }
-    Out("[ring3-heap-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeFinish("ring3-heap-smoke");
 }

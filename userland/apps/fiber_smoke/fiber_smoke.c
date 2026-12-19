@@ -29,7 +29,7 @@
  *   [fiber_smoke] fiberB: FlsSet(B)    = PASS
  *   [fiber_smoke] back in A
  *   [fiber_smoke] FlsGetValue(A)       = PASS (0xAAAA preserved)
- *   [fiber_smoke] DeleteFiber(B)       = PASS
+ *   [fiber_smoke] DeleteFiber(B)       = returned
  *   [fiber_smoke] FlsFree              = PASS
  *   [fiber_smoke] ConvertFiberToThread = PASS
  *   [fiber_smoke] IsThreadAFiber(rev)  = PASS (FALSE)
@@ -39,23 +39,13 @@
  *   [fiber_smoke] done
  *   [ring3-fiber-smoke] PASS
  */
-#include <windows.h>
+#include "smoke_common.h"
 
 /* mingw's winbase.h does not declare IsThreadAFiber (it lives in the
  * Vista+ fibersapi surface); a compatible redeclaration is harmless. */
 WINBASEAPI BOOL WINAPI IsThreadAFiber(void);
 
 #define FIBER_SMOKE_ERROR_ALREADY_THREAD 1281u
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
 
 /* Shared state: fiber A's address so B can switch back. */
 static void* g_fiberA;
@@ -65,17 +55,17 @@ static int g_fiberB_ran;
 static void __stdcall FiberBProc(void* param)
 {
     (void)param;
-    Out("[fiber_smoke] fiberB: running\r\n");
+    SmokeOut("[fiber_smoke] fiberB: running\r\n");
 
     /* FLS slot should be 0 in B (B hasn't set it yet). */
     void* bval = FlsGetValue(g_flsSlot);
-    Out("[fiber_smoke] fiberB: FlsGet       = ");
-    Out(bval == (void*)0 ? "PASS (isolated)\r\n" : "FAIL\r\n");
+    SmokeOut("[fiber_smoke] fiberB: FlsGet       = ");
+    SmokeExpect(bval == (void*)0, "PASS (isolated)\r\n", "FAIL\r\n");
 
     /* Set B's own FLS value. */
     BOOL ok = FlsSetValue(g_flsSlot, (void*)0xBBBB);
-    Out("[fiber_smoke] fiberB: FlsSet(B)    = ");
-    Out(ok ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[fiber_smoke] fiberB: FlsSet(B)    = ");
+    SmokeExpect(ok, "PASS\r\n", "FAIL\r\n");
 
     g_fiberB_ran = 1;
 
@@ -90,67 +80,67 @@ static void __stdcall FiberBProc(void* param)
 void __cdecl mainCRTStartup(void)
 {
     int all_pass = 1;
-    Out("[fiber_smoke] starting\r\n");
+    SmokeOut("[fiber_smoke] starting\r\n");
 
     /* 0. A plain thread is not a fiber yet. */
-    Out("[fiber_smoke] IsThreadAFiber(pre)  = ");
+    SmokeOut("[fiber_smoke] IsThreadAFiber(pre)  = ");
     if (!IsThreadAFiber())
     {
-        Out("PASS (FALSE)\r\n");
+        SmokeOut("PASS (FALSE)\r\n");
     }
     else
     {
-        Out("FAIL\r\n");
+        SmokeFail("FAIL\r\n");
         all_pass = 0;
     }
 
     /* 1. Convert this thread into fiber A. */
     g_fiberA = ConvertThreadToFiber((void*)0xA0A0);
-    Out("[fiber_smoke] ConvertThreadToFiber = ");
+    SmokeOut("[fiber_smoke] ConvertThreadToFiber = ");
     if (g_fiberA != (void*)0)
     {
-        Out("PASS\r\n");
+        SmokeOut("PASS\r\n");
     }
     else
     {
-        Out("FAIL\r\n");
+        SmokeFail("FAIL\r\n");
         all_pass = 0;
     }
 
-    Out("[fiber_smoke] IsThreadAFiber(post) = ");
+    SmokeOut("[fiber_smoke] IsThreadAFiber(post) = ");
     if (IsThreadAFiber())
     {
-        Out("PASS (TRUE)\r\n");
+        SmokeOut("PASS (TRUE)\r\n");
     }
     else
     {
-        Out("FAIL\r\n");
+        SmokeFail("FAIL\r\n");
         all_pass = 0;
     }
 
     /* 2. Create fiber B. */
     void* fiberB = CreateFiber(0, FiberBProc, (void*)0xB0B0);
-    Out("[fiber_smoke] CreateFiber          = ");
+    SmokeOut("[fiber_smoke] CreateFiber          = ");
     if (fiberB != (void*)0)
     {
-        Out("PASS\r\n");
+        SmokeOut("PASS\r\n");
     }
     else
     {
-        Out("FAIL\r\n");
+        SmokeFail("FAIL\r\n");
         all_pass = 0;
     }
 
     /* 3. Allocate an FLS slot. */
     g_flsSlot = FlsAlloc(NULL);
-    Out("[fiber_smoke] FlsAlloc             = ");
+    SmokeOut("[fiber_smoke] FlsAlloc             = ");
     if (g_flsSlot != FLS_OUT_OF_INDEXES)
     {
-        Out("PASS\r\n");
+        SmokeOut("PASS\r\n");
     }
     else
     {
-        Out("FAIL\r\n");
+        SmokeFail("FAIL\r\n");
         all_pass = 0;
     }
 
@@ -158,8 +148,8 @@ void __cdecl mainCRTStartup(void)
     {
         /* 4. Set FLS value in fiber A. */
         BOOL set_ok = FlsSetValue(g_flsSlot, (void*)0xAAAA);
-        Out("[fiber_smoke] FlsSetValue(A)       = ");
-        Out(set_ok ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[fiber_smoke] FlsSetValue(A)       = ");
+        SmokeExpect(set_ok, "PASS\r\n", "FAIL\r\n");
         if (!set_ok)
             all_pass = 0;
 
@@ -167,34 +157,34 @@ void __cdecl mainCRTStartup(void)
         SwitchToFiber(fiberB);
 
         /* 6. Back in A -- verify our FLS is still 0xAAAA. */
-        Out("[fiber_smoke] back in A\r\n");
+        SmokeOut("[fiber_smoke] back in A\r\n");
         void* aval = FlsGetValue(g_flsSlot);
-        Out("[fiber_smoke] FlsGetValue(A)       = ");
+        SmokeOut("[fiber_smoke] FlsGetValue(A)       = ");
         if (aval == (void*)0xAAAA)
         {
-            Out("PASS (0xAAAA preserved)\r\n");
+            SmokeOut("PASS (0xAAAA preserved)\r\n");
         }
         else
         {
-            Out("FAIL\r\n");
+            SmokeFail("FAIL\r\n");
             all_pass = 0;
         }
 
         /* Verify B actually ran. */
         if (!g_fiberB_ran)
         {
-            Out("[fiber_smoke] fiberB did not run   = FAIL\r\n");
+            SmokeFail("[fiber_smoke] fiberB did not run   = FAIL\r\n");
             all_pass = 0;
         }
 
         /* 7. Delete fiber B. */
         DeleteFiber(fiberB);
-        Out("[fiber_smoke] DeleteFiber(B)       = PASS\r\n");
+        SmokeOut("[fiber_smoke] DeleteFiber(B)       = returned\r\n");
 
         /* 8. Free the FLS slot. */
         BOOL free_ok = FlsFree(g_flsSlot);
-        Out("[fiber_smoke] FlsFree              = ");
-        Out(free_ok ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[fiber_smoke] FlsFree              = ");
+        SmokeExpect(free_ok, "PASS\r\n", "FAIL\r\n");
         if (!free_ok)
             all_pass = 0;
     }
@@ -202,25 +192,25 @@ void __cdecl mainCRTStartup(void)
     if (g_fiberA)
     {
         /* 9. Revert fiber A to a plain thread (B is already deleted). */
-        Out("[fiber_smoke] ConvertFiberToThread = ");
+        SmokeOut("[fiber_smoke] ConvertFiberToThread = ");
         if (ConvertFiberToThread())
         {
-            Out("PASS\r\n");
+            SmokeOut("PASS\r\n");
         }
         else
         {
-            Out("FAIL\r\n");
+            SmokeFail("FAIL\r\n");
             all_pass = 0;
         }
 
-        Out("[fiber_smoke] IsThreadAFiber(rev)  = ");
+        SmokeOut("[fiber_smoke] IsThreadAFiber(rev)  = ");
         if (!IsThreadAFiber())
         {
-            Out("PASS (FALSE)\r\n");
+            SmokeOut("PASS (FALSE)\r\n");
         }
         else
         {
-            Out("FAIL\r\n");
+            SmokeFail("FAIL\r\n");
             all_pass = 0;
         }
 
@@ -228,43 +218,43 @@ void __cdecl mainCRTStartup(void)
         SetLastError(0);
         const BOOL again = ConvertFiberToThread();
         const DWORD again_err = GetLastError();
-        Out("[fiber_smoke] ConvertFiberToThread(again) = ");
+        SmokeOut("[fiber_smoke] ConvertFiberToThread(again) = ");
         if (!again && again_err == FIBER_SMOKE_ERROR_ALREADY_THREAD)
         {
-            Out("PASS (ERROR_ALREADY_THREAD)\r\n");
+            SmokeOut("PASS (ERROR_ALREADY_THREAD)\r\n");
         }
         else
         {
-            Out("FAIL\r\n");
+            SmokeFail("FAIL\r\n");
             all_pass = 0;
         }
 
         /* 11. The reverted thread converts cleanly again, and reverts again. */
         void* fiberA2 = ConvertThreadToFiber((void*)0xA2A2);
-        Out("[fiber_smoke] ConvertThreadToFiber(re) = ");
+        SmokeOut("[fiber_smoke] ConvertThreadToFiber(re) = ");
         if (fiberA2 != (void*)0 && IsThreadAFiber())
         {
-            Out("PASS\r\n");
+            SmokeOut("PASS\r\n");
         }
         else
         {
-            Out("FAIL\r\n");
+            SmokeFail("FAIL\r\n");
             all_pass = 0;
         }
 
-        Out("[fiber_smoke] ConvertFiberToThread(re) = ");
+        SmokeOut("[fiber_smoke] ConvertFiberToThread(re) = ");
         if (fiberA2 != (void*)0 && ConvertFiberToThread() && !IsThreadAFiber())
         {
-            Out("PASS\r\n");
+            SmokeOut("PASS\r\n");
         }
         else
         {
-            Out("FAIL\r\n");
+            SmokeFail("FAIL\r\n");
             all_pass = 0;
         }
     }
 
-    Out("[fiber_smoke] done\r\n");
-    Out(all_pass ? "[ring3-fiber-smoke] PASS\r\n" : "[ring3-fiber-smoke] FAIL\r\n");
-    ExitProcess(0);
+    SmokeOut("[fiber_smoke] done\r\n");
+    SmokeExpect(all_pass, "", "[pe-smoke-verdict] label=ring3-fiber-smoke condition-failed \r\n");
+    SmokeFinish("ring3-fiber-smoke");
 }

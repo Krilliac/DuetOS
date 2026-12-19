@@ -15,50 +15,40 @@
  * Most of these are likely STUB today; the value is the boot
  * transcript showing exactly which return real handles vs. NULL.
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[gdi_smoke] starting\r\n");
+    SmokeOut("[gdi_smoke] starting\r\n");
 
     /* GetDC(NULL) — desktop DC. */
     HDC hdc_screen = GetDC(NULL);
-    Out("[gdi_smoke] GetDC(NULL)         = ");
-    Out(hdc_screen != NULL ? "PASS\r\n" : "FAIL/STUB\r\n");
+    SmokeOut("[gdi_smoke] GetDC(NULL)         = ");
+    SmokeExpect(hdc_screen != NULL, "PASS\r\n", "FAIL\r\n");
 
     /* CreateCompatibleDC. */
     HDC mem_dc = CreateCompatibleDC(hdc_screen);
-    Out("[gdi_smoke] CreateCompatibleDC  = ");
-    Out(mem_dc != NULL ? "PASS\r\n" : "FAIL/STUB\r\n");
+    SmokeOut("[gdi_smoke] CreateCompatibleDC  = ");
+    SmokeExpect(mem_dc != NULL, "PASS\r\n", "FAIL\r\n");
 
     /* CreateCompatibleBitmap 32x32. */
     HBITMAP bmp = CreateCompatibleBitmap(hdc_screen, 32, 32);
-    Out("[gdi_smoke] CreateCompatibleBitmap = ");
-    Out(bmp != NULL ? "PASS\r\n" : "FAIL/STUB\r\n");
+    SmokeOut("[gdi_smoke] CreateCompatibleBitmap = ");
+    SmokeExpect(bmp != NULL, "PASS\r\n", "FAIL\r\n");
 
     /* SelectObject. */
     if (mem_dc != NULL && bmp != NULL)
     {
         HBITMAP prev = (HBITMAP)SelectObject(mem_dc, bmp);
-        Out("[gdi_smoke] SelectObject(bitmap)= ");
-        Out(prev != NULL ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[gdi_smoke] SelectObject(bitmap)= ");
+        SmokeExpect(prev != NULL, "PASS\r\n", "FAIL\r\n");
     }
 
     /* GetStockObject. */
     {
         HBRUSH br = (HBRUSH)GetStockObject(WHITE_BRUSH);
-        Out("[gdi_smoke] GetStockObject(WHITE_BRUSH) = ");
-        Out(br != NULL ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[gdi_smoke] GetStockObject(WHITE_BRUSH) = ");
+        SmokeExpect(br != NULL, "PASS\r\n", "FAIL\r\n");
     }
 
     /* GetDeviceCaps. */
@@ -66,33 +56,37 @@ void __cdecl mainCRTStartup(void)
     {
         int w = GetDeviceCaps(hdc_screen, HORZRES);
         int h = GetDeviceCaps(hdc_screen, VERTRES);
-        Out("[gdi_smoke] GetDeviceCaps HORZRES/VERTRES = ");
-        Out(w > 0 && h > 0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[gdi_smoke] GetDeviceCaps HORZRES/VERTRES = ");
+        SmokeExpect(w > 0 && h > 0, "PASS\r\n", "FAIL\r\n");
     }
 
-    /* ExtTextOutA with three clip-rect probes against the desktop
-     * DC. Visual output isn't checked here — just that the early-out
-     * paths return TRUE (call succeeded at drawing the trimmed
-     * substring) instead of FALSE (call failed). */
+    /* ExtTextOutA with three clip-rect probes against the desktop DC.
+     * STUB/GAP (Win32-Surface-Status.md, gdi32 "ExtTextOutA/W" desktop-DC
+     * row): gdi32's draw-into-window helpers reject a DC that is not tagged
+     * with a window (GetDC(NULL) yields hwnd 0), so every probe returns
+     * FALSE here. That is the asserted stub contract; a real window DC is
+     * covered by surface_smoke / windowed_hello. When the desktop DC becomes
+     * a draw target these checks flip and must be upgraded to the Win32
+     * contract (TRUE for all three). */
     if (hdc_screen != NULL)
     {
         const char* msg = "ABC";
         /* (a) no clip flag → just draw, must succeed. */
         BOOL r1 = ExtTextOutA(hdc_screen, 0, 0, 0, NULL, msg, 3, NULL);
-        Out("[gdi_smoke] ExtTextOutA(no-clip)  = ");
-        Out(r1 ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[gdi_smoke] ExtTextOutA(no-clip)  = ");
+        SmokeExpect(!r1, "PASS (stub-contract)\r\n", "FAIL\r\n");
         /* (b) ETO_CLIPPED with rect that fully rejects → return TRUE,
          *     drew nothing. Rect right < x means no horizontal room. */
         RECT rj = {0, 0, 0, 0};
         BOOL r2 = ExtTextOutA(hdc_screen, 100, 100, 0x4 /* ETO_CLIPPED */, &rj, msg, 3, NULL);
-        Out("[gdi_smoke] ExtTextOutA(reject)   = ");
-        Out(r2 ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[gdi_smoke] ExtTextOutA(reject)   = ");
+        SmokeExpect(!r2, "PASS (stub-contract)\r\n", "FAIL\r\n");
         /* (c) ETO_CLIPPED with rect that admits 2 of 3 cells (16 px wide
          *     starting at x=0) → return TRUE, draws the first two chars. */
         RECT rt = {0, 0, 16, 16};
         BOOL r3 = ExtTextOutA(hdc_screen, 0, 0, 0x4, &rt, msg, 3, NULL);
-        Out("[gdi_smoke] ExtTextOutA(trunc)    = ");
-        Out(r3 ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[gdi_smoke] ExtTextOutA(trunc)    = ");
+        SmokeExpect(!r3, "PASS (stub-contract)\r\n", "FAIL\r\n");
     }
 
     /* Path curve recording, FlattenPath, WidenPath, FillPath, and Arc. */
@@ -151,14 +145,14 @@ void __cdecl mainCRTStartup(void)
                 DeleteObject(wide_pen);
         }
 
-        Out("[gdi_smoke] Path PolyBezier/GetPath = ");
-        Out(ok_bez_rec ? "PASS\r\n" : "FAIL\r\n");
-        Out("[gdi_smoke] Path FlattenPath        = ");
-        Out(ok_flatten ? "PASS\r\n" : "FAIL\r\n");
-        Out("[gdi_smoke] Path WidenPath          = ");
-        Out(ok_widen ? "PASS\r\n" : "FAIL\r\n");
-        Out("[gdi_smoke] Path FillPath(widened)  = ");
-        Out(ok_fill ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[gdi_smoke] Path PolyBezier/GetPath = ");
+        SmokeExpect(ok_bez_rec, "PASS\r\n", "FAIL\r\n");
+        SmokeOut("[gdi_smoke] Path FlattenPath        = ");
+        SmokeExpect(ok_flatten, "PASS\r\n", "FAIL\r\n");
+        SmokeOut("[gdi_smoke] Path WidenPath          = ");
+        SmokeExpect(ok_widen, "PASS\r\n", "FAIL\r\n");
+        SmokeOut("[gdi_smoke] Path FillPath(widened)  = ");
+        SmokeExpect(ok_fill, "PASS\r\n", "FAIL\r\n");
 
         /* (2) BeginPath -> Arc -> EndPath -> FlattenPath -> StrokePath. */
         int ok_arc = 0;
@@ -177,8 +171,8 @@ void __cdecl mainCRTStartup(void)
                 AbortPath(hdc_screen);
             }
         }
-        Out("[gdi_smoke] Path Arc/Flatten/Stroke = ");
-        Out(ok_arc ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[gdi_smoke] Path Arc/Flatten/Stroke = ");
+        SmokeExpect(ok_arc, "PASS\r\n", "FAIL\r\n");
 
         path_ok = (ok_bez_rec && ok_flatten && ok_widen && ok_fill && ok_arc);
     }
@@ -187,28 +181,26 @@ void __cdecl mainCRTStartup(void)
     if (bmp != NULL)
     {
         BOOL d = DeleteObject(bmp);
-        Out("[gdi_smoke] DeleteObject        = ");
-        Out(d ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[gdi_smoke] DeleteObject        = ");
+        SmokeExpect(d, "PASS\r\n", "FAIL\r\n");
     }
     if (mem_dc != NULL)
     {
         BOOL d = DeleteDC(mem_dc);
-        Out("[gdi_smoke] DeleteDC            = ");
-        Out(d ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[gdi_smoke] DeleteDC            = ");
+        SmokeExpect(d, "PASS\r\n", "FAIL\r\n");
     }
     if (hdc_screen != NULL)
     {
         int r = ReleaseDC(NULL, hdc_screen);
-        Out("[gdi_smoke] ReleaseDC           = ");
-        Out(r != 0 ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[gdi_smoke] ReleaseDC           = ");
+        SmokeExpect(r != 0, "PASS\r\n", "FAIL\r\n");
     }
 
-    Out("[gdi_smoke] done\r\n");
+    SmokeOut("[gdi_smoke] done\r\n");
     if (path_ok)
     {
-        Out("[ring3-gdi-smoke] PASS\r\n");
-        ExitProcess(0);
+        SmokeFinish("ring3-gdi-smoke");
     }
-    Out("[ring3-gdi-smoke] FAIL\r\n");
-    ExitProcess(1);
+    SmokeAbort("ring3-gdi-smoke", "");
 }

@@ -5,48 +5,37 @@
  *   mbstowcs / wcstombs
  *   _setmbcp / _getmbcp
  */
-#include <windows.h>
+#include "smoke_common.h"
 #include <stdlib.h>
 #include <mbctype.h> /* _getmbcp / _setmbcp */
 
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
-
 void __cdecl mainCRTStartup(void)
 {
-    Out("[mbcs_smoke] starting\r\n");
+    SmokeOut("[mbcs_smoke] starting\r\n");
 
     /* mbstowcs. */
     {
         wchar_t wbuf[16] = {0};
         size_t n = mbstowcs(wbuf, "hello", 16);
-        Out("[mbcs_smoke] mbstowcs            = ");
-        Out(n == 5 && wbuf[0] == 'h' ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[mbcs_smoke] mbstowcs            = ");
+        SmokeExpect(n == 5 && wbuf[0] == 'h', "PASS\r\n", "FAIL\r\n");
     }
 
     /* wcstombs. */
     {
         char abuf[16] = {0};
         size_t n = wcstombs(abuf, L"hello", 16);
-        Out("[mbcs_smoke] wcstombs            = ");
-        Out(n == 5 && abuf[0] == 'h' ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[mbcs_smoke] wcstombs            = ");
+        SmokeExpect(n == 5 && abuf[0] == 'h', "PASS\r\n", "FAIL\r\n");
     }
 
     /* _getmbcp. */
     {
         int cp = _getmbcp();
-        Out("[mbcs_smoke] _getmbcp            = ");
-        Out(cp >= 0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[mbcs_smoke] _getmbcp            = ");
+        SmokeExpect(cp >= 0, "PASS\r\n", "FAIL\r\n");
     }
 
-    Out("[mbcs_smoke] done\r\n");
-    Out("[ring3-mbcs-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[mbcs_smoke] done\r\n");
+    SmokeFinish("ring3-mbcs-smoke");
 }

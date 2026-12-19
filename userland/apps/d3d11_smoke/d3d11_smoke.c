@@ -16,20 +16,11 @@
  * Slot indices match D3D11SwapChainVtbl / ID3D11ContextVtbl /
  * ID3D11DeviceVtbl in userland/libs/d3d11/d3d11.c.
  */
-#include <windows.h>
+#include "smoke_common.h"
 
 extern long D3D11CreateDeviceAndSwapChain(void* adapter, INT driver_type, void* sw, UINT flags, const void* fls,
                                           UINT nfls, UINT sdk, const void* desc, void** swap, void** dev,
                                           UINT* obtained, void** ctx);
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0, len = 0;
-    while (s[len])
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
 
 /* SYS_VK_CALL (211) — read one Vulkan ICD stats counter by id.
  * Kernel convention: rdi = op (9 = GetStatsCounter), counter id in
@@ -84,7 +75,7 @@ typedef struct
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[d3d11_smoke] starting\r\n");
+    SmokeOut("[d3d11_smoke] starting\r\n");
 
     ScDesc desc;
     BYTE* p = (BYTE*)&desc;
@@ -106,13 +97,12 @@ void __cdecl mainCRTStartup(void)
     void* ctx = NULL;
     UINT got_fl = 0;
     long hr = D3D11CreateDeviceAndSwapChain(NULL, 0, NULL, 0, NULL, 0, 0, &desc, &sc, &dev, &got_fl, &ctx);
-    Out("[d3d11_smoke] CreateDeviceAndSwapChain = ");
-    Out((hr == 0 && sc && dev && ctx) ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[d3d11_smoke] CreateDeviceAndSwapChain = ");
+    SmokeExpect((hr == 0 && sc && dev && ctx), "PASS\r\n", "FAIL\r\n");
     if (hr != 0 || !sc || !dev || !ctx)
     {
-        Out("[d3d11_smoke] aborting\r\n");
-        Out("[ring3-d3d11-smoke] FAIL createdevice\r\n");
-        ExitProcess(1);
+        SmokeOut("[d3d11_smoke] aborting\r\n");
+        SmokeAbort("ring3-d3d11-smoke", "createdevice");
     }
 
     void** sc_vt = *(void***)sc;
@@ -123,21 +113,21 @@ void __cdecl mainCRTStartup(void)
     void* tex = NULL;
     typedef long (*PFN_GetBuffer)(void*, UINT, const GUID*, void**);
     hr = ((PFN_GetBuffer)sc_vt[9])(sc, 0, &kIidTex2D, &tex);
-    Out("[d3d11_smoke] SwapChain::GetBuffer    = ");
-    Out((hr == 0 && tex) ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[d3d11_smoke] SwapChain::GetBuffer    = ");
+    SmokeExpect((hr == 0 && tex), "PASS\r\n", "FAIL\r\n");
 
     /* slot 9 = CreateRenderTargetView (device) */
     void* rtv = NULL;
     typedef long (*PFN_CreateRTV)(void*, void*, const void*, void**);
     hr = ((PFN_CreateRTV)dev_vt[9])(dev, tex, NULL, &rtv);
-    Out("[d3d11_smoke] Device::CreateRTV       = ");
-    Out((hr == 0 && rtv) ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[d3d11_smoke] Device::CreateRTV       = ");
+    SmokeExpect((hr == 0 && rtv), "PASS\r\n", "FAIL\r\n");
 
     /* slot 33 = OMSetRenderTargets (context) */
     void* rtvs[1] = {rtv};
     typedef void (*PFN_OMSet)(void*, UINT, void* const*, void*);
     ((PFN_OMSet)ctx_vt[33])(ctx, 1, rtvs, NULL);
-    Out("[d3d11_smoke] Context::OMSetRT        = PASS (returned)\r\n");
+    SmokeOut("[d3d11_smoke] Context::OMSetRT        = returned\r\n");
 
     /* Baseline kernel-ICD counters — deltas asserted after Present
      * prove the vk back end recorded + replayed real kernel work. */
@@ -149,7 +139,7 @@ void __cdecl mainCRTStartup(void)
     float blue[4] = {0.0f, 0.0f, 1.0f, 1.0f};
     typedef void (*PFN_ClearRTV)(void*, void*, const float*);
     ((PFN_ClearRTV)ctx_vt[50])(ctx, rtv, blue);
-    Out("[d3d11_smoke] Context::ClearRTV       = PASS (returned)\r\n");
+    SmokeOut("[d3d11_smoke] Context::ClearRTV       = returned\r\n");
 
     /* ----- v0.1: cover the geometry path ------------------------- *
      * slot 3 = CreateBuffer(desc, init, **out)
@@ -174,8 +164,8 @@ void __cdecl mainCRTStartup(void)
     void* vb = NULL;
     typedef long (*PFN_CreateBuf)(void*, const void*, const void*, void**);
     hr = ((PFN_CreateBuf)dev_vt[3])(dev, bdesc, srd, &vb);
-    Out("[d3d11_smoke] Device::CreateBuffer    = ");
-    Out((hr == 0 && vb) ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[d3d11_smoke] Device::CreateBuffer    = ");
+    SmokeExpect((hr == 0 && vb), "PASS\r\n", "FAIL\r\n");
 
     /* slot 11 = CreateInputLayout(descs, n, vsCode, vsLen, **out)
      * D3D11_INPUT_ELEMENT_DESC (32 B):
@@ -200,13 +190,13 @@ void __cdecl mainCRTStartup(void)
     void* il = NULL;
     typedef long (*PFN_CreateIL)(void*, const void*, UINT, const void*, SIZE_T, void**);
     hr = ((PFN_CreateIL)dev_vt[11])(dev, ied, 2, NULL, 0, &il);
-    Out("[d3d11_smoke] Device::CreateInputLay  = ");
-    Out((hr == 0 && il) ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[d3d11_smoke] Device::CreateInputLay  = ");
+    SmokeExpect((hr == 0 && il), "PASS\r\n", "FAIL\r\n");
 
     /* slot 17 = IASetInputLayout(il) */
     typedef void (*PFN_IASetIL)(void*, void*);
     ((PFN_IASetIL)ctx_vt[17])(ctx, il);
-    Out("[d3d11_smoke] Context::IASetIL        = PASS (returned)\r\n");
+    SmokeOut("[d3d11_smoke] Context::IASetIL        = returned\r\n");
 
     /* slot 18 = IASetVertexBuffers(start, n, ppVB, pStride, pOffset) */
     void* vbs[1] = {vb};
@@ -214,29 +204,29 @@ void __cdecl mainCRTStartup(void)
     UINT offsets[1] = {0};
     typedef void (*PFN_IASetVB)(void*, UINT, UINT, void* const*, const UINT*, const UINT*);
     ((PFN_IASetVB)ctx_vt[18])(ctx, 0, 1, vbs, strides, offsets);
-    Out("[d3d11_smoke] Context::IASetVB        = PASS (returned)\r\n");
+    SmokeOut("[d3d11_smoke] Context::IASetVB        = returned\r\n");
 
     /* slot 24 = IASetPrimitiveTopology — TRIANGLELIST = 4 */
     typedef void (*PFN_IASetTopo)(void*, UINT);
     ((PFN_IASetTopo)ctx_vt[24])(ctx, 4);
-    Out("[d3d11_smoke] Context::IASetTopo      = PASS (returned)\r\n");
+    SmokeOut("[d3d11_smoke] Context::IASetTopo      = returned\r\n");
 
     /* slot 44 = RSSetViewports — full back buffer */
     float vp[6] = {0.f, 0.f, 32.f, 32.f, 0.f, 1.f};
     typedef void (*PFN_RSSetVP)(void*, UINT, const void*);
     ((PFN_RSSetVP)ctx_vt[44])(ctx, 1, vp);
-    Out("[d3d11_smoke] Context::RSSetVP        = PASS (returned)\r\n");
+    SmokeOut("[d3d11_smoke] Context::RSSetVP        = returned\r\n");
 
     /* slot 13 = Draw(VertexCount, StartVertex) — rasterizes the triangle */
     typedef void (*PFN_Draw)(void*, UINT, UINT);
     ((PFN_Draw)ctx_vt[13])(ctx, 3, 0);
-    Out("[d3d11_smoke] Context::Draw(3)        = PASS (returned)\r\n");
+    SmokeOut("[d3d11_smoke] Context::Draw(3)        = returned\r\n");
 
     /* slot 8 = Present */
     typedef long (*PFN_Present)(void*, UINT, UINT);
     hr = ((PFN_Present)sc_vt[8])(sc, 0, 0);
-    Out("[d3d11_smoke] SwapChain::Present      = ");
-    Out((hr == 0) ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[d3d11_smoke] SwapChain::Present      = ");
+    SmokeExpect((hr == 0), "PASS\r\n", "FAIL\r\n");
 
     /* ----- Vulkan back-end verification --------------------------- *
      * driver_type 0 (UNKNOWN) must have engaged the kernel Vulkan
@@ -251,8 +241,8 @@ void __cdecl mainCRTStartup(void)
     typedef UINT (*PFN_PeekBackend)(void*);
     PFN_PeekBackend peek_backend = d11 ? (PFN_PeekBackend)GetProcAddress(d11, "DuetOS_D3D11_PeekBackendKind") : 0;
     UINT backend_kind = peek_backend ? peek_backend(sc) : 0xFFFFFFFFu;
-    Out("[d3d11_smoke] backend=");
-    Out((backend_kind == 1) ? "vulkan PASS\r\n" : "software FAIL (expected vulkan)\r\n");
+    SmokeOut("[d3d11_smoke] backend=");
+    SmokeExpect((backend_kind == 1), "vulkan PASS\r\n", "software FAIL (expected vulkan)\r\n");
 
     /* Pixel readback through ctx_Map(READ) of the back buffer.
      * Corner (0,0) is outside the triangle → clear blue 0xFF0000FF.
@@ -277,8 +267,8 @@ void __cdecl mainCRTStartup(void)
             }
             ((PFN_Unmap)ctx_vt[15])(ctx, tex, 0);
         }
-        Out("[d3d11_smoke] vk pixel readback       = ");
-        Out(px_ok ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[d3d11_smoke] vk pixel readback       = ");
+        SmokeExpect(px_ok, "PASS\r\n", "FAIL\r\n");
     }
 
     /* Counter deltas: the 32x32 clear replayed exactly w*h image
@@ -290,22 +280,22 @@ void __cdecl mainCRTStartup(void)
         unsigned long long submits1 = VkStat(VKSTAT_QUEUE_SUBMITS);
         int counters_ok =
             (clear_px1 - clear_px0 == 32ULL * 32ULL) && (tris1 - tris0 >= 1ULL) && (submits1 - submits0 >= 1ULL);
-        Out("[d3d11_smoke] vk counter deltas       = ");
-        Out(counters_ok ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[d3d11_smoke] vk counter deltas       = ");
+        SmokeExpect(counters_ok, "PASS\r\n", "FAIL\r\n");
     }
 
     /* slot 37 = GetFeatureLevel */
     typedef UINT (*PFN_GetFL)(void*);
     UINT fl = ((PFN_GetFL)dev_vt[37])(dev);
-    Out("[d3d11_smoke] Device::GetFeatureLevel = ");
-    Out((fl == 0xb000) ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[d3d11_smoke] Device::GetFeatureLevel = ");
+    SmokeExpect((fl == 0xb000), "PASS\r\n", "FAIL\r\n");
 
     /* slot 29 = CheckFormatSupport */
     UINT fmt_supp = 0;
     typedef long (*PFN_CheckFmt)(void*, UINT, UINT*);
     hr = ((PFN_CheckFmt)dev_vt[29])(dev, 87, &fmt_supp);
-    Out("[d3d11_smoke] Device::CheckFmt(BGRA8) = ");
-    Out((hr == 0 && fmt_supp != 0) ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[d3d11_smoke] Device::CheckFmt(BGRA8) = ");
+    SmokeExpect((hr == 0 && fmt_supp != 0), "PASS\r\n", "FAIL\r\n");
 
     /* Release in reverse order. slot 2 = Release. */
     typedef unsigned long (*PFN_Release)(void*);
@@ -316,9 +306,8 @@ void __cdecl mainCRTStartup(void)
     ((PFN_Release)ctx_vt[2])(ctx);
     ((PFN_Release)sc_vt[2])(sc);
     ((PFN_Release)dev_vt[2])(dev);
-    Out("[d3d11_smoke] Release chain           = PASS\r\n");
+    SmokeOut("[d3d11_smoke] Release chain           = returned\r\n");
 
-    Out("[d3d11_smoke] done\r\n");
-    Out("[ring3-d3d11-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[d3d11_smoke] done\r\n");
+    SmokeFinish("ring3-d3d11-smoke");
 }

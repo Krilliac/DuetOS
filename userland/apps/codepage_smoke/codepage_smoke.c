@@ -11,17 +11,7 @@
  *   GetStringTypeW (CT_CTYPE1)
  *   LCMapStringW (LCMAP_LOWERCASE / LCMAP_UPPERCASE)
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 static void OutDec(unsigned long v)
 {
@@ -42,84 +32,83 @@ static void OutDec(unsigned long v)
             buf[len++] = rev[r - 1 - j];
     }
     buf[len] = '\0';
-    Out(buf);
+    SmokeOut(buf);
 }
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[codepage_smoke] starting\r\n");
+    SmokeOut("[codepage_smoke] starting\r\n");
 
     UINT acp = GetACP();
-    Out("[codepage_smoke] GetACP                 = ");
+    SmokeOut("[codepage_smoke] GetACP                 = ");
     if (acp != 0)
     {
-        Out("PASS cp=");
+        SmokeOut("PASS cp=");
         OutDec((unsigned long)acp);
-        Out("\r\n");
+        SmokeOut("\r\n");
     }
     else
     {
-        Out("FAIL\r\n");
+        SmokeFail("FAIL\r\n");
     }
 
     UINT oem = GetOEMCP();
-    Out("[codepage_smoke] GetOEMCP               = ");
+    SmokeOut("[codepage_smoke] GetOEMCP               = ");
     if (oem != 0)
     {
-        Out("PASS cp=");
+        SmokeOut("PASS cp=");
         OutDec((unsigned long)oem);
-        Out("\r\n");
+        SmokeOut("\r\n");
     }
     else
     {
-        Out("FAIL\r\n");
+        SmokeFail("FAIL\r\n");
     }
 
     /* CPINFO for the active code page. */
     {
         CPINFO info = {0};
         BOOL ok = GetCPInfo(CP_ACP, &info);
-        Out("[codepage_smoke] GetCPInfo(CP_ACP)      = ");
-        Out(ok && info.MaxCharSize > 0 ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[codepage_smoke] GetCPInfo(CP_ACP)      = ");
+        SmokeExpect(ok && info.MaxCharSize > 0, "PASS\r\n", "FAIL\r\n");
     }
 
     /* Bogus codepage — should be invalid. */
     {
         BOOL ok = IsValidCodePage(99999);
-        Out("[codepage_smoke] IsValidCodePage(99999) = ");
-        Out(!ok ? "PASS (invalid, as expected)\r\n" : "FAIL\r\n");
+        SmokeOut("[codepage_smoke] IsValidCodePage(99999) = ");
+        SmokeExpect(!ok, "PASS (invalid, as expected)\r\n", "FAIL\r\n");
     }
 
     /* CP_UTF8 should always be valid. */
     {
         BOOL ok = IsValidCodePage(CP_UTF8);
-        Out("[codepage_smoke] IsValidCodePage(UTF8)  = ");
-        Out(ok ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[codepage_smoke] IsValidCodePage(UTF8)  = ");
+        SmokeExpect(ok, "PASS\r\n", "FAIL\r\n");
     }
 
     /* MultiByteToWideChar required-size mode. */
     {
         int n = MultiByteToWideChar(CP_UTF8, 0, "hello", -1, NULL, 0);
-        Out("[codepage_smoke] MBtoWC sizing          = ");
-        Out(n == 6 ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[codepage_smoke] MBtoWC sizing          = ");
+        SmokeExpect(n == 6, "PASS\r\n", "FAIL\r\n");
     }
 
     /* WideCharToMultiByte required-size mode. */
     {
         int n = WideCharToMultiByte(CP_UTF8, 0, L"hello", -1, NULL, 0, NULL, NULL);
-        Out("[codepage_smoke] WCtoMB sizing          = ");
-        Out(n == 6 ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[codepage_smoke] WCtoMB sizing          = ");
+        SmokeExpect(n == 6, "PASS\r\n", "FAIL\r\n");
     }
 
     /* LCMapStringW LOWER. */
     {
         WCHAR out_buf[16] = {0};
         int n = LCMapStringW(LOCALE_USER_DEFAULT, LCMAP_LOWERCASE, L"HELLO", -1, out_buf, 16);
-        Out("[codepage_smoke] LCMapStringW(LOWER)    = ");
-        Out(n == 6 && out_buf[0] == 'h' ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[codepage_smoke] LCMapStringW(LOWER)    = ");
+        SmokeExpect(n == 6 && out_buf[0] == 'h', "PASS\r\n", "FAIL\r\n");
     }
 
-    Out("[codepage_smoke] done\r\n");
-    Out("[ring3-codepage-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[codepage_smoke] done\r\n");
+    SmokeFinish("ring3-codepage-smoke");
 }

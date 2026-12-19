@@ -7583,3 +7583,23 @@ target_sources(test_p256_ecdh PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/crypto/p
 target_sources(test_trash_w2m PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/security/canary.cpp")
 host_kernel_function(trash_w2m apps/files.cpp "bool TreeScreenNewPath" l05_fc4_files_screen_new)
 fuvm_extract_span(trash_w2m apps/files.cpp "bool FatTargetProtected(const char* path)\n{" "\n}" l05_fc4_files_fat_protected)
+# L25: PE-compat smoke verdict helper (userland/apps/smoke_common.h) against a
+# recording kernel32 shim: verdict derives from counted checks, single write, exit code.
+add_host_test(smoke_common)
+target_include_directories(test_smoke_common BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/fake_win" "${CMAKE_SOURCE_DIR}/../../userland/apps")
+# L25: dx_demo's D3D12 call sequence replayed against the shipping d3d12.c (C TU, GNU inline asm).
+if(NOT MSVC)
+    add_executable(test_l25_d3d12_draw test_l25_d3d12_draw.c)
+    target_compile_options(
+        test_l25_d3d12_draw
+        PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
+                -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+                -Wno-unused-parameter
+    )
+    # The harness calls the DLL through raw vtable slots (as dx_demo does), which
+    # -fsanitize=function rejects by design, and the PSO desc is read at a byte
+    # offset (348) that is not pointer-aligned; objects live until process exit.
+    target_compile_options(test_l25_d3d12_draw PRIVATE -fno-sanitize=function,alignment)
+    add_test(NAME l25_d3d12_draw COMMAND test_l25_d3d12_draw)
+    set_tests_properties(l25_d3d12_draw PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
+endif()

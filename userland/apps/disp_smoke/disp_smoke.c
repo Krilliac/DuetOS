@@ -7,39 +7,28 @@
  *   GetDpiForSystem
  *   GetDpiForWindow (skipped — needs window)
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[disp_smoke] starting\r\n");
+    SmokeOut("[disp_smoke] starting\r\n");
 
     /* EnumDisplaySettingsW for current mode. */
     {
         DEVMODEW dm = {0};
         dm.dmSize = sizeof(dm);
         BOOL ok = EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm);
-        Out("[disp_smoke] EnumDisplaySettingsW = ");
-        Out(ok ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[disp_smoke] EnumDisplaySettingsW = ");
+        SmokeExpect(ok, "PASS\r\n", "FAIL\r\n");
     }
 
     /* GetDpiForSystem. */
     {
         UINT dpi = GetDpiForSystem();
-        Out("[disp_smoke] GetDpiForSystem      = ");
-        Out(dpi > 0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[disp_smoke] GetDpiForSystem      = ");
+        SmokeExpect(dpi > 0, "PASS\r\n", "FAIL\r\n");
     }
 
-    Out("[disp_smoke] done\r\n");
-    Out("[ring3-disp-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[disp_smoke] done\r\n");
+    SmokeFinish("ring3-disp-smoke");
 }

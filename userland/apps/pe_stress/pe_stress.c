@@ -18,7 +18,7 @@
  * runs.
  */
 
-#include <windows.h>
+#include "smoke_common.h"
 
 #define WORKER_COUNT 5
 #define DEFAULT_RUN_MS 2000
@@ -29,16 +29,6 @@ static volatile LONG g_mutex_iters;
 static volatile LONG g_event_iters;
 static volatile LONG g_file_iters;
 static volatile LONG g_reg_iters;
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
 
 static void OutDec(LONG v)
 {
@@ -51,7 +41,7 @@ static void OutDec(LONG v)
     }
     else if (v < 0)
     {
-        Out("-");
+        SmokeOut("-");
         v = -v;
     }
     while (v > 0 && pos >= 0)
@@ -59,7 +49,7 @@ static void OutDec(LONG v)
         buf[pos--] = '0' + (char)(v % 10);
         v /= 10;
     }
-    Out(&buf[pos + 1]);
+    SmokeOut(&buf[pos + 1]);
 }
 
 /* Heap worker: alternate small + large allocations, validate
@@ -203,14 +193,13 @@ static int worker_progress_ok(void)
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[pe_stress] starting\r\n");
+    SmokeOut("[pe_stress] starting\r\n");
 
     g_run_event = CreateEventW(0, TRUE /* manual */, FALSE, 0);
     if (g_run_event == 0)
     {
-        Out("[pe_stress] CreateEventW failed\r\n");
-        Out("[ring3-pe-stress] FAIL create-event\r\n");
-        ExitProcess(1);
+        SmokeOut("[pe_stress] CreateEventW failed\r\n");
+        SmokeAbort("ring3-pe-stress", "create-event");
     }
 
     HANDLE workers[WORKER_COUNT] = {0};
@@ -224,9 +213,8 @@ void __cdecl mainCRTStartup(void)
     {
         if (workers[i] == 0)
         {
-            Out("[pe_stress] CreateThread failed\r\n");
-            Out("[ring3-pe-stress] FAIL create-thread\r\n");
-            ExitProcess(2);
+            SmokeOut("[pe_stress] CreateThread failed\r\n");
+            SmokeAbort("ring3-pe-stress", "create-thread");
         }
     }
 
@@ -241,25 +229,23 @@ void __cdecl mainCRTStartup(void)
         CloseHandle(workers[i]);
     CloseHandle(g_run_event);
 
-    Out("[pe_stress] heap_iters  = ");
+    SmokeOut("[pe_stress] heap_iters  = ");
     OutDec(g_heap_iters);
-    Out("\r\n[pe_stress] mutex_iters = ");
+    SmokeOut("\r\n[pe_stress] mutex_iters = ");
     OutDec(g_mutex_iters);
-    Out("\r\n[pe_stress] event_iters = ");
+    SmokeOut("\r\n[pe_stress] event_iters = ");
     OutDec(g_event_iters);
-    Out("\r\n[pe_stress] file_iters  = ");
+    SmokeOut("\r\n[pe_stress] file_iters  = ");
     OutDec(g_file_iters);
-    Out("\r\n[pe_stress] reg_iters   = ");
+    SmokeOut("\r\n[pe_stress] reg_iters   = ");
     OutDec(g_reg_iters);
-    Out("\r\n");
+    SmokeOut("\r\n");
 
     if (!worker_progress_ok())
     {
-        Out("[pe_stress] FAIL: at least one worker stalled\r\n");
-        Out("[ring3-pe-stress] FAIL worker-stalled\r\n");
-        ExitProcess(3);
+        SmokeFail("[pe_stress] FAIL: at least one worker stalled\r\n");
+        SmokeAbort("ring3-pe-stress", "worker-stalled");
     }
-    Out("[pe_stress] done OK\r\n");
-    Out("[ring3-pe-stress] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[pe_stress] done OK\r\n");
+    SmokeFinish("ring3-pe-stress");
 }

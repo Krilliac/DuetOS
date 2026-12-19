@@ -11,33 +11,23 @@
  * "doesn't trap". For an in-process map (which is what most
  * call paths use first), HeapAlloc-aliased Map* should work.
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[ipc_smoke] starting\r\n");
+    SmokeOut("[ipc_smoke] starting\r\n");
 
     /* CreateFileMappingW for an anonymous 64K mapping. */
     HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x10000, L"DuetOSIpcTest");
-    Out("[ipc_smoke] CreateFileMappingW    = ");
-    Out(h != NULL ? "PASS\r\n" : "FAIL/STUB\r\n");
+    SmokeOut("[ipc_smoke] CreateFileMappingW    = ");
+    SmokeExpect(h != NULL, "PASS\r\n", "FAIL\r\n");
 
     if (h != NULL)
     {
         /* MapViewOfFile. */
         void* p = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0x10000);
-        Out("[ipc_smoke] MapViewOfFile         = ");
-        Out(p != NULL ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[ipc_smoke] MapViewOfFile         = ");
+        SmokeExpect(p != NULL, "PASS\r\n", "FAIL\r\n");
 
         if (p != NULL)
         {
@@ -46,24 +36,23 @@ void __cdecl mainCRTStartup(void)
             b[0] = 0xAB;
             b[100] = 0xCD;
             int ok = b[0] == 0xAB && b[100] == 0xCD;
-            Out("[ipc_smoke] mapped round-trip      = ");
-            Out(ok ? "PASS\r\n" : "FAIL\r\n");
+            SmokeOut("[ipc_smoke] mapped round-trip      = ");
+            SmokeExpect(ok, "PASS\r\n", "FAIL\r\n");
 
             UnmapViewOfFile(p);
-            Out("[ipc_smoke] UnmapViewOfFile        = PASS (returned)\r\n");
+            SmokeOut("[ipc_smoke] UnmapViewOfFile        = returned\r\n");
         }
 
         /* OpenFileMappingW for the same name. */
         HANDLE h2 = OpenFileMappingW(FILE_MAP_READ, FALSE, L"DuetOSIpcTest");
-        Out("[ipc_smoke] OpenFileMappingW(name) = ");
-        Out(h2 != NULL ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[ipc_smoke] OpenFileMappingW(name) = ");
+        SmokeExpect(h2 != NULL, "PASS\r\n", "FAIL\r\n");
         if (h2 != NULL)
             CloseHandle(h2);
 
         CloseHandle(h);
     }
 
-    Out("[ipc_smoke] done\r\n");
-    Out("[ring3-ipc-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[ipc_smoke] done\r\n");
+    SmokeFinish("ring3-ipc-smoke");
 }

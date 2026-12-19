@@ -657,6 +657,7 @@ if(MINGW_W64_GCC)
         COMMAND "${DUETOS_SMOKE_PE_BUILD_SCRIPT}" --out-dir "${DUETOS_SMOKE_PE_BUILD_DIR}"
         COMMAND "${CMAKE_COMMAND}" -E touch "${DUETOS_SMOKE_PE_STAMP}"
         DEPENDS "${DUETOS_SMOKE_PE_BUILD_SCRIPT}" ${DUETOS_SMOKE_PE_SOURCES}
+                "${CMAKE_SOURCE_DIR}/userland/apps/smoke_common.h"
         COMMENT "Compiling source-built Win32 smoke PE fixtures"
         VERBATIM)
 else()

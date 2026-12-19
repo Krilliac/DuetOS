@@ -10,46 +10,36 @@
  */
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[winsock_ext_smoke] starting\r\n");
+    SmokeOut("[winsock_ext_smoke] starting\r\n");
 
     WSADATA wsa = {0};
     int rc = WSAStartup(MAKEWORD(2, 2), &wsa);
-    Out("[winsock_ext_smoke] WSAStartup            = ");
-    Out(rc == 0 ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[winsock_ext_smoke] WSAStartup            = ");
+    SmokeExpect(rc == 0, "PASS\r\n", "FAIL\r\n");
 
     /* WSACreateEvent + WSASetEvent + WSAResetEvent + WSACloseEvent. */
     {
         WSAEVENT e = WSACreateEvent();
-        Out("[winsock_ext_smoke] WSACreateEvent        = ");
-        Out(e != WSA_INVALID_EVENT ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[winsock_ext_smoke] WSACreateEvent        = ");
+        SmokeExpect(e != WSA_INVALID_EVENT, "PASS\r\n", "FAIL\r\n");
 
         if (e != WSA_INVALID_EVENT)
         {
             BOOL s = WSASetEvent(e);
-            Out("[winsock_ext_smoke] WSASetEvent           = ");
-            Out(s ? "PASS\r\n" : "FAIL/STUB\r\n");
+            SmokeOut("[winsock_ext_smoke] WSASetEvent           = ");
+            SmokeExpect(s, "PASS\r\n", "FAIL\r\n");
 
             BOOL r = WSAResetEvent(e);
-            Out("[winsock_ext_smoke] WSAResetEvent         = ");
-            Out(r ? "PASS\r\n" : "FAIL/STUB\r\n");
+            SmokeOut("[winsock_ext_smoke] WSAResetEvent         = ");
+            SmokeExpect(r, "PASS\r\n", "FAIL\r\n");
 
             BOOL c = WSACloseEvent(e);
-            Out("[winsock_ext_smoke] WSACloseEvent         = ");
-            Out(c ? "PASS\r\n" : "FAIL/STUB\r\n");
+            SmokeOut("[winsock_ext_smoke] WSACloseEvent         = ");
+            SmokeExpect(c, "PASS\r\n", "FAIL\r\n");
         }
     }
 
@@ -59,8 +49,8 @@ void __cdecl mainCRTStartup(void)
         char buf[8];
         send(bad, buf, 1, 0);
         int err = WSAGetLastError();
-        Out("[winsock_ext_smoke] WSAGetLastError       = ");
-        Out(err != 0 ? "PASS (non-zero)\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[winsock_ext_smoke] WSAGetLastError       = ");
+        SmokeExpect(err != 0, "PASS (non-zero)\r\n", "FAIL\r\n");
     }
 
     /* WSAAsyncSelect — end-to-end over loopback. A hidden window receives
@@ -76,8 +66,8 @@ void __cdecl mainCRTStartup(void)
         wc.lpszClassName = "WsaAsyncSmokeCls";
         RegisterClassA(&wc);
         HWND hwnd = CreateWindowExA(0, "WsaAsyncSmokeCls", "wsaasync", 0, 0, 0, 32, 32, NULL, NULL, wc.hInstance, NULL);
-        Out("[winsock_ext_smoke] CreateWindowExA       = ");
-        Out(hwnd != NULL ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[winsock_ext_smoke] CreateWindowExA       = ");
+        SmokeExpect(hwnd != NULL, "PASS\r\n", "FAIL\r\n");
 
         SOCKET listener = socket(AF_INET, SOCK_STREAM, 0);
         SOCKET connector = socket(AF_INET, SOCK_STREAM, 0);
@@ -90,8 +80,8 @@ void __cdecl mainCRTStartup(void)
                      bind(listener, (struct sockaddr*)&sa, sizeof(sa)) == 0 && listen(listener, 1) == 0;
 
         int reg = net_ok ? WSAAsyncSelect(listener, hwnd, kSockMsg, FD_ACCEPT) : SOCKET_ERROR;
-        Out("[winsock_ext_smoke] WSAAsyncSelect reg    = ");
-        Out(reg == 0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[winsock_ext_smoke] WSAAsyncSelect reg    = ");
+        SmokeExpect(reg == 0, "PASS\r\n", "FAIL\r\n");
 
         if (reg == 0 && connect(connector, (struct sockaddr*)&sa, sizeof(sa)) == 0)
         {
@@ -127,16 +117,16 @@ void __cdecl mainCRTStartup(void)
                         got_read = 1;
                 }
             }
-            Out("[winsock_ext_smoke] WSAAsyncSelect FD_ACCEPT = ");
-            Out(got_accept ? "PASS\r\n" : "FAIL/STUB (timeout)\r\n");
-            Out("[winsock_ext_smoke] WSAAsyncSelect FD_READ   = ");
-            Out(got_read ? "PASS\r\n" : "FAIL/STUB (timeout)\r\n");
-            Out("[winsock_ext_smoke] WSAAsyncSelect = ");
-            Out(got_accept && got_read ? "PASS\r\n" : "FAIL\r\n");
+            SmokeOut("[winsock_ext_smoke] WSAAsyncSelect FD_ACCEPT = ");
+            SmokeExpect(got_accept, "PASS\r\n", "FAIL (timeout)\r\n");
+            SmokeOut("[winsock_ext_smoke] WSAAsyncSelect FD_READ   = ");
+            SmokeExpect(got_read, "PASS\r\n", "FAIL (timeout)\r\n");
+            SmokeOut("[winsock_ext_smoke] WSAAsyncSelect = ");
+            SmokeExpect(got_accept && got_read, "PASS\r\n", "FAIL\r\n");
         }
         else
         {
-            Out("[winsock_ext_smoke] WSAAsyncSelect = FAIL (setup)\r\n");
+            SmokeFail("[winsock_ext_smoke] WSAAsyncSelect = FAIL (setup)\r\n");
         }
 
         if (accepted != INVALID_SOCKET)
@@ -148,7 +138,6 @@ void __cdecl mainCRTStartup(void)
     }
 
     WSACleanup();
-    Out("[winsock_ext_smoke] done\r\n");
-    Out("[ring3-winsock-ext-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[winsock_ext_smoke] done\r\n");
+    SmokeFinish("ring3-winsock-ext-smoke");
 }

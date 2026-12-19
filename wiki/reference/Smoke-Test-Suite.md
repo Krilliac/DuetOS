@@ -15,10 +15,23 @@ file I/O, threading, GDI, DirectX, network sockets, registry, locale,
 crypto, etc. The smokes share three properties:
 
 - **One topic per binary.** A smoke test exercises a single subsystem,
-  prints `PASS` or `FAIL` per check, and exits with code 0 on
-  full success.
-- **Output is grep-able.** Each test prints `[<topic>-smoke] PASS …` or
-  `[<topic>-smoke] FAIL: …`. The boot smoke harness greps for FAIL.
+  prints one `[<topic>_smoke] <step> = PASS…` or `= FAIL…` line per check
+  and exits with code 0 only if every check passed.
+- **Verdicts are counted, not printed.** Each check goes through
+  `SmokeExpect()` / `SmokeFail()` in
+  [`userland/apps/smoke_common.h`](../../userland/apps/smoke_common.h), which
+  counts failures. `SmokeFinish("ring3-<name>")` then prints exactly one
+  `[ring3-<name>] PASS` or `[ring3-<name>] FAIL` line (a single console
+  write) and exits 0 or 1. A smoke can no longer print PASS above a failed
+  step; `tools/test/test-smoke-verdict-contract.py` enforces this.
+- **Gating.** The PE-compat battery aggregator
+  (`kPeCompatBattery` in `kernel/proc/ring3_smoke.cpp`) consumes that line
+  and prints `[pe-compat-smoke] passed=N failed=M`. `tools/test/boot-log-analyze.sh`
+  fails on `failed>0`, and `ctest-boot-smoke.sh` / `bochs-smoke.sh` forbid
+  both `] FAIL` and `[pe-compat-smoke] fail name=` (a row that reported
+  FAIL or never printed a verdict). `ctest-boot-smoke.sh` also requires the
+  `[pe-compat-smoke] passed=` summary line and fails on `failed>0`, so an
+  Always row that hangs and never reports now fails the required gate.
 - **No internal deps.** Smokes don't link against each other; each
   binary stands alone.
 
@@ -34,8 +47,9 @@ page is the per-test inventory.
 
 ## How to Run
 
-From a live boot, smokes are PE files at `/APPS/<name>.EXE`. From the
-shell:
+Battery smokes are embedded in the kernel image and spawned by the PE-compat
+battery. Where a build stages one on the FAT32 volume, it can also be run from
+the shell:
 
 ```
 exec /APPS/console_smoke.exe
@@ -69,8 +83,18 @@ The profile stays green without egress, so it
 does not prove Internet reachability or a particular public site's status code. Invoke it locally with
 `DUETOS_SMOKE_PROFILE=browser tools/qemu/run.sh`.
 
-The CI greps the boot log for `[smoke] profile=… complete` (success)
-or `[E]` / `FAIL` (failure).
+Profile boots end with `[smoke] profile=<name> complete`. The default boot
+smoke (`tools/test/ctest-boot-smoke.sh`, `boot=desktop pe-smokes=1`) has no
+completion sentinel: it requires every line in its `expected=(` list and
+forbids `PANIC`, `triple fault`, any `] FAIL` and any
+`[pe-compat-smoke] fail name=`; it also requires the
+`[pe-compat-smoke] passed=` summary and fails on `failed>0` (a hung Always
+row therefore fails the gate).
+
+GAP: `accel_test` (`userland/apps/accel_test/hello.c`) reports
+`[odbg] accel_test: FAIL` through `OutputDebugStringA`, which no gate reads,
+and it is spawned only when `!emulator` (`ring3_smoke.cpp`), so QEMU CI never
+sees it. Needs a SmokeOut verdict plus a gated spawn.
 
 ## Smoke Catalogue by Surface
 
@@ -91,7 +115,8 @@ the closest existing smoke before adding a new one.
 | `string_smoke`, `wstr_smoke`, `wstr2_smoke`, `utf16_smoke`, `mbcs_smoke` | string + wstring ops + UTF-16 ↔ MBCS |
 | `codepage_smoke`, `intl_smoke`, `nls_smoke`, `locale_smoke`, `locale2_smoke` | code page selection, NLS lookups, locale info |
 | `datetime_smoke` | `GetSystemTime`, `GetLocalTime`, `FileTimeToSystemTime` |
-| `mathlib_smoke`, `fpcontrol_smoke` | float math, FPU control word |
+| `mathlib_smoke` | float math |
+| `fpcontrol_smoke` | `_clearfp` returns 0 (STUB: pinned, the sticky INEXACT flag is not reported; see Win32-Surface-Status.md), `_statusfp` is clean afterwards (`_controlfp_s` not exercised) |
 | `signal_smoke` | `signal()` handler install + raise |
 | `sleep_smoke`, `time_smoke`, `timer_smoke` | `Sleep`, `GetTickCount`, multimedia timers |
 | `perf_smoke` | `QueryPerformanceCounter`, `QueryPerformanceFrequency` |
@@ -101,11 +126,11 @@ the closest existing smoke before adding a new one.
 
 | Smoke | What it checks |
 |-------|----------------|
-| `mem_smoke`, `mem2_smoke`, `advmem_smoke` | `VirtualAlloc`, `VirtualProtect`, `VirtualFree` |
+| `mem_smoke`, `mem2_smoke` | `VirtualAlloc`, `VirtualProtect`, `VirtualFree` |
+| `advmem_smoke` | `GlobalAlloc(GMEM_MOVEABLE)` + `GlobalLock` / `GlobalSize` / `GlobalUnlock` (last-unlock contract) / `GlobalFree`, `LocalAlloc` / `LocalSize`, `IsBadWritePtr` on a stack variable |
 | `heap_smoke`, `heap3_smoke` | `HeapCreate`, `HeapAlloc`, `HeapFree`, `HeapValidate` |
 | `handle_smoke`, `handle2_smoke` | `DuplicateHandle`, `CloseHandle`, handle lifetime |
 | `module_smoke` | `LoadLibrary`, `GetProcAddress`, `FreeLibrary` |
-| `accel_smoke` | `LoadAccelerators`, accelerator-table translation |
 
 ### Threads, Sync, IPC
 
@@ -128,7 +153,7 @@ the closest existing smoke before adding a new one.
 |-------|----------------|
 | `process_smoke`, `proc2_smoke`, `proc3_smoke` | `CreateProcess`, `OpenProcess`, `GetExitCodeProcess` |
 | `debug_smoke`, `debug2_smoke` | `DebugActiveProcess`, `WaitForDebugEvent`, debug event loop |
-| `psapi_smoke` | `EnumProcessModules`, `GetModuleFileNameEx` |
+| `psapi_smoke` | `EnumProcessModules`, `GetModuleFileNameEx` (GAP: built by `build-smokes.sh` but never spawned from `kernel/`, so no gate runs it; its exit code is unchecked) |
 | `dbghelp_smoke` | `MiniDumpWriteDump`, `SymGetLineFromAddr` |
 | `profile_smoke` | sample-based profiler hooks |
 | `trace_smoke` | ETW-style trace surface |
@@ -153,7 +178,9 @@ the closest existing smoke before adding a new one.
 | `disp_smoke`, `multimon_smoke` | `EnumDisplayDevices`, monitor enumeration |
 | `key_smoke` | keyboard event injection |
 | `atom_smoke` | global atom table |
-| `clipboard_smoke`, `scrap_smoke` | `OpenClipboard`, format conversion |
+| `clipboard_smoke` | `OpenClipboard(NULL)`, `EmptyClipboard`, then `IsClipboardFormatAvailable(CF_TEXT)` is false and `CountClipboardFormats` is 0, `CloseClipboard` |
+| `scrap_smoke` | cursor round-trip, `BlockInput(FALSE)` |
+| `accel_smoke` | `CreateAcceleratorTableW`, `CopyAcceleratorTableW` (count only: the user32 export is a stub), `DestroyAcceleratorTable`; `accel_test` covers translation |
 | `dde_smoke` | DDE messaging (legacy) |
 | `shell_smoke` | `ShellExecute`, `SHGetSpecialFolderPath` |
 | `dwm_smoke` | `DwmGetWindowAttribute`, composition stubs |
@@ -171,7 +198,7 @@ the closest existing smoke before adding a new one.
 | `dinput8_smoke` | DirectInput8 device enumeration |
 | `dsound_smoke` | DirectSound enumeration + buffer create |
 | `dwrite_smoke` | DirectWrite factory + text format |
-| `dxgi_smoke` | DXGI factory + adapter enum + swap chain |
+| `dxgi_smoke` | `CreateDXGIFactory` / `CreateDXGIFactory1` return S_OK and a non-NULL factory that releases cleanly (adapter enumeration and swap chains are not exercised) |
 | `xaudio2_smoke` | XAudio2 device + voice |
 | `xinput_smoke` | XInput controller poll |
 
@@ -220,10 +247,10 @@ the closest existing smoke before adding a new one.
 
 | Smoke | What it checks |
 |-------|----------------|
-| `synet` | composite networking workload |
-| `synfs` | composite FS workload |
-| `synfull` | composite "everything at once" workload |
-| `synxtest` | DirectX-heavy composite |
+| `synxtest` | freestanding Linux-ABI ELF: per-syscall pass/fail tags |
+| `synfs` | Linux-ABI ELF: FS-mutation syscalls with fs caps |
+| `synet` | Linux-ABI ELF: socket-family syscalls with `kCapNet` |
+| `synfull` | Linux-ABI ELF: every spec syscall with zero args, rc per call |
 | `syscall_stress` | high-rate syscall loop |
 | `pe_stress` | rapid PE load / unload |
 
@@ -240,32 +267,78 @@ the closest existing smoke before adding a new one.
 
 ## Adding a New Smoke
 
-The boilerplate is small. Per smoke:
+There is no `userland/apps/CMakeLists.txt`. Smokes are compiled by
+`userland/apps/build-smokes.sh`, embedded into the kernel image as generated
+headers by `kernel/CMakeLists.txt`, spawned from the `kPeCompatBattery` table
+in `kernel/proc/ring3_smoke.cpp`, and graded by `tools/test/ctest-boot-smoke.sh`.
+A smoke that misses a step is silently never built, never run or never graded.
 
-1. Create `userland/apps/<name>/<name>.cpp` with a `main` or
-   `WinMain`. Link against the minimal CRT and the DLL surface you
-   need to exercise.
-2. Print `[<topic>-smoke] PASS` on success or `[<topic>-smoke] FAIL:
-   <reason>` on each check.
-3. Add the smoke to `userland/apps/CMakeLists.txt` to get a build
-   target.
-4. If the smoke should run from a CI profile, add it to the dispatcher
-   ([`kernel/test/smoke_profile.cpp`](../../kernel/test/smoke_profile.cpp)).
+1. **Source.** Create `userland/apps/<name>_smoke/<name>_smoke.c`: C,
+   freestanding, no CRT, `#include "smoke_common.h"` and
+   `void __cdecl mainCRTStartup(void)` (there is no `main` / `WinMain`).
+   Print each step's name with `SmokeOut("[<name>_smoke] <step> = ")` and
+   then `SmokeExpect(cond, "PASS\r\n", "FAIL\r\n")`. Use `SmokeFail(text)`
+   for if/else failure branches and `SmokeAbort(label, reason)` when setup
+   fails and the rest cannot run. End with `SmokeFinish("ring3-<name>-smoke")`.
+   Never print PASS for a step you did not check: an API that returns nothing
+   prints `= returned`, or asserts an observable post-condition. Join worker
+   threads before `SmokeFinish`. An export that is a documented STUB is
+   asserted against its stub return and the step text ends `(stub-contract)`,
+   so implementing the export flips the check deliberately.
+2. **Build.** Add `[<name>_smoke]="-lkernel32 ..."` to the `APPS` table in
+   `userland/apps/build-smokes.sh`. The kernel build re-runs it when
+   `smoke_common.h` or any app source changes.
+3. **Embed.** In `kernel/CMakeLists.txt` add
+   `duetos_embed_smoke_pe(<name>_smoke kBin<Name>SmokeBytes)` next to the
+   `accel_smoke` line (it generates `generated_<name>_smoke_pe.h`), and
+   `#include "generated_<name>_smoke_pe.h"` in `kernel/proc/ring3_smoke.cpp`.
+   Without `x86_64-w64-mingw32-gcc` the header is an empty stub and the spawn
+   is skipped, so such a host does not prove the smoke runs.
+4. **Register.** Add a `PE_COMPAT("ring3-<name>-smoke", kBin<Name>SmokeBytes,
+   <gate>, true)` row to `kPeCompatBattery`. The gate column decides where it
+   runs: `Always` (QEMU CI and bare metal), `BareMetal` (hardware only; most
+   rows) or `ProfileNone` (screenshot boots). The label must equal the
+   `SmokeFinish` label.
+5. **Grade.** Only `Always` rows can appear in a QEMU boot, so only they get
+   a `[ring3-<name>-smoke] PASS` entry in the `expected=(` list of
+   `tools/test/ctest-boot-smoke.sh`. A `BareMetal` row is graded by
+   `tools/test/boot-log-analyze.sh` (`[pe-compat-smoke] passed=N failed=M`;
+   `why=no-verdict` means the row printed no verdict). A profile-gated row
+   also goes into `tools/test/profile-boot-smoke.sh` / `bochs-smoke.sh`.
+6. **Prove it.** Run `python3 tools/test/test-smoke-verdict-contract.py .`,
+   then invert one `SmokeExpect` condition and confirm the boot log shows
+   `[ring3-<name>-smoke] FAIL` and the gate turns red; revert it.
+7. Add a catalogue row below.
 
-Keep the smoke focused — one binary, one topic. If you find yourself
-adding "while we're at it, let's also exercise X," split into a
-second binary.
+A standalone fixture that is not built by `build-smokes.sh` (for example
+`accel_test`, `thunk_alias_smoke`, `sxs_test`) has its own
+`tools/build/build-<name>.sh`, a `duetos_embed_blob(...)` call and a spawn in
+`kernel/proc/ring3_smoke.cpp`, and must itself print its verdict only on a
+counted all-pass path.
+
+A new boot profile (not a new smoke) is a different change: add the
+`SmokeProfile` value and its token to `kernel/test/smoke_profile.cpp`
+(`SmokeProfileShouldSpawn` decides what runs) and its signature list to
+`tools/test/profile-boot-smoke.sh`.
+
+Keep the smoke focused: one binary, one topic. If you find yourself adding
+"while we're at it, let's also exercise X," split into a second binary.
 
 ## Boot-Smoke Profiles
 
 The boot dispatcher's profiles are an orthogonal axis to the per-binary
 catalogue:
 
-- `None` — boot to desktop, run nothing extra
+- `None` — full boot to desktop; on bare metal this runs the whole
+  PE-compat battery (it is the broadest coverage, not "nothing extra")
 - `Bringup` — run the bring-up suite (no app spawn)
 - `Ring3` — spawn the ring-3 verification harness
 - `PeHello` / `PeWinapi` / `PeWinkill` — single named PE smoke
+- `PeThreads` — `thread_stress`, `thread2_smoke`, `thread3_smoke` and the
+  syscall-stress rows
 - `Linux` — Linux ABI verification harness
+- `Browser` — `browser_pe` + `mini_browser` (`PASS outcome=` gate)
+- `CancellationSmp` — the four SMP cancellation races
 
 See [QEMU Smoke](../tooling/QEMU-Smoke.md) for the profile contract
 and what each profile asserts at boot exit.
@@ -312,8 +385,13 @@ for when you want to exercise the same code in the real kernel.
 
 ## Known Limits / GAPs
 
-- **PE smokes alone.** No ELF smoke harness yet — ELF segment load is
-  still on the way (see [Loader](../kernel/Loader.md)).
+- **Most battery rows are `BareMetal`.** Their counted verdicts gate only
+  bare-metal boots (`boot-log-analyze.sh` pe-compat section); under QEMU CI
+  only the `Always` rows and the smoke-profile rows run. A strengthened
+  assertion can therefore be red on hardware without showing in CI.
+- **ELF smokes are few.** `hello-native`, `nat-calc` and `synxtest` are
+  gated ELFs and the `linux` profile runs the Linux harness, but there is no
+  per-syscall-family ELF battery comparable to the PE one.
 - **No randomised inputs.** Every smoke is deterministic. Fuzzing
   surfaces are tracked separately under
   [Attack Simulation](../security/Attack-Simulation.md).

@@ -319,8 +319,15 @@ static DX_NO_BUILTIN inline void dxr_shade_tri(DxBackBuffer* bb, int x0, int y0,
             long long w2 = dxr_edge(x0, y0, x1, y1, x, y) + bias2;
             if (w0 < 0 || w1 < 0 || w2 < 0)
                 continue;
-            /* Normalise to [0, 1] in fixed point — cancel the area. */
-            long long inv = area;
+            /* Normalise by the biased weight sum, not the raw area: the
+             * top-left fill bias lowers a weight by 1 on non-top-left edges,
+             * so dividing by `area` made every flat-coloured interior pixel
+             * one step dark (0xFF -> 0xFE) and no exact-colour readback could
+             * match. The sum is > 0 for any covered pixel (all weights >= 0
+             * and at least one of them is positive when area > bias count). */
+            long long inv = w0 + w1 + w2;
+            if (inv <= 0)
+                continue;
             long long rr = (w0 * r0 + w1 * r1 + w2 * r2) / inv;
             long long gg = (w0 * g0 + w1 * g1 + w2 * g2) / inv;
             long long bb_ = (w0 * b0 + w1 * b1 + w2 * b2) / inv;

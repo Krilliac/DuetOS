@@ -6,31 +6,20 @@
  *   CheckTokenMembership (skipped)
  *   ImpersonateSelf
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[cap_smoke] starting\r\n");
+    SmokeOut("[cap_smoke] starting\r\n");
 
     BOOL ok = ImpersonateSelf(SecurityImpersonation);
-    Out("[cap_smoke] ImpersonateSelf      = ");
-    Out(ok ? "PASS\r\n" : "FAIL/STUB\r\n");
+    SmokeOut("[cap_smoke] ImpersonateSelf      = ");
+    SmokeExpect(ok, "PASS\r\n", "FAIL\r\n");
 
     BOOL r = RevertToSelf();
-    Out("[cap_smoke] RevertToSelf         = ");
-    Out(r ? "PASS\r\n" : "FAIL/STUB\r\n");
+    SmokeOut("[cap_smoke] RevertToSelf         = ");
+    SmokeExpect(r, "PASS\r\n", "FAIL\r\n");
 
-    Out("[cap_smoke] done\r\n");
-    Out("[ring3-cap-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[cap_smoke] done\r\n");
+    SmokeFinish("ring3-cap-smoke");
 }

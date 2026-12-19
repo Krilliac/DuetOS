@@ -416,7 +416,10 @@ syscall routing shows up immediately.
   guard implementation strips writability, not accessibility).
   `HeapFree`, `HeapSize`, `HeapReAlloc`, `GetProcessHeap`,
   `GlobalAlloc`, `GlobalFree`, `GlobalLock`, `GlobalUnlock`,
-  `LocalAlloc`, `LocalFree`
+  `LocalAlloc`, `LocalFree` (handles are pointers and lock counts are not
+  tracked, so `GlobalUnlock` reports the unlocked state: FALSE with
+  `GetLastError() == NO_ERROR`, in both `kernel32` and `kernel32_32`;
+  pinned by `advmem_smoke`)
 - Time: `GetTickCount`, `GetTickCount64`, `GetSystemTimeAsFileTime`,
   `QueryPerformanceCounter`, `QueryPerformanceFrequency`,
   `Sleep`, `GetSystemTime`, `GetLocalTime`,
@@ -1369,6 +1372,12 @@ Additional names in the msvcrt export script (including compatibility entry poin
 - Wide-stdio: `_wfopen`, `wprintf`, `fwprintf` — GAP (UTF-16
   flow only — no MBCS conversion)
 - Signal: `signal`, `raise` — STUB
+- FPU status: `_clearfp`, `_statusfp` (and `_controlfp`) are pinned to
+  return 0 (`kOffPinReturn0`), so the sticky INEXACT flag raised by
+  `1.0/3.0` is never reported — STUB. The auto-table labels these REAL
+  because the classifier counts a named pin as REAL. `fpcontrol_smoke`
+  asserts `_clearfp() == 0` (`// STUB:`); it flips when real status is
+  reported.
 - C++ exception layer — `_CxxThrowException` and the two
   `__CxxFrameHandler` personalities are PE forwarders to
   vcruntime140's real implementations (one engine, reachable from
@@ -1978,6 +1987,13 @@ WinDbg client API, `SymLoadModuleEx`.
   main-executable dialog or string resources, x64 user32 also tries an executable
   `.mui` satellite under `/disk/0/`, then `/disk/0/en-US/`, then the short
   `/disk/0/<stem>.MUI` spelling. Its raw and mapped-image buffers are each 64 KiB.
+- Accelerator tables: `CreateAcceleratorTableW` returns a sentinel
+  handle (0xACE10001; NULL when `n <= 0`), `CopyAcceleratorTableW`
+  returns the requested count without copying any entry, and
+  `DestroyAcceleratorTable` returns TRUE — all STUB
+  (`userland/libs/user32/user32.c`). `accel_smoke` asserts the create
+  handle, the echoed count (2) and the destroy TRUE (`// STUB:`); the
+  entry round-trip flips it when implemented.
 - Hooks: `SetWindowsHookExA/W`, `UnhookWindowsHookEx`,
   `CallNextHookEx` — STUB
 - Subclassing: `SetWindowSubclass` lives in comctl32 — STUB
@@ -2206,6 +2222,14 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
   `lprc` clip-rect by trimming the (text, x) pair to the
   visible columns at the kernel font's 8 px cell width;
   `ETO_OPAQUE` still STUB), `DrawTextA/W`
+- GAP: `ExtTextOutA/W` (and the other draw-into-window helpers) reject
+  a DC that is not tagged with a window. `GetDC(NULL)` (desktop DC)
+  yields hwnd 0, so every `ExtTextOutA` call on it returns FALSE, even
+  the fully clipped `ETO_CLIPPED` case where Win32 returns TRUE.
+  `gdi_smoke` asserts exactly that FALSE (3 probes, marked
+  `// STUB:` in `userland/apps/gdi_smoke/gdi_smoke.c`); a window DC is
+  covered by `surface_smoke` / `windowed_hello`. When the desktop DC
+  becomes a draw target the three checks flip to TRUE.
 - State: `SetBkColor`, `SetBkMode`, `SetMapMode`,
   `SetTextColor`, `SetTextAlign`
 - Transfer mode: `SetROP2` / `GetROP2` — REAL. ROP2 is kernel per-DC

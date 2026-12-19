@@ -362,6 +362,10 @@ end-to-end. PEs with long screenshot-settle sleeps
 (`windowed_hello`, `dx_demo_window`) emit their verdict *before* the
 sleep so the watchdog does not stall on them.
 
+`tools/test/ctest-boot-smoke.sh` (the required CI gate) also requires the
+`[pe-compat-smoke] passed=` summary and fails on `failed>0`, so an Always
+row that hangs and never reports fails the gate.
+
 `tools/test/boot-log-analyze.sh` parses the summary and exits
 non-zero when `failed > 0`, listing the failing labels; an absent
 summary (a boot that never starts the ring3 smoke) is advisory only.
