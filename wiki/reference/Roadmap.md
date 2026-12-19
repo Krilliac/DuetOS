@@ -16,6 +16,17 @@ subsystem wiki page. Landed work does **not** live on this page —
 if you find a "shipped / landed / DONE" paragraph here, it is
 cleanup debt: move the residual up and delete the rest.
 
+## Verified backlog (2026-12-19)
+
+The item-level list of open work is
+[`docs/handoff/backlog-2026-12-19.md`](../../docs/handoff/backlog-2026-12-19.md)
+(added in the same PR). It was made by a 63-agent sweep of the tree plus an
+adversarial verification pass of every item against `main` at `f2cd14315`;
+entries below carry `(backlog: <id>)` pointers where one maps, and
+`(unverified 2026-12-19: needs a run/hardware)` where only a run or hardware can
+decide the state, and `(not decidable from the repo, 2026-12-19)` for counts,
+policy and owner questions.
+
 ---
 
 ## Kernel / runtime
@@ -56,7 +67,7 @@ Remaining scalability/portability follow-ons:
 [Synchronization](../kernel/Synchronization.md)).
 
 - **Residual:** run the strict multi-vCPU boot gate for the `AdaptiveMutex`
-  surface, then delete.
+  surface, then delete. (unverified 2026-12-19: needs a run/hardware)
 
 ### PS/2 scan-code ring — single-reader & `Cli()` handoff (residual)
 
@@ -82,8 +93,7 @@ linearized with spawn are live — see [Process Model](../kernel/Process-Model.m
 
 ### Real KASAN
 
-- **Landed (Wave 20 — shadow-byte contract):** freestanding 8:1 `KasanShadowWindow` (`kernel/security/kcfi.{h,cpp}`, partial 1..7 tail access checks, redzone/UAF/quarantine tags `0xFA..0xFE`, `[kcfi-livepatch-selftest] PASS`, `tests/host/test_kcfi_livepatch_wave20.cpp`) alongside slab freed-object poison and KMalloc→slab routing (`kernel/mm/kmalloc_route.h`).
-- **Residual:** kernel-wide shadow-memory virtual mapping and compiler-plugin (`-fsanitize=kernel-address`) instrumentation.
+- **Residual:** kernel-wide shadow-memory virtual mapping and compiler-plugin (`-fsanitize=kernel-address`) instrumentation (not wired: the flag appears only in comments saying clang rejects it for this target). The freestanding shadow-byte contract (`KasanShadowWindow` in `kernel/security/kcfi.{h,cpp}`, `tests/host/test_kcfi_livepatch_wave20.cpp`) and KMalloc→slab routing (`kernel/mm/kmalloc_route.h`) are already in tree.
 
 ### Re-check F-040 hung-task soft-panic under saturation
 
@@ -117,13 +127,16 @@ landed.)
   refuse src/dst aliasing on user scatterlists for any op that
   doesn't byte-copy the full output.
 - **Class I — Bluetooth upper stack.** L2CAP / RFCOMM / SDP
-  parser invariants per class C (Wave 19 L2CAP/RFCOMM/GATT/A2DP bounds
-  and standalone-link safety checked; keep enforcing on any future SDP/HW
-  extensions).
+  parser invariants per class C (Wave 19 L2CAP/RFCOMM/SDP/GATT/A2DP are in
+  `kernel/net/bluetooth/`, bounds and standalone-link safety checked; keep
+  enforcing on any extension). The `Linux-CVE-Audit` Class I row still reads
+  *Absent* and is stale.
 - **Class L — IPv6 reassembly.** Every fragment length/offset
   comparison uses `len > end - off` form (never `end - len`).
 - **Class K — FS write paths.** Re-audit when ext4 write / NTFS
-  directory parsing / any write-remount path lands.
+  directory parsing / any write-remount path lands. (Ownership-gated ext4/NTFS
+  write paths are now live, so this re-audit trigger has fired; the
+  `Linux-CVE-Audit` Class K row still says "ext4/NTFS RO".)
 - **Class V — programmable kernel filters.** Do **not** adopt an
   unprivileged-JIT BPF-equivalent; gate any programmable filter
   behind a capability or a formally-verified interpreter.
@@ -137,10 +150,11 @@ landed.)
 
 ### Intel CET enable
 
-- **Phase 1+2 groundwork LANDED (`cet.{h,cpp}`, `traps.cpp`, Wave 18):** `CetProbe` + `CetComputeEnablePlan` + `CetEnable` MSR helpers, supervisor shadow-stack token priming (`CetSeedSupervisorTokenStack`), vector 21 `#CP` mnemonic decoding (`CetDecodeControlProtectionFault`), and `CetSelfTest` are live.
-- **Remaining enablement:** allocate per-task shadow-stack pages,
-  re-compile kernel with `-fcf-protection=branch` + per-IDT-vector
-  `ENDBR64` prologues, and flip CR4.CET on verified hardware.
+- **Remaining enablement:** the Phase 1+2 groundwork is in tree
+  (`kernel/arch/x86_64/cet.{h,cpp}`, `cet_asm.S`, `traps.cpp`) but nothing calls
+  `CetEnable` and the toolchain still sets `-fcf-protection=none`. Allocate
+  per-task shadow-stack pages, re-compile kernel with `-fcf-protection=branch`
+  + per-IDT-vector `ENDBR64` prologues, and flip CR4.CET on verified hardware.
 
 ### FAT32 — intra-volume I/O lock-drop (residual)
 
@@ -149,7 +163,11 @@ Per-volume locking (`VolumeLockState`, `PathCacheGetSeqlock`) is live — see
 
 - **Residual:** dropping a single volume's mutex around its own slow
   `BlockDeviceRead` remains deferred until a single-volume write-heavy
-  profile shows contention beyond the seqlock path cache.
+  profile shows contention beyond the seqlock path cache. Related FAT32 gaps
+  (backlog: `fs-storage:fat32-walkdirchain-64-cluster-truncation`,
+  `fs-storage:fat32-listdir-io-error-looks-complete`,
+  `fs-storage:dir-snapshot-4096-entry-cap`,
+  `fs-storage:fat32-write-past-truncated-snapshot-fails`).
 
 ### ext4 / NTFS — symlink traversal & NTFS extended streams (residual)
 
@@ -196,6 +214,8 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
   per-PID LRU-evicting multi-producer mixer routing on `SYS_AUDIO_WRITE`,
   and freestanding DSP format/rate/matrix/capture mixing in `xaudio2_8`,
   `mmdevapi`, `winmm`/`winmm_32`, and `dsound`.)
+- **Also open:** USB audio (UAC) has no xHCI isochronous transfer path, so no
+  audio flows over USB (backlog: `drivers-net-usb:usb-audio-no-isoch`).
 - **Owner:** `kernel/drivers/audio/`,
   `kernel/subsystems/audio/`.
 
@@ -203,8 +223,10 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
 
 - **Residual / blocks on:** real-hardware verification cycles;
   firmware-package signing root / key IDs; per-vendor MSI/MSI-X
-  IRQ wiring; iwlwifi TFD descriptor build / doorbell / per-RBD
-  data buffers; installer integration for the offline Wi-Fi
+  IRQ wiring; wiring `IwlRingsActivate` into iwlwifi bring-up after
+  ALIVE (the TFD/doorbell/per-RBD ring code exists in `iwlwifi_rings.cpp`
+  but is only reached by `IwlRingsSelfTest`) and fixing the `FH_RSCSR`
+  register map (see *iwlwifi* below); installer integration for the offline Wi-Fi
   firmware kit (`tools/firmware/prepare-wifi-firmware.py` output
   staged from install media before the network picker opens).
   The AR9271/AR7010 `ath9k_htc` open-firmware scaffold is in tree
@@ -216,22 +238,31 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
   self-tests pass.)
 - **Unlocks:** Network flyout SSID picker, Settings → Network →
   Wi-Fi tab, captive-portal handler.
-- **Owner:** `kernel/drivers/net/wireless/`, `kernel/net/wireless/`.
+  (backlog: `net-wireless-bt:no-hw-wdev-driver`)
+- **Owner:** `kernel/drivers/net/`, `kernel/net/wireless/`.
 
 ### iwlwifi — live-silicon TX / RX
 
 - **Residual:** PCIe MSI-X negotiation (IVAR LUT writes at
   `CSR_MSIX_IVAR_AD_REG = 0x2890`, route every cause to vec 0 for
-  single-vector start); per-TFD `iwl_pcie_txq_build_tfd` (legacy
-  format: 20 TBs, `__le16 hi_n_len` packed, `HBUS_TARG_WRPTR =
-  0x460` doorbell); RX queue init via `FH_RSCSR_*` (`0xBC0`,
-  `0xBC4`, `0xBC8` — note write-ptr must be multiple of 8);
-  `iwl_rx_packet` cmd dispatch on `REPLY_RX_MPDU_CMD` →
-  wdev::OnDataRx. ALIVE handler in MSI-X "other" vector.
+  single-vector start); activate the rings from `IwlwifiBringUp` (TFD
+  build `iwl_pcie_txq_build_tfd` and the `HBUS_TARG_WRPTR = 0x460`
+  doorbell exist in `iwlwifi_rings.cpp` but `IwlRingsActivate` /
+  `IwlRingsServicePending` have no caller outside that file); fix the
+  RX `FH_RSCSR_*` register map (Linux offsets are `0xBC0`, `0xBC4`,
+  `0xBC8` from `FH_MEM_LOWER_BOUND`, i.e. absolute `0x1BC0`+; the
+  constants in `iwlwifi_rings.h` and the writes in `iwlwifi_rings.cpp`
+  put the RBD base in the WPTR register and the write pointer in the
+  STTS register — note write-ptr must be multiple of 8);
+  `iwl_rx_packet` cmd dispatch on `REPLY_RX_MPDU_CMD` → a `wdev` data-RX
+  entry point (none exists yet; `wdev::OnDataRx` is the intended name).
+  ALIVE handler in MSI-X "other" vector (the ALIVE poll exists in
+  `iwlwifi_upload.cpp`, no MSI-X handler).
+  (backlog: `net-wireless-bt:no-hw-wdev-driver`)
 - **Reference:** `drivers/net/wireless/intel/iwlwifi/pcie/{tx,rx,trans}.c`
   in Linux. Start with legacy gen1 (7000/8000/9000) — gen2's BC
   table + dynamic scheduler is a separate slice.
-- **Owner:** `kernel/drivers/net/iwlwifi_rings.cpp` (598 lines),
+- **Owner:** `kernel/drivers/net/iwlwifi_rings.cpp` (859 lines),
   `kernel/drivers/net/iwlwifi.cpp`.
 
 ### ath9k_htc — HTC service negotiation
@@ -244,7 +275,8 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
   `WMI_SET_CHANNEL_CMDID` → `WMI_START_RECV_CMDID` lights up the
   scan path.
 - **Reference:** `drivers/net/wireless/ath/ath9k/{htc_hst,hif_usb}.c`.
-- **Owner:** `kernel/drivers/net/ath9k_htc.cpp` (301 lines).
+- **Owner:** `kernel/drivers/net/ath9k_htc.cpp` (302 lines).
+  (backlog: `net-wireless-bt:no-hw-wdev-driver`)
 
 ### USB mouse — high-DPI real-hardware verification
 
@@ -257,12 +289,22 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
 
 ### Intel iGPU command submission (GGTT batch + 2D BLT)
 
-- **Today:** the RCS ring at MMIO 0x2000 is programmed and the boot
-  self-test verifies `MI_STORE_DWORD_IMM` read-back. Everything
-  graphics-accelerated still falls back to a software rasterizer.
+- **Today (re-derived 2026-12-19):** the RCS ring at MMIO 0x2000 is
+  programmed and the boot self-test verifies `MI_STORE_DWORD_IMM` read-back.
+  Forcewake (`intel_forcewake`), the GGTT manager (`intel_ggtt`, `GgttMap*`),
+  batch/PIPE_CONTROL and `XY_COLOR_BLT`/`XY_SRC_COPY_BLT` encoders
+  (`intel_gpu_cmds`) and GMBUS EDID (`intel_display`) are in tree, all
+  unverified on silicon. The only live BLT consumer is the compositor fill
+  (`TryIntelComposeFill` in `framebuffer.cpp`, gated on the boot self-test
+  verifying the BLT); GDI `FillRect`/`BitBlt` and copy blits are not
+  accelerated, and no primary-plane reprogram exists. A connector HPD
+  topology layer exists (`display_connector.cpp`) but is unwired (backlog:
+  `drivers-gpu-graphics:handoff-doc-stale`,
+  `ledger-roadmap:ddr-multimonitor-hotplug`).
 - **Plan (research landed 2026-05-29 — see
   [`GPU-Implementation-Notes` §Intel](GPU-Implementation-Notes.md)):**
-  five slices, in order —
+  five slices, in order (slices 1-3 and the slice-4 encoders are now in
+  tree; the remaining work is silicon bring-up, GDI wiring, and slice 5) —
   1. **Forcewake + GT-init** — hold RENDER+GT domains (Gen9 set/ack
      `0xA278`/`0x0D84` + `0xA188`/`0x130044`) with the Gen9–11
      fallback-ack erratum, RC6 off, un-stop the ring via
@@ -291,9 +333,13 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
 
 ### Brightness — per-vendor register backlight
 
-- **Residual:** per-vendor *register* backlight (Intel/AMD PWM,
-  vendor WMI / native ACPI Fn-key scancodes) for laptops that do
-  brightness outside ACPI `_BCM`. (ACPI `_BCL`/`_BQC`/`_BCM` path,
+- **Residual:** AMD native backlight (GAP in `power/backlight.h`; the DCN
+  decoder offsets are UNVERIFIED), vendor WMI/EC interfaces, native ACPI
+  Fn-key scancodes, and Apple gmux MMIO backlight (refused, GAP in
+  `apple_gmux_bl.cpp`; backlog: `drivers-video:gmux-mmio-backlight-gap`) for
+  laptops that do brightness outside ACPI `_BCM`. (Intel native panel
+  backlight — Gen9+ PCH PWM + eDP DPCD AUX, `kernel/drivers/video/backlight/intel_backlight.cpp`
+  — and the Apple gmux PIO path landed, as did the ACPI `_BCL`/`_BQC`/`_BCM` path,
   EC driver, freestanding `BacklightController`, Settings -> Display
   interactive brightness UI, `Ctrl+Alt+F5`/`F6` hotkeys, and
   `brightness` shell command all landed.)
@@ -328,7 +374,7 @@ call sites remain in `kernel/`).
   rogue device is confined. No-ops without a DMAR; `iommu=off` cmdline
   escape hatch; verified under `DUETOS_IOMMU_DEVICE=1 tools/qemu/run.sh`
   (translation ENABLED, all device I/O works, 0 faults).
-- **Residual:** (1) **AMD-Vi driver landed (Wave 18, unverified on real AMD silicon):** `kernel/drivers/iommu/amdvi.{h,cpp}` and `amdvi_regs.h` implement MMIO/EFR decode, 256-bit DTEs, 3/4-level identity paging + IVMD ranges, 4 KiB command/event rings, and `AmdViSelfTest` wired into `IommuInit`/`IommuEnableAtBoot` (`iommu.cpp`); bare-metal AMD boot remains pending hardware access. (2) **DMAR fault reporting & MSI IRQ `0x58` landed (Wave 15).** (3) Interrupt remapping is live on both vendors for IOAPIC pins (VT-d through the DRHD-scoped IOAPIC hook, AMD through the IVRS special-device IRT). MSI/MSI-X still go unremapped (PciMsixRouteSimple does not call IommuAllocIntrRemapEntry), so VT-d keeps GCMD.CFI. (4) Per-device domains landed (DP-20) for AHCI, NVMe, e1000, Intel wired (igb/igc/I219), rtl8125, pcnet, HDA and the virtio drivers. The legacy identity domain remains for xHCI (0C/03), GPU/display (03/xx) and Wi-Fi (02/80) until those drivers attach per device (delete each case from `IommuLegacyIdentityCandidate` when its driver converts). Under QEMU < 10.2.0 AMD isolation blocks DMA but no AMD fault event is logged (QEMU limit); iommu-smoke.sh accepts the probe's BLOCKED verdict there with a GAP line and needs PASS again once CI runs QEMU >= 10.2.0.
+- **Residual:** (1) **AMD-Vi driver landed (Wave 18, unverified on real AMD silicon):** `kernel/drivers/iommu/amdvi.{h,cpp}` and `amdvi_regs.h` implement MMIO/EFR decode, 256-bit DTEs, 3/4-level identity paging + IVMD ranges, 4 KiB command/event rings, and `AmdViSelfTest` wired into `IommuInit`/`IommuEnableAtBoot` (`iommu.cpp`); bare-metal AMD boot remains pending hardware access. (2) **DMAR fault reporting & MSI IRQ `0x58` landed (Wave 15).** (3) Interrupt remapping is live on both vendors for IOAPIC pins (VT-d through the DRHD-scoped IOAPIC hook, AMD through the IVRS special-device IRT). MSI/MSI-X still go unremapped (PciMsixRouteSimple does not call IommuAllocIntrRemapEntry), so VT-d keeps GCMD.CFI. (4) Per-device domains landed (DP-20) for AHCI, NVMe, e1000, Intel wired (igb/igc/I219), rtl8125, pcnet, HDA and the virtio drivers. The legacy identity domain remains for xHCI (0C/03), GPU/display (03/xx) and Wi-Fi (02/80) until those drivers attach per device (delete each case from `IommuLegacyIdentityCandidate` when its driver converts). Under QEMU < 10.2.0 AMD isolation blocks DMA but no AMD fault event is logged (QEMU limit); iommu-smoke.sh accepts the probe's BLOCKED verdict there with a GAP line and needs PASS again once CI runs QEMU >= 10.2.0. (5) The AMD-Vi event-log interrupt is not wired (`kCtrlEventIntEn` is defined but unused), so AMD faults surface only at heartbeat cadence (backlog: `drivers-misc:amdvi-event-irq`). (6) No requester-id aliasing for devices behind a PCIe-to-PCI bridge: they are blocked, not isolated (backlog: `drivers-misc:iommu-bridge-alias`). (7) `PciMsixRouteSimple` maps the MSI-X table per call into a never-reclaimed arena (backlog: `gap-error-path-resource-leaks:msix-table-remap-per-route`).
 - **Precondition for every new bus-master driver:** map only
   driver-owned buffers into device address space; validate descriptor
   targets. (Hardware-Safety pre-landing row "DMA without IOMMU".)
@@ -358,7 +404,13 @@ call sites remain in `kernel/`).
   recovery (detection + 1 Hz `NetHealthPoll` landed in
   `tests/host/test_surprise_removal.cpp`); (2) a **PCIe hot-plug IRQ**
   (Downstream Port Containment / PME) to replace periodic polling; and
-  (3) physical-hardware cable pull/insert soak validation.
+  (3) physical-hardware cable pull/insert soak validation; (4) downstream
+  USB hub status-change interrupt endpoint is configured but never primed or
+  polled, so hotplug behind hubs is not detected (backlog:
+  `drivers-net-usb:hub-downstream-hotplug`). Also open: block cookie leak on
+  `BlockDeviceRegister` failure (backlog:
+  `gap-error-path-resource-leaks:block-cookie-leak`) and no device flush at
+  reboot/halt (backlog: `gap-boot-install-update-power:shutdown-no-device-flush`).
 
 ### Ownership write-chokepoint — populate the registry + flip to Deny
 
@@ -412,12 +464,15 @@ call sites remain in `kernel/`).
 
 ### DirectX real device backends
 
-- **Still gated:** HLSL bytecode execution (the `d3dcompiler.dll`
-  frontend emits a DXBC-shaped blob the draw path ignores; a
-  DXBC->SPIR-V transpiler would feed the now-live in-kernel
-  SPIR-V interpreter — see [Vulkan ICD](../subsystems/Vulkan-ICD.md)),
-  texture sampling, geometry/hull/domain/compute shaders,
-  multi-stream input, Z-buffer, D3D9 fixed-function lighting,
+- **Still gated:** HLSL bytecode already runs on the userland DXBC SM4/SM5
+  register-machine VM (`userland/libs/dx_dxbc_vm.h`, used by d3d11/d3d12/
+  `dx_raster`; on the D3D11 VM path texture sampling and the Z-buffer are live
+  — D3D9/D3D12 not re-checked); remaining is a DXBC->SPIR-V transpiler so
+  draws use the now-live in-kernel SPIR-V interpreter (see
+  [Vulkan ICD](../subsystems/Vulkan-ICD.md)) plus coverage of unsupported
+  opcodes (backlog: `drivers-gpu-graphics:wait-fences-nonblocking` for the
+  related Vulkan fence residual), geometry/hull/domain/compute shaders,
+  multi-stream input, D3D9 fixed-function lighting,
   real GPU command-ring submission.
 - **Blocks on:** per-vendor GPU drivers landing real
   command-ring submission; DXBC→SPIR-V transpile for app HLSL.
@@ -437,15 +492,19 @@ call sites remain in `kernel/`).
 ### Windowing — modal dialogs, common controls
 
 - **Landed (Waves 20–22 — kernel controls + ring-3 syscall + DLL thunks):** `kernel/subsystems/win32/win32_controls.{h,cpp}` lands freestanding menubar/accelerator trees (`WinMenuBar`), modal dialog Tab/radio/EndDialog state machine (`ModalDialogState`), scrollbar thumb/drag math (`ScrollBarInfo`), and multi-thread message queue routing + `AttachThreadInput` (`ThreadQueueRouter`, `[win32-controls-selftest] PASS`, `tests/host/test_win32_controls_wave20.cpp`), extended in Wave 21 with `kernel/subsystems/win32/controls_dispatch.{h,cpp}` (`ControlsDispatchRegistry`, PID-isolated menus/dialogs/scrollbars/thread queues, `ControlsCleanupProcess` reap in `process.cpp`, `[controls-dispatch-selftest] PASS`), and wired end-to-end across ring 3 in Wave 22 via `SYS_WIN_CONTROLS_DISPATCH = 236` (`kernel/subsystems/win32/controls_syscall.{h,cpp}`, `userland/libs/user32/user32.c`, `userland/libs/comctl32/comctl32.c`, `[controls-syscall-selftest] PASS`, `tests/host/test_win32_controls_syscall_wave22.cpp`).
-- **Residual:** expand common-control visual rendering richness and `TPM_LEFTBUTTON`/`TPM_RIGHTBUTTON` activation filtering. See [`Compositor`](../subsystems/Compositor.md) §"Popup Menus" for live state.
+- **Residual:** expand common-control visual rendering richness, and confirm the real-mouse `SYS_WIN_TRACK_POPUP` path honours the `TPM_LEFTBUTTON`/`TPM_RIGHTBUTTON` filter (the filter already exists for `ClickPoint` selection in `controls_syscall.cpp`, and `user32` `TrackPopupMenu` routes through the controls syscall; the `user32.c` comment calling those bits "inert" is stale). See [`Compositor`](../subsystems/Compositor.md) §"Popup Menus" for live state.
 
 ### TCP BBR congestion control
 
-- **Deferred indefinitely.** CUBIC (RFC 9438) is the default CA
-  (integer-only `kernel/net/tcp_cubic.cpp`, `max(cubic, reno)` floor,
-  `Tcb.cubic.enabled` kill switch). BBR needs a pacer + delivery-rate
-  estimator + 4-state machine (~2000 LoC) on top — no workload justifies
-  it yet.
+- **Partial — BBR v1 state machine and self-test landed, unwired.** CUBIC
+  (RFC 9438) is the default CA (integer-only `kernel/net/tcp_cubic.cpp`,
+  `max(cubic, reno)` floor, `Tcb.cubic.enabled` kill switch). `kernel/net/tcp_bbr.{h,cpp}`
+  carries the 4-state machine and `tcp_segment.cpp` branches on `CcAlgo::Bbr`,
+  but `SetTcbCcAlgo` has no caller, there is no `TCP_CONGESTION` sockopt, and
+  every TCB is forced to `CcAlgo::Cubic`, so BBR is unreachable in production.
+  `pacing_rate_bps` is computed but no pacer applies it. Residual: a selector
+  (sockopt or policy), a pacer, and delivery-rate refinements, only if a
+  workload justifies them.
 
 ### Open-firmware adoption (per Wireless / GPU)
 
@@ -453,10 +512,15 @@ call sites remain in `kernel/`).
   for the full decision matrix. Concrete next slices:
   - **Wire ath9k_htc HTC service negotiation against
     `qca/open-ath9k-htc-firmware` builds** — first physical-
-    hardware Wi-Fi target with zero closed firmware.
+    hardware Wi-Fi target with zero closed firmware. (USB ID match and
+    firmware upload are in tree: `ath9k_htc.cpp`, `ath9k_htc_upload.cpp`;
+    HTC/WMI service negotiation is absent.)
   - **`.duetfw` package signing root** — Ed25519 offline HSM
     project root + yearly intermediate; signer-key-ID format as
-    SHA-256 truncated to 16 B (Sigstore convention).
+    SHA-256 truncated to 16 B (Sigstore convention). (The signing
+    mechanism exists: `firmware_loader.cpp` checks `FWSG` signatures against
+    `kFwTrustRoots` and `mkduetfw.py` signs; what remains is the offline HSM
+    root and rotation ops.)
   - **Quarterly firmware-landscape refresh** — rotate
     `Open-Firmware-Landscape-2026.md` every quarter; key items
     to recheck: Nexmon supported chips, openwifi releases, any
@@ -484,7 +548,11 @@ another language runtime", and is a multi-session project of its own.
 
 Nothing else in the backlog depends on it, so deferring costs no ordering.
 A managed binary today should fail with a clear diagnostic naming the CLR
-header rather than a confusing loader error -- worth checking that it does.
+header rather than a confusing loader error. Confirmed absent (2026-12-19):
+`pe_loader` ignores data directory 14 (`pe_loader.h` lists the COM descriptor
+under "Not handled") and there is no CLR-header diagnostic; add one (check
+`IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR != 0` and refuse with a named message)
+and a test when this is picked up.
 
 
 ### Run a real 32-bit application — PE32 game executable (failure ladder)
@@ -530,12 +598,17 @@ fault→fix→re-run loop, `tools/test/run-exe.sh` + `peexec=`, using the
    currently trips the screenshot / trash / fix-journal-persist
    disk-write self-tests and a wild-LBA FAT read (the known transient
    emulated-block flake) — triage those here, where the FAT image work
-   is.
-3. **OpenGL.** `OPENGL32` is a NO-OP stub; the renderer needs a real
-   GL implementation (GL 1.x fixed-function → the in-kernel Vulkan ICD,
-   or a software GL). The big rendering-subsystem expansion.
+   is. (unverified 2026-12-19: needs a run/hardware)
+3. **OpenGL.** `OPENGL32` is a freestanding software GL 1.1
+   (`opengl32.c` / `opengl32_32.c`: WGL, matrix stacks, Z-buffer, textures,
+   blending, `SYS_GDI_BITBLT` present). Remaining: GL > 1.1
+   (shaders/extensions), the in-kernel Vulkan ICD path, and verification
+   that the target game actually renders.
 4. **WSOCK32 / WININET** (realm/login networking) and **FMOD** audio —
-   later rungs once it renders.
+   later rungs once it renders. (`ws2_32` — `wsock32` is aliased to it —
+   `wininet` and `winmm` 32-bit DLLs landed; `wsock32`-only exports such as
+   `WSARecvEx` / `AcceptEx` / `TransmitFile` are unverified; FMOD, a
+   third-party bundled DLL, runs as-is but is untested.)
 
 ### Socket lifetime — concurrent runtime soak (residual)
 
@@ -550,7 +623,12 @@ and [Win32 PE Subsystem](../subsystems/Win32-PE-Subsystem.md); the remaining
 *Cooperative cancellation of blocked user waits* above.)
 
 - **Residual:** runtime concurrent socket open/close/I/O stress validation
-  under multi-vCPU boot beyond the host contract checks.
+  under multi-vCPU boot beyond the host contract checks. Also open:
+  `SO_KEEPALIVE` / `TCP_NODELAY` are accepted but not plumbed to TCP
+  (`tcp::SetKeepAlive` has no caller; nothing in TCP reads `opt_tcp_nodelay`;
+  no Nagle or sender SWS avoidance) (backlog: `net-core:so-keepalive-nodelay-unplumbed`,
+  `markers-sweep:tcp-keepalive-seam-unwired`,
+  `linux-subsystem-syscalls:so-keepalive-dropped`).
 
 ### Chrome tactility (Pass A) - residual
 
@@ -558,7 +636,7 @@ Pass A, Pass B, and Pass C are landed and documented in
 [`Compositor`](../subsystems/Compositor.md).
 
 - **Residual:** VirtualBox boot verification only (LAPIC / GS-base
-  differences from QEMU have caught real bugs before).
+  differences from QEMU have caught real bugs before). (unverified 2026-12-19: needs a run/hardware)
 
 ### App widgets (Pass D) - residual
 
@@ -568,13 +646,15 @@ see [`AppWidgets`](../subsystems/AppWidgets.md).
 - **Residual:** the Task Manager Performance resource rail is wired and
   boot-clean but has never been visually photographed (the demo-windows
   profile opens Task Manager on the Processes tab and the headless QMP
-  harness could not drive a tab switch).
+  harness could not drive a tab switch). (unverified 2026-12-19: needs a run/hardware)
 
 ### RBAC + elevation broker — v1 follow-ups
 
 (Argon2id password hashing and durable per-install sealed persistence for both
 `AUTH.DUE` and `RBAC.DUE` have landed — see [Sealing](../security/Sealing.md)
-and [RBAC and Elevation](../security/RBAC-and-Elevation.md).)
+and [RBAC and Elevation](../security/RBAC-and-Elevation.md); the wiki's KDF
+  memory claim drifts from the code, backlog:
+  `security-crypto:kdf-memory-cap-and-doc-drift`.)
 
 - **v1 — First-boot installer flow.** Replace the per-boot random
   admin one-time password (deep-pass A-S3; printed to COM1 only, never
@@ -621,19 +701,23 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md).)
   grayscale+alpha, 1..16-bit depths, and RGBA8888 alpha compositing in
   Wave 19; `[png-selftest] PASS`), and JPEG (`kernel/web/jpeg.{h,cpp}`,
   wired into `kernel/apps/imageview.cpp` in Wave 12) all decode and
-  display; HDA audio output + capture (Wave 13) and UAC 1.0/2.0 USB audio
-  (Wave 19) are live.
+  display; HDA audio output + capture (Wave 13) are live, and UAC 1.0/2.0
+  descriptor parsing / class driver landed (Wave 19) but audio does not flow
+  over USB because xHCI has no isochronous transfer path (open; backlog:
+  `drivers-net-usb:usb-audio-no-isoch`). The TGA screenshot handler is
+  unreachable: Ctrl+Alt+T is bound twice and the second binding never fires
+  (backlog: `apps-shell-ux:ctrl-alt-t-tga-dead`).
 - **Residual:** PDF and video container/codec viewers remain out of scope for v0.
 
 ### IME / non-Latin input
 
 - **Landed (Waves 20–22 — engine + overlay bridge + live keyboard hooks):** `kernel/drivers/input/ime.{h,cpp}` implements `DirectAscii`, `DeadKeyLatin`, and `RomajiKana` preedit + bounded candidate selection (`[i18n-ime-a11y-selftest] PASS`, Wave 20), Wave 21 adds per-session `ImeInputBridge` focus/overlay routing (`kernel/i18n/ime_input_bridge.{h,cpp}`, `[i18n-a11y-bridge-selftest] PASS`), and Wave 22 wires live PS/2 + xHCI keyboard events and compositor candidate overlay geometry via `kernel/i18n/live_ui_hooks.{h,cpp}`, `kernel/drivers/input/hid_keyboard.cpp`, and `kernel/core/boot_tasks.cpp` (`[ime-a11y-hooks-selftest] PASS`, `tests/host/test_ime_a11y_live_hooks_wave22.cpp`).
-- **Residual:** rich CJK/Hangul dictionary tables and ring-3 IME candidate window rendering.
+- **Residual:** rich CJK/Hangul dictionary tables and ring-3 IME candidate window rendering. The glyph renderer is Latin-1 only (no UTF-8/CJK rendering, `font8x8.h`), so IME kana output does not display, and the IME mode is not persisted across reboot (backlog: `apps-shell-ux:utf8-not-rendered`, `apps-shell-ux:a11y-locale-not-persisted`).
 
 ### Locale / language switching
 
 - **Landed (Waves 20–22 — string catalog + live switcher + app migration):** `kernel/i18n/locale_table.{h,cpp}` provides a 5-locale (`en-US`/`es-ES`/`fr-FR`/`de-DE`/`ja-JP`) UTF-8 string catalog with BCP-47 fallback and per-session overrides (Wave 20), Wave 21 adds `ApplySettingsLocaleSelection` syncing per-session IME mode + `A11yCompositorBridge` localized label refresh (`kernel/i18n/ime_input_bridge.{h,cpp}`), and Wave 22 migrates core desktop apps (`notes.cpp`, `settings_display.cpp`, `devicemgr.cpp`, `terminal.cpp`, `tests/host/test_apps_i18n_terminal_wave22.cpp`) onto `i18n::LookupString`.
-- **Residual:** migrate remaining niche/utility app strings and add full RTL shaping.
+- **Residual:** migrate remaining niche/utility app strings and add full RTL shaping. UTF-8 glyph rendering is missing (non-ASCII locale strings mis-render) and the selected locale is not persisted across reboot (backlog: `apps-shell-ux:utf8-not-rendered`, `apps-shell-ux:a11y-locale-not-persisted`).
 
 ### Disk installer — real-hardware boot verification
 
@@ -643,9 +727,18 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md).)
   DuetFS system partition, GRUB stub, real `BOOTX64.EFI` stamped
   to the spec-mandated removable path, opt-in kernel-ELF embed
   via `DUETOS_INSTALLER_KERNEL_EMBED`) is all in tree and the
-  layout math runs a boot self-test every boot.
+  layout math runs a boot self-test every boot. Known blockers for real
+  hardware: the installed `grub.cfg` (emitted by `boot_slot.cpp`) lacks the
+  GRUB 2.12 EFI heap-headroom line and video setup (backlog:
+  `gap-boot-install-update-power:installed-grubcfg-no-heap-headroom`), and the
+  installer leaks registered partitions on a partial failure (backlog:
+  `gap-error-path-resource-leaks:installer-partial-partition-create`).
 
 ### System updater — production signing ops & bare-metal A/B soak (residual)
+
+> **Status (2026-12-19): implemented but unwired** — `UpdaterApplyBundle` has
+> no production caller or trust anchor; the `update` shell command only prints
+> status.
 
 - **Landed (Wave 14, `259cfadd`):** signed `DUPK` v1 Ed25519 + SHA-256
   A/B system updater (`kernel/fs/updater.{h,cpp}`), anti-rollback epoch
@@ -654,10 +747,23 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md).)
   (`tests/host/test_updater_wave14.cpp`).
 - **Residual:** offline HSM signing root / key-rotation ops, remote
   package fetch integration, and real-hardware A/B reboot + rollback soak.
+  Also open: `UpdaterApplyBundle` has no production caller or trust key
+  (`update` only prints status); the anti-rollback epoch lives in a plain ESP
+  text file; slot-state replace is delete-then-create and not power-cut safe;
+  `boot_slot` `g_current` is unlocked (backlog: `fs-storage:updater-no-production-caller`,
+  `gap-boot-install-update-power:updater-apply-unwired-no-trust-key`,
+  `gap-boot-install-update-power:anti-rollback-floor-unauthenticated`,
+  `gap-boot-install-update-power:slot-state-replace-not-atomic-no-boot-recovery`,
+  `gap-boot-install-update-power:boot-slot-state-unlocked-race`).
 
 ### Accessibility — screen reader + on-screen keyboard
 
 - **Landed:** Magnifier, docked 4-layer On-Screen Keyboard (`kernel/drivers/video/osk.{h,cpp}`, `[osk-selftest] PASS`, Wave 19), AT-SPI-equivalent 64-node accessibility tree + screen-reader narrator queue (`kernel/accessibility/screen_reader.{h,cpp}`, `[i18n-ime-a11y-selftest] PASS`, Wave 20), Wave 21 `A11yCompositorBridge` (`kernel/accessibility/a11y_compositor.{h,cpp}`, `[i18n-a11y-bridge-selftest] PASS`), and Wave 22 live widget/window focus hooks + audio-cue narration draining (`kernel/i18n/live_ui_hooks.{h,cpp}`, `kernel/drivers/video/widget.cpp`, `[ime-a11y-hooks-selftest] PASS`, `tests/host/test_ime_a11y_live_hooks_wave22.cpp`).
+- **Built but not reachable/audible (2026-12-19):** `OskShow`/`OskToggle` have no
+  caller outside `osk.cpp`, so the OSK has no show trigger and cannot be used;
+  screen-reader narration produces only a chime (no speech or visible text) and
+  apps do not report focus/value (backlog: `apps-shell-ux:osk-unreachable`,
+  `apps-shell-ux:screen-reader-no-output`).
 - **Residual:** spoken phoneme/TTS synthesis engine over HDA/USB audio beyond tone cues.
 
 ---
@@ -689,10 +795,15 @@ not done.
   shipped `/usr` tree (DuetFS root layout; `tools/build/`); (2) CPython
   built against musl, running a script that uses `os`, `threading`, `socket`
   and the `ctypes`-free stdlib; (3) only then ship glibc (`ld.so.cache`,
-  locale and NSS data, and the `/proc`/`/sys` surface it probes).
+  locale and NSS data, and the `/proc`/`/sys` surface it probes). Also needed before CPython: Linux
+  `stat` reports zero timestamps and `clock_nanosleep` on CPU-time clocks
+  returns `EOPNOTSUPP` (backlog: `linux-subsystem-syscalls:stat-no-timestamps`,
+  `linux-subsystem-syscalls:cpu-clock-nanosleep`,
+  `markers-sweep:linux-stat-timestamps-always-zero`).
 - **Acceptance:** a boot smoke that runs `python3 -c "import sys, json,
   threading; print(...)"` and greps a PASS line; a host test pinning the
-  loader fallback tables (`kMuslLdFallbacks` / `kGlibcLdFallbacks`).
+  loader fallback tables (`kMuslLdFallbacks` / `kGlibcLdFallbacks`) — the host
+  test half is met (`tests/host/test_w4_6_software_gaps.cpp`, fddbda7d2).
 - **Depends on:** image-builder and mount-table support for the `/usr` tree
   (`tools/build/`); file routing itself is already process-root aware.
 - **Blocks:** native compilers (below), PyTorch, any Linux userland.
@@ -716,7 +827,7 @@ not done.
   the pe-winapi smoke and host tests `b1m_msvcp140_istream` /
   `msvcp140_system_error_w4`. Still shims (each carries a `// STUB:` / `// GAP:`
   marker): `std::locale` and facet data, `fstream`, `wcin`,
-  `notify_all_at_thread_exit`, and `ostream`
+  `notify_all_at_thread_exit` (backlog: `userland-libs:cnd-register-at-thread-exit-noop`), and `ostream`
   basefield/precision formatting.
 - **Scope:** real `std::locale` / `facet` / `codecvt` / `ctype` classic-locale
   data; `basic_ios` / `fstream` over `kernel32` file APIs; `std::string`
@@ -743,7 +854,7 @@ not done.
   ([Win32 Registry](../subsystems/Win32-Registry.md); implementation
   `kernel/subsystems/win32/registry.cpp`, `registry_hive.cpp`, reached through
   `userland/libs/advapi32/advapi32.c`). There is no `msi` directory under
-  `userland/libs/` and no `msiexec`.
+  `userland/libs/` and no `msiexec`. (backlog: `win32-subsystem:registry-volatile-no-fat`)
 - **Scope:** (1) scale dynamic keys past 64 with hashed path lookup and a
   byte-level quota, raise the 256-byte payload cap (installers write long
   `REG_MULTI_SZ` / blobs), keep the persisted hive format versioned, and
@@ -792,10 +903,11 @@ not done.
   `HKLM\SOFTWARE\Microsoft\.NET*`). COM (LANDED 2026-07-29) and SxS manifests
   (LANDED 2026-07-30) are no longer dependencies; see the Win32 backlog.
 - **Open check carried from that section:** a managed PE should fail with a
-  diagnostic naming the CLR header. A search of `kernel/loader/*.cpp` and
-  `kernel/subsystems/win32/*.cpp` for a COM-descriptor / CLR check found
-  none — **UNVERIFIED** at runtime; add the check and a test when this is
-  picked up.
+  diagnostic naming the CLR header. Confirmed absent in code (2026-12-19):
+  `kernel/loader/pe_loader.h` notes data directory 14 as unhandled, and a
+  search of `kernel/loader/` and `kernel/subsystems/win32/` for a
+  COM-descriptor / CLR check finds none (static search, not a runtime test);
+  add the check and a test when this is picked up.
 
 ### GPU compute — real GPU driver, Vulkan compute, then PyTorch Vulkan
 
@@ -805,8 +917,10 @@ not done.
   `ShaderDispatchCompute`) and the ICD "does not route through the Intel ring"
   (the older line 96 of [Vulkan ICD](../subsystems/Vulkan-ICD.md) is stale on
   this; see [Graphics Drivers](../drivers/Graphics-Drivers.md) "Known limits").
-  Intel iGPU submission is a NOOP/`MI_STORE_DWORD` self-test, unverified on
-  silicon (the *Intel iGPU command submission* entry above). AMD and NVIDIA
+  Intel iGPU submission (forcewake, GGTT, batch/BLT encoders and a
+  compositor-fill BLT hook) is in tree but unverified on silicon (the *Intel
+  iGPU command submission* entry above; backlog:
+  `drivers-gpu-graphics:handoff-doc-stale`, `drivers-gpu-graphics:wsi-notes-drift`). AMD and NVIDIA
   have encoders and RPC framing (PM4/SDMA encoders, GPUVM PTE encoding, GSP
   multi-page cmdq/msgq with typed RPC codecs) but hardware submission is
   fail-closed or observation-only (`kernel/drivers/gpu/amd_gpu*.cpp`, `nvidia_gsp_*.cpp`); there is **no GPU
@@ -835,7 +949,7 @@ not done.
 
 ## Rust subsystems
 
-The Rust bring-up checklist is **closed out** — thirteen
+The Rust bring-up checklist is **closed out** — twenty-six
 production crates are live with C++ callers. Future Rust work
 happens only through the two channels documented in
 [`Rust-Subsystems`](../tooling/Rust-Subsystems.md): existing
@@ -852,7 +966,8 @@ Argon2id, LZ4, snapshots, and `root=duetfs` boot pivot) is live — see
 
 - **Residual:** a B-tree directory index (only if real workloads exceed
   linear multi-block scan latency) and a direct GRUB DuetFS reader to
-  remove the ESP kernel stage.
+  remove the ESP kernel stage. (backlog: `fs-storage:duetfs-sparse-write-fills-volume`
+  for a related sparse-write gap.)
 
 ---
 
@@ -866,7 +981,7 @@ Syscall numbers are ABI — do not reuse retired numbers.
 
 | ID | Scope | Pri | Task | Acceptance |
 | --- | --- | --- | --- | --- |
-| T4-03 | gfx | P2 | Intel iGPU Gen9+/Xe driver basics: GTT setup, command ring, 2D blitter acceleration (PCI probe + register peek + software fallback landed). | BitBlt-heavy paths use the Intel blitter instead of software fills. |
+| T4-03 | gfx | P2 | Intel iGPU Gen9+/Xe driver basics: GTT setup, command ring, 2D blitter acceleration (PCI probe + register peek + software fallback landed; GGTT, forcewake and BLT encoders landed, silicon-unverified; compose solid fills route through `XY_COLOR_BLT` when the boot self-test verifies it, while copy blits and BitBlt-heavy GDI paths are not accelerated). | BitBlt-heavy paths use the Intel blitter instead of software fills. |
 
 ---
 
@@ -877,7 +992,10 @@ across all parser targets under `tests/fuzz/` — see
 [Testing](../advanced/Testing.md#contract--fuzz-suites).
 
 - **Residual:** optional scheduled long-run fuzzing (`FUZZ_SECONDS=900` +
-  persisted corpus cache) when CI budget warrants.
+  persisted corpus cache) when CI budget warrants. The CI fuzz run does not
+  cover the Rust `cargo-fuzz` targets (`kernel/net/wifi80211_rust/fuzz`) or
+  harnesses without seeds (backlog: `tests-coverage:rust-wifi-fuzz-not-in-ci`,
+  `tests-coverage:fuzz-missing-seeds`, `net-wireless-bt:rust-host-tests-not-in-ci`).
 
 ---
 
@@ -917,7 +1035,7 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
 
 - **C++ EH & PE TLS residuals:** non-trivial copy-constructor catch objects
   and `ESTypeList` in `__CxxFrameHandler3/4`; `DLL_THREAD_DETACH` /
-  `DLL_PROCESS_DETACH` PE TLS callbacks.
+  `DLL_PROCESS_DETACH` PE TLS callbacks. (unverified 2026-12-19: needs a run/hardware; backlog: `win32-subsystem:tls-backfill-race`)
 - **.NET spike (DEFERRED by owner, 2026-07-29):** see
   [.NET / CLR hosting](#net--clr-hosting--deferred-owner-acknowledged-2026-07-29).
   Do NOT write a CLR; determine whether CoreCLR can be hosted as a guest PE.
@@ -944,13 +1062,14 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
   submission (per-RT depth, multi-format 0..7, compute barriers/atomics, and
   2×2-quad derivatives landed on the CPU ICD).
 - **Hardware video decode.**
-- **Audio depth (HW/USB/HDMI):** HDMI/DP audio and physical USB-audio
-  validation (HDA capture/posbuf, multi-producer mixer, `duet_audio_mix.h`,
+- **Audio depth (HW/USB/HDMI):** HDMI/DP audio, an xHCI isochronous path for
+  USB audio (none exists; backlog: `drivers-net-usb:usb-audio-no-isoch`) and
+  physical USB-audio validation (HDA capture/posbuf, multi-producer mixer, `duet_audio_mix.h`,
   and UAC 1.0/2.0 driver landed).
 - **DirectInput8 remaining surfaces:** XInput (state, rumble, battery,
   keystroke, enable) and DirectInput8 force-feedback effects are live;
   remaining non-FF `IDirectInputDevice8` methods in `userland/libs/dinput8/`
-  carry `DX_HSTUB`.
+  carry `DX_HSTUB` (backlog: `ledger-roadmap:dinput8-hstub-residuals`).
 
 ### Tier 3 — hardware needed to be a daily driver
 
@@ -966,7 +1085,9 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
   (kernel CRB/AES-256-GCM policy tier landed in `tpm_crb_fde.{h,cpp}`).
 - **Measured boot (residual):** `tpm.baseline=seal` after deleting
   `TPMBASE.DAT` re-provisions without owner authorisation (`// GAP:` in
-  `tpm_measure.h`), and nothing has run against a physical TPM/swtpm.
+  `tpm_measure.h`), and nothing has run against a physical TPM/swtpm
+  (backlog: `ledger-roadmap:tpm-baseline-reseal-gap`,
+  `drivers-misc:tpm-baseline-reprovision`).
 - **Secure Boot chain verification.**
 - **Bluetooth / Touchpad / UVC / Printer / SDHCI / USB4 / Wired NICs / NPU
   (HW bring-up residuals):** freestanding protocol/driver stacks and host
@@ -974,7 +1095,11 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
   hardware binding, live USB isochronous/bulk camera/printer transfers,
   bare-metal NIC/SDHCI/USB4 silicon bring-up, and fingerprint/sensors remain
   HW-gated.
-- **Multi-monitor + hotplug**, per-head modeset.
+- **Multi-monitor + hotplug**, per-head modeset. Today: the topology/HPD
+  engine landed (`display_connector.cpp`, `modeset.cpp`) but is not wired to
+  virtio-gpu multi-scanout, a real HPD source, or the compositor (its only
+  caller outside its own files is the self-test) (backlog:
+  `ledger-roadmap:ddr-multimonitor-hotplug`).
 - **Real GPU engine-busy sampling:** periodic sampler for AMD `mmGRBM_STATUS`,
   Intel RC6/RING, and NVIDIA `NV_PGRAPH_STATUS` (virtual adapters must report
   NOT APPLICABLE, never 0%; requires bare-metal boot).
@@ -986,7 +1111,9 @@ TRIM/discard, multi-namespace NVMe, software RAID, `fs_watch`, SMB2/3 client,
 disk quotas, and NFSv3 client have all landed — see owning pages under
 `wiki/filesystem/` and `wiki/networking/`.)
 
-- **Memory-mapped file completeness.**
+- **Memory-mapped file completeness.** (e.g. past-EOF mapped pages are not
+  unmapped on truncate, no frame->PTE reverse map; backlog:
+  `mm-proc-sched:truncate-mapped-sigbus`)
 - **NFSv3 physical server integration tests** (loopback/wire transport landed).
 
 ### Tier 5 — networking
@@ -995,8 +1122,16 @@ disk quotas, and NFSv3 client have all landed — see owning pages under
 DoH, mDNS, and `http_pool` have landed — see [Network Stack](../networking/Network-Stack.md).)
 
 - **IPv6 deferred items:** MLD multicast and IPv6 fragment reassembly.
-- **Firewall / packet filter**, **NAT + bridging**.
-- **Wi-Fi depth** — WPA3, roaming, iwlwifi.
+- **NAT + bridging.** (The firewall / packet filter and WPA3-SAE
+  (`kernel/net/wireless/wpa3_sae.{h,cpp}`) have landed; `FwEvaluate` runs on
+  the IPv4/IPv6 datapath. NAT: the engine and self-test exist, but it is not
+  on the IPv4 datapath because `FwEvaluatePacket` has no caller — wire NAT
+  into `stack.cpp` ingress/egress or call `FwEvaluatePacket` there. No bridge
+  code exists in `kernel/net`.)
+- **Wi-Fi depth** — roaming, a real hardware `wdev` driver and the CCMP data
+  plane (WPA3 SAE and iwlwifi firmware load landed).
+  (backlog: `ledger-roadmap:tier5-roadmap-claims-landed-features-open`,
+  `net-wireless-bt:no-hw-wdev-driver`, `net-core:ipv6-ndp-miss-and-no-fragments`)
 
 ### Tier 6 — kernel hardening and quality
 
@@ -1011,7 +1146,10 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
   `KcfiRegistry`/`KasanShadowWindow` landed).
 - **NUMA awareness (residual):** huge pages and memory compression (SRAT +
   SLIT distance-weighted balancing landed).
-- **Real-time scheduling class & cgroup v2 enforcement (residual):** full RT
+- **Real-time scheduling class & cgroup v2 enforcement (residual):** (backlog:
+  `mm-proc-sched:cgroup-cpu-unwired`, `mm-proc-sched:cgroup-memory-io-unwired`,
+  `mm-proc-sched:rt-priority-no-preempt`,
+  `linux-subsystem-syscalls:cgroup-limits-unenforced`) full RT
   runqueue preemption inside `sched.cpp`, scheduler/mm/IO enforcement of
   `cpu.max`/`memory.max`/`io.max`, and `cgroup.subtree_control` delegation
   (freestanding RT policy, `/sys/fs/cgroup` engine, and Linux syscall bridge
@@ -1027,7 +1165,8 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 - **Hypervisor & AArch64 core (residual):** live `VMXON`/`VMRUN` ring-0
   execution and ARM64 boot bring-up (freestanding VT-x/AMD-V/EPT/NPT/VMM
   and AArch64 GICv3/MMU/Timer/PL011/PSCI landed).
-- **Package manager & RDP (residual):** live network RDP transport and
+- **Package manager & RDP (residual):** (backlog: `net-core:rdp-server-no-listener`,
+  `userland-apps:duet-pkg-scaffold`) live network RDP transport and
   external package repo fetch (`duet-pkg`, authenticated RDP server,
   multi-user session switch, AT-SPI/IME/locale stack landed).
 
