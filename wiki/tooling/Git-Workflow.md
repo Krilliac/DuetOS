@@ -136,7 +136,10 @@ tools/parallel/release.sh <sub> --merge           # ...and merge to main (explic
   two live (🟢) claims owning the same path. Completed (✅) claims have
   released their files and are excluded.
 - **`release.sh`** flips the subsystem marker 🟢 → ✅, stamps completion,
-  and pushes the session branch with `--force-with-lease`. `--merge` is
+  drops `[DONE]` entries older than `DUETOS_PARALLEL_PRUNE_AFTER_DAYS`
+  (default 30) in the same coordinator-only commit (see
+  [Completed-claim retention](../../CLAUDE_PARALLEL.md#completed-claim-retention)),
+  and pushes the session branch without force. `--merge` is
   the explicit opt-in DuetOS requires before touching `main` — only with
   CI green and no in-flight dependency on another session.
 

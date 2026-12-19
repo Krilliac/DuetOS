@@ -94,3 +94,18 @@ Do **NOT** install for:
 After install, `DUETOS_TIMEOUT=20 tools/qemu/run.sh` is the canonical headless smoke
 invocation (see the script header for other env-var overrides). Once CI lands, the
 same install line goes in the workflow file.
+
+## Smoke-harness gotchas
+
+- `tools/test/ctest-boot-smoke.sh` requires a binary-dir argument. With none it
+  prints a usage line and exits 1, so CTest reports a FAIL. Exit 2 is reserved
+  for SKIP (a missing qemu or ISO prerequisite, or a TCG timeout).
+- A SKIP is not a PASS. On a KVM-less host the smoke routinely exhausts its TCG
+  budget; run `tools/test/boot-log-analyze.sh <binary-dir>/ctest-smoke-serial.log`
+  on the partial log for the real signal.
+- Never `pgrep -f` a build or QEMU command line to serialize lanes: it matches
+  the other waiters' own command lines and they deadlock each other on an idle
+  machine. Match process names instead, for example
+  `ps -eo comm --no-headers | grep -qE '^(qemu-system-x86|cc1plus|ninja)'`
+  (`comm` truncates at 15 characters, so an exact `qemu-system-x86_64` match
+  never fires).

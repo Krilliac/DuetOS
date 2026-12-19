@@ -46,7 +46,7 @@ struct ParsedArgs
 [[nodiscard]] Expected<int> Run(const ParsedArgs& args);
 
 /// One-line description of every supported subcommand, mirroring
-/// DUETOS_PKG_IMPLEMENTATION.md. Printed by `--help` and on
+/// docs/archive/duet-pkg-spec.md. Printed by `--help` and on
 /// `unknown subcommand`.
 void PrintUsage();
 

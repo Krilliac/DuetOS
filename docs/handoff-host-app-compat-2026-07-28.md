@@ -1,5 +1,22 @@
 # DuetOS handoff — 2026-07-28 (session 2)
 
+> **Status (re-checked 2026-12-19 against main f2cd14315): SUPERSEDED, archived
+> from the repo root.** Branch `claude/host-app-compat` merged (`e0d40e332` is an
+> ancestor of main), so "not pushed" and the paste-in prompt below are stale.
+> Landed since: the `.rsrc` parser with `LoadStringW` / `LoadImageW`
+> (`userland/libs/user32_32/user32_32_misc.c`; wiki
+> [PE-Resources](../wiki/subsystems/PE-Resources.md)) -- `LoadStringW` is now
+> exported, so "deliberately NOT exported" below is no longer true; spawn-time
+> side-by-side DLLs (`kernel/loader/pe_loader.cpp`); `FlsGetValue2`
+> (`userland/libs/kernel32/kernel32_fiber.c`); `LCIDToLocaleName`
+> (`userland/libs/kernel32/kernel32_locale.c`). Not re-measured: the corpus
+> table and the counts (532 exports, 53/53 host tests, 37 fuzz targets) are a
+> 2026-07-28 snapshot; re-run `tools/test/pe-corpus-run.sh` before quoting any
+> of them. The body below is unchanged history. Durable gotchas moved to
+> [Dev-Host-Setup](../wiki/tooling/Dev-Host-Setup.md); the PE32 ABI rules are in
+> the wiki ([Win32-Surface-Status](../wiki/reference/Win32-Surface-Status.md),
+> Design-Decisions).
+
 Branch `claude/host-app-compat`, based on `main` @ `37e8e03f`.
 **29 commits, 87 files, not pushed.**
 
@@ -13,7 +30,7 @@ and `where.exe` return **byte-identical exit codes to real Windows**.
 ## Paste this into a new session
 
 > Continue DuetOS work on `claude/host-app-compat` (base `main` @
-> `37e8e03f`). Read `HANDOFF.md` first.
+> `37e8e03f`). Read this file first.
 >
 > Off-the-shelf Windows .exes now run. Five parallel lanes added ~600
 > exports (i386 surface 415-estimated -> **532 counted**) and landed
@@ -188,7 +205,9 @@ cannot see the kernel thunk page".
 ### Gotchas that cost real time
 
 1. **`ctest-boot-smoke.sh` REQUIRES a binary-dir argument.** With none it
-   exits 2 on a usage line that scrolls past like a pass.
+   exits 2 on a usage line that scrolls past like a pass. *(No longer true:
+   the usage error now exits 1, a FAIL; exit 2 is SKIP only. See
+   `wiki/tooling/Dev-Host-Setup.md`.)*
 2. **SKIP is not PASS.** On this KVM-less host the smoke routinely
    exhausts its 600 s TCG budget. Use
    `boot-log-analyze.sh build/<preset>/ctest-smoke-serial.log` on the

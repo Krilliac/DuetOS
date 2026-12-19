@@ -193,10 +193,10 @@ rules:
 - **`wsl.exe -- bash -lc '...'` fabricates exit codes** — use
   `wsl.exe -e bash -lc '...'` or a sentinel branch. Full write-up:
   `duetos-build-and-env` "Trap zero".
-- **`ctest-boot-smoke.sh` without its binary-dir argument exits 2** with a
-  one-line usage message that scrolls past like a pass — exit 2 is
-  environment skip **or** usage error; always check which. Full exit
-  contract: `duetos-boot-smoke-and-qemu`.
+- **`ctest-boot-smoke.sh` without its binary-dir argument exits 1** with a
+  one-line usage message (a FAIL, not a skip). Exit 2 is an environment
+  skip only; always check the numeric rc. Full exit contract:
+  `duetos-boot-smoke-and-qemu`.
 - **SKIP != PASS.** Exit 2 / "SKIP" lines mean the check did not run. The
   absence of a FAIL line is not proof of pass — it can be proof the
   self-test was never called; verify the hook exists.

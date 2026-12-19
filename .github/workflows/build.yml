@@ -251,6 +251,9 @@ jobs:
           python3 tools/test/test-service-package-ci-contract.py
           python3 tools/test/test-release-publisher-singleton-contract.py
           python3 tools/test/test-parallel-claim-safety.py
+          python3 tools/test/test-parallel-prune.py
+          python3 tools/test/test-win32-surface-status-drift.py
+          python3 tools/test/test-handoff-docs-drift.py
           python3 tools/test/test-address-space-write-lease-contract.py
           python3 tools/test/test-ap-trampoline-frame-contract.py
           python3 tools/test/test-arp-copyout-consumers-contract.py

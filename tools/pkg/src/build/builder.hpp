@@ -12,7 +12,7 @@
  * duet-pkg Phase 6 — build-from-recipe.
  *
  * A recipe.toml describes how to build a package from a source
- * tarball. Shape (from DUETOS_PKG_IMPLEMENTATION.md):
+ * tarball. Shape (from docs/archive/duet-pkg-spec.md):
  *
  *   name    = "myapp"
  *   version = "1.0.0"

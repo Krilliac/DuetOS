@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -310,6 +311,110 @@ def atomic_write(path: Path, text: str) -> None:
             temporary.unlink()
 
 
+DONE_TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+SECTION_RE = re.compile(r"^## ")
+
+
+def _parse_utc(stamp: str) -> dt.datetime | None:
+    try:
+        return dt.datetime.strptime(stamp.strip(), DONE_TIMESTAMP_FORMAT).replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def _claim_block_ranges(lines: list[str]) -> list[tuple[int, int]]:
+    """[start, end) line ranges, one per `### ` block (the parse_document block
+    model: any `### ` line starts a block, claim header or not). A block ends at
+    the next `### ` line, the next `## ` section heading, or EOF, so a malformed
+    header or a hand-maintained section is never swallowed by the block above."""
+    starts = [i for i, line in enumerate(lines) if line.startswith("### ")]
+    ranges: list[tuple[int, int]] = []
+    for n, start in enumerate(starts):
+        end = starts[n + 1] if n + 1 < len(starts) else len(lines)
+        for j in range(start + 1, end):
+            if SECTION_RE.match(lines[j]):
+                end = j
+                break
+        ranges.append((start, end))
+    return ranges
+
+
+def _block_completed_at(block: list[str]) -> dt.datetime | None:
+    """Completion time of a consistently-DONE block, else None (keep it)."""
+    header = HEADER_RE.fullmatch(block[0].rstrip("\r\n"))
+    if header is None or header.group(1) != "DONE":
+        return None
+    status = None
+    for line in block[1:]:
+        field = FIELD_RE.match(line.rstrip("\r\n"))
+        if field and field.group(1) == "Status":
+            if status is not None:
+                return None  # duplicated Status field: ambiguous, keep
+            status = _field_value(field.group(2))
+    if status is None or not COMPLETED_RE.fullmatch(status):
+        return None
+    return _parse_utc(status.split("@", 1)[1])
+
+
+def _active_signature(doc) -> list[tuple[str, tuple[str, ...]]]:
+    return sorted((c.subsystem, tuple(c.scopes)) for c in doc.claims if c.conservatively_active)
+
+
+def _claim_census(doc) -> Counter:
+    return Counter((c.header_state, c.subsystem) for c in doc.claims)
+
+
+def _malformed_count(doc) -> int:
+    return sum(1 for issue in doc.issues if issue.kind == "malformed-header")
+
+
+def prune_done_text(text: str, cutoff: dt.datetime) -> tuple[str, list[str]]:
+    """Drop DONE blocks completed strictly before `cutoff`. Fail closed if the
+    result would add issue kinds, change the conservatively-active claim set,
+    lose a malformed `### ` header, or lose any claim other than the pruned ones."""
+    before = parse_document(text)
+    # Newline-only split: str.splitlines() would also break on \f, \x1c, \u2028, ...
+    lines = [part for part in re.split(r"(?<=\n)", text) if part]
+    drop: set[int] = set()
+    removed: list[str] = []
+    for start, end in _claim_block_ranges(lines):
+        completed = _block_completed_at(lines[start:end])
+        if completed is not None and completed < cutoff:
+            drop.update(range(start, end))
+            removed.append(HEADER_RE.match(lines[start].rstrip("\r\n")).group(2))
+    if not removed:
+        return text, []
+    pruned = "".join(line for i, line in enumerate(lines) if i not in drop)
+    after = parse_document(pruned)
+    new_kinds = {i.kind for i in after.issues} - {i.kind for i in before.issues}
+    if new_kinds:
+        raise GuardError(f"prune would introduce coordinator issues: {sorted(new_kinds)}")
+    if _active_signature(after) != _active_signature(before):
+        raise GuardError("prune would change the active claim set; refusing")
+    if _malformed_count(after) != _malformed_count(before):
+        raise GuardError("prune would drop a malformed coordinator header; refusing")
+    if _claim_census(after) != _claim_census(before) - Counter(("DONE", name) for name in removed):
+        raise GuardError("prune would drop a claim it did not select; refusing")
+    return pruned, removed
+
+
+def cmd_prune_done(args: argparse.Namespace) -> None:
+    if args.older_than_days < 0:
+        raise GuardError("--older-than-days must be >= 0")
+    now = _parse_utc(args.now) if args.now else dt.datetime.now(dt.timezone.utc)
+    if now is None:
+        raise GuardError(f"--now is not {DONE_TIMESTAMP_FORMAT}: {args.now!r}")
+    path = Path(args.file)
+    with open(path, encoding="utf-8", newline="") as handle:
+        text = handle.read()
+    pruned, removed = prune_done_text(text, now - dt.timedelta(days=args.older_than_days))
+    if removed:
+        atomic_write(path, pruned)
+    for name in removed:
+        print(f"pruned: {name}", file=sys.stderr)
+    print(len(removed))
+
+
 def append_claim(args: argparse.Namespace) -> None:
     path = Path(args.file)
     document = read_document(path)
@@ -552,6 +657,11 @@ def build_parser() -> argparse.ArgumentParser:
     complete.add_argument("--timestamp", required=True)
     complete.add_argument("--branch")
 
+    prune = subparsers.add_parser("prune-done", help="drop [DONE] claims completed more than N days ago")
+    prune.add_argument("--file", required=True)
+    prune.add_argument("--older-than-days", type=int, required=True)
+    prune.add_argument("--now", default=None, help="UTC YYYY-MM-DDTHH:MM:SSZ (default: current time)")
+
     status = subparsers.add_parser("status")
     status.add_argument("--file", required=True)
 
@@ -583,6 +693,8 @@ def main() -> int:
             append_claim(args)
         elif args.command == "complete-claim":
             complete_claim(args)
+        elif args.command == "prune-done":
+            cmd_prune_done(args)
         elif args.command == "status":
             return status_command(args)
         elif args.command == "lock-acquire":

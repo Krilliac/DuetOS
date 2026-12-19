@@ -28,7 +28,10 @@ tree.
 ```
 
 * `<section-id>` selects the generator (e.g. `thunks-by-dll`,
-  `journal-detectors`, `shell-commands`).
+  `journal-detectors`, `shell-commands`, `stub-gap-markers`).
+  `stub-gap-markers` takes `paths=<comma list>` (default
+  `userland/libs/,kernel/subsystems/win32/`) and counts the
+  `// STUB:` / `// GAP:` lines `git grep` finds under those roots.
 * The `START` marker may carry zero or more `key=value` arguments
   (no spaces in values). Generators read these as parameters; e.g.
   `thunks-by-dll DLL=kernel32.dll` selects rows for one DLL.

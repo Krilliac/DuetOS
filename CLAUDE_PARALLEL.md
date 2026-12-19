@@ -101,6 +101,19 @@ verify the remote head. Unrelated dirty files are allowed for ordinary release.
 can fast-forward `main`; any stale, ahead, divergent, or non-fast-forward state
 is refused.
 
+### Completed-claim retention
+
+`release.sh` also drops `[DONE]` entries completed more than
+`DUETOS_PARALLEL_PRUNE_AFTER_DAYS` (default 30) days ago, in the same signed
+coordinator-only commit (`claims_guard.py prune-done`). ACTIVE, contradictory,
+malformed and recently completed entries are never pruned. Every `### ` line
+starts its own block, so a malformed header or hand-written `### ` section that
+follows an old entry is never removed with it. The guard refuses any prune that
+would change the active claim set, lose a malformed header, or drop a claim it
+did not select; a refused prune is skipped with a warning and never blocks the
+release. History of retired claims
+lives in `git log -p -- PARALLEL_WORK.md`; there is no archive file.
+
 ## Coordinator lock and failure recovery
 
 Claim, status, and release share an atomic directory lock under the Git common

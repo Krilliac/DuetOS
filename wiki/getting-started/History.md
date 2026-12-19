@@ -1484,6 +1484,9 @@ The first binaries DuetOS runs that nobody wrote for DuetOS. A stock
 the CRT's own stdio, and exits 0; `C:\Windows\System32\clip.exe`
 starts, runs and returns an exit code instead of faulting.
 
+The 2026-07-28 session note (corpus table, the nine bugs the lanes found) is
+archived at [docs/handoff-host-app-compat-2026-07-28.md](../../docs/handoff-host-app-compat-2026-07-28.md).
+
 What stood in the way was not import coverage. A 12-line program with
 **100%** of its imports resolved failed exactly like a 2.4 MB
 `vulkaninfo.exe`: `VirtualProtect` returned FALSE for any address that

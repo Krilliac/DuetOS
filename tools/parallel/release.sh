@@ -118,6 +118,18 @@ git merge-base --is-ancestor "$FETCHED_OID" HEAD || \
     --file "$WORK_FILE" --subsystem "$SUBSYSTEM" --timestamp "$TIMESTAMP" \
     --branch "$BRANCH"
 
+# Retire completed claims older than the retention window in the same
+# coordinator-only commit; history stays in `git log -p -- PARALLEL_WORK.md`.
+# Best-effort: prune-done never writes on refusal, and housekeeping must not
+# block a session from releasing ownership.
+PRUNE_AFTER_DAYS="${DUETOS_PARALLEL_PRUNE_AFTER_DAYS:-30}"
+[[ "$PRUNE_AFTER_DAYS" =~ ^[0-9]+$ ]] || die "DUETOS_PARALLEL_PRUNE_AFTER_DAYS must be a non-negative integer"
+PRUNED_COUNT="$("$PYTHON_BIN" "$GUARD" prune-done --file "$WORK_FILE" \
+    --older-than-days "$PRUNE_AFTER_DAYS" --now "$TIMESTAMP")" || {
+    echo "Warning: completed-claim prune skipped; releasing with the status flip only." >&2
+    PRUNED_COUNT=0
+}
+
 git add -- "$WORK_FILE"
 set +e
 git diff --cached --quiet -- "$WORK_FILE"
@@ -186,6 +198,7 @@ echo
 echo "Released and published: ${SUBSYSTEM}"
 echo "  Branch: ${BRANCH}"
 echo "  Commit: ${RELEASE_COMMIT}"
+echo "  Pruned: ${PRUNED_COUNT} completed claim(s) older than ${PRUNE_AFTER_DAYS}d"
 if [[ "$MERGE_FLAG" == "--merge" ]]; then
     echo "  Main:   fast-forwarded and verified"
 fi

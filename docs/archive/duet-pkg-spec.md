@@ -1,76 +1,91 @@
-# DuetOS Package Manager — Claude Code Implementation Guide
+# duet-pkg — design specification (historical)
+
+> **Status: ARCHIVED (2026-12-19) reference spec, not a work order.** All
+> seven host-CLI phases have landed in `tools/pkg/` (Phase 1 `37c3b978d` …
+> Phases 6+7 `31474cf9f`).
+> The authoritative description of what ships today — subcommands, layout,
+> known limits — is `wiki/tooling/Duet-Pkg.md`. Residual work is tracked in
+> `wiki/reference/Roadmap.md` (Tier 7 → "Package manager & RDP"). Where this
+> document and the wiki disagree, the wiki wins; fix this document.
+>
+> This file was previously the root-level DUETOS_PKG_IMPLEMENTATION.md,
+> written as a session-opening prompt. That prompt has been removed and the
+> spec archived here under `docs/archive/`. Do not re-implement phases from
+> this document.
 
 ## Overview
 
-This document is the authoritative implementation spec for `duet-pkg`, the DuetOS federated package manager. Hand this file to a Claude Code session as the first message. It covers: what to build, in what order, the full architecture, file layout, and what you (Nathan) need to do manually on GitHub.
+This document records the design `duet-pkg` was built against: the layering,
+file layout, manifest formats, CLI surface, phase plan, and error convention.
+It also holds the owner-operated publishing checklist below, the only part of
+the design that cannot be completed from inside the tree.
 
 ---
 
-## What You Need To Do First (GitHub Side)
+## Publishing checklist (owner-operated, GitHub side)
 
-Before Claude Code touches a line of code, do these manually:
+These steps need the repository owner and live outside this repo. Tick a box
+(`[x]`) in the same commit that records it as done; an unticked box means
+"not done or not confirmed". Until 1–4 are done, `duet-pkg repo add` has no
+official repo to point at; see the Roadmap "external package repo fetch"
+residual.
 
-### 1. Create the packages repository
+- [ ] **1. Create the packages repository.** (status unconfirmed — owner to tick)
 
-```
-GitHub → New Repository
-Name:        duetos-packages
-Visibility:  Public
-Description: Official DuetOS package repository
-Init with:   README.md
-```
+  ```
+  GitHub → New Repository
+  Name:        duetos-packages
+  Visibility:  Public
+  Description: Official DuetOS package repository
+  Init with:   README.md
+  ```
 
-### 2. Scaffold the repo structure (do this after Claude Code generates the tooling)
+- [ ] **2. Scaffold it from `tools/pkg/repo-template/`.** (status unconfirmed — owner to tick)
+  The tooling exists: the template ships `.github/workflows/validate.yml`
+  (calls `validate.py`), and `duet-pkg-pack` produces the tarball, the
+  `.sig`, and the `[[packages]]` block. Target layout:
 
-The final layout will be:
+  ```
+  duetos-packages/
+    repo.toml              ← repo manifest (index of all packages)
+    packages/
+      <name>/
+        <name>-<version>.toml
+        <name>-<version>-x86_64.tar.gz
+    keys/
+      official.pub          ← Ed25519 public key (step 3)
+    .github/
+      workflows/
+        validate.yml        ← manifest/hash/signature validation on PR
+  ```
 
-```
-duetos-packages/
-  repo.toml              ← repo manifest (index of all packages)
-  packages/
-    <name>/
-      <name>-<version>.toml   ← per-package manifest
-      <name>-<version>-x86_64.tar.gz  ← prebuilt binary (uploaded via CI)
-  keys/
-    official.pub          ← your Ed25519 public key (generated below)
-  .github/
-    workflows/
-      validate.yml        ← CI that validates manifests on PR
-```
+- [ ] **3. Generate the signing keypair offline (once).** (status unconfirmed — owner to tick)
 
-### 3. Generate your signing keypair (do this once, keep private key offline)
+  ```sh
+  # On a local machine — NOT in CI, NOT committed to any repo
+  openssl genpkey -algorithm ed25519 -out duetos-official.pem
+  openssl pkey -in duetos-official.pem -pubout -out official.pub
+  ```
 
-```sh
-# On your local machine — NOT in CI, NOT committed to any repo
-openssl genpkey -algorithm ed25519 -out duetos-official.pem
-openssl pkey -in duetos-official.pem -pubout -out official.pub
-```
+  - `duetos-official.pem` → store offline (USB, password manager). Never commit.
+  - `official.pub` → commit to `duetos-packages/keys/official.pub`.
+  - Only if CI-side signing is adopted: store the PEM *text* as the GitHub
+    Actions secret `DUETOS_SIGNING_KEY_PEM`. A workflow step must write it
+    to a 0600 temp file and hand duet-pkg-pack that file's **path**, either
+    `--key "$RUNNER_TEMP/official.pem"` or
+    `DUETOS_SIGNING_KEY="$RUNNER_TEMP/official.pem"`. duet-pkg-pack opens
+    the value as a filesystem path (`tools/pkg/src/pack/pack_main.cpp`), so
+    exporting the PEM text directly into DUETOS_SIGNING_KEY fails with
+    "cannot open private key".
 
-- `duetos-official.pem` → store offline (USB, password manager). Never commit.
-- `official.pub` → commit to `duetos-packages/keys/official.pub`
-- Add `duetos-official.pem` content as a GitHub Actions secret named `DUETOS_SIGNING_KEY` for CI signing automation later.
+- [ ] **4. Enable GitHub Pages on `duetos-packages`.** (status unconfirmed — owner to tick)
 
-### 4. Enable GitHub Pages on duetos-packages
+  ```
+  Repo Settings → Pages → Source: main branch → /root
+  ```
 
-```
-Repo Settings → Pages → Source: main branch → /root
-```
-
-This lets `duet-pkg repo add https://<yourname>.github.io/duetos-packages/repo.toml` work as the default repo URL.
-
----
-
-## Claude Code Session — Opening Prompt
-
-Paste this verbatim to start the session:
-
-```
-I'm implementing duet-pkg, the package manager for DuetOS (my custom C++ operating system).
-Read DUETOS_PKG_IMPLEMENTATION.md in full before writing any code.
-All implementations must be production-ready C++23, Clang 18+, freestanding-compatible where noted,
-and follow the existing DuetOS code style from CLAUDE.md.
-Start with Phase 1 only. Do not proceed to Phase 2 without my explicit instruction.
-```
+  Then `duet-pkg repo add https://<yourname>.github.io/duetos-packages/repo.toml --trust-key <fingerprint>`
+  works as the default repo URL.
 
 ---
 
@@ -115,7 +130,11 @@ No key = no install. This is non-negotiable regardless of `--force` flags.
 
 ---
 
-## File Layout (in DuetOS repo)
+## File Layout (planned, as of Phase 1)
+
+> Historical plan. The shipped tree also has `src/error.hpp/.cpp`,
+> `src/pack/pack_main.cpp` (duet-pkg-pack) and `repo-template/`; see
+> `wiki/tooling/Duet-Pkg.md` -> Layout for the current tree.
 
 ```
 tools/pkg/
@@ -266,9 +285,11 @@ Subcommands:
 
 ---
 
-## Implementation Phases
+## Implementation Phases (all landed — historical build order)
 
-Implement strictly in order. Do not start the next phase until the current one compiles, links, and passes its tests.
+The phases below were implemented in order, each gated on compiling, linking
+and passing its tests. **All seven have landed**; they are kept as the design
+record. Current status lives in `wiki/tooling/Duet-Pkg.md`.
 
 ### Phase 1 — Manifest Parsing + Registry (no network, no crypto)
 
@@ -379,5 +400,5 @@ without polluting the kernel's compiler flags.
 ## Testing Strategy
 
 - Unit tests: `tools/pkg/tests/` — test each component in isolation with fixture files
-- Integration tests: `tools/pkg/tests/integration/` — spin up a local HTTP server, serve a test repo, run full install/remove cycles
+- Integration tests: `tools/pkg/tests/integration/` (planned; not present in the tree) — spin up a local HTTP server, serve a test repo, run full install/remove cycles
 - Fixture data: `tools/pkg/tests/fixtures/` — sample manifests, test keys, test tarballs

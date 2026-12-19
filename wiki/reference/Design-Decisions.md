@@ -17128,3 +17128,34 @@ Rejected:
 - A lazily checked lease floor in the core capability snapshot: couples every cap gate to auth state and to the grace generation numbering.
 - A pid lookup or refcount for the row's Process: the kernel shell's static pseudo-process cannot be refcounted, so rows hold a non-owning pointer cleared by `GraceCacheForgetProcess` at teardown.
 - Revoking deadline-expired rows on reap: the Process already expires its own lease lazily, and it would put a Process dereference on every hot read of the table.
+## Parallel coordinator retention: completed claims are pruned to git history (2026-12)
+
+`tools/parallel/release.sh` drops `[DONE]` entries of `PARALLEL_WORK.md` that
+completed more than `DUETOS_PARALLEL_PRUNE_AFTER_DAYS` (default 30) days ago,
+inside its signed coordinator-only commit (`claims_guard.py prune-done`).
+ACTIVE, contradictory, duplicated-Status and unparseable-timestamp entries are
+never pruned. Blocks follow the `parse_document` model (every `### ` line starts
+one), so a malformed or non-claim `### ` block after an old entry survives. The
+guard refuses a prune that would change the conservatively-active claim set,
+introduce a new coordinator issue kind, lose a malformed header, or drop any
+claim other than the selected ones, and a refused prune is skipped rather than
+blocking the release. Rejected: an
+archive file (`docs/parallel-archive.md`) - it relocates the bloat and breaks
+release.sh's single-path commit invariant; `git log -p -- PARALLEL_WORK.md` is
+the archive. Rejected: a standalone prune script - every release prunes.
+
+## Win32-Surface-Status marker count and thunk-row status are generated (2026-12)
+
+The "Live STUB / GAP markers" figure on
+[`Win32-Surface-Status`](Win32-Surface-Status.md) is the
+`AUTO:stub-gap-markers` block produced by `tools/build/gen-wiki-auto.py`, which
+runs `git grep -nE "// (STUB|GAP):" -- userland/libs/ kernel/subsystems/win32/`.
+A hand-typed number had read 0 while 47 markers existed; do not replace it
+with prose. Thunk-row status comes from one classifier (`_classify_row`):
+`*Stub` / `*NotImpl*` offsets and the miss logger are STUB; a STUB-routed name
+the userland DLL exports via `__declspec(dllexport)` is reported as the neutral
+`DLL` ("export present, thunk fallback kOff..."), never REAL, because a
+dllexport proves presence, not correctness; the per-DLL drilldown owns that
+verdict. Rejected: classifying by thunk offset alone (it reported
+NotImpl-routed ntdll rows as REAL) and promoting every dllexport to REAL
+(would mark known DLL-side stubs as real).

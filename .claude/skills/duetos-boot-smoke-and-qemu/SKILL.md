@@ -35,9 +35,9 @@ shell into `wsl.exe`.
    (`cmd && echo BOOT_OK || echo BOOT_FAIL`). Full write-up:
    `duetos-build-and-env` "Trap zero".
 2. **SKIP (exit 2) is NOT PASS.** `ctest-boot-smoke.sh` exits 2 for a missing
-   prerequisite — including *wrong usage*: called with no `<cmake-binary-dir>`
-   argument it prints a usage line and exits 2, which scrolls past looking like
-   a pass. Always echo and check the numeric rc.
+   prerequisite (qemu, ISO) or an environmental timeout. Wrong usage is not a
+   skip: called with no `<cmake-binary-dir>` argument it prints a usage line
+   and exits 1 (FAIL). Always echo and check the numeric rc.
 3. **Absence of a FAIL line is NOT proof of pass.** A self-test that never ran
    emits nothing. Judge a boot by the *presence* of completion sentinels and
    expected PASS lines, never by the absence of failures alone.
@@ -192,7 +192,7 @@ via `tools/test/profile-boot-smoke.sh <p> <cmake-binary-dir>`.
 | Script (all WSL, repo root) | Job | Exit contract |
 |---|---|---|
 | `tools/test/profile-boot-smoke.sh <profile> <bin-dir>` | One profile, gated | 0 pass / 1 regression / 2 skip |
-| `tools/test/ctest-boot-smoke.sh <bin-dir>` | Full-boot signature battery (CI-mirrored list) | 0 / 1 / 2 skip — **arg REQUIRED, usage error also exits 2** |
+| `tools/test/ctest-boot-smoke.sh <bin-dir>` | Full-boot signature battery (CI-mirrored list) | 0 / 1 / 2 skip — **arg REQUIRED, usage error exits 1** |
 | `tools/test/diff-boot-smoke.sh <profile> <bin-dir>` | 4-row (engine,accel,cpu,firmware) matrix incl. Bochs; diffs sentinel streams | 0 pass / 1 row failed / **2 rows passed but diverged = real bug** / 3 skip |
 | `tools/test/uefi-smoke.sh` | Native BOOTX64.EFI Phase-A path | 0 pass / 1 fail / 2 skip |
 

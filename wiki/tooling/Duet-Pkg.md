@@ -9,11 +9,13 @@
 > `[pkg-rdp-ops-selftest] PASS`, Wave 22) live over RamVol `/var/pkg/*`
 > with CRC-32 `installed.db` persistence and rollback.
 
-`duet-pkg` is the package manager DuetOS will eventually ship.
-The implementation lands in seven phases (see
-`DUETOS_PKG_IMPLEMENTATION.md` in the repo root for the full
-spec); this page describes the **current** state of the
-binary plus pointers to what's coming.
+`duet-pkg` is DuetOS's federated package manager. The host CLI
+landed in seven phases against the design recorded in the archived spec
+[`docs/archive/duet-pkg-spec.md`](../../docs/archive/duet-pkg-spec.md)
+(formerly the root-level DUETOS_PKG_IMPLEMENTATION.md). **This page is authoritative**
+for the current state. The owner-operated publishing steps (official
+duetos-packages repo, GitHub Pages, offline signing key) are a checklist
+in that spec's "Publishing checklist".
 
 ## What ships today (Phases 1–7 — complete)
 
@@ -87,7 +89,8 @@ repos, ranks by match-offset (name hit at byte 0 beats
 description hit at byte 12), and tags each hit with its
 installed-state. The `duet-pkg-pack` binary (separate target,
 same lib) accepts `--name / --version / --bin / --dep` flags +
-an Ed25519 private-key PEM (or `DUETOS_SIGNING_KEY` env), stages
+the *path* of an Ed25519 PKCS#8 private-key PEM (`--key <path>`, or
+`DUETOS_SIGNING_KEY=<path>` in the environment), stages
 the package, tars it, signs the tarball, and prints the exact
 `[[packages]]` block + key fingerprint for the repo maintainer
 to paste into `repo.toml`. The repo template at
@@ -100,18 +103,21 @@ re-verifies every signature on every PR.
 
 ```
 tools/pkg/
-├── CMakeLists.txt           # Standalone — fetches toml++ via FetchContent
+├── CMakeLists.txt           # Standalone — toml++ via FetchContent; libsodium + libcurl
 ├── src/
-│   ├── main.cpp             # CLI entry point
+│   ├── main.cpp             # duet-pkg CLI entry point
 │   ├── error.hpp / .cpp     # DuetPkgError + ErrorCode + Expected<T> alias
-│   ├── cli/cli.hpp / .cpp   # Argument parser + dispatcher
-│   ├── repo/
-│   │   ├── repo_manifest.hpp / .cpp     # repo.toml parser
-│   │   └── package_manifest.hpp / .cpp  # per-package manifest.toml parser
-│   └── registry/registry.hpp / .cpp     # Local installed-package DB
-└── tests/
-    ├── test_manifest_parse.cpp           # Frameworkless unit tests
-    └── fixtures/                         # repo_basic.toml + package_basic.toml
+│   ├── cli/                 # Argument parser + subcommand dispatcher
+│   ├── repo/                # repo.toml + manifest.toml parsers, repo_manager (add/remove/list/sync)
+│   ├── registry/            # Local installed-package DB
+│   ├── crypto/              # verifier (SHA-256, Ed25519) + keying (trust DB, fingerprints)
+│   ├── net/                 # libcurl download with progress + Range resume
+│   ├── resolve/             # Kahn topo-sort dependency resolver
+│   ├── install/             # installer + uninstaller (rollback, current symlink, shims)
+│   ├── build/               # recipe.toml source builder
+│   └── pack/pack_main.cpp   # duet-pkg-pack (maintainer packaging + signing)
+├── repo-template/           # duetos-packages scaffold: validate.yml + validate.py
+└── tests/                   # Frameworkless unit tests + fixtures/
 ```
 
 `tests/host/` and `tools/pkg/` share the same "standalone hosted
@@ -154,8 +160,8 @@ ISO build doesn't depend on duet-pkg.
 ## Schemas
 
 The full TOML schemas live in
-[`DUETOS_PKG_IMPLEMENTATION.md`](../../DUETOS_PKG_IMPLEMENTATION.md)
-in the repo root. The Phase-1 parser accepts all three:
+[`docs/archive/duet-pkg-spec.md`](../../docs/archive/duet-pkg-spec.md).
+The Phase-1 parser accepts all three:
 
 - **`repo.toml`** — index of a repo's packages
   (`[repo]` table + `[[packages]]` array of tables)
@@ -244,6 +250,6 @@ All seven planned host-side phases are complete. Future work:
 
 ## Related Pages
 
-- [`DUETOS_PKG_IMPLEMENTATION.md`](../../DUETOS_PKG_IMPLEMENTATION.md) — authoritative spec for all seven phases
+- [`docs/archive/duet-pkg-spec.md`](../../docs/archive/duet-pkg-spec.md) — historical design spec for all seven phases (this page is authoritative)
 - [`Daily-Driver-Readiness`](../reference/Daily-Driver-Readiness.md) — where duet-pkg fits in the daily-driver gap audit
 - [`Build-System`](Build-System.md) — wider build-system reference

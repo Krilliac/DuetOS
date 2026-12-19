@@ -1,10 +1,19 @@
 # Boot regression handoff — 2026-08-03
 
+> **Status (re-checked 2026-12-19 against main f2cd14315): RESOLVED.** The AP
+> kernel-stack overflow ("Open failure 1") was root-caused and fixed -- see
+> [RESOLVED -- the AP boot failure](#resolved--the-ap-boot-failure-root-cause--fix-verified-in-ci) -- and `main`
+> went fully green at `dd45d709` (26/26 jobs, see "GREEN"). The Linux fd
+> self-test was already closed. Everything from "Where CI stood" through the
+> ruled-out log is the historical investigation as of `7383661b`, kept for its
+> method. The "Still open" list at the end is not covered by this banner; each
+> item there carries its own re-checked status.
+
 State of `main` at `7383661b` and what is known about the two open boot
 failures. Written so the next session starts from evidence, not from a
 re-derivation.
 
-## Where CI stands
+## Where CI stood at 7383661b (historical)
 
 Green: `build debug`, `build release`, `host tests (asan-ubsan)`,
 `host tests (thread)`, `fuzz-all`, `clang-format`, `cargo fmt + clippy`,
@@ -20,7 +29,7 @@ so `main` was verified-good. Roughly 938 commits accumulated on the feature
 branch after 07-31 with no green build; landing them is what exposed these.
 Both failures below are pre-existing in that accumulated work.
 
-## Open failure 1 — AP kernel stack overflow (blocks every boot job)
+## (RESOLVED) Open failure 1 — AP kernel stack overflow
 
 ```
 [panic-precis] sched/kstack: guard-page hit — kernel stack overflow
@@ -410,14 +419,15 @@ names a wedged task instead of leaving an opaque `qemu_timeout`.
 
 ### Still open (nothing blocking green)
 
-- 67 lock scopes kernel-wide log while holding a lock —
-  `python tools/test/check-spinlock-log-order.py`. Each is a potential ABBA
-  with the serial lock; #10 was one of them, found the expensive way.
-- GSBASE AP-GS gap: `CurrentCpu LAPIC-resolved a non-kernel GSBASE on a
+- (closed at f2cd14315: `python tools/test/check-spinlock-log-order.py`
+  reports 0) At 7383661b, 67 lock scopes kernel-wide logged while holding a
+  lock. Each was a potential ABBA with the serial lock; #10 was one of them,
+  found the expensive way.
+- (not re-checked at f2cd14315) GSBASE AP-GS gap: `CurrentCpu LAPIC-resolved a non-kernel GSBASE on a
   non-BSP CPU ... REGRESSION` still fires once per boot. The kernel's own
   comment says a clean boot must stay at zero.
-- Compositor renders offset ~285px right / ~45px down instead of filling the
+- (not re-checked at f2cd14315) Compositor renders offset ~285px right / ~45px down instead of filling the
   1024x768 framebuffer, and clips the security dialog.
-- 37 of 108 contract tests pin literal C++ statements rather than invariants.
-- The FAT32 write that can block forever is mitigated (diagnostic writers no
+- (not re-checked at f2cd14315) 37 of 108 contract tests pin literal C++ statements rather than invariants.
+- (not re-checked at f2cd14315) The FAT32 write that can block forever is mitigated (diagnostic writers no
   longer block on it) but the underlying root cause is unfixed.

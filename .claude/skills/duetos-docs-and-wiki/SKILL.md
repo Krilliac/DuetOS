@@ -211,7 +211,7 @@ session touches one of these files, fix the rot in the same commit.
 ## Hazards
 
 - **NUL bytes silently disable the stale-reference check.** Historical incident
-  (`HANDOFF.md` ~line 105): `Design-Decisions.md` once held 3136 NUL bytes from a
+  (`docs/handoff-host-app-compat-2026-07-28.md` ~line 105): `Design-Decisions.md` once held 3136 NUL bytes from a
   concurrent append; `grep` classified it as binary and `sync-wiki.sh`'s stale-reference
   scan printed `Binary file ... matches` instead of working — masking a real stale path.
   If sync-wiki reports nothing for a huge file, verify first:
@@ -223,7 +223,7 @@ session touches one of these files, fix the rot in the same commit.
 
 - **Run `gen-wiki-auto.py` from bash, not a Windows shell.** It once corrupted the wiki
   when run on Windows (backslash paths and CRLF written into generated blocks —
-  `HANDOFF.md` ~line 102). The script now pins LF (`newline="\n"`) and POSIX paths
+  `docs/handoff-host-app-compat-2026-07-28.md` ~line 102). The script now pins LF (`newline="\n"`) and POSIX paths
   (`as_posix()`), so this is fixed at source — but the repo is LF-only, so keep doc
   tooling in Git Bash/WSL and check `git diff` for `^M` if a whole block shows as changed.
 - **`sync-wiki.sh check` still mutates nothing but `sync` writes 6 sections at once** —

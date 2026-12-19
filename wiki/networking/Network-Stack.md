@@ -5,7 +5,8 @@
 > **Execution context:** Kernel — IRQ for RX/TX completions, softirq for stack
 >
 > **Maturity:** v1 TCP (multi-connection, sliding-window, retransmit)
-> + v0 of every other protocol; async winsock surface deferred
+> + v0 of every other protocol; Winsock async (`WSAEventSelect`,
+> `WSAAsyncSelect`, IOCP socket completion) landed — see Known Limits
 
 ## Overview
 
@@ -471,8 +472,10 @@ throughput display.
   `WSAWaitForMultipleEvents` shipped** with a real producer
   side — `kSockOpPollEvents` (op 14 on `SYS_SOCKET_OP = 153`)
   reports the current FD_READ / FD_WRITE / FD_ACCEPT / FD_CLOSE
-  bitmask per socket, and the userland Wait loop polls every
-  10 ms to signal event handles. **`WSAAsyncSelect` shipped** on
+  bitmask per socket; event binding is kernel-direct
+  (`kSockOpBindEvent`, op 15) and `WSAWaitForMultipleEvents` parks on the
+  socket wait queues (`kSockOpWaitEvents`, op 16) with no polling sleep.
+  **`WSAAsyncSelect` shipped** on
   the same producer: a lazily-spawned per-process poller thread in
   `ws2_32.dll` posts `wMsg` to the registered HWND via
   `SYS_WIN_POST_MSG` (one FD_* event per message, Winsock
@@ -485,8 +488,9 @@ throughput display.
   bitmask first and fail fast with `WSAEWOULDBLOCK` (GAP: wire-TCP
   sockets have no FD_READ producer in `SocketPollEvents`, so a
   non-blocking *wire* recv over-reports would-block; loopback +
-  UDP are exact). **IOCP overlapped socket reads are still out of
-  scope.**
+  UDP are exact). **IOCP overlapped socket readiness/completion
+  shipped** through `kernel/subsystems/win32/sock_iocp.{h,cpp}`;
+  zero-copy `AcceptEx` / `TransmitFile` / RIO remain out of scope.
 - **TCP congestion control: CUBIC (Reno-floored) + full SACK
   recovery + classic ECN; no BBR.** CUBIC (RFC 9438) is the
   default CA with a NewReno floor and per-TCB kill switch; RFC 6675

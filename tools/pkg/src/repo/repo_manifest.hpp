@@ -12,7 +12,7 @@
  * duet-pkg — repo.toml parser.
  *
  * A repo manifest indexes every package a repo offers. The
- * canonical shape (see DUETOS_PKG_IMPLEMENTATION.md):
+ * canonical shape (see docs/archive/duet-pkg-spec.md):
  *
  *   [repo]
  *   name        = "official"
