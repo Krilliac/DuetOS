@@ -113,8 +113,12 @@ class HandoffDocsDrift(unittest.TestCase):
              ".", ":!PARALLEL_WORK.md", ":!docs/aurora-theme", ":!tools/test/test-handoff-docs-drift.py"],
             cwd=REPO, capture_output=True, text=True, errors="replace")
         self.assertIn(out.returncode, (0, 1), out.stderr)
+        # backlog-2026-12-19.md is a dated snapshot of main at f2cd14315: its
+        # rows quote the root paths as they were then (the archive moves are
+        # its own root-handoff-stale / pkg-impl-doc-stale items).
         allowed = ("docs/handoff-host-app-compat-2026-07-28.md", PKG_SPEC_REL,
-                   "wiki/tooling/Duet-Pkg.md", ".claude/skills/")
+                   "wiki/tooling/Duet-Pkg.md", ".claude/skills/",
+                   "docs/handoff/backlog-2026-12-19.md")
         stale = [ln for ln in out.stdout.split("\n") if ln and not ln.startswith(allowed)]
         self.assertEqual(stale, [], "stale references to the old root paths: " + "\n".join(stale))
 
