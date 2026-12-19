@@ -7988,6 +7988,7 @@ target_sources(
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/net/http.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
+)
 
 # LSEC-sec-crypto: the cheap KDF profile is keyed on a boot-self-test build
 # under a VMM (never VMM presence alone) and weak Argon2id records re-hash.
