@@ -27,6 +27,7 @@
 // checked byte for byte (grub-editenv 2.12 lists and rewrites the same
 // block). tools/test/bootslot-grubenv-smoke.sh runs the real GRUB.
 
+#include "boot_slot_spinlock_shim.h"
 #include "crypto_host_shims.h"
 #include "fs/boot_slot.h"
 #include "fs/fat32.h"
@@ -36,6 +37,7 @@
 #include "host_test_helper.h"
 #include "log/klog.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -43,6 +45,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using duetos::i32;
@@ -1060,6 +1063,76 @@ void TestUnselectedEspIsNotCharged()
     g_esp.read_only = false;
 }
 
+// w3u-bf: g_current had no lock, so a reader racing two SetCurrentState
+// writers could copy a State mixed from both (or race under TSan). Every
+// snapshot must equal one whole written State.
+bool SameState(const bs::State& a, const bs::State& b)
+{
+    return a.active == b.active && a.pending == b.pending && a.last_healthy == b.last_healthy &&
+           a.tries_remaining == b.tries_remaining && a.valid == b.valid && a.installed_epoch == b.installed_epoch &&
+           a.pending_epoch == b.pending_epoch;
+}
+
+void TestCurrentStateNeverTorn()
+{
+    bs::State x{};
+    x.active = bs::Slot::kA;
+    x.pending = bs::Slot::kB;
+    x.last_healthy = bs::Slot::kA;
+    x.tries_remaining = 3;
+    x.valid = true;
+    x.installed_epoch = 111;
+    x.pending_epoch = 222;
+    bs::State y{};
+    y.active = bs::Slot::kB;
+    y.pending = bs::Slot::kInvalid;
+    y.last_healthy = bs::Slot::kB;
+    y.tries_remaining = 1;
+    y.valid = true;
+    y.installed_epoch = 333;
+    y.pending_epoch = 0;
+    bs::SetCurrentState(x);
+    constexpr int kIters = 200000;
+    std::atomic<bool> stop{false};
+    std::atomic<u64> torn{0};
+    std::atomic<u64> reads{0};
+    std::thread wx(
+        [&]
+        {
+            for (int i = 0; i < kIters; ++i)
+            {
+                bs::SetCurrentState(x);
+                bs::SetCurrentState(y);
+            }
+        });
+    std::thread wy(
+        [&]
+        {
+            for (int i = 0; i < kIters; ++i)
+            {
+                bs::SetCurrentState(y);
+                bs::SetCurrentState(x);
+            }
+        });
+    std::thread reader(
+        [&]
+        {
+            while (!stop.load(std::memory_order_acquire))
+            {
+                const bs::State s = bs::CurrentState();
+                if (!SameState(s, x) && !SameState(s, y))
+                    torn.fetch_add(1, std::memory_order_relaxed);
+                reads.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    wx.join();
+    wy.join();
+    stop.store(true, std::memory_order_release);
+    reader.join();
+    EXPECT_EQ(torn.load(), 0u);
+    EXPECT_TRUE(reads.load() > 0u);
+}
+
 } // namespace
 
 // W2K_GRUB_DUMP_DIR=<dir>: write the ESP boot files the installer persists
@@ -1116,5 +1189,6 @@ int main()
     TestClearCrashWindows();
     TestUnselectedEspIsNotCharged();
     TestGrubFallbackNeverBootsPendingUncharged();
+    TestCurrentStateNeverTorn();
     return duetos_host_test::finish_main("w2k_boot_slot_accounting");
 }

@@ -5766,6 +5766,7 @@ target_sources(
 # before confirming health (epoch / pending survive) and charges a boot
 # attempt per pending-slot boot (tries reach 0, GRUB falls back, rollback).
 add_host_test(w2k_boot_slot_accounting)
+target_link_libraries(test_w2k_boot_slot_accounting PRIVATE Threads::Threads)
 target_sources(
     test_w2k_boot_slot_accounting
     PRIVATE

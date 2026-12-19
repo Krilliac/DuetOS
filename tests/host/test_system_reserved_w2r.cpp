@@ -29,6 +29,7 @@
 //      from installer.cpp, while a syscall-path write to the same files is
 //      refused.
 
+#include "boot_slot_spinlock_shim.h"
 #include "drivers/storage/block.h"
 #include "fs/boot_slot.h"
 #include "fs/fat32.h"

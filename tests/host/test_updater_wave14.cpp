@@ -24,6 +24,7 @@
 //   kernel/crypto/sha512.cpp
 //   kernel/crypto/ed25519.cpp
 
+#include "boot_slot_spinlock_shim.h"
 #include "crypto_host_shims.h"
 #include "fs/boot_slot.h"
 #include "fs/fat32.h"
