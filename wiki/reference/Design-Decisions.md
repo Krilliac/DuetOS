@@ -16970,3 +16970,10 @@ The x86_64 kernel image extends past 16 MiB on every supported preset (dated mea
 Rejected:
 - Relocating the kernel load address above 16 MiB or shrinking `.bss` below 16 MiB just to populate `Zone::Dma`. No hardware or virtual device in DuetOS needs legacy 24-bit ISA DMA, and relocating the Multiboot2/UEFI kernel base or splitting static `.bss` pools adds boot and maintenance risk for zero live callers.
 - Silently `WARN`-skipping `Zone::Dma` after a failed allocation. That logged spurious `WARN`s on every normal boot and masked real `Zone::Dma` failures when frames below 16 MiB existed.
+
+### Dead Rust duplicate parsers removed: EAPOL-Key, TCP option walker (2026-12-19, L12)
+`duetos_wifi80211_parse_eapol_key` and `duetos_parsers_tcp_walk_options` were written ahead of callers and parked in `KNOWN_UNCALLED` in `tools/test/test-rust-ingress-hardening-contract.py`, so cargo-fuzz effort and the wiki implied they protected the stack while the live parsers were elsewhere. EAPOL-Key stays in C++ `eapol.cpp` (its standalone host/fuzz targets must link without the Rust staticlib; fuzzed by `tests/fuzz/fuzz_eapol.cpp`). The TCP live path is `duetos_parsers_tcp_parse_options`, so the callback walker had no job.
+
+Rejected:
+- Wiring EapolKeyParse to the Rust export. It would force the standalone EAPOL targets to link the Rust staticlib and need a field-by-field differential shim (u64 replay counter vs bytes).
+- Keeping the exports allow-listed. Re-introducing either needs a live caller in the same commit plus a C++-vs-Rust differential test. Never park a name in `KNOWN_UNCALLED`; the contract now also fails on stale allow-list entries and on the removed names resurfacing.
