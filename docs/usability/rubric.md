@@ -1,6 +1,6 @@
 # DuetOS Usability & Fidelity Rubric
 
-> **Phase 1 output of the usability campaign** (`docs/superpowers/plans/2026-06-07-duetos-usability-campaign.md`).
+> **Phase 1 output of the usability campaign.** The campaign plan was deleted from `main` after the work landed; current status is in `docs/usability/CAMPAIGN-STATUS.md`.
 > The grading bar for every surface, derived from peer OSes (SerenityOS, Haiku, Windows/Win32) and the documented NT/Win32 contract.
 
 ## How to grade
