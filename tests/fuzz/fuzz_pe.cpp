@@ -15,17 +15,37 @@
 //   PeImageSizeOf       — opt-header SizeOfImage read
 //   PeReport            — every-directory diagnostic walker
 //   PeQuickSummaryTo    — summary writer (callback sink)
+//   PeEnumImportDlls    - static + delay-import DLL name walker
+//   PeImportsDll        - import-name matcher over the same walk
+//   ApplyRelocations / ApplyRelocationsFromMappedAs /
+//   ParseMappedTlsDirectory - phase B, run on a flat fake address
+//                         space (host_shim/pe_fake_as.h) holding the
+//                         laid-out image (exact-size heap buffer).
+//                         User-memory reads/writes outside it fail, and
+//                         AddressSpaceLookupUserFrame (called only by the
+//                         ImageDirect* patchers, whose contract is
+//                         "caller proved the target is in the image")
+//                         traps on any page outside it, so a dropped
+//                         ImageRangeInBounds guard aborts the harness.
 //
 // PeLoad / PeResolveImports* are NOT driven here: they mutate an
 // AddressSpace and need the mm/proc kernel surface, which the
 // host shim only stubs. The validators above gate every call to
 // them, so a bug found here is a bug a real spawn path hits
 // before the heavyweight path is even reached.
+//
+// pe_loader.cpp is #included (not linked) so phase B can reach the
+// anonymous-namespace walkers without a kernel test seam.
 
-#include "loader/pe_loader.h"
+#include "fuzz_input.h"
+#include "pe_fake_as.h"
+
+#include "loader/pe_loader.cpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <memory>
 
 using namespace duetos::core;
 
@@ -42,7 +62,84 @@ void SummarySink(const char* chunk)
     for (const char* p = chunk; *p; ++p)
         g_sink = *p;
 }
+
+struct ImportCtx
+{
+    duetos::u32 seen;
+};
+
+bool OnImportDll(const char* name, void* ctx)
+{
+    FUZZ_ASSERT(name != nullptr && name[0] != '\0');
+    fuzzin::Touch(name, std::strlen(name) + 1);
+    return ++static_cast<ImportCtx*>(ctx)->seen < 512;
+}
 } // namespace
+
+namespace duetos::core
+{
+namespace
+{
+constexpr duetos::u64 kFuzzImageMax = 1u << 20;
+// The stubs never dereference the AddressSpace; it only has to be a
+// distinct non-null object whose mutation_lock can be named.
+alignas(duetos::mm::AddressSpace) unsigned char g_as_storage[sizeof(duetos::mm::AddressSpace)];
+
+// Lay the file out as the loader would (headers + each section's raw
+// bytes at its VirtualAddress, clipped to both file and image) and run
+// the mapped-image walkers over it.
+void FuzzMappedImage(const duetos::u8* file, duetos::u64 len, duetos::u8 delta_seed)
+{
+    PeHeaders h{};
+    const PeStatus st = ParseHeaders(file, len, h);
+    if (st != PeStatus::Ok && st != PeStatus::ImportsPresent && st != PeStatus::TlsPresent)
+        return;
+    if (h.image_size == 0 || h.image_size > kFuzzImageMax)
+        return;
+    // The loader rejects a non-page-aligned base before it patches anything.
+    if ((h.image_base & 4095u) != 0)
+        return;
+    // Exact-size zeroed heap allocation: ASan's redzone starts at the image
+    // end, so a patch that runs past SizeOfImage faults even inside the
+    // last page.
+    const std::unique_ptr<duetos::u8[]> image(new duetos::u8[h.image_size]());
+    duetos::u8* const g_image = image.get();
+
+    const duetos::u64 soh = LeU32(file + h.opt_base + kOptHeaderSizeOfHeaders);
+    duetos::u64 hn = soh < len ? soh : len;
+    if (hn > h.image_size)
+        hn = h.image_size;
+    std::memcpy(g_image, file, hn);
+    for (duetos::u16 i = 0; i < h.section_count; ++i)
+    {
+        const duetos::u8* sec = file + h.section_base + duetos::u64(i) * kSectionHeaderSize;
+        const duetos::u64 va = LeU32(sec + kSectionHeaderVirtualAddress);
+        const duetos::u64 raw_size = LeU32(sec + kSectionHeaderSizeOfRawData);
+        const duetos::u64 raw_off = LeU32(sec + kSectionHeaderPointerToRawData);
+        if (va >= h.image_size || raw_off >= len)
+            continue;
+        duetos::u64 n = raw_size;
+        if (n > len - raw_off)
+            n = len - raw_off;
+        if (n > h.image_size - va)
+            n = h.image_size - va;
+        std::memcpy(g_image + va, file + raw_off, n);
+    }
+
+    fuzz_pe::FuzzAs fa{h.image_base, h.image_size, g_image};
+    fuzz_pe::g_fuzz_as = &fa;
+    auto* as = reinterpret_cast<duetos::mm::AddressSpace*>(g_as_storage);
+    const duetos::u64 delta = 0x10000ULL * (delta_seed % 16u);
+    (void)ApplyRelocations(file, len, h, as, delta);
+    (void)ApplyRelocationsFromMappedAs(file, len, h, as, delta);
+    bool present = false;
+    TlsModuleDesc desc{};
+    if (ParseMappedTlsDirectory(file, len, h, h.image_base, h.image_size, as, &present, &desc) && present)
+        FUZZ_ASSERT(desc.cb_count <= kTlsMaxCallbacks);
+    fuzz_pe::g_fuzz_as = nullptr;
+}
+} // namespace
+} // namespace duetos::core
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
 {
@@ -69,6 +166,18 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     // — fuzz proves that claim.
     PeReport(file, len);
     PeQuickSummaryTo(&SummarySink, file, len);
+
+    // Import-DLL walkers (static and delay-load directories).
+    ImportCtx ictx{0};
+    const duetos::u32 visited = PeEnumImportDlls(file, len, &OnImportDll, &ictx);
+    FUZZ_ASSERT(visited == ictx.seen);
+    (void)PeImportsDll(file, len, "kernel32.dll");
+    (void)PeImportsDll(file, len, "api-ms-win-core-synch-l1-2-0.dll");
+    (void)PeImportsDllOrAlias(file, len, "kernel32.dll");
+
+    // Phase B: mapped-image relocation and TLS walkers.
+    if (len != 0)
+        FuzzMappedImage(file, len, data[size - 1]);
 
     return 0;
 }

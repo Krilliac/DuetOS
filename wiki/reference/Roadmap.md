@@ -1024,8 +1024,7 @@ across all parser targets under `tests/fuzz/` — see
 - **Residual:** optional scheduled long-run fuzzing (`FUZZ_SECONDS=900` +
   persisted corpus cache) when CI budget warrants. The Rust `cargo-fuzz`
   targets and the hosted Rust unit tests now run in CI (fleet B1: `fuzz` job via
-  `tools/test/fuzz-rust-wifi80211.sh`, `rust-host-tests` job); harnesses without
-  seeds are still fuzzed from empty input (backlog: `tests-coverage:fuzz-missing-seeds`).
+  `tools/test/fuzz-rust-wifi80211.sh`, `rust-host-tests` job).
 - **Residual (2026-12-19, fleet B1): split smoke verdict writes, ratchet to 0.**
   `build.yml`'s `ci-guards` job runs
   `tools/test/check-smoke-line-atomicity.py --gate --max-verdict 539`: 539

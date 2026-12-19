@@ -166,6 +166,7 @@ jobs:
       - name: Verify host structural contracts
         run: |
           python3 tools/test/test-verify-boot-verdict.py
+          python3 tools/test/test-fuzz-seed-generators-contract.py
           python3 tools/test/test-serial-sentinel-line-atomicity-contract.py
           python3 tools/test/test-profile-boot-verdict-integration.py
           python3 tools/test/test-smoke-profile-order.py

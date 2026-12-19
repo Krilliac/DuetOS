@@ -68,5 +68,54 @@ int main()
     EXPECT_EQ(MouseDeltaStep(-128), -128);
     EXPECT_EQ(MouseDeltaStep(-129), -128);
 
+    {
+        const ResizeLimits limits{3840, 2160, 3840ull * 2160ull};
+        duetos::u32 w = 1024;
+        duetos::u32 h = 768;
+        bool changed = false;
+
+        const duetos::u8 half[] = {kResizeAck, 0x02, 0x00, 0x01, 0x80};
+        EXPECT_TRUE(NegotiateResizeAck(half, sizeof(half), 1024, 768, limits, &w, &h, &changed));
+        EXPECT_EQ(w, 512U);
+        EXPECT_EQ(h, 384U);
+        EXPECT_TRUE(changed);
+
+        const duetos::u8 reset[] = {kResizeAck, 0x00, 0x00, 0x00, 0x00};
+        EXPECT_TRUE(NegotiateResizeAck(reset, sizeof(reset), 1024, 768, limits, &w, &h, &changed));
+        EXPECT_EQ(w, 1024U);
+        EXPECT_EQ(h, 768U);
+        EXPECT_TRUE(changed);
+
+        const duetos::u8 bigger[] = {kResizeAck, 0x08, 0x00, 0x06, 0x00}; // 2048x1536 clamps to native
+        EXPECT_TRUE(NegotiateResizeAck(bigger, sizeof(bigger), 1024, 768, limits, &w, &h, &changed));
+        EXPECT_EQ(w, 1024U);
+        EXPECT_EQ(h, 768U);
+        EXPECT_FALSE(changed);
+
+        w = 777;
+        h = 555;
+        const duetos::u8 half_zero[] = {kResizeAck, 0x00, 0x00, 0x01, 0x00};
+        EXPECT_FALSE(NegotiateResizeAck(half_zero, sizeof(half_zero), 1024, 768, limits, &w, &h, &changed));
+        const duetos::u8 too_wide[] = {kResizeAck, 0x10, 0x00, 0x01, 0x00}; // 4096 > 3840
+        EXPECT_FALSE(NegotiateResizeAck(too_wide, sizeof(too_wide), 8192, 768, limits, &w, &h, &changed));
+        const ResizeLimits tiny_cap{4096, 4096, 1000};
+        const duetos::u8 hundred[] = {kResizeAck, 0x00, 0x64, 0x00, 0x64}; // 100x100 > 1000 px
+        EXPECT_FALSE(NegotiateResizeAck(hundred, sizeof(hundred), 1024, 768, tiny_cap, &w, &h, &changed));
+        const duetos::u8 wrong_kind[] = {kInputKey, 0x02, 0x00, 0x01, 0x80};
+        EXPECT_FALSE(NegotiateResizeAck(wrong_kind, sizeof(wrong_kind), 1024, 768, limits, &w, &h, &changed));
+        EXPECT_FALSE(NegotiateResizeAck(half, 4, 1024, 768, limits, &w, &h, &changed));
+        EXPECT_FALSE(NegotiateResizeAck(half, sizeof(half), 70000, 768, limits, &w, &h, &changed));
+        EXPECT_FALSE(NegotiateResizeAck(half, sizeof(half), 1024, 768, limits, nullptr, &h, &changed));
+        EXPECT_EQ(w, 777U);
+        EXPECT_EQ(h, 555U);
+
+        // Pinned wire size and a changed=false repeat of the same request.
+        EXPECT_EQ(kResizeAckPayloadBytes, 5U);
+        w = 512;
+        h = 384;
+        EXPECT_TRUE(NegotiateResizeAck(half, sizeof(half), 1024, 768, limits, &w, &h, &changed));
+        EXPECT_FALSE(changed);
+    }
+
     return ::duetos_host_test::finish_main("tests/host/test_drsh_desktop_wire.cpp");
 }

@@ -357,67 +357,22 @@ void HandleInputMouse(const u8* p, u32 plen)
 
 } // namespace
 
-// Pure, host-testable ResizeAck wire parser & viewport negotiation helper.
-// Payload shape: subtype(1) == kResizeAck | width_be(2) | height_be(2).
-// (0, 0) resets to native framebuffer dimensions; non-zero dimensions must
-// lie within [1..kMaxResizeWidth] x [1..kMaxResizeHeight] and are clamped to
-// the native framebuffer so the server never upscales or allocates unbounded
-// frame geometry. Returns false without mutating outputs on any invalid input.
+// ResizeAck wire parser & viewport negotiation. The pure logic lives in
+// desktop_wire::NegotiateResizeAck (drsh_desktop_wire.h) so the host tests and
+// tests/fuzz/fuzz_drsh_wire.cpp drive exactly the code the server runs; this
+// wrapper binds it to the server's kMaxResize* bounds.
 bool NegotiateDesktopResizeAck(const u8* payload, u32 plen, u32 source_width, u32 source_height, u32* cur_width,
                                u32* cur_height, bool* geometry_changed);
 
 bool NegotiateDesktopResizeAck(const u8* payload, u32 plen, u32 source_width, u32 source_height, u32* cur_width,
                                u32* cur_height, bool* geometry_changed)
 {
-    if (payload == nullptr || cur_width == nullptr || cur_height == nullptr || plen != kResizeAckBytes ||
-        payload[0] != kSubResizeAck)
-    {
-        return false;
-    }
-    if (!desktop_wire::FitsWireDimensions(source_width, source_height))
-    {
-        return false;
-    }
-
-    const u16 req_w = ReadU16Be(&payload[1]);
-    const u16 req_h = ReadU16Be(&payload[3]);
-
-    u32 next_w = 0;
-    u32 next_h = 0;
-    if (req_w == 0 && req_h == 0)
-    {
-        next_w = source_width;
-        next_h = source_height;
-    }
-    else if (req_w == 0 || req_h == 0)
-    {
-        return false; // half-zero dimensions are invalid
-    }
-    else
-    {
-        if (req_w > kMaxResizeWidth || req_h > kMaxResizeHeight ||
-            (static_cast<u64>(req_w) * static_cast<u64>(req_h)) > kMaxResizePixels)
-        {
-            return false;
-        }
-        next_w = (req_w < source_width) ? static_cast<u32>(req_w) : source_width;
-        next_h = (req_h < source_height) ? static_cast<u32>(req_h) : source_height;
-    }
-
-    if (!desktop_wire::FitsWireDimensions(next_w, next_h) ||
-        (static_cast<u64>(next_w) * static_cast<u64>(next_h)) > kMaxResizePixels)
-    {
-        return false;
-    }
-
-    const bool changed = (next_w != *cur_width || next_h != *cur_height);
-    *cur_width = next_w;
-    *cur_height = next_h;
-    if (geometry_changed != nullptr)
-    {
-        *geometry_changed = changed;
-    }
-    return true;
+    static_assert(kSubResizeAck == desktop_wire::kResizeAck, "DRSH ResizeAck subtype drifted from the wire header");
+    static_assert(kResizeAckBytes == desktop_wire::kResizeAckPayloadBytes,
+                  "DRSH ResizeAck payload size drifted from the wire header");
+    constexpr desktop_wire::ResizeLimits kLimits{kMaxResizeWidth, kMaxResizeHeight, kMaxResizePixels};
+    return desktop_wire::NegotiateResizeAck(payload, plen, source_width, source_height, kLimits, cur_width, cur_height,
+                                            geometry_changed);
 }
 
 bool DesktopChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, u16 requested_width, u16 requested_height,

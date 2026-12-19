@@ -166,7 +166,7 @@ their `Set-Cookie` is not applied. 101 is final and is never reused.
 target is path plus query, and the fragment never goes on the wire (shell
 `wget`'s `ParseUrl` in `kernel/shell/shell_wget.cpp` follows the same rule).
 Redirects follow absolute and relative `Location` values; relative references
-resolve against the base path, not its query. The caller's `If-None-Match`
+resolve against the base path, not its query. Response and trailer field names must be RFC 9110 tokens (RFC 9112 5.1): whitespace before the colon, or any other non-token byte, fails the response closed. The caller's `If-None-Match`
 goes to the first hop only. Cookies are rebuilt for every same-origin hop
 through `HttpRequestSpec::cookie_provider`, so a login 302 that sets the
 session cookie is carried to the landing page. The browser's

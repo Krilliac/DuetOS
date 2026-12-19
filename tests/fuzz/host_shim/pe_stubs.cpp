@@ -10,6 +10,8 @@
 // function is not actually allocation-free / state-free and that
 // divergence is itself a finding worth a crash.
 
+#include "pe_fake_as.h"
+
 #include "debug/probes.h"
 #include "diag/fix_journal.h"
 #include "diag/kdbg.h"
@@ -29,8 +31,17 @@
 // abort()), so an empty personality satisfies the linker.
 extern "C" void rust_eh_personality() {}
 
+namespace fuzz_pe
+{
+FuzzAs* g_fuzz_as = nullptr;
+} // namespace fuzz_pe
+
 namespace
 {
+// Fake-AS frames are the page offset into the flat buffer plus a tag,
+// so no fake frame equals kNullFrame (0).
+constexpr duetos::u64 kFuzzFrameTag = 0x100000000ULL;
+
 [[noreturn]] void Trap(const char* what)
 {
     // A pure validator reached a PeLoad-only kernel sink. ASan /
@@ -62,13 +73,29 @@ bool AddressSpaceCommitUserReservation(AddressSpace*, const AddressSpaceReservat
 {
     Trap("AddressSpaceCommitUserReservation");
 }
-bool AddressSpaceReadUserMemory(AddressSpace*, u64, void*, u64)
+bool AddressSpaceReadUserMemory(AddressSpace*, u64 va, void* dst, u64 len)
 {
-    Trap("AddressSpaceReadUserMemory");
+    fuzz_pe::FuzzAs* f = fuzz_pe::g_fuzz_as;
+    if (f == nullptr)
+        Trap("AddressSpaceReadUserMemory");
+    if (va < f->base || len > f->size || va - f->base > f->size - len)
+        return false;
+    auto* out = static_cast<u8*>(dst);
+    for (u64 i = 0; i < len; ++i)
+        out[i] = f->bytes[va - f->base + i];
+    return true;
 }
-bool AddressSpaceWriteUserMemory(AddressSpace*, u64, const void*, u64)
+bool AddressSpaceWriteUserMemory(AddressSpace*, u64 va, const void* src, u64 len)
 {
-    Trap("AddressSpaceWriteUserMemory");
+    fuzz_pe::FuzzAs* f = fuzz_pe::g_fuzz_as;
+    if (f == nullptr)
+        Trap("AddressSpaceWriteUserMemory");
+    if (va < f->base || len > f->size || va - f->base > f->size - len)
+        return false;
+    const auto* in = static_cast<const u8*>(src);
+    for (u64 i = 0; i < len; ++i)
+        f->bytes[va - f->base + i] = in[i];
+    return true;
 }
 bool AddressSpaceUnmapUserPage(AddressSpace*, u64)
 {
@@ -93,9 +120,23 @@ bool AddressSpaceProtectUserPage(AddressSpace*, u64, u64)
 {
     Trap("AddressSpaceProtectUserPage");
 }
-PhysAddr AddressSpaceLookupUserFrame(const AddressSpace*, u64)
+PhysAddr AddressSpaceLookupUserFrame(const AddressSpace*, u64 va)
 {
-    Trap("AddressSpaceLookupUserFrame");
+    fuzz_pe::FuzzAs* f = fuzz_pe::g_fuzz_as;
+    if (f == nullptr)
+        Trap("AddressSpaceLookupUserFrame");
+    // Only ImageDirect{Read,Write}* call this, and their contract (see
+    // loader/image_patch.h) is that the caller already proved the target
+    // lies inside the image. So any page that starts outside
+    // [base, base + size) is a loader bug (a missing ImageRangeInBounds
+    // guard), not an unmapped page: fail closed instead of returning
+    // kNullFrame, which the callers would silently treat as a refusal.
+    // size is the exact image size (not page-rounded) and the backing
+    // buffer is an exact-size heap allocation, so a write that runs past
+    // the image end inside the last page hits ASan's redzone.
+    if ((va & (kPageSize - 1)) != 0 || va < f->base || va - f->base >= f->size)
+        Trap("AddressSpaceLookupUserFrame: page outside the fake image (missing in-bounds guard)");
+    return kFuzzFrameTag + (va - f->base);
 }
 core::Result<PhysAddr> AllocateFrame()
 {
@@ -115,9 +156,12 @@ core::Result<PhysAddr> AllocateContiguousFrames(u64)
 {
     Trap("AllocateContiguousFrames");
 }
-void* PhysToVirt(PhysAddr)
+void* PhysToVirt(PhysAddr pa)
 {
-    Trap("PhysToVirt");
+    fuzz_pe::FuzzAs* f = fuzz_pe::g_fuzz_as;
+    if (f == nullptr || pa < kFuzzFrameTag || pa - kFuzzFrameTag >= f->size)
+        Trap("PhysToVirt");
+    return f->bytes + (pa - kFuzzFrameTag);
 }
 // ElfLoad path (fuzz_elf reuses this TU). Never reached by the
 // pure ElfValidate/ElfForEachPtLoad surface the harness drives.

@@ -7937,3 +7937,47 @@ add_test(
 # source of `help`, the `man` fallback, `which` and tab completion).
 add_host_test(shell_tokenize)
 add_host_test(shell_command_table)
+
+# L14: response field-names must be RFC 9110 tokens (RFC 9112 5.1). Whitespace
+# before the colon and other non-token bytes fail the response closed.
+add_host_test(http_field_name_l14)
+target_compile_definitions(test_http_field_name_l14 PRIVATE DUETOS_HOST_TEST=1)
+target_compile_options(test_http_field_name_l14 PRIVATE -Wno-unused-parameter)
+target_include_directories(
+    test_http_field_name_l14
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+)
+target_sources(
+    test_http_field_name_l14
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/http.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
+)
+
+# L14: DoH answer-name walker refuses a compression chain one past
+# kDohMaxCompressionJumps before it records past its 16-entry stack arrays.
+add_host_test(net_doh_jump_cap_l14)
+target_compile_definitions(test_net_doh_jump_cap_l14 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_net_doh_jump_cap_l14
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/doh.cpp"
+)
+
+# L14: HTTP chunk-size ceiling (kMaxChunkSize) refuses an oversize chunk
+# before any data and never truncates a >4 GiB size to u32.
+add_host_test(http_chunk_cap_l14)
+target_compile_definitions(test_http_chunk_cap_l14 PRIVATE DUETOS_HOST_TEST=1)
+target_compile_options(test_http_chunk_cap_l14 PRIVATE -Wno-unused-parameter)
+target_include_directories(
+    test_http_chunk_cap_l14
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+)
+target_sources(
+    test_http_chunk_cap_l14
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/http.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
+)

@@ -81,6 +81,11 @@ maxlen_for() {
         fuzz_acpi|fuzz_nfs) echo 65536 ;;
         fuzz_ipp|fuzz_rdp)  echo 8192  ;;
         fuzz_kpatch)        echo 32768 ;;
+        fuzz_http)          echo 16384 ;;
+        fuzz_smb2)          echo 65544 ;;
+        fuzz_drsh_wire)     echo 64    ;; # 28-byte resize params + 5-byte payload
+        fuzz_pe_exports)    echo 131072 ;;
+        fuzz_iwl_fw|fuzz_rtl_fw|fuzz_bcm_fw) echo 262144 ;;
         fuzz_vmm|fuzz_sdhci|fuzz_usb4) echo 8192 ;;
         *)          echo 4096    ;;
     esac
@@ -90,7 +95,21 @@ run_one() {
     local h="$1" name="${1#fuzz_}"
     local corpus="corpus/${name}" gen="seeds/gen_${name}_seeds.py"
     mkdir -p "${corpus}" "build/art/${name}"
-    [ -f "${gen}" ] && python3 "${gen}" "${corpus}" >/dev/null 2>&1
+    # Fail closed: a present generator that throws, or leaves the corpus
+    # empty, would otherwise drop this harness to unseeded fuzzing while
+    # the gate stays green. Record a non-zero status and skip the run.
+    if [ -f "${gen}" ]; then
+        if ! python3 "${gen}" "${corpus}" >"/tmp/fuzz-all-${name}.log" 2>&1; then
+            echo "fuzz-all: seed generator failed: ${gen}" >>"/tmp/fuzz-all-${name}.log"
+            echo 3 >"/tmp/fuzz-all-${name}.rc"
+            return 0
+        fi
+        if [ -z "$(find "${corpus}" -maxdepth 1 -type f -size +0c -print -quit)" ]; then
+            echo "fuzz-all: seed generator left an empty corpus: ${gen}" >>"/tmp/fuzz-all-${name}.log"
+            echo 3 >"/tmp/fuzz-all-${name}.rc"
+            return 0
+        fi
+    fi
     # -timeout=20 turns a hung input into a recorded artifact
     # instead of a wedged job. -artifact_prefix scopes the
     # crash/timeout/oom/leak file to this harness's own dir —

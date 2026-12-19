@@ -75,6 +75,47 @@ of boot. See [Attack Simulation](../security/Attack-Simulation.md).
   CDC-ECM/RNDIS, filesystems, IPP/NFS/RDP/touchpad/kpatch, and the disassembler.
   `.github/workflows/build.yml` runs a `fuzz` job (`FUZZ_SECONDS=90`) on every
   push/PR.
+  The L14 harnesses (`fuzz_http`, `fuzz_mdns`, `fuzz_uefi_elf`) assert more than
+  memory safety: HTTP stored header names are RFC 9110 tokens and the body never
+  exceeds the caller cap; mDNS decode counts are bounded and every responder reply
+  re-decodes; the UEFI loader accepts only PT_LOAD sets whose segment placement
+  `p_paddr - min_paddr` stays inside the span. Shared helpers: `host_shim/fuzz_input.h`
+  (`FUZZ_ASSERT`, `Cursor`, `SliceStream`) and `seeds/_seeds.py`; the crypto TU list
+  for harnesses is `CRYPTO_SRCS` in `tests/fuzz/Makefile`. SMB2, QUIC and mDNS have no
+  production caller yet, so fuzzing them is not evidence the future socket glue is safe.
+  `fuzz_quic` (long/short headers, frames, transport params, H3/QPACK, Initial
+  unprotect), `fuzz_smb2` (response decoders, dir-entry walker, NTLM/SPNEGO, and a
+  transport drive through `RecvSmb2Packet`) and `fuzz_drsh_wire` (desktop-channel
+  key/open/resize decoders; the ResizeAck negotiator is `desktop_wire::NegotiateResizeAck`)
+  follow the same pattern. `fuzz_pe` also walks import/delay-import tables and, on a
+  flat fake address space (`host_shim/pe_fake_as.h`), the relocation and TLS walkers;
+  it `#include`s `pe_loader.cpp` instead of linking it. The fake image is an exact-size
+  heap buffer. Out-of-window user-memory reads/writes just fail, so ASan alone does not
+  catch a dropped `ImageRangeInBounds` guard; instead `AddressSpaceLookupUserFrame`
+  (called only by the `ImageDirect*` patchers, whose contract is that the caller already
+  proved the target is in the image) traps on any page outside the image, and a patch
+  that overruns the image end inside its last page hits ASan's redzone.
+  `fuzz_http` also asserts that a successful framed response never carries both
+  `Content-Length` and `Transfer-Encoding`, that no stored trailer is forbidden, and
+  feeds `ParseKeepAliveHeader` / `ParseCacheControl` (`http_pool.cpp` is linked).
+  Seeds must sit one step past each bound, not on it: `fuzz_mdns` carries `chain16`
+  (exactly `kMdnsMaxCompressionJumps`, accepted) and `chain17` (one more, refused), and
+  only `chain17` reaches the code past the jump cap, so only it kills a mutant that drops
+  the cap (UBSan out-of-bounds on the 16-entry `visited_pos`). The DoH name walker has the
+  same cap and no fuzz harness; `test_net_doh_jump_cap_l14` pins it. `fuzz_http` does NOT
+  guard `kMaxChunkSize`: the body is bounded by the caller's cap/sink and nothing allocates
+  per chunk, so removing the guard gives neither a crash nor an OOM (60 s, 3.34M execs clean),
+  and the existing HTTP host tests (including `HttpSelfTest`'s `FFFFFFFF` case, which still
+  ends in `BadChunk` at EOF) also stay green without it. `test_http_chunk_cap_l14` pins it:
+  an over-cap size delivers no bytes, and a size above 4 GiB is not truncated to u32 and
+  framed as a small chunk (the mutant accepts that response).
+  The seed generators for the Rust-backed harnesses (`fuzz_vt`, `fuzz_iwl_fw`,
+  `fuzz_rtl_fw`, `fuzz_bcm_fw`) cannot show a coverage gain: the parsers are
+  uninstrumented Rust, so the C++ edge count (6-15) does not move with the seeds. Their
+  constants were checked by hand against the parsers instead.
+  `tools/test/test-fuzz-seed-generators-contract.py` fails when a `HARNESSES` entry has
+  no `gen_<name>_seeds.py` or a generator writes nothing, and `fuzz-all.sh` fails a
+  harness whose generator exits non-zero or leaves an empty corpus.
 
 ## Coverage
 
