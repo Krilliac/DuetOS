@@ -1002,6 +1002,9 @@ void TestUnrecoverableRecordStagingIsDropped()
     static const char kStage[] = "/boot/duetos-slot.cfg.tmp";
     {
         SystemFileWriteScope scope(v);
+        // The fixture volume carries a stand-in record; the case under test is
+        // an absent final beside an unrecoverable staging copy.
+        (void)Fat32DeleteAtPath(v, bs::kSlotStateFilePath);
         EXPECT_EQ(Fat32CreateAtPath(v, kStage, "active=", 7), 7);
     }
     EXPECT_FALSE(inst::RecoverBootSlotFiles(v)); // layout present, no usable record

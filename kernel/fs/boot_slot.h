@@ -158,6 +158,13 @@ void SelfTest();
 //
 // Consumers: `slotinfo` shell command, the updater's fallback when
 // the ESP has no state file, the installer.
+//
+// Locking: the in-RAM copy is guarded by a private leaf IRQ-saving
+// spinlock inside boot_slot.cpp, so CurrentState / SetCurrentState never
+// observe or publish a torn State. CurrentState -> modify ->
+// SetCurrentState is NOT atomic (only the boot-thread cmdline hand-off
+// does that, before the heartbeat and shell run), and the lock does not
+// serialise load/modify/persist of the ESP record; see updater.cpp.
 // ---------------------------------------------------------------
 
 /// Snapshot of the current boot-slot state. Cheap (struct copy).

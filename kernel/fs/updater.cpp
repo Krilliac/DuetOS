@@ -730,6 +730,12 @@ bool SameSlotRecord(const boot_slot::State& a, const boot_slot::State& b)
 
 } // namespace
 
+// GAP: UpdaterBeginBootAttempt / UpdaterConfirmBootHealthy (heartbeat) and
+// UpdaterConfirmHealthy / UpdaterApplyBundle* / UpdaterRollback and the shell
+// `bootslot` commands each load the ESP record, compute and PersistSlotState
+// with no mutual exclusion, so one can overwrite the other's record/grub.cfg
+// (lost update) -- revisit with a sleeping record mutex shared with
+// shell_bootslot.cpp around the load/persist pair.
 UpdateStatus UpdaterConfirmHealthy(const fat32::Volume* esp_vol, boot_slot::Slot running_slot,
                                    boot_slot::State* out_state)
 {
