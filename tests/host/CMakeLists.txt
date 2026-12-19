@@ -7816,3 +7816,11 @@ target_link_libraries(test_smb2_tcp_lg PRIVATE Threads::Threads)
 add_host_test(virtio_queue_hardening)
 target_compile_definitions(test_virtio_queue_hardening PRIVATE DUETOS_HOST_TEST=1 DUETOS_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../kernel")
 host_kernel_function(virtio_queue_hardening drivers/virtio/virtio_queue.cpp "bool VirtioQueueTryPop" vqh_try_pop)
+# L18 (drivers-misc:pci-rescan-unlocked): the PCI device-table seqcount never
+# hands a reader a torn record, and the real PciDevice / PciDeviceSnapshot
+# return an absent record for a stale index instead of asserting.
+add_host_test(pci_rescan_gate)
+target_compile_definitions(test_pci_rescan_gate PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_pci_rescan_gate PRIVATE Threads::Threads)
+host_kernel_function(pci_rescan_gate drivers/pci/pci.cpp "const Device& PciDevice" pcirg_pci_device)
+host_kernel_function_optional(pci_rescan_gate drivers/pci/pci.cpp "bool PciDeviceSnapshot" pcirg_snapshot)
