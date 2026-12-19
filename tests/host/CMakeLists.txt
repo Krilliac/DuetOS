@@ -7824,3 +7824,11 @@ target_compile_definitions(test_pci_rescan_gate PRIVATE DUETOS_HOST_TEST=1)
 target_link_libraries(test_pci_rescan_gate PRIVATE Threads::Threads)
 host_kernel_function(pci_rescan_gate drivers/pci/pci.cpp "const Device& PciDevice" pcirg_pci_device)
 host_kernel_function_optional(pci_rescan_gate drivers/pci/pci.cpp "bool PciDeviceSnapshot" pcirg_snapshot)
+# L18 (msix-table-remap-per-route): PciMsixRouteSimple, extracted verbatim,
+# reuses one MSI-X table mapping across rebinds; the shared MMIO arena table
+# behind mm::MapMmioShared matches only contained ranges.
+add_host_test(pci_msix_table_reuse)
+target_compile_definitions(test_pci_msix_table_reuse PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function_optional(pci_msix_table_reuse drivers/pci/pci.cpp "::duetos::core::Result<MsixTableMap> MapMsixTable" pmtr_map_msix_table)
+host_kernel_function(pci_msix_table_reuse drivers/pci/pci.cpp "::duetos::core::Result<MsixRoute> PciMsixRouteSimple" pmtr_route_simple)
+add_host_test(mmio_map_cache)
