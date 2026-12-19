@@ -9,9 +9,9 @@ of `integration/waves-3-through-25` (2026-12-09).
 Status values used by rows today: OPEN, OPEN-watch (open, watch in CI), FIXED (fix on branch,
 not yet CI-verified), DEFERRED (needs hardware or a missing subsystem), RESOLVED (closed by
 a named wave), MITIGATED (risk reduced, root cause or hardware confirmation outstanding),
-PARTIAL (part fixed, residual stated in the notes). Defined but not used by any row today:
-VERIFIED (CI or QEMU run proves it), NOTED (observed, no action taken yet), GAP as a bare
-status (known limitation, documented in code), CLOSED (process slip, no code change).
+PARTIAL (part fixed, residual stated in the notes), GAP as a bare status (known limitation,
+documented in code; FL-64, FL-65). Defined but not used by any row today: VERIFIED (CI or
+QEMU run proves it), NOTED (observed, no action taken yet), CLOSED (process slip, no code change).
 Qualifiers: "(code)" on FIXED means fixed in code, with any GAP stated in the notes;
 "(GAP)" on PARTIAL or "(GAP: ...)" on OPEN means the residual is a documented limitation;
 "(Wnn)" on RESOLVED or MITIGATED names the wave that resolved or mitigated the defect;

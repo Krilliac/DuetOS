@@ -1269,6 +1269,7 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 - Linux `write(2)`/`pwrite(2)` on a slot-identified FAT32 fd (`syscall_io.cpp`)
   should use `Fat32WriteAtSlot` so a racing truncate extends instead of EIO
   (ledger FL-65).
+
 ### KASLR on the supported GRUB/Multiboot2 boot path
 
 - **Residual:** the kernel image is slid only when the experimental UEFI
@@ -1279,6 +1280,7 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
   (full-handoff smoke) and ship it.
 - **Owner:** `kernel/security/kaslr.cpp`, `kernel/core/boot_bringup.cpp`,
   `boot/uefi/`.
+
 ### AArch64 early-memory follow-ups
 
 - AArch64 unmap primitive (`AsUnmap`): a failed `SysMmap` leaves its partially mapped pages mapped and charged until exit (`// GAP:` in `kernel/arch/aarch64/hw/user.cpp`).
