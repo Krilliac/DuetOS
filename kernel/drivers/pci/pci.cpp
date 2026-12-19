@@ -649,7 +649,8 @@ void PciMsixFunctionUnmask(DeviceAddress addr)
     // addressable and truncating it would interrupt a different CPU.
     // GAP: IDs above 0xFF need a remappable-format route through the IOMMU
     // interrupt-remapping table (IommuAllocIntrRemapEntry) — revisit when MSI-X
-    // binds allocate IRTEs.
+    // binds allocate IRTEs; the IRTE source id must then be PciDmaAlias's id
+    // for a function behind a bridge, or SID validation blocks its MSIs.
     const u32 apic_id = ::duetos::arch::LapicCurrentId();
     if (apic_id > 0xFFu)
         return Err{ErrorCode::Unsupported};
@@ -784,6 +785,65 @@ u8 PciFindCapability(DeviceAddress addr, u8 cap_id)
         return static_cast<u8>(out.offset);
     }
     return 0;
+}
+
+DmaAliasBridge PciDescribeDmaAliasBridge(DeviceAddress bridge)
+{
+    // Type-1 Bus Number register: primary [7:0], secondary [15:8],
+    // subordinate [23:16].
+    const u32 buses = PciConfigRead32(bridge, 0x18);
+    const u8 pcie_cap = PciFindCapability(bridge, kDmaAliasPciCapIdPcie);
+    u8 port_type = 0u;
+    if (pcie_cap != 0u)
+    {
+        const u16 caps = PciConfigRead16(bridge, static_cast<u8>(pcie_cap + 2u));
+        port_type = static_cast<u8>((caps >> 4u) & 0xFu);
+    }
+    DmaAliasBridge out{};
+    out.bdf = DmaAliasEncodeBdf(bridge.bus, bridge.device, bridge.function);
+    out.secondary_bus = static_cast<u8>((buses >> 8u) & 0xFFu);
+    out.subordinate_bus = static_cast<u8>((buses >> 16u) & 0xFFu);
+    out.kind = DmaAliasClassifyBridge(pcie_cap != 0u, port_type);
+    return out;
+}
+
+bool PciDmaAlias(DeviceAddress addr, DeviceAddress* alias_out)
+{
+    if (alias_out == nullptr)
+    {
+        return false;
+    }
+    // 128 * 6 B on the stack; called from driver probe (task context).
+    DmaAliasBridge bridges[kMaxDevices] = {};
+    u32 count = 0u;
+    const u64 device_count = PciDeviceCount();
+    for (u64 i = 0; i < device_count && count < kMaxDevices; ++i)
+    {
+        Device d{};
+        if (!PciDeviceSnapshot(i, &d))
+        {
+            // A rescan is rewriting the table: report no alias (the own id
+            // stays attached; fail closed rather than resolve over half a
+            // topology).
+            return false;
+        }
+        if ((d.header_type & 0x7Fu) != kDmaAliasHeaderTypeBridge)
+        {
+            continue;
+        }
+        bridges[count++] = PciDescribeDmaAliasBridge(d.addr);
+    }
+    const u16 own = DmaAliasEncodeBdf(addr.bus, addr.device, addr.function);
+    const u16 alias = DmaAliasResolve(own, bridges, count);
+    if (alias == own)
+    {
+        return false;
+    }
+    *alias_out = DeviceAddress{.bus = static_cast<u8>(alias >> 8u),
+                               .device = static_cast<u8>((alias >> 3u) & 0x1Fu),
+                               .function = static_cast<u8>(alias & 0x7u),
+                               ._pad = 0u};
+    return true;
 }
 
 u16 PciFindExtCapability(DeviceAddress addr, u16 ext_cap_id)

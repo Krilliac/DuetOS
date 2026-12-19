@@ -655,6 +655,11 @@ void IommuSetIntrRemapWaitHwForHostTest(bool wait_hw_ready);
 /// Position the monotonic unified domain-id cursor (wrap tests at 0xFFFE).
 void IommuSetNextUnifiedDomainIdForHostTest(u16 next);
 u64 IommuHostBackendDestroyCountForTest();
+/// Host test: DMA from `bdf` reaches the IOMMU as `alias_bdf` (same id
+/// clears). IommuResetForHostTest drops every injected alias and claim.
+void IommuSetDmaAliasForHostTest(u16 bdf, u16 alias_bdf);
+/// Host test: alias domain mirrored for DMA handle `handle` (0 = none).
+u16 IommuDmaAliasDomainForHostTest(u16 handle);
 void IommuAttachVtdHostBackend(const PageTableMemOps& ops, vtd_paging::VtdPagingState* state,
                                const UnityRange* extra_unity = nullptr, u32 extra_unity_count = 0u);
 void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dte_table, u32 dte_entries,

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "arch/x86_64/traps.h"
+#include "drivers/pci/pci_dma_alias.h"
 #include "util/result.h"
 #include "util/types.h"
 
@@ -729,6 +730,22 @@ u8 PciFindCapability(DeviceAddress addr, u8 cap_id);
 ///   0x000F — Address Translation Services (ATS)
 ///   0x0010 — Single-Root I/O Virtualization (SR-IOV)
 u16 PciFindExtCapability(DeviceAddress addr, u16 ext_cap_id);
+
+/// Describe the type-1 bridge at `bridge` for DMA requester-id alias
+/// resolution: secondary/subordinate bus (config 0x18) and the PCIe
+/// Device/Port Type. Caller has checked header type 1. Config-space reads
+/// only; task context.
+DmaAliasBridge PciDescribeDmaAliasBridge(DeviceAddress bridge);
+
+/// Requester id the IOMMU sees for DMA from `addr`, resolved over the
+/// bridges of the current device table (segment 0, read through
+/// `PciDeviceSnapshot`). Returns true and fills `*alias_out` only when it
+/// differs from `addr`'s own id. A rescan in flight (a snapshot fails)
+/// returns false: the caller attaches the own id only, which is no worse
+/// than having no alias support. IOMMU interrupt-remapping source-id
+/// programming must use this id too (VT-d SVT=1 with an exact SID would
+/// block MSIs that carry the alias).
+bool PciDmaAlias(DeviceAddress addr, DeviceAddress* alias_out);
 
 // -----------------------------------------------------------------
 // MSI-X routing helpers.

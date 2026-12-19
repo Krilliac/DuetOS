@@ -187,8 +187,8 @@ void TestAliasDomainMirrorsDriverBuffers()
     EXPECT_EQ(SlotsInUse(), 2u); // own id + alias id
 
     ASSERT_TRUE(DmaOpsMap(handle, kBufA, 0x1000u, true).has_value());
-    EXPECT_TRUE(Translates(0x06u, 0x01u, 0u, kBufA)); // own id
-    EXPECT_TRUE(Translates(0x05u, 0x00u, 0u, kBufA)); // alias id: pre-fix this faulted
+    EXPECT_TRUE(Translates(0x06u, 0x01u, 0u, kBufA));      // own id
+    EXPECT_TRUE(Translates(0x05u, 0x00u, 0u, kBufA));      // alias id: pre-fix this faulted
     EXPECT_FALSE(Translates(0x05u, 0x00u, 0u, kBufOther)); // and nothing else
     EXPECT_FALSE(Translates(0x06u, 0x01u, 0u, kBufOther));
 

@@ -17314,3 +17314,11 @@ Rejected:
 - A VA free list in `UnmapMmio`. No caller unmaps a firmware-fixed window, and a free list needs size-class fragmentation handling plus cross-CPU TLB-reclaim barriers for an arena the shared table already keeps flat.
 - A private MSI-X cache in pci.cpp. It would be a third copy of the virtio/virtio-gpu pattern, with its own lock outside the paging lock, so two first-time callers could still double-map.
 - Checking reuse in `PciRescanSelfTest` before drivers bind. That maps every MSI-X function, including unclaimed and ME/PSP-fenced coprocessor functions, and proves nothing about the route path. The check runs after the binds and only on functions a driver already MSI-X-enabled.
+
+### IOMMU requester-id aliases: a mirrored second domain, first claimant wins (2026-12-19, claude/fl-l18-pci-iommu-virtio)
+A function behind a PCIe-to-PCI or conventional bridge gets a second unified domain for its alias requester id, and `DmaOpsMap`/`DmaOpsUnmap` mirror every range into it. Every attach claims its own id and its alias id under `g_alias_lock`; an attach whose ids collide with another function's, with a legacy-identity id, or with an existing domain is refused fail-closed (`BadState`), and the driver does not bind.
+
+Rejected:
+- Pointing the alias id's context entry / DTE at the device's own domain in the backends (`VtdAttachAlias`, `AmdViSetAliasDte`). It touches both vendor backends and the VT-d context-change flush path for the same effect; the mirror uses only the public domain API, so both vendors are covered at once.
+- Shared group domains for functions behind one bridge. They cannot be isolated from each other anyway; refusing the second claimant matches the pre-alias behaviour (it was blocked) and keeps isolation fail-closed. Revisit with iommu groups when a supported board needs both bound.
+- Trusting `IommuCreateDeviceDomain` to refuse a second user of an id. It is idempotent per id by design and would hand back the other function's domain.

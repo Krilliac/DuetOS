@@ -274,11 +274,45 @@ Passthrough and Off are unchanged; with no IOMMU or translation inactive every
   `build.yml` `tool-smokes` leg; the strict, intremap, AMD and negative-control
   variants are run by hand.
 
+## Requester-id aliasing
+
+A conventional PCI function behind a PCIe-to-PCI bridge reaches the IOMMU
+with the bridge's alias id (secondary bus, 00.0); behind a conventional
+PCI-to-PCI chain it carries the topmost bridge's own id; root and switch
+ports forward the id unchanged (`kernel/drivers/pci/pci_dma_alias.h`,
+resolved over the device table by `pci::PciDmaAlias`).
+
+- `DmaOpsAttach` claims every requester id a function can use: its own id
+  and, when aliased, the alias id. The alias id gets a second domain, and
+  every map and unmap on the handle is mirrored there (a failed alias map
+  rolls the own map back), so both ids translate exactly the driver's
+  buffers. Detach destroys both domains fail-closed.
+- A claim is refused, fail-closed, when either id is already claimed by
+  another function (as own id or as alias), was given identity by the
+  legacy walk, or already has a domain created outside the DMA ops.
+  Without that refusal `IommuCreateDeviceDomain` (idempotent per id) would
+  hand the second function the first one's domain.
+- The legacy-identity walk collects bridges in ascending bus order, gives
+  each unconverted function's alias identity too
+  (`[iommu] legacy-identity alias=.. for bdf=..`) and reserves both ids.
+- A fault on an alias id is reported under the owning function's driver tag.
+- Log lines: `[iommu] alias bdf=<alias> for bdf=<own> driver=<tag> id=<n>`
+  and `[iommu] domain REFUSED (requester id shared with another function)`.
+- Proof: `tests/host/test_pci_dma_alias.cpp` (resolver),
+  `tests/host/test_iommu_bridge_alias.cpp` (mirrored translation over the
+  real SLPT walker, both collision orders, legacy ids, map rollback), and
+  `IOMMU_STRICT=1 IOMMU_BRIDGE_ALIAS=1 tools/test/iommu-smoke.sh`
+  (virtio-rng behind a `pcie-pci-bridge`).
+
 ## Known Limits / GAPs / STUBs
 
 - **PCI segment 0 only** (`pci::DeviceAddress` has no segment).
-- **Requester-ID aliasing is not modelled:** a device behind a PCIe-to-PCI
-  bridge is blocked rather than aliased to the bridge's id.
+- **Requester-id aliases are shared, not grouped.** Two functions behind
+  one PCIe-to-PCI bridge reach the IOMMU with the same alias id and cannot
+  be isolated from each other: the second converted driver to attach is
+  refused (`[iommu] domain REFUSED ...`). There are no iommu groups.
+  Aliases come from the PCI topology only: no quirk table, and IVRS alias
+  entries (IVHD 0x42/0x43) are not consulted on AMD.
 - **AMD event-log interrupt is not wired:** AMD faults surface at heartbeat
   cadence.
 - **AMD fault events are not observable under QEMU before 10.2.0.** QEMU's
