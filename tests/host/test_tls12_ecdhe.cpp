@@ -1379,7 +1379,7 @@ bool FindHelloExt(const u8* body, u32 len, u16 type, const u8** data, u32* dlen)
     const u32 end = o + ext_total;
     while (o + 4 <= end)
     {
-        const u16 t = R16(body + o);
+        const u32 t = R16(body + o);
         const u32 l = R16(body + o + 2);
         o += 4;
         if (o + l > end)
