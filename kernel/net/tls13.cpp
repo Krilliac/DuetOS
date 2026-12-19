@@ -998,7 +998,6 @@ u32 BuildClientHelloImpl(const u8 client_random[kClientRandomBytes], const u8* s
     if (!((share_group == kGroupX25519 && share_len == kTls13X25519Bytes) ||
           (share_group == kGroupSecp256r1 && share_len == kP256PointBytes)))
         return 0;
-        return 0;
     if (session_id_len != 0 && (session_id == nullptr || session_id_len > kTls13MaxSessionIdBytes))
         return 0;
     if (cookie_len > 0 && (cookie == nullptr || cookie_len > kTls13MaxCookieBytes))
