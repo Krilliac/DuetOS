@@ -13,14 +13,14 @@ This is a greenfield project. Treat every file in the tree as intentionally shap
 
 - **Kernel**: Hybrid (microkernel-style IPC, monolithic-style in-kernel drivers for hot paths). Preemptive, SMP-aware, per-CPU runqueues.
 - **Boot**: UEFI-first (x86_64), with a secondary legacy-BIOS path only if/when a target machine demands it. No MBR-only code paths in new work.
-- **Memory**: 4-level paging (x86_64), NX, SMEP/SMAP, KASLR, per-process address spaces. Physical frame allocator + slab/buddy hybrid.
+- **Memory**: 4-level paging (x86_64), NX, SMEP/SMAP, KASLR (UEFI-loader path only), per-process address spaces. Physical frame allocator + slab/buddy hybrid.
 - **Scheduler**: MLFQ + per-CPU runqueues, affinity, work-stealing. Real-time class reserved, not the default.
 - **Filesystem**: VFS abstraction. First backend: a native FS tuned for the project's needs. FAT32 and exFAT are read + bounded-write tiers (in-place / append / create / delete / rename; no cluster-chain growth) for interoperability; NTFS read-only tier for interoperability; ext4 read-only tier for Linux data partitions.
 - **Executable formats**: Native ELF-like format **and** full PE/COFF. The PE subsystem is a peer, not a shim.
 - **Win32 subsystem**: NT syscall layer → user-mode `ntdll`, `kernel32`, `user32`, `gdi32`, `d3d*`, `dxgi`, `winmm`, `xaudio2` reimplementations. Not a Wine fork — studied as prior art, not taken as a dependency.
 - **Graphics**: Direct GPU drivers for Intel/AMD/NVIDIA. Kernel-mode DRM-style layer + user-mode API (Vulkan-first, D3D11/D3D12 translation on top for the Win32 subsystem).
 - **Drivers**: PCIe enumeration, NVMe, AHCI/SATA, xHCI/USB, Intel HDA/AC'97, e1000/iwlwifi/rtl8169 NICs. Audio and networking user-mode stacks.
-- **Security**: W^X enforced, ASLR, stack canaries, control-flow integrity. No setuid; capability-based IPC.
+- **Security**: W^X enforced, ASLR, stack canaries, control-flow integrity (a goal: planned, not enabled -- the kernel builds with `-fcf-protection=none`; see Roadmap, Intel CET enable). No setuid; capability-based IPC.
 
 ### What DuetOS is **not**
 
@@ -74,10 +74,10 @@ Sync your branch with the latest upstream `main` branch. This is the **first thi
 
 The single canonical documentation home is [`wiki/`](wiki/). Start at [`wiki/Home.md`](wiki/Home.md) or [`wiki/_Sidebar.md`](wiki/_Sidebar.md) for the table of contents. Pending and deferred work lives in [`wiki/reference/Roadmap.md`](wiki/reference/Roadmap.md). The per-DLL / per-method "what's REAL vs STUB vs MISSING" inventory lives in [`wiki/reference/Win32-Surface-Status.md`](wiki/reference/Win32-Surface-Status.md) — keep it in sync when a slice flips a row.
 
-**Step 3 — Bloat check (once the tree has real code):**
+**Step 3 — Bloat check:**
 
 ```bash
-find kernel drivers subsystems userland -type f \
+find kernel userland boot tools/vmm -type f \
   \( -name '*.cpp' -o -name '*.c' -o -name '*.rs' \) | xargs wc -l | sort -rn | head -15
 ```
 
@@ -152,7 +152,7 @@ These are **guidelines for when to pause and think**, not absolute rules. A clea
 
 - **C++23** for kernel and most subsystems (`constexpr`, `enum class`, `std::expected`-style results, concepts, `if consteval`). No RTTI, no exceptions in kernel code — results go through `duetos::core::Result<T, E>` (see `kernel/util/result.h`). Prefer `return Err{ErrorCode::Foo};` + `RESULT_TRY` / `RESULT_TRY_ASSIGN` at call sites over `return -1 / false / nullptr` sentinels.
 - **Rust** permitted for greenfield subsystems where memory-safety vs. C++ lifetime invariants matter (filesystem drivers, USB stack, network stack). If you reach for Rust, the subsystem must stand alone — no Rust-in-the-middle of a C++ call chain.
-- **ASM**: NASM (Intel syntax) for x86_64 boot, trap frames, context switch. Keep hand-written assembly to the smallest possible surface.
+- **ASM**: `.S` files assembled by clang (GNU as, Intel syntax; NASM is reserved, not required today) for x86_64 boot, trap frames, context switch. Keep hand-written assembly to the smallest possible surface.
 - **Ownership**: `std::unique_ptr` / `UniquePtr` owning, raw pointers non-owning. In kernel, use the project's own smart pointer primitives — `std::` is user-land only.
 - **Const-correctness**: `const` on all non-mutating methods and parameters. `constexpr` wherever it works.
 - **Naming**: PascalCase classes/methods, camelCase locals, `m_` prefix members, `UPPER_SNAKE` macros and kernel constants, `k_` prefix for kernel-internal globals.
@@ -246,10 +246,12 @@ wiki/                     — Canonical documentation home (subsystem pages, spe
 Supported release path: BIOS or UEFI firmware → hybrid ISO → GRUB → Multiboot2 handoff → kernel entry → per-CPU bringup → init process.
 
 `boot/uefi/BOOTX64.EFI` is an **experimental** direct loader, not the supported
-or production boot path. It currently proves the PE32+ toolchain and validates
-the kernel ELF header, then halts. Do not advertise it as complete until it
-loads ELF segments, calls `ExitBootServices`, supplies a versioned `BootInfo`,
-hands off to the kernel, and passes required CI.
+or production boot path. It loads the kernel's PT_LOAD segments at a 2 MiB-aligned
+KASLR slide, builds a versioned `DuetosBootInfo`, calls `ExitBootServices` and
+jumps to `entry_uefi` (`boot/uefi/main.cpp`), but its smoke (`duetos-uefi-smoke`)
+is not a required CI gate and the installer ships GRUB. Do not advertise it as
+supported, or its KASLR slide as a property of the shipped image, until a
+full-handoff smoke for it is a required CI check.
 
 ### Kernel execution order at boot
 
@@ -261,29 +263,43 @@ Early console → physmem map → paging on → heap → IDT/GDT → APIC/timer 
 - **Drivers**: Must state their context (IRQ / softirq / process). No driver holds a sleeping mutex across DMA.
 - **Win32 subsystem**: All Win32 DLLs run in the target process's user-mode context; shared state is either per-process or goes through an explicit kernel port.
 
-## Build (to be fleshed out as the build system lands)
+## Build
 
-Planned:
+CMake presets + Ninja + Clang 18. Every preset builds into its own tree, `build/<preset>/`
+(`binaryDir` in `CMakePresets.json`); there is no bare `build/` directory.
 
 ```bash
-# Configure (pick one)
-cmake --preset x86_64-release          # Kernel + userland, release
-cmake --preset x86_64-debug            # Kernel + userland, debug
-cmake --preset x86_64-kasan            # Debug + KASAN-equivalent
+# Preflight: read-only host check (--live adds QEMU/OVMF)
+tools/dev/doctor.sh
 
-# Build
-cmake --build build --parallel $(nproc)
+# Configure (pick one; flavors are explained in wiki/tooling/Build-System.md)
+cmake --preset x86_64-debug            # the tree CI smoke boots
+cmake --preset x86_64-release          # release image
 
-# Run in QEMU
-tools/qemu/run.sh build/duetos.img
+# Build kernel + userland DLLs + duetos.iso
+cmake --build build/x86_64-debug --parallel $(nproc)
 
-# Run tests (hosted unit tests)
-cd build && ctest --output-on-failure
+# Boot in QEMU (headless, COM1 on stdout)
+DUETOS_TIMEOUT=30 tools/qemu/run.sh build/x86_64-debug/duetos.iso
+
+# Host unit tests (standalone project; the preset tree registers only the QEMU smokes)
+cmake -S tests/host -B build/host-tests -G Ninja -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18
+cmake --build build/host-tests && ctest --test-dir build/host-tests --output-on-failure
+python3 tools/test/run-contract-tests.py
 ```
 
-Planned toolchain baseline: Clang 18+ / GCC 13+, CMake 3.25+, NASM 2.16+, `lld` preferred as the kernel linker. Rust (if used) via rustup nightly pinned in `rust-toolchain.toml`.
+Builds, smoke and fuzz run on a Linux build host (clang-18 + gcc) and in GitHub CI; WSL is no
+longer a supported host. Visual Studio is used only for `tools/vmm` and the optional MSVC host-test loop.
 
-Until the build system exists, **do not invent a fake preset**. If a task asks "build it," answer truthfully: the build system is not yet written; here is what needs to happen to land one.
+Outputs land in `build/<preset>/kernel/duetos-kernel.elf` and `build/<preset>/duetos.iso`.
+`cmake --list-presets` lists every flavor.
+
+Toolchain baseline (what CI installs on ubuntu-24.04): Clang 18, lld 18, CMake 3.25+, Ninja,
+Python 3, and the Rust nightly pinned in `rust-toolchain.toml` (with `rust-src` and target
+`x86_64-unknown-none`). `lld-link` and `llvm-objcopy` must be on `PATH` unversioned (CI symlinks
+the `-18` binaries; `tools/dev/doctor.sh` flags a missing one); `llvm-dlltool` may be versioned.
+GRUB, xorriso and mtools are needed for the ISO. NASM is reserved and not required today;
+`.S` files are assembled by clang.
 
 ### Live-test runtime tooling — install on demand
 
@@ -313,7 +329,7 @@ git rebase origin/main                         # if behind, rebase
 
 **Rules:**
 - **Never** commit or push while behind the base branch. Always rebase first.
-- Prefer upstream changes for auto-generated content (`<!-- AUTO:* -->` sections) once docs automation is introduced.
+- Prefer upstream changes for auto-generated content (`<!-- AUTO:* -->` sections); regenerate them with `docs/sync-wiki.sh sync` rather than hand-merging.
 - Agent-driven development happens on the feature branch checked out for the
   session (`claude/<slug>` for Claude Code, `codex/<slug>` for Codex). Merge
   target is `main`. Do not push to other branches without explicit permission.
@@ -329,30 +345,33 @@ Proofread. Run any doc generators that exist at the time (`docs/sync-wiki.sh syn
 ### Code changes (`.h`, `.hpp`, `.c`, `.cpp`, `.rs`, `.asm`, `CMakeLists.txt`)
 
 ```bash
-# 1. Format check (mirror CI once CI is in place)
-find kernel drivers subsystems userland \
-  \( -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' \) \
-  | xargs clang-format --dry-run --Werror 2>&1
+# 1. Format check (identical to the check-format job in .github/workflows/build.yml)
+find kernel userland \
+  \( -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' \) -print0 \
+  | xargs -0 clang-format-18 --dry-run --Werror 2>&1
 
 # 2. Fix formatting (if step 1 fails)
-find kernel drivers subsystems userland \
-  \( -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' \) \
-  | xargs clang-format -i
+find kernel userland \
+  \( -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' \) -print0 \
+  | xargs -0 clang-format-18 -i
 
 # 3. CMake configure
-cmake --preset x86_64-release 2>&1 | tail -20
+cmake --preset x86_64-debug 2>&1 | tail -20
 
 # 4. Build
-cmake --build build --parallel $(nproc) 2>&1 | tail -30
+cmake --build build/x86_64-debug --parallel $(nproc) 2>&1 | tail -30
 
-# 5. Tests
-cd build && ctest --output-on-failure && cd ..
+# 5. Tests (host unit tests + contract tests; the preset tree has only QEMU smokes)
+cmake -S tests/host -B build/host-tests -G Ninja -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18
+cmake --build build/host-tests && ctest --test-dir build/host-tests --output-on-failure
+python3 tools/test/run-contract-tests.py
 
-# 6. QEMU smoke (when there's a kernel to boot)
-tools/qemu/run.sh --headless --timeout 30 build/duetos.img
+# 6. QEMU smoke (runtime behaviour changed): boot, then get a verdict
+DUETOS_TIMEOUT=30 tools/qemu/run.sh build/x86_64-debug/duetos.iso
+tools/test/profile-boot-smoke.sh bringup build/x86_64-debug
 ```
 
-If any step fails, fix before committing. CI (once wired up) will enforce clang-format on every PR.
+If any step fails, fix before committing. CI enforces clang-format (`check-format` in `.github/workflows/build.yml`) on every PR.
 
 ## Post-PR checks
 
@@ -397,8 +416,8 @@ The discipline:
   high. Concretely:
   - Live boot log: `tools/test/boot-log-analyze.sh <log>` — the canonical triage entrypoint (consolidates the regression scan, phase timings, self-test PASS/FAIL, lockdep pairs, stress summary, hypervisor/SMP banner; exits non-zero on a non-deliberate failure so it doubles as a gate; launcher-agnostic — works on QEMU stdout, a VMware/VBox serial-to-file, or a real-HW UART capture). Raw fallback: `grep -nE "\[E\] |PANIC|TRIPLE|FAIL|out of range|task-kill|kernel oops" /tmp/duetos-*.log`
   - Build: `cmake --build build/<preset>` — every `warning:` line is a fix target, every error is.
-  - Hosted tests: `cd build/<preset> && ctest --output-on-failure` — every non-PASS is a fix target.
-  - clang-format: `find kernel userland \( -name '*.h' -o -name '*.cpp' \) | xargs clang-format --dry-run --Werror` — every violation is a fix target.
+  - Hosted tests: `ctest --test-dir build/host-tests --output-on-failure` (after the `tests/host` configure) plus `python3 tools/test/run-contract-tests.py` — every non-PASS is a fix target.
+  - clang-format: `find kernel userland \( -name '*.h' -o -name '*.cpp' \) | xargs clang-format-18 --dry-run --Werror` — every violation is a fix target.
   - Wiki sync: `bash docs/sync-wiki.sh sync` — every "stale references" line is a fix target.
   - Static greps: `git grep -nE "// (STUB|GAP):"` — the live inventory is itself the audit list.
   - CI: every red check on the branch's PR is a fix target. Poll until they're all green.

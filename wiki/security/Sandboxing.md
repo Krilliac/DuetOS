@@ -109,7 +109,7 @@ process is marked dead.
   not impossible-to-read by construction.
 - **Audio**: same story as compositor — audio output bypass is
   capability-gated, not yet IPC-isolated.
-- **Side-channels**: KASAN-equivalent and KASLR are on; KPTI
+- **Side-channels**: KASAN-equivalent is on, KASLR only on the UEFI direct-loader path; KPTI
   switches on automatically on Meltdown-affected CPUs (`kpti=` to
   override). See [KPTI](KPTI.md).
 

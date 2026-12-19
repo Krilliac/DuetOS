@@ -41,7 +41,7 @@ STEP 1 — Confirm it's a deadlock vs a hang vs a wedge.
 ==========================================================================
 STEP 2 — Enumerate the lock-class graph.
 
-  cd ~/source/DuetOS
+  cd <your checkout>
   grep -rn "kLockClass\w\+\|class_id\s*=.*kLockClass" kernel/ | sort -u
 
   Every Mutex constructed with .class_id is tagged. Lockdep records every

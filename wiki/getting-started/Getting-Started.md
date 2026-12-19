@@ -50,9 +50,12 @@ Output:
 - `build/x86_64-debug/duetos.iso`
 
 `duetos.iso` is the supported release shape: on BIOS or UEFI firmware it
-starts GRUB, which hands the kernel over through Multiboot2. The separate
-`boot/uefi/BOOTX64.EFI` target is experimental and does not yet hand off to
-the kernel.
+starts GRUB, which hands the kernel over through Multiboot2 (no kernel-image
+KASLR slide on this path). The separate `boot/uefi/BOOTX64.EFI` target is an
+experimental direct loader: it loads the kernel's PT_LOAD segments at a 2 MiB
+KASLR slide, builds a versioned `DuetosBootInfo`, calls `ExitBootServices` and
+jumps to `entry_uefi`, but it is not a required CI gate and neither the ISO nor
+the installer ships it.
 
 ## Boot in QEMU
 
@@ -74,17 +77,21 @@ Not enough argument. Use -h for help.
 
 That last block is a real MSVC-built third-party Windows PE
 (`windows-kill.exe`) printing to our serial console after going through
-our PE loader, our 44 production userland DLLs (38 preloaded), our
+our PE loader, our production userland DLLs (counts in `wiki/Home.md`), our
 scheduler, and our syscalls.
 
 ## Run the Hosted Tests
 
 ```bash
-cd build/x86_64-debug && ctest --output-on-failure && cd -
+cmake -S tests/host -B build/host-tests -G Ninja -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18
+cmake --build build/host-tests && ctest --test-dir build/host-tests --output-on-failure
+python3 tools/test/run-contract-tests.py
 ```
 
-Hosted unit tests live under `tests/`. The on-target self-tests run
-during the QEMU smoke boot.
+Hosted unit tests live under `tests/host/`, a standalone CMake project;
+the preset tree (`build/x86_64-debug`) registers only the QEMU smokes.
+The on-target self-tests run during the QEMU smoke boot. See
+[Build System > Hosted Tests](../tooling/Build-System.md#hosted-tests).
 
 ## Reproduce the Screenshots
 

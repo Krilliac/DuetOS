@@ -38,13 +38,13 @@ fault family.
 
 | Script | Purpose |
 |---|---|
+| `cmake --build build/x86_64-debug` | Build the debug preset (smoke + lockdep + KASAN-equiv use it) |
 | `tools/test/profile-boot-smoke.sh <profile> build/x86_64-debug` | One-shot local smoke run |
-| `tools/test/wsl-bringup-repro.sh <max>` | Loop until fail, copy log to /mnt/c/.../bringup-fail.log |
-| `tools/test/wsl-bringup-capture-pass.sh <max>` | Counterpart — capture a PASSING log |
-| `tools/build/wsl-kernel-build.sh` | Build x86_64-release |
-| `tools/build/wsl-kernel-build-debug.sh` | Build x86_64-debug (smoke + lockdep + KASAN-equiv use this) |
-| `tools/build/wsl-build-isos.sh` | Build both ISOs for download/exfil |
-| `tools/build/wsl-clang-format-check.sh` | Full-tree clang-format dry-run |
+| `tools/test/smoke-repro-loop.sh --until fail [profile] [max]` | Loop until fail, keep the log as `$DUETOS_LOG_DIR/<profile>-fail.log` |
+| `tools/test/smoke-repro-loop.sh --until pass [profile] [max]` | Counterpart: capture a PASSING log as `$DUETOS_LOG_DIR/<profile>-pass.log` |
+| `find kernel userland \( -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' \) -print0 \| xargs -0 clang-format-18 --dry-run --Werror` | Full-tree clang-format dry-run (same as CI check-format) |
+
+`DUETOS_LOG_DIR` defaults to `${TMPDIR:-/tmp}`; `DUETOS_PRESET` defaults to `x86_64-debug`.
 
 ## The methodology, in one sentence
 

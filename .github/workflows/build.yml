@@ -310,6 +310,9 @@ jobs:
           python3 tools/test/test-win32-window-ownership-contract.py
           python3 tools/test/test-check-syscall-arg-contracts.py
           python3 tools/test/test-check-spinlock-log-order.py
+          python3 tools/test/test-agent-guidance-drift-contract.py
+          python3 tools/test/test-smoke-repro-loop-contract.py
+          python3 tools/test/test-check-local-ctest-contract.py
       - name: Configure
         run: cmake --preset x86_64-debug
       - name: Build

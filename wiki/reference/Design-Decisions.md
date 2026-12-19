@@ -17250,3 +17250,16 @@ Rejected:
 - Growing in bounded steps with one lock hold each. Between holds the node can be freed and its id reused (64 nodes), so a size-only check would let the final write land in another file; the safe version needs a per-node change token threaded through `fs.rs`, `snapshot.rs` and `journal.rs` and still leaves the whole fill allocated.
 - A short write. A write cannot report a byte count for a hole it has not filled.
 - Sparse extents. An on-disk format change; the GAP marker at `duetfs_write_at` records it.
+### Security pages report CFI Off and KASLR UEFI-only (2026-12-19, L27)
+The kernel toolchain compiles with `-fcf-protection=none` (CET is groundwork only) and the kernel image slide is applied only on the direct UEFI `BOOTX64.EFI` handoff (`boot_bringup.cpp` records it only for `kDuetosUefiBootMagic`); the supported GRUB/Multiboot2 ISO boots with slide 0. The security wiki pages, CLAUDE.md and README therefore report CFI as Off/planned and KASLR as UEFI-loader-only, and `tools/test/test-agent-guidance-drift-contract.py` (build-debug CI) fails if a doc claims otherwise while those facts hold.
+
+Rejected:
+- Keeping the aspirational 'On' rows as a target-state summary. Threat-model pages then start from a false baseline, and nothing ties a doc's 'On' to a compiler flag or boot path.
+- Rewriting dated historical entries (History.md, this file) to satisfy the check; the contract skips append-only logs and a misleading entry is corrected by a new entry instead.
+
+### Hosted tests: one tree name, and `check-local.sh --ctest` runs them (2026-12-19, L27)
+The hosted unit tests are the standalone `tests/host` project; a preset tree (`build/x86_64-debug`) registers only the QEMU smokes (`duetos-boot-smoke`, `duetos-uefi-smoke`, `duetos-diff-boot-smoke`). Every guidance doc now configures `tests/host` into `build/host-tests`, the name CI's `host-tests` job and the `tests/host/CMakeLists.txt` header use, and runs `ctest --test-dir build/host-tests`. `tools/dev/check-local.sh --ctest` configures, builds and runs that tree (clang-18 pinned when present) and no longer implies `--build`. `tools/test/test-check-local-ctest-contract.py` pins the script; `test-agent-guidance-drift-contract.py` fails on `cd build/<tree> && ctest`, `build/<tree>/ctest` or a `build/host` hosted tree in CLAUDE.md, AGENTS.md, README.md, the wiki, the skills and `tools/dev/*.sh`.
+
+Rejected:
+- `build/host` as the canonical name. CI, the CMake header and four skills already used `build/host-tests`; renaming those would churn more text and the CI job.
+- Keeping `--ctest` as `ctest` in the preset tree. That duplicates `--smoke` (it boots the kernel), needs a kernel build, and never ran the hosted tests its help text promised.

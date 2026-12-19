@@ -67,7 +67,7 @@ block, take upstream, then regenerate. Never hand-resolve generated content.
 
 ## Command reference
 
-All commands run from the repo root, in bash (Git Bash or WSL — these are bash scripts).
+All commands run from the repo root, in bash (Git Bash or a Linux shell — these are bash scripts).
 
 | Command | What it does | Exit behaviour |
 |---------|--------------|----------------|
@@ -79,7 +79,7 @@ All commands run from the repo root, in bash (Git Bash or WSL — these are bash
 | `python3 tools/build/gen-wiki-auto.py wiki/reference/Win32-Surface-Status.md` | Limit regeneration to specific files | writes in place |
 | `bash tools/check-wiki-nav.sh` | Bidirectional sidebar check: every wiki page listed in `_Sidebar.md` and vice versa | exit 1 on issues |
 | `bash tools/check-wiki-quality.sh` | Stale hardcoded metrics in top-level pages, `_Template.md` presence, missing Audience/Execution-context/Maturity frontmatter blocks | exit 1 on issues; `--warn-only` to downgrade |
-| `bash tools/dev/check-local.sh` [inside WSL, scratch tree — see `duetos-build-and-env`] | Umbrella local gate; its wiki step runs nav + quality (skip with `--no-wiki`). It does NOT run sync-wiki.sh or gen-wiki-auto.py — run those yourself | per-step |
+| `bash tools/dev/check-local.sh` [Linux build host — see `duetos-build-and-env`] | Umbrella local gate; its wiki step runs nav + quality (skip with `--no-wiki`). It does NOT run sync-wiki.sh or gen-wiki-auto.py — run those yourself | per-step |
 
 **CI status (as of 2026-08-13):** none of these are wired into GitHub CI —
 `.github/workflows/build.yml` paths-ignores `docs/` and `wiki/`. Wiki hygiene is local

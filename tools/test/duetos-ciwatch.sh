@@ -22,7 +22,6 @@
 #   git credential fill (host=github.com)        [5s timeout, non-interactive]
 #   ~/.git-credentials
 #   $DUETOS_GH_PAT_FILE
-#   /mnt/c/Users/*/{,OneDrive/}Desktop/github_pat_*.txt
 #
 # Env:
 #   DUETOS_GH_REPO       default Krilliac/DuetOS
@@ -61,10 +60,7 @@ find_token() {
   if [ -n "${DUETOS_GH_PAT_FILE:-}" ] && [ -f "$DUETOS_GH_PAT_FILE" ]; then
     tr -d ' \r\n' < "$DUETOS_GH_PAT_FILE"; return
   fi
-  local f
-  f=$(ls /mnt/c/Users/*/Desktop/github_pat_*.txt \
-         /mnt/c/Users/*/OneDrive/Desktop/github_pat_*.txt 2>/dev/null | head -1)
-  [ -n "$f" ] && tr -d ' \r\n' < "$f"
+  return 0
 }
 
 TOK="$(find_token)"

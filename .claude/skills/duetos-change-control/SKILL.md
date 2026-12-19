@@ -8,8 +8,7 @@ description: How DuetOS changes are classified, gated, and landed — session-st
 Runbook for getting a change from "idea" to "landed on `main`" without colliding
 with the other sessions, worktrees, and fleets that work this repo concurrently.
 Shell context: **Git Bash on Windows** unless stated. All repo-root-relative
-paths assume `C:\Users\natew\DuetOS-fable-drivers-20260801` (or whichever
-DuetOS checkout you are in — most checkouts here are **worktrees**: `.git` is a
+paths assume your DuetOS checkout root (most checkouts here are **worktrees**: `.git` is a
 *file* pointing at the main repo's `.git/worktrees/<name>`, not a directory).
 
 **Jargon:** a *slice* is one coherent unit of work (feature, fix, audit) landed
@@ -131,12 +130,11 @@ name the caller, don't write it.
 2. **Run the pre-commit battery for your change class.** One-call preflight:
 
    ```bash
-   # check-local.sh assumes a Linux host — run it INSIDE WSL against the
-   # scratch tree (see duetos-build-and-env), not from Git Bash on /mnt/c.
+   # check-local.sh assumes a Linux build host (see duetos-build-and-env).
    tools/dev/check-local.sh                 # doctor + wiki checks + clang-format
                                             #   dry-run + Rust fmt/clippy + configure
    tools/dev/check-local.sh --build         # ...plus build the preset
-   tools/dev/check-local.sh --ctest         # ...plus hosted CTest (implies --build)
+   tools/dev/check-local.sh --ctest         # ...plus hosted tests/host CTest (build/host-tests)
    tools/dev/check-local.sh --smoke         # ...plus QEMU boot smoke (implies --build)
    tools/dev/check-local.sh --all           # build + ctest + smoke + static analyze
    # Other flags (verified): --preset <name> (default x86_64-debug), --analyze,
@@ -150,7 +148,7 @@ name the caller, don't write it.
 3. **Walk the Definition of Done checklist** (from CLAUDE.md — all in the SAME
    commit/slice, not follow-ups):
    - [ ] Re-scan every signal, not just the one you started on: build warnings,
-         `ctest --output-on-failure`, clang-format, boot log
+         `ctest --test-dir build/host-tests --output-on-failure`, clang-format, boot log
          (`tools/test/boot-log-analyze.sh <log>`), CI.
    - [ ] Landed a Roadmap item? **Delete its section** from
          `wiki/reference/Roadmap.md` in the same commit.

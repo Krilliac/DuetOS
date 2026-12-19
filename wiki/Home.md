@@ -55,7 +55,7 @@ subsystem on its way to the desktop. Headline capabilities:
 - **Storage / FS**: NVMe + GPT + FAT32 + scoped NTFS/exFAT/ext4 writes (foreign NTFS/ext4 strictly read-only).
 - **Net**: e1000 wired NIC + USB CDC-ECM + USB RNDIS reach Google over real DNS + TCP; dual-stack IPv6 sockets + extension headers.
 - **Render**: virtio-gpu 2D scanout cycle as the kernel framebuffer.
-- **Security**: SMEP / SMAP / NX / W^X / UEFI 2 MiB KASLR / CFI all on.
+- **Security**: SMEP / SMAP / NX / W^X on; 2 MiB KASLR on the UEFI direct-loader path only (the GRUB/Multiboot2 ISO boots unslid); CFI planned (not enabled).
 
 See [Getting Started](getting-started/Getting-Started.md) for build + run
 instructions and [History](getting-started/History.md) for how the system

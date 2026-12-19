@@ -125,7 +125,7 @@ missing unwind, unexpected linearization, leaked Process/KObject reference, or
 wrong online-CPU count. A passing run ends with the exact marker
 `[cancel-smp] PASS cpus=N cases=4` before the ordinary profile-complete marker.
 
-Run both supported SMP verdict legs from Git Bash or WSL:
+Run both supported SMP verdict legs from the Linux build host:
 
 ```bash
 DUETOS_EXPECTED_CPUS=2 DUETOS_SMP=2,sockets=1,cores=2,threads=1 \
@@ -270,8 +270,11 @@ pass/fail outcomes from in-kernel tests.
 
 ## Hosted Unit Tests
 
-`build/<preset>/ctest --output-on-failure` runs the hosted unit tests
-under `tests/`. These do not require QEMU.
+The hosted unit tests under `tests/host/` are a standalone CMake
+project: `ctest --test-dir build/host-tests --output-on-failure` after
+the configure in [Build System > Hosted Tests](Build-System.md#hosted-tests).
+These do not require QEMU. `ctest` in a preset tree runs the QEMU
+smokes on this page instead.
 
 ## Screenshot Capture
 

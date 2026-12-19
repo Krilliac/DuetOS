@@ -129,10 +129,11 @@ See [Attack Simulation](Attack-Simulation.md).
 | NX | On (EFER.NXE) | `PagingInit` |
 | SMEP | On | CR4 setup |
 | SMAP | On | CR4 setup; `stac/clac` around copy_to_user |
-| KASLR | On | Kernel image randomisation at boot |
+| KASLR | Partial | 2 MiB physical slide applied only on the direct UEFI `BOOTX64.EFI` handoff (`boot_bringup.cpp` `KaslrSetAppliedSlide`); the supported GRUB/Multiboot2 ISO boots with slide 0 (`KaslrInit` computes a candidate that is not applied) |
 | ASLR | On (per-process) | `AddressSpace` image-load offset |
 | Stack canary | On | Compiler-emitted; `__stack_chk_fail` panic |
-| CFI / retpoline | On | Compiler flags |
+| Retpoline | On | `-mretpoline` (`cmake/toolchains/x86_64-kernel.cmake`) |
+| CFI (CET-IBT / KCFI) | Off | `-fcf-protection=none`; CET groundwork only, see Roadmap 'Intel CET enable' |
 | KPTI | On when Meltdown-affected | `kpti=auto` (default) enables it iff `arch::CpuMeltdownAffected` (AMD/Hygon never affected, other vendors unless `ARCH_CAPABILITIES.RDCL_NO`); `kpti=on` / `kpti=off` override. See [KPTI](KPTI.md). |
 
 ## Known Limits / GAPs
@@ -145,6 +146,15 @@ See [Attack Simulation](Attack-Simulation.md).
 - **KPTI** maps `.entry.text` RO+X and `.kpti_entry_data` RW+NX into
   every user root with 4 KiB PTEs, independent of the kernel image's
   2 MiB RW+X boot pages above. See [KPTI](KPTI.md).
+- **CFI is off.** The kernel compiles with `-fcf-protection=none`: no
+  `endbr64` landing pads, no shadow stack, no compiler KCFI. `CetProbe` /
+  `CetEnable` and `#CP` decoding in `arch/x86_64/cet.{h,cpp}` are
+  groundwork. See [Roadmap -> Intel CET enable](../reference/Roadmap.md#intel-cet-enable).
+- **KASLR covers only the UEFI direct-loader path.** The kernel image is
+  slid only when the experimental `BOOTX64.EFI` loader hands off with
+  `kDuetosUefiBootMagic`. The supported GRUB/Multiboot2 ISO boots with
+  `KaslrGetKernelSlide() == 0`; the per-boot pointer-obfuscation mask is
+  live on both paths. See [Roadmap -> KASLR on the supported GRUB/Multiboot2 boot path](../reference/Roadmap.md#kaslr-on-the-supported-grubmultiboot2-boot-path).
 
 ## Related Pages
 

@@ -18,7 +18,7 @@
 #   tools/build/sync-worktree.sh <windows-checkout> <wsl-worktree>
 #
 #   e.g. tools/build/sync-worktree.sh \
-#          /mnt/c/Users/me/src/DuetOS/.claude/worktrees/agent-xyz  ~/duet-lane
+#          /mnt/c/src/DuetOS/.claude/worktrees/agent-xyz  ~/duet-lane
 #
 # NOTES:
 #   - Copies WORKING-TREE state, not git state. The destination keeps its own

@@ -10,8 +10,9 @@
 
 DuetOS testing has two halves:
 
-1. **Hosted unit tests** under `tests/`. Run with `ctest` against
-   the host toolchain. Don't require QEMU.
+1. **Hosted unit tests** under `tests/host/`, a standalone CMake
+   project. Run with `ctest --test-dir build/host-tests` against the
+   host toolchain. Don't require QEMU.
 2. **On-target self-tests**. Compiled into the kernel; run during
    the boot smoke. Each subsystem ships its own self-test (`mm`
    self-test, paging self-test, scheduler self-test, vfs self-test,
@@ -21,10 +22,13 @@ DuetOS testing has two halves:
 ## Hosted Unit Tests
 
 ```bash
-cd build/<preset> && ctest --output-on-failure
+cmake -S tests/host -B build/host-tests -G Ninja -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18
+cmake --build build/host-tests && ctest --test-dir build/host-tests --output-on-failure
+python3 tools/test/run-contract-tests.py
 ```
 
-Tests live in `tests/`. Each test file builds into a small executable
+`ctest` in a preset tree (`build/<preset>`) runs the QEMU smokes, not
+these tests. Tests live in `tests/host/`. Each test file builds into a small executable
 that links against the units under test as object libraries.
 
 ## Boot Smoke

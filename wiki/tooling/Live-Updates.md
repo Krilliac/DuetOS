@@ -50,7 +50,7 @@ Every changed path is sorted into one of four buckets:
 |---|---|---|
 | `DOCS` | `wiki/`, `docs/`, top-level `*.md`, `LICENSE` | None — re-open the wiki page if needed |
 | `HOST-TOOLS` | `tools/dev/`, `tools/qemu/`, `tools/check-wiki-*.sh`, `tools/pkg/`, `tools/test/` | None — re-run the script if relevant |
-| `HOST-TESTS` | `tests/host/`, `tests/fuzz/` | None — re-run `ctest --output-on-failure` |
+| `HOST-TESTS` | `tests/host/`, `tests/fuzz/` | None — re-run `ctest --test-dir build/host-tests --output-on-failure` |
 | `KERNEL-IMAGE` | `kernel/`, `boot/`, `drivers/`, `subsystems/`, `userland/`, `CMakeLists.txt`, `CMakePresets.json`, `cmake/`, `Cargo.*`, `rust-toolchain.toml`, `tools/build/embed-blob.py`, `tools/build/gen-firmware-ramfs.py`, `tools/build/build-*.sh`, `tools/firmware/` | **Rebuild + reboot QEMU.** |
 
 Classification is conservative: any path not explicitly recognised as

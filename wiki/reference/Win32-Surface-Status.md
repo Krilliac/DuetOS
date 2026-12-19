@@ -4448,3 +4448,7 @@ and adds a smoke / dx_demo coverage probe.
 - [Roadmap](Roadmap.md) — multi-slice tracks
 - [Design Decisions](Design-Decisions.md) — why specific
   things look the way they do
+
+## Correction 2026-12-19: path API
+
+The 'no path API' statement in the GDI section above is out of date: the per-DC path bracket (BeginPath/EndPath, FillPath/StrokePath) is REAL; see the FillPath/StrokePath rows.

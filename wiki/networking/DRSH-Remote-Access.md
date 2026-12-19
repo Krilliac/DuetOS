@@ -87,18 +87,16 @@ independent `drsh_agent.py` processes. Each process performs a real DRSH
 handshake, opens the shell channel, runs its command plan inside the guest,
 and closes the session.
 
-From the WSL-native checkout, with a build that already has the option enabled:
+From a checkout on the Linux build host, with a build that already has the option enabled:
 
 ```text
 python3 tools/security/drsh_host.py --agent recon --agent second-recon --jsonl
 ```
 
-The kernel build must run in a WSL-native checkout. From PowerShell, sync the
-Windows source into a bounded WSL scratch tree, then run the campaign there:
+The kernel build must run on the Linux build host. From the repo root there:
 
 ```text
-wsl.exe -d Ubuntu-24.04 -- bash -lc "DUETOS_SRC=/mnt/c/Users/<you>/DuetOS bash /mnt/c/Users/<you>/DuetOS/tools/build/sync-to-wsl-scratch.sh /root/scratch/duetos-drsh-agent-host"
-wsl.exe -d Ubuntu-24.04 -- bash -lc "cd /root/scratch/duetos-drsh-agent-host && python3 tools/security/drsh_host.py --build --preset x86_64-debug --jsonl"
+python3 tools/security/drsh_host.py --build --preset x86_64-debug --jsonl
 ```
 
 Running `--build` from PowerShell is rejected deliberately: CMake caches and

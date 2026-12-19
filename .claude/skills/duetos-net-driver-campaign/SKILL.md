@@ -67,7 +67,7 @@ The wireless data path is **unproven**; only real hardware can prove it.
 
 ## The verification ladder — what each tier can and cannot prove
 
-| Tier | Command (Linux/WSL) | Proves | Cannot prove |
+| Tier | Command (Linux) | Proves | Cannot prove |
 |---|---|---|---|
 | 1. Host tests | `cmake -S tests/host -B build/host-tests && cmake --build build/host-tests && ctest --test-dir build/host-tests --output-on-failure -R nic_ids` | Pure classification logic (`nic_ids.h` is freestanding) | Anything touching MMIO or kernel state |
 | 2. Rust fw-parser tests | `bash tools/dev/cargo-host-test.sh` | TLV/blob parsing (`iwlwifi_fw_rust`, `rtl88xx_fw_rust`, `bcm43xx_fw_rust` are in its crate list) | Upload sequencing, register writes |
@@ -79,10 +79,8 @@ Never present tier N as evidence for a tier-N+1 claim. `-fsyntax-only` on one
 TU is below tier 3 — it does not catch cross-TU breakage; don't trust it for
 changes that touch `net.h`/`nic_ids.h` consumers.
 
-On this Windows dev box, run the bash commands inside WSL (prefer
-`wsl.exe -e bash -lc '<cmd>'` — the `--` form fabricates exit codes). Tier 3-4
-kernel builds must run in a **WSL-native scratch copy** of the tree, never on
-the `/mnt/c` 9p mount — sync + scratch-tree mechanics in `duetos-build-and-env`.
+Run the bash commands on the Linux build host (`duetos-build-and-env`); tier 3-4
+kernel builds need a native Linux checkout. WSL notes: "Legacy: WSL hosts" there.
 
 ## Phase 0 — Preflight
 
@@ -119,8 +117,8 @@ before your change (see `duetos-failure-archaeology` for the git-mining moves).
 
 **0.3 Baseline boot smoke** (tier 4). Requires QEMU + GRUB + xorriso + OVMF —
 install list in `wiki/tooling/Dev-Host-Setup.md`; the script exits 2 (SKIP,
-not FAIL) when QEMU or `duetos.iso` is absent. Build and run these in the WSL
-scratch tree (per `duetos-build-and-env`), not on `/mnt/c`.
+not FAIL) when QEMU or `duetos.iso` is absent. Build and run these on the Linux
+build host (per `duetos-build-and-env`).
 
 ```bash
 cmake --preset x86_64-debug && cmake --build build/x86_64-debug --parallel

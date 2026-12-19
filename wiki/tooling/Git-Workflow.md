@@ -56,26 +56,28 @@ tools/test/check-doc-paths.sh   # docs/usability: named repo paths exist, no hos
 
 ```bash
 # 1. Format check
-find kernel drivers subsystems userland \
-  \( -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' \) \
-  | xargs clang-format --dry-run --Werror 2>&1
+find kernel userland \
+  \( -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' \) -print0 \
+  | xargs -0 clang-format-18 --dry-run --Werror 2>&1
 
 # 2. Fix formatting (if step 1 fails)
-find kernel drivers subsystems userland \
-  \( -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' \) \
-  | xargs clang-format -i
+find kernel userland \
+  \( -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' \) -print0 \
+  | xargs -0 clang-format-18 -i
 
 # 3. CMake configure
-cmake --preset x86_64-release 2>&1 | tail -20
+cmake --preset x86_64-debug 2>&1 | tail -20
 
 # 4. Build
-cmake --build build --parallel $(nproc) 2>&1 | tail -30
+cmake --build build/x86_64-debug --parallel $(nproc) 2>&1 | tail -30
 
-# 5. Tests
-cd build && ctest --output-on-failure && cd ..
+# 5. Tests (host unit tests + contract tests; the preset tree has only QEMU smokes)
+cmake -S tests/host -B build/host-tests -G Ninja -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18
+cmake --build build/host-tests && ctest --test-dir build/host-tests --output-on-failure
+python3 tools/test/run-contract-tests.py
 
-# 6. QEMU smoke (when there's a kernel to boot)
-tools/qemu/run.sh --headless --timeout 30 build/duetos.img
+# 6. QEMU smoke (runtime behaviour changed)
+DUETOS_TIMEOUT=30 tools/qemu/run.sh build/x86_64-debug/duetos.iso
 ```
 
 If any step fails, fix before committing. CI enforces clang-format on

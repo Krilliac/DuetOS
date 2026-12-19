@@ -17,6 +17,10 @@ toolchain. The build produces:
 - `kernel/smoke-pes/<app>/<app>.exe` — generated Win32 smoke fixtures (PE32+)
 - `duetos.iso` — supported hybrid ISO: GRUB + Multiboot2 on SeaBIOS or UEFI firmware
 
+## Supported build host
+
+Builds, smoke and fuzz run on a Linux host (Ubuntu 24.04 baseline: clang-18 and gcc, the set CI installs; `tools/dev/doctor.sh --live` checks it) and in GitHub CI. WSL is no longer a supported host; Visual Studio is used only for `tools/vmm` and the MSVC host-test loop.
+
 ## Presets
 
 ```bash
@@ -271,11 +275,17 @@ end-to-end build + boot flow.
 ## Hosted Tests
 
 ```bash
-cd build/x86_64-debug && ctest --output-on-failure && cd -
+cmake -S tests/host -B build/host-tests -G Ninja -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18
+cmake --build build/host-tests && ctest --test-dir build/host-tests --output-on-failure
+python3 tools/test/run-contract-tests.py
 ```
 
-Hosted unit tests live under `tests/`. The on-target self-tests run
-during the QEMU smoke boot.
+Hosted unit tests live under `tests/host/`, a standalone CMake project
+(the same configure the CI `host-tests` job runs). A preset tree such
+as `build/x86_64-debug` registers only the QEMU smokes
+(`duetos-boot-smoke`, `duetos-uefi-smoke`, `duetos-diff-boot-smoke`),
+so `ctest` there boots the kernel rather than running these tests. The
+on-target self-tests run during the QEMU smoke boot.
 
 `tests/host/CMakeLists.txt` also registers the compiler-free static
 gates from `tools/test/` and `tools/build/` as ctest entries, so
@@ -295,7 +305,7 @@ The host-test project undefines `NDEBUG` for every target (`add_compile_options(
 
 `tool_test_wiring` (`tools/test/test-tool-test-wiring.py`) fails when a tracked `tools/build/test_*.py`, `tools/test/test-*.py`, `tools/test/*-vectors.py` or `tools/test/*-smoke.sh` is named by no `CMakeLists.txt`, workflow, or non-test `tools/` script. Contract tests that merely read a script, whole-line `#` comments (a sibling smoke's "see also" note, a commented-out step), workflow or shell `case` arm labels and `matrix.<key> == '...'` comparisons (they select a leg, they do not run it), and wiki pages do not count. `run-contract-tests.py` (below) is a local runner that no CI job calls, so each `tools/test/test-*.py` needs its own `add_test`. To register a new one, add an `add_test` here or a step in `build.yml`; a wiki mention is not enough. Only a smoke that needs physical hardware may go in the script's `MANUAL_ONLY` table, with a reason naming a wiki page; the table is empty and `MANUAL_ONLY_CEILING` pins its size at 0, so adding an entry fails the gate. QEMU/OVMF smokes belong in `tool-smokes`. A runnable smoke that fails on main for a reason tracked in the Roadmap may sit in `PENDING_FIX` (pinned by `PENDING_FIX_CEILING`, today 1: `gfx-frames-clean-smoke.sh`); the gate fails once a runner names an entry, so the change that wires the smoke deletes it.
 
-When a build tree is not available — low-memory host, missing WSL
+When a build tree is not available — low-memory host, missing Linux
 toolchain, or a `fleet-preflight` STOP — the `tools/test/test-*.py`
 contract gates still run standalone, because they are static source
 checks rather than compiled tests:
@@ -405,9 +415,9 @@ Effective speedups in current use:
 - **`-fuse-ld=lld`** as the linker; `lld` is ~2× `ld.bfd` on the
   full kernel link.
 - **Parallel build** with `--parallel $(nproc)`.
-- **clang-format**: `find kernel drivers subsystems userland \(
-  -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' \)
-  | xargs clang-format -i` for the bulk format pass; CI runs
+- **clang-format**: `find kernel userland \(
+  -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' \) -print0
+  | xargs -0 clang-format-18 -i` for the bulk format pass; CI runs
   `--dry-run --Werror` over the same set to enforce.
 
 ## Related Pages

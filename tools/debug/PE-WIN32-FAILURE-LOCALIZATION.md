@@ -84,7 +84,7 @@ STEP 2 — Identify the binding state for every imported function.
   The PE loader emits one log line per import resolution. Search the
   smoke log:
 
-  grep "pe-imports\|pe-loader" /mnt/c/Users/natew/AppData/Local/Temp/bringup-fail.log
+  grep "pe-imports\|pe-loader" "${DUETOS_LOG_DIR:-${TMPDIR:-/tmp}}/bringup-fail.log"
 
   Cross-reference with wiki/reference/Win32-Surface-Status.md. Every
   STUB row that the PE imports is a potential cause.
@@ -139,7 +139,7 @@ STEP 6 — Validate per smoke profile.
 
   for p in pe-hello pe-winapi pe-winkill; do
     for i in {1..10}; do
-      bash tools/test/profile-boot-smoke.sh $p build/x86_64-debug 2>&1 | tail -1
+      tools/test/profile-boot-smoke.sh $p build/x86_64-debug 2>&1 | tail -1
     done
   done
 ```

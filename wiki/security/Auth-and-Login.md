@@ -160,7 +160,7 @@ screenshot-theme.sh's own `set default=`, and screenshot.sh's
 Known limit: the kernel honours `autologin=1` in every build flavour, and
 the menu still lists the autologin entries (GRUB has no password, so the
 cmdline is editable anyway). Restricting it to lab builds needs a build
-policy decision: release-flavour CI smoke and `wsl-gui-fuzz.sh` boot
+policy decision: release-flavour CI smoke and `tools/qemu/gui-fuzz.sh` boot
 release kernels with `autologin=1`.
 
 Switching users (`su <name>`) requires the target account's password
