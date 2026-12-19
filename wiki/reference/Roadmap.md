@@ -1204,7 +1204,10 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
   landed).
 - **Checkpoint / restore (residual):** live multi-thread process
   freeze/rehydrate (`DKCP` codec, A/B VFS stream, and `SYS_CHECKPOINT_OP = 238`
-  landed).
+  landed). Until it lands, `SYS_CHECKPOINT_OP` stores only a caller-supplied
+  register record and payload; a save with no register record (a live-capture
+  request, and so `checkpoint save <pid> <path>`) returns `-ENOSYS` /
+  `Unsupported`.
 - **env-monitor SCI arming vs the ~17 s headless auto-poweroff.** The
   `env-monitor` task (Normal priority) only gets CPU once the boot task winds
   down, which in a headless QEMU boot is about when a pre-existing automatic

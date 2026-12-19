@@ -657,6 +657,8 @@ void TestCheckpointCapsJailOracleAndReap()
         CheckpointOpRequest other_s{};
         other_s.slot = other_c.slot;
         other_s.generation = other_c.generation;
+        other_s.snap_rip = 0x0000000000401000ULL;
+        other_s.snap_rsp = 0x00007FFFFFFFE000ULL;
         EXPECT_EQ(SysCheckpointOpExecute(CheckpointOp::SaveAndCommitSnapshot, &p200, &other_s, &kFaultableCopyOps), 0);
 
         CheckpointReapByOwner(100ULL);

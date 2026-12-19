@@ -836,6 +836,8 @@ const char* CheckpointStateName(duetos::proc::checkpoint::CheckpointSessionState
         return "Staging";
     case duetos::proc::checkpoint::CheckpointSessionState::Committed:
         return "Committed";
+    case duetos::proc::checkpoint::CheckpointSessionState::Removing:
+        return "Removing";
     }
     return "Unknown";
 }

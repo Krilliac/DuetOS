@@ -7764,3 +7764,24 @@ target_link_libraries(test_fat32_write_at_slot PRIVATE Threads::Threads)
 # LG-boot-memmap-aarch64: UEFI mmap synthesis accounting + aarch64 mmap/nanosleep/sleeper/FDT-overflow helpers.
 add_host_test(boot_memmap_aarch64_lg)
 target_compile_definitions(test_boot_memmap_aarch64_lg PRIVATE DUETOS_HOST_TEST=1)
+# LG-checkpoint: checkpoint session unlinks outside the registry lock never hit a reused path (Removing state + io pins),
+# per-PID CreateSession quota in one lock hold, and SYS_CHECKPOINT_OP saves only the caller's record (no fabricated VMAs/fds).
+add_host_test(checkpoint_io_unlink_race)
+target_compile_definitions(test_checkpoint_io_unlink_race PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_checkpoint_io_unlink_race
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/core/sys_checkpoint_livepatch.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/core/livepatch.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/core/livepatch_elf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/proc/checkpoint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/proc/checkpoint_io.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/diag/profiler.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/diag/perf_report.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/kcfi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+)
+target_link_libraries(test_checkpoint_io_unlink_race PRIVATE Threads::Threads)

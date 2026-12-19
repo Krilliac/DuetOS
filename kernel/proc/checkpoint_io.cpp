@@ -139,12 +139,64 @@ CheckpointIoStatus CheckHandleLocked(const CheckpointSessionRegistry* reg, Check
     {
         return (entry.generation == 0u) ? CheckpointIoStatus::NotFound : CheckpointIoStatus::StaleGeneration;
     }
-    if (entry.generation != handle.generation)
+    // A Removing entry's handle is already dead; only its pending unlinks keep it.
+    if (entry.state == CheckpointSessionState::Removing || entry.generation != handle.generation)
     {
         return CheckpointIoStatus::StaleGeneration;
     }
     return CheckpointIoStatus::Ok;
 }
+
+// Caller holds the registry lock. Frees `e` but keeps its generation as a
+// tombstone so stale handles keep returning StaleGeneration.
+void FinalizeFreeLocked(CheckpointSessionRegistry* reg, CheckpointSessionEntry& e)
+{
+    const u32 tombstone_gen = e.generation;
+    e = CheckpointSessionEntry{};
+    e.generation = tombstone_gen;
+    e.state = CheckpointSessionState::Free;
+    if (reg->live_count > 0u)
+    {
+        --reg->live_count;
+    }
+}
+
+// Drops one out-of-lock file pin taken on `reg->entries[slot]` (takes the
+// lock). The entry cannot have been freed or reused while the pin was held,
+// so `slot` still names the same session. The last pin of a Removing entry
+// frees it, which is the first point `base_path` becomes reusable.
+void UnpinEntry(CheckpointSessionRegistry* reg, u32 slot)
+{
+    RegistryLockGuard guard(reg);
+    CheckpointSessionEntry& e = reg->entries[slot];
+    if (e.io_pins > 0u)
+    {
+        --e.io_pins;
+    }
+    if (e.io_pins == 0u && e.state == CheckpointSessionState::Removing)
+    {
+        FinalizeFreeLocked(reg, e);
+    }
+}
+
+// Scoped form of UnpinEntry for functions with many exit paths. Must be
+// constructed outside (after) any RegistryLockGuard scope: its destructor
+// takes the non-recursive registry lock.
+class EntryPinRelease
+{
+  public:
+    EntryPinRelease(CheckpointSessionRegistry* reg, u32 slot) : m_reg(reg), m_slot(slot) {}
+    ~EntryPinRelease() { UnpinEntry(m_reg, m_slot); }
+
+    EntryPinRelease(const EntryPinRelease&) = delete;
+    EntryPinRelease& operator=(const EntryPinRelease&) = delete;
+    EntryPinRelease(EntryPinRelease&&) = delete;
+    EntryPinRelease& operator=(EntryPinRelease&&) = delete;
+
+  private:
+    CheckpointSessionRegistry* m_reg;
+    u32 m_slot;
+};
 
 bool StreamWriteAll(const CheckpointIoOps* ops, const char* path, const u8* data, usize total_len)
 {
@@ -656,7 +708,7 @@ bool CheckpointFormatSlotPath(const char* base_path, u8 slot_id, char* out_path,
 }
 
 CheckpointIoStatus CreateSession(CheckpointSessionRegistry* reg, u32 pid, const char* base_path,
-                                 CheckpointSessionHandle* out_handle)
+                                 CheckpointSessionHandle* out_handle, u32 max_sessions_for_pid)
 {
     if (out_handle != nullptr)
     {
@@ -679,7 +731,11 @@ CheckpointIoStatus CreateSession(CheckpointSessionRegistry* reg, u32 pid, const 
 
     RegistryLockGuard guard(reg);
 
+    // One scan under one lock hold: per-PID quota, duplicate path (a Removing
+    // entry still owns its path) and the free slot are all decided together.
     u32 free_slot = kInvalidSessionSlot;
+    u32 pid_sessions = 0u;
+    bool duplicate = false;
     for (u32 i = 0u; i < kMaxCheckpointSessions; ++i)
     {
         const CheckpointSessionEntry& e = reg->entries[i];
@@ -689,11 +745,24 @@ CheckpointIoStatus CreateSession(CheckpointSessionRegistry* reg, u32 pid, const 
             {
                 free_slot = i;
             }
+            continue;
         }
-        else if (CStrEquals(e.base_path, base_path, kCheckpointPathCap))
+        if (e.pid == pid)
         {
-            return CheckpointIoStatus::DuplicatePath;
+            ++pid_sessions;
         }
+        if (CStrEquals(e.base_path, base_path, kCheckpointPathCap))
+        {
+            duplicate = true;
+        }
+    }
+    if (max_sessions_for_pid != 0u && pid_sessions >= max_sessions_for_pid)
+    {
+        return CheckpointIoStatus::RegistryFull;
+    }
+    if (duplicate)
+    {
+        return CheckpointIoStatus::DuplicatePath;
     }
     if (free_slot == kInvalidSessionSlot)
     {
@@ -786,7 +855,9 @@ CheckpointIoStatus StageSession(CheckpointSessionRegistry* reg, CheckpointSessio
             return hst;
         }
         CheckpointSessionEntry& e = reg->entries[handle.slot];
-        if (e.state == CheckpointSessionState::Staging)
+        // A pin here is a commit/abort unlink still in flight; its target can
+        // be the slot this stage would write, so the new file could be deleted.
+        if (e.state == CheckpointSessionState::Staging || e.io_pins != 0u)
         {
             return CheckpointIoStatus::BadState;
         }
@@ -801,7 +872,11 @@ CheckpointIoStatus StageSession(CheckpointSessionRegistry* reg, CheckpointSessio
         e.staged_header_crc32 = 0u;
         e.staged_payload_crc32 = 0u;
         e.staged_pid = 0u;
+        ++e.io_pins;
     }
+    // Held until every write/unlink of staging_path below is done, so a
+    // concurrent RemoveSession cannot release the path to a new session first.
+    const EntryPinRelease stage_pin(reg, handle.slot);
 
     auto rollback = [&](CheckpointIoStatus reason, bool remove_temp) -> CheckpointIoStatus
     {
@@ -908,34 +983,37 @@ CheckpointIoStatus StageSession(CheckpointSessionRegistry* reg, CheckpointSessio
     }
 
     // 4. Record validated staged metadata under lock.
-    bool orphan = false;
+    CheckpointIoStatus late_st = CheckpointIoStatus::Ok;
     {
         RegistryLockGuard guard(reg);
         const CheckpointIoStatus hst = CheckHandleLocked(reg, handle);
         if (hst != CheckpointIoStatus::Ok)
         {
-            orphan = true;
+            // Removed while staging: the file just written is an orphan.
+            late_st = CheckpointIoStatus::StaleGeneration;
         }
         else
         {
             CheckpointSessionEntry& e = reg->entries[handle.slot];
             if (e.state != CheckpointSessionState::Staging || e.staging_slot != staging_slot)
             {
-                return CheckpointIoStatus::BadState;
+                // AbortStage ran while staging; its unlink may have preceded
+                // our write. The inactive slot is referenced by nothing now and
+                // no new stage can start while our pin is held.
+                late_st = CheckpointIoStatus::BadState;
             }
-            e.staged_bytes = static_cast<u64>(img_len);
-            e.staged_header_crc32 = verify_hdr.header_crc32;
-            e.staged_payload_crc32 = verify_hdr.payload_crc32;
-            e.staged_pid = verify_hdr.pid;
-            return CheckpointIoStatus::Ok;
+            else
+            {
+                e.staged_bytes = static_cast<u64>(img_len);
+                e.staged_header_crc32 = verify_hdr.header_crc32;
+                e.staged_payload_crc32 = verify_hdr.payload_crc32;
+                e.staged_pid = verify_hdr.pid;
+                return CheckpointIoStatus::Ok;
+            }
         }
     }
-    if (orphan)
-    {
-        (void)ops->remove(ops->ctx, staging_path);
-        return CheckpointIoStatus::StaleGeneration;
-    }
-    return CheckpointIoStatus::BadState;
+    (void)ops->remove(ops->ctx, staging_path);
+    return late_st;
 }
 
 CheckpointIoStatus CommitSession(CheckpointSessionRegistry* reg, CheckpointSessionHandle handle,
@@ -971,6 +1049,10 @@ CheckpointIoStatus CommitSession(CheckpointSessionRegistry* reg, CheckpointSessi
         {
             remove_prev = CheckpointFormatSlotPath(e.base_path, prev_slot, prev_path, kCheckpointPathCap);
         }
+        if (remove_prev)
+        {
+            ++e.io_pins;
+        }
 
         e.active_slot = next_slot;
         e.staging_slot = kInvalidSlotId;
@@ -987,10 +1069,12 @@ CheckpointIoStatus CommitSession(CheckpointSessionRegistry* reg, CheckpointSessi
         ++reg->total_commits;
     }
 
-    // Best-effort cleanup of superseded slot outside any lock.
+    // Best-effort cleanup of superseded slot outside any lock; the pin keeps a
+    // new stage (which would target this slot) and path reuse out until done.
     if (remove_prev)
     {
         (void)ops->remove(ops->ctx, prev_path);
+        UnpinEntry(reg, handle.slot);
     }
     return CheckpointIoStatus::Ok;
 }
@@ -1022,6 +1106,10 @@ CheckpointIoStatus AbortStage(CheckpointSessionRegistry* reg, CheckpointSessionH
             return CheckpointIoStatus::BadState;
         }
         have_path = CheckpointFormatSlotPath(e.base_path, e.staging_slot, staging_path, kCheckpointPathCap);
+        if (have_path)
+        {
+            ++e.io_pins;
+        }
         e.state = (e.active_slot < 2u) ? CheckpointSessionState::Committed : CheckpointSessionState::Created;
         e.staging_slot = kInvalidSlotId;
         e.staged_bytes = 0u;
@@ -1034,6 +1122,7 @@ CheckpointIoStatus AbortStage(CheckpointSessionRegistry* reg, CheckpointSessionH
     if (have_path)
     {
         (void)ops->remove(ops->ctx, staging_path);
+        UnpinEntry(reg, handle.slot);
     }
     return CheckpointIoStatus::Ok;
 }
@@ -1216,15 +1305,12 @@ CheckpointIoStatus RemoveSession(CheckpointSessionRegistry* reg, CheckpointSessi
             remove1 = CheckpointFormatSlotPath(e.base_path, e.staging_slot, path1, kCheckpointPathCap);
         }
 
-        // Preserve non-zero generation tombstone so stale handles return StaleGeneration.
-        const u32 tombstone_gen = e.generation;
-        e = CheckpointSessionEntry{};
-        e.generation = tombstone_gen;
-        e.state = CheckpointSessionState::Free;
-        if (reg->live_count > 0u)
-        {
-            --reg->live_count;
-        }
+        // The handle dies now, but the entry (and its base_path) stays
+        // reserved until these unlinks and any in-flight stage/commit/abort
+        // unlinks finish: freeing it here would let CreateSession hand the
+        // same files to a new session that the unlinks below then delete.
+        e.state = CheckpointSessionState::Removing;
+        ++e.io_pins;
         ++reg->total_removals;
     }
 
@@ -1239,6 +1325,7 @@ CheckpointIoStatus RemoveSession(CheckpointSessionRegistry* reg, CheckpointSessi
             (void)ops->remove(ops->ctx, path1);
         }
     }
+    UnpinEntry(reg, handle.slot);
     return CheckpointIoStatus::Ok;
 }
 
@@ -1282,6 +1369,8 @@ const char* CheckpointIoStatusName(CheckpointIoStatus status)
         return "DecodeFailed";
     case CheckpointIoStatus::ConsistencyMismatch:
         return "ConsistencyMismatch";
+    case CheckpointIoStatus::Unsupported:
+        return "Unsupported";
     }
     return "Unknown";
 }

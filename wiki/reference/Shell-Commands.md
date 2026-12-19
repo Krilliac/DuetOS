@@ -247,7 +247,7 @@ All write-side FAT operations are admin-gated.
 | `linuxexec <path>` | Load ELF as a Linux-ABI process (admin) | |
 | `peexec <path>` | Load Windows PE/COFF `.exe` from FAT32 as a Win32 process (admin) | |
 | `live-update [args...]` | Kernel live-update / hot-patch status and staging (admin) | |
-| `checkpoint list\|save\|verify\|remove` | Process checkpoint sessions (admin, every subcommand but `help`) | `list` names every session's pid, path and CRCs and `verify` runs as the session's pid with service-control authority, so neither is open to a non-admin |
+| `checkpoint list\|save\|verify\|remove` | Process checkpoint sessions (admin, every subcommand but `help`) | `list` names every session's pid, path and CRCs and `verify` runs as the session's pid with service-control authority, so neither is open to a non-admin. `save` fails with `Unsupported` until live process capture lands (Roadmap, checkpoint residual): the kernel no longer stores invented registers, VMAs or fds for a pid |
 | `translate` | ABI translation-unit hit table | |
 
 ## Hardware introspection
