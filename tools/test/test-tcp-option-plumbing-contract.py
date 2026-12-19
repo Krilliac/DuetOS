@@ -147,6 +147,21 @@ class Ipv6NdpResolveContract(unittest.TestCase):
         self.assertNotEqual(tcp_call, -1)
         self.assertLess(resolve, tcp_call)
 
+    def test_ws2_32_options_reach_socket_op(self) -> None:
+        hdr = code_only(read("kernel/syscall/syscall.h"))
+        self.assertRegex(hdr, r"kSockOpSetOpt\s*=\s*19\s*;")
+        self.assertRegex(hdr, r"kSockOpGetOpt\s*=\s*20\s*;")
+        cpp = code_only(read("kernel/syscall/syscall.cpp"))
+        start = cpp.index("case kSockOpSetOpt:")
+        seg = cpp[start : start + 3000]
+        self.assertIn("SocketOwnedPin", seg)
+        for fn in ("SocketSetKeepAlive(", "SocketSetTcpNodelay(", "SocketSetReuseAddr(",
+                   "SocketGetKeepAlive(", "SocketGetTcpNodelay(", "SocketGetReuseAddr("):
+            self.assertIn(fn, seg)
+        ws2 = code_only(read("userland/libs/ws2_32/ws2_32.c"))
+        self.assertRegex(ws2, r"ws2_op\(\s*19\b")
+        self.assertRegex(ws2, r"ws2_op\(\s*20\b")
+
 
 if __name__ == "__main__":
     unittest.main()

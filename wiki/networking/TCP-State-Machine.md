@@ -312,8 +312,10 @@ a time.
 - **Keep-alive tunables are fixed.** `TCP_KEEPIDLE` / `TCP_KEEPINTVL` /
   `TCP_KEEPCNT` (Linux, accepted and dropped) and Win32
   `SIO_KEEPALIVE_VALS` do not exist; the RFC 1122 defaults below are
-  the only values. ws2_32 `setsockopt` still ignores every option
-  (`SYS_SOCKET_OP` has no option sub-op yet: owner-gated ABI).
+  the only values. ws2_32 `setsockopt` / `getsockopt` reach the kernel for
+  `SO_KEEPALIVE`, `SO_REUSEADDR` and `TCP_NODELAY` through `SYS_SOCKET_OP`
+  sub-ops `kSockOpSetOpt` (19) / `kSockOpGetOpt` (20); other options are
+  accepted and ignored.
 
 ## Sender policy (Nagle + silly-window avoidance)
 

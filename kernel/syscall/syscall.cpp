@@ -3232,6 +3232,59 @@ void SyscallDispatch(arch::TrapFrame* frame)
             rv = owned ? static_cast<i64>(::duetos::net::SocketPollEvents(owned.index())) : 0;
             break;
         }
+        case kSockOpSetOpt:
+        case kSockOpGetOpt:
+        {
+            // rsi = idx, rdx = level, r10 = name, r8 = i32 value. Pin first so a foreign / dead idx is -EBADF.
+            const ::duetos::net::SocketOwnedPin owned(static_cast<u32>(frame->rsi), caller_pid);
+            if (!owned)
+            {
+                rv = kSockEbadf;
+                break;
+            }
+            const u32 idx = owned.index();
+            constexpr u64 kWinSolSocket = 0xFFFF;
+            constexpr u64 kWinIpprotoTcp = 6;
+            const u64 level = frame->rdx;
+            const u64 name = frame->r10;
+            const bool set = (op == kSockOpSetOpt);
+            const bool value = (static_cast<u32>(frame->r8) != 0);
+            enum class Opt : u8
+            {
+                None,
+                KeepAlive,
+                ReuseAddr,
+                TcpNodelay,
+            } which = Opt::None;
+            if (level == kWinSolSocket && name == 0x0008)
+                which = Opt::KeepAlive;
+            else if (level == kWinSolSocket && name == 0x0004)
+                which = Opt::ReuseAddr;
+            else if (level == kWinIpprotoTcp && name == 0x0001)
+                which = Opt::TcpNodelay;
+            // GAP: other options (SO_LINGER, SO_RCVTIMEO, SO_RCVBUF, SIO_KEEPALIVE_VALS, ...) are accepted and
+            // ignored; get returns 0.
+            rv = 0;
+            if (which == Opt::None)
+                break;
+            if (set)
+            {
+                if (which == Opt::KeepAlive)
+                    ::duetos::net::SocketSetKeepAlive(idx, value);
+                else if (which == Opt::ReuseAddr)
+                    ::duetos::net::SocketSetReuseAddr(idx, value);
+                else
+                    ::duetos::net::SocketSetTcpNodelay(idx, value);
+            }
+            else
+            {
+                const bool cur = (which == Opt::KeepAlive)    ? ::duetos::net::SocketGetKeepAlive(idx)
+                                 : (which == Opt::ReuseAddr) ? ::duetos::net::SocketGetReuseAddr(idx)
+                                                             : ::duetos::net::SocketGetTcpNodelay(idx);
+                rv = cur ? 1 : 0;
+            }
+            break;
+        }
         default:
             (void)::duetos::subsystems::win32::SockIocpTryDispatch(caller, frame, &rv);
             break;

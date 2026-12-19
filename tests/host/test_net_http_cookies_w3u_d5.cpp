@@ -951,6 +951,92 @@ void TestBrowserHopCookiesFollowSession()
     CookieJarClear();
 }
 
+// L12 item 3: the redirect-chain SameSite downgrade in browser.cpp BuildHopCookies (the real body, extracted). A
+// chain that crosses a site (or changes scheme) must stop sending Strict cookies for the rest of the chain, and Lax
+// cookies only ride a top-level navigation. Each case fails if the sticky "cc->same_site = false" line is removed.
+bool HopSends(browser_mirror::CookieCtx* cc, bool https, const char* host, const char* needle)
+{
+    char out[1024] = {};
+    browser_mirror::BuildHopCookies(https, host, "/", out, sizeof(out), cc);
+    return std::strstr(out, needle) != nullptr;
+}
+
+void SeedSameSiteJar()
+{
+    CookieJarClear();
+    // https so SameSite=None;Secure is storable too.
+    CookieSetFromHeader("a.test", "/", "strictc=1; Path=/; SameSite=Strict", kNow, true, true, true);
+    CookieSetFromHeader("a.test", "/", "laxc=1; Path=/; SameSite=Lax", kNow, true, true, true);
+    CookieSetFromHeader("a.test", "/", "nonec=1; Path=/; SameSite=None; Secure", kNow, true, true, true);
+}
+
+void TestBrowserRedirectChainSameSiteDowngrade()
+{
+    browser_mirror::core::g_session_generation = 1;
+
+    // a.test -> evil.test -> a.test, all https, subresource (not a top-level navigation).
+    SeedSameSiteJar();
+    {
+        browser_mirror::CookieCtx cc1{"a.test", "/", kNow, true, true, false, 1};
+        EXPECT_TRUE(HopSends(&cc1, true, "a.test", "laxc=1"));
+        EXPECT_TRUE(cc1.same_site);
+        EXPECT_FALSE(HopSends(&cc1, true, "evil.test", "strictc=1"));
+        EXPECT_FALSE(cc1.same_site);
+        // Back on a.test: the chain stays cross-site, so Strict and Lax are withheld; None;Secure still rides.
+        EXPECT_FALSE(HopSends(&cc1, true, "a.test", "strictc=1"));
+        EXPECT_FALSE(HopSends(&cc1, true, "a.test", "laxc=1"));
+        EXPECT_TRUE(HopSends(&cc1, true, "a.test", "nonec=1"));
+        EXPECT_FALSE(cc1.same_site);
+        // A cookie set on the late same-origin hop is judged in the cross-site context: Strict is refused.
+        browser_mirror::OnSetCookie("late=1; Path=/; SameSite=Strict", &cc1);
+        char probe[1024] = {};
+        net::CookieBuildHeader("a.test", "/", true, kNow, true, true, probe, sizeof(probe));
+        EXPECT_TRUE(std::strstr(probe, "late=1") == nullptr);
+    }
+
+    // Same chain as a top-level navigation: Lax rides after the cross, Strict still does not.
+    SeedSameSiteJar();
+    {
+        browser_mirror::CookieCtx cc{"a.test", "/", kNow, true, true, true, 1};
+        EXPECT_TRUE(HopSends(&cc, true, "a.test", "strictc=1"));
+        EXPECT_FALSE(HopSends(&cc, true, "evil.test", "strictc=1"));
+        EXPECT_FALSE(HopSends(&cc, true, "a.test", "strictc=1"));
+        EXPECT_TRUE(HopSends(&cc, true, "a.test", "laxc=1"));
+        EXPECT_TRUE(HopSends(&cc, true, "a.test", "nonec=1"));
+    }
+
+    // Schemeful: a.test over http redirecting to a.test over https is cross-site for the rest of the chain.
+    SeedSameSiteJar();
+    {
+        browser_mirror::CookieCtx cc{"a.test", "/", kNow, false, true, false, 1};
+        EXPECT_TRUE(HopSends(&cc, false, "a.test", "strictc=1")); // the first hop is same-site
+        EXPECT_TRUE(cc.same_site);
+        EXPECT_FALSE(HopSends(&cc, true, "a.test", "strictc=1")); // scheme changed -> cross-site -> Strict withheld
+        EXPECT_FALSE(cc.same_site);
+        EXPECT_FALSE(HopSends(&cc, true, "a.test", "laxc=1"));
+        EXPECT_TRUE(HopSends(&cc, true, "a.test", "nonec=1"));
+    }
+
+    // Control: an all-https same-site chain keeps sending Strict (the downgrade is not unconditional).
+    SeedSameSiteJar();
+    {
+        browser_mirror::CookieCtx cc{"a.test", "/", kNow, true, true, false, 1};
+        EXPECT_TRUE(HopSends(&cc, true, "a.test", "strictc=1"));
+        EXPECT_TRUE(HopSends(&cc, true, "a.test", "strictc=1"));
+        EXPECT_TRUE(cc.same_site);
+    }
+
+    // A cross-site subresource (same_site false from the start) sends only SameSite=None cookies.
+    SeedSameSiteJar();
+    {
+        browser_mirror::CookieCtx cc{"a.test", "/", kNow, true, false, false, 1};
+        EXPECT_FALSE(HopSends(&cc, true, "a.test", "strictc=1"));
+        EXPECT_FALSE(HopSends(&cc, true, "a.test", "laxc=1"));
+        EXPECT_TRUE(HopSends(&cc, true, "a.test", "nonec=1"));
+    }
+    CookieJarClear();
+}
+
 // W4-3d: CookieHasMatch must agree with (CookieBuildHeader(...) > 0) across
 // the full host/Domain/Secure/SameSite/expiry/path/PSL/IP-literal matrix.
 void TestCookieHasMatchEquivalence()
@@ -1119,6 +1205,7 @@ int main()
     TestJarWipeAfterRecoveryStates();
     TestValidatorNotForwardedAcrossRedirect();
     TestBrowserHopCookiesFollowSession();
+    TestBrowserRedirectChainSameSiteDowngrade();
     TestPoolStaleRetryIdempotentOnly();
     TestCacheVaryAndAge();
     TestCacheRedirectAnd304();
