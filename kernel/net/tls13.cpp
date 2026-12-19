@@ -141,7 +141,8 @@ void WriteClientSigAlgs(Writer* w)
 // here (and mirrored by the TLS 1.2-only builder in tls.cpp through the same constant).
 void WriteClientSupportedGroups(Writer* w)
 {
-    constexpr u16 kListBytes = static_cast<u16>(2 * (sizeof(kClientSupportedGroups) / sizeof(kClientSupportedGroups[0])));
+    constexpr u16 kListBytes =
+        static_cast<u16>(2 * (sizeof(kClientSupportedGroups) / sizeof(kClientSupportedGroups[0])));
     w->U16(0x000A);
     w->U16(static_cast<u16>(2 + kListBytes));
     w->U16(kListBytes);
@@ -1772,10 +1773,10 @@ Tls13Result HandleServerHello(Tls13Client* c, const RecordView& rv, u8* out, u32
         const Tls13ResumptionTicket* psk_ptr = c->psk_offered ? &c->psk_ticket : nullptr;
         // RFC 8446 sec. 4.1.2: ClientHello2 repeats ClientHello1's extensions, so
         // a status_request offered in CH1 is offered again here.
-        const u32 ch2_len = BuildClientHelloImpl(
-            c->client_random, c->session_id, c->session_id_len, pub_group, pub, pub_len, c->hostname,
-            c->hrr_cookie_len > 0 ? c->hrr_cookie : nullptr, c->hrr_cookie_len, psk_ptr, c->psk_ticket_age_ms,
-            &c->transcript, c->status_request_offered, out + off + 5, cap - off - 5);
+        const u32 ch2_len = BuildClientHelloImpl(c->client_random, c->session_id, c->session_id_len, pub_group, pub,
+                                                 pub_len, c->hostname, c->hrr_cookie_len > 0 ? c->hrr_cookie : nullptr,
+                                                 c->hrr_cookie_len, psk_ptr, c->psk_ticket_age_ms, &c->transcript,
+                                                 c->status_request_offered, out + off + 5, cap - off - 5);
         Wipe(pub, sizeof(pub));
         if (ch2_len == 0 || ch2_len > kTls13MaxPlaintext)
         {

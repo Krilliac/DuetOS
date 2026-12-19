@@ -164,7 +164,8 @@ u32 TlsBuildClientHelloBodyWithSni(const u8 client_random[kClientRandomBytes], c
     //                                    rsa_pss_rsae_sha256, rsa_pkcs1_sha256, rsa_pkcs1_sha384 }
     const u32 sni_ext_data_len = (host_len > 0) ? (2u + 1u + 2u + host_len) : 0u;
     const u32 sni_ext_wire_len = (host_len > 0) ? (4u + sni_ext_data_len) : 0u;
-    constexpr u32 kGroupsExtWireLen = 4u + 2u + 2u * (sizeof(kClientSupportedGroups) / sizeof(kClientSupportedGroups[0]));
+    constexpr u32 kGroupsExtWireLen =
+        4u + 2u + 2u * (sizeof(kClientSupportedGroups) / sizeof(kClientSupportedGroups[0]));
     constexpr u32 kEcFormatsExtWireLen = 4u + 2u;
     constexpr u32 kSigAlgsExtWireLen = 4u + 2u + 10u;
     const u32 ext_block_len = sni_ext_wire_len + kGroupsExtWireLen + kEcFormatsExtWireLen + kSigAlgsExtWireLen;
@@ -1328,35 +1329,35 @@ u32 EmitClientKeyAndFinish(Connection* c, RandomByteFn random_nonzero_byte, u8* 
         }
         else
         {
-        if (!c->client_x25519_priv_set)
-        {
-            ConnectionFail(c, "no client X25519 private key seeded for ECDHE");
-            return 0;
-        }
-        u8 client_pub[kX25519KeyBytes];
-        u8 shared_pms[kX25519KeyBytes];
-        crypto::X25519Base(client_pub, c->client_x25519_priv);
-        crypto::X25519(shared_pms, c->client_x25519_priv, c->server_x25519_pub);
-        // Ephemeral private scalar is spent immediately after computing pub + shared.
-        crypto::VolatileZero(c->client_x25519_priv, sizeof(c->client_x25519_priv));
-        c->client_x25519_priv_set = false;
-        // RFC 7748 §6.1: reject all-zero shared secret (low-order peer public key).
-        if (IsAllZeroBytes(shared_pms, sizeof(shared_pms)))
-        {
+            if (!c->client_x25519_priv_set)
+            {
+                ConnectionFail(c, "no client X25519 private key seeded for ECDHE");
+                return 0;
+            }
+            u8 client_pub[kX25519KeyBytes];
+            u8 shared_pms[kX25519KeyBytes];
+            crypto::X25519Base(client_pub, c->client_x25519_priv);
+            crypto::X25519(shared_pms, c->client_x25519_priv, c->server_x25519_pub);
+            // Ephemeral private scalar is spent immediately after computing pub + shared.
+            crypto::VolatileZero(c->client_x25519_priv, sizeof(c->client_x25519_priv));
+            c->client_x25519_priv_set = false;
+            // RFC 7748 §6.1: reject all-zero shared secret (low-order peer public key).
+            if (IsAllZeroBytes(shared_pms, sizeof(shared_pms)))
+            {
+                crypto::VolatileZero(shared_pms, sizeof(shared_pms));
+                ConnectionFail(c, "all-zero X25519 shared secret");
+                return 0;
+            }
+            cke_body_len = TlsBuildClientKeyExchangeEcdheBody(client_pub, cke_body, sizeof(cke_body));
+            if (cke_body_len == 0)
+            {
+                crypto::VolatileZero(shared_pms, sizeof(shared_pms));
+                ConnectionFail(c, "ECDHE ClientKeyExchange build failed");
+                return 0;
+            }
+            // Derive master_secret from the 32-byte X25519 shared secret (RFC 8422 §5.10).
+            TlsMasterSecretEx(shared_pms, sizeof(shared_pms), c->client_random, c->server_random, c->master_secret);
             crypto::VolatileZero(shared_pms, sizeof(shared_pms));
-            ConnectionFail(c, "all-zero X25519 shared secret");
-            return 0;
-        }
-        cke_body_len = TlsBuildClientKeyExchangeEcdheBody(client_pub, cke_body, sizeof(cke_body));
-        if (cke_body_len == 0)
-        {
-            crypto::VolatileZero(shared_pms, sizeof(shared_pms));
-            ConnectionFail(c, "ECDHE ClientKeyExchange build failed");
-            return 0;
-        }
-        // Derive master_secret from the 32-byte X25519 shared secret (RFC 8422 §5.10).
-        TlsMasterSecretEx(shared_pms, sizeof(shared_pms), c->client_random, c->server_random, c->master_secret);
-        crypto::VolatileZero(shared_pms, sizeof(shared_pms));
         }
     }
     else

@@ -44,7 +44,8 @@ namespace duetos::net::tls
 inline constexpr u16 kVersionTls13 = 0x0304;
 inline constexpr u16 kCipherTlsAes128GcmSha256 = 0x1301; // RFC 8446 Appendix B.4
 inline constexpr u16 kGroupX25519 = 0x001D;
-inline constexpr u16 kGroupSecp256r1 = 0x0017; // RFC 8446 §4.2.7; offered in supported_groups, key_share only after an HRR
+inline constexpr u16 kGroupSecp256r1 =
+    0x0017; // RFC 8446 §4.2.7; offered in supported_groups, key_share only after an HRR
 inline constexpr u16 kSigRsaPssRsaeSha256 = 0x0804;
 inline constexpr u16 kSigEcdsaSecp256r1Sha256 = 0x0403;
 inline constexpr u16 kSigEcdsaSecp384r1Sha384 = 0x0503;

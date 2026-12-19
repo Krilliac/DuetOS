@@ -896,8 +896,8 @@ struct EcdheTestServer
                     Append(params, server_pub, 32);
             }
 
-            Bytes sig = o.p256_sign_36_only ? SignSkeParams(Bytes(params.begin(), params.begin() + 36))
-                                            : SignSkeParams(params);
+            Bytes sig =
+                o.p256_sign_36_only ? SignSkeParams(Bytes(params.begin(), params.begin() + 36)) : SignSkeParams(params);
             if (o.tamper_ske_sig && !sig.empty())
                 sig[sig.size() / 2] ^= 0x01;
 

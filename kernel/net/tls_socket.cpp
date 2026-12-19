@@ -624,7 +624,7 @@ bool TlsSocketHandshake(TlsSocketState* s, const TlsTransport& transport, const 
         have_p256 = crypto::P256PrivateIsValid(p256_private);
     }
     const bool ok = have_p256 && TlsSocketHandshakeWithKeysP256(s, transport, hostname, client_random, pms,
-                                                                 x25519_private, session_id, p256_private);
+                                                                x25519_private, session_id, p256_private);
     crypto::VolatileZero(x25519_private, sizeof(x25519_private));
     crypto::VolatileZero(p256_private, sizeof(p256_private));
     return ok;
