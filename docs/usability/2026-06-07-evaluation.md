@@ -51,8 +51,9 @@ extended, filed, and the verdict against peer OSes.
 - **The DuetOS core is robust.** Across ~30 exploration boots, four chaos
   vectors (gui/pe/syscall/resource) run solo + combined, SMP8 extreme load, and
   a memory-pressure sweep, the OS **never triple-faulted and never corrupted
-  state** (every session `boot-log-analyze` rc=0, 233 self-tests OK, graceful
-  OOM at 65 GiB). The single real crash (F-050) is intermittent, load-induced,
+  state** (apart from the two intermittent panics recorded as F-040 and F-050,
+  sessions ended with `boot-log-analyze` rc=0 and 233 self-tests OK; OOM at
+  65 GiB was graceful). The one root-caused crash (F-050) is intermittent, load-induced,
   and **caught by the trap-recursion guard as a controlled panic** — bounded
   blast radius, no data safety risk. It was root-caused on 2026-06-07 and fixed
   on 2026-06-08 (timer-IRQ nesting-defer in `kernel/arch/x86_64/traps.cpp`,

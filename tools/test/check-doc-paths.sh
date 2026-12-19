@@ -40,7 +40,7 @@ for doc in "$@"; do
         esac
         path="${path%%:*}"
         path="${path%/}"
-        if [ -z "$(git ls-files --cached --others --exclude-standard -- "$path")" ]; then
+        if [ -z "$(git ls-files --cached --others --exclude-standard -- "$path" 2>/dev/null)" ]; then
             echo "$doc: missing repo path: $path"
             problems=$((problems + 1))
         fi
