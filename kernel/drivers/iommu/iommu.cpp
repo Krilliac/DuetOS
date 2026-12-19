@@ -2960,6 +2960,11 @@ u16 IommuDmaAliasDomainForHostTest(u16 handle)
     return AliasDomainOf(handle);
 }
 
+bool IommuRecordLegacyIdForHostTest(u16 id)
+{
+    return RecordLegacyAlias(id);
+}
+
 #endif
 
 void IommuFaultRecord(IommuVendor vendor, u16 segment, u16 sid, u64 addr, u8 reason, bool write)

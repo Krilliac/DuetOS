@@ -660,6 +660,8 @@ u64 IommuHostBackendDestroyCountForTest();
 void IommuSetDmaAliasForHostTest(u16 bdf, u16 alias_bdf);
 /// Host test: alias domain mirrored for DMA handle `handle` (0 = none).
 u16 IommuDmaAliasDomainForHostTest(u16 handle);
+/// Host test: reserve `id` (segment 0) as the legacy-identity walk does.
+bool IommuRecordLegacyIdForHostTest(u16 id);
 void IommuAttachVtdHostBackend(const PageTableMemOps& ops, vtd_paging::VtdPagingState* state,
                                const UnityRange* extra_unity = nullptr, u32 extra_unity_count = 0u);
 void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dte_table, u32 dte_entries,
