@@ -1172,8 +1172,8 @@ struct Tls13TestServer : LoopServer
     void HandleClientHello(const u8* buf, u32 len)
     {
         ch = ParseClientHello(buf, len);
-        if (!ch.ok || (!ch.has_x25519_share &&
-                       !((o.p256_server || o.answer_p256_hrr_with_x25519) && ch.has_p256_share)))
+        if (!ch.ok ||
+            (!ch.has_x25519_share && !((o.p256_server || o.answer_p256_hrr_with_x25519) && ch.has_p256_share)))
         {
             Fail("bad ClientHello");
             return;

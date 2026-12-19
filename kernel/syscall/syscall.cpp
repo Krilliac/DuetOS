@@ -3278,7 +3278,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             }
             else
             {
-                const bool cur = (which == Opt::KeepAlive)    ? ::duetos::net::SocketGetKeepAlive(idx)
+                const bool cur = (which == Opt::KeepAlive)   ? ::duetos::net::SocketGetKeepAlive(idx)
                                  : (which == Opt::ReuseAddr) ? ::duetos::net::SocketGetReuseAddr(idx)
                                                              : ::duetos::net::SocketGetTcpNodelay(idx);
                 rv = cur ? 1 : 0;
