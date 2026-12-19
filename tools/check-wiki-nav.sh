@@ -10,6 +10,9 @@
 #   ./check-wiki-nav.sh check    # Same as above
 
 set -e
+# sort and comm must use the same collation on every host; pin the C locale
+# so the result does not depend on the build host's LANG/LC_COLLATE.
+export LC_ALL=C
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
