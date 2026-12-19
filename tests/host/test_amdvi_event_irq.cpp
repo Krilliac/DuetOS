@@ -1,0 +1,200 @@
+// Host test for drivers-misc:amdvi-event-irq.
+//
+// The AMD-Vi event-log interrupt drains the hardware event log from IRQ
+// context while the heartbeat AmdViPollEvents drains it from process
+// context. AmdViDrainEventsOnMmio reads head/tail once and writes head back
+// at the end, so two unserialised drains replay or skip records. These cases
+// pin the serialised drain:
+//   1. AmdViHandleEventIrq drains an IO_PAGE_FAULT into the fault sink and
+//      advances EventHead; the next poll finds nothing.
+//   2. An IRQ that preempts an in-progress drain (simulated from inside the
+//      sink) neither loses nor replays the record logged mid-drain.
+//   3. Non-fault events drained by the IRQ are deferred for the next poll;
+//      the public raw drain with logging off (self-test, host callers) is not.
+//   4. AmdViDisableOnMmio clears Control.EventIntEn.
+//   5. AmdViArmEventIrq arms nothing when no unit is eligible.
+//
+// Linked production kernel TU (with DUETOS_HOST_TEST=1):
+//   - kernel/drivers/iommu/amdvi.cpp
+
+#include "host_test_helper.h"
+
+#include "core/panic.h"
+#include "drivers/iommu/amdvi.h"
+#include "drivers/iommu/amdvi_regs.h"
+
+#include <array>
+#include <cstdlib>
+
+namespace duetos::core
+{
+void Panic(const char*, const char*)
+{
+    std::abort();
+}
+void PanicWithValue(const char*, const char*, u64)
+{
+    std::abort();
+}
+} // namespace duetos::core
+
+namespace
+{
+
+using namespace duetos;
+using namespace duetos::drivers::iommu;
+using namespace duetos::drivers::iommu::amdvi;
+
+alignas(16) std::array<u8, kMmioWindowBytes> g_mmio{};
+alignas(4096) std::array<u64, 512> g_ring{}; // 256 x 16-byte events
+u64 g_cw_word = 0ULL;
+
+void Wr64(u32 off, u64 v)
+{
+    *reinterpret_cast<volatile u64*>(g_mmio.data() + off) = v;
+}
+u64 Rd64(u32 off)
+{
+    return *reinterpret_cast<volatile u64*>(g_mmio.data() + off);
+}
+
+void PutEvent(u32 slot, AmdViEventCode code, u16 devid, u64 addr)
+{
+    g_ring[slot * 2u + 0u] = (static_cast<u64>(code) << kEventCodeShift) | devid;
+    g_ring[slot * 2u + 1u] = addr;
+}
+
+struct SinkRecord
+{
+    u16 devid;
+    u64 addr;
+};
+std::array<SinkRecord, 8> g_sink{};
+u32 g_sink_count = 0u;
+bool g_preempt_once = false;
+
+void Sink(u16 device_id, u16, u64 addr, u16, bool)
+{
+    if (g_sink_count < g_sink.size())
+        g_sink[g_sink_count] = SinkRecord{device_id, addr};
+    ++g_sink_count;
+    if (g_preempt_once)
+    {
+        // The device logs a second fault while the outer drain still holds
+        // the unit, and the event-log MSI fires on this CPU.
+        g_preempt_once = false;
+        PutEvent(1u, AmdViEventCode::IoPageFault, 0x0018u, 0xBEEF000ULL);
+        Wr64(kRegEventTail, 2u * kRingEntryBytes);
+        AmdViHandleEventIrq();
+    }
+}
+
+AmdViIommuInfo Setup()
+{
+    AmdViResetForHostTest();
+    AmdViEventIrqResetForHostTest();
+    g_mmio.fill(0u);
+    g_ring.fill(0ULL);
+    g_sink_count = 0u;
+    g_preempt_once = false;
+    AmdViSetFaultSink(&Sink);
+    AmdViIommuInfo info{};
+    info.register_base_phys = 0xFEB80000ULL;
+    info.register_mmio = g_mmio.data();
+    info.event_log_phys = 0x10500000ULL;
+    info.event_log_virt = g_ring.data();
+    info.completion_virt = &g_cw_word;
+    info.enabled = true;
+    return info;
+}
+
+void TestIrqDrainsFaultIntoSink()
+{
+    const AmdViIommuInfo info = Setup();
+    EXPECT_TRUE(AmdViRegisterFakeIommuForHostTest(info));
+    PutEvent(0u, AmdViEventCode::IoPageFault, 0x0010u, 0xDEAD000ULL);
+    Wr64(kRegEventHead, 0u);
+    Wr64(kRegEventTail, 1u * kRingEntryBytes);
+
+    AmdViHandleEventIrq();
+
+    EXPECT_EQ(Rd64(kRegEventHead), u64{kRingEntryBytes});
+    EXPECT_EQ(g_sink_count, 1u);
+    EXPECT_EQ(u32{g_sink[0].devid}, 0x0010u);
+    EXPECT_EQ(g_sink[0].addr, 0xDEAD000ULL);
+    EXPECT_EQ(AmdViEventIrqCount(), 1ULL);
+    // The heartbeat poll finds the log already drained.
+    EXPECT_EQ(AmdViPollEvents(), 0u);
+    EXPECT_EQ(g_sink_count, 1u);
+    // Drain telemetry still counts the IRQ-drained record.
+    EXPECT_EQ(AmdViEventStatsSnapshot().events_drained, 1ULL);
+}
+
+void TestPreemptingIrqNeitherLosesNorReplays()
+{
+    const AmdViIommuInfo info = Setup();
+    EXPECT_TRUE(AmdViRegisterFakeIommuForHostTest(info));
+    PutEvent(0u, AmdViEventCode::IoPageFault, 0x0010u, 0xDEAD000ULL);
+    Wr64(kRegEventHead, 0u);
+    Wr64(kRegEventTail, 1u * kRingEntryBytes);
+    g_preempt_once = true;
+
+    const u32 drained = AmdViPollEvents();
+
+    // Unserialised, the nested drain writes head=32 and the outer one then
+    // writes its stale head=16: the second record is replayed by the next
+    // poll and the sink sees 3 records.
+    EXPECT_EQ(drained, 2u);
+    EXPECT_EQ(Rd64(kRegEventHead), u64{2u * kRingEntryBytes});
+    EXPECT_EQ(g_sink_count, 2u);
+    EXPECT_EQ(u32{g_sink[1].devid}, 0x0018u);
+    EXPECT_EQ(AmdViPollEvents(), 0u);
+    EXPECT_EQ(g_sink_count, 2u);
+}
+
+void TestNonFaultDeferredOnlyFromIrq()
+{
+    AmdViIommuInfo info = Setup();
+    EXPECT_TRUE(AmdViRegisterFakeIommuForHostTest(info));
+    // Raw public drain with logging off (what AmdViSelfTest does on its
+    // synthetic window): nothing is deferred for a later poll to print.
+    PutEvent(0u, AmdViEventCode::IotlbInvTimeout, 0x0028u, 0xFEE00000ULL);
+    Wr64(kRegEventHead, 0u);
+    Wr64(kRegEventTail, 1u * kRingEntryBytes);
+    EXPECT_EQ(AmdViDrainEventsOnMmio(info, nullptr, nullptr, /*log_serial=*/false), 1u);
+    EXPECT_EQ(AmdViDeferredEventCountForHostTest(), 0u);
+
+    // IRQ drain: the non-fault event is kept for the next process-context
+    // poll (the IRQ path writes no serial output).
+    PutEvent(1u, AmdViEventCode::IotlbInvTimeout, 0x0028u, 0xFEE00000ULL);
+    Wr64(kRegEventTail, 2u * kRingEntryBytes);
+    AmdViHandleEventIrq();
+    EXPECT_EQ(AmdViDeferredEventCountForHostTest(), 1u);
+    EXPECT_EQ(g_sink_count, 0u);
+}
+
+void TestDisableClearsEventIntEn()
+{
+    AmdViIommuInfo info = Setup();
+    Wr64(kRegControl, kCtrlIommuEn | kCtrlEventLogEn | kCtrlEventIntEn);
+    EXPECT_TRUE(AmdViDisableOnMmio(info, /*wait_hw_ready=*/false).has_value());
+    EXPECT_EQ(Rd64(kRegControl) & kCtrlEventIntEn, 0ULL);
+}
+
+void TestArmWithNoEligibleUnitIsSilent()
+{
+    (void)Setup();
+    EXPECT_EQ(AmdViArmEventIrq(), 0u);
+}
+
+} // namespace
+
+int main()
+{
+    TestIrqDrainsFaultIntoSink();
+    TestPreemptingIrqNeitherLosesNorReplays();
+    TestNonFaultDeferredOnlyFromIrq();
+    TestDisableClearsEventIntEn();
+    TestArmWithNoEligibleUnitIsSilent();
+    return ::duetos_host_test::finish_main("amdvi_event_irq");
+}

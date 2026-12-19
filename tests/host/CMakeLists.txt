@@ -7849,3 +7849,9 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/ivrs.cpp"
 )
 target_link_libraries(test_iommu_bridge_alias PRIVATE Threads::Threads)
+# L18 (drivers-misc:amdvi-event-irq): the AMD-Vi event-log IRQ drain is
+# serialised against the heartbeat poll (no lost or replayed records), defers
+# non-fault events to process context, and disable clears EventIntEn.
+add_host_test(amdvi_event_irq)
+target_compile_definitions(test_amdvi_event_irq PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_amdvi_event_irq PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/amdvi.cpp")
