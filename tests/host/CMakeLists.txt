@@ -7683,7 +7683,12 @@ if(NOT MSVC)
     # The harness calls the DLL through raw vtable slots (as dx_demo does), which
     # -fsanitize=function rejects by design, and the PSO desc is read at a byte
     # offset (348) that is not pointer-aligned; objects live until process exit.
-    target_compile_options(test_l25_d3d12_draw PRIVATE -fno-sanitize=function,alignment)
+    # -fsanitize=function is clang-only; GCC rejects it in -fno-sanitize=.
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+        target_compile_options(test_l25_d3d12_draw PRIVATE -fno-sanitize=function,alignment)
+    else()
+        target_compile_options(test_l25_d3d12_draw PRIVATE -fno-sanitize=alignment)
+    endif()
     add_test(NAME l25_d3d12_draw COMMAND test_l25_d3d12_draw)
     set_tests_properties(l25_d3d12_draw PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
 endif()
@@ -7816,3 +7821,20 @@ target_link_libraries(test_smb2_tcp_lg PRIVATE Threads::Threads)
 add_host_test(virtio_queue_hardening)
 target_compile_definitions(test_virtio_queue_hardening PRIVATE DUETOS_HOST_TEST=1 DUETOS_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../kernel")
 host_kernel_function(virtio_queue_hardening drivers/virtio/virtio_queue.cpp "bool VirtioQueueTryPop" vqh_try_pop)
+
+# Fleet 2026-12-19 lanes: contract tests that no runner named (tool_test_wiring).
+add_test(
+    NAME test_aarch64_boot_memmap_contract
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-aarch64-boot-memmap-contract.py"
+)
+add_test(
+    NAME test_duet_term_live_smoke_contract
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-duet-term-live-smoke-contract.py"
+)
+add_test(
+    NAME test_netfs_mount_wiring_contract
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-netfs-mount-wiring-contract.py"
+)
