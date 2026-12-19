@@ -31,10 +31,8 @@ const MacAddress kHostMac{{0x02, 0x00, 0x00, 0x00, 0x00, 0x05}};
 const Ipv4Address kHostIp{{10, 0, 0, 5}};
 const MacAddress kPeerMac{{0x52, 0x54, 0x00, 0x12, 0x34, 0x20}};
 const Ipv4Address kPeerIp{{10, 0, 0, 20}};
-const Ipv4Address kLoopIp{{127, 0, 0, 1}};
 const Ipv4Address kAnyIp{{0, 0, 0, 0}};
 
-constexpr u8 kFin = 0x01;
 constexpr u8 kSyn = 0x02;
 constexpr u8 kRst = 0x04;
 constexpr u8 kAck = 0x10;
@@ -187,15 +185,6 @@ struct Peer
         InjectTcp(ip, port, local_port, seq, ack, flags, window, ts ? opts : nullptr, ts ? 12u : 0u, payload, len);
     }
 };
-
-u32 TcbsInUse()
-{
-    u32 n = 0;
-    for (u32 i = 0; i < tcp::kTcbCap; ++i)
-        if (ti::g_tcbs[i].in_use)
-            ++n;
-    return n;
-}
 
 // Find the SYN|ACK the host sent to `p` among the frames captured from index
 // `from`. Returns false if none was sent.
