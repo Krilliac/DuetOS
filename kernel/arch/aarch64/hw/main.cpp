@@ -133,7 +133,7 @@ void ReportPlatform(const PlatformInfo& info)
     ConsoleWriteDec(info.mem_count);
     ConsoleWrite(" range(s); reserved ranges: ");
     ConsoleWriteDec(info.reserved_count);
-    ConsoleWrite(info.reserved_overflow ? " (TABLE FULL, some dropped)\n" : "\n");
+    ConsoleWrite(info.reserved_overflow ? " (TABLE FULL, some dropped; boot will stop in PmmInit)\n" : "\n");
     ConsoleWrite("[dtb] gic: ");
     ConsoleWrite(info.gic_version == GicVersion::kV3 ? "v3" : (info.gic_version == GicVersion::kV2 ? "v2" : "none"));
     ConsoleWrite(" dist=");

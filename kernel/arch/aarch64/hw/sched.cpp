@@ -3,6 +3,7 @@
 #include "arch/aarch64/hw/console.h"
 #include "arch/aarch64/hw/fpsimd.h"
 #include "arch/aarch64/hw/hw.h"
+#include "arch/aarch64/hw/hw_pure.h"
 #include "arch/aarch64/hw/kheap.h"
 #include "arch/aarch64/hw/kstack.h"
 #include "arch/aarch64/hw/timer.h"
@@ -321,6 +322,7 @@ struct TestShared
     Thread* pong;
     u32 token; // 1: pong's turn, 0: ping's turn
     u32 round_trips;
+    u32 longsleep_done; // LongSleeperMain returned from SleepTicks
 };
 
 TestShared g_t{};
@@ -362,6 +364,13 @@ void SleeperMain(void* /*arg*/)
     {
     }
     __atomic_fetch_add(&g_t.sleepers_done, 1u, __ATOMIC_RELAXED);
+}
+
+// Sleeps ~10 s; the self-test must cut that short with Wake() (B11).
+void LongSleeperMain(void* /*arg*/)
+{
+    SleepTicks(1000);
+    __atomic_fetch_add(&g_t.longsleep_done, 1u, __ATOMIC_RELAXED);
 }
 
 void YielderMain(void* /*arg*/)
@@ -564,6 +573,16 @@ void SleepTicks(u64 ticks)
     CpuLocal* c = ThisCpu();
     c->rq_lock.LockNoIrq();
     Thread* me = c->current;
+    if (me->wake_pending)
+    {
+        // A Wake() (e.g. BeginGroupExit) landed while we were still kRunning
+        // on the way here: consume it and return early instead of sleeping
+        // to the full deadline, exactly as Block()/BlockTimeout() do.
+        me->wake_pending = false;
+        c->rq_lock.UnlockNoIrq();
+        IrqRestore(daif);
+        return;
+    }
     me->wake_tick = TimerTicks() + ticks;
     me->state = ThreadState::kSleeping;
     Thread** link = &c->sleepers;
@@ -635,20 +654,16 @@ void Wake(Thread* t)
     u64 daif = 0;
     CpuLocal* tc = LockHome(t, &daif);
     bool kick = false;
-    if (t->state == ThreadState::kBlocked)
+    if (t->state == ThreadState::kBlocked || t->state == ThreadState::kSleeping)
     {
-        if (t->timed_block)
+        // A blocked-with-timeout or sleeping thread is also on the home CPU's
+        // sleepers list: unlink it there. (A kSleeping thread used to fall
+        // into the wake_pending branch: the wake was deferred to the sleep
+        // deadline and left a stale pending flag that made the next Block()
+        // return without blocking.)
+        if (t->state == ThreadState::kSleeping || t->timed_block)
         {
-            // Also on the home CPU's sleepers list: unlink it there.
-            Thread** link = &tc->sleepers;
-            while (*link != nullptr && *link != t)
-            {
-                link = &(*link)->next;
-            }
-            if (*link == t)
-            {
-                *link = t->next;
-            }
+            (void)SleeperUnlink(&tc->sleepers, t);
             t->timed_block = false;
             t->timed_out = false;
         }
@@ -982,6 +997,71 @@ bool SchedSelfTest()
         ConsoleWrite("[sched] selftest FAIL: thread creation\n");
         return false;
     }
+    // Wake() on a kSleeping thread must end the sleep now (not at its
+    // ~1000-tick deadline) and must not leave a stale wake_pending behind.
+    bool early_wake_ok = false;
+    bool early_wake_reached_sleep = false;
+    u64 early_wake_ticks = 0;
+    {
+        Thread* ls = ThreadCreate("longsleep", &LongSleeperMain, nullptr, 0);
+        if (ls != nullptr)
+        {
+            ThreadStart(ls);
+            const u64 give_up = TimerTicks() + 200;
+            while (__atomic_load_n(reinterpret_cast<volatile u8*>(&ls->state), __ATOMIC_ACQUIRE) !=
+                       static_cast<u8>(ThreadState::kSleeping) &&
+                   TimerTicks() < give_up)
+            {
+                Yield();
+            }
+            // Give-up hit: Wake() would land on a kReady/kRunning thread and
+            // this block would not exercise the kSleeping branch at all.
+            early_wake_reached_sleep = __atomic_load_n(reinterpret_cast<volatile u8*>(&ls->state), __ATOMIC_ACQUIRE) ==
+                                       static_cast<u8>(ThreadState::kSleeping);
+            const u64 w0 = TimerTicks();
+            Wake(ls);
+            // Read wake_pending once the thread is dead but before Join frees it.
+            (void)ThreadWaitDead(ls);
+            const bool stale_wake = ls->wake_pending;
+            const bool joined_ls = Join(ls);
+            early_wake_ticks = TimerTicks() - w0;
+            early_wake_ok = early_wake_reached_sleep && joined_ls && g_t.longsleep_done == 1 &&
+                            early_wake_ticks < 100 && !stale_wake;
+        }
+    }
+    // A Wake() that lands while the thread is still kRunning (the window
+    // before SleepTicks takes rq_lock, e.g. BeginGroupExit) sets wake_pending;
+    // SleepTicks must consume it and return at once, not sleep to the deadline.
+    u64 pending_wake_ticks = 0;
+    bool pending_wake_ok = false;
+    {
+        Thread* self = CurrentThread();
+        Wake(self); // running: only sets wake_pending
+        const u64 p0 = TimerTicks();
+        SleepTicks(1000);
+        pending_wake_ticks = TimerTicks() - p0;
+        pending_wake_ok = pending_wake_ticks < 100 && !self->wake_pending;
+    }
+    // nanosleep's deadline loop (SysNanosleep uses SleepUntilDeadline): a
+    // stale wake_pending must not end the sleep early; only stop() may.
+    u64 deadline_sleep_ticks = 0;
+    bool deadline_sleep_ok = false;
+    {
+        constexpr u64 kDeadlineTicks = 20;
+        Thread* self = CurrentThread();
+        Wake(self); // stale pending wake, as a second child exit leaves on a wait4 waiter
+        const u64 d0 = TimerTicks();
+        const bool reached = SleepUntilDeadline(
+            d0 + kDeadlineTicks, [] { return TimerTicks(); }, [](u64 n) { SleepTicks(n); }, [] { return false; });
+        deadline_sleep_ticks = TimerTicks() - d0;
+        // stop() already true: no sleep at all.
+        const u64 st0 = TimerTicks();
+        const bool stopped = !SleepUntilDeadline(
+            st0 + 1000, [] { return TimerTicks(); }, [](u64 n) { SleepTicks(n); }, [] { return true; });
+        const u64 stop_ticks = TimerTicks() - st0;
+        deadline_sleep_ok =
+            reached && deadline_sleep_ticks >= kDeadlineTicks && stopped && stop_ticks < 100 && !self->wake_pending;
+    }
     const u64 t0 = TimerTicks();
     for (u32 i = 0; i < n; ++i)
     {
@@ -1002,7 +1082,7 @@ bool SchedSelfTest()
     }
     ok = joined == n && g_t.spinners_done == 2 * ncpu && g_t.sleepers_done == ncpu && g_t.yielders_done == ncpu &&
          g_t.round_trips == kPingPongRounds && g_t.pinned_violations == 0 && preempt > 0 && g_t.sleep_min_ticks >= 15 &&
-         cpus_used == ncpu && mm::FreeFramesCount() == frames0;
+         cpus_used == ncpu && early_wake_ok && pending_wake_ok && deadline_sleep_ok && mm::FreeFramesCount() == frames0;
     ConsoleWrite(ok ? "[sched] " : "[sched] FAIL: ");
     ConsoleWriteDec(joined);
     ConsoleWrite(" threads ran, ");
@@ -1021,7 +1101,13 @@ bool SchedSelfTest()
     ConsoleWriteDec(g_t.round_trips);
     ConsoleWrite(" round trips, ");
     ConsoleWriteDec(s1.wakeups - s0.wakeups);
-    ConsoleWrite(" wakeups; stacks freed\n");
+    ConsoleWrite(" wakeups; Wake() ended a 1000-tick sleep in ");
+    ConsoleWriteDec(early_wake_ticks);
+    ConsoleWrite(" ticks, a pending wake cut a 1000-tick sleep to ");
+    ConsoleWriteDec(pending_wake_ticks);
+    ConsoleWrite(" ticks, a stale wake left a 20-tick deadline sleep at ");
+    ConsoleWriteDec(deadline_sleep_ticks);
+    ConsoleWrite(" ticks; stacks freed\n");
     return ok;
 }
 

@@ -4,6 +4,7 @@
 #include "arch/aarch64/hw/console.h"
 #include "arch/aarch64/hw/fpsimd.h"
 #include "arch/aarch64/hw/hw.h"
+#include "arch/aarch64/hw/hw_pure.h"
 #include "arch/aarch64/hw/kheap.h"
 #include "arch/aarch64/hw/percpu.h"
 #include "arch/aarch64/hw/sched.h"
@@ -1353,10 +1354,14 @@ u64 SysMmap(Process* p, u64 /*hint*/, u64 len, u64 prot, u64 flags)
     {
         return kErrInval; // anonymous RW / R only; no executable anonymous memory (W^X)
     }
-    const u64 pages = PageUp(len) / kPageSize;
+    const u64 pages = MmapPageCount(len, kMaxMmapPages);
+    if (pages == 0)
+    {
+        return kErrNomem; // longer than the per-call cap (PageUp(len) must never wrap to 0)
+    }
     const PageAttrs attrs = (prot & kProtWrite) != 0 ? UserData() : UserRo();
     IrqSpinGuard guard(p->mm_lock);
-    if (pages > kMaxMmapPages || p->mmap_next + pages * kPageSize > kUserMmapLimit)
+    if (p->mmap_next + pages * kPageSize > kUserMmapLimit)
     {
         return kErrNomem;
     }
@@ -1366,7 +1371,13 @@ u64 SysMmap(Process* p, u64 /*hint*/, u64 len, u64 prot, u64 flags)
     {
         if (AsMapNewPage(&p->as, va + i * kPageSize, attrs) == 0)
         {
-            return kErrNomem; // pages mapped so far stay owned by the address space
+            // Pages mapped so far stay owned by the address space (no unmap
+            // primitive): step the cursor past them so the next mmap does not
+            // collide with them and fail forever.
+            // GAP: no AArch64 unmap primitive, so partially mapped pages stay mapped and charged until
+            // exit - revisit when AsUnmap lands
+            p->mmap_next = MmapCursorAfterFailure(va, i);
+            return kErrNomem;
         }
     }
     p->mmap_next = va + pages * kPageSize;
@@ -1418,11 +1429,19 @@ u64 SysNanosleep(Process* p, u64 ureq)
     {
         return kErrInval;
     }
-    const u64 ns = static_cast<u64>(req.sec) * 1000000000ULL + static_cast<u64>(req.nsec);
-    const u64 tick_ns = 1000000000ULL / time::kTickHz;
-    const u64 ticks = (ns + tick_ns - 1) / tick_ns;
-    // +1: the current tick is already partly over.
-    SleepTicks(ticks == 0 ? 0 : ticks + 1);
+    const u64 ticks = NanosleepTicks(static_cast<u64>(req.sec), static_cast<u64>(req.nsec), time::kTickHz);
+    if (ticks == 0)
+    {
+        SleepTicks(0); // a zero-length sleep is a yield
+        return 0;
+    }
+    // +1: the current tick is already partly over. Loop to the deadline: a
+    // stale wake_pending makes one SleepTicks return at once. Only a group
+    // exit ends the sleep early (the thread then leaves at its syscall exit).
+    const u64 deadline = TimerTicks() + ticks + 1;
+    (void)SleepUntilDeadline(
+        deadline, [] { return TimerTicks(); }, [](u64 n) { SleepTicks(n); },
+        [p] { return __atomic_load_n(&p->group_exit, __ATOMIC_ACQUIRE); });
     return 0;
 }
 

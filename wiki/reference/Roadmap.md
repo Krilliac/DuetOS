@@ -1276,3 +1276,7 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
   (full-handoff smoke) and ship it.
 - **Owner:** `kernel/security/kaslr.cpp`, `kernel/core/boot_bringup.cpp`,
   `boot/uefi/`.
+### AArch64 early-memory follow-ups
+
+- AArch64 unmap primitive (`AsUnmap`): a failed `SysMmap` leaves its partially mapped pages mapped and charged until exit (`// GAP:` in `kernel/arch/aarch64/hw/user.cpp`).
+- `kBootInfoFlag` truncation bit: the UEFI loader cannot tell the kernel its memory map was cut (`// GAP:` in `boot/uefi/main.cpp`).

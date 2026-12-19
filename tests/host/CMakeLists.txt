@@ -7761,3 +7761,6 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
 )
 target_link_libraries(test_fat32_write_at_slot PRIVATE Threads::Threads)
+# LG-boot-memmap-aarch64: UEFI mmap synthesis accounting + aarch64 mmap/nanosleep/sleeper/FDT-overflow helpers.
+add_host_test(boot_memmap_aarch64_lg)
+target_compile_definitions(test_boot_memmap_aarch64_lg PRIVATE DUETOS_HOST_TEST=1)

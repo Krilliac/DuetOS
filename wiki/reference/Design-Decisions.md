@@ -17263,3 +17263,15 @@ The hosted unit tests are the standalone `tests/host` project; a preset tree (`b
 Rejected:
 - `build/host` as the canonical name. CI, the CMake header and four skills already used `build/host-tests`; renaming those would churn more text and the CI job.
 - Keeping `--ctest` as `ctest` in the preset tree. That duplicates `--smoke` (it boots the kernel), needs a kernel build, and never ran the hosted tests its help text promised.
+### Early memory-map fidelity: fail closed, truncate and count, leak on OOM (2026-12-19, LG-boot-memmap-aarch64)
+- U5 (AArch64): `PmmInit` panics when the FDT parser dropped a reservation (`reserved_overflow`); the dropped range could be firmware or kernel RAM, and the survivors are not the full list. The table was also raised from 16 to 64 entries (`PlatformInfo::kMaxReserved`; the PMM table follows it) so a normal board does not hit the panic.
+- U21 (UEFI loader): when the Multiboot mmap buffer fills, synthesis stops, logs a COM1 WARN and `mmap_total_bytes` counts only the entries that were emitted. Memory past the cut is not offered to the kernel (unlisted memory is unusable, which is safe).
+- B12 (AArch64 `SysMmap`): on an out-of-memory failure part-way, pages already mapped stay mapped and the cursor steps past them; the next mmap then does not collide with them.
+- B11 (AArch64): `Wake` handles a `kSleeping` thread (unlink and make ready), and `SleepTicks` consumes a `wake_pending` set while the thread was still running, as `Block` does, so a group exit cannot be slept through. Because that flag can be stale (a second child exit wakes a `wait4` waiter that is already ready), one `SleepTicks` can return before its time; `SysNanosleep` therefore loops to its deadline (`SleepUntilDeadline` in `hw_pure.h`) and re-checks `group_exit` before each sleep.
+
+Rejected:
+- Leaving `SysNanosleep` as one `SleepTicks` call: a stale pending wake would return 0 before the requested time.
+- Continuing boot after a reservation overflow, or only logging it. A reservation lost to the table limit can hand firmware-reserved RAM to the allocator.
+- Failing the UEFI synthesis, or sizing the buffer from the descriptor count, on a full buffer. Either stops a boot that would work with a shorter map; the buffer is sized for real firmware maps, so truncation is a warning.
+- Unmapping the pages of a failed mmap. There is no unmap primitive in the AArch64 address-space layer yet; the pages stay charged until the process exits (a later slice should add one).
+- Treating the truncation as invisible to the kernel forever: `DuetosBootInfo` has no flag for it, so the kernel cannot yet tell it runs on a truncated map (a later slice should add one).
