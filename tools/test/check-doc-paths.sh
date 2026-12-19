@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# check-doc-paths.sh — lint the paths named in Markdown docs.
+# check-doc-paths.sh - lint the paths named in Markdown docs.
 #
 # What: for every given Markdown file (default: docs/usability/*.md)
 #   1. every backticked repo-relative path (docs/ tools/ kernel/ wiki/
-#      userland/ tests/ boot/) must exist in the tree — tracked, or new and
+#      userland/ tests/ boot/) must exist in the tree - tracked, or new and
 #      not ignored (so a doc may cite a file added in the same slice);
 #   2. no host-specific checkout path may appear (a developer's home checkout,
-#      a WSL drive mount, wsl.exe invocations) — docs describe the repo-root
+#      a WSL drive mount, wsl.exe invocations) - docs describe the repo-root
 #      Linux route from wiki/tooling/Dev-Host-Setup.md.
 # Why: the 2026-06 usability campaign docs cited spec/plan files that no
 #   longer exist on main and one developer's WSL checkout, and nothing caught
