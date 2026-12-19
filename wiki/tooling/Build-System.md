@@ -338,7 +338,8 @@ CI is wired in `.github/workflows/`:
   qualifying push to `main`** (documentation-only pushes are path-ignored).
   Publication waits for format, Rust, debug, release, aarch64, the build-flavor
   matrix, fuzz, QEMU smoke, hosted tests,
-  the CI guard jobs (`ci-guards`, `rust-host-tests`, `pkg-host-tests`),
+  the CI guard jobs (`ci-guards`, `rust-host-tests`, `msvc-configure`,
+  `pkg-host-tests`),
   and the pre-publish lifetime-download snapshot before replacing
   `latest-debug` and `latest-release`.
 - `docs.yml` runs on every push and pull request with no path filter:
@@ -396,6 +397,12 @@ CI is wired in `.github/workflows/`:
   `rust-toolchain.toml`. The script fails closed: a stale list entry or zero
   crates run is an error, and `--check-list` fails when a kernel crate with
   `#[test]`s is missing from the list.
+- `build.yml`'s `msvc-configure` job (windows-2022) runs
+  `tools/build/ci-msvc-configure.ps1`, which configures `tests/host` with cl +
+  Ninja (configure only, no build). It fails on a cmake error, any CMake
+  warning, a non-cl compiler, or fewer than 400 registered tests (621 today),
+  so an unguarded reference to a Rust-parser or GNU-asm target under MSVC
+  (CMP0046) can no longer break the MSVC configure unnoticed.
 - `build.yml`'s `pkg-host-tests` job builds `tools/pkg` (duet-pkg) standalone
   with g++ and runs its ctest suite (at least 9 tests registered). The job
   fails on any skipped test not named in `ALLOWED_SKIPS` (empty), on any ctest

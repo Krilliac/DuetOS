@@ -1543,6 +1543,22 @@ jobs:
       - name: Hosted Rust unit tests
         run: tools/dev/cargo-host-test.sh
 
+  msvc-configure:
+    # Configure-only check that tests/host still generates under MSVC (cl,
+    # /W4 /WX). The Linux host-tests jobs use clang-18, so an unguarded
+    # reference to a GNU-only or Rust-parser target (CMP0046 generate error
+    # under MSVC) went unnoticed (fu-cmake-msvc). The script fails on any
+    # configure error, any CMake warning, a non-cl compiler, or fewer than
+    # the floor of registered tests.
+    name: msvc configure (tests/host)
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure tests/host with MSVC
+        shell: pwsh
+        run: tools/build/ci-msvc-configure.ps1
+
   pkg-host-tests:
     # duet-pkg (tools/pkg) built standalone with the runner's g++ (the same
     # compiler the root ExternalProject uses) and its ctest suite. The trust
@@ -1615,7 +1631,7 @@ jobs:
     # would be silently lost when the asset object is replaced.
     name: snapshot lifetime downloads
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [check-format, check-rust, build-debug, build-release, build-aarch64, build-flavor-matrix, fuzz, qemu-smoke, host-tests, ci-guards, rust-host-tests, pkg-host-tests]
+    needs: [check-format, check-rust, build-debug, build-release, build-aarch64, build-flavor-matrix, fuzz, qemu-smoke, host-tests, ci-guards, rust-host-tests, msvc-configure, pkg-host-tests]
     uses: ./.github/workflows/lifetime-downloads.yml
     permissions:
       contents: write
@@ -1629,7 +1645,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [check-format, check-rust, build-debug, build-release, build-aarch64, build-flavor-matrix, fuzz, qemu-smoke, host-tests, ci-guards, rust-host-tests, pkg-host-tests, pre-publish-lifetime-snapshot]
+    needs: [check-format, check-rust, build-debug, build-release, build-aarch64, build-flavor-matrix, fuzz, qemu-smoke, host-tests, ci-guards, rust-host-tests, msvc-configure, pkg-host-tests, pre-publish-lifetime-snapshot]
     permissions:
       contents: write
     steps:

@@ -78,6 +78,7 @@ class ReleasePublisherSingletonContract(unittest.TestCase):
                 "host-tests",
                 "ci-guards",
                 "rust-host-tests",
+                "msvc-configure",
                 "pkg-host-tests",
                 "pre-publish-lifetime-snapshot",
             },

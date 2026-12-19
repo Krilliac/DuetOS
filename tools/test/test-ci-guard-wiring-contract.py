@@ -63,6 +63,7 @@ REQUIRED_RUNS: dict[str, tuple[str, ...]] = {
         "has the DISABLED property",
         "python3 tar",
     ),
+    "msvc-configure": ("tools/build/ci-msvc-configure.ps1",),
     "fuzz": (
         "cargo install cargo-fuzz",
         "tools/test/fuzz-rust-wifi80211.sh",
@@ -105,7 +106,7 @@ MANUAL: dict[str, str] = {
 }
 
 # Jobs that must gate both rolling publication jobs.
-PUBLISH_GATES: tuple[str, ...] = ("ci-guards", "rust-host-tests", "pkg-host-tests")
+PUBLISH_GATES: tuple[str, ...] = ("ci-guards", "rust-host-tests", "msvc-configure", "pkg-host-tests")
 
 
 def job_run_text(job: dict) -> str:
