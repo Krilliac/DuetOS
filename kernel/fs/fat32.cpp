@@ -1413,6 +1413,50 @@ void Fat32ScopeUnlockVolume(u32 slot)
 
 } // namespace internal
 
+namespace
+{
+
+// Teardown body shared by the by-handle and by-slot forget entry points.
+// Caller holds Fat32MountGuard and has checked that slot `i` is used.
+void ForgetUsedSlotLocked(u32 i)
+{
+    // Clear in place without shifting higher slots down: shifting
+    // would invalidate active mount-table indices AND could slide a
+    // foreign read-only volume from slot >= 1 down into slot 0.
+    //
+    // Unpublish the slot first so new Fat32Volume(i) lookups immediately
+    // return nullptr, then acquire slot i's per-volume lock
+    // (`kLockClassFat32Mount -> kLockClassFat32`) to drain any in-flight
+    // Fat32VolumeGuard holder before invalidating caches and zeroing
+    // g_volumes[i].
+    //
+    // Reap before invalidating: freeing unreferenced orphan chains
+    // (Fat32SlotGenerationReset with unmount) reads and writes FAT
+    // entries through the FAT cache, so invalidating first would let
+    // the reap refill the cache for a slot about to be zeroed and
+    // reused by the next mount.
+    AtomicStoreRelease(&g_volume_used[i], false);
+    {
+        VolumeSlotGuard slot_guard(i);
+        Fat32SlotGenerationReset(&g_volumes[i], /*unmount=*/true);
+        Fat32InvalidateFatCache(&g_volumes[i]);
+        Fat32InvalidatePathCache(&g_volumes[i]);
+        g_volume_locks[i].alloc_rover = 2;
+        VZero(&g_volumes[i], sizeof(g_volumes[i]));
+        RecomputeVolumeHighWater();
+    }
+    // A forgotten claimant may resolve an ambiguity on the next run; a
+    // forgotten selected volume revokes the selection there.
+    NoteRegistryChangedForSelection();
+    bool any_left = false;
+    for (u32 j = 0; j < kMaxVolumes && !any_left; ++j)
+        any_left = AtomicLoadRelaxed(&g_volume_used[j]);
+    if (!any_left)
+        AtomicStoreRelease(&g_selection_verdict, internal::kFat32NoSelectionVerdict); // registry empty
+}
+
+} // namespace
+
 bool Fat32ForgetVolume(u32 block_handle)
 {
     Fat32MountGuard guard;
@@ -1420,42 +1464,23 @@ bool Fat32ForgetVolume(u32 block_handle)
     {
         if (!AtomicLoadRelaxed(&g_volume_used[i]) || g_volumes[i].block_handle != block_handle)
             continue;
-        // Clear in place without shifting higher slots down: shifting
-        // would invalidate active mount-table indices AND could slide a
-        // foreign read-only volume from slot >= 1 down into slot 0.
-        //
-        // Unpublish the slot first so new Fat32Volume(i) lookups immediately
-        // return nullptr, then acquire slot i's per-volume lock
-        // (`kLockClassFat32Mount -> kLockClassFat32`) to drain any in-flight
-        // Fat32VolumeGuard holder before invalidating caches and zeroing
-        // g_volumes[i].
-        //
-        // Reap before invalidating: freeing unreferenced orphan chains
-        // (Fat32SlotGenerationReset with unmount) reads and writes FAT
-        // entries through the FAT cache, so invalidating first would let
-        // the reap refill the cache for a slot about to be zeroed and
-        // reused by the next mount.
-        AtomicStoreRelease(&g_volume_used[i], false);
-        {
-            VolumeSlotGuard slot_guard(i);
-            Fat32SlotGenerationReset(&g_volumes[i], /*unmount=*/true);
-            Fat32InvalidateFatCache(&g_volumes[i]);
-            Fat32InvalidatePathCache(&g_volumes[i]);
-            g_volume_locks[i].alloc_rover = 2;
-            VZero(&g_volumes[i], sizeof(g_volumes[i]));
-            RecomputeVolumeHighWater();
-        }
-        // A forgotten claimant may resolve an ambiguity on the next run; a
-        // forgotten selected volume revokes the selection there.
-        NoteRegistryChangedForSelection();
-        bool any_left = false;
-        for (u32 j = 0; j < kMaxVolumes && !any_left; ++j)
-            any_left = AtomicLoadRelaxed(&g_volume_used[j]);
-        if (!any_left)
-            AtomicStoreRelease(&g_selection_verdict, internal::kFat32NoSelectionVerdict); // registry empty
+        ForgetUsedSlotLocked(i);
         return true;
     }
     return false;
+}
+
+bool Fat32ForgetVolumeAt(u32 index)
+{
+    // Foreign mounts are read-only and never in slot 0: refuse anything else
+    // so a stale or wrong index can never retract the RW system volume.
+    if (index == 0 || index >= kMaxVolumes)
+        return false;
+    Fat32MountGuard guard;
+    if (!AtomicLoadRelaxed(&g_volume_used[index]) || !g_volumes[index].read_only)
+        return false;
+    ForgetUsedSlotLocked(index);
+    return true;
 }
 
 ::duetos::core::Result<void> Fat32Shutdown()

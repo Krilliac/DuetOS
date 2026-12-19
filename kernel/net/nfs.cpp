@@ -52,6 +52,29 @@ NfsMountInfo g_nfs_mounts[kNfsMaxMounts] = {};
 u32 g_nfs_mount_count = 0u;
 u32 g_nfs_mount_gen_seq = 1u;
 
+// Generation-tagged mount handles (same layout as the SMB2 registry): the low
+// kNfsHandleSlotBits bits hold slot + 1 (so a handle is never
+// kNfsInvalidHandle), the rest a per-slot generation bumped on every register.
+// A handle kept past NfsUnregisterMount (an open fd's VfsNode) then never
+// reaches a later mount that reuses the slot. g_nfs_mount_handles[i] is the
+// slot's live handle (0 = free); it is written only under g_nfs_mount_lock.
+constexpr u32 kNfsHandleSlotBits = 3u;
+static_assert(kNfsMaxMounts < (1u << kNfsHandleSlotBits), "slot + 1 must fit the handle's slot bits");
+u32 g_nfs_mount_handles[kNfsMaxMounts] = {};
+u32 g_nfs_mount_slot_gens[kNfsMaxMounts] = {};
+
+/// Slot index named by `handle`'s slot bits (no liveness check).
+inline bool NfsHandleSlot(u32 handle, u32* idx)
+{
+    const u32 slot = handle & ((1u << kNfsHandleSlotBits) - 1u);
+    if (slot == 0u || slot > kNfsMaxMounts)
+    {
+        return false;
+    }
+    *idx = slot - 1u;
+    return true;
+}
+
 // Static loopback server for NfsSelfTest (never placed on stack).
 NfsLoopbackServer g_nfs_selftest_srv = {};
 
@@ -715,11 +738,11 @@ class MountSnapshotGuard
 
     bool Acquire(u32 handle, bool require_writable = false)
     {
-        if (handle == kNfsInvalidHandle || handle > kNfsMaxMounts)
+        u32 idx = 0u;
+        if (!NfsHandleSlot(handle, &idx))
         {
             return false;
         }
-        const u32 idx = handle - 1u;
         // Wait for any in-flight operation on this slot. The slot lock is a
         // sleeping lock taken before (never under) g_nfs_mount_lock.
         duetos::net::NetfsSleepLockAcquire(g_nfs_mount_io_locks[idx]);
@@ -727,8 +750,9 @@ class MountSnapshotGuard
             NfsLockGuard guard(g_nfs_mount_lock);
             // Unmounted (or unmounted while we waited), read-only for a
             // mutation, or marked busy by a reset path: fail, do not wait.
-            const bool usable = g_nfs_mounts[idx].in_use && !g_nfs_mount_busy[idx] &&
-                                !(require_writable && g_nfs_mounts[idx].read_only);
+            // A stale handle (an earlier generation of this slot) is unusable.
+            const bool usable = g_nfs_mounts[idx].in_use && g_nfs_mount_handles[idx] == handle &&
+                                !g_nfs_mount_busy[idx] && !(require_writable && g_nfs_mounts[idx].read_only);
             if (usable)
             {
                 g_nfs_mount_busy[idx] = true;
@@ -3668,7 +3692,9 @@ u32 NfsRegisterMount(const char* name, const char* mount_point, const char* serv
             CopyStrCapped(g_nfs_mounts[i].export_path, sizeof(g_nfs_mounts[i].export_path), export_path);
             g_nfs_mounts[i].client = client;
             ++g_nfs_mount_count;
-            return i + 1u;
+            const u32 handle = (++g_nfs_mount_slot_gens[i] << kNfsHandleSlotBits) | (i + 1u);
+            g_nfs_mount_handles[i] = handle;
+            return handle;
         }
     }
     return kNfsInvalidHandle;
@@ -3676,17 +3702,19 @@ u32 NfsRegisterMount(const char* name, const char* mount_point, const char* serv
 
 bool NfsUnregisterMount(u32 handle)
 {
-    if (handle == kNfsInvalidHandle || handle > kNfsMaxMounts)
+    u32 idx = 0u;
+    if (!NfsHandleSlot(handle, &idx))
     {
         return false;
     }
     NfsLockGuard guard(g_nfs_mount_lock);
-    const u32 idx = handle - 1u;
-    if (!g_nfs_mounts[idx].in_use || g_nfs_mount_busy[idx])
+    // A stale handle (an earlier generation of this slot) unregisters nothing.
+    if (!g_nfs_mounts[idx].in_use || g_nfs_mount_handles[idx] != handle || g_nfs_mount_busy[idx])
     {
         return false;
     }
     g_nfs_mounts[idx] = NfsMountInfo{};
+    g_nfs_mount_handles[idx] = 0u;
     if (g_nfs_mount_count > 0u)
     {
         --g_nfs_mount_count;
@@ -3696,24 +3724,34 @@ bool NfsUnregisterMount(u32 handle)
 
 const NfsMountInfo* NfsGetMount(u32 handle)
 {
-    if (handle == kNfsInvalidHandle || handle > kNfsMaxMounts)
+    u32 idx = 0u;
+    if (!NfsHandleSlot(handle, &idx))
     {
         return nullptr;
     }
     NfsLockGuard guard(g_nfs_mount_lock);
-    const u32 idx = handle - 1u;
-    return g_nfs_mounts[idx].in_use ? &g_nfs_mounts[idx] : nullptr;
+    return (g_nfs_mounts[idx].in_use && g_nfs_mount_handles[idx] == handle) ? &g_nfs_mounts[idx] : nullptr;
 }
 
 NfsMountInfo* NfsGetMountMut(u32 handle)
 {
-    if (handle == kNfsInvalidHandle || handle > kNfsMaxMounts)
+    u32 idx = 0u;
+    if (!NfsHandleSlot(handle, &idx))
     {
         return nullptr;
     }
     NfsLockGuard guard(g_nfs_mount_lock);
-    const u32 idx = handle - 1u;
-    return g_nfs_mounts[idx].in_use ? &g_nfs_mounts[idx] : nullptr;
+    return (g_nfs_mounts[idx].in_use && g_nfs_mount_handles[idx] == handle) ? &g_nfs_mounts[idx] : nullptr;
+}
+
+u32 NfsMountHandleAt(u32 slot)
+{
+    if (slot >= kNfsMaxMounts)
+    {
+        return kNfsInvalidHandle;
+    }
+    NfsLockGuard guard(g_nfs_mount_lock);
+    return g_nfs_mounts[slot].in_use ? g_nfs_mount_handles[slot] : kNfsInvalidHandle;
 }
 
 u32 NfsMountCount()
@@ -3728,6 +3766,7 @@ void NfsResetMounts()
     for (u32 i = 0u; i < kNfsMaxMounts; ++i)
     {
         g_nfs_mounts[i] = NfsMountInfo{};
+        g_nfs_mount_handles[i] = 0u;
         g_nfs_mount_busy[i] = false;
     }
     g_nfs_fallback_io_busy = false;

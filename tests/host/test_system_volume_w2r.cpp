@@ -528,6 +528,37 @@ void TestRecordsButNoMatch()
     EXPECT_TRUE(ReadRecordBytes(v0).empty()); // no migration onto another volume
 }
 
+// A foreign read-only mount of the block handle that also backs the RW system
+// volume (slot 0) is torn down by slot, never by handle: the by-handle forget
+// scans from slot 0 and would retract the system volume instead.
+void TestForeignForgetLeavesSystemSlot()
+{
+    Reset();
+    Format(0);
+    u32 i0 = 99u;
+    EXPECT_TRUE(Fat32Probe(0u, &i0));
+    EXPECT_EQ(i0, 0u);
+    u32 k = 99u;
+    EXPECT_TRUE(Fat32MountForeignReadOnly(0u, &k));
+    EXPECT_TRUE(k >= 1u);
+    const Volume* sys = Fat32Volume(0u);
+    EXPECT_TRUE(sys != nullptr && !sys->read_only);
+    EXPECT_TRUE(Fat32Volume(k) != nullptr && Fat32Volume(k)->read_only);
+
+    // The At-variant refuses slot 0 (RW), a free slot and an out-of-range index.
+    EXPECT_FALSE(Fat32ForgetVolumeAt(0u));
+    EXPECT_FALSE(Fat32ForgetVolumeAt(k + 1u));
+    EXPECT_FALSE(Fat32ForgetVolumeAt(1000u));
+    EXPECT_TRUE(Fat32Volume(0u) == sys);
+
+    EXPECT_TRUE(Fat32ForgetVolumeAt(k));
+    EXPECT_TRUE(Fat32Volume(k) == nullptr);
+    EXPECT_TRUE(Fat32Volume(0u) == sys); // slot 0 intact
+    EXPECT_TRUE(!sys->read_only && HandleOf(sys) == 0u);
+    EXPECT_FALSE(Fat32ForgetVolumeAt(k)); // already gone
+    (void)Fat32Shutdown();
+}
+
 } // namespace
 
 namespace
@@ -1136,6 +1167,7 @@ int main()
     TestSettleSerialiseRevoke();
     TestGenerationAndRamDisk();
     TestTrailingDotSpaceReserved();
+    TestForeignForgetLeavesSystemSlot();
     (void)Fat32Shutdown();
     return duetos_host_test::finish_main("system_volume_w2r");
 }

@@ -154,6 +154,11 @@ and `kernel/net/nfs.cpp`. Both follow the same rules:
   call on a busy mount waits; it fails only if the mount is gone or is
   read-only for a mutation. Calls on different mounts run in parallel,
   each with its own wire buffer. Task context only.
+- Mount handles are opaque and generation-tagged on both backends. NFS handles
+  are `(gen << 3) | (slot + 1)`, as SMB2 handles are, with a per-slot generation
+  above the slot bits. A handle kept past unmount, such as an open file's
+  `VfsNode`, fails closed after `mount -u` and a new mount reuse the slot: it
+  resolves to nothing rather than to the new mount.
 
 Host tests: `tests/host/test_smb2_vfs_io_lg.cpp`,
 `tests/host/test_nfs_vfs_io_lg.cpp`.

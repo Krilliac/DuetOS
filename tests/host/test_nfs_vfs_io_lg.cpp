@@ -406,6 +406,49 @@ void TestBusyMountCallerWaits()
     EXPECT_EQ(NfsReadFile(mh, "/a.txt", 0u, out_a, sizeof(out_a)), static_cast<i64>(-1));
 }
 
+// ---------------------------------------------------------------------------
+// Generation-tagged handles: `mount -u` then a new mount in the same slot.
+// ---------------------------------------------------------------------------
+void TestStaleHandleDoesNotReachReusedSlot()
+{
+    NfsResetMounts();
+    auto sa = std::make_unique<FakeNfsServer>();
+    const u32 ha = RegisterFakeMount(sa.get(), "gena", "/nfs/gena");
+    EXPECT_NE(ha, kNfsInvalidHandle);
+    EXPECT_TRUE(NfsUnregisterMount(ha));
+
+    auto sb = std::make_unique<FakeNfsServer>();
+    static constexpr u8 kBody[] = "second export";
+    sb->file_data.assign(kBody, kBody + sizeof(kBody) - 1u);
+    const u32 hb = RegisterFakeMount(sb.get(), "genb", "/nfs/genb");
+    EXPECT_NE(hb, kNfsInvalidHandle);
+    EXPECT_NE(ha, hb); // same slot, new generation
+
+    // The stale handle resolves to nothing and sends nothing to B's server.
+    EXPECT_TRUE(NfsGetMount(ha) == nullptr);
+    EXPECT_TRUE(NfsGetMountMut(ha) == nullptr);
+    u8 out[64] = {};
+    EXPECT_EQ(NfsReadFile(ha, "/f.txt", 0u, out, sizeof(out)), static_cast<i64>(-1));
+    NfsDirEntry st{};
+    EXPECT_FALSE(NfsStatPath(ha, "/", &st));
+    EXPECT_EQ(sb->read_calls, 0u);
+    EXPECT_FALSE(NfsUnregisterMount(ha));
+    EXPECT_EQ(NfsMountCount(), 1u);
+
+    // The live handle still works; garbage handles stay rejected.
+    EXPECT_TRUE(NfsGetMount(hb) != nullptr);
+    EXPECT_EQ(NfsReadFile(hb, "/f.txt", 0u, out, sizeof(out)), static_cast<i64>(sizeof(kBody) - 1u));
+    EXPECT_TRUE(std::memcmp(out, kBody, sizeof(kBody) - 1u) == 0);
+    EXPECT_TRUE(NfsGetMount(kNfsInvalidHandle) == nullptr);
+    EXPECT_TRUE(NfsGetMount(0xFFFFFFFFu) == nullptr);
+    EXPECT_TRUE(NfsGetMount((hb & ~7u) | 7u) == nullptr);
+    EXPECT_EQ(NfsMountHandleAt(0u), hb);
+    EXPECT_EQ(NfsMountHandleAt(1u), kNfsInvalidHandle);
+    EXPECT_EQ(NfsMountHandleAt(kNfsMaxMounts), kNfsInvalidHandle);
+    EXPECT_TRUE(NfsUnregisterMount(hb));
+    EXPECT_TRUE(NfsGetMount(hb) == nullptr);
+}
+
 } // namespace
 
 int main()
@@ -416,5 +459,6 @@ int main()
     TestUnstableCommitIsNotCountedDurable();
     TestListDirPagesPast64();
     TestBusyMountCallerWaits();
+    TestStaleHandleDoesNotReachReusedSlot();
     return duetos_host_test::finish_main("nfs_vfs_io_lg");
 }

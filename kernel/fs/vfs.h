@@ -199,7 +199,7 @@ struct VfsNode
     u64 smb2_size_bytes;
     bool smb2_is_dir;
     bool smb2_read_only;
-    /// NFSv3-backed nodes — mount registry handle (`1..kNfsMaxMounts`)
+    /// NFSv3-backed nodes — mount registry handle (opaque, generation-tagged)
     /// plus snapshotted size and directory flag. Canonical export-relative path
     /// lives in `backend_path`.
     u32 nfs_mount_handle;

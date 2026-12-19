@@ -465,11 +465,12 @@ void Detach(const MountRequest& req)
         {
             if (a.type == FsType::Fat32)
             {
-                (void)duetos::fs::fat32::Fat32ForgetVolume(a.device_handle);
+                (void)duetos::fs::fat32::Fat32ForgetVolumeAt(a.entry_handle);
             }
-            else
+            else if (a.entry_handle != 0u)
             {
-                (void)duetos::fs::exfat::ExfatForgetVolume(a.device_handle);
+                // exFAT entry handles are volume index + 1.
+                (void)duetos::fs::exfat::ExfatForgetVolumeAt(a.entry_handle - 1u);
             }
         }
     }

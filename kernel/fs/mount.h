@@ -95,7 +95,7 @@ MountId VfsMountForeignExfatReadOnly(const char* mount_point, u32 block_handle, 
 /// SMB2 mount slot before binding. Returns `kInvalidMountId` on failure.
 MountId VfsMountSmb2Share(const char* mount_point, u32 smb2_handle, bool read_only = false);
 
-/// Mount a registered NFSv3 export handle (`1..net::nfs::kNfsMaxMounts`)
+/// Mount a registered NFSv3 export handle (opaque, generation-tagged)
 /// into the VFS mount registry at `mount_point` (e.g. `"/nfs/export"`).
 /// Validates the mount point and verifies `nfs_handle` refers to an active
 /// NFS mount slot before binding. Returns `kInvalidMountId` on failure.

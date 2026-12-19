@@ -695,6 +695,12 @@ void Fat32DriverLockOwner(u64* tid_out, u64* acquire_rip_out);
 /// observed as `Fat32Volume(0)` by later boot/persistence paths.
 bool Fat32ForgetVolume(u32 block_handle);
 
+/// Drop the foreign read-only volume at registry slot `index`. Refuses slot 0
+/// and any slot that is not `read_only`, returning false, so a foreign-mount
+/// teardown can never retract the RW system volume that shares its block
+/// handle (Fat32ForgetVolume matches the first slot with that handle).
+bool Fat32ForgetVolumeAt(u32 index);
+
 /// Lay down a fresh FAT32 file system on `block_handle` starting
 /// at the partition's LBA 0. Pre-conditions:
 ///   - The handle is writable (`BlockDeviceIsWritable`).

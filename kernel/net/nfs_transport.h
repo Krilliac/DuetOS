@@ -237,7 +237,7 @@ bool NfsConnectSession(NfsSocketSession* nfs_session, NfsClient* out_client, con
 
 /// Connect, perform MOUNT v3 `MNT` for `export_path`, and register the mounted
 /// NFSv3 client in the bounded mount table (`NfsRegisterMount`).
-/// Returns mount handle in `1..kNfsMaxMounts`, or `kNfsInvalidHandle` (0) on failure.
+/// Returns an opaque generation-tagged mount handle, or `kNfsInvalidHandle` (0) on failure.
 /// Caller retains ownership of `nfs_session` for the lifetime of the mount.
 u32 NfsMountWithSession(NfsSocketSession* nfs_session, const NfsNetOps& ops, Ipv4Address server_ip,
                         const char* server_label, const char* mount_name, const char* mount_point,

@@ -2715,8 +2715,11 @@ void CmdNetNfs(const char* args)
             ConsoleWriteln("  (no active mounts; run `nfs probe <ipv4>` to query Portmapper v2)");
             return;
         }
-        for (u32 h = 1u; h <= duetos::net::nfs::kNfsMaxMounts; ++h)
+        for (u32 slot = 0u; slot < duetos::net::nfs::kNfsMaxMounts; ++slot)
         {
+            const u32 h = duetos::net::nfs::NfsMountHandleAt(slot);
+            if (h == duetos::net::nfs::kNfsInvalidHandle)
+                continue;
             const duetos::net::nfs::NfsMountInfo* m = duetos::net::nfs::NfsGetMount(h);
             if (m == nullptr || !m->in_use)
                 continue;

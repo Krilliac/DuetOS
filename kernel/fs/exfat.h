@@ -574,6 +574,10 @@ bool ExfatMountForeignReadOnly(u32 block_handle, u32* out_index = nullptr);
 /// registry (and release its up-case table slot). On-disk content is
 /// untouched. Returns true if a matching volume was found and removed.
 bool ExfatForgetVolume(u32 block_handle);
+
+/// Drop the foreign read-only volume at registry slot `index`. Refuses slot 0
+/// and any slot that is not `read_only` (see `fat32::Fat32ForgetVolumeAt`).
+bool ExfatForgetVolumeAt(u32 index);
 u32 ExfatVolumeCount();
 const Volume* ExfatVolumeByIndex(u32 index);
 

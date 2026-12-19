@@ -213,7 +213,7 @@ MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, 
     {
         if (!already_mounted_ro)
         {
-            (void)fat32::Fat32ForgetVolume(block_handle);
+            (void)fat32::Fat32ForgetVolumeAt(vol_idx);
         }
         return kInvalidMountId;
     }
@@ -222,7 +222,7 @@ MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, 
     {
         if (!already_mounted_ro)
         {
-            (void)fat32::Fat32ForgetVolume(block_handle);
+            (void)fat32::Fat32ForgetVolumeAt(vol_idx);
         }
         return kInvalidMountId;
     }
@@ -264,7 +264,7 @@ MountId VfsMountForeignExfatReadOnly(const char* mount_point, u32 block_handle, 
     {
         if (!already_mounted_ro)
         {
-            (void)exfat::ExfatForgetVolume(block_handle);
+            (void)exfat::ExfatForgetVolumeAt(vol_idx);
         }
         return kInvalidMountId;
     }
@@ -273,7 +273,7 @@ MountId VfsMountForeignExfatReadOnly(const char* mount_point, u32 block_handle, 
     {
         if (!already_mounted_ro)
         {
-            (void)exfat::ExfatForgetVolume(block_handle);
+            (void)exfat::ExfatForgetVolumeAt(vol_idx);
         }
         return kInvalidMountId;
     }
