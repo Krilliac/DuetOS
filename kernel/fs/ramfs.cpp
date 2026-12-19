@@ -58,6 +58,8 @@
 #include "generated_nat_sysinfo_native.h"
 #include "generated_netd_native.h"
 #include "generated_netd_probe_native.h"
+#include "generated_pty_probe_native.h"
+#include "generated_duet-term_native.h"
 #include "generated_interop_elf_consumer.h"
 #include "generated_interop_elf_producer.h"
 #include "generated_interop_pe_consumer.h"
@@ -1585,6 +1587,26 @@ const u8* RamfsNetdProbeBytes()
 u64 RamfsNetdProbeSize()
 {
     return ::duetos::fs::generated::kBinNetdProbeBytes_len;
+}
+
+const u8* RamfsPtyProbeBytes()
+{
+    return ::duetos::fs::generated::kBinPtyProbeBytes;
+}
+
+u64 RamfsPtyProbeSize()
+{
+    return ::duetos::fs::generated::kBinPtyProbeBytes_len;
+}
+
+const u8* RamfsDuetTermBytes()
+{
+    return ::duetos::fs::generated::kBinDuetTermBytes;
+}
+
+u64 RamfsDuetTermSize()
+{
+    return ::duetos::fs::generated::kBinDuetTermBytes_len;
 }
 
 const u8* RamfsDuetPkgBytes()

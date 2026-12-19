@@ -19,6 +19,7 @@ namespace
 
 constexpr u32 kMaxDeferredSignals = 16u;
 constexpr u32 kPumpChunkBytes = 256u;
+constexpr u32 kPtyRingMarkBytes = kPtyRingCapacity / 8u;
 
 struct PtyByteRing
 {
@@ -34,13 +35,23 @@ struct PtySlot
     bool master_open;
     bool hangup;
     u32 slave_open_count;
-    u32 eof_pending;
 
     PtyTermios termios;
     PtyWinsize winsize;
 
     PtyByteRing master_rx; // Slave output + input echo waiting for master read
     PtyByteRing slave_rx;  // Committed master input waiting for slave read
+
+    // Record marks for `slave_rx`, one bit per ring position, so a canonical
+    // read returns one line and a VEOF keeps its place between lines.
+    //   slave_line_end: the byte at this position is the last of its record.
+    //   slave_eof_mark: this position is a VEOF marker. It ends the record in
+    //                   front of it and is never copied to the reader; the
+    //                   stored byte is the VEOF character so the marker can
+    //                   become ordinary data when ICANON is switched off.
+    u8 slave_line_end[kPtyRingMarkBytes];
+    u8 slave_eof_mark[kPtyRingMarkBytes];
+    u32 slave_eof_count; // VEOF markers currently in `slave_rx`
 
     u8 canon_buf[kPtyCanonLineCap];
     u32 canon_len;
@@ -151,18 +162,88 @@ bool RingPop(PtyByteRing& r, u8* out)
     return true;
 }
 
+bool MarkTest(const u8* marks, u32 pos)
+{
+    return (marks[pos / 8u] & static_cast<u8>(1u << (pos % 8u))) != 0u;
+}
+
+void MarkAssign(u8* marks, u32 pos, bool value)
+{
+    const u8 bit = static_cast<u8>(1u << (pos % 8u));
+    if (value)
+    {
+        marks[pos / 8u] = static_cast<u8>(marks[pos / 8u] | bit);
+    }
+    else
+    {
+        marks[pos / 8u] = static_cast<u8>(marks[pos / 8u] & static_cast<u8>(~bit));
+    }
+}
+
+// Drop every record mark; the bytes in `slave_rx` (VEOF markers included)
+// become one unstructured run of data.
+void ClearSlaveMarksLocked(PtySlot& slot)
+{
+    for (u32 i = 0u; i < kPtyRingMarkBytes; ++i)
+    {
+        slot.slave_line_end[i] = 0u;
+        slot.slave_eof_mark[i] = 0u;
+    }
+    slot.slave_eof_count = 0u;
+}
+
+// Discard all unread slave input: committed records, VEOF markers and the
+// uncommitted canonical line.
+void FlushSlaveInputLocked(PtySlot& slot)
+{
+    RingReset(slot.slave_rx);
+    ClearSlaveMarksLocked(slot);
+    slot.canon_len = 0u;
+}
+
+// Append one position to `slave_rx` with its record marks. The caller has
+// already checked that the ring has room.
+void SlavePushLocked(PtySlot& slot, u8 byte, bool line_end, bool eof_mark)
+{
+    const u32 pos = slot.slave_rx.tail;
+    if (!RingPush(slot.slave_rx, byte))
+    {
+        return;
+    }
+    MarkAssign(slot.slave_line_end, pos, line_end);
+    MarkAssign(slot.slave_eof_mark, pos, eof_mark);
+    if (eof_mark)
+    {
+        ++slot.slave_eof_count;
+    }
+}
+
+// Ordinary input bytes a master write would accept right now.
+u32 MasterWriteRoomLocked(const PtySlot& slot)
+{
+    const u32 free_bytes = RingFree(slot.slave_rx);
+    if ((slot.termios.lflag & kPtyIcanon) == 0u)
+    {
+        return free_bytes;
+    }
+    // Canonical mode keeps room for the pending line plus its delimiter.
+    if (free_bytes < slot.canon_len + 2u)
+    {
+        return 0u;
+    }
+    return free_bytes - slot.canon_len - 1u;
+}
+
 void ResetSlotLocked(PtySlot& slot)
 {
     slot.in_use = false;
     slot.master_open = false;
     slot.hangup = false;
     slot.slave_open_count = 0u;
-    slot.eof_pending = 0u;
     slot.termios = PtyTermios{};
     slot.winsize = PtyWinsize{};
     RingReset(slot.master_rx);
-    RingReset(slot.slave_rx);
-    slot.canon_len = 0u;
+    FlushSlaveInputLocked(slot);
     slot.sig_cb = nullptr;
     slot.sig_ctx = nullptr;
     slot.winch_cb = nullptr;
@@ -228,16 +309,36 @@ void EchoCaretCtrlLocked(PtySlot& slot, u8 ctrl_byte, bool emit_newline)
     }
 }
 
-void FlushCanonToSlaveLocked(PtySlot& slot)
+enum class CanonCommit : u8
+{
+    Unmarked, // ICANON switched off: the partial line joins the raw byte run
+    Line,     // the buffered line ends with its '\n' delimiter
+    Eof,      // VEOF: the buffered bytes (possibly none) end at a VEOF marker
+};
+
+// True when the slave ring can take the pending canonical line plus one more
+// position (its '\n' or its VEOF marker). A delimiter is only accepted when
+// this holds, so a commit never drops bytes.
+bool CanonCommitFitsLocked(const PtySlot& slot)
+{
+    return RingFree(slot.slave_rx) >= slot.canon_len + 1u;
+}
+
+// Move the canonical line into `slave_rx`. The caller has checked the room
+// (`CanonCommitFitsLocked` for Line / Eof; ordinary bytes are only buffered
+// while the ring keeps room for them, which covers Unmarked).
+void CommitCanonToSlaveLocked(PtySlot& slot, CanonCommit kind)
 {
     for (u32 i = 0u; i < slot.canon_len; ++i)
     {
-        if (!RingPush(slot.slave_rx, slot.canon_buf[i]))
-        {
-            break;
-        }
+        const bool last_of_line = (kind == CanonCommit::Line) && (i + 1u == slot.canon_len);
+        SlavePushLocked(slot, slot.canon_buf[i], last_of_line, false);
     }
     slot.canon_len = 0u;
+    if (kind == CanonCommit::Eof)
+    {
+        SlavePushLocked(slot, slot.termios.veof, true, true);
+    }
 }
 
 bool BytesEqual(const u8* a, const char* b, usize n)
@@ -529,38 +630,39 @@ i64 PtyMasterWrite(PtyId id, const u8* data, usize len)
 
             if (isig)
             {
+                PtySignalEvent sig_event = PtySignalEvent::SigInt;
+                u64* sig_counter = nullptr;
                 if (slot.termios.vintr != 0u && b == slot.termios.vintr)
                 {
-                    slot.canon_len = 0u;
-                    ++slot.sigint_count;
-                    EchoCaretCtrlLocked(slot, b, true);
-                    if (deferred_sig_count < kMaxDeferredSignals)
-                    {
-                        deferred_sigs[deferred_sig_count++] = PtySignalEvent::SigInt;
-                    }
-                    ++consumed;
-                    continue;
+                    sig_event = PtySignalEvent::SigInt;
+                    sig_counter = &slot.sigint_count;
                 }
-                if (slot.termios.vquit != 0u && b == slot.termios.vquit)
+                else if (slot.termios.vquit != 0u && b == slot.termios.vquit)
                 {
-                    slot.canon_len = 0u;
-                    ++slot.sigquit_count;
-                    EchoCaretCtrlLocked(slot, b, true);
-                    if (deferred_sig_count < kMaxDeferredSignals)
-                    {
-                        deferred_sigs[deferred_sig_count++] = PtySignalEvent::SigQuit;
-                    }
-                    ++consumed;
-                    continue;
+                    sig_event = PtySignalEvent::SigQuit;
+                    sig_counter = &slot.sigquit_count;
                 }
-                if (slot.termios.vsusp != 0u && b == slot.termios.vsusp)
+                else if (slot.termios.vsusp != 0u && b == slot.termios.vsusp)
                 {
-                    slot.canon_len = 0u;
-                    ++slot.sigtstp_count;
-                    EchoCaretCtrlLocked(slot, b, true);
-                    if (deferred_sig_count < kMaxDeferredSignals)
+                    sig_event = PtySignalEvent::SigTstp;
+                    sig_counter = &slot.sigtstp_count;
+                }
+
+                if (sig_counter != nullptr)
+                {
+                    if (sig_cb != nullptr && deferred_sig_count >= kMaxDeferredSignals)
                     {
-                        deferred_sigs[deferred_sig_count++] = PtySignalEvent::SigTstp;
+                        // No slot left to deliver this signal's callback after
+                        // the lock drops. Leave the byte unconsumed; the caller
+                        // sees a short write and retries it.
+                        break;
+                    }
+                    slot.canon_len = 0u;
+                    ++(*sig_counter);
+                    EchoCaretCtrlLocked(slot, b, true);
+                    if (sig_cb != nullptr)
+                    {
+                        deferred_sigs[deferred_sig_count++] = sig_event;
                     }
                     ++consumed;
                     continue;
@@ -586,10 +688,11 @@ i64 PtyMasterWrite(PtyId id, const u8* data, usize len)
 
             if (!icanon)
             {
-                if (!RingPush(slot.slave_rx, b))
+                if (RingFree(slot.slave_rx) == 0u)
                 {
                     break;
                 }
+                SlavePushLocked(slot, b, false, false);
                 if (echo)
                 {
                     EchoOutputByteLocked(slot, b);
@@ -639,35 +742,46 @@ i64 PtyMasterWrite(PtyId id, const u8* data, usize len)
 
             if (slot.termios.veof != 0u && b == slot.termios.veof)
             {
-                if (slot.canon_len > 0u)
+                // The VEOF marker takes a ring position after the partial
+                // line (or on its own for an empty line). No room: stop here
+                // and let the caller retry rather than lose the record.
+                if (!CanonCommitFitsLocked(slot))
                 {
-                    FlushCanonToSlaveLocked(slot);
+                    break;
                 }
-                else
-                {
-                    ++slot.eof_pending;
-                }
+                CommitCanonToSlaveLocked(slot, CanonCommit::Eof);
                 ++consumed;
                 continue;
             }
 
             if (b == '\n')
             {
-                if (slot.canon_len < kPtyCanonLineCap)
+                // Ordinary bytes stop one short of `kPtyCanonLineCap`, so the
+                // delimiter always fits the line buffer; the slave ring is the
+                // only limit. No room: the newline is not consumed.
+                if (!CanonCommitFitsLocked(slot))
                 {
-                    slot.canon_buf[slot.canon_len++] = b;
+                    break;
                 }
+                slot.canon_buf[slot.canon_len++] = b;
                 if (echo)
                 {
                     EchoOutputByteLocked(slot, '\n');
                 }
-                FlushCanonToSlaveLocked(slot);
+                CommitCanonToSlaveLocked(slot, CanonCommit::Line);
                 ++consumed;
                 continue;
             }
 
             if (slot.canon_len + 1u < kPtyCanonLineCap)
             {
+                // Buffer the byte only while the slave ring keeps room for the
+                // whole line plus its delimiter, so a later commit cannot
+                // overflow. Otherwise back-pressure the writer.
+                if (RingFree(slot.slave_rx) < slot.canon_len + 2u)
+                {
+                    break;
+                }
                 slot.canon_buf[slot.canon_len++] = b;
                 if (echo)
                 {
@@ -824,25 +938,35 @@ i64 PtySlaveRead(PtyId id, u8* out, usize cap)
         return 0;
     }
 
-    if (slot.slave_rx.len > 0u)
+    // One record per read: stop after a line end, or at a VEOF marker (which
+    // is consumed but never copied). A read that starts on a VEOF marker
+    // returns 0. The marker is checked before the `cap` limit so a buffer of
+    // exactly the partial line's size still consumes the VEOF behind it.
+    usize got = 0u;
+    while (slot.slave_rx.len > 0u)
     {
-        usize got = 0u;
-        while (got < cap)
+        const u32 pos = slot.slave_rx.head;
+        u8 byte = 0u;
+        if (MarkTest(slot.slave_eof_mark, pos))
         {
-            u8 byte = 0u;
-            if (!RingPop(slot.slave_rx, &byte))
-            {
-                break;
-            }
-            out[got++] = byte;
+            (void)RingPop(slot.slave_rx, &byte);
+            --slot.slave_eof_count;
+            return static_cast<i64>(got);
         }
-        return static_cast<i64>(got);
+        if (got >= cap)
+        {
+            break;
+        }
+        (void)RingPop(slot.slave_rx, &byte);
+        out[got++] = byte;
+        if (MarkTest(slot.slave_line_end, pos))
+        {
+            break;
+        }
     }
-
-    if (slot.eof_pending > 0u)
+    if (got > 0u)
     {
-        --slot.eof_pending;
-        return 0; // Ctrl-D zero-byte wake
+        return static_cast<i64>(got);
     }
 
     if (!slot.master_open || slot.hangup)
@@ -870,7 +994,7 @@ usize PtySlaveReadableBytes(PtyId id)
     {
         return 0u;
     }
-    return static_cast<usize>(g_pty_slots[id].slave_rx.len);
+    return static_cast<usize>(g_pty_slots[id].slave_rx.len - g_pty_slots[id].slave_eof_count);
 }
 
 bool PtyGetTermios(PtyId id, PtyTermios* out_termios)
@@ -899,10 +1023,31 @@ bool PtySetTermios(PtyId id, const PtyTermios& termios)
     const bool was_canon = (slot.termios.lflag & kPtyIcanon) != 0u;
     const bool now_canon = (termios.lflag & kPtyIcanon) != 0u;
     slot.termios = termios;
-    if (was_canon && !now_canon && slot.canon_len > 0u)
+    if (was_canon && !now_canon)
     {
-        FlushCanonToSlaveLocked(slot);
+        // Raw mode has no records: buffered lines become plain bytes, a VEOF
+        // marker becomes the literal VEOF character, and the partial line is
+        // committed behind them.
+        ClearSlaveMarksLocked(slot);
+        CommitCanonToSlaveLocked(slot, CanonCommit::Unmarked);
     }
+    else if (!was_canon && now_canon && slot.slave_rx.len > 0u)
+    {
+        // Bytes that arrived in raw mode are readable as one record.
+        const u32 last_pos = (slot.slave_rx.tail + kPtyRingCapacity - 1u) % kPtyRingCapacity;
+        MarkAssign(slot.slave_line_end, last_pos, true);
+    }
+    return true;
+}
+
+bool PtyFlushInput(PtyId id)
+{
+    PtyLockGuard guard(g_pty_lock);
+    if (id >= kMaxPtyPairs || !g_pty_slots[id].in_use)
+    {
+        return false;
+    }
+    FlushSlaveInputLocked(g_pty_slots[id]);
     return true;
 }
 
@@ -1089,9 +1234,10 @@ bool PtyGetStats(PtyId id, PtyStats* out_stats)
     out_stats->slave_open_count = slot.slave_open_count;
     out_stats->hangup = slot.hangup;
     out_stats->master_rx_avail = slot.master_rx.len;
-    out_stats->slave_rx_avail = slot.slave_rx.len;
+    out_stats->slave_rx_avail = slot.slave_rx.len - slot.slave_eof_count;
     out_stats->canon_pending = slot.canon_len;
-    out_stats->eof_pending = slot.eof_pending;
+    out_stats->eof_pending = slot.slave_eof_count;
+    out_stats->master_write_room = MasterWriteRoomLocked(slot);
     out_stats->sigint_count = slot.sigint_count;
     out_stats->sigquit_count = slot.sigquit_count;
     out_stats->sigtstp_count = slot.sigtstp_count;
@@ -1189,6 +1335,33 @@ void PtySelfTest()
     }
 
     // Drain echo from "hi".
+    (void)PtyMasterRead(id, rx_buf, sizeof(rx_buf));
+
+    // 3b. One record per slave read; a VEOF on an empty line stays between
+    // the lines it was typed between.
+    const u8 record_seq[] = {'a', '\n', kPtyCtrlEof, 'b', '\n'};
+    if (PtyMasterWrite(id, record_seq, sizeof(record_seq)) != static_cast<i64>(sizeof(record_seq)) ||
+        PtySlaveRead(id, rx_buf, sizeof(rx_buf)) != 2 || !BytesEqual(rx_buf, "a\n", 2u) ||
+        PtySlaveRead(id, rx_buf, sizeof(rx_buf)) != 0 || PtySlaveRead(id, rx_buf, sizeof(rx_buf)) != 2 ||
+        !BytesEqual(rx_buf, "b\n", 2u) || PtySlaveRead(id, rx_buf, sizeof(rx_buf)) != kPtyErrAgain)
+    {
+        EmitSelfTestFail("records");
+        return;
+    }
+
+    // 3c. PtyFlushInput discards committed lines, queued VEOFs and the
+    // partial line.
+    const u8 flush_seq[] = {'x', '\n', kPtyCtrlEof, kPtyCtrlEof, 'p'};
+    PtyStats flush_stats{};
+    if (PtyMasterWrite(id, flush_seq, sizeof(flush_seq)) != static_cast<i64>(sizeof(flush_seq)) || !PtyFlushInput(id) ||
+        PtySlaveRead(id, rx_buf, sizeof(rx_buf)) != kPtyErrAgain || !PtyGetStats(id, &flush_stats) ||
+        flush_stats.eof_pending != 0u || flush_stats.canon_pending != 0u || flush_stats.slave_rx_avail != 0u)
+    {
+        EmitSelfTestFail("flush-input");
+        return;
+    }
+
+    // Drain echo from the two steps above.
     (void)PtyMasterRead(id, rx_buf, sizeof(rx_buf));
 
     // 4. ISIG (Ctrl-C) emits SigInt callback + flushes pending canonical line.

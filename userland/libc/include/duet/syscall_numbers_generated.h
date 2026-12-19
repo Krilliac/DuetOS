@@ -243,4 +243,5 @@ enum duet_native_syscall_number
     DUET_SYS_GDI_EXT = 241,
     DUET_SYS_FILE_READ_AT = 242,
     DUET_SYS_FILE_WRITE_AT = 243,
+    DUET_SYS_PTY_IOCTL = 244,
 };

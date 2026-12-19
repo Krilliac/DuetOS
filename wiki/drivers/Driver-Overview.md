@@ -27,7 +27,7 @@ directly.
 | GPU | `kernel/drivers/gpu/` | virtio-gpu; Intel/AMD discovery + bring-up; NVIDIA discovery-only (GSP staging, no GPU register writes) |
 | Audio | `kernel/drivers/audio/` | Intel HDA |
 | Input | `kernel/drivers/input/` | PS/2 keyboard/mouse, HID keyboard/gamepad, Precision Touchpad (`touchpad_hid`), IME |
-| TTY | `kernel/drivers/tty/` | POSIX PTY master/slave pairs (`/dev/ptmx`, `/dev/pts/*` via `devpts`) |
+| TTY | `kernel/drivers/tty/` | POSIX PTY master/slave pairs (`/dev/ptmx`, `/dev/pts/*` via `devpts`); reached from the Linux ABI (`devpts_linux`) and from the native ABI (`devpts_native` file handles + `SYS_PTY_IOCTL`, see [Native-Apps](../tooling/Native-Apps.md)) |
 | Video | `kernel/drivers/video/` | Framebuffer, compositor primitives, theme, ConsoleMux, OSK |
 | Power | `kernel/drivers/power/` | Reboot / shutdown |
 | IOMMU | `kernel/drivers/iommu/` | Intel VT-d + AMD-Vi DMA remapping — see [IOMMU](IOMMU.md) |

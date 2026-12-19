@@ -901,6 +901,7 @@ struct Process
         Ntfs,   // NTFS volume (RO foreign interop or ownership-gated DuetOS RW)
         RamVol, // frame-backed writable RAM volume (/run); path-addressed
         Pipe,   // cross-process pipe end (Linux pipe pool slot)
+        DevPts, // pseudo-terminal endpoint: /dev/ptmx master or /dev/pts/<N> slave
     };
     struct Win32FileHandle
     {
@@ -998,6 +999,11 @@ struct Process
         // registration recycled the slot index. Meaningless (0) when
         // named_pipe_registry_slot < 0.
         u32 named_pipe_registry_gen;
+        // Pseudo-terminal endpoint (drivers/tty/devpts.h DevPtsHandle): one
+        // counted devpts reference owned by this row. I/O is a stream with
+        // no cursor; CloseForProcess drops the reference.
+        u32 devpts_slot;       // valid iff kind == DevPts
+        u32 devpts_generation; // valid iff kind == DevPts
     };
     struct Win32FileReservation
     {

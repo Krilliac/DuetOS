@@ -29,6 +29,7 @@
 #include "core/boot_safety_policy.h"
 #include "core/panic.h"
 #include "debug/probes.h"
+#include "drivers/tty/devpts_native.h"
 #include "fs/disk_path_policy.h"
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
@@ -434,7 +435,7 @@ bool IsLiveFileKind(::duetos::core::Process::FsBackingKind kind)
 {
     using Kind = ::duetos::core::Process::FsBackingKind;
     return kind == Kind::Ramfs || kind == Kind::Fat32 || kind == Kind::DuetFs || kind == Kind::Ntfs ||
-           kind == Kind::RamVol || kind == Kind::Pipe;
+           kind == Kind::RamVol || kind == Kind::Pipe || kind == Kind::DevPts;
 }
 
 // Snapshot one live row while it is protected by both the per-slot operation
@@ -665,6 +666,40 @@ u64 DeliverRegularRead(HandleOperation& operation, ::duetos::core::Process::Win3
     return operation.CommitMutable(handle) ? byte_count : u64(-1);
 }
 
+::duetos::drivers::tty::DevPtsHandle DevPtsHandleOf(const ::duetos::core::Process::Win32FileHandle& h)
+{
+    return ::duetos::drivers::tty::DevPtsHandle{h.devpts_slot, h.devpts_generation};
+}
+
+// SYS_FILE_OPEN of /dev/ptmx or /dev/pts/<N>: the row owns one devpts
+// reference from here until CloseForProcess (or process teardown) drops it.
+// Reserve the slot first so a full table never allocates a PTY pair.
+u64 OpenDevPtsForProcess(::duetos::core::Process* proc, const char* path, u32 granted_access, u32 share_mode)
+{
+    using ::duetos::core::Process;
+    HandleReservation reservation(proc);
+    if (!reservation.IsValid())
+        return u64(-1);
+    ::duetos::drivers::tty::DevPtsHandle endpoint = ::duetos::drivers::tty::kInvalidDevPtsHandle;
+    if (::duetos::drivers::tty::DevPtsNativeOpen(path, static_cast<u32>(proc->pid), &endpoint) !=
+        ::duetos::drivers::tty::kDevPtsOk)
+        return u64(-1);
+    Process::Win32FileHandle h{};
+    h.kind = Process::FsBackingKind::DevPts;
+    h.named_pipe_registry_slot = -1;
+    h.granted_access = granted_access;
+    h.share_mode = share_mode;
+    h.devpts_slot = endpoint.slot;
+    h.devpts_generation = endpoint.generation;
+    const u64 handle = reservation.Publish(h);
+    if (handle == u64(-1))
+    {
+        ::duetos::drivers::tty::DevPtsNativeClose(endpoint);
+        return u64(-1);
+    }
+    return handle;
+}
+
 } // namespace
 
 u64 OpenForProcess(::duetos::core::Process* proc, const char* path, u32 granted_access, u32 share_mode)
@@ -674,6 +709,11 @@ u64 OpenForProcess(::duetos::core::Process* proc, const char* path, u32 granted_
     using ::duetos::core::Process;
     if (proc == nullptr || path == nullptr)
         return u64(-1);
+
+    // Pseudo-terminal device nodes are not files on any volume.
+    if (::duetos::drivers::tty::DevPtsNativeMatchPath(path, nullptr) !=
+        ::duetos::drivers::tty::DevPtsNativePathKind::None)
+        return OpenDevPtsForProcess(proc, path, granted_access, share_mode);
 
     u32 disk_idx = 0;
     char disk_rest[kPathMax];
@@ -974,7 +1014,7 @@ static u64 ReadForProcessImpl(::duetos::core::Process* proc, u64 handle, void* d
         return 0;
     if (position != nullptr)
     {
-        if (h.kind == Process::FsBackingKind::Pipe)
+        if (h.kind == Process::FsBackingKind::Pipe || h.kind == Process::FsBackingKind::DevPts)
             return u64(-1);
         operation.KeepCursor();
         h.cursor = *position;
@@ -1004,6 +1044,20 @@ static u64 ReadForProcessImpl(::duetos::core::Process* proc, u64 handle, void* d
             return u64(-1);
         }
         return static_cast<u64>(got);
+    }
+
+    if (h.kind == Process::FsBackingKind::DevPts)
+    {
+        // Pseudo-terminal stream: never blocks. 0 is end of file (a VEOF
+        // record, or the peer side closed and the ring drained); u64(-1)
+        // also covers "nothing readable yet", which callers tell apart with
+        // SYS_PTY_IOCTL(kIoctlDuetPtyPoll) before they read.
+        const u64 got = ::duetos::drivers::tty::DevPtsNativeRead(DevPtsHandleOf(h), static_cast<u8*>(dst), len);
+        if (got == u64(-1))
+            return u64(-1);
+        if (user_dst != nullptr && got != 0 && !mm::CopyToUser(user_dst, dst, got))
+            return u64(-1); // stream bytes already consumed, as for a pipe
+        return got;
     }
 
     // EOF is decided by each backend against the LIVE file, never against a
@@ -1130,8 +1184,8 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
     // safely inside each backend's write/extend path against its live size.
     if (position != nullptr)
     {
-        // Pipes have no position.
-        if (h.kind == Process::FsBackingKind::Pipe)
+        // Pipes and pseudo-terminals have no position.
+        if (h.kind == Process::FsBackingKind::Pipe || h.kind == Process::FsBackingKind::DevPts)
             return u64(-1);
         if (*position > HandleSize(h))
             return u64(-1);
@@ -1152,6 +1206,12 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         if (wrote < 0)
             return u64(-1);
         return static_cast<u64>(wrote);
+    }
+    if (h.kind == Process::FsBackingKind::DevPts)
+    {
+        // Pseudo-terminal stream: never blocks. A short count or 0 means the
+        // peer ring is full (retry); u64(-1) is hangup or a dead endpoint.
+        return ::duetos::drivers::tty::DevPtsNativeWrite(DevPtsHandleOf(h), static_cast<const u8*>(src), len);
     }
     // Canary wall — handle-stamped variant. Closes the
     // "write-to-existing-canary" gap the path-only check
@@ -1842,7 +1902,7 @@ u64 SeekForProcess(::duetos::core::Process* proc, u64 handle, i64 offset, u32 wh
     Process::Win32FileHandle h = operation.Snapshot();
     // A pipe is a non-seeking device: its I/O ignores the cursor. Report
     // position 0 and leave the handle alone, as before the past-EOF change.
-    if (h.kind == Process::FsBackingKind::Pipe)
+    if (h.kind == Process::FsBackingKind::Pipe || h.kind == Process::FsBackingKind::DevPts)
         return 0;
     u64 base = 0;
     switch (whence)
@@ -1990,7 +2050,23 @@ u64 CloseForProcess(::duetos::core::Process* proc, u64 handle)
         if (detached.named_pipe_registry_slot >= 0)
             ::duetos::ipc::NamedPipeOnServerClose(detached.named_pipe_registry_slot, detached.named_pipe_registry_gen);
     }
+    if (detached.kind == Process::FsBackingKind::DevPts)
+        ::duetos::drivers::tty::DevPtsNativeClose(DevPtsHandleOf(detached));
     return 0;
+}
+
+i64 DevPtsIoctlForProcess(::duetos::core::Process* proc, u64 handle, u32 request, void* arg, u64 arg_len)
+{
+    using ::duetos::core::Process;
+    if (proc == nullptr)
+        return ::duetos::drivers::tty::kDevPtsErrBadf;
+    HandleOperation operation(proc, handle);
+    if (!operation.IsValid())
+        return ::duetos::drivers::tty::kDevPtsErrBadf;
+    const Process::Win32FileHandle& h = operation.Snapshot();
+    if (h.kind != Process::FsBackingKind::DevPts)
+        return ::duetos::drivers::tty::kDevPtsErrNotty;
+    return ::duetos::drivers::tty::DevPtsNativeIoctl(DevPtsHandleOf(h), request, arg, static_cast<usize>(arg_len));
 }
 
 u64 DuplicateForChild(::duetos::core::Process* parent, u64 parent_handle, ::duetos::core::Process* child)
@@ -2016,6 +2092,13 @@ u64 DuplicateForChild(::duetos::core::Process* parent, u64 parent_handle, ::duet
     {
         valid = true;
     }
+    // A pseudo-terminal row owns one devpts reference: take the child's now.
+    // The source slot's operation mutex is held, so the endpoint cannot be
+    // closed underneath this retain.
+    const bool devpts_retained = source.kind == Process::FsBackingKind::DevPts &&
+                                 ::duetos::drivers::tty::DevPtsNativeDup(DevPtsHandleOf(source));
+    if (devpts_retained)
+        valid = true;
 
     if (!valid)
     {
@@ -2038,6 +2121,8 @@ u64 DuplicateForChild(::duetos::core::Process* parent, u64 parent_handle, ::duet
     if (!::duetos::core::ProcessPublishWin32FileHandle(child, child_reservation, candidate, &child_handle))
     {
         ::duetos::core::ProcessAbortWin32FileHandle(child, child_reservation);
+        if (devpts_retained)
+            ::duetos::drivers::tty::DevPtsNativeClose(DevPtsHandleOf(candidate));
         return 0;
     }
     if (candidate.kind == Process::FsBackingKind::Pipe && !source_operation.TransferPipeRetainToTable())

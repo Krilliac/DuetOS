@@ -9284,6 +9284,55 @@
         "category": "filesystem",
         "sensitive": false
       }
+    },
+    {
+      "arguments": [
+        {
+          "description": "opaque file handle of a pseudo-terminal end (SYS_FILE_OPEN of /dev/ptmx or /dev/pts/<N>, or inherited stdio)",
+          "kind": "handle",
+          "register": "rdi"
+        },
+        {
+          "description": "request code in the low 32 bits (TIOCGPTN, TIOCSPTLCK, TIOCGWINSZ, TIOCSWINSZ, TCGETS, TCSETS, TCSETSW, TCSETSF, FIONREAD, kIoctlDuetPtyPoll)",
+          "kind": "scalar",
+          "register": "rsi"
+        },
+        {
+          "description": "user pointer to the request argument (read for set requests, written for get requests)",
+          "kind": "user_pointer",
+          "register": "rdx"
+        },
+        {
+          "description": "byte size of the argument; must equal the request's size (u32 = 4, winsize = 8, PtyTermios = 20)",
+          "kind": "size",
+          "register": "r10"
+        }
+      ],
+      "authorization": {
+        "capabilities": [],
+        "mode": "dynamic",
+        "owner": "kernel/drivers/tty/pty_syscall.cpp",
+        "rationale": "No capability beyond the handle: the caller already holds an open pseudo-terminal handle, which SYS_FILE_OPEN (kCapFsRead, per-PID PTY quota, slave owner check) or stdio inheritance granted."
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "mixed"
+      },
+      "name": "SYS_PTY_IOCTL",
+      "number": 244,
+      "object_rights": {
+        "mode": "dynamic",
+        "owner": "delegated handler",
+        "rationale": "fs::routing::DevPtsIoctlForProcess decodes the generation-tagged handle under the slot operation guard and accepts only a live DevPts row; master-only requests are refused on a slave end.",
+        "rights": []
+      },
+      "returns": "0 on success, or a negative errno: -EBADF (dead handle), -ENOTTY (not a pseudo-terminal or request not valid for this end), -EINVAL (bad size or value), -EFAULT (bad user pointer)",
+      "status": "implemented",
+      "summary": "SYS_PTY_IOCTL: terminal control on a native pseudo-terminal handle. rdi = handle, rsi = request, rdx = user argument pointer, r10 = argument size. Carries the Linux TTY request codes devpts implements plus kIoctlDuetPtyPoll (0x80044450), a non-blocking readiness query (u32 mask: 0x1 readable, 0x4 writable, 0x8 error, 0x10 hangup). SYS_FILE_READ / SYS_FILE_WRITE on these handles never block, so callers wait with the readiness query.",
+      "trace": {
+        "category": "filesystem",
+        "sensitive": false
+      }
     }
   ]
 }

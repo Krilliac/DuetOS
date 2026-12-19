@@ -321,6 +321,11 @@ expected=(
     # runtime regression gate for transactional socket-slot allocation;
     # merely forbidding FAIL would let a silently unstarted probe pass.
     '[netd-probe] PASS (banner + echo round-trip)'
+    # pty_probe drives /bin/usershell.elf through a native pseudo-terminal
+    # pair (SYS_FILE_OPEN of /dev/ptmx, SYS_PTY_IOCTL, stdio inheritance,
+    # hangup on exit). The positive verdict is required: without it the
+    # route a terminal emulator depends on could stop working unnoticed.
+    '[pty-probe] PASS (open+ioctl+spawn-stdio+shell+grandchild+hangup)'
     # PE-compat smoke battery completion sentinel. ring3_smoke.cpp
     # emits this once every surface-coverage PE has been spawned —
     # its absence means the battery's queueing path regressed

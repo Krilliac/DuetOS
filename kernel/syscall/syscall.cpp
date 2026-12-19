@@ -49,6 +49,7 @@
 #include "syscall/service_control_ingress.h"
 #include "syscall/service_endpoint_ingress.h"
 #include "syscall/syscall.h"
+#include "drivers/tty/pty_syscall.h"
 #include "drivers/video/cursor.h"
 #include "drivers/input/hid_gamepad.h"
 #include "drivers/video/widget.h"
@@ -3515,6 +3516,9 @@ void SyscallDispatch(arch::TrapFrame* frame)
         return;
     case SYS_FILE_WRITE_AT:
         subsystems::win32::DoFileWriteAt(frame);
+        return;
+    case SYS_PTY_IOCTL:
+        drivers::tty::DoPtyIoctl(frame);
         return;
     case SYS_FILE_TRUNCATE:
         subsystems::win32::DoFileTruncate(frame);

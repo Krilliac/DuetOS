@@ -2657,8 +2657,9 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
     // Close every Win32 file handle the process left open. Ramfs /
     // Fat32 / DuetFs / RamVol slots own nothing (a borrowed node or
     // an open-time snapshot), so this is only load-bearing for
-    // FsBackingKind::Pipe slots — those hold a pipe-pool reference,
-    // and `CloseForProcess` is the only code path that releases it
+    // FsBackingKind::Pipe and FsBackingKind::DevPts slots — those hold
+    // a pipe-pool or pseudo-terminal endpoint reference, and
+    // `CloseForProcess` is the only code path that releases it
     // (plus NamedPipeOnServerClose for a server end). Without the
     // sweep, a Win32 PE that calls CreatePipe / CreateNamedPipe and
     // exits without CloseHandle permanently burns one of the 16

@@ -186,6 +186,15 @@ bool FileTimesForProcess(::duetos::core::Process* proc, u64 handle, file_times::
 /// backing without either row lock held. Always returns 0.
 u64 CloseForProcess(::duetos::core::Process* proc, u64 handle);
 
+/// SYS_PTY_IOCTL on a pseudo-terminal handle (kind DevPts, opened from
+/// `/dev/ptmx` or `/dev/pts/<N>`). `arg` is a kernel buffer of `arg_len`
+/// bytes holding the request's argument (see
+/// drivers/tty/devpts_native.h DevPtsNativeIoctlArgSize). Serialized with
+/// close for the slot. Returns 0 or a negative errno: -EBADF for a dead
+/// handle, -ENOTTY for a handle that is not a pseudo-terminal or a request
+/// the endpoint does not take, -EINVAL for a bad argument.
+i64 DevPtsIoctlForProcess(::duetos::core::Process* proc, u64 handle, u32 request, void* arg, u64 arg_len);
+
 /// Duplicate one inheritable Win32 file handle into an unpublished child.
 /// Parent row validation, snapshot, and pipe-end retain are atomic with
 /// respect to CloseForProcess; child publication uses the generation-checked

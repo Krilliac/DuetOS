@@ -751,7 +751,9 @@ u32 DevPtsPollEvents(DevPtsHandle handle)
         }
         if (st.slave_open_count > 0u && !st.hangup)
         {
-            if (st.slave_rx_avail < kPtyRingCapacity)
+            // Writable only while the line discipline would accept a byte: in
+            // canonical mode that is less than the free ring space.
+            if (st.master_write_room > 0u)
             {
                 mask |= kDevPtsPollOut;
             }
@@ -958,24 +960,9 @@ i64 DevPtsIoctl(DevPtsHandle handle, u32 request, void* arg, usize arg_len)
         }
         PtyTermios termios{};
         CopyBytes(&termios, arg, sizeof(termios));
-        // Flush any uncommitted canonical input into slave_rx, drain unread
-        // slave input bytes in a bounded pass, then commit the requested termios.
-        PtyTermios flush_t = termios;
-        flush_t.lflag &= ~kPtyIcanon;
-        if (!PtySetTermios(pty_id, flush_t))
-        {
-            return kDevPtsErrBadf;
-        }
-        u8 discard[256];
-        constexpr u32 kMaxDrainPasses = static_cast<u32>((kPtyRingCapacity / sizeof(discard)) + 2u);
-        for (u32 pass = 0u; pass < kMaxDrainPasses; ++pass)
-        {
-            if (PtySlaveRead(pty_id, discard, sizeof(discard)) <= 0)
-            {
-                break;
-            }
-        }
-        if (!PtySetTermios(pty_id, termios))
+        // Discard every byte of unread input (committed lines, queued VEOF
+        // markers and the partial canonical line), then commit the termios.
+        if (!PtyFlushInput(pty_id) || !PtySetTermios(pty_id, termios))
         {
             return kDevPtsErrBadf;
         }

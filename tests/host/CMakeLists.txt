@@ -7618,3 +7618,30 @@ add_test(
 )
 # opus-sec-authz:6: elevation-prompt origin formatter + per-pid prompt cooldown table.
 add_host_test(broker_origin)
+# LG-pty-terminal: PTY line discipline (triage-C B36 canonical flush back-pressure, B37 one record per slave read with in-order VEOF, B44 TCSETSF input flush, B45 signal burst short write); real pty.cpp, devpts.cpp, devpts_linux.cpp.
+add_host_test(pty_line_discipline_lg)
+target_compile_definitions(test_pty_line_discipline_lg PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_pty_line_discipline_lg
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/devpts_linux.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tty/devpts.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tty/pty.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_mux.cpp"
+)
+# LG-pty-terminal: native-ABI bridge onto devpts (SYS_FILE_OPEN of /dev/ptmx and /dev/pts/<N>, non-blocking DevPts handle I/O, SYS_PTY_IOCTL argument table, inherited-row references); real devpts_native.cpp, devpts.cpp, pty.cpp.
+add_host_test(devpts_native_lg)
+target_compile_definitions(test_devpts_native_lg PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_devpts_native_lg
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tty/devpts_native.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tty/devpts.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tty/pty.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_mux.cpp"
+)
+# LG-pty-terminal: duet-term's VT100/xterm core (userland/native-apps/duet-term/vt.h, the shipped header): text/wrap/scrollback, cursor + erase + insert/delete, SGR, scroll regions, alternate screen, UTF-8, replies, key encoding, resize, seeded random input under the sanitizers.
+add_host_test(duet_term_vt_lg)
+# LG-pty-terminal: duet-term's generated glyph table (font8x8_data.h) equals the kernel's Font8x8Lookup for all 256 codes.
+add_host_test(duet_term_font_lg)
+target_sources(test_duet_term_font_lg PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/font8x8.cpp")

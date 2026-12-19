@@ -2562,6 +2562,27 @@ enum SyscallNumber : u64
     // file. The handle cursor is neither used nor moved; pipes fail.
     // Requires kCapFsWrite (cap_table.def), like SYS_FILE_WRITE.
     SYS_FILE_WRITE_AT = 243,
+
+    // SYS_PTY_IOCTL - terminal control on a pseudo-terminal handle.
+    //   rdi = opaque file handle from SYS_FILE_OPEN("/dev/ptmx") (master)
+    //         or SYS_FILE_OPEN("/dev/pts/<N>") (slave), or one inherited
+    //         as stdio through SYS_PROCESS_SPAWN_EX
+    //   rsi = request (low 32 bits): TIOCGPTN 0x80045430, TIOCSPTLCK
+    //         0x40045431, TIOCGWINSZ 0x5413, TIOCSWINSZ 0x5414, TCGETS
+    //         0x5401, TCSETS 0x5402, TCSETSW 0x5403, TCSETSF 0x5404,
+    //         FIONREAD 0x541B, and the DuetOS readiness query
+    //         kIoctlDuetPtyPoll 0x80044450 (u32 mask: 0x1 readable,
+    //         0x4 writable, 0x8 error, 0x10 hangup)
+    //   rdx = user pointer to the request's argument
+    //   r10 = byte size of the argument; must equal the request's size
+    //         (u32 = 4, winsize = 8, PtyTermios = 20)
+    // Returns 0, or a negative errno: -EBADF (dead handle), -ENOTTY (not
+    // a pseudo-terminal, or the request does not apply to this end),
+    // -EINVAL (bad size or value), -EFAULT (bad user pointer).
+    // Reads and writes on these handles never block: SYS_FILE_READ
+    // returns u64(-1) when nothing is readable and SYS_FILE_WRITE returns
+    // 0 when the peer ring is full; callers wait with kIoctlDuetPtyPoll.
+    SYS_PTY_IOCTL = 244,
 };
 
 // Vulkan syscall op-codes. Used as the `rdi` value to SYS_VK_CALL

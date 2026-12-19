@@ -692,7 +692,18 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md); the wiki's KDF
   integration in `kernel/apps/terminal.{h,cpp}` and CRLF/CSI/UTF-8 line-editing
   improvements in `userland/shell/shell.c`
   (`tests/host/test_apps_i18n_terminal_wave22.cpp`).
-- **Remaining (`Owner: userland/shell/`):** full interactive VT100/xterm ring-3 graphical terminal client.
+- **Today (2026-12-19, lane LG-pty-terminal):** the native ABI reaches PTYs (`SYS_FILE_OPEN` of `/dev/ptmx` and
+  `/dev/pts/<N>` gives a `DevPts` file handle with non-blocking read/write, stdio inheritance through
+  `SYS_PROCESS_SPAWN_EX`, and `SYS_PTY_IOCTL` 244 for termios / winsize / readiness;
+  `kernel/drivers/tty/devpts_native.{h,cpp}`, `tests/host/test_devpts_native_lg.cpp`), and
+  `userland/native-apps/duet-term/` is a ring-3 VT100/xterm terminal window that runs `/bin/usershell.elf` on a PTY
+  (`svc start duet-term`; `tests/host/test_duet_term_vt_lg.cpp`, `test_duet_term_font_lg.cpp`). The boot smoke
+  requires `[pty-probe] PASS`. Details and limits: [Native-Apps](../tooling/Native-Apps.md).
+- **Remaining (`Owner: userland/native-apps/duet-term/`):** make it the default terminal and close its gaps: a
+  Start-menu / taskbar entry and more than one instance (today it is one service row); a kernel wait that covers
+  "window message or PTY readable" so the client and libc stop polling; signal delivery to the foreground program
+  (`SIGINT` / `SIGHUP` / `SIGWINCH`); text selection and mouse reporting; glyphs beyond Latin-1 and double-width
+  cells; a capability profile narrower than the trusted service profile. The kernel `Terminal` app stays until then.
 
 ### PNG / JPEG / PDF / video viewers
 

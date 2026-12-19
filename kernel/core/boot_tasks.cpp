@@ -1547,6 +1547,15 @@ void KbdReaderTask(void*)
         // than by raw KeyCode (previously ext keys at
         // 0x100+ wrapped to collide with low ASCII).
         duetos::drivers::video::WindowInputTrackKey(vk ? vk : static_cast<duetos::u16>(ev.code), !ev.is_release);
+        // Shift / Ctrl / Alt arrive as modifier-only transitions with no
+        // key code of their own, so the line above never records them.
+        // Mirror the event's modifier mask onto VK_SHIFT (0x10),
+        // VK_CONTROL (0x11) and VK_MENU (0x12): SYS_WIN_GET_KEYSTATE is the
+        // only way a ring-3 window learns which modifier accompanies a
+        // WM_KEYDOWN (a terminal emulator needs it for every Ctrl chord).
+        duetos::drivers::video::WindowInputTrackKey(0x10, (ev.modifiers & kKeyModShift) != 0);
+        duetos::drivers::video::WindowInputTrackKey(0x11, (ev.modifiers & kKeyModCtrl) != 0);
+        duetos::drivers::video::WindowInputTrackKey(0x12, (ev.modifiers & kKeyModAlt) != 0);
         // Record a real key's release for the auto-repeat run detector
         // below (it keys off the release->re-press gap). Modifier-only
         // transitions (kKeyNone) carry no VK and are skipped.
@@ -2103,6 +2112,12 @@ void KbdReaderTask(void*)
                 (active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::notes::NotesWindow());
             const bool terminal_focused = (active != duetos::drivers::video::kWindowInvalid &&
                                            active == duetos::apps::terminal::TerminalWindow());
+            // A window owned by a ring-3 process gets the chord itself
+            // (WM_KEYDOWN 'C' with Ctrl held): a terminal emulator turns
+            // it into ETX for its PTY, a Win32 app into "copy". The
+            // kernel shell is not what the user is talking to.
+            const bool ring3_focused = (active != duetos::drivers::video::kWindowInvalid &&
+                                        duetos::drivers::video::WindowOwnerPid(active) > 0);
             duetos::drivers::video::CompositorUnlock();
             if (notes_focused)
             {
@@ -2111,21 +2126,29 @@ void KbdReaderTask(void*)
                 SerialWrite("[ui] ^C copy notes -> clipboard\n");
                 continue;
             }
-            if (terminal_focused)
+            if (!ring3_focused)
             {
-                // ShellInterruptLine: clears the typed line, prints
-                // "^C", and redraws the prompt — readline-style. It
-                // also latches g_interrupt so any command starting in
-                // the same tick sees the signal.
-                duetos::core::ShellInterruptLine();
-                SerialWrite("[ui] ^C line-cancel\n");
+                if (terminal_focused)
+                {
+                    // ShellInterruptLine: clears the typed line, prints
+                    // "^C", and redraws the prompt — readline-style. It
+                    // also latches g_interrupt so any command starting in
+                    // the same tick sees the signal.
+                    duetos::core::ShellInterruptLine();
+                    SerialWrite("[ui] ^C line-cancel\n");
+                }
+                else
+                {
+                    duetos::core::ShellInterrupt();
+                    SerialWrite("[ui] ^C\n");
+                }
+                continue;
             }
-            else
-            {
-                duetos::core::ShellInterrupt();
-                SerialWrite("[ui] ^C\n");
-            }
-            continue;
+            // Ring-3 window focused: no `continue`. No later chord claims
+            // plain Ctrl+C, so the event reaches the PE-routed block below
+            // and is posted like every other Ctrl chord: WM_KEYDOWN 'C' and
+            // WM_CHAR 'c', with VK_CONTROL down in the key-state table.
+            SerialWrite("[ui] ^C -> ring-3 window\n");
         }
         // Ctrl+Shift+V — rotate the clipboard history one step.
         // Bring the most recently displaced clip back to the

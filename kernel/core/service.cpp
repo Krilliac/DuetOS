@@ -60,6 +60,16 @@ constexpr ServiceDesc kManifest[] = {
     // after netd; retries connect while netd finishes binding.
     {"netd_probe", "/bin/netd_probe", ServiceKind::NativeElf, ServiceRestartPolicy::Never, true,
      &duetos::fs::RamfsNetdProbeBytes, &duetos::fs::RamfsNetdProbeSize},
+    // Oneshot: opens a native pseudo-terminal pair, runs /bin/usershell.elf
+    // on the slave as stdio, and asserts the round trip (banner, a builtin,
+    // a program started by the shell, hangup on exit).
+    {"pty_probe", "/bin/pty_probe", ServiceKind::NativeElf, ServiceRestartPolicy::Never, true,
+     &duetos::fs::RamfsPtyProbeBytes, &duetos::fs::RamfsPtyProbeSize},
+    // The windowed terminal emulator. Not started at boot: the user opens it
+    // with `svc start duet-term`; it exits when its shell exits or its
+    // window is closed.
+    {"duet-term", "/bin/duet-term", ServiceKind::NativeElf, ServiceRestartPolicy::Never, false,
+     &duetos::fs::RamfsDuetTermBytes, &duetos::fs::RamfsDuetTermSize},
 };
 
 constexpr u32 kManifestCount = static_cast<u32>(sizeof(kManifest) / sizeof(kManifest[0]));

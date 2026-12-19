@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Generate duet-term's glyph table from the kernel's 8x8 font.
+
+The ring-3 terminal emulator renders its own character cells, so it needs the
+glyph bitmaps in its own image; the kernel's table (font8x8.cpp) is not
+reachable from user mode.  Rather than keep a second hand-maintained font,
+this script reads kernel/drivers/video/font8x8.cpp and writes
+userland/native-apps/duet-term/font8x8_data.h: one 8-byte bitmap for each of
+the 256 byte codes, exactly what ``Font8x8Lookup`` returns for that code.
+
+    python3 tools/build/gen-duet-term-font.py           # rewrite the header
+    python3 tools/build/gen-duet-term-font.py --check   # fail if it is stale
+
+The host test ``duet_term_font_lg`` compares every code of the committed
+header against the real ``Font8x8Lookup``, so a parsing mistake here, or a
+font edit without a regenerated header, fails the build's test run.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+SOURCE = REPO / "kernel" / "drivers" / "video" / "font8x8.cpp"
+OUTPUT = REPO / "userland" / "native-apps" / "duet-term" / "font8x8_data.h"
+
+SINGLE_RE = re.compile(r"constinit const u8 (\w+)\[8\]\s*=\s*\{([^{}]*)\};")
+TABLE_RE = re.compile(r"constinit const u8 (\w+)\[(\w+)\]\[8\]\s*=\s*\{((?:[^{}]|\{[^{}]*\})*)\};")
+ROW_RE = re.compile(r"\{([^{}]*)\}")
+CASE_RE = re.compile(r"case\s+'((?:\\.|[^'\\]))'\s*:")
+RETURN_RE = re.compile(r"return\s+(\w+)\s*;")
+ESCAPES = {"\\\\": "\\", "\\'": "'", '\\"': '"'}
+
+
+def strip_comments(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    return re.sub(r"//[^\n]*", "", text)
+
+
+def parse_bytes(body: str, what: str) -> list[int]:
+    values = [int(token, 0) for token in body.replace("\n", " ").split(",") if token.strip()]
+    if len(values) != 8 or any(v < 0 or v > 0xFF for v in values):
+        raise SystemExit(f"gen-duet-term-font: {what}: expected 8 bytes, got {values}")
+    return values
+
+
+def load_glyphs(text: str) -> list[list[int]]:
+    singles = {name: parse_bytes(body, name) for name, body in SINGLE_RE.findall(text)}
+    tables: dict[str, list[list[int]]] = {}
+    for name, count, body in TABLE_RE.findall(text):
+        rows = [parse_bytes(row, f"{name}[{i}]") for i, row in enumerate(ROW_RE.findall(body))]
+        if len(rows) != int(count, 0):
+            raise SystemExit(f"gen-duet-term-font: {name}: declared {count} rows, parsed {len(rows)}")
+        tables[name] = rows
+    for required in ("kGlyphBox",):
+        if required not in singles:
+            raise SystemExit(f"gen-duet-term-font: {required} not found in {SOURCE}")
+    for required, rows in (("kLowercase", 26), ("kLatin1", 0x60)):
+        if len(tables.get(required, [])) != rows:
+            raise SystemExit(f"gen-duet-term-font: table {required} missing or not {rows} rows")
+
+    lookup = text.split("const u8* Font8x8Lookup(char ch)", 1)
+    if len(lookup) != 2:
+        raise SystemExit("gen-duet-term-font: Font8x8Lookup not found")
+    switch = lookup[1].split("switch (ch)", 1)
+    if len(switch) != 2:
+        raise SystemExit("gen-duet-term-font: the lookup switch was not found")
+
+    # The lookup's fixed shape: Latin-1 table, C1 block -> box, lowercase
+    # table, then a switch whose default is the box.
+    glyphs: list[list[int] | None] = [None] * 256
+    pending: list[int] = []
+    for token in re.finditer(r"case\s+'(?:\\.|[^'\\])'\s*:|return\s+\w+\s*;|default\s*:", switch[1]):
+        piece = token.group(0)
+        case = CASE_RE.match(piece)
+        if case:
+            literal = case.group(1)
+            pending.append(ord(ESCAPES.get(literal, literal)))
+            continue
+        if piece.startswith("default"):
+            break
+        name = RETURN_RE.match(piece).group(1)
+        if name not in singles:
+            raise SystemExit(f"gen-duet-term-font: switch returns unknown glyph {name}")
+        for code in pending:
+            if glyphs[code] is not None:
+                raise SystemExit(f"gen-duet-term-font: code {code:#x} mapped twice")
+            glyphs[code] = singles[name]
+        pending = []
+    if pending:
+        raise SystemExit("gen-duet-term-font: case labels with no return before default")
+
+    for code in range(256):
+        if code >= 0xA0:
+            glyphs[code] = tables["kLatin1"][code - 0xA0]
+        elif code >= 0x80:
+            glyphs[code] = singles["kGlyphBox"]
+        elif ord("a") <= code <= ord("z"):
+            glyphs[code] = tables["kLowercase"][code - ord("a")]
+        elif glyphs[code] is None:
+            glyphs[code] = singles["kGlyphBox"]
+    return [g for g in glyphs if g is not None]
+
+
+def render(glyphs: list[list[int]]) -> str:
+    lines = [
+        "#ifndef DUET_TERM_FONT8X8_DATA_H",
+        "#define DUET_TERM_FONT8X8_DATA_H",
+        "",
+        "/*",
+        " * GENERATED by tools/build/gen-duet-term-font.py from",
+        " * kernel/drivers/video/font8x8.cpp -- do not edit by hand.",
+        " *",
+        " * kDuetTermFont8x8[code] is the 8-row bitmap Font8x8Lookup returns for the",
+        " * byte `code` (bit 7 = leftmost pixel). Codes with no glyph hold the",
+        " * filled-box placeholder. Checked against the kernel font by the host test",
+        " * duet_term_font_lg.",
+        " */",
+        "",
+        "#include <stdint.h>",
+        "",
+        "static const uint8_t kDuetTermFont8x8[256][8] = {",
+    ]
+    for code, glyph in enumerate(glyphs):
+        body = ", ".join(f"0x{b:02X}" for b in glyph)
+        lines.append(f"    {{{body}}}, /* 0x{code:02X} */")
+    lines += ["};", "", "#endif /* DUET_TERM_FONT8X8_DATA_H */", ""]
+    return "\n".join(lines)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--check", action="store_true", help="verify the committed header instead of writing it")
+    args = parser.parse_args()
+
+    glyphs = load_glyphs(strip_comments(SOURCE.read_text(encoding="utf-8")))
+    if len(glyphs) != 256:
+        raise SystemExit(f"gen-duet-term-font: built {len(glyphs)} glyphs, expected 256")
+    text = render(glyphs)
+    if args.check:
+        current = OUTPUT.read_text(encoding="utf-8") if OUTPUT.exists() else ""
+        if current.replace("\r\n", "\n") != text:
+            print(f"gen-duet-term-font: {OUTPUT.relative_to(REPO)} is stale; rerun without --check", file=sys.stderr)
+            return 1
+        print("gen-duet-term-font: header is current (256 glyphs)")
+        return 0
+    OUTPUT.write_bytes(text.encode("ascii"))
+    print(f"gen-duet-term-font: wrote {OUTPUT.relative_to(REPO)} (256 glyphs)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

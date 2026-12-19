@@ -4913,6 +4913,14 @@
   },
   {
     "abi": "native",
+    "number": 244,
+    "name": "SYS_PTY_IOCTL",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
     "number": 512,
     "name": "native_gapfill_0x200",
     "status": "translated",

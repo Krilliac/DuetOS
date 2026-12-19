@@ -219,6 +219,7 @@ duetos_embed_blob(generated_usershell_elf.h
         "${CMAKE_SOURCE_DIR}/userland/libc/src/setjmp.S"
         "${CMAKE_SOURCE_DIR}/userland/libc/include/duet/syscall.h"
         "${CMAKE_SOURCE_DIR}/userland/libc/include/duet/socket.h"
+        "${CMAKE_SOURCE_DIR}/userland/libc/include/duet/pty.h"
         "${CMAKE_SOURCE_DIR}/userland/libc/include/string.h"
         "${CMAKE_SOURCE_DIR}/userland/libc/include/setjmp.h"
         "${CMAKE_SOURCE_DIR}/userland/libc/include/unistd.h"
@@ -244,6 +245,7 @@ set(DUETOS_NATIVE_APP_LIBC_DEPS
     "${CMAKE_SOURCE_DIR}/userland/libc/src/stdio.c"
     "${CMAKE_SOURCE_DIR}/userland/libc/include/duet/syscall.h"
     "${CMAKE_SOURCE_DIR}/userland/libc/include/duet/socket.h"
+    "${CMAKE_SOURCE_DIR}/userland/libc/include/duet/pty.h"
     "${CMAKE_SOURCE_DIR}/userland/libc/include/string.h"
     "${CMAKE_SOURCE_DIR}/userland/libc/include/setjmp.h"
     "${CMAKE_SOURCE_DIR}/userland/libc/include/stdio.h"
@@ -273,6 +275,8 @@ duetos_native_app(nat_sysinfo)
 duetos_native_app(duet-pkg)
 duetos_native_app(netd)
 duetos_native_app(netd_probe)
+duetos_native_app(pty_probe)
+duetos_native_app(duet-term)
 
 # Build-tree-only service package artifacts.  These binaries are not added to
 # ramfs and this target does not publish or activate a service.  It gives the

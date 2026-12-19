@@ -8,6 +8,7 @@
  */
 
 #include "duet/syscall.h"
+#include "duet/pty.h"
 #include "duet/service_control.h"
 #include "duet/service_endpoint.h"
 #include "string.h"
@@ -151,6 +152,123 @@ int duet_process_wait(unsigned long proc_handle, unsigned int* out_exit_code)
     }
 }
 
+unsigned long duet_file_open(const char* path)
+{
+    if (path == NULL)
+        return 0;
+    long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long)DUET_SYS_FILE_OPEN), "D"(path), "S"((long)strlen(path))
+                     : "memory", "rcx", "r11");
+    return (rv <= 0) ? 0UL : (unsigned long)rv;
+}
+
+long duet_pty_ioctl(unsigned long handle, unsigned long request, void* arg, size_t arg_len)
+{
+    long rv;
+    __asm__ volatile("mov %5, %%r10\n\t"
+                     "int $0x80"
+                     : "=a"(rv)
+                     : "a"((long)DUET_SYS_PTY_IOCTL), "D"(handle), "S"(request), "d"(arg), "r"((long)arg_len)
+                     : "r10", "rcx", "r11", "memory");
+    return rv;
+}
+
+unsigned duet_pty_poll(unsigned long handle)
+{
+    uint32_t mask = 0;
+    if (duet_pty_ioctl(handle, DUET_PTY_IOC_POLL, &mask, sizeof(mask)) != 0)
+        return DUET_PTY_POLLERR | DUET_PTY_POLLHUP;
+    return mask;
+}
+
+int duet_isatty(unsigned long handle)
+{
+    uint32_t mask = 0;
+    return duet_pty_ioctl(handle, DUET_PTY_IOC_POLL, &mask, sizeof(mask)) == 0;
+}
+
+int duet_pty_open_master(unsigned long* out_master, unsigned* out_index)
+{
+    if (out_master == NULL || out_index == NULL)
+        return -1;
+    *out_master = 0;
+    *out_index = 0;
+    unsigned long master = duet_file_open("/dev/ptmx");
+    if (master == 0)
+        return -1;
+    uint32_t unlock = 0;
+    uint32_t index = 0;
+    if (duet_pty_ioctl(master, DUET_TIOCSPTLCK, &unlock, sizeof(unlock)) != 0 ||
+        duet_pty_ioctl(master, DUET_TIOCGPTN, &index, sizeof(index)) != 0)
+    {
+        (void)duet_handle_close(master);
+        return -1;
+    }
+    *out_master = master;
+    *out_index = index;
+    return 0;
+}
+
+unsigned long duet_pty_open_slave(unsigned index)
+{
+    char path[24] = "/dev/pts/";
+    char digits[12];
+    size_t n = 0;
+    do
+    {
+        digits[n++] = (char)('0' + (index % 10U));
+        index /= 10U;
+    } while (index != 0U);
+    size_t pos = 9;
+    while (n > 0)
+        path[pos++] = digits[--n];
+    path[pos] = '\0';
+    return duet_file_open(path);
+}
+
+/* GAP: PTY handles have no blocking wait in the kernel, so the libc waits by
+ * polling readiness once per scheduler tick (SYS_SLEEP_MS rounds 1 ms up to
+ * two 10 ms ticks) -- revisit with a wait-queue-backed, cancellable wait on
+ * the PTY rings (the "Cooperative cancellation of blocked user waits"
+ * roadmap item covers the primitive). */
+#define DUET_PTY_WAIT_MS 1UL
+
+/* Wait until `handle` is readable. Returns 1 when readable, 0 at hangup
+ * (end of file), -1 when the handle is not a live PTY end. */
+static int pty_wait_readable(unsigned long handle)
+{
+    for (;;)
+    {
+        uint32_t mask = 0;
+        if (duet_pty_ioctl(handle, DUET_PTY_IOC_POLL, &mask, sizeof(mask)) != 0)
+            return -1;
+        if ((mask & DUET_PTY_POLLIN) != 0)
+            return 1;
+        if ((mask & (DUET_PTY_POLLHUP | DUET_PTY_POLLERR)) != 0)
+            return 0;
+        duet_sleep_ms(DUET_PTY_WAIT_MS);
+    }
+}
+
+/* Wait until `handle` accepts output. Returns 1 when writable, 0 when the
+ * handle is not a PTY end or the other side hung up. */
+static int pty_wait_writable(unsigned long handle)
+{
+    for (;;)
+    {
+        uint32_t mask = 0;
+        if (duet_pty_ioctl(handle, DUET_PTY_IOC_POLL, &mask, sizeof(mask)) != 0)
+            return 0;
+        if ((mask & (DUET_PTY_POLLHUP | DUET_PTY_POLLERR)) != 0)
+            return 0;
+        if ((mask & DUET_PTY_POLLOUT) != 0)
+            return 1;
+        duet_sleep_ms(DUET_PTY_WAIT_MS);
+    }
+}
+
 ssize_t write(int fd, const void* buf, size_t len)
 {
     if (fd < 0 || fd > 2)
@@ -170,6 +288,11 @@ ssize_t write(int fd, const void* buf, size_t len)
             if (chunk > 4096u)
                 chunk = 4096u;
             long n = duet_handle_write(h, p + done, chunk);
+            /* A pseudo-terminal whose reader is behind reports 0: wait for
+             * room instead of dropping the rest. A pipe never does this
+             * (it blocks in the kernel; 0 there means no reader is left). */
+            if (n == 0 && pty_wait_writable(h))
+                continue;
             if (n <= 0)
                 return (done > 0) ? (ssize_t)done : -1;
             done += (size_t)n;
@@ -193,7 +316,22 @@ ssize_t read(int fd, void* buf, size_t len)
     {
         if (len == 0)
             return 0;
-        return (ssize_t)duet_handle_read(h, buf, len);
+        long n = duet_handle_read(h, buf, len);
+        if (n >= 0)
+            return (ssize_t)n;
+        /* -1 is a pipe error, or a pseudo-terminal with nothing to read yet
+         * (its reads never block in the kernel). Wait on a PTY; a second
+         * failure with input pending is a real error. */
+        for (int attempt = 0; attempt < 2; ++attempt)
+        {
+            const int ready = pty_wait_readable(h);
+            if (ready <= 0)
+                return (ssize_t)ready;
+            n = duet_handle_read(h, buf, len);
+            if (n >= 0)
+                return (ssize_t)n;
+        }
+        return -1;
     }
     long rv;
     __asm__ volatile("int $0x80"
