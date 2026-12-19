@@ -269,6 +269,23 @@ bool ParseRamVolPath(const ::duetos::core::Process* proc, const char* path, char
     return ::duetos::fs::FsWatchVolume{static_cast<u32>(backend), handle};
 }
 
+// Publish kModify for a content change made through an open handle. Only
+// RamVol (full path) and FAT32 (in-volume path, empty when it outgrew the
+// handle buffer) handles carry the path a watch is keyed on.
+// GAP: DuetFS and NTFS handles store no path (node id / MFT reference only),
+// so a write or truncate through such a handle publishes no kModify; a
+// path-addressed truncate does (TruncateForProcess(path)).
+void PublishHandleModify(const ::duetos::core::Process::Win32FileHandle& h)
+{
+    using ::duetos::core::Process;
+    if (h.kind == Process::FsBackingKind::RamVol)
+        ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::RamVol, 0), h.ramvol_path,
+                                             ::duetos::fs::FsWatchMask::kModify);
+    else if (h.kind == Process::FsBackingKind::Fat32 && h.fat32_path[0] != '\0')
+        ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::Fat32, h.fat32_volume_idx), h.fat32_path,
+                                             ::duetos::fs::FsWatchMask::kModify);
+}
+
 duetos::fs::duetfs::Device DuetFsDeviceFor(u32 block_handle)
 {
     return duetos::fs::duetfs::DeviceForMountHandle(block_handle);
@@ -1248,6 +1265,7 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         h.cursor += static_cast<u64>(wrote);
         if (!operation.CommitMutable(h))
             return u64(-1);
+        PublishHandleModify(h);
         return static_cast<u64>(wrote);
     }
 
@@ -1371,6 +1389,7 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         h.cursor += u64(wrote);
         if (!operation.CommitMutable(h))
             return u64(-1);
+        PublishHandleModify(h);
         ::duetos::core::RecordFsWrite(proc, u64(wrote));
         return u64(wrote);
     }
@@ -1396,6 +1415,7 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         h.cursor += u64(wrote);
         if (!operation.CommitMutable(h))
             return u64(-1);
+        PublishHandleModify(h);
         ::duetos::core::RecordFsWrite(proc, u64(wrote));
         return u64(wrote);
     }
@@ -1419,6 +1439,7 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         h.cursor += u64(wrote);
         if (!operation.CommitMutable(h))
             return u64(-1);
+        PublishHandleModify(h);
         ::duetos::core::RecordFsWrite(proc, u64(wrote));
         return u64(wrote);
     }
@@ -1442,6 +1463,7 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
                               u64(wrote));
     if (!operation.CommitMutable(h))
         return u64(-1);
+    PublishHandleModify(h);
     ::duetos::core::RecordFsWrite(proc, u64(wrote));
     return u64(wrote);
 }
@@ -1501,6 +1523,7 @@ u64 TruncateForProcess(::duetos::core::Process* proc, u64 handle, i64 new_size)
             return u64(-1);
         PageCacheNoteBackingTruncate(BackingIdentityOf(Process::kLinuxFdBackingRamVol, 0, ram_node, 0), h.ramvol_path,
                                      target_size);
+        PublishHandleModify(h);
         return 0;
     }
 
@@ -1551,6 +1574,7 @@ u64 TruncateForProcess(::duetos::core::Process* proc, u64 handle, i64 new_size)
 
     if (!operation.CommitMutable(h))
         return u64(-1);
+    PublishHandleModify(h);
     return 0;
 }
 
@@ -2288,8 +2312,7 @@ bool AllowRenameEndpoints(const char* src, const char* dst)
 
 void PublishRenameWatch(::duetos::fs::FsWatchVolume volume, const char* src, const char* dst)
 {
-    ::duetos::fs::FsWatchPublishOnVolume(volume, src, ::duetos::fs::FsWatchMask::kMovedFrom);
-    ::duetos::fs::FsWatchPublishOnVolume(volume, dst, ::duetos::fs::FsWatchMask::kMovedTo);
+    ::duetos::fs::FsWatchPublishRename(volume, src, dst);
 }
 } // namespace
 
@@ -2535,6 +2558,8 @@ bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new
                 ::duetos::core::Process::kLinuxFdBackingDuetFs, resolved.duetfs_block_handle, resolved.duetfs_node_id,
                 duetos::fs::duetfs::DuetFsNodeGeneration(resolved.duetfs_block_handle, resolved.duetfs_node_id)),
             nullptr, new_size);
+        ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::DuetFs, resolved.duetfs_block_handle), duet_sub,
+                                             ::duetos::fs::FsWatchMask::kModify);
         return true;
     }
     u32 ntfs_handle = 0;
@@ -2556,6 +2581,8 @@ bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new
         PageCacheNoteBackingTruncate(
             BackingIdentityNtfs(ntfs_handle, NtfsFullMftReference(entry.mft_reference, entry.sequence)), nullptr,
             new_size);
+        ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::Ntfs, ntfs_handle), ntfs_sub,
+                                             ::duetos::fs::FsWatchMask::kModify);
         return true;
     }
     char rv_abs[kPathMax];
@@ -2570,6 +2597,8 @@ bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new
             return false;
         PageCacheNoteBackingTruncate(BackingIdentityOf(::duetos::core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0),
                                      rv_abs, new_size);
+        ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::RamVol, 0), rv_abs,
+                                             ::duetos::fs::FsWatchMask::kModify);
         return true;
     }
     u32 disk_idx = 0;
@@ -2588,6 +2617,8 @@ bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new
     if (fat32::Fat32TruncateChecked(vol, disk_rest, 0, 0, new_size, &before, nullptr) != fat32::Fat32CheckedStatus::Ok)
         return false;
     PageCacheNoteBackingTruncate(BackingIdentityFat32(disk_idx, before), disk_rest, new_size);
+    ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::Fat32, disk_idx), disk_rest,
+                                         ::duetos::fs::FsWatchMask::kModify);
     return true;
 }
 

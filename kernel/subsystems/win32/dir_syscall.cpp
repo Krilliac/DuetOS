@@ -29,6 +29,7 @@
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "sched/sched.h"
+#include "subsystems/win32/dir_notify_quota.h"
 #include "sync/spinlock.h"
 #include "syscall/syscall.h"
 #include "util/string.h"
@@ -142,8 +143,6 @@ void SysDirClose(core::Process* proc, u64 handle)
 
 namespace
 {
-
-constexpr u32 kDirNotifyPoolCap = 8;
 
 struct DirNotifySub
 {
@@ -310,6 +309,11 @@ void Win32DirNotifyPublish(const char* path, u32 watch_mask)
             match = PathParentMatches(s.path, path);
         if (!match)
             continue;
+        // One-shot subscription: keep the FIRST pending record. A later publish (a
+        // write right after a create or rename) must not overwrite it, or the
+        // ADDED / RENAMED record would be lost before the waiter consumes it.
+        if (s.last_action != 0)
+            continue;
         // Record event into the slot (single-event-per-call v0).
         const char* leaf = PathLeaf(path);
         u32 li = 0;
@@ -355,7 +359,13 @@ i64 SysDirNotify(u64 handle, u64 filter, u64 watch_subtree, u64 user_buf, u64 bu
     const sync::IrqFlags notify_flags = sync::SpinLockAcquire(g_dir_notify_lock);
     i32 sub_idx = -1;
     u64 sub_generation = 0;
-    for (u32 i = 0; i < kDirNotifyPoolCap; ++i)
+    // Per-owner quota plus a reserve for owners with no subscription yet, so one
+    // process cannot hold every slot while blocked (deep-pass B-S23).
+    u32 owned_slots = 0;
+    u32 free_slots = 0;
+    DirNotifyCount(g_dir_notify_pool, kDirNotifyPoolCap, proc, &owned_slots, &free_slots);
+    const bool admitted = DirNotifyAdmit(owned_slots, free_slots);
+    for (u32 i = 0; admitted && i < kDirNotifyPoolCap; ++i)
     {
         if (!g_dir_notify_pool[i].in_use && g_dir_notify_pool[i].generation != kSaturatedNotifySequence)
         {

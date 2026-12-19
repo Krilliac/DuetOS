@@ -24,6 +24,7 @@ FsWatchSinkFn g_fs_watch_sinks[kFsWatchMaxSinks] = {};
 u32 g_fs_watch_count = 0;
 FsWatchVolumeSinkFn g_fs_watch_volume_sinks[kFsWatchMaxSinks] = {};
 u32 g_fs_watch_volume_count = 0;
+u32 g_fs_watch_cookie = 0;
 
 } // namespace
 
@@ -88,6 +89,22 @@ void FsWatchPublishOnVolume(FsWatchVolume volume, const char* path, u32 mask)
         snapshot[i](path, mask);
     for (u32 i = 0; i < volume_count; ++i)
         volume_snapshot[i](volume, path, mask);
+}
+
+u32 FsWatchNewCookie()
+{
+    // Starts at 1; skips 0 on wrap because 0 means "no cookie".
+    u32 c = __atomic_add_fetch(&g_fs_watch_cookie, 1u, __ATOMIC_RELAXED);
+    while (c == 0)
+        c = __atomic_add_fetch(&g_fs_watch_cookie, 1u, __ATOMIC_RELAXED);
+    return c;
+}
+
+void FsWatchPublishRename(FsWatchVolume volume, const char* src, const char* dst)
+{
+    volume.cookie = FsWatchNewCookie();
+    FsWatchPublishOnVolume(volume, src, FsWatchMask::kMovedFrom);
+    FsWatchPublishOnVolume(volume, dst, FsWatchMask::kMovedTo);
 }
 
 void FsWatchPublish(const char* path, u32 mask)

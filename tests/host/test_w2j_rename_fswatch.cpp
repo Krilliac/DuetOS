@@ -43,6 +43,7 @@
 #include "proc/process.h"
 #include "security/canary.h"
 #include "subsystems/linux/cgroup_linux.h"
+#include "subsystems/linux/fs_modify_notify.h"
 #include "subsystems/linux/linux_file_mmap.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "sync/spinlock.h"
@@ -237,6 +238,17 @@ namespace duetos::fs
 void FsWatchPublishOnVolume(FsWatchVolume volume, const char* path, u32 mask)
 {
     g_events.push_back(WatchEvent{volume, path, mask});
+}
+u32 FsWatchNewCookie()
+{
+    static u32 next = 0;
+    return ++next;
+}
+// PublishLinuxFdModify (DoFtruncate) maps a DuetFS fd path back to its volume;
+// these tests drive no ftruncate, so mapping simply fails.
+bool VfsMapPathForProcess(const core::Process*, const char*, u64, VfsBackendTarget*)
+{
+    return false;
 }
 // Legacy path-only publisher (the pre-fix sites used it): no volume.
 void FsWatchPublish(const char* path, u32 mask)
@@ -679,6 +691,15 @@ void TestRamVolExchange()
     EXPECT_EQ(ReadRam("/tmp/a"), std::string("BBB"));
     EXPECT_EQ(ReadRam("/tmp/b"), std::string("AAA"));
     EXPECT_EQ(g_events.size(), static_cast<std::size_t>(4)); // a move each way
+    // B50: each rename (one move each way) pairs its two halves with one cookie.
+    if (g_events.size() == 4)
+    {
+        EXPECT_TRUE(g_events[0].volume.cookie != 0u);
+        EXPECT_EQ(g_events[0].volume.cookie, g_events[1].volume.cookie);
+        EXPECT_TRUE(g_events[2].volume.cookie != 0u);
+        EXPECT_EQ(g_events[2].volume.cookie, g_events[3].volume.cookie);
+        EXPECT_TRUE(g_events[0].volume.cookie != g_events[2].volume.cookie);
+    }
 
     // Across directories, then back.
     EXPECT_TRUE(fs::RamVolMkdir("/tmp/d"));

@@ -8054,3 +8054,14 @@ add_test(
     COMMAND Python3::Interpreter -B
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-trust-clock-wiring-contract.py"
 )
+
+# LG-fs-watch: rename cookie (B50), dir-notify per-owner quota (S23), fanotify
+# permission classes/masks refused (U13).
+add_host_test(fs_watch_policy_lg)
+target_compile_definitions(test_fs_watch_policy_lg PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_fs_watch_policy_lg PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/fs_watch.cpp")
+add_test(
+    NAME fs_watch_modify_publishers
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-fs-watch-modify-publishers.py"
+)

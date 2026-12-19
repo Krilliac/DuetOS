@@ -33,6 +33,7 @@
  *   mount_setattr     — modern mount API; static topology
  */
 
+#include "subsystems/linux/fs_modify_notify.h"
 #include "subsystems/linux/io_uring_enter_args.h"
 #include "subsystems/linux/linux_exit_work.h"
 #include "subsystems/linux/signal_deliver.h"
@@ -1099,6 +1100,9 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
         return kEIO;
     }
 
+    // Set once bytes landed in the destination; the kModify publish runs after
+    // the guards are released (sinks take their own locks).
+    bool destination_modified = false;
     const i64 operation_result = [&]() -> i64
     {
         if ((output_snapshot.flags & core::Process::kLinuxFdFlagCanary) != 0)
@@ -1289,6 +1293,7 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
         dst_off = dst_base + total;
         mm::KFree(stage);
         ::duetos::core::RecordFsWrite(p, total);
+        destination_modified = total > 0;
         if (same_ofd)
         {
             // When both arguments share one OFD, advance the shared OFD offset
@@ -1351,6 +1356,8 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
     exit_guards();
     core::LinuxFdAcquiredRelease(&output);
     core::LinuxFdAcquiredRelease(&input);
+    if (destination_modified)
+        PublishLinuxFdModify(p, output_snapshot);
     return operation_result;
 }
 

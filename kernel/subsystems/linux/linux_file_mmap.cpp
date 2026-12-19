@@ -156,6 +156,8 @@ i64 FileCtxRead(void* opaque, u64 offset, void* dst, u64 len, u64 file_size)
     return LinuxReadRegularVfsBytes(nullptr, ctx->snap, offset, dst, len);
 }
 
+// GAP: writable-mmap writeback publishes no FsWatchMask::kModify (no path-addressed
+// publish site here); an IN_MODIFY watcher does not see mmap stores.
 i64 FileCtxWrite(void* opaque, u64 offset, const void* src, u64 len, u64 file_size)
 {
     const auto* ctx = static_cast<const FileCtx*>(opaque);

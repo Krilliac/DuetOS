@@ -46,6 +46,8 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace
 {
@@ -493,6 +495,83 @@ void TestDeepJailPrefix()
     EXPECT_EQ(Drain(deep), 0u);
 }
 
+// Drain `who`'s queue as (mask, cookie) pairs.
+std::vector<std::pair<u32, u32>> DrainMaskCookie(core::Process* who)
+{
+    std::vector<std::pair<u32, u32>> out;
+    u8 buf[256];
+    while (true)
+    {
+        const i64 n = InotifyRead(g_inotify_idx[who], reinterpret_cast<u64>(buf), sizeof(buf), true);
+        if (n <= 0)
+            break;
+        u64 off = 0;
+        while (off + 16 <= static_cast<u64>(n))
+        {
+            u32 mask = 0;
+            u32 cookie = 0;
+            u32 name_len = 0;
+            std::memcpy(&mask, buf + off + 4, 4);
+            std::memcpy(&cookie, buf + off + 8, 4);
+            std::memcpy(&name_len, buf + off + 12, 4);
+            out.emplace_back(mask, cookie);
+            off += 16 + name_len;
+        }
+    }
+    return out;
+}
+
+// B50: the two halves of a rename carry one non-zero cookie, distinct renames
+// carry distinct cookies, and every other event has cookie 0.
+void TestRenameCookie()
+{
+    core::Process* trusted = &g_procs[0];
+    EXPECT_TRUE(Watch(trusted, "/disk/0/mv", kInMovedFrom | kInMovedTo | kInCreate) > 0);
+    (void)Drain(trusted);
+    const fs::FsWatchVolume vol = Vol(fs::VfsBackend::Fat32, 0);
+    fs::FsWatchPublishRename(vol, "/mv/a.txt", "/mv/b.txt");
+    fs::FsWatchPublishRename(vol, "/mv/c.txt", "/mv/d.txt");
+    fs::FsWatchPublishOnVolume(vol, "/mv/e.txt", kFsCreate);
+    const auto ev = DrainMaskCookie(trusted);
+    EXPECT_EQ(ev.size(), 5u);
+    if (ev.size() == 5)
+    {
+        EXPECT_EQ(ev[0].first, kInMovedFrom);
+        EXPECT_EQ(ev[1].first, kInMovedTo);
+        EXPECT_TRUE(ev[0].second != 0u);
+        EXPECT_EQ(ev[0].second, ev[1].second);
+        EXPECT_TRUE(ev[2].second != 0u);
+        EXPECT_EQ(ev[2].second, ev[3].second);
+        EXPECT_TRUE(ev[0].second != ev[2].second);
+        EXPECT_EQ(ev[4].second, 0u);
+    }
+}
+
+// A burst of identical events merges into one (Linux fsnotify), so IN_MODIFY
+// writes cannot overflow the ring and hide a later create or rename.
+void TestIdenticalEventsCoalesce()
+{
+    core::Process* trusted = &g_procs[0];
+    constexpr u32 kInModify = 0x2;
+    EXPECT_TRUE(Watch(trusted, "/disk/0/co", kInModify | kInCreate) > 0);
+    (void)Drain(trusted);
+    const fs::FsWatchVolume vol = Vol(fs::VfsBackend::Fat32, 0);
+    for (int i = 0; i < 100; ++i)
+        fs::FsWatchPublishOnVolume(vol, "/co/a.txt", fs::FsWatchMask::kModify);
+    fs::FsWatchPublishOnVolume(vol, "/co/b.txt", kFsCreate);
+    fs::FsWatchPublishOnVolume(vol, "/co/a.txt", fs::FsWatchMask::kModify);
+    fs::FsWatchPublishOnVolume(vol, "/co/c.txt", fs::FsWatchMask::kModify);
+    const auto ev = DrainMaskCookie(trusted);
+    EXPECT_EQ(ev.size(), 4u);
+    if (ev.size() == 4)
+    {
+        EXPECT_EQ(ev[0].first, kInModify);
+        EXPECT_EQ(ev[1].first, static_cast<u32>(kInCreate));
+        EXPECT_EQ(ev[2].first, kInModify);
+        EXPECT_EQ(ev[3].first, kInModify);
+    }
+}
+
 void TestDontFollowAndErrors()
 {
     core::Process* trusted = &g_procs[0];
@@ -523,6 +602,8 @@ int main()
     TestMountRootWatchSeesOnlyItsVolume();
     TestLegacyPathOnlyEventsStillDelivered();
     TestDeepJailPrefix();
+    TestRenameCookie();
+    TestIdenticalEventsCoalesce();
     TestDontFollowAndErrors();
     return duetos_host_test::finish_main("linux_inotify_namespace_deep");
 }

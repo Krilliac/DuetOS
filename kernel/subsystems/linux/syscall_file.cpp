@@ -687,6 +687,7 @@ i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, const char* leaf, const 
         return kENOTDIR;
 
     const bool open_canary = !pending_create && ::duetos::security::CanaryMatchesPath(leaf);
+    // GAP: an O_TRUNC open of an existing file publishes no FsWatchMask::kModify.
     if (!pending_create && (flags & kO_TRUNC) != 0)
     {
         if (fs::fat32::Fat32VolumeIsReadOnly(v))

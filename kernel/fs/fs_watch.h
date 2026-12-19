@@ -64,6 +64,12 @@ struct FsWatchVolume
 {
     u32 backend;
     u32 handle;
+    // Rename pairing cookie: the same non-zero value on the MovedFrom and
+    // MovedTo events of one rename (`FsWatchNewCookie()`), 0 for every other
+    // event. It rides with the volume so existing sink signatures stay put;
+    // it is not part of a watch's volume identity and sinks must not
+    // compare it when matching volumes.
+    u32 cookie = 0;
 };
 
 // `FsWatchVolume::backend` of events published without a volume
@@ -95,6 +101,15 @@ u32 FsWatchSinkCount();
 // or empty paths and zero masks. Drops the registry spinlock before
 // invoking sinks.
 void FsWatchPublish(const char* path, u32 mask);
+
+// Allocate a rename cookie: non-zero, unique among the last 2^32 - 1 calls.
+// Lock-free (atomic counter), safe from any context.
+u32 FsWatchNewCookie();
+
+// Publish a rename as a MovedFrom(src) / MovedTo(dst) pair that carries one
+// shared cookie, so consumers (inotify IN_MOVED_FROM/TO) can pair the halves.
+// `src` and `dst` are backend paths on `volume`.
+void FsWatchPublishRename(FsWatchVolume volume, const char* src, const char* dst);
 
 // Publish an event that happened on `volume`. Path-only sinks get
 // `(path, mask)`; volume-aware sinks also get `volume`. Same null /

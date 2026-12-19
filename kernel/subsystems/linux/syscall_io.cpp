@@ -24,6 +24,7 @@
 #include "subsystems/linux/cgroup_linux.h"
 #include "subsystems/linux/devpts_linux.h"
 #include "subsystems/linux/fanotify.h"
+#include "subsystems/linux/fs_modify_notify.h"
 #include "subsystems/linux/inotify.h"
 #include "subsystems/linux/linux_append_section.h"
 #include "subsystems/linux/linux_file_mmap.h"
@@ -104,10 +105,18 @@ i64 FinishRegularIo(core::LinuxFdIoGuard* guard, core::LinuxFdAcquired* acquired
 i64 FinishRegularWrite(core::Process* process, core::LinuxFdIoGuard* guard, core::LinuxFdAcquired* acquired,
                        u64 written, i64 result)
 {
+    // IN_MODIFY: copy the fd identity out before the reference is dropped, publish
+    // after the guard and reference are released (sinks take their own locks).
+    core::Process::LinuxFd modified{};
+    if (written != 0)
+        modified = acquired->snapshot;
     core::LinuxFdIoGuardExit(guard);
     core::LinuxFdAcquiredRelease(acquired);
     if (written != 0)
+    {
         core::RecordFsWrite(process, written);
+        PublishLinuxFdModify(process, modified);
+    }
     return result;
 }
 
