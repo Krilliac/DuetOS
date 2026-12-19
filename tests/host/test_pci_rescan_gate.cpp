@@ -204,15 +204,15 @@ void TestPciDeviceStaleIndexIsAbsent()
 {
     ResetTable(2);
     const pci::Device& live = pci::PciDevice(1);
-    EXPECT_EQ(live.vendor_id, 0x8001u);
+    EXPECT_EQ(u32{live.vendor_id}, 0x8001u);
     EXPECT_EQ(g_assert_fired, 0);
 
     // A reader that sampled count=2 before a rescan zeroed it.
     pci::g_device_count = 0;
     const pci::Device& stale = pci::PciDevice(1);
     EXPECT_EQ(g_assert_fired, 0);
-    EXPECT_EQ(stale.vendor_id, 0xFFFFu);
-    EXPECT_EQ(stale.class_code, 0u);
+    EXPECT_EQ(u32{stale.vendor_id}, 0xFFFFu);
+    EXPECT_EQ(u32{stale.class_code}, 0u);
 
     // Past the table itself is still a caller bug.
     (void)pci::PciDevice(pci::kMaxDevices);
@@ -224,13 +224,13 @@ void TestSnapshotCopiesAndRefuses()
     ResetTable(3);
     pci::Device out{};
     EXPECT_TRUE(pci::PciDeviceSnapshot(2, &out));
-    EXPECT_EQ(out.vendor_id, 0x8002u);
-    EXPECT_EQ(out.addr.bus, 2u);
+    EXPECT_EQ(u32{out.vendor_id}, 0x8002u);
+    EXPECT_EQ(u32{out.addr.bus}, 2u);
 
     pci::Device untouched{};
     untouched.vendor_id = 0x1234u;
     EXPECT_FALSE(pci::PciDeviceSnapshot(3, &untouched)); // past the live count
-    EXPECT_EQ(untouched.vendor_id, 0x1234u);
+    EXPECT_EQ(u32{untouched.vendor_id}, 0x1234u);
     EXPECT_FALSE(pci::PciDeviceSnapshot(pci::kMaxDevices, &untouched));
     EXPECT_FALSE(pci::PciDeviceSnapshot(0, nullptr));
 
@@ -239,10 +239,10 @@ void TestSnapshotCopiesAndRefuses()
     g_pause_calls = 0;
     EXPECT_FALSE(pci::PciDeviceSnapshot(0, &untouched));
     EXPECT_EQ(g_pause_calls, pci::kPciSnapshotTries);
-    EXPECT_EQ(untouched.vendor_id, 0x1234u);
+    EXPECT_EQ(u32{untouched.vendor_id}, 0x1234u);
     pci::detail::PciTableWriteEnd(pci::g_pci_table_seq);
     EXPECT_TRUE(pci::PciDeviceSnapshot(0, &untouched));
-    EXPECT_EQ(untouched.vendor_id, 0x8000u);
+    EXPECT_EQ(u32{untouched.vendor_id}, 0x8000u);
 }
 
 } // namespace
