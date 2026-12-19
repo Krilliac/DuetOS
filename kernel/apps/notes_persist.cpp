@@ -2,6 +2,7 @@
 
 #include "apps/files.h"
 #include "apps/notes_internal.h"
+#include "apps/user_scope.h"
 #include "arch/x86_64/serial.h"
 #include "drivers/video/dialog.h"
 #include "drivers/video/notify.h"
@@ -53,48 +54,13 @@ namespace detail
 
 bool UserNotesPath(const char* user, bool temp, char* out, duetos::u32 cap)
 {
-    // "NOTES/" + 8 hex + ".TXT" / ".TMP" + NUL.
-    constexpr u32 kPathLen = 6 + 8 + 4;
-    if (user == nullptr || user[0] == '\0' || out == nullptr || cap < kPathLen + 1)
-        return false;
-    // FNV-1a 32 over the account name. A name is any printable ASCII
-    // (auth.cpp IsValidAuthString), including '/', '\\' and ':', so it can
-    // never be a path component itself; its hash always is a valid 8.3 one.
-    u32 h = 0x811C9DC5u;
-    for (const char* p = user; *p != '\0'; ++p)
-    {
-        h ^= static_cast<u8>(*p);
-        h *= 0x01000193u;
-    }
-    constexpr char kHex[] = "0123456789ABCDEF";
-    const char* dir = kUserNotesDir;
-    u32 o = 0;
-    while (*dir != '\0')
-        out[o++] = *dir++;
-    out[o++] = '/';
-    for (u32 shift = 32; shift != 0; shift -= 4)
-        out[o++] = kHex[(h >> (shift - 4)) & 0xFu];
-    const char* ext = temp ? ".TMP" : ".TXT";
-    while (*ext != '\0')
-        out[o++] = *ext++;
-    out[o] = '\0';
-    return true;
+    // The scheme is shared with Calendar and the Browser bookmarks.
+    return duetos::apps::user_scope::UserScopedPath(kUserNotesDir, user, temp, out, cap);
 }
 
 bool DesktopSessionUser(char* out, duetos::u32 cap)
 {
-    if (out == nullptr || cap == 0)
-        return false;
-    out[0] = '\0';
-    // One g_auth_lock hold: the name and the console the session was opened
-    // on belong to the same session (no unlocked read of the live slot).
-    const duetos::core::AuthSessionSnapshot session = duetos::core::AuthCurrentSessionUser(out, cap);
-    if (!duetos::core::AuthSnapshotOwnedByLine(session, duetos::core::AuthChannel::Local) || out[0] == '\0')
-    {
-        out[0] = '\0';
-        return false;
-    }
-    return true;
+    return duetos::apps::user_scope::DesktopSessionUser(out, cap);
 }
 
 bool SaveAtomic(const char* tmp_path, const char* dst_path)

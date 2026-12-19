@@ -8085,3 +8085,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/util/deflate.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
 )
+
+# L07-user-isolation: per-user FAT document path scheme shared by Notes, Calendar and Browser bookmarks
+# (kernel/apps/user_scope.h); pins the Notes on-disk names across the refactor.
+add_host_test(user_scope)
