@@ -2105,18 +2105,6 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     duetos::time::CyclicInstall();
     duetos::time::CyclicSelfTest();
 
-    // Security self-tests that need a live lease clock and a scheduled boot
-    // task. The security block in BootBringupDesktop runs before HPET/timekeeper
-    // exist (MonotonicNs() == 0 there), so its lease legs fail closed instead of
-    // running; and AuthAddUser's mutex needs the scheduler (MutexLock panics
-    // before task installation). Re-run the grace cache test and the
-    // session-binding test here. The login gate is already armed by now (the
-    // input feeders that could drive it start later), so the binding test uses
-    // its own account with a random password and logs in and out itself.
-    // The binding test uses its own account, so it needs no admin credential.
-    DUETOS_BOOT_SELFTEST(duetos::security::GraceCacheSelfTest());
-    DUETOS_BOOT_SELFTEST(duetos::security::BrokerSessionBindingSelfTest());
-
     // Pre-stage the boot-time stress driver mode (no task spawn yet
     // — that happens later from kernel_main once the shell + ring3
     // smokes are queued). Sets the `StressDriverArmed()` flag so the
@@ -4930,9 +4918,6 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     DUETOS_BOOT_SELFTEST(duetos::security::RbacSnapshotSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::security::GraceCacheSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::security::BrokerSelfTest());
-    // Per-pid prompt cooldown (Win32 token path). Needs the self-test
-    // credential window, so it must stay above AuthEndBootSelfTestWindow.
-    DUETOS_BOOT_SELFTEST(duetos::security::BrokerRateLimitSelfTest());
     // BrokerSelfTest is the last user of the boot self-test credential.
     // Close the window here (debug builds rotate admin to a fresh one-time
     // password; release builds just latch it closed), before the autologin
@@ -4958,9 +4943,6 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     DUETOS_BOOT_SELFTEST(duetos::drivers::tty::DevPtsSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::subsystems::linux::DevPtsLinuxSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::core::ShellSelfTest());
-    // After /etc/profile and the shell self-test: from here on only a line
-    // that owns the session may change shell env / aliases (opus-sec-authz:1).
-    duetos::core::ShellConfigSealBootSeeds();
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::OskSelfTest());
     // Every boot desktop window must be visible to the screen reader: a
     // live window without an a11y root (or with a stale name) fails here.

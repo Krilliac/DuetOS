@@ -373,7 +373,7 @@ void CmdPrintenv(u32 argc, char** argv)
     // POSIX `printenv` with no args).
     for (u32 i = 0; i < kEnvSlotCount; ++i)
     {
-        if (!EnvSlotVisibleNow(g_env[i]))
+        if (!g_env[i].in_use)
             continue;
         ConsoleWrite(g_env[i].name);
         ConsoleWriteChar('=');

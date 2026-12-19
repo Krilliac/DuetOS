@@ -56,11 +56,6 @@
 #include "shell/shell_pipe.h"
 #include "shell/shell_pkg_rdp.h"
 
-// ShellSessionOwnerWord masks the channel with &3: a 4th AuthChannel would
-// alias to Local and inherit Local session slots.
-static_assert(static_cast<unsigned>(duetos::core::AuthChannel::Remote) < 4u,
-              "AuthChannel must fit the 2-bit owner-word channel field");
-
 namespace duetos::core::shell::internal
 {
 
@@ -1502,11 +1497,7 @@ void Prompt()
     duetos::core::ShellRedrawRearm();
     // If the user sets $PS1, honour it as the prompt string.
     // Defaults to "$ " — the simplest POSIX-flavour prompt.
-    // Prompt() also runs from the klog redraw hook on whichever task
-    // logged, where the per-line owner filter (it takes the auth lock) is
-    // unsafe and would pick the wrong line. PS1 is display-only, never
-    // executed, so the task-independent lookup is used.
-    const EnvSlot* s = EnvFindAnyForMasking("PS1");
+    const EnvSlot* s = EnvFind("PS1");
     if (s != nullptr && s->value[0] != '\0')
     {
         ConsoleWrite(s->value);

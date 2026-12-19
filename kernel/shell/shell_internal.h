@@ -12,9 +12,6 @@
 // so the existing if/else dispatch chain keeps reading like the
 // in-TU layout the file used to have.
 
-#include "security/auth.h"
-#include "shell/shell_config_table.h"
-#include "shell/shell_line_owner.h"
 #include "sync/spinlock.h"
 #include "util/string.h"
 #include "util/types.h"
@@ -51,12 +48,9 @@ inline constexpr u32 kEnvSlotCount = 8;
 inline constexpr u32 kEnvNameMax = 32;
 inline constexpr u32 kEnvValueMax = 128;
 
-// `owner` (shell_line_owner.h) records who wrote the slot; a line only sees
-// and changes the slots its own authority covers (opus-sec-authz:1).
 struct EnvSlot
 {
     bool in_use;
-    u64 owner;
     char name[kEnvNameMax];
     char value[kEnvValueMax];
 };
@@ -90,34 +84,9 @@ inline void EnvCopy(char* dst, const char* src, u32 cap)
     dst[i] = '\0';
 }
 
-/// Which console the running line came from (Serial for the COM1 pump,
-/// Remote for drsh, Local otherwise). Defined in shell_security.cpp.
-duetos::core::AuthChannel ShellLineChannel();
-/// The running line owns the open session (one is open AND it was opened on
-/// this line's console). `out` (optional) receives the same snapshot.
-bool ShellLineOwnsSession(duetos::core::AuthSessionSnapshot* out);
-/// The running line as the env / alias filters see it (shell_state.cpp).
-ShellLineView ShellCurrentLineView();
-/// Close the boot window in which a Local line seeds the global env / alias
-/// entries (/etc/profile, boot self-tests). Idempotent; never reopens.
-void ShellConfigSealSeedWindow();
-/// Zero every session-owned env and alias slot (session end). Seeds stay.
-void ShellConfigWipeSessionScoped();
-
-/// Slots the running line may see. EnvSet / EnvUnset (and the alias pair)
-/// return false unless the line owns the session (or the boot seed window is
-/// open on a Local line); callers report the refusal.
 EnvSlot* EnvFind(const char* name);
 bool EnvSet(const char* name, const char* value);
 bool EnvUnset(const char* name);
-/// May the running line change shell configuration at all? Used by the
-/// commands to print DENIED instead of a misleading "table full".
-bool ShellConfigMayMutate();
-/// Masking-only lookups: any written slot, independent of the calling task.
-const EnvSlot* EnvFindAnyForMasking(const char* name);
-/// Listing paths (env, alias, completers) walk the arrays directly: they
-/// must skip slots the running line may not see.
-bool EnvSlotVisibleNow(const EnvSlot& s);
 
 // ---------------------------------------------------------------
 // String utility helpers. Inline so every sibling TU reaches them
@@ -165,7 +134,6 @@ inline constexpr u32 kAliasExpansionMax = 96;
 struct AliasSlot
 {
     bool in_use;
-    u64 owner;
     char name[kEnvNameMax];
     char expansion[kAliasExpansionMax];
 };
@@ -176,8 +144,6 @@ extern constinit AliasSlot g_aliases[kAliasSlotCount];
 AliasSlot* AliasFind(const char* name);
 bool AliasSet(const char* name, const char* expansion);
 bool AliasUnset(const char* name);
-const AliasSlot* AliasFindAnyForMasking(const char* name);
-bool AliasSlotVisibleNow(const AliasSlot& s);
 
 // Alias expansion of a whole command line into a caller-owned
 // buffer. `line` is never written. If the first whitespace-

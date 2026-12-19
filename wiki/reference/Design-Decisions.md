@@ -17102,36 +17102,6 @@ Rejected:
 - Printing the verdict over several writes. `PeCompatSmokeObserve` scans one `SYS_WRITE` buffer, and SMP PEs interleave serial output.
 - Asserting a real contract against a documented stub. A STUB export (for example the user32 accelerator-table sentinel handles) is asserted at its stub return and the step is marked `(stub-contract)`, so implementing it flips the check on purpose.
 
-### Volume-sourced images never autospawn on a default or bare-metal boot (2026-12-19, opus-sec-authz:2)
-Rule: an image whose bytes are not compiled into the kernel runs only on an explicit smoke profile under an emulator, and with `CapSetUserLaunch()` + `RamfsSandboxRoot()` (the same as a user launch from the interop volume). Applies to the `ring3-sxs` PE-compat disk row (`proc/pe_compat_gate.h`, `PeCompatRowEnabled`: `smoke=ring3` + emulator) and the `/fat/LINUX.ELF` autospawn in `kernel_main` (`smoke=linux` + emulator). Contract: `tools/test/check-pe-compat-disk-row.sh`.
-
-Rejected:
-- Gating disk-sourced rows with the embedded-row `PeCompatGate` (Always/BareMetal/ProfileNone) and spawning with `CapSetTrusted()`: any attached FAT32 volume then got pre-login, full-capability code execution on every default bare-metal boot.
-
-### Shell env / alias slots are session- and console-owned (2026-12-19, opus-sec-authz:1)
-Aliases expand before the verb is matched and `$VAR` lands in argv, so a COM1 or drsh line writing them planted content a Local admin line later ran. Slots now carry an owner word; only the line owning the session writes, a slot is visible only to the writing console + session generation, seeds exist only from the one-shot boot window, and session slots are wiped on logout. Cross-console visibility of aliases/env is removed on purpose; an internal `EnvSet` from a non-owning line (for-loop variable) now fails loudly. The `PS1` prompt and secret masking use a task-independent over-inclusive lookup because they run from the klog redraw hook (cannot take the auth lock); the PS1 string can therefore show text written by another console (display-only, never executed).
-
-Rejected:
-- Filtering masking lookups per line: a session alias expanding to a secret verb would echo unmasked when the redraw runs on another task.
-- Seeding on "Local line with no session": that state is reachable at runtime (deleted session user, lock fallback), so seeds are bound to the boot window instead.
-
-### RBAC memberships follow accounts; no init-time prune (2026-12-19, opus-sec-authz:4)
-
-Roles are keyed by account name, so a stale row (the old `user` -> `developer` seed, a deleted account, a lost purge) was inherited by whoever later created that name. `RbacAddMembership` now needs a live account, `AuthAddUser` and `AuthDeleteUser` purge the name's rows, and guard posture edits need an admin line instead of `kCapDebug` (which the developer role holds).
-
-Rejected:
-- Pruning orphan rows in `RbacInit`: RBAC.DUE and auth.duet can attach in either order, so a prune against auth's seeded defaults deletes real memberships and persists the loss.
-- A persisted per-account id: sturdier against same-name reuse, but needs a format bump of both sealed stores and a migration; the create-time purge closes the same hole.
-
-### Broker leases die with their session (2026-12-19, opus-sec-authz:3)
-
-A lease and its grace row were keyed by pid and cap only, and the broker consulted them before the role gate, so a lease granted under one login re-granted under the next login or after the user lost the role. Rows now carry the session generation, the account and the Process; the role gate runs first; `AuthSetSessionChangeHook` eagerly revokes leases of older sessions and raises a floor; role-membership removal revokes the user's leases; every way a row leaves the table early revokes its lease (cache capacity bounds concurrently live broker leases).
-
-Rejected:
-- A lazily checked lease floor in the core capability snapshot: couples every cap gate to auth state and to the grace generation numbering.
-- A pid lookup or refcount for the row's Process: the kernel shell's static pseudo-process cannot be refcounted, so rows hold a non-owning pointer cleared by `GraceCacheForgetProcess` at teardown.
-- Revoking deadline-expired rows on reap: the Process already expires its own lease lazily, and it would put a Process dereference on every hot read of the table.
-
 ## Parallel coordinator retention: completed claims are pruned to git history (2026-12)
 
 `tools/parallel/release.sh` drops `[DONE]` entries of `PARALLEL_WORK.md` that

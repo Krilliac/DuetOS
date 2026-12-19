@@ -410,8 +410,7 @@ u32 ExecuteForBlock(char (*lines)[kScriptLineMax], u32 n, u32 idx)
         word[wn] = '\0';
         if (!EnvSet(varname, word))
         {
-            ShellSetExit(1);
-            ConsoleWriteln("SCRIPT: ENV WRITE REFUSED OR TABLE FULL (for-loop)");
+            ConsoleWriteln("SCRIPT: ENV TABLE FULL (for-loop)");
             return done + 1;
         }
         if (g_script_exit_requested)

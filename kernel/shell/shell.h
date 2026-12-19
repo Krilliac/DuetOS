@@ -154,12 +154,6 @@ u32 ShellHistoryCount();
 /// is reused).
 void ShellHistorySecureWipe();
 
-/// Close the boot window in which a no-session Local line seeds global
-/// env / alias entries (/etc/profile, boot self-tests). After this only a
-/// line that owns the session may change shell configuration
-/// (opus-sec-authz:1). Idempotent; never reopens. Any context.
-void ShellConfigSealBootSeeds();
-
 /// klog post-emit hook — register at boot via
 /// `core::SetPostEmitHook(&ShellRedrawAfterLogLine)` so that a log
 /// line interrupting the operator's typing redraws the prompt +

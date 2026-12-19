@@ -214,12 +214,6 @@ bool RandomIsSeeded()
 {
     return g_host_seeded;
 }
-// rbac.cpp asks auth for account existence; this fixture links no auth.cpp, so
-// every non-empty name counts as a live account.
-bool AuthAccountExists(const char* username)
-{
-    return username != nullptr && username[0] != '\0';
-}
 void RandomFillBytes(void* buf, u64 len)
 {
     auto* p = static_cast<u8*>(buf);

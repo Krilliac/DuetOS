@@ -24,12 +24,9 @@
 namespace duetos::core::shell::internal
 {
 
-// The env and alias tables hold shell configuration that changes what a LATER
-// line executes (aliases expand before the verb is matched, $VAR lands in
-// argv), so every slot is stamped with its writer (shell_line_owner.h):
-// boot seeds (/etc/profile) are global; any other slot is visible only to the
-// console and session generation that wrote it, and only the line that owns
-// the session may write (opus-sec-authz:1). Their strings stay NUL-bounded inside their arrays at every instant
+// The env and alias tables are ONE shell configuration shared by every
+// session (console, drsh, scripts; /etc/profile fills them for all).
+// Their strings stay NUL-bounded inside their arrays at every instant
 // (EnvCopy never writes a non-NUL into the last byte), so a concurrent
 // reader cannot run off a slot.
 // GAP: no lock — a reader racing `set` / `unset` / `alias` / `unalias` on
@@ -37,116 +34,91 @@ namespace duetos::core::shell::internal
 // EnvFind / AliasFind reader turned into copy-out — revisit when a
 // per-session shell state lands.
 constinit EnvSlot g_env[kEnvSlotCount] = {};
-constinit AliasSlot g_aliases[kAliasSlotCount] = {};
-
-namespace
-{
-// One-shot boot window in which a Local line seeds global entries
-// (ShellInit's /etc/profile, the boot self-tests). Closed by
-// ShellConfigSealSeedWindow before any login surface can open; never reopens.
-constinit bool g_seed_window_open = true;
-} // namespace
-
-void ShellConfigSealSeedWindow()
-{
-    __atomic_store_n(&g_seed_window_open, false, __ATOMIC_RELEASE);
-}
-
-ShellLineView ShellCurrentLineView()
-{
-    ShellLineView v{};
-    v.seed_window_open = __atomic_load_n(&g_seed_window_open, __ATOMIC_ACQUIRE);
-#if defined(DUETOS_HOST_TEST)
-    // Hosted builds have no auth session or scheduler: the host line is a
-    // Local line with no session, so it writes through the seed window (the
-    // per-line filtering itself is pinned by tests/host/test_shell_line_owner.cpp).
-    v.line_is_local = true;
-    v.channel = static_cast<u8>(duetos::core::AuthChannel::Local);
-    return v;
-#else
-    duetos::core::AuthSessionSnapshot s{};
-    v.owns_session = ShellLineOwnsSession(&s);
-    v.session_active = s.active;
-    v.session_generation = s.generation;
-    v.channel = static_cast<u8>(ShellLineChannel());
-    v.line_is_local = v.channel == static_cast<u8>(duetos::core::AuthChannel::Local);
-    return v;
-#endif
-}
-
-bool ShellConfigMayMutate()
-{
-    return ShellViewWriteOwner(ShellCurrentLineView()) != kShellOwnerNone;
-}
-
-void ShellConfigWipeSessionScoped()
-{
-    ShellCfgWipeSessionOwned(g_env);
-    ShellCfgWipeSessionOwned(g_aliases);
-}
 
 EnvSlot* EnvFind(const char* name)
 {
-    return ShellCfgFind(g_env, name, ShellCurrentLineView());
-}
-
-const EnvSlot* EnvFindAnyForMasking(const char* name)
-{
-    return ShellCfgFindAnyForMasking(g_env, name);
-}
-
-bool EnvSlotVisibleNow(const EnvSlot& s)
-{
-    return __atomic_load_n(&s.in_use, __ATOMIC_ACQUIRE) &&
-           ShellViewSlotVisible(ShellCurrentLineView(), __atomic_load_n(&s.owner, __ATOMIC_ACQUIRE));
+    for (u32 i = 0; i < kEnvSlotCount; ++i)
+    {
+        if (g_env[i].in_use && EnvNameEq(g_env[i].name, name))
+        {
+            return &g_env[i];
+        }
+    }
+    return nullptr;
 }
 
 bool EnvSet(const char* name, const char* value)
 {
-    u64 owner = kShellOwnerNone;
-    EnvSlot* s = ShellCfgClaim(g_env, name, ShellCurrentLineView(), &owner);
+    EnvSlot* s = EnvFind(name);
+    if (s == nullptr)
+    {
+        for (u32 i = 0; i < kEnvSlotCount; ++i)
+        {
+            if (!g_env[i].in_use)
+            {
+                s = &g_env[i];
+                s->in_use = true;
+                break;
+            }
+        }
+    }
     if (s == nullptr)
     {
         return false;
     }
     EnvCopy(s->name, name, kEnvNameMax);
     EnvCopy(s->value, value, kEnvValueMax);
-    ShellCfgPublish(s, owner);
     return true;
 }
 
 bool EnvUnset(const char* name)
 {
-    return ShellCfgUnset(g_env, name, ShellCurrentLineView());
+    EnvSlot* s = EnvFind(name);
+    if (s == nullptr)
+    {
+        return false;
+    }
+    s->in_use = false;
+    s->name[0] = '\0';
+    s->value[0] = '\0';
+    return true;
 }
+
+constinit AliasSlot g_aliases[kAliasSlotCount] = {};
 
 AliasSlot* AliasFind(const char* name)
 {
-    return ShellCfgFind(g_aliases, name, ShellCurrentLineView());
-}
-
-const AliasSlot* AliasFindAnyForMasking(const char* name)
-{
-    return ShellCfgFindAnyForMasking(g_aliases, name);
-}
-
-bool AliasSlotVisibleNow(const AliasSlot& s)
-{
-    return __atomic_load_n(&s.in_use, __ATOMIC_ACQUIRE) &&
-           ShellViewSlotVisible(ShellCurrentLineView(), __atomic_load_n(&s.owner, __ATOMIC_ACQUIRE));
+    for (u32 i = 0; i < kAliasSlotCount; ++i)
+    {
+        if (g_aliases[i].in_use && EnvNameEq(g_aliases[i].name, name))
+        {
+            return &g_aliases[i];
+        }
+    }
+    return nullptr;
 }
 
 bool AliasSet(const char* name, const char* expansion)
 {
-    u64 owner = kShellOwnerNone;
-    AliasSlot* s = ShellCfgClaim(g_aliases, name, ShellCurrentLineView(), &owner);
+    AliasSlot* s = AliasFind(name);
+    if (s == nullptr)
+    {
+        for (u32 i = 0; i < kAliasSlotCount; ++i)
+        {
+            if (!g_aliases[i].in_use)
+            {
+                s = &g_aliases[i];
+                s->in_use = true;
+                break;
+            }
+        }
+    }
     if (s == nullptr)
     {
         return false;
     }
     EnvCopy(s->name, name, kEnvNameMax);
     EnvCopy(s->expansion, expansion, kAliasExpansionMax);
-    ShellCfgPublish(s, owner);
     return true;
 }
 
@@ -204,7 +176,15 @@ AliasExpandResult AliasExpandInto(const char* line, char* out, u32 out_cap)
 
 bool AliasUnset(const char* name)
 {
-    return ShellCfgUnset(g_aliases, name, ShellCurrentLineView());
+    AliasSlot* s = AliasFind(name);
+    if (s == nullptr)
+    {
+        return false;
+    }
+    s->in_use = false;
+    s->name[0] = '\0';
+    s->expansion[0] = '\0';
+    return true;
 }
 
 constinit duetos::sync::SpinLock g_history_lock = {
@@ -387,13 +367,10 @@ const char* ShellSecretLookup(const char* word, u32 len)
     name[n] = '\0';
     if (is_var)
     {
-        // Masking is task-independent and over-inclusive: this runs from the
-        // klog redraw hook on whichever task logged, so the per-line filter
-        // would miss the owning session's slot and echo a secret unmasked.
-        const EnvSlot* e = EnvFindAnyForMasking(name);
+        const EnvSlot* e = EnvFind(name);
         return e != nullptr ? e->value : nullptr;
     }
-    const AliasSlot* a = AliasFindAnyForMasking(name);
+    const AliasSlot* a = AliasFind(name);
     return a != nullptr ? a->expansion : nullptr;
 }
 

@@ -1336,122 +1336,6 @@ void TestNoWellKnownDefaultCredential()
     AuthClearPersistedForTest();
 }
 
-// opus-sec-authz:4: RBAC memberships follow accounts, not names.
-void TestRbacMembershipsFollowAccounts()
-{
-    using namespace duetos::core;
-    using namespace duetos::security;
-
-    ResetCleanAuth();
-    RbacInit();
-    const RoleId dev = RbacFindRole("developer");
-    EXPECT_NE(dev, kRbacRoleInvalid);
-
-    // The legacy `user` -> developer seed is gone.
-    EXPECT_EQ(RbacAccountRoleMask("user"), 0u);
-
-    // A name with no account cannot be granted a role.
-    EXPECT_FALSE(AuthAccountExists("ghost"));
-    EXPECT_FALSE(RbacAddMembership("ghost", dev));
-    EXPECT_EQ(RbacAccountRoleMask("ghost"), 0u);
-
-    // A live account can; deleting it drops the rows.
-    EXPECT_TRUE(AuthAddUser("rbacdel", "rbacdel-pw-1", AuthRole::User));
-    EXPECT_TRUE(AuthAccountExists("rbacdel"));
-    EXPECT_TRUE(RbacAddMembership("rbacdel", dev));
-    EXPECT_NE(RbacAccountRoleMask("rbacdel"), 0u);
-    EXPECT_TRUE(AuthDeleteUser("rbacdel"));
-    EXPECT_EQ(RbacAccountRoleMask("rbacdel"), 0u);
-
-    // A stale row (older sealed store / lost purge) is not inherited by a
-    // newly created account of the same name.
-    EXPECT_TRUE(RbacInjectStaleMembershipForTest("stale", dev));
-    EXPECT_NE(RbacAccountRoleMask("stale"), 0u);
-    EXPECT_TRUE(AuthAddUser("stale", "stale-pw-1", AuthRole::User));
-    EXPECT_EQ(RbacAccountRoleMask("stale"), 0u);
-
-    // Built-in accounts keep their seeded roles.
-    EXPECT_NE(RbacAccountRoleMask("admin"), 0u);
-    EXPECT_NE(RbacAccountRoleMask("guest"), 0u);
-}
-
-// opus-sec-authz:3: every write to the session slot is delivered to the
-// session-change hook, outside the auth lock, with the current generation.
-std::vector<u64> g_hook_generations;
-u32 g_hook_lock_probe_failures = 0;
-
-void RecordSessionChange(u64 generation)
-{
-    // The hook runs with no auth lock held: taking it here must not deadlock.
-    if (duetos::core::AuthCurrentSession().generation < generation)
-        ++g_hook_lock_probe_failures;
-    g_hook_generations.push_back(generation);
-}
-
-void TestSessionChangeHook()
-{
-    using namespace duetos::core;
-
-    ResetCleanAuth();
-    g_hook_generations.clear();
-    g_hook_lock_probe_failures = 0;
-    AuthSetSessionChangeHook(&RecordSessionChange);
-    EXPECT_TRUE(AuthAddUser("hookuser", "hookuser-pw-1", AuthRole::User));
-    EXPECT_TRUE(AuthAddUser("hookuser2", "hookuser2-pw-1", AuthRole::User));
-    EXPECT_TRUE(g_hook_generations.empty()); // no session write yet
-
-    EXPECT_TRUE(AuthLogin("hookuser", "hookuser-pw-1"));
-    EXPECT_EQ(g_hook_generations.size(), 1u);
-    EXPECT_EQ(g_hook_generations.back(), AuthCurrentSession().generation);
-
-    // A second login over a live session (no logout in between) still fires.
-    EXPECT_TRUE(AuthLogin("hookuser2", "hookuser2-pw-1"));
-    EXPECT_EQ(g_hook_generations.size(), 2u);
-    EXPECT_TRUE(g_hook_generations[1] > g_hook_generations[0]);
-
-    // A role change of the session user, the serial-console mark, logout and
-    // deleting the session user each fire.
-    EXPECT_TRUE(AuthSetRole("hookuser2", AuthRole::Guest));
-    EXPECT_EQ(g_hook_generations.size(), 3u);
-    AuthMarkSessionSerialConsole();
-    EXPECT_EQ(g_hook_generations.size(), 4u);
-    AuthLogout();
-    EXPECT_EQ(g_hook_generations.size(), 5u);
-    EXPECT_TRUE(AuthLogin("hookuser", "hookuser-pw-1"));
-    EXPECT_EQ(g_hook_generations.size(), 6u);
-    EXPECT_TRUE(AuthDeleteUser("hookuser"));
-    EXPECT_EQ(g_hook_generations.size(), 7u);
-    EXPECT_FALSE(AuthCurrentSession().active);
-
-    // Logout with no session open writes nothing, so nothing is delivered.
-    AuthLogout();
-    EXPECT_EQ(g_hook_generations.size(), 7u);
-
-    // Generations only grow.
-    for (size_t i = 1; i < g_hook_generations.size(); ++i)
-        EXPECT_TRUE(g_hook_generations[i] > g_hook_generations[i - 1]);
-    EXPECT_EQ(g_hook_lock_probe_failures, 0u);
-
-    // The name copy and the generation come from one lock hold.
-    EXPECT_TRUE(AuthLogin("hookuser2", "hookuser2-pw-1"));
-    char who[kAuthNameMax] = {};
-    const AuthSessionSnapshot snap = AuthCurrentSessionUser(who, sizeof(who));
-    EXPECT_TRUE(snap.active);
-    EXPECT_EQ(std::string(who), std::string("hookuser2"));
-    EXPECT_EQ(snap.generation, AuthCurrentSession().generation);
-    AuthLogout();
-    const AuthSessionSnapshot none = AuthCurrentSessionUser(who, sizeof(who));
-    EXPECT_FALSE(none.active);
-    EXPECT_EQ(std::string(who), std::string(""));
-
-    // Clearing the hook stops delivery.
-    const size_t delivered = g_hook_generations.size();
-    AuthSetSessionChangeHook(nullptr);
-    EXPECT_TRUE(AuthLogin("hookuser2", "hookuser2-pw-1"));
-    AuthLogout();
-    EXPECT_EQ(g_hook_generations.size(), delivered);
-}
-
 void TestSelfTestsAndLockContract()
 {
     using namespace duetos::core;
@@ -1509,8 +1393,6 @@ int main()
     TestWriteFailurePropagationAndConcurrentSaveSerialization();
     TestNoWellKnownDefaultCredential();
     TestStoreMigrationUnreadableAndChangeRules();
-    TestRbacMembershipsFollowAccounts();
-    TestSessionChangeHook();
     TestSelfTestsAndLockContract();
     return ::duetos_host_test::finish_main("tests/host/test_auth_persist_wave22.cpp");
 }
