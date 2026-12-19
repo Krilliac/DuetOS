@@ -49,11 +49,11 @@ else:
             fails.append(f'PciCycleGuard must use {tok}')
 
 for sig in ('void PciEnumerate()', 'void PciTeardown()', 'void PciRescan()'):
-    b = body(pci, '\n' + sig)
+    b = body(pci, '\n' + sig + '\n{')
     if b is None or 'PciCycleGuard guard;' not in b:
         fails.append(f'{sig} must hold a blocking PciCycleGuard')
 
-tb = body(pci, '\nbool PciTryRescan()')
+tb = body(pci, '\nbool PciTryRescan()\n{')
 if tb is None or 'PciCycleGuard guard(PciCycleTryOnly{});' not in tb or '.Owned()' not in tb:
     fails.append('PciTryRescan must try-acquire the cycle and bail when it is not owned')
 
@@ -65,27 +65,27 @@ for helper in ('EnumerateHoldingCycle', 'TeardownHoldingCycle'):
 if re.search(r'g_device_count\s*\+\+|\+\+\s*g_device_count', pci):
     fails.append('the device count must be published with a release store, never ++')
 
-pd = body(pci, '\nconst Device& PciDevice(u64 index)')
+pd = body(pci, '\nconst Device& PciDevice(u64 index)\n{')
 if pd is None or 'kAbsentDevice' not in pd or 'kMaxDevices' not in pd:
     fails.append('PciDevice must return kAbsentDevice for a stale index and assert only past kMaxDevices')
 
-snap = body(pci, '\nbool PciDeviceSnapshot(u64 index, Device* out)')
+snap = body(pci, '\nbool PciDeviceSnapshot(u64 index, Device* out)\n{')
 if snap is None or 'PciTableSnapshot' not in snap:
     fails.append('PciDeviceSnapshot must read through the device-table seqcount')
 
 dm = (ROOT / 'kernel/apps/devicemgr.cpp').read_text(encoding='utf-8')
-rb = body(dm, '\nbool RescanPciBus()')
+rb = body(dm, '\nbool RescanPciBus()\n{')
 if rb is None or 'PciTryRescan()' not in rb or 'PciTeardown' in rb or 'PciEnumerate' in rb:
     fails.append('devicemgr RescanPciBus must call PciTryRescan() only (never sleep in UI dispatch)')
-cb = body(dm, '\nvoid ClickRescan()')
+cb = body(dm, '\nvoid ClickRescan()\n{')
 if cb is None or 'RESCAN: BUSY' not in cb:
     fails.append('ClickRescan must report a busy rescan')
-tg = body(dm, '\nvoid RebuildTreeGroups()')
+tg = body(dm, '\nvoid RebuildTreeGroups()\n{')
 if tg is None or '0xFFFF' not in tg:
     fails.append('RebuildTreeGroups must skip absent records a raced cycle hands back')
 
 boot = (ROOT / 'kernel/core/boot_bringup.cpp').read_text(encoding='utf-8')
-m = re.search(r'RegisterDriverDomain\(\s*"pci",(.*?)\);\n', boot, re.S)
+m = re.search(r'RegisterDriverDomain\(\s*"pci",(.*?)\}\);\n', boot, re.S)
 if m is None:
     fails.append('boot_bringup.cpp must register the "pci" fault domain')
 else:

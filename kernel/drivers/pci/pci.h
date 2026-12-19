@@ -28,14 +28,17 @@
  *     firmware-assigned type-0 BARs, but this layer does not relocate them.
  *   - No interrupt line / INTx routing (needs ACPI _PRT or MSI).
  *
- * Context: kernel. `PciEnumerate` runs at boot and again after each
- * `PciTeardown` (Device Manager Rescan, the "pci" fault-domain restart).
- * GAP: the device table is not locked against readers during a
- * Teardown/Enumerate cycle (`PciDevice` hands out references), and two
- * concurrent cycles are not supported (a GUI Rescan racing the "pci"
- * fault-domain restart: the device table, the enumeration BAR cache and
- * the ECAM mapping pass are unlocked writers) — revisit when hot-plug
- * needs rescans while drivers iterate the table.
+ * Context: kernel, task context. `PciEnumerate` runs at boot; a Device
+ * Manager Rescan runs `PciTryRescan` and a "pci" fault-domain restart runs
+ * `PciRescan`. Every device-table writer (the table, the enumeration BAR
+ * cache, the ECAM mapping pass) holds the PCI cycle mutex, so two cycles
+ * never interleave; writers are not recursive. Readers take no lock:
+ * `PciDeviceSnapshot` copies a record through a seqcount (pci_cycle.h),
+ * and `PciDevice` returns an absent record for an index a rescan dropped.
+ * GAP: drivers that hold a `PciDevice()` reference across a rescan still
+ * see it rewritten in place (the table is static, never freed); new readers
+ * use `PciDeviceSnapshot` — revisit when hot-plug removes a device under a
+ * bound driver.
  */
 
 namespace duetos::drivers::pci
@@ -85,6 +88,17 @@ void PciEnumerate();
 /// cost no MMIO arena. Idempotent.
 void PciTeardown();
 
+/// Teardown + Enumerate under one cycle ownership: no other writer can
+/// interleave, and a `PciDeviceSnapshot` reader never sees the empty table
+/// between the halves. The "pci" fault-domain init hook. Task context; may
+/// sleep while a peer cycle finishes (panics if contended with IRQs off).
+void PciRescan();
+
+/// Like `PciRescan` but never sleeps: returns false without touching the
+/// table when another cycle (e.g. a "pci" fault-domain restart) owns it.
+/// For UI / input-dispatch callers that must not block.
+bool PciTryRescan();
+
 /// Boot self-test, run right after the boot `PciEnumerate` and before any
 /// driver binds: two Teardown/Enumerate cycles must reuse the ECAM windows,
 /// grow the MMIO arena by nothing, and find the same devices. Emits
@@ -94,8 +108,16 @@ void PciRescanSelfTest();
 /// Number of devices discovered by the most recent `PciEnumerate`.
 u64 PciDeviceCount();
 
-/// Accessor for a cached device record. Panics on out-of-range index.
+/// Accessor for a cached device record. Panics on an index >= kMaxDevices;
+/// an index at or past the live count (a reader that raced a rescan) yields
+/// an absent record (vendor_id 0xFFFF, class 0) that matches no driver.
 const Device& PciDevice(u64 index);
+
+/// Copy record `index` as of one stable table. Returns false when the index
+/// is past the live count, `out` is null, or a rescan stayed in flight for
+/// the whole bounded retry (the caller treats that as "not found" and must
+/// fail closed). Lock-free; any context.
+bool PciDeviceSnapshot(u64 index, Device* out);
 
 // -----------------------------------------------------------------
 // Raw config-space access. Useful for drivers that need to read

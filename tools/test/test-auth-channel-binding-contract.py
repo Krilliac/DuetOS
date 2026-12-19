@@ -762,7 +762,7 @@ class AuthChannelBindingContract(unittest.TestCase):
         # pointer, an address-of or a lambda that bypasses a gate is counted.
         code = strip_cpp_comments((KERNEL_DIR / "apps/devicemgr.cpp").read_text(encoding="utf-8"))
         bind = span(code, "void BindDevicemgrOnce()\n{")
-        rescan_body = span(code, "void RescanPciBus()\n{")
+        rescan_body = span(code, "bool RescanPciBus()\n{")
         click_rescan = span(code, "void ClickRescan()\n{")
         click_eject = span(code, "void ClickEject()\n{")
         selftest = span(code, "void DeviceMgrSelfTest()\n{")
@@ -795,8 +795,8 @@ class AuthChannelBindingContract(unittest.TestCase):
             r"void ClickRescan\(\)\n\{\s*if \(!duetos::core::AuthLocalConsoleIsAdmin\(\)\)\s*\{[^{}]*\breturn;\s*\}",
             rescan_src)
         self.assertIsNotNone(gate, "ClickRescan must open with a refusing local-admin gate")
-        self.assertEqual(rescan_src.count("RescanPciBus();"), 1)
-        self.assertGreater(rescan_src.index("RescanPciBus();"), gate.end())
+        self.assertEqual(rescan_src.count("RescanPciBus()"), 1)
+        self.assertGreater(rescan_src.index("RescanPciBus()"), gate.end())
         self.assertNotIn("PciTeardown", rescan_src)
         self.assertNotIn("PciEnumerate", rescan_src)
 
@@ -805,10 +805,10 @@ class AuthChannelBindingContract(unittest.TestCase):
         # never named any other way (no function pointer, no other caller).
         uses = sites(r"\bRescanPciBus\b")
         self.assertEqual(len(uses), 3, "RescanPciBus: definition plus exactly two calls")
-        self.assertEqual(uses[0], rescan_body[0] + len("void "))
+        self.assertEqual(uses[0], rescan_body[0] + len("bool "))
         calls = uses[1:]
         for pos in calls:
-            self.assertEqual(code[pos : pos + len("RescanPciBus();")], "RescanPciBus();")
+            self.assertEqual(code[pos : pos + len("RescanPciBus()")], "RescanPciBus()")
         self.assertEqual(sum(inside(p, click_rescan) for p in calls), 1)
         self.assertEqual(sum(inside(p, selftest) for p in calls), 1)
         anon_open = code.index("\nnamespace\n{")

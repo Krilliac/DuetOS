@@ -1168,19 +1168,18 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     // PCIe slot) and wants the device table re-walked without
     // rebooting; downstream drivers (nvme / ahci / xhci /
     // e1000 / gpu) need their own restarts to pick up the new
-    // BAR / MSI-X assignments.
+    // BAR / MSI-X assignments. The init hook is the whole atomic
+    // cycle (PciRescan: teardown + enumerate under one PCI cycle
+    // ownership), so a restart never leaves readers an empty table
+    // between two hooks; the teardown hook is a deliberate no-op.
     duetos::security::RegisterDriverDomain(
         "pci",
         []() -> ::duetos::core::Result<void>
         {
-            duetos::drivers::pci::PciEnumerate();
+            duetos::drivers::pci::PciRescan();
             return {};
         },
-        []() -> ::duetos::core::Result<void>
-        {
-            duetos::drivers::pci::PciTeardown();
-            return {};
-        });
+        []() -> ::duetos::core::Result<void> { return {}; });
     // AHCI / SATA — the storage controller for every
     // pre-NVMe drive in the supported HW matrix. Restart
     // frees per-port DMA scratch buffers + re-walks PCI for

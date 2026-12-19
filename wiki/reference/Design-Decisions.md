@@ -17296,3 +17296,13 @@ Rejected:
 **Balloon target (S27).** `VirtioBalloonProbe` starts one worker per attach (task context, `attach_gen` identifies the attach) that calls `VirtioBalloonReconcile` every 1 s while the balloon is attached and up. `VirtioBalloonQuiesce` clears `attached`, waits for an in-progress pass (`reconcile_busy`), then frees. A balloon stopped by an unacknowledged batch is not reconciled again until reset. Ruled out: reconciling from the config-change IRQ (it would allocate frames and spin on the queue in IRQ context), and a single global worker that survives detach.
 
 **Self-test join (DP-19d).** `VirtioBlkSelfTestJoinTicks` = hard ceiling + 15 x soft budget: the lanes issue 16 sequential requests, and the old hard + fixed slack (90 s emulated) was shorter than 16 x 7 s.
+
+### PCI rescan: a sleeping cycle mutex for writers, a seqcount for readers (2026-12-19, claude/fl-l18-pci-iommu-virtio)
+Every PCI device-table writer holds `g_pci_cycle_mutex` (`sync::AdaptiveMutex`, through `PciCycleGuard` in `kernel/drivers/pci/pci.cpp`). Readers use `PciDeviceSnapshot`, a lock-free seqcount copy (`kernel/drivers/pci/pci_cycle.h`). A "pci" fault-domain restart is one `PciRescan` in the init hook, with a no-op teardown hook. Device Manager RSCN uses the non-blocking `PciTryRescan` and reports BUSY.
+
+Rejected:
+- A spinlock or `sync::SeqLock` for the writers. Enumeration maps MMIO, sizes BARs and logs to serial, which is far too long to hold with IRQs off.
+- A hand-rolled test-and-set flag with tick sleeps. `sync::AdaptiveMutex` already exists, wakes waiters directly, and is a no-op before `SchedInit`.
+- Blocking RSCN on the mutex. RSCN runs from UI input dispatch; a fault-domain restart in flight would stall the UI, so it reports `RESCAN: BUSY, RETRY` instead.
+- Separate teardown and enumerate fault-domain hooks. Between the two hooks a snapshot reader would see an empty table.
+- A double-buffered table publish. References from `PciDevice` would still be overwritten one cycle later. A generation counter that validates old references is deferred until hot-plug removes a device under a bound driver; no reader needs it yet.

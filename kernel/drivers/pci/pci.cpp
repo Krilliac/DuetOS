@@ -34,16 +34,19 @@
 #include "drivers/pci/pci.h"
 
 #include "acpi/acpi.h"
+#include "arch/arch_cpu.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
 #include "debug/probes.h"
 #include "diag/log_names.h"
+#include "drivers/pci/pci_cycle.h"
 #include "log/klog.h"
 #include "mm/paging.h"
 #include "pci_caps_rust.h"
 #include "security/me_psp_guard.h"
+#include "sync/adaptive_mutex.h"
 #include "sync/spinlock.h"
 
 namespace duetos::drivers::pci
@@ -72,7 +75,86 @@ constinit sync::SpinLock g_pci_config_lock{
     .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassPciConfig};
 
 constinit Device g_devices[kMaxDevices] = {};
+// Published with a release store after each record is fully written, and
+// zeroed first on teardown, so a reader bounded by PciDeviceCount() never
+// indexes a record that is still being filled.
 constinit u64 g_device_count = 0;
+
+// PCI cycle owner. Every device-table writer (PciEnumerate incl. the ECAM
+// mapping pass and the enumeration BAR cache, PciTeardown, PciRescan,
+// PciTryRescan) holds this sleeping mutex, so a Device Manager rescan and a
+// "pci" fault-domain restart never interleave. A spinlock is the wrong tool:
+// enumeration maps MMIO, sizes BARs and logs, far too long with IRQs off.
+// Not recursive: nothing inside a cycle may call a public PCI writer.
+// Task context only; uncontended at boot.
+constinit sync::AdaptiveMutex g_pci_cycle_mutex{};
+// Reader side: odd while a cycle rewrites the table (pci_cycle.h).
+constinit detail::PciTableSeq g_pci_table_seq{};
+// Snapshot attempts before PciDeviceSnapshot reports "cycle in flight".
+constexpr u32 kPciSnapshotTries = 64u;
+
+struct PciCycleTryOnly
+{
+};
+
+// RAII owner of one PCI cycle: the mutex plus the odd seqcount window.
+class PciCycleGuard
+{
+  public:
+    // Blocking: sleeps while a peer cycle runs. Sleeping is only legal with
+    // IRQs on; a contended acquire with IF=0 is a caller bug and stops loudly
+    // instead of deadlocking.
+    PciCycleGuard() : m_owned(true)
+    {
+        if (!sync::AdaptiveMutexTryLock(g_pci_cycle_mutex))
+        {
+            if (!arch::InterruptsEnabled())
+            {
+                ::duetos::core::Panic("drivers/pci", "PCI cycle contended with IRQs off");
+            }
+            KLOG_DEBUG("drivers/pci", "PCI cycle waiting for a concurrent rescan");
+            sync::AdaptiveMutexLock(g_pci_cycle_mutex);
+        }
+        detail::PciTableWriteBegin(g_pci_table_seq);
+    }
+
+    // Non-blocking: owns the cycle only when no peer holds it.
+    explicit PciCycleGuard(PciCycleTryOnly) : m_owned(sync::AdaptiveMutexTryLock(g_pci_cycle_mutex))
+    {
+        if (m_owned)
+        {
+            detail::PciTableWriteBegin(g_pci_table_seq);
+        }
+    }
+
+    ~PciCycleGuard()
+    {
+        if (m_owned)
+        {
+            detail::PciTableWriteEnd(g_pci_table_seq);
+            sync::AdaptiveMutexUnlock(g_pci_cycle_mutex);
+        }
+    }
+
+    bool Owned() const { return m_owned; }
+
+    PciCycleGuard(const PciCycleGuard&) = delete;
+    PciCycleGuard& operator=(const PciCycleGuard&) = delete;
+
+  private:
+    bool m_owned;
+};
+
+// Returned by PciDevice for an index at/past the live count (a reader that
+// raced a rescan). vendor 0xFFFF = "no device"; class 0 matches no driver.
+constexpr Device MakeAbsentDevice()
+{
+    Device d{};
+    d.vendor_id = 0xFFFFu;
+    d.device_id = 0xFFFFu;
+    return d;
+}
+constinit const Device kAbsentDevice = MakeAbsentDevice();
 
 // MCFG / ECAM state. Populated by PciEnumerate() from every ACPI MCFG
 // entry (multi-segment capable; up to 64 buses / 64 MiB bounded total
@@ -795,13 +877,45 @@ bool PciReadResizableBarInfo(DeviceAddress addr, PcieResizableBarInfo* out)
 
 u64 PciDeviceCount()
 {
-    return g_device_count;
+    return __atomic_load_n(&g_device_count, __ATOMIC_ACQUIRE);
 }
 
 const Device& PciDevice(u64 index)
 {
-    KASSERT_WITH_VALUE(index < g_device_count, "drivers/pci", "PciDevice index out of range", index);
+    KASSERT_WITH_VALUE(index < kMaxDevices, "drivers/pci", "PciDevice index beyond the device table", index);
+    if (!detail::PciIndexLive(index, __atomic_load_n(&g_device_count, __ATOMIC_ACQUIRE)))
+    {
+        // A reader that raced a rescan: the record is gone, not a caller bug.
+        return kAbsentDevice;
+    }
     return g_devices[index];
+}
+
+bool PciDeviceSnapshot(u64 index, Device* out)
+{
+    if (out == nullptr || index >= kMaxDevices)
+    {
+        return false;
+    }
+    bool live = false;
+    Device copy{};
+    const bool stable = detail::PciTableSnapshot(
+        g_pci_table_seq, kPciSnapshotTries,
+        [&]
+        {
+            live = detail::PciIndexLive(index, __atomic_load_n(&g_device_count, __ATOMIC_RELAXED));
+            if (live)
+            {
+                copy = g_devices[index];
+            }
+        },
+        [] { ::duetos::arch::CpuRelaxHint(); });
+    if (!stable || !live)
+    {
+        return false;
+    }
+    *out = copy;
+    return true;
 }
 
 const char* PciClassName(u8 class_code)
@@ -988,9 +1102,13 @@ void CacheDevice(DeviceAddress addr, u32 vendor_device, u32 class_reg, u32 heade
         KLOG_ONCE_WARN("drivers/pci", "device table full; further devices ignored");
         return;
     }
-    Device& d = g_devices[g_device_count++];
-    d = detail::DecodeDeviceIdentity(addr, vendor_device, class_reg, header_reg, subsystem_reg,
-                                     subsystem_register_read);
+    // Write the record, then publish the count (release): a reader bounded
+    // by PciDeviceCount() never sees an index whose record is half written.
+    const u64 slot = g_device_count;
+    g_devices[slot] = detail::DecodeDeviceIdentity(addr, vendor_device, class_reg, header_reg, subsystem_reg,
+                                                   subsystem_register_read);
+    __atomic_store_n(&g_device_count, slot + 1u, __ATOMIC_RELEASE);
+    const Device& d = g_devices[slot];
     // Structured per-device log line — gives an analyst a single
     // grep-able record per discovered device. The verbose dump in
     // PciEnumerate stays for the human-readable boot log.
@@ -1233,9 +1351,8 @@ void MapEcamWindows()
     }
 }
 
-} // namespace
-
-void PciEnumerate()
+// The enumeration walk. Caller owns the PCI cycle (PciCycleGuard).
+void EnumerateHoldingCycle()
 {
     KLOG_TRACE_SCOPE("drivers/pci", "PciEnumerate");
     if (g_pci_enumerated)
@@ -1385,25 +1502,65 @@ void PciEnumerate()
     }
 }
 
-void PciTeardown()
+// Drop the device table. Caller owns the PCI cycle (PciCycleGuard).
+void TeardownHoldingCycle()
 {
     if (!g_pci_enumerated)
     {
         return;
     }
+    // Unpublish first: readers bounded by PciDeviceCount() stop indexing
+    // before any row below is zeroed.
+    __atomic_store_n(&g_device_count, static_cast<u64>(0), __ATOMIC_RELEASE);
     // Drop every cached device-table row. The Device struct is
     // POD so a memset-style loop is fine; no destructors run.
     for (u64 i = 0; i < kMaxDevices; ++i)
     {
         g_devices[i] = Device{};
     }
-    g_device_count = 0;
     // The ECAM windows are deliberately kept: the apertures are fixed by
     // firmware, and the bump MMIO arena could not reclaim them anyway, so
     // the next PciEnumerate reuses them instead of re-mapping (see
     // MapEcamWindows).
     g_pci_enumerated = false;
     KLOG_DEBUG("drivers/pci", "teardown — bus enumeration cleared");
+}
+
+} // namespace
+
+void PciEnumerate()
+{
+    PciCycleGuard guard;
+    EnumerateHoldingCycle();
+}
+
+void PciTeardown()
+{
+    PciCycleGuard guard;
+    TeardownHoldingCycle();
+}
+
+void PciRescan()
+{
+    // One ownership across both halves: no other writer interleaves, and a
+    // snapshot reader never sees the empty table between them.
+    PciCycleGuard guard;
+    TeardownHoldingCycle();
+    EnumerateHoldingCycle();
+}
+
+bool PciTryRescan()
+{
+    // UI path: never sleep. A peer cycle in flight (a "pci" fault-domain
+    // restart) is about to leave a fresh table anyway; the caller says BUSY.
+    PciCycleGuard guard(PciCycleTryOnly{});
+    if (!guard.Owned())
+    {
+        return false;
+    }
+    TeardownHoldingCycle();
+    EnumerateHoldingCycle();
+    return true;
 }
 
 void PciRescanSelfTest()
@@ -1414,7 +1571,7 @@ void PciRescanSelfTest()
     // same devices. A regression that re-maps the MCFG apertures shows
     // up as new window bases and >= 16 MiB of arena per cycle; the arena
     // bound tolerates an unrelated small MapMmio on another CPU.
-    constexpr u32 kCycles = 2u;
+    constexpr u32 kCycles = 3u; // Teardown+Enumerate, PciRescan, PciTryRescan
     const u64 devices_before = g_device_count;
     const u32 windows_before = g_ecam_window_count;
     volatile u8* bases_before[kMaxEcamWindows] = {};
@@ -1424,13 +1581,23 @@ void PciRescanSelfTest()
     }
     const u64 arena_before = mm::PagingStatsRead().mmio_arena_used_bytes;
 
-    for (u32 cycle = 0u; cycle < kCycles; ++cycle)
+    u64 fail_mask = 0;
+    PciTeardown();
+    PciEnumerate();
+    PciRescan();
+    // Uncontended at boot: the UI's non-blocking rescan must own the cycle.
+    if (!PciTryRescan())
     {
-        PciTeardown();
-        PciEnumerate();
+        fail_mask |= 16u;
+    }
+    // A snapshot of a live record matches the reference accessor.
+    Device snap{};
+    if (g_device_count != 0u && (!PciDeviceSnapshot(0, &snap) || snap.vendor_id != PciDevice(0).vendor_id ||
+                                 snap.device_id != PciDevice(0).device_id))
+    {
+        fail_mask |= 32u;
     }
 
-    u64 fail_mask = 0;
     if (g_ecam_window_count != windows_before)
     {
         fail_mask |= 1u;
@@ -1454,7 +1621,9 @@ void PciRescanSelfTest()
 
     if (fail_mask != 0u)
     {
-        KLOG_WARN_V("drivers/pci", "rescan selftest FAIL (1=window count 2=window base 4=arena 8=devices)", fail_mask);
+        KLOG_WARN_V("drivers/pci",
+                    "rescan selftest FAIL (1=window count 2=window base 4=arena 8=devices 16=try 32=snapshot)",
+                    fail_mask);
         KLOG_DEBUG_V("drivers/pci", "rescan selftest arena growth (bytes)", arena_growth);
         KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x50430000u /* 'PC' */ | fail_mask);
         arch::SerialWrite("[pci-rescan-selftest] FAIL\n");
