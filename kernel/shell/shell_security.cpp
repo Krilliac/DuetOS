@@ -34,13 +34,6 @@
 namespace duetos::core::shell::internal
 {
 
-namespace
-{
-
-using duetos::drivers::video::ConsoleWrite;
-using duetos::drivers::video::ConsoleWriteChar;
-using duetos::drivers::video::ConsoleWriteln;
-
 // Which console the running line came from. Kernel shell lines only ever
 // run on kernel tasks (a user process cannot dispatch one), and every
 // non-local feeder binds its task around each line it runs
@@ -52,6 +45,21 @@ duetos::core::AuthChannel ShellLineChannel()
 {
     return duetos::core::AuthTaskChannelOr(sched::CurrentTaskId(), duetos::core::AuthChannel::Local);
 }
+
+bool ShellLineOwnsSession(duetos::core::AuthSessionSnapshot* out)
+{
+    const duetos::core::AuthSessionSnapshot s = duetos::core::AuthCurrentSession();
+    if (out != nullptr)
+        *out = s;
+    return s.active && duetos::core::AuthSnapshotOwnedByLine(s, ShellLineChannel());
+}
+
+namespace
+{
+
+using duetos::drivers::video::ConsoleWrite;
+using duetos::drivers::video::ConsoleWriteChar;
+using duetos::drivers::video::ConsoleWriteln;
 
 const char* RoleName(AuthRole r)
 {
@@ -304,6 +312,18 @@ bool RequireAdmin(const char* cmd)
 
 void CmdUsers()
 {
+    // Account roles, lock state, failure and login counters are on-demand
+    // enumeration data: only an admin line (one that owns an Admin session)
+    // may read them, like useradd / userdel / unlock (opus-sec-authz:5).
+    // Scope: COM1 stays a privileged observer through the serial mirror and
+    // klog, so this stops a non-owning or non-admin line querying on demand,
+    // it does not make account names secret from a COM1 observer.
+    if (!ShellLineIsAdmin())
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("USERS: PERMISSION DENIED (ADMIN ONLY)");
+        return;
+    }
     if (duetos::core::AuthPersistenceBlocked())
     {
         ConsoleWriteln("AUTH STORE UNREADABLE; CHANGES WILL NOT BE SAVED (ADMIN: UNLOCK --AUTH-STORE)");
@@ -472,7 +492,29 @@ void CmdPasswd(u32 argc, char** argv)
     }
     if (argc == 3)
     {
-        if (!AuthChangePassword(me, argv[1], argv[2]))
+        // Self-service acts on the session's own account, so the line must
+        // own that session (CmdLogout's rule): a COM1 or drsh line typed
+        // while a keyboard session is open may not drive that user's
+        // failure counter or change its password. Nothing runs and nothing
+        // is counted for a non-owning line (opus-sec-authz:5).
+        duetos::core::AuthSessionSnapshot session{};
+        if (!ShellLineOwnsSession(&session))
+        {
+            ShellSetExit(1);
+            ConsoleWriteln("PASSWD: DENIED (THIS CONSOLE DOES NOT OWN THE SESSION)");
+            return;
+        }
+        // Take the name by value, then confirm the session did not change
+        // between the ownership check and the name read.
+        char owner_name[duetos::core::kAuthNameMax] = {};
+        EnvCopy(owner_name, me, sizeof(owner_name));
+        if (duetos::core::AuthCurrentSession().generation != session.generation)
+        {
+            ShellSetExit(1);
+            ConsoleWriteln("PASSWD: DENIED (SESSION CHANGED)");
+            return;
+        }
+        if (!AuthChangePassword(owner_name, argv[1], argv[2]))
         {
             ConsoleWriteln("PASSWD: FAILED (WRONG OLD PASSWORD OR INVALID NEW PASSWORD)");
             return;
@@ -711,7 +753,7 @@ void CmdGuardExcept(u32 argc, char** argv)
 
     if (StrEq(argv[2], "add"))
     {
-        if (!RequireCap(duetos::core::kCapDebug, "GUARD EXCEPT ADD"))
+        if (!RequireAdmin("GUARD EXCEPT ADD"))
             return;
         if (argc < 4)
         {
@@ -732,7 +774,7 @@ void CmdGuardExcept(u32 argc, char** argv)
 
     if (StrEq(argv[2], "del"))
     {
-        if (!RequireCap(duetos::core::kCapDebug, "GUARD EXCEPT DEL"))
+        if (!RequireAdmin("GUARD EXCEPT DEL"))
             return;
         if (argc < 4)
         {
@@ -805,10 +847,10 @@ void CmdGuard(u32 argc, char** argv)
     // read above is harmless (just counters).
     if (StrEq(argv[1], "on") || StrEq(argv[1], "advisory"))
     {
-        // GUARD MODE flips kernel-wide security policy — bound it
-        // to kCapDebug so an unprivileged user can't quietly turn
+        // GUARD MODE flips kernel-wide security policy: admin only (a
+        // developer role holds kCapDebug), so nobody else can quietly turn
         // image-load protection off.
-        if (!RequireCap(duetos::core::kCapDebug, "GUARD MODE"))
+        if (!RequireAdmin("GUARD MODE"))
             return;
         sec::SetGuardMode(sec::Mode::Advisory);
         ConsoleWriteln("GUARD: ADVISORY (logs, never blocks)");
@@ -816,7 +858,7 @@ void CmdGuard(u32 argc, char** argv)
     }
     if (StrEq(argv[1], "enforce"))
     {
-        if (!RequireCap(duetos::core::kCapDebug, "GUARD MODE"))
+        if (!RequireAdmin("GUARD MODE"))
             return;
         sec::SetGuardMode(sec::Mode::Enforce);
         ConsoleWriteln("GUARD: ENFORCE (prompts on Warn/Deny, default-deny on timeout)");
@@ -824,7 +866,7 @@ void CmdGuard(u32 argc, char** argv)
     }
     if (StrEq(argv[1], "off"))
     {
-        if (!RequireCap(duetos::core::kCapDebug, "GUARD MODE"))
+        if (!RequireAdmin("GUARD MODE"))
             return;
         sec::SetGuardMode(sec::Mode::Off);
         ConsoleWriteln("GUARD: OFF (all images pass through)");
@@ -1195,7 +1237,10 @@ void CmdRoles(u32 argc, char** argv)
 {
     if (argc >= 2 && (StrEq(argv[1], "me") || StrEq(argv[1], "ME")))
     {
-        const char* who = AuthCurrentUserName();
+        // The session user's name and role memberships belong to the line
+        // that owns the session; any other line sees no session
+        // (opus-sec-authz:5).
+        const char* who = ShellLineOwnsSession(nullptr) ? AuthCurrentUserName() : "";
         ConsoleWrite("ROLES FOR ");
         ConsoleWrite((who != nullptr && who[0] != '\0') ? who : "(no session)");
         ConsoleWriteln(":");
@@ -1259,7 +1304,7 @@ void CmdRoleAdd(u32 argc, char** argv)
     }
     if (!duetos::security::RbacAddMembership(argv[1], rid))
     {
-        ConsoleWriteln("ROLEADD: FAILED (membership table full, or bad user)");
+        ConsoleWriteln("ROLEADD: FAILED (no such account, or membership table full)");
         return;
     }
     ConsoleWrite("ROLEADD: ");

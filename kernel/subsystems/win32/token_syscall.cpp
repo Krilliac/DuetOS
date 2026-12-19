@@ -14,6 +14,7 @@
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "security/broker.h"
+#include "security/broker_origin.h"
 #include "time/timekeeper.h"
 
 namespace duetos::subsystems::win32
@@ -81,6 +82,24 @@ const char* LuidLowToPrivilegeName(u32 luid_low)
     default:
         return "Win32 privilege";
     }
+}
+
+// Build the broker request in one place so the origin and rate-limit wiring
+// is testable (TokenAdjustSelfTest). The prompt must say who receives the
+// cap: the requester's pid and image name go in the FROM line, copied by the
+// broker into its deferred slot, so `origin_buf` only has to outlive the
+// call. Guest-originated, so a cancel / failed password throttles this pid.
+duetos::security::BrokerRequest BuildElevationRequest(core::Process* caller, core::Cap mapped, u32 luid_low,
+                                                      char* origin_buf, u32 origin_cap)
+{
+    duetos::security::BrokerRequest req{};
+    req.proc = caller;
+    req.cap = mapped;
+    req.reason = LuidLowToPrivilegeName(luid_low);
+    duetos::security::BrokerFormatOrigin(origin_buf, origin_cap, caller->pid, caller->name);
+    req.origin = origin_buf;
+    req.rate_limit = true;
+    return req;
 }
 
 bool LoadBlob(u64 user_blob, u32 byte_len, u8* dst, u32& out_count)
@@ -231,10 +250,14 @@ i64 SysTokenAdjust(u64 disable_all, u64 user_new, u64 user_new_len, u64 user_pre
                 // available) report STATUS_NOT_ALL_ASSIGNED — the
                 // same shape an unprivileged Windows process sees
                 // when the user clicks "No" on a UAC dialog.
-                duetos::security::BrokerRequest req{};
-                req.proc = caller;
-                req.cap = mapped;
-                req.reason = LuidLowToPrivilegeName(luid_low);
+                // The prompt names the requester (pid + image name in the FROM
+                // line) and the request is guest-originated, so a cancel or
+                // failed password throttles this pid (opus-sec-authz:6).
+                // `origin` only has to outlive the call: the broker copies it
+                // into its deferred slot (kBrokerOriginMax bytes).
+                char origin[duetos::security::kBrokerOriginMax];
+                const duetos::security::BrokerRequest req =
+                    BuildElevationRequest(caller, mapped, luid_low, origin, sizeof(origin));
                 const auto outcome = duetos::security::BrokerRequestElevation(req);
                 if (outcome == duetos::security::BrokerOutcome::Granted)
                 {
@@ -358,6 +381,23 @@ void TokenAdjustSelfTest()
     release_authorization(disable);
     release_authorization(remove);
     release_authorization(disable_all);
+
+    // The token path names the requester and opts into rate limiting
+    // (opus-sec-authz:6). Unit-level: this proves BuildElevationRequest, the
+    // helper the handler calls; it never reaches the broker or a prompt.
+    {
+        static core::Process origin_probe{};
+        origin_probe.pid = 4242;
+        char origin_buf[duetos::security::kBrokerOriginMax];
+        const duetos::security::BrokerRequest req =
+            BuildElevationRequest(&origin_probe, core::kCapDebug, 20, origin_buf, sizeof(origin_buf));
+        constexpr const char kPrefix[] = "pid 4242: ";
+        bool prefix_ok = req.origin != nullptr;
+        for (u32 i = 0; prefix_ok && kPrefix[i] != '\0'; ++i)
+            prefix_ok = req.origin[i] == kPrefix[i];
+        if (!prefix_ok || !req.rate_limit || req.proc != &origin_probe || req.cap != core::kCapDebug)
+            core::Panic("win32/token", "self-test: elevation request does not name the requesting process");
+    }
 
     arch::SerialWrite("[win32/token] self-test: PASS\n");
 }

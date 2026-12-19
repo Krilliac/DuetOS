@@ -16,6 +16,7 @@
 #include "mm/kheap.h"
 #include "security/event_ring.h"
 #include "security/password_hash.h"
+#include "security/rbac.h"
 #include "security/auth_store_read.h"
 #include "security/persistence.h"
 #include "security/seal_key.h"
@@ -90,10 +91,39 @@ constinit Session g_session = {};
 // one state. Kept outside Session because the session writes SecureZero it.
 constinit u64 g_session_generation = 0;
 
-// Caller holds g_auth_lock and has just written g_session.
+// Session-change hook (AuthSetSessionChangeHook) and its pending mark. Both
+// guarded by g_auth_lock; the hook itself always runs outside it.
+constinit AuthSessionChangeHook g_session_change_hook = nullptr;
+constinit bool g_session_change_pending = false;
+
+// Caller holds g_auth_lock and has just written g_session. The caller's public
+// entry point must call NotifySessionChange() after dropping g_auth_lock.
 void SessionChangedLocked()
 {
     ++g_session_generation;
+    g_session_change_pending = true;
+}
+
+// Deliver a pending session change. Call with g_auth_lock NOT held, after
+// every scope that may have run SessionChangedLocked / EndSessionLocked.
+void NotifySessionChange()
+{
+    AuthSessionChangeHook hook = nullptr;
+    u64 generation = 0;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        if (!g_session_change_pending)
+        {
+            return;
+        }
+        g_session_change_pending = false;
+        hook = g_session_change_hook;
+        generation = g_session_generation;
+    }
+    if (hook != nullptr)
+    {
+        hook(generation);
+    }
 }
 
 // Per-task input channels (AuthTaskChannelBind): drsh session tasks bind
@@ -985,6 +1015,7 @@ void AuthInit()
             g_first_boot_admin_gen = g_accounts[0].password_gen;
         }
     }
+    NotifySessionChange();
     SecureZero(&default_admin, sizeof(Account));
     SecureZero(&default_guest, sizeof(Account));
 
@@ -1092,6 +1123,7 @@ void AuthEndBootSelfTestWindow()
             dropped_session = true;
         }
     }
+    NotifySessionChange();
     SecureZero(&fresh, sizeof(Account));
     if (installed)
     {
@@ -1381,12 +1413,15 @@ bool AuthVerify(const char* username, const char* password)
 
 void AuthMarkSessionSerialConsole()
 {
-    duetos::sync::SpinLockGuard guard(g_auth_lock);
-    if (g_session.active)
     {
-        g_session.channel = AuthChannel::Serial;
-        SessionChangedLocked();
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        if (g_session.active)
+        {
+            g_session.channel = AuthChannel::Serial;
+            SessionChangedLocked();
+        }
     }
+    NotifySessionChange();
 }
 
 AuthSessionSnapshot AuthCurrentSession()
@@ -1397,6 +1432,21 @@ AuthSessionSnapshot AuthCurrentSession()
     snapshot.role = g_session.active ? g_session.role : AuthRole::Guest;
     snapshot.channel = g_session.active ? g_session.channel : AuthChannel::Local;
     snapshot.generation = g_session_generation;
+    return snapshot;
+}
+
+AuthSessionSnapshot AuthCurrentSessionUser(char* out_user, u32 out_cap)
+{
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    AuthSessionSnapshot snapshot{};
+    snapshot.active = g_session.active;
+    snapshot.role = g_session.active ? g_session.role : AuthRole::Guest;
+    snapshot.channel = g_session.active ? g_session.channel : AuthChannel::Local;
+    snapshot.generation = g_session_generation;
+    if (out_user != nullptr && out_cap != 0)
+    {
+        StrCopy(out_user, g_session.active ? g_session.name : "", out_cap);
+    }
     return snapshot;
 }
 
@@ -1565,6 +1615,7 @@ bool AuthLoginOn(const char* username, const char* password, AuthChannel channel
             ok = true;
         }
     }
+    NotifySessionChange();
     if (!ok)
     {
         return false;
@@ -1580,6 +1631,7 @@ void AuthLogout()
         duetos::sync::SpinLockGuard guard(g_auth_lock);
         was_active = EndSessionLocked();
     }
+    NotifySessionChange();
     if (was_active)
     {
         KLOG_INFO("auth", "session end");
@@ -1599,11 +1651,22 @@ bool AuthLogoutIfGeneration(u64 generation, char* ended_user, u32 ended_user_cap
             ended = EndSessionLocked();
         }
     }
+    NotifySessionChange();
     if (ended)
     {
         KLOG_INFO("auth", "session end");
     }
     return ended;
+}
+
+bool AuthAccountExists(const char* username)
+{
+    if (username == nullptr || username[0] == '\0')
+    {
+        return false;
+    }
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    return FindAccountLocked(username) != nullptr;
 }
 
 bool AuthAddUser(const char* username, const char* password, AuthRole role)
@@ -1665,6 +1728,12 @@ bool AuthAddUser(const char* username, const char* password, AuthRole role)
         return false;
     }
 
+    // RBAC memberships are keyed by name. A new account never inherits rows
+    // left by an earlier account with this name, an older sealed RBAC store,
+    // or a delete whose purge did not persist. g_auth_lock is released here
+    // (order: never g_auth_lock -> g_rbac_lock).
+    (void)duetos::security::RbacRemoveAllMemberships(name_copy);
+
     duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthAccountCreated, 0u, static_cast<u64>(role),
                                            has_password ? 1ULL : 0ULL, name_copy);
     if (should_persist)
@@ -1707,11 +1776,19 @@ bool AuthDeleteUser(const char* username)
         deleted = true;
         should_persist = g_initialized && !g_persist_suspended;
     }
+    NotifySessionChange();
 
     if (!deleted)
     {
         return false;
     }
+
+    // RBAC memberships are keyed by name: they go with the account, or the
+    // next account created under this name would inherit its roles. Runs
+    // after g_auth_lock is dropped (order: never g_auth_lock -> g_rbac_lock);
+    // RbacAddMembership re-checks existence after adding, so a concurrent
+    // roleadd cannot leave a row behind.
+    (void)duetos::security::RbacRemoveAllMemberships(name_copy);
 
     duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthAccountDeleted, 0u, static_cast<u64>(role),
                                            0ULL, name_copy);
@@ -1854,6 +1931,7 @@ bool AuthSetRole(const char* username, AuthRole role)
         }
         should_persist = changed && g_initialized && !g_persist_suspended;
     }
+    NotifySessionChange();
 
     if (should_persist)
     {
@@ -2555,10 +2633,17 @@ bool ImportPlainPayload(const u8* plain, u32 record_size)
         SecureZero(&g_session, sizeof(Session));
         SessionChangedLocked();
     }
+    NotifySessionChange();
     return true;
 }
 
 } // namespace
+
+void AuthSetSessionChangeHook(AuthSessionChangeHook hook)
+{
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    g_session_change_hook = hook;
+}
 
 void AuthSetPersistenceBackend(const AuthPersistenceBackend* backend)
 {

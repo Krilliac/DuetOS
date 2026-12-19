@@ -12,6 +12,8 @@
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "crypto/wipe.h"
+#include "debug/probes.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/video/console.h"
 #include "drivers/video/framebuffer.h"
@@ -19,11 +21,13 @@
 #include "log/klog.h"
 #include "sched/sched.h"
 #include "security/auth.h"
+#include "security/broker_cooldown.h"
 #include "security/event_ring.h"
 #include "security/grace.h"
 #include "security/rbac.h"
 #include "sync/spinlock.h"
 #include "time/timekeeper.h"
+#include "util/random.h"
 #include "util/types.h"
 
 namespace duetos::security
@@ -241,7 +245,7 @@ void StrCopyBounded(char* dst, const char* src, u32 cap)
 // --------------------------------------------------------------------
 
 constexpr u32 kDeferredReasonMax = 48;
-constexpr u32 kDeferredOriginMax = 32;
+constexpr u32 kDeferredOriginMax = kBrokerOriginMax;
 constexpr u32 kDeferredPasswordMax = kPwBufSize;
 
 struct DeferredSlot
@@ -315,6 +319,24 @@ bool RunPromptDeferred(const char* reason, const char* origin, char* out_pw, u32
     }
 }
 
+// Per-pid prompt cooldown (security/broker_cooldown.h). Only requests with
+// rate_limit set consult or arm it. LOCKING: g_cooldown_lock guards
+// g_cooldown only; nothing logs or sleeps under it.
+constinit duetos::sync::SpinLock g_cooldown_lock{};
+constinit PromptCooldownTable g_cooldown{};
+
+bool PromptCoolingDown(u64 pid, u64 now_ns)
+{
+    duetos::sync::SpinLockGuard guard(g_cooldown_lock);
+    return g_cooldown.CoolingDown(pid, now_ns);
+}
+
+void ArmPromptCooldown(u64 pid, u64 now_ns)
+{
+    duetos::sync::SpinLockGuard guard(g_cooldown_lock);
+    g_cooldown.Arm(pid, now_ns, kBrokerPromptCooldownNs);
+}
+
 } // namespace
 
 void BrokerSetKbdReaderTid(u64 tid)
@@ -383,6 +405,8 @@ const char* BrokerOutcomeName(BrokerOutcome o)
         return "NoLease";
     case BrokerOutcome::CeilingDenied:
         return "CeilingDenied";
+    case BrokerOutcome::RateLimited:
+        return "RateLimited";
     }
     return "?";
 }
@@ -402,26 +426,44 @@ BrokerOutcome BrokerRequestElevation(const BrokerRequest& req)
         if (!duetos::core::ProcessInspectAuthorization(req.proc, &auth_snap) || (auth_snap.durable_bits & bit) == 0)
             return BrokerOutcome::CeilingDenied;
     }
-    if (!AuthIsAuthenticated())
+
+    // One session and one user for the whole request: the role gate, the
+    // grace-row match, the password check and the lease all name it. The name
+    // is copied under the same auth-lock hold as the generation.
+    char user[duetos::core::kAuthNameMax] = {};
+    const duetos::core::AuthSessionSnapshot session = duetos::core::AuthCurrentSessionUser(user, sizeof(user));
+    if (!session.active || user[0] == '\0')
         return BrokerOutcome::NoSession;
 
-    // Fast path: authority is already effective, or cached metadata
-    // can re-publish the original still-live Process lease.
-    if (ProcessHasCap(req.proc, req.cap) || GraceCacheTryGrant(req.proc, req.cap))
-    {
-        return BrokerOutcome::Granted;
-    }
-
-    // Role gate. The signed-in user's roles decide whether this cap
-    // is even reachable — a typed password against a role-less
-    // account does NOT grant.
-    const char* user = AuthCurrentUserName();
+    // Role gate before any fast path. The signed-in user's roles decide
+    // whether this cap is reachable at all: neither a live lease nor a grace
+    // row stands in for the current user's roles, and a typed password against
+    // a role-less account does NOT grant.
+    // Snapshot the revoke epoch before the gate: a role removed after this point
+    // bumps it, and the lease install refuses to publish across the change.
+    const u64 revoke_epoch = GraceCacheRevokeEpoch();
     RoleId role = kRbacRoleInvalid;
     u32 grace = kRbacDefaultGraceSeconds;
     if (!RbacResolveElevation(user, req.cap, &role, &grace))
     {
         KLOG_WARN("broker", "elevation denied: role gate refused");
         return BrokerOutcome::Denied;
+    }
+
+    // Fast path: authority is already effective, or this session's own grace
+    // row can re-publish its original still-live Process lease.
+    if (ProcessHasCap(req.proc, req.cap) || GraceCacheTryGrant(req.proc, req.cap, session.generation, user))
+    {
+        return BrokerOutcome::Granted;
+    }
+
+    // Wear-down guard: a guest process that just cancelled or failed a
+    // prompt cannot raise another one until its cooldown expires. Expected
+    // under abuse, so DEBUG (a WARN here would itself be a flood vector).
+    if (req.rate_limit && PromptCoolingDown(req.proc->pid, duetos::time::MonotonicNs()))
+    {
+        KLOG_DEBUG_V("broker", "elevation prompt suppressed: pid in cooldown", req.proc->pid);
+        return BrokerOutcome::RateLimited;
     }
 
     // Prompt — up to kBrokerMaxAttempts tries before giving up.
@@ -439,15 +481,42 @@ BrokerOutcome BrokerRequestElevation(const BrokerRequest& req)
         if (!got)
         {
             ZeroBuf(pw, sizeof(pw));
+            if (req.rate_limit)
+            {
+                ArmPromptCooldown(req.proc->pid, duetos::time::MonotonicNs());
+                KLOG_DEBUG_V("broker", "prompt cooldown armed (cancelled) for pid", req.proc->pid);
+            }
             return BrokerOutcome::Cancelled;
         }
         if (AuthVerify(user, pw))
         {
             ZeroBuf(pw, sizeof(pw));
-            // Publish a positive-duration Process lease and retain
-            // only enough cache metadata to reuse its original deadline.
-            if (!GraceCacheGrantLease(req.proc, req.cap, grace))
+            // The prompt may have waited a long time: the password backs only
+            // the session snapshotted above.
+            if (duetos::core::AuthCurrentSession().generation != session.generation)
+                return BrokerOutcome::NoSession;
+            // The role may have been removed (or the RBAC table replaced) while
+            // the prompt was open; that revoke ran before the lease exists, so
+            // the gate is re-checked here, immediately before publishing.
+            // The policy may have changed too (role swapped to a shorter or zero
+            // grace), so the grant uses the re-resolved grace, not the old one.
+            if (!RbacResolveElevation(user, req.cap, &role, &grace))
             {
+                KLOG_WARN("broker", "elevation denied: role lost during prompt");
+                return BrokerOutcome::Denied;
+            }
+            if (grace == kRbacNoGrace)
+            {
+                KLOG_WARN("broker", "elevation denied: zero-grace policy cannot back an ambient capability");
+                return BrokerOutcome::NoLease;
+            }
+            // Publish a positive-duration Process lease bound to this session
+            // and user, and retain only enough cache metadata to reuse its
+            // original deadline for the same (process, session, user).
+            if (!GraceCacheGrantLease(req.proc, req.cap, grace, session.generation, user, revoke_epoch))
+            {
+                if (duetos::core::AuthCurrentSession().generation != session.generation)
+                    return BrokerOutcome::NoSession;
                 return (ProcessCapCeilingSnapshot(req.proc).bits & bit) == 0 ? BrokerOutcome::CeilingDenied
                                                                              : BrokerOutcome::NoLease;
             }
@@ -457,6 +526,11 @@ BrokerOutcome BrokerRequestElevation(const BrokerRequest& req)
         KLOG_WARN("broker", "elevation: bad password");
     }
     ZeroBuf(pw, sizeof(pw));
+    if (req.rate_limit)
+    {
+        ArmPromptCooldown(req.proc->pid, duetos::time::MonotonicNs());
+        KLOG_DEBUG_V("broker", "prompt cooldown armed (bad password) for pid", req.proc->pid);
+    }
     return BrokerOutcome::BadPassword;
 }
 
@@ -471,6 +545,15 @@ namespace
 bool SelfTestPromptOk(const char* /*reason*/, char* out_pw, u32 cap)
 {
     return duetos::core::AuthSelfTestAdminPassword(out_pw, cap);
+}
+
+u32 g_rl_prompt_calls = 0;
+
+// Cancelling prompt (user pressed Esc) that counts how often it was raised.
+bool SelfTestPromptCancelCounting(const char* /*reason*/, char* /*out_pw*/, u32 /*cap*/)
+{
+    ++g_rl_prompt_calls;
+    return false;
 }
 
 bool SelfTestPromptBad(const char* /*reason*/, char* out_pw, u32 cap)
@@ -612,10 +695,356 @@ void BrokerSelfTest()
     if (!had_session)
         duetos::core::AuthLogout();
 
+    GraceCacheForgetProcess(&synth);
     if (!duetos::core::AuthorizationRelease(&synth.authorization))
         Panic("broker", "self-test: synthetic authorization release failed");
 
     arch::SerialWrite("[broker] self-test: PASS\n");
+}
+
+void BrokerRateLimitSelfTest()
+{
+    arch::SerialWrite("[broker-ratelimit-selftest] start\n");
+    // Same credential window as BrokerSelfTest; skip when no usable credential.
+    const bool had_session = AuthIsAuthenticated();
+    if (!had_session)
+    {
+        char pw[32] = {};
+        const bool have_pw = duetos::core::AuthSelfTestAdminPassword(pw, sizeof(pw)) &&
+                             !duetos::core::AuthPasswordChangeRequired("admin");
+        const bool logged_in = have_pw && duetos::core::AuthLogin("admin", pw);
+        for (u32 i = 0; i < sizeof(pw); ++i)
+            static_cast<volatile char*>(pw)[i] = '\0';
+        if (!logged_in)
+        {
+            arch::SerialWrite("[broker-ratelimit-selftest] SKIP (no usable self-test credential)\n");
+            return;
+        }
+    }
+
+    static Process probe{};
+    probe.pid = 0xFFFFFFFFFFFF0B01ull; // synthetic; never a real pid
+    probe.security_state_lock = {};
+    probe.no_new_privs = false;
+    if (duetos::core::AuthorizationContextKeyIsValid(probe.authorization) &&
+        !duetos::core::AuthorizationRelease(&probe.authorization))
+        Panic("broker", "ratelimit self-test: authorization reset failed");
+    if (!duetos::core::AuthorizationCreateTrusted(duetos::core::CapSetEmpty(), duetos::core::CapSetTrusted(),
+                                                  duetos::core::kTickBudgetTrusted, &probe.authorization))
+        Panic("broker", "ratelimit self-test: authorization create failed");
+
+    g_rl_prompt_calls = 0;
+    BrokerSetPromptHook(&SelfTestPromptCancelCounting);
+    BrokerRequest req{};
+    req.proc = &probe;
+    req.cap = duetos::core::kCapFsWrite;
+    req.reason = "ratelimit-selftest";
+    req.origin = nullptr;
+    req.rate_limit = true;
+    const BrokerOutcome first = BrokerRequestElevation(req);
+    const BrokerOutcome second = BrokerRequestElevation(req);
+    const u32 calls_limited = g_rl_prompt_calls;
+    req.rate_limit = false; // shell-style request: never throttled
+    const BrokerOutcome third = BrokerRequestElevation(req);
+    const u32 calls_total = g_rl_prompt_calls;
+    BrokerSetPromptHook(nullptr);
+
+    GraceCacheForgetProcess(&probe);
+    if (!duetos::core::AuthorizationRelease(&probe.authorization))
+        Panic("broker", "ratelimit self-test: authorization release failed");
+    if (!had_session)
+        duetos::core::AuthLogout();
+
+    const char* failure = nullptr;
+    if (first != BrokerOutcome::Cancelled)
+        failure = "first request was not Cancelled";
+    else if (second != BrokerOutcome::RateLimited || calls_limited != 1)
+        failure = "second request was not suppressed by the cooldown";
+    else if (third != BrokerOutcome::Cancelled || calls_total != 2)
+        failure = "rate_limit=false request was throttled";
+    if (failure != nullptr)
+    {
+        arch::SerialWrite("[broker-ratelimit-selftest] FAIL ");
+        arch::SerialWrite(failure);
+        arch::SerialWrite("\n");
+        return;
+    }
+    arch::SerialWrite("[broker-ratelimit-selftest] PASS (cancel arms cooldown; shell requests exempt)\n");
+}
+
+namespace
+{
+
+constexpr u64 kBindSelfTestPid = 0xB1D0000000000001ull;
+constexpr const char* kBindUser = "brkst-bind";
+char g_bind_pw[25] = {}; // random per run; zeroed at cleanup
+
+bool g_bind_prompt_called = false;
+const char* g_bind_prompt_pw = "";
+
+bool BindPromptAnswer(const char* /*reason*/, char* out_pw, u32 cap)
+{
+    g_bind_prompt_called = true;
+    StrCopyBounded(out_pw, g_bind_prompt_pw, cap);
+    return true;
+}
+
+RoleId g_bind_role = kRbacRoleInvalid;
+
+// Answers the prompt correctly, but only after the policy changed while it was
+// open (RunPrompt calls the hook synchronously with no lock held). Leg D: the
+// role is dropped with NO revoke, so only the post-prompt role re-check can
+// refuse the grant.
+bool BindPromptAnswerAfterRoleDrop(const char* reason, char* out_pw, u32 cap)
+{
+    (void)RbacSelfTestDropRoleNoRevoke(kBindUser, g_bind_role);
+    return BindPromptAnswer(reason, out_pw, cap);
+}
+
+// Leg E: a user revoke lands during the prompt while the role is still held.
+// The role gate passes, so only the revoke epoch can refuse the grant.
+bool BindPromptAnswerAfterUserRevoke(const char* reason, char* out_pw, u32 cap)
+{
+    GraceCacheRevokeUser(kBindUser);
+    return BindPromptAnswer(reason, out_pw, cap);
+}
+
+bool BindPromptCancel(const char* /*reason*/, char* out_pw, u32 cap)
+{
+    g_bind_prompt_called = true;
+    if (cap > 0)
+        out_pw[0] = '\0';
+    return false;
+}
+
+BrokerOutcome BindElevate(Process* proc, Cap cap, BrokerPromptHook hook, const char* pw, bool* prompted)
+{
+    g_bind_prompt_called = false;
+    g_bind_prompt_pw = pw;
+    BrokerSetPromptHook(hook);
+    BrokerRequest req{};
+    req.proc = proc;
+    req.cap = cap;
+    req.reason = "broker-bind-selftest";
+    const BrokerOutcome outcome = BrokerRequestElevation(req);
+    BrokerSetPromptHook(nullptr);
+    g_bind_prompt_pw = "";
+    if (prompted != nullptr)
+        *prompted = g_bind_prompt_called;
+    return outcome;
+}
+
+} // namespace
+
+void BrokerSessionBindingSelfTest()
+{
+    using duetos::core::AuthLogin;
+    using duetos::core::AuthLogout;
+    using duetos::core::kCapFsWrite;
+    arch::SerialWrite("[broker-bind-selftest] lease bound to its session; role gate before grace\n");
+
+    // Runs after the clock is up (BootBringupKernelServices): a lease needs a
+    // non-zero MonotonicNs, and at the earlier security self-test site the
+    // clock does not exist yet, so every lease leg would fail closed there. It
+    // uses its own account (no admin self-test credential), and a clean session
+    // slot: it logs in and out itself, so it must not displace a real session.
+    if (duetos::time::MonotonicNs() == 0)
+    {
+        arch::SerialWrite("[broker-bind-selftest] SKIP (no monotonic clock)\n");
+        return;
+    }
+    if (duetos::core::AuthCurrentSession().active)
+    {
+        arch::SerialWrite("[broker-bind-selftest] SKIP (a session is already open)\n");
+        return;
+    }
+    static Process proc{};
+    proc.security_state_lock = {};
+    proc.no_new_privs = false;
+    if (duetos::core::AuthorizationContextKeyIsValid(proc.authorization))
+    {
+        GraceCacheForgetProcess(&proc);
+        (void)duetos::core::AuthorizationRelease(&proc.authorization);
+    }
+    proc.pid = kBindSelfTestPid;
+    if (!duetos::core::AuthorizationCreateTrusted(duetos::core::CapSetEmpty(), duetos::core::CapSetTrusted(),
+                                                  duetos::core::kTickBudgetTrusted, &proc.authorization))
+    {
+        arch::SerialWrite("[broker-bind-selftest] FAIL: synthetic authorization\n");
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0xB100);
+        return;
+    }
+
+    const RoleId dev = RbacFindRole("developer");
+    g_bind_role = dev;
+    {
+        // A fresh random password per run: no fixed credential for a developer-
+        // role account, even briefly.
+        u8 raw[12] = {};
+        duetos::core::RandomFillBytes(raw, sizeof(raw));
+        constexpr char kHex[] = "0123456789abcdef";
+        for (u32 i = 0; i < sizeof(raw); ++i)
+        {
+            g_bind_pw[2 * i] = kHex[raw[i] >> 4];
+            g_bind_pw[2 * i + 1] = kHex[raw[i] & 0xF];
+        }
+        g_bind_pw[2 * sizeof(raw)] = '\0';
+        duetos::crypto::VolatileZero(raw, sizeof(raw));
+    }
+    const bool b_setup = dev != kRbacRoleInvalid &&
+                         duetos::core::AuthAddUser(kBindUser, g_bind_pw, duetos::core::AuthRole::User) &&
+                         RbacAddMembership(kBindUser, dev);
+
+    // Leg A: a lease granted under a session dies with that session.
+    const bool a_login = b_setup && AuthLogin(kBindUser, g_bind_pw);
+    const BrokerOutcome a_grant =
+        a_login ? BindElevate(&proc, kCapFsWrite, &BindPromptAnswer, g_bind_pw, nullptr) : BrokerOutcome::NoSession;
+    const bool a_held = ProcessHasCap(&proc, kCapFsWrite);
+    AuthLogout();
+    const bool a_held_after = ProcessHasCap(&proc, kCapFsWrite);
+    const bool a_row_after = GraceCacheLookup(proc.pid, kCapFsWrite);
+
+    // Leg A2: the next session (even the same user) is prompted again.
+    bool a2_prompted = false;
+    const bool a2_login = b_setup && AuthLogin(kBindUser, g_bind_pw);
+    const BrokerOutcome a2 =
+        a2_login ? BindElevate(&proc, kCapFsWrite, &BindPromptCancel, "", &a2_prompted) : BrokerOutcome::NoSession;
+    AuthLogout();
+
+    // Leg B0 / B: the role is removed mid-session. A live lease must die with
+    // it; a disabled one must not be re-published by its grace row.
+    const bool b_login = b_setup && AuthLogin(kBindUser, g_bind_pw);
+    BrokerOutcome b0_grant = BrokerOutcome::NoSession;
+    bool b0_held_after = true;
+    BrokerOutcome b_grant = BrokerOutcome::NoSession;
+    BrokerOutcome b_again = BrokerOutcome::Granted;
+    bool b_prompted = true;
+    BrokerOutcome c_grant = BrokerOutcome::NoSession;
+    BrokerOutcome c_again = BrokerOutcome::Granted;
+    bool c_held_before = false;
+    bool c_dropped = false;
+    bool c_held_still = false;
+    bool c_prompted = true;
+    BrokerOutcome d_grant = BrokerOutcome::Granted;
+    bool d_prompted = false;
+    bool d_held = true;
+    bool d_staged = false;
+    BrokerOutcome e_grant = BrokerOutcome::Granted;
+    bool e_prompted = false;
+    bool e_held = true;
+    bool e_staged = false;
+    if (b_login)
+    {
+        b0_grant = BindElevate(&proc, kCapFsWrite, &BindPromptAnswer, g_bind_pw, nullptr);
+        (void)RbacRemoveMembership(kBindUser, dev);
+        b0_held_after = ProcessHasCap(&proc, kCapFsWrite);
+        (void)RbacAddMembership(kBindUser, dev); // re-arm for the disable leg
+
+        b_grant = BindElevate(&proc, kCapFsWrite, &BindPromptAnswer, g_bind_pw, nullptr);
+        (void)duetos::core::ProcessCapsDisableMask(&proc, 1ULL << static_cast<u32>(kCapFsWrite));
+        (void)RbacRemoveMembership(kBindUser, dev);
+        b_again = BindElevate(&proc, kCapFsWrite, &BindPromptCancel, "", &b_prompted);
+
+        // Leg C: the role is lost with NO revoke while a lease is still live
+        // and effective. Only the role gate ahead of the ProcessHasCap fast
+        // path can refuse this request.
+        (void)RbacAddMembership(kBindUser, dev);
+        c_grant = BindElevate(&proc, kCapFsWrite, &BindPromptAnswer, g_bind_pw, nullptr);
+        c_held_before = ProcessHasCap(&proc, kCapFsWrite);
+        c_dropped = RbacSelfTestDropRoleNoRevoke(kBindUser, dev);
+        c_held_still = ProcessHasCap(&proc, kCapFsWrite);
+        c_again = BindElevate(&proc, kCapFsWrite, &BindPromptCancel, "", &c_prompted);
+
+        // Leg D: the role is dropped (no revoke) WHILE the prompt is open. The
+        // password verifies, the session is unchanged, so only the re-check
+        // after the prompt can refuse. Stage a clean slate first: role held,
+        // no live lease, no grace row (RbacRemoveMembership revokes both).
+        (void)RbacAddMembership(kBindUser, dev);
+        (void)RbacRemoveMembership(kBindUser, dev);
+        d_staged = RbacAddMembership(kBindUser, dev) && !ProcessHasCap(&proc, kCapFsWrite);
+        if (d_staged)
+        {
+            d_grant = BindElevate(&proc, kCapFsWrite, &BindPromptAnswerAfterRoleDrop, g_bind_pw, &d_prompted);
+            d_held = ProcessHasCap(&proc, kCapFsWrite);
+        }
+
+        // Leg E: a user revoke lands during the prompt, role still held. The
+        // role gate passes; only the revoke epoch can refuse the lease.
+        (void)RbacAddMembership(kBindUser, dev);
+        (void)RbacRemoveMembership(kBindUser, dev);
+        e_staged = RbacAddMembership(kBindUser, dev) && !ProcessHasCap(&proc, kCapFsWrite);
+        if (e_staged)
+        {
+            e_grant = BindElevate(&proc, kCapFsWrite, &BindPromptAnswerAfterUserRevoke, g_bind_pw, &e_prompted);
+            e_held = ProcessHasCap(&proc, kCapFsWrite);
+        }
+    }
+
+    // Cleanup: no test account, membership, row or lease survives, and no
+    // session is left open (none was open at entry).
+    AuthLogout();
+    if (dev != kRbacRoleInvalid)
+        (void)RbacRemoveMembership(kBindUser, dev);
+    (void)duetos::core::AuthDeleteUser(kBindUser);
+    duetos::crypto::VolatileZero(g_bind_pw, sizeof(g_bind_pw));
+    GraceCacheForgetProcess(&proc);
+    (void)duetos::core::AuthorizationRelease(&proc.authorization);
+
+
+    u32 failed = 0;
+    if (!a_login || a_grant != BrokerOutcome::Granted || !a_held)
+        failed = 1; // setup: account elevation did not work at all
+    else if (a_held_after || a_row_after)
+        failed = 2; // lease or row outlived the session that granted it
+    else if (!a2_login || a2 == BrokerOutcome::Granted || !a2_prompted)
+        failed = 3; // next session re-used the old authority without a prompt
+    else if (!b_login || b0_grant != BrokerOutcome::Granted || b_grant != BrokerOutcome::Granted)
+        failed = 4; // setup: developer elevation did not work
+    else if (b_again != BrokerOutcome::Denied || b_prompted)
+        failed = 5; // grace row bypassed the role gate
+    else if (b0_held_after)
+        failed = 6; // live lease outlived the role that approved it
+    else if (c_grant != BrokerOutcome::Granted || !c_held_before || !c_dropped || !c_held_still)
+        failed = 7; // setup: could not stage a live lease with a role dropped silently
+    else if (c_again != BrokerOutcome::Denied || c_prompted)
+        failed = 8; // a live lease served a user whose role is gone
+    else if (!d_staged || !d_prompted)
+        failed = 9; // setup: could not reach the prompt for the role-drop leg
+    else if (d_grant != BrokerOutcome::Denied || d_held)
+        failed = 10; // a role dropped during the prompt still got a lease
+    else if (!e_staged || !e_prompted)
+        failed = 11; // setup: could not reach the prompt for the revoke leg
+    else if (e_grant == BrokerOutcome::Granted || e_held)
+        failed = 12; // a user revoke during the prompt was followed by a lease
+    if (failed != 0)
+    {
+        arch::SerialWrite("[broker-bind-selftest] FAIL leg=");
+        if (failed >= 10)
+            arch::SerialWrite("1");
+        const char digit[2] = {static_cast<char>('0' + (failed % 10)), '\0'};
+        arch::SerialWrite(digit);
+        arch::SerialWrite(" a=");
+        arch::SerialWrite(BrokerOutcomeName(a_grant));
+        arch::SerialWrite(" b0=");
+        arch::SerialWrite(BrokerOutcomeName(b0_grant));
+        arch::SerialWrite(" b=");
+        arch::SerialWrite(BrokerOutcomeName(b_grant));
+        arch::SerialWrite(" b2=");
+        arch::SerialWrite(BrokerOutcomeName(b_again));
+        arch::SerialWrite(" c=");
+        arch::SerialWrite(BrokerOutcomeName(c_grant));
+        arch::SerialWrite(" c2=");
+        arch::SerialWrite(BrokerOutcomeName(c_again));
+        arch::SerialWrite(" d=");
+        arch::SerialWrite(BrokerOutcomeName(d_grant));
+        arch::SerialWrite(" e=");
+        arch::SerialWrite(BrokerOutcomeName(e_grant));
+        arch::SerialWrite(a_held ? " held" : " not-held");
+        arch::SerialWrite("\n");
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0xB100 + failed);
+        return;
+    }
+    arch::SerialWrite("[broker-bind-selftest] PASS\n");
 }
 
 } // namespace duetos::security

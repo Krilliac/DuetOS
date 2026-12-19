@@ -1054,6 +1054,7 @@ void LoginStart(LoginMode mode)
     // The login gate is the first point where a person can type a
     // credential: the boot self-test credential must be gone by now.
     AuthEndBootSelfTestWindow();
+    ShellConfigSealBootSeeds(); // no-op after boot; backstop if boot order changes (opus-sec-authz:1)
     EndChangeStage();
     g_login.input_channels = 0u;
     g_login.gate_generation = AuthCurrentSession().generation;

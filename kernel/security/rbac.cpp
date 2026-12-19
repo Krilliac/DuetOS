@@ -12,6 +12,9 @@
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "security/persistence.h"
+#if !defined(DUETOS_HOST_TEST)
+#include "security/grace.h"
+#endif
 #include "security/rbac_internal.h"
 #include "sync/lockdep.h"
 #include "sync/spinlock.h"
@@ -158,6 +161,19 @@ bool AddMembershipLocked(const char* username, RoleId role, bool* out_should_per
     return true;
 }
 
+bool RemoveAllMembershipsLocked(const char* username, bool* out_should_persist)
+{
+    if (out_should_persist != nullptr)
+        *out_should_persist = false;
+    const u32 idx = FindMembershipLocked(username);
+    if (idx == ~0u)
+        return false;
+    g_memberships[idx] = AccountMembership{};
+    if (out_should_persist != nullptr)
+        *out_should_persist = g_initialized && !g_persist_suspended;
+    return true;
+}
+
 RoleId SeedRootLocked()
 {
     RolePolicy p{};
@@ -267,6 +283,10 @@ bool RbacAddMembership(const char* username, RoleId role)
     // Shift-bound invariant checked before acquiring g_rbac_lock so KASSERT
     // never fires under the spinlock.
     KASSERT_WITH_VALUE(role < 32, "security/rbac", "role shift width overflow", static_cast<u64>(role));
+    // Roles are granted to accounts, not to names: a row for a name with no
+    // account would pass to whoever later creates it.
+    if (!duetos::core::AuthAccountExists(username))
+        return false;
 
     bool ok = false;
     bool should_persist = false;
@@ -274,9 +294,47 @@ bool RbacAddMembership(const char* username, RoleId role)
         sync::SpinLockGuard guard(g_rbac_lock);
         ok = AddMembershipLocked(username, role, &should_persist);
     }
-    if (ok && should_persist)
+    if (!ok)
+        return false;
+    // AuthDeleteUser purges after its commit; if it ran between the check
+    // above and the add, the account is gone now and the row is ours to undo.
+    if (!duetos::core::AuthAccountExists(username))
+    {
+        (void)RbacRemoveAllMemberships(username);
+        return false;
+    }
+    if (should_persist)
         (void)RbacSavePersisted();
-    return ok;
+    return true;
+}
+
+#if defined(DUETOS_HOST_TEST)
+bool RbacInjectStaleMembershipForTest(const char* username, RoleId role)
+{
+    sync::SpinLockGuard guard(g_rbac_lock);
+    return AddMembershipLocked(username, role, nullptr);
+}
+#endif
+
+bool RbacRemoveAllMemberships(const char* username)
+{
+    if (username == nullptr || username[0] == '\0')
+        return false;
+    bool removed = false;
+    bool should_persist = false;
+    {
+        sync::SpinLockGuard guard(g_rbac_lock);
+        removed = RemoveAllMembershipsLocked(username, &should_persist);
+    }
+#if !defined(DUETOS_HOST_TEST)
+    // Revoke before the slow sealed-store write so a live lease does not
+    // outlive the role for the duration of the persist.
+    if (removed)
+        GraceCacheRevokeUser(username);
+#endif
+    if (removed && should_persist)
+        (void)RbacSavePersisted();
+    return removed;
 }
 
 bool RbacRemoveMembership(const char* username, RoleId role)
@@ -305,9 +363,32 @@ bool RbacRemoveMembership(const char* username, RoleId role)
         changed = (before != g_memberships[idx].role_mask);
         should_persist = changed && g_initialized && !g_persist_suspended;
     }
+#if !defined(DUETOS_HOST_TEST)
+    // A lease must not outlive the role that approved it. After g_rbac_lock is
+    // dropped (order: never g_rbac_lock -> g_grace_lock) and before the slow
+    // sealed-store write. Over-revokes when another role still grants the cap:
+    // the user is simply prompted again.
+    if (changed)
+        GraceCacheRevokeUser(username);
+#endif
     if (should_persist)
         (void)RbacSavePersisted();
     return changed;
+}
+
+bool RbacSelfTestDropRoleNoRevoke(const char* username, RoleId role)
+{
+    if (username == nullptr || username[0] == '\0' || role >= kRbacMaxRoles)
+        return false;
+    sync::SpinLockGuard guard(g_rbac_lock);
+    const u32 idx = FindMembershipLocked(username);
+    if (idx == ~0u)
+        return false;
+    const u32 before = g_memberships[idx].role_mask;
+    g_memberships[idx].role_mask &= ~(1u << role);
+    if (g_memberships[idx].role_mask == 0)
+        g_memberships[idx].in_use = false;
+    return before != g_memberships[idx].role_mask;
 }
 
 bool RbacIsMember(const char* username, RoleId role)
@@ -636,6 +717,11 @@ bool ImportPlainPayload(const u8* payload, u32 payload_len)
         for (u32 i = 0; i < kRbacMaxMemberships; ++i)
             g_memberships[i] = scratch_memberships[i];
     }
+#if !defined(DUETOS_HOST_TEST)
+    // The role table was replaced wholesale: every lease granted under the old
+    // one is suspect. No-op at boot (no rows yet).
+    GraceCacheRevokeAll();
+#endif
     return true;
 }
 
@@ -696,15 +782,12 @@ void RbacInit()
 
         if (root_id != kRbacRoleInvalid && sandbox_id != kRbacRoleInvalid)
         {
-            // Default memberships. The built-in admin account joins root;
-            // the guest account joins sandbox; if a non-admin "user" account
-            // exists (it doesn't in the v0 seed but might in test fixtures),
-            // bind it to developer.
+            // Default memberships bind only the two built-in accounts AuthInit
+            // seeds: admin joins root, guest joins sandbox. No row is seeded
+            // for a name that is not an account; a new account always starts
+            // with no roles (AuthAddUser purges its name).
             (void)AddMembershipLocked("admin", root_id, nullptr);
             (void)AddMembershipLocked("guest", sandbox_id, nullptr);
-            const RoleId dev_id = FindRoleLocked("developer");
-            if (dev_id != kRbacRoleInvalid)
-                (void)AddMembershipLocked("user", dev_id, nullptr);
             g_initialized = true;
         }
         g_persist_suspended = false;
@@ -758,6 +841,44 @@ void RbacSelfTest()
     // Unknown user has no role mask.
     if (RbacAccountRoleMask("nobody") != 0)
         Panic("rbac", "self-test: unknown user reported non-zero role mask");
+
+#if !defined(DUETOS_HOST_TEST)
+    // Memberships follow accounts, not names (opus-sec-authz:4).
+    if (!duetos::core::AuthAccountExists("user") && RbacAccountRoleMask("user") != 0)
+        Panic("rbac", "self-test: membership held by a name with no account");
+    const RoleId sandbox_id = RbacFindRole("sandbox");
+    if (RbacAddMembership("rbac-st-ghost", sandbox_id))
+        Panic("rbac", "self-test: membership granted to a name with no account");
+    {
+        // A stale row, as an older sealed store or a lost purge would leave it.
+        {
+            sync::SpinLockGuard guard(g_rbac_lock);
+            (void)AddMembershipLocked("rbac-st-tmp", sandbox_id, nullptr);
+        }
+        u8 raw[12] = {};
+        duetos::core::RandomFillBytes(raw, sizeof(raw));
+        char pw[2 * sizeof(raw) + 1] = {};
+        constexpr char kHex[] = "0123456789abcdef";
+        for (u32 i = 0; i < sizeof(raw); ++i)
+        {
+            pw[2 * i] = kHex[raw[i] >> 4];
+            pw[2 * i + 1] = kHex[raw[i] & 0xF];
+        }
+        const bool added = duetos::core::AuthAddUser("rbac-st-tmp", pw, duetos::core::AuthRole::Guest);
+        duetos::crypto::VolatileZero(pw, sizeof(pw));
+        duetos::crypto::VolatileZero(raw, sizeof(raw));
+        if (!added)
+            Panic("rbac", "self-test: temp account create failed");
+        if (RbacAccountRoleMask("rbac-st-tmp") != 0)
+            Panic("rbac", "self-test: new account inherited a stale membership");
+        if (!RbacAddMembership("rbac-st-tmp", sandbox_id))
+            Panic("rbac", "self-test: membership refused for a live account");
+        if (!duetos::core::AuthDeleteUser("rbac-st-tmp"))
+            Panic("rbac", "self-test: temp account delete failed");
+        if (RbacAccountRoleMask("rbac-st-tmp") != 0)
+            Panic("rbac", "self-test: membership survived account deletion");
+    }
+#endif
 
     arch::SerialWrite("[rbac] self-test: PASS\n");
 }

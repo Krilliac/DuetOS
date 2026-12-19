@@ -102,8 +102,9 @@ struct AccountMembership
 ///   sandbox    — empty mask (explicit deny role)
 ///
 /// Idempotent — re-seeding wipes any runtime-added roles. Also seeds
-/// default memberships: `admin` → root; `guest` → sandbox; built-in
-/// `user` (if present) → developer.
+/// default memberships: `admin` → root; `guest` → sandbox. Memberships
+/// follow accounts: RbacAddMembership refuses names that are not current
+/// accounts, and AuthAddUser / AuthDeleteUser drop every row for the name.
 ///
 /// Caller: kernel/core/boot_bringup.cpp, after AuthInit() so the default
 /// memberships have account rows to bind to.
@@ -124,9 +125,14 @@ RoleId RbacRegisterRole(const char* name, const RolePolicy& policy);
 /// Alias for RbacRegisterRole.
 RoleId RbacAddRole(const char* name, const RolePolicy& policy);
 
-/// Add a user to a role. Returns false if the user or role doesn't
-/// exist, or if the membership table is full.
+/// Add a user to a role. Returns false if the user has no account, the
+/// role doesn't exist, or if the membership table is full.
 bool RbacAddMembership(const char* username, RoleId role);
+
+/// Drop every role membership held by `username` (AuthAddUser and
+/// AuthDeleteUser call this outside g_auth_lock). Persists when a row was
+/// removed and RBAC is initialised. Returns true if one was.
+bool RbacRemoveAllMemberships(const char* username);
 
 /// Remove a user from a role. Returns false if the user is not a
 /// member. Idempotent on a clean state — removing the last role
@@ -164,6 +170,12 @@ bool RbacRoleAt(u32 idx, Role* out);
 /// expected role/grace pair for representative cap requests on
 /// known accounts. Panics on mismatch (cap policy is load-bearing).
 void RbacSelfTest();
+
+/// Self-test only: clear `role` from `username`'s mask under g_rbac_lock WITHOUT
+/// persisting and WITHOUT revoking leases or grace rows. Lets a boot self-test
+/// model "the role is gone but no revoke has run yet" (the window the broker's
+/// role gate must close on its own). Returns true when a bit was cleared.
+bool RbacSelfTestDropRoleNoRevoke(const char* username, RoleId role);
 
 // ---------------------------------------------------------------------
 // Persistence bridge — see wiki/security/Persistence.md.
@@ -296,6 +308,9 @@ void RbacSealedResetForTest();
 void RbacResetBootKeyForTest();
 /// Host tests only: true iff the per-boot RAM-only seal key is currently live.
 bool RbacBootKeyReadyForTest();
+/// Host tests only: add a membership row WITHOUT the account-exists check,
+/// the way an older sealed store or a purge lost to a crash leaves one.
+bool RbacInjectStaleMembershipForTest(const char* username, RoleId role);
 #endif
 
 /// Clear the built-in persisted sealed store (test helper for simulating a

@@ -28,6 +28,7 @@
 #include "mm/uaccess_bounds.h"
 #include "net/socket.h"
 #include "proc/job.h"
+#include "security/grace.h"
 #include "util/string.h"
 #include "subsystems/audio/audio_backend.h"
 #include "subsystems/graphics/d2d_syscall.h"
@@ -92,6 +93,11 @@ void StdinFocusClearIf(Process* process);
 
 void ReleaseProcessSecurityOwners(Process* process, const char* reason)
 {
+    // Broker grace rows name this Process by pointer (security/grace.h): drop
+    // them before the header can be reclaimed, so a later session sweep never
+    // touches a freed Process. Runs with no Process cap lock held; the grace
+    // lock is only ever taken before it.
+    ::duetos::security::GraceCacheForgetProcess(process);
     if (AuthorizationContextKeyIsValid(process->authorization) && !AuthorizationRelease(&process->authorization))
     {
         PanicWithValue("core/process", reason, process->authorization.generation);

@@ -39,6 +39,7 @@
 
 #include "proc/ring3_smoke.h"
 
+#include "proc/pe_compat_gate.h"
 #include "proc/spawn.h"
 
 #include "arch/x86_64/gdt.h"
@@ -2259,13 +2260,7 @@ bool SpawnOnDemand(const char* kind)
 namespace
 {
 
-/// When a battery row is allowed to spawn.
-enum class PeCompatGate : u8
-{
-    Always,      // every battery run (emulator and bare metal)
-    BareMetal,   // !arch::IsEmulator() only — the surface-coverage zoo
-    ProfileNone, // smoke-profile None only (screenshot-harness boots)
-};
+// PeCompatGate + the row-enable policy live in proc/pe_compat_gate.h.
 
 /// One battery row. `expects_verdict == false` marks images that by
 /// design never print the standardized verdict line — they count as
@@ -2341,8 +2336,11 @@ constexpr PeCompatEntry kPeCompatBattery[] = {
     // therefore means the loader found a DLL shipped beside the .exe,
     // read it off the volume, ran it past the security guard, mapped it
     // and bound the import — none of which the embedded preload set
-    // could have supplied. Skipped (not failed) when the fixture is not
-    // on the volume, so a bare-metal disk without it stays quiet.
+    // could have supplied. The bytes come off an unauthenticated volume,
+    // so this row runs ONLY on an explicit smoke=ring3 boot under an
+    // emulator (PeCompatRowEnabled; its PeCompatGate is ignored), and the
+    // image gets the user-launch cap set and sandbox root, never trusted
+    // authority. Skipped (not failed) when the fixture is not on the volume.
     PE_COMPAT_DISK("ring3-sxs", "SXSTEST.EXE", Always, true),
     // Surface-coverage zoo — bare metal only. Each Win32-imports PE
     // pays a ~38-DLL preload + entry-point run; 130+ of them under
@@ -2653,6 +2651,11 @@ void PeCompatEmitSummary()
 /// ON-DISK ORIGIN so its side-by-side DLLs resolve. A file that never
 /// shows up leaves the row Skipped: a disk without the fixture staged
 /// is a legitimate configuration, not a regression.
+///
+/// The image is unauthenticated volume content: it is spawned with
+/// CapSetUserLaunch() (caps AND grant ceiling) and the sandbox ramfs root,
+/// exactly like a Files / Start-menu launch. NEVER CapSetTrusted() or
+/// RamfsTrustedRoot() here (tools/test/check-pe-compat-disk-row.sh).
 void PeCompatDiskTask(void* arg)
 {
     namespace fat = ::duetos::fs::fat32;
@@ -2724,9 +2727,11 @@ void PeCompatDiskTask(void* arg)
     }
 
     __atomic_store_n(&g_pe_compat_armed, true, __ATOMIC_RELEASE);
+    // Least privilege: bytes read off a volume get the user-launch profile,
+    // never trusted authority. Budgets are resource limits, not authority.
     const u64 pid =
-        SpawnPeFile(entry.label, buf, static_cast<u64>(got), CapSetTrusted(), fs::RamfsTrustedRoot(),
-                    mm::kFrameBudgetTrusted, kTickBudgetTrusted, CapSetTrusted(), found_index, entry.fat_path);
+        SpawnPeFile(entry.label, buf, static_cast<u64>(got), CapSetUserLaunch(), fs::RamfsSandboxRoot(),
+                    mm::kFrameBudgetTrusted, kTickBudgetTrusted, CapSetUserLaunch(), found_index, entry.fat_path);
     mm::KFree(buf); // SpawnPeFile copied the image into the child's AS
     __atomic_store_n(&g_pe_compat_pid[index], pid, __ATOMIC_RELEASE);
     u8 expected = static_cast<u8>(PeCompatState::Pending);
@@ -3504,28 +3509,22 @@ void StartRing3SmokeTask()
         //                  the cube on screen; under a smoke profile
         //                  its 17 s Sleep burns wall for no signal.
         const bool profile_none = ::duetos::test::SmokeProfileGet() == ::duetos::test::SmokeProfile::None;
+        // Disk-sourced rows additionally need an explicit smoke=ring3 boot
+        // under an emulator (proc/pe_compat_gate.h): never a default boot,
+        // never bare metal.
+        const PeCompatRunContext run_ctx{emulator, profile_none,
+                                         ::duetos::test::SmokeProfileGet() == ::duetos::test::SmokeProfile::Ring3};
         for (u32 i = 0; i < kPeCompatBatteryCount; ++i)
         {
             const PeCompatEntry& entry = kPeCompatBattery[i];
-            bool gate_on = false;
-            switch (entry.gate)
-            {
-            case PeCompatGate::Always:
-                gate_on = true;
-                break;
-            case PeCompatGate::BareMetal:
-                gate_on = !emulator;
-                break;
-            case PeCompatGate::ProfileNone:
-                gate_on = profile_none;
-                break;
-            }
-            if (!gate_on || (entry.fat_path == nullptr && entry.len == 0))
+            const bool disk_sourced = entry.fat_path != nullptr;
+            const bool gate_on = PeCompatRowEnabled(entry.gate, disk_sourced, run_ctx);
+            if (!gate_on || (!disk_sourced && entry.len == 0))
             {
                 __atomic_store_n(&g_pe_compat_state[i], static_cast<u8>(PeCompatState::Skipped), __ATOMIC_RELEASE);
                 continue;
             }
-            if (entry.fat_path != nullptr)
+            if (disk_sourced)
             {
                 // Disk-sourced: hand it to a task that can wait for
                 // storage. Mark Pending so the watchdog keeps the

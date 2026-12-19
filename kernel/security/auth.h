@@ -210,6 +210,11 @@ struct AuthSessionSnapshot
 /// ownership.
 AuthSessionSnapshot AuthCurrentSession();
 
+/// AuthCurrentSession plus the session user's name, copied under the same
+/// acquisition of the auth lock so the name and the generation describe one
+/// session. `out_user` receives "" when no session is open. Same context rules.
+AuthSessionSnapshot AuthCurrentSessionUser(char* out_user, u32 out_cap);
+
 /// The line owns the session: one is open AND it was opened on the console
 /// this line arrived on. Commands that act on the session's own authority
 /// (shell `elevate`, which may prompt for the session user's password and
@@ -330,12 +335,27 @@ void AuthLogout();
 /// allocation; logs after the lock drops.
 bool AuthLogoutIfGeneration(u64 generation, char* ended_user, u32 ended_user_cap);
 
+/// Session-change notification. `hook` runs in task context with no auth lock
+/// held, after any write to the session slot (login, logout, role change of the
+/// session user, self-test window close, deletion of the session user), with the
+/// session generation current at delivery. Several changes may coalesce into one
+/// call; generations only grow. The elevation grace cache uses it to revoke
+/// broker leases granted under an earlier session (security/grace.h).
+/// Last writer wins; nullptr disables.
+using AuthSessionChangeHook = void (*)(u64 session_generation);
+void AuthSetSessionChangeHook(AuthSessionChangeHook hook);
+
 /// Create a new account. Returns false if the table is full, the
 /// username already exists, the name is empty, exceeds the length
 /// cap, or contains a non-printable / whitespace character.
 /// Caller-side policy (only Admin may call this) is enforced by
 /// the shell command, not here — the kernel API is pure data.
 bool AuthAddUser(const char* username, const char* password, AuthRole role);
+
+/// True while an account named `username` exists. Cheap (no KDF), takes
+/// g_auth_lock briefly; never call it while holding g_auth_lock. RBAC uses
+/// it so role memberships only ever name current accounts.
+bool AuthAccountExists(const char* username);
 
 /// Delete an account by name. Returns false if the user doesn't
 /// exist or is the last admin. Deleting the currently-logged-in

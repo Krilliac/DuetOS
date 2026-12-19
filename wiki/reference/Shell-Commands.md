@@ -79,10 +79,17 @@ the dispatcher (`RequireAdmin`).
 - Commands that re-dispatch (`time`, `repeat`, `watch`, `assert`, aliases
   of them) nest at most `kMaxDispatchNesting` (16) Dispatch frames per
   chain; `alias t=time t` stops with `SHELL: COMMAND NESTING TOO DEEP`.
-- `$VAR` substitutes a whole token from the env table. The env and alias
-  tables and `$?` are one shell-wide state shared by every session (`$?`
-  is the most recent command on any task; see the GAP notes in
-  `kernel/shell/shell_state.cpp`).
+- `$VAR` substitutes a whole token from the env table. Env and alias slots
+  are owned (`kernel/shell/shell_line_owner.h`): boot seeds (`/etc/profile`,
+  written inside the one-shot boot window sealed in `BootBringupDesktop`) are
+  global, every other slot is visible only to the console and session
+  generation that wrote it, and only the line that owns the session may
+  `set` / `unset` / `alias` / `unalias` (others get `DENIED`). Session slots
+  are zeroed on logout / session switch. `$?` is still the most recent
+  command on any task; see the GAP notes in `kernel/shell/shell_state.cpp`.
+- `users` / `who` are admin-line-only; `passwd <old> <new>` and `roles me`
+  require the line to own the session (`opus-sec-authz:5`). COM1 stays a
+  privileged observer through the serial mirror and klog.
 - `!N` recalls history entry N; `!!` repeats the last command.
 - `alias name = expansion` registers a one-level alias (no recursion).
 
@@ -384,7 +391,7 @@ All write-side FAT operations are admin-gated.
 | `groups` | Active role | |
 | `attacksim`, `redteam` | Run red-team attack suite (admin) | |
 | `guard [sub]` | Security guard: status / on / enforce / off / test | |
-| `guard except [list\|add <sha256>\|del <idx>]` | Image-load exceptions, keyed on SHA-256. List is unprivileged; add/del need `kCapDebug`. See [Security Exceptions](../security/Security-Exceptions.md) | |
+| `guard except [list\|add <sha256>\|del <idx>]` | Image-load exceptions, keyed on SHA-256. List is unprivileged; add/del and the mode changes need an admin line. See [Security Exceptions](../security/Security-Exceptions.md) | |
 | `secevents`, `events <args>` | Security event ring | |
 | `policy <args>` | Security policy view / edit | |
 | `purple`, `purpleteam` | Purple-team scenario runner | |
