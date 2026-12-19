@@ -164,9 +164,7 @@ Per-volume locking (`VolumeLockState`, `PathCacheGetSeqlock`) is live — see
 - **Residual:** dropping a single volume's mutex around its own slow
   `BlockDeviceRead` remains deferred until a single-volume write-heavy
   profile shows contention beyond the seqlock path cache. Related FAT32 gaps
-  (backlog: `fs-storage:fat32-walkdirchain-64-cluster-truncation`,
-  `fs-storage:fat32-listdir-io-error-looks-complete`,
-  `fs-storage:dir-snapshot-4096-entry-cap`,
+  (backlog: `fs-storage:dir-snapshot-4096-entry-cap`,
   `fs-storage:fat32-write-past-truncated-snapshot-fails`).
 
 ### ext4 / NTFS — symlink traversal & NTFS extended streams (residual)

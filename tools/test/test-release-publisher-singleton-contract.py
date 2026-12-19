@@ -73,6 +73,9 @@ class ReleasePublisherSingletonContract(unittest.TestCase):
                 "build-release",
                 "qemu-smoke",
                 "host-tests",
+                "ci-guards",
+                "rust-host-tests",
+                "pkg-host-tests",
                 "pre-publish-lifetime-snapshot",
             },
         )

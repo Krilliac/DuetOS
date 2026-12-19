@@ -85,6 +85,17 @@ bool g_vanish_fired = false;
 duetos::u64 g_vanish_at = 0;
 const char* g_vanish_name = nullptr;
 
+// Read fault: when armed, every read that covers sector `g_read_fail_lba`
+// fails (an unreadable directory cluster).
+bool g_read_fail_armed = false;
+duetos::u64 g_read_fail_lba = 0;
+// One-shot refinement: let the first `g_read_fail_skip` covering reads
+// through and fail only the next one (then disarm). `g_read_fail_once`
+// selects it; `g_read_fail_fired` records that the fault actually hit.
+bool g_read_fail_once = false;
+duetos::u32 g_read_fail_skip = 0;
+bool g_read_fail_fired = false;
+
 std::vector<duetos::u8> Pattern(std::size_t len, duetos::u8 seed)
 {
     std::vector<duetos::u8> out(len);
@@ -133,6 +144,18 @@ i32 BlockDeviceRead(u32 handle, u64 lba, u32 count, void* buf)
 {
     if (handle != 0 || buf == nullptr || lba > g_sectors || count > g_sectors - lba)
         return -1;
+    if (g_read_fail_armed && g_read_fail_lba >= lba && g_read_fail_lba < lba + count)
+    {
+        if (!g_read_fail_once)
+            return -1;
+        if (g_read_fail_skip == 0)
+        {
+            g_read_fail_armed = false;
+            g_read_fail_fired = true;
+            return -1;
+        }
+        --g_read_fail_skip;
+    }
     if (g_race_armed && lba == g_race_lba)
     {
         g_race_armed = false;
@@ -824,11 +847,69 @@ bool LateVetoCb(const char* src, const char*, void* ctx)
     return late->asked++ != 0;
 }
 
-// L05 fix cycle 1: the check pass lists with Fat32ListDirByCluster, which
-// returns a short listing on a read error, so it can miss an entry. A
-// delete has no copy to compare against: every entry is offered to the
-// screen once more at the moment it is removed, and a refusal there keeps
-// it (and its folders) and reports Partial. Pre-fix the remove pass asked
+// An unreadable folder is never "empty": the emptiness probe and the tree
+// verbs fail closed (Failed) and the folder survives.
+//
+// Discriminating design: Fat32RmdirAtPath refuses a non-empty folder and one
+// whose chain it cannot read, so a persistent fault (or a non-empty folder)
+// ends in Failed even when the listing error is misread as "empty". The two
+// versions only differ for a genuinely EMPTY folder whose directory cluster
+// fails on the listing read alone: the legacy listing returned 0 on error,
+// so the probe took the "empty" path and the following rmdir (cluster
+// readable again) removed the folder and answered Ok. The fault is therefore
+// one-shot and swept over every covering read k = 0, 1, ...: whichever read
+// is the listing, the answer must not be Ok and the folder must survive.
+void TestUnreadableFolderIsNotTakenForEmpty()
+{
+    // Persistent fault on a non-empty folder: never Ok, contents survive.
+    {
+        const Volume* v = FreshVolume();
+        EXPECT_TRUE(Fat32MkdirAtPath(v, "SUB"));
+        const std::vector<u8> body = Pattern(40u, 3u);
+        Put(v, "SUB/A.TXT", body);
+        DirEntry sub{};
+        EXPECT_TRUE(Fat32LookupPath(v, "SUB", &sub));
+        g_read_fail_lba = u64(v->data_start_sector) + u64(sub.first_cluster - 2u) * v->sectors_per_cluster;
+        g_read_fail_once = false;
+        g_read_fail_armed = true;
+        EXPECT_TRUE(trash::DirRemoveIfEmpty(v, "SUB", nullptr) == trash::MoveResult::Failed);
+        EXPECT_TRUE(trash::DirRemoveTree(v, "SUB", nullptr, ScreenCb, nullptr) != trash::MoveResult::Ok);
+        g_read_fail_armed = false;
+        EXPECT_TRUE(Holds(v, "SUB/A.TXT", body));
+    }
+    // One-shot fault swept over the covering reads of an EMPTY folder.
+    for (int verb = 0; verb < 2; ++verb)
+    {
+        u32 fired_count = 0;
+        for (u32 k = 0; k < 16u; ++k)
+        {
+            const Volume* v = FreshVolume();
+            EXPECT_TRUE(Fat32MkdirAtPath(v, "SUB"));
+            DirEntry sub{};
+            EXPECT_TRUE(Fat32LookupPath(v, "SUB", &sub));
+            g_read_fail_lba = u64(v->data_start_sector) + u64(sub.first_cluster - 2u) * v->sectors_per_cluster;
+            g_read_fail_once = true;
+            g_read_fail_skip = k;
+            g_read_fail_fired = false;
+            g_read_fail_armed = true;
+            const trash::MoveResult r = verb == 0 ? trash::DirRemoveIfEmpty(v, "SUB", nullptr)
+                                                  : trash::DirRemoveTree(v, "SUB", nullptr, ScreenCb, nullptr);
+            const bool fired = g_read_fail_fired;
+            g_read_fail_armed = false;
+            g_read_fail_once = false;
+            if (!fired)
+                break; // fewer than k+1 covering reads: the sweep is complete
+            ++fired_count;
+            EXPECT_TRUE(r != trash::MoveResult::Ok);
+            EXPECT_TRUE(Exists(v, "SUB"));
+        }
+        EXPECT_TRUE(fired_count >= 1u);
+    }
+}
+
+// L05 fix cycle 1: a delete has no copy to compare against, so every entry
+// is offered to the screen once more at the moment it is removed, and a
+// refusal there keeps it (and its folders) and reports Partial. Pre-fix the remove pass asked
 // nobody: the file was deleted and the verb said Ok.
 void TestFolderRemoveScreensAgainAtRemoval()
 {
@@ -1224,6 +1305,7 @@ int main()
     TestFolderMoveAndRename();
     TestFolderRemoveTree();
     TestFolderScreenVetoChangesNothing();
+    TestUnreadableFolderIsNotTakenForEmpty();
     TestFolderRemoveScreensAgainAtRemoval();
     TestFolderRemoveStoppedPartWayIsPartial();
     TestFolderMoveKeepsSourceWhoseCopyVanished();

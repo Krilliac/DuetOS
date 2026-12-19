@@ -535,10 +535,10 @@ Why CopyRegularHeld(const fat::Volume* v, const char* src_path, const char* dst_
 
 // ---- empty folders -------------------------------------------------------
 // Remove folder `path` (the listed incarnation when `expect` has an
-// identity) iff it is empty. Fat32ListDirByCluster skips "." / "..", so any
-// listed entry means NotEmpty. A listing that fails reads as empty here;
-// Fat32RmdirAtPath is the backstop: it refuses a folder that has entries
-// or whose chain cannot be read (fat32.h), so this never orphans a subtree.
+// identity) iff it is empty. The listing skips "." / "..", so any listed
+// entry means NotEmpty. A listing that fails (I/O error, corrupt chain) is
+// DirOpFailed, never empty; Fat32RmdirAtPath is a second backstop: it refuses
+// a folder that has entries or whose chain cannot be read (fat32.h).
 Why DirRemoveHeld(const fat::Volume* v, const char* path, const fat::DirEntry* expect)
 {
     fat::DirEntry d;
@@ -550,7 +550,10 @@ Why DirRemoveHeld(const fat::Volume* v, const char* path, const fat::DirEntry* e
         (d.slot_pos != expect->slot_pos || d.slot_gen != expect->slot_gen))
         return Why::IdentityMismatch;
     fat::DirEntry first;
-    if (fat::Fat32ListDirByCluster(v, d.first_cluster, &first, 1) != 0)
+    u32 found = 0;
+    if (!fat::Fat32ListDirByClusterChecked(v, d.first_cluster, &first, 1, &found))
+        return Why::DirOpFailed; // unreadable folder: never treated as empty
+    if (found != 0)
         return Why::NotEmpty;
     return fat::Fat32RmdirAtPath(v, path) ? Why::OkDir : Why::DirOpFailed;
 }
@@ -561,18 +564,6 @@ Why DirRemoveHeld(const fat::Volume* v, const char* path, const fat::DirEntry* e
 // is interrupted), and a copy carries no timestamps or attribute bits -
 // revisit when fs/fat32 grows an in-place directory-entry move with a ".."
 // rewrite.
-// GAP: Fat32ListDirByCluster reports an I/O error as a shorter listing
-// (fat32_dir.cpp), so a folder that cannot be read fully is copied without
-// its unread entries; the source is never removed past that point (the
-// remove pass deletes an entry only after finding its copy, and
-// Fat32RmdirAtPath refuses a folder it cannot read). For a delete the
-// check pass can miss an entry the same way, and there is no copy to
-// compare against: DirRemoveTree therefore asks the screen again for every
-// entry at the moment it is removed, so a protected entry the check pass
-// did not see is kept (MoveResult::Partial, or Blocked when it was the
-// first entry and nothing had been removed), but the depth / entry-count
-// bounds are not re-applied to unseen entries - revisit when the listing
-// has an error channel.
 constexpr u32 kTreePathCap = 1280;
 constexpr u32 kTreeRemoveBudget = 1u << 22; // steps; every step removes or descends
 
@@ -671,7 +662,8 @@ template <typename Visit> Why TreeWalkHeld(const fat::Volume* v, TreeWork* w, u3
     {
         if (relist)
         {
-            n = fat::Fat32ListDirByCluster(v, w->cluster[d], w->list, kTreeListCap);
+            if (!fat::Fat32ListDirByClusterChecked(v, w->cluster[d], w->list, kTreeListCap, &n))
+                return Why::DirOpFailed; // unreadable folder: fail closed, never an end of listing
             if (n >= kTreeListCap)
                 return Why::TooBig; // a full buffer may be a cut listing
             if (!first_list && n != w->count[d])
@@ -764,7 +756,10 @@ Why TreeRemoveHeld(const fat::Volume* v, char* path, u32 base_len, char* mirror,
         if (!fat::Fat32LookupPath(v, path, &d) || (d.attributes & 0x10) == 0 || d.first_cluster < 2)
             return Why::DirOpFailed;
         fat::DirEntry e;
-        if (fat::Fat32ListDirByCluster(v, d.first_cluster, &e, 1) == 0)
+        u32 found = 0;
+        if (!fat::Fat32ListDirByClusterChecked(v, d.first_cluster, &e, 1, &found))
+            return Why::DirOpFailed; // unreadable folder: never treated as empty
+        if (found == 0)
         {
             if (mirror != nullptr && !TreeMirrorHas(v, path + base_len, mirror, mirror_len, true, 0))
                 return Why::SourceDeleteFailed;
