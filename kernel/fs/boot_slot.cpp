@@ -2,6 +2,7 @@
 
 #include "core/panic.h"
 #include "log/klog.h"
+#include "sync/spinlock.h"
 #include "util/types.h"
 
 namespace duetos::fs::boot_slot
@@ -415,16 +416,18 @@ namespace
 {
 // In-RAM current state. Default at boot; SetCurrentState replaces
 // it when the bootloader hand-off lands the parsed on-disk
-// state. Single-CPU access pattern under v0 — shell command +
-// future watchdog both run in process / heartbeat context — so
-// no lock yet.
+// state. Boot, heartbeat and shell threads read and replace this;
+// g_current_lock (leaf, irqsave) makes every snapshot a whole State,
+// never one torn between two writers. Nothing is called under it.
 constinit State g_current = {};
 constinit bool g_current_initialised = false;
+constinit sync::SpinLock g_current_lock = {};
 // Slot the bootloader booted (cmdline `slot=`); written once on the boot
 // thread, read by the heartbeat and shell threads, so accessed atomically.
 constinit u8 g_boot_running_slot = static_cast<u8>(Slot::kInvalid);
 
-void EnsureInitialised()
+// Caller holds g_current_lock.
+void EnsureInitialisedLocked()
 {
     if (!g_current_initialised)
     {
@@ -436,12 +439,14 @@ void EnsureInitialised()
 
 State CurrentState()
 {
-    EnsureInitialised();
+    sync::SpinLockGuard guard(g_current_lock);
+    EnsureInitialisedLocked();
     return g_current;
 }
 
 void SetCurrentState(const State& state)
 {
+    sync::SpinLockGuard guard(g_current_lock);
     g_current = state;
     g_current_initialised = true;
 }

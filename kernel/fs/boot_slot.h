@@ -161,7 +161,7 @@ void SelfTest();
 // ---------------------------------------------------------------
 
 /// Snapshot of the current boot-slot state. Cheap (struct copy).
-/// Safe from any kernel context.
+/// Takes a leaf spinlock; safe from any non-NMI kernel context.
 State CurrentState();
 
 /// Replace the in-RAM current state. Called by the boot-loader
