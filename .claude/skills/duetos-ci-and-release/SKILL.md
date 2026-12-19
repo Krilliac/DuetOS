@@ -65,6 +65,7 @@ build host (Ubuntu 24.04 baseline, `tools/dev/doctor.sh --live`) - setup in
 | `ci-guards` | `ci guards` | yes | — | `python3 tools/test/test-ci-guard-wiring-contract.py`, `test-cargo-host-test-failclosed.py`, `check-smoke-line-atomicity.py --self-test` and `--gate --max-verdict <pin>`, `check-native-syscall-idl.py` (needs `python3-yaml`) |
 | `rust-host-tests` | `rust host tests` | yes | — | `tools/dev/cargo-host-test.sh --check-list` then `tools/dev/cargo-host-test.sh` (toolchain from `rust-toolchain.toml`) |
 | `pkg-host-tests` | `duet-pkg host tests` | yes | — | `cmake -S tools/pkg -B build/duet-pkg -G Ninja -DCMAKE_CXX_COMPILER=g++ && cmake --build build/duet-pkg && ctest --test-dir build/duet-pkg` (no skips allowed) |
+| `msvc-configure` | `msvc configure (tests/host)` | yes | — | `pwsh tools/build/ci-msvc-configure.ps1` on Windows with Visual Studio 2022 (configure only: cl + Ninja; fails on a configure error, any CMake warning, a non-cl compiler or fewer than `-MinTests` registered tests) |
 | `tool-smokes` | `tool smoke (<smoke>)` | no (not in `publish-rolling`) | `tool-smoke-logs-<n>` | `DUETOS_SMOKE_STRICT=1 tools/test/<smoke>-smoke.sh` against `build/x86_64-debug` (`needs: build-debug`; QEMU/OVMF/GRUB-EFI/parted/mtools/musl) |
 | `installer-uefi-smoke` | `installer UEFI boot smoke` | no (not in `publish-rolling`) | `installer-uefi-smoke-logs` | configure with `-DDUETOS_INSTALLER_KERNEL_EMBED=ON`, build `duetos-kernel`, then `tools/test/installer-uefi-boot-smoke.sh` |
 | `pre-publish-lifetime-snapshot` | `snapshot lifetime downloads` | main-push only | — | (calls `lifetime-downloads.yml`) |
@@ -97,7 +98,8 @@ behaves differently from your local run.
 
 `publish-rolling` runs only on push to `main` and `needs: [check-format, check-rust,
 build-debug, build-release, build-aarch64, build-flavor-matrix, fuzz, qemu-smoke, host-tests,
-ci-guards, rust-host-tests, pkg-host-tests, pre-publish-lifetime-snapshot]`.
+ci-guards, rust-host-tests, msvc-configure, pkg-host-tests,
+pre-publish-lifetime-snapshot]`.
 Note what is NOT in that list: `gfx-clean-smoke` (not gated until it has green main runs), and
 the advisory jobs never block anything.
 

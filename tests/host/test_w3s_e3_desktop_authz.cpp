@@ -3059,7 +3059,9 @@ void TestMenuPowerNeedsAdmin()
     AsLocalAdmin();
     MenuReboot();
     MenuShutdown();
-    EXPECT_EQ(g_menu_session_saves, 2);
+    // The menu no longer saves the session itself: KernelReboot / KernelHalt
+    // run the "session-restore" shutdown hook (power/shutdown_hooks.cpp, L03).
+    EXPECT_EQ(g_menu_session_saves, 0);
     EXPECT_EQ(g_menu_reboots, 1);
     EXPECT_EQ(g_menu_halts, 1);
 }
