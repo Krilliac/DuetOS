@@ -506,6 +506,8 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         usize duet_written = 0;
         const u32 st = fs::duetfs::duetfs_write_at(&dev, snapshot.first_cluster, static_cast<u32>(offset), kbuf,
                                                    static_cast<usize>(to_copy), &duet_written);
+        if (st == fs::duetfs::kStatusHoleTooLarge)
+            return FinishRegularIo(&guard, acquired, kEFBIG); // hole past EOF over the fill cap
         if (st == fs::duetfs::kStatusNoSpaceExtents)
             return FinishRegularIo(&guard, acquired, kEFBIG); // the file cannot grow further
         if (st == fs::duetfs::kStatusNoSpaceData)
@@ -553,6 +555,12 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
             entry.slot_pos = snapshot.vfs_object;
             entry.slot_gen = snapshot.vfs_generation;
         }
+        // GAP: the size check above, this overwrite and the Fat32AppendAtSlot
+        // below run in separate volume-lock holds, so a truncate by another
+        // holder in between gives EIO (or a short count) instead of the POSIX
+        // extend (ledger FL-65) - revisit by converting the identified path to
+        // one Fat32WriteAtSlot call (ExtendWithHole / ExtendNoHole), keeping
+        // the pending-create and offset > size handling.
         const i64 count = fs::fat32::Fat32WriteInPlace(volume, &entry, offset, kbuf, in_bounds_len);
         if (count < 0)
             return FinishRegularIo(&guard, acquired, kEIO);

@@ -515,28 +515,6 @@ bool CopyBoundedSubpath(const char* src, u64 max_len, char* dst, u64 dst_cap)
     return true;
 }
 
-bool AsciiNameIEqual(const char* a, const char* b)
-{
-    if (a == nullptr || b == nullptr)
-    {
-        return false;
-    }
-    u64 i = 0;
-    while (a[i] != '\0' && b[i] != '\0')
-    {
-        char ca = a[i];
-        char cb = b[i];
-        if (ca >= 'A' && ca <= 'Z')
-            ca = static_cast<char>(ca + ('a' - 'A'));
-        if (cb >= 'A' && cb <= 'Z')
-            cb = static_cast<char>(cb + ('a' - 'A'));
-        if (ca != cb)
-            return false;
-        ++i;
-    }
-    return a[i] == b[i];
-}
-
 bool Fat32Lookup(u32 block_handle, const char* subpath, void* out_node)
 {
     if (subpath == nullptr || out_node == nullptr)
@@ -628,23 +606,15 @@ bool Fat32LookupFromNode(const void* root_node_ptr, const char* rel_path, u64 re
     {
         return false;
     }
-    constexpr u32 kListCap = 64;
-    auto* entries = static_cast<fat32::DirEntry*>(mm::KMalloc(sizeof(fat32::DirEntry) * kListCap));
-    if (entries == nullptr)
-    {
-        return false;
-    }
     fat32::DirEntry cur = root->fat32_entry;
     const char* p = bounded;
-    bool ok = true;
     while (*p != '\0')
     {
         char comp[kVfsNameMax + 1];
         u32 ci = 0;
         if (!VfsExtractPathComponent(&p, comp, &ci))
         {
-            ok = false;
-            break;
+            return false;
         }
         if (ci == 0)
         {
@@ -656,30 +626,14 @@ bool Fat32LookupFromNode(const void* root_node_ptr, const char* rel_path, u64 re
         }
         if ((ci == 2 && comp[0] == '.' && comp[1] == '.') || (cur.attributes & 0x10) == 0)
         {
-            ok = false;
-            break;
+            return false;
         }
-        const u32 n = fat32::Fat32ListDirByCluster(v, cur.first_cluster, entries, kListCap);
-        bool matched = false;
-        for (u32 i = 0; i < n; ++i)
+        fat32::DirEntry child{};
+        if (!fat32::Fat32FindInDirByCluster(v, cur.first_cluster, comp, &child))
         {
-            if (AsciiNameIEqual(entries[i].name, comp))
-            {
-                cur = entries[i];
-                matched = true;
-                break;
-            }
+            return false;
         }
-        if (!matched)
-        {
-            ok = false;
-            break;
-        }
-    }
-    mm::KFree(entries);
-    if (!ok)
-    {
-        return false;
+        cur = child;
     }
     *out = VfsNode{};
     out->backend = VfsBackend::Fat32;

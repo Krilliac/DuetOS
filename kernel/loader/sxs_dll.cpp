@@ -893,7 +893,9 @@ u32 SxsLoadDirectory(u32 volume, const char* dir_path, duetos::mm::AddressSpace*
         fat::DirEntry* entries;
     };
     KidsGuard kids_guard(kids);
-    const u32 count = fat::Fat32ListDirByCluster(v, dir.first_cluster, kids, kMaxListing);
+    u32 count = 0;
+    if (!fat::Fat32ListDirByClusterChecked(v, dir.first_cluster, kids, kMaxListing, &count))
+        return 0; // never bind an assembly from a partial directory listing
 
     u32 loaded = 0;
     for (u32 i = 0; i < count && *set.count < set.cap && loaded < kSxsMaxLoads; ++i)

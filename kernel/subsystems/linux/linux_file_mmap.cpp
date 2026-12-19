@@ -178,6 +178,16 @@ i64 FileCtxWrite(void* opaque, u64 offset, const void* src, u64 len, u64 file_si
         if (offset >= entry.size_bytes)
             return 0;
         const u64 in_bounds = (entry.size_bytes - offset < len) ? (entry.size_bytes - offset) : len;
+        if (snap.vfs_object != 0)
+        {
+            // Identified file: resolve the live size and write under ONE volume
+            // lock hold. A truncate since LiveFat32Entry above clips the write
+            // (short count) instead of failing it with EIO.
+            const i64 clipped =
+                fs::fat32::Fat32WriteAtSlot(v, snap.vfs_object, snap.vfs_generation, offset, src, in_bounds,
+                                            fs::fat32::Fat32SlotWriteMode::InPlaceClip, nullptr, nullptr);
+            return (clipped < 0) ? kEIO : clipped;
+        }
         const i64 wrote = fs::fat32::Fat32WriteInPlace(v, &entry, offset, src, in_bounds);
         return (wrote < 0) ? kEIO : wrote;
     }

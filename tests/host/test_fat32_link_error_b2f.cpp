@@ -23,8 +23,9 @@
 //
 // rg: the same device drives the system-reserved gate (fat32_reserved.cpp):
 // a reserved directory record past the 64th cluster of /BOOT or of the root
-// must still be found (the gate walks with WalkDirOnDisk, not the 64-cluster
-// WalkDirChain), and an unreadable or cyclic reserved chain fails closed.
+// must still be found (the gate walks with WalkDirOnDisk; WalkDirChain then
+// stopped after 64 clusters), and an unreadable or cyclic reserved chain fails
+// closed.
 // Plus fault coverage for Fat32ReleaseChain / FreeClusterChain (leak, never
 // free past an unreadable link), RecordInRootDir ("maybe" refills the root
 // snapshot), Fat32WriteInPlace and Fat32ReadFileStream.
@@ -223,7 +224,7 @@ constexpr u32 kDirJ = 11000;  // full 1-cluster directory whose link is overwrit
 
 // rg: reserved-gate and fault-coverage fixtures, planted only by the tests
 // that use them (BuildAndMountWith). FAT sector of cluster c = c / 128.
-constexpr u32 kLongDirClusters = 66; // WalkDirChain stops after its 64th cluster
+constexpr u32 kLongDirClusters = 66; // past WalkDirChain's old 64-cluster cap
 constexpr u32 kBoot = 12000;         // /BOOT (FAT sector 93; 66 clusters in the deep-tree fixture)
 constexpr u32 kGrub = 12288;         // /BOOT/GRUB2, its record in /BOOT's 66th cluster
 constexpr u32 kGrubCfg = 12416;      // /BOOT/GRUB2/GRUB.CFG data
@@ -656,7 +657,7 @@ void TestInvalidLinksAreErrorsNotTails()
     }
 }
 
-// ---- rg: system-reserved gate past the WalkDirChain cap + fault coverage ----
+// ---- rg: system-reserved gate past the old WalkDirChain cap + fault coverage ----
 
 u8 ByteAt(u64 lba, u32 index = 0)
 {
@@ -795,8 +796,9 @@ void TestReservedGateSeesSubdirPastWalkCap()
 
 // The root pass, the same way: /BOOT recorded in the root's 66th cluster
 // still roots a reserved tree, GUARD.DAT there is still a reserved root file,
-// and FREE.BIN there is an ordinary file (WalkDirChain never found its name,
-// so the identity write failed closed as Unknown).
+// and FREE.BIN there is an ordinary file (when WalkDirChain stopped at 64
+// clusters it never found its name, so the identity write failed closed as
+// Unknown).
 void TestReservedGateSeesRootRecordsPastWalkCap()
 {
     const Volume* v = BuildAndMountWith(&PlantReservedPastRootCap);

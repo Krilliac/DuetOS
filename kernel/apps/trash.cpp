@@ -1180,7 +1180,9 @@ u32 TrashList(const fat::Volume* v, fat::DirEntry* out, u32 cap)
     if ((probe.attributes & 0x10) == 0)
         return 0;
     fat::DirEntry tmp[fat::kMaxDirEntries];
-    const u32 n = fat::Fat32ListDirByCluster(v, probe.first_cluster, tmp, fat::kMaxDirEntries);
+    u32 n = 0;
+    if (!fat::Fat32ListDirByClusterChecked(v, probe.first_cluster, tmp, fat::kMaxDirEntries, &n))
+        return 0; // unreadable /TRASH: report nothing rather than a partial set TrashEmpty would act on
     u32 written = 0;
     for (u32 i = 0; i < n && written < cap; ++i)
     {

@@ -1327,48 +1327,59 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
     if (!RefreshFat32HandleEntry(vol, h))
         return u64(-1); // the path names another file now: never write it
 
-    if (h.cursor > h.fat32_entry.size_bytes)
-    {
-        if (position != nullptr)
-            return u64(-1); // positional writes never create a hole past live EOF
-        // Past EOF (cursor write after SetFilePointerEx past EOF): zero-extend to the write position first (FAT32 writers
-        // never leave a hole). Identity-checked so a racing replace of the
-        // path is never extended through this handle. The live size is
-        // re-read and the extend applied under ONE hold of the volume lock
-        // (every nested Fat32 call re-enters it): a size read earlier could
-        // be stale, and resizing to the cursor from it would cut back a grow
-        // another handle made in between.
-        // GAP: the zero-fill runs inside that one lock hold, so a plain write
-        // far past EOF keeps the volume locked for the whole fill (bounded by
-        // free space) — revisit if FAT32 gains a lazy / chunked extend.
-        if (h.fat32_entry.slot_pos == 0)
-            return u64(-1);
-        constexpr u64 kExtendLockTicks = 1000; // 10 s at 100 Hz, as apps/trash.cpp
-        if (!fat32::Fat32BeginBestEffortForVolume(vol, kExtendLockTicks))
-            return u64(-1);
-        fat32::DirEntry live{};
-        bool extend_ok = fat32::Fat32EntryAtSlot(vol, h.fat32_entry.slot_pos, h.fat32_entry.slot_gen, &live);
-        const bool grew = extend_ok && h.cursor > live.size_bytes;
-        if (grew)
-            extend_ok =
-                fat32::Fat32TruncateAtSlot(vol, h.fat32_entry.slot_pos, h.fat32_entry.slot_gen, h.cursor) >= 0 &&
-                fat32::Fat32EntryAtSlot(vol, h.fat32_entry.slot_pos, h.fat32_entry.slot_gen, &live);
-        fat32::Fat32EndBestEffortForVolume(vol);
-        if (!extend_ok)
-            return u64(-1);
-        if (grew)
-            PageCacheNoteBackingTruncate(BackingIdentityFat32(h.fat32_volume_idx, h.fat32_entry), h.fat32_path,
-                                         h.cursor);
-        CopyDirEntry(h.fat32_entry, live);
-    }
-
-    const u64 size = h.fat32_entry.size_bytes;
-    // Overflow-safe: if `h.cursor + len` wraps u64 we'd mis-classify
-    // a humongous write as an in-place fast-path write. The cursor is
-    // bounded by FAT32's 4 GiB file-size cap, but `len` is the
-    // user-supplied count and can be u64-max. Use subtractive form.
+    // Overflow-safe: if `h.cursor + len` wraps u64 the write would be
+    // mis-classified. The cursor is bounded by FAT32's 4 GiB file-size cap,
+    // but `len` is the user-supplied count and can be u64-max.
     if (len > (u64(-1) - h.cursor))
         return u64(-1);
+
+    if (h.fat32_entry.slot_pos != 0)
+    {
+        // Identified file: ONE call resolves the LIVE size and does the
+        // zero-extend (cursor writes only: a positional write never creates a
+        // hole past live EOF), the in-file overwrite and the append under one
+        // hold of the volume lock, so a truncate by another holder between
+        // RefreshFat32HandleEntry and here cannot fail the write. The
+        // zero-fill runs inside that hold.
+        // GAP: a plain write far past EOF keeps the volume locked for the
+        // whole fill (bounded by free space) - revisit if FAT32 gains a lazy /
+        // chunked extend.
+        constexpr u64 kSizeUnknown = ~u64(0);
+        u64 size_before = kSizeUnknown;
+        fat32::DirEntry after{};
+        const i64 wrote = fat32::Fat32WriteAtSlot(
+            vol, h.fat32_entry.slot_pos, h.fat32_entry.slot_gen, h.cursor, src, len,
+            (position != nullptr) ? fat32::Fat32SlotWriteMode::ExtendNoHole : fat32::Fat32SlotWriteMode::ExtendWithHole,
+            &size_before, &after);
+        if (wrote < 0)
+        {
+            // The hole-extend truncate may have grown the file before the append
+            // failed (disk full / I/O error): zero cached pages past the old EOF
+            // anyway. Harmless if the file did not grow (those pages are past EOF).
+            if (size_before != kSizeUnknown && h.cursor > size_before)
+                PageCacheNoteBackingTruncate(BackingIdentityFat32(h.fat32_volume_idx, h.fat32_entry), h.fat32_path,
+                                             h.cursor);
+            return u64(-1);
+        }
+        if (h.cursor > size_before)
+            PageCacheNoteBackingTruncate(BackingIdentityFat32(h.fat32_volume_idx, h.fat32_entry), h.fat32_path,
+                                         h.cursor);
+        const u64 write_at = h.cursor;
+        CopyDirEntry(h.fat32_entry, after);
+        PageCacheNoteBackingWrite(BackingIdentityFat32(h.fat32_volume_idx, h.fat32_entry), h.fat32_path, write_at, src,
+                                  u64(wrote));
+        h.cursor += u64(wrote);
+        if (!operation.CommitMutable(h))
+            return u64(-1);
+        ::duetos::core::RecordFsWrite(proc, u64(wrote));
+        return u64(wrote);
+    }
+
+    // Legacy handle without a slot identity: path-addressed, never extends
+    // past EOF by a hole.
+    if (h.cursor > h.fat32_entry.size_bytes)
+        return u64(-1);
+    const u64 size = h.fat32_entry.size_bytes;
     const u64 end = h.cursor + len;
 
     // In-place fast path: write entirely within the existing file.
@@ -1412,36 +1423,7 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         return u64(wrote);
     }
 
-    i64 wrote = -1;
-    if (h.fat32_entry.slot_pos != 0)
-    {
-        // By identity: overwrite the in-file part in place, append the rest
-        // (h.cursor <= size: a past-EOF position was zero-extended above).
-        // The path may name another file by now (rename while open).
-        const u64 in_file = (h.cursor < size) ? size - h.cursor : 0;
-        u64 done = 0;
-        if (in_file != 0)
-        {
-            const i64 in_place = fat32::Fat32WriteInPlace(vol, &h.fat32_entry, h.cursor, src, in_file);
-            if (in_place < 0)
-                return u64(-1);
-            done = u64(in_place);
-        }
-        if (done == in_file)
-        {
-            const i64 appended = fat32::Fat32AppendAtSlot(vol, h.fat32_entry.slot_pos, h.fat32_entry.slot_gen,
-                                                          static_cast<const u8*>(src) + done, len - done);
-            if (appended >= 0)
-                done += u64(appended);
-            else if (done == 0)
-                return u64(-1);
-        }
-        wrote = static_cast<i64>(done);
-    }
-    else
-    {
-        wrote = fat32::Fat32WriteAtPath(vol, h.fat32_path, h.cursor, src, len);
-    }
+    const i64 wrote = fat32::Fat32WriteAtPath(vol, h.fat32_path, h.cursor, src, len);
     if (wrote < 0)
         return u64(-1);
     const u64 write_at = h.cursor;
@@ -1451,12 +1433,7 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
     // Without this, a follow-up SeekForProcess(SEEK_END) on the same handle
     // returns the stale size and subsequent reads stop early.
     fat32::DirEntry refreshed;
-    if (h.fat32_entry.slot_pos != 0)
-    {
-        if (fat32::Fat32EntryAtSlot(vol, h.fat32_entry.slot_pos, h.fat32_entry.slot_gen, &refreshed))
-            CopyDirEntry(h.fat32_entry, refreshed);
-    }
-    else if (fat32::Fat32LookupPath(vol, h.fat32_path, &refreshed))
+    if (fat32::Fat32LookupPath(vol, h.fat32_path, &refreshed))
     {
         CopyDirEntry(h.fat32_entry, refreshed);
     }

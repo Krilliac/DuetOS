@@ -1239,3 +1239,30 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 - Re-run `tools/test/pe-compat-survey.py` after Tier 1 items: it measures
   which real binaries each change actually unblocked, turning "what next"
   into a measurement instead of a guess.
+
+### FAT32 - directory listing caps (open)
+
+- Linux `getdents` / `getdents64` need a windowed readdir: today a dirfd opens
+  through `DirSnapshotOpenFull` (whole directory, 4096-entry cap, a larger
+  FAT32 directory fails to open). Needs a `d_off` that stays valid across
+  windows (the raw record ordinal) and a refill under `win32_file_lock`
+  (ledger FL-66).
+- Fixed 32..64-entry caps in display/shell callers of the legacy
+  `Fat32ListDirByCluster` (ledger FL-66).
+- Each window refill re-walks the FAT chain from the directory start
+  (quadratic in clusters for very large directories); a cluster hint in the
+  cursor would fix it.
+- Every identified FAT32 route write (`Fat32WriteAtSlot`) reads the file's
+  directory record 2-3 more times than a bare overwrite: the entry resolve,
+  the resolve inside `Fat32WriteInPlace` / `Fat32AppendAtSlot`, and the
+  trailing `Fat32EntryAtSlot` for the caller's entry. One resolved
+  `RecordLoc` passed down the nested calls would remove the repeats.
+
+### FAT32 - leaked-cluster reclamation and Linux write(2) extend (open)
+
+- `Fat32LeakUnpublished` (`fat32_write.cpp`): clusters leaked after an
+  unknown-status failed write are never reclaimed online; needs a mount-time
+  reachability scan (ledger FL-64).
+- Linux `write(2)`/`pwrite(2)` on a slot-identified FAT32 fd (`syscall_io.cpp`)
+  should use `Fat32WriteAtSlot` so a racing truncate extends instead of EIO
+  (ledger FL-65).

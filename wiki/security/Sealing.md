@@ -229,13 +229,17 @@ walks the root directory itself and keeps three answers apart: found,
 absent, and could-not-tell. Absent means the walk reached a real 0x00
 end-of-directory slot or a real on-disk end-of-chain marker. A failed
 cluster or FAT-sector read, a free, bad or out-of-range chain link, and a
-root chain longer than 64 clusters are all errors (locked or RAM-only),
-never "no key file" (which would provision over the real one) or "no store"
-(which would migrate the default accounts over an unbound store). The
-generic FAT32 walker (`WalkDirChain`) stops silently at its 64-cluster
-cap (and, before the FAT32 read-error fix, read a failed FAT read as the
-end of the directory), and `Fat32LookupPath` returns `false` for both a miss and a
-failed walk, so the seal lookup uses neither. This matters in practice: a
+root chain longer than 64 clusters (`kRootChainMaxClusters`, at most
+256 KiB at the 4 KiB maximum cluster size) are all errors (locked or
+RAM-only), never "no key file" (which would provision over the real one) or
+"no store" (which would migrate the default accounts over an unbound store).
+The generic FAT32 walker (`WalkDirChain`) is bounded at the 2 MiB FAT
+directory limit and fails past it (until 2026-12 it stopped silently at 64
+clusters, and before the FAT32 read-error fix it read a failed FAT read as
+the end of the directory), but its single `false` and `Fat32LookupPath`'s
+`false` both cover a miss and a failed walk alike. The seal lookup uses
+neither: it needs a separate Error / Absent answer, and it keeps the tighter
+64-cluster cap. This matters in practice: a
 small system volume has 1 sector (16 slots) per cluster, and the staged
 long names (`AUTH.DUE.tmp`) are recreated on every save, so the seal
 entries often sit past the first root cluster.

@@ -14,6 +14,7 @@
 #include "drivers/storage/block.h"
 #include "fs/fat32_internal.h"
 #include "fs/fat32_write_bounds.h"
+#include "fs/dir_snapshot.h"
 #include "fs/file_route.h"
 #include "fs/mount.h"
 #include "fs/ramfs.h"
@@ -101,6 +102,201 @@ void ExerciseEmptyFileRoute(const Volume* volume, u32 volume_idx)
     if (!VfsUmount(mount_id))
         ::duetos::core::Panic("fs/route", "create-empty route unmount failed");
     arch::SerialWrite("[fs/route-selftest] empty-create-write PASS (RAM FAT32)\n");
+}
+
+// Regression guard for the route write path (ledger FL-61): a file that was
+// truncated below the writer's cursor is zero-extended by the next write (one
+// Fat32WriteAtSlot call), never failed. The race itself (a truncate landing
+// between the route's size snapshot and the write) is pinned by the host test
+// test_fat32_write_at_slot; this exercises the same route end to end.
+void ExerciseTruncateRaceRoute(const Volume* volume, u32 volume_idx)
+{
+    using ::duetos::core::Process;
+
+    char mount_point[16]{};
+    if (!VfsFormatDiskMountPoint(volume_idx, mount_point, sizeof(mount_point)))
+        ::duetos::core::Panic("fs/route", "truncate-race mount-point format failed");
+    const MountId mount_id = VfsMount(mount_point, FsType::Fat32, volume_idx);
+    if (mount_id == kInvalidMountId)
+        ::duetos::core::Panic("fs/route", "truncate-race fixture mount failed");
+
+    char path[32]{};
+    u32 path_len = 0;
+    while (mount_point[path_len] != '\0')
+    {
+        path[path_len] = mount_point[path_len];
+        ++path_len;
+    }
+    constexpr char kLeaf[] = "/RTTRUNC.TXT";
+    for (u32 i = 0; i < sizeof(kLeaf); ++i)
+        path[path_len + i] = kLeaf[i];
+
+    static Process process{};
+    process.pid = 0xF33EU;
+    process.root = RamfsTrustedRoot();
+    for (u32 i = 0; i < Process::kWin32HandleCap; ++i)
+    {
+        process.win32_handles[i].kind = Process::FsBackingKind::None;
+        process.win32_handles[i].ramfs_node = nullptr;
+        process.win32_handles[i].fat32_volume_idx = 0;
+        process.win32_handles[i].cursor = 0;
+    }
+
+    const u64 handle = routing::CreateForProcess(&process, path, nullptr, 0);
+    if (handle == u64(-1))
+        ::duetos::core::Panic("fs/route", "truncate-race create failed");
+    static u8 fill[8192];
+    for (u32 i = 0; i < sizeof(fill); ++i)
+        fill[i] = static_cast<u8>((i * 7u + 3u) | 1u);
+    if (routing::WriteForProcess(&process, handle, fill, sizeof(fill)) != sizeof(fill))
+        ::duetos::core::Panic("fs/route", "truncate-race initial write failed");
+    if (routing::TruncateForProcess(&process, handle, 100) == u64(-1))
+        ::duetos::core::Panic("fs/route", "truncate-race truncate failed");
+    if (routing::SeekForProcess(&process, handle, 4000, /*SET=*/0) != 4000)
+        ::duetos::core::Panic("fs/route", "truncate-race seek failed");
+    constexpr char kPayload[] = "0123456789";
+    if (routing::WriteForProcess(&process, handle, kPayload, 10) != 10)
+        ::duetos::core::Panic("fs/route", "truncate-race write past truncated EOF failed");
+    u64 size = 0;
+    if (routing::FstatForProcess(&process, handle, &size) != 0 || size != 4010)
+        ::duetos::core::Panic("fs/route", "truncate-race size mismatch");
+    if (routing::SeekForProcess(&process, handle, 0, /*SET=*/0) != 0)
+        ::duetos::core::Panic("fs/route", "truncate-race readback seek failed");
+    static u8 back[4010];
+    if (routing::ReadForProcess(&process, handle, back, sizeof(back)) != sizeof(back))
+        ::duetos::core::Panic("fs/route", "truncate-race readback count mismatch");
+    for (u32 i = 0; i < 100; ++i)
+    {
+        if (back[i] != fill[i])
+            ::duetos::core::Panic("fs/route", "truncate-race kept prefix corrupted");
+    }
+    for (u32 i = 100; i < 4000; ++i)
+    {
+        if (back[i] != 0)
+            ::duetos::core::Panic("fs/route", "truncate-race hole not zero-filled");
+    }
+    for (u32 i = 0; i < 10; ++i)
+    {
+        if (back[4000 + i] != static_cast<u8>(kPayload[i]))
+            ::duetos::core::Panic("fs/route", "truncate-race payload mismatch");
+    }
+    routing::CloseForProcess(&process, handle);
+    if (!Fat32DeleteAtPath(volume, "/RTTRUNC.TXT"))
+        ::duetos::core::Panic("fs/route", "truncate-race cleanup failed");
+    if (!VfsUmount(mount_id))
+        ::duetos::core::Panic("fs/route", "truncate-race unmount failed");
+    arch::SerialWrite("[fs/route-selftest] truncate-race-write PASS (RAM FAT32)\n");
+}
+
+// Regression guard for windowed directory listings (ledger FL-66): a FAT32
+// directory with more entries than one window (kDirSnapshotInitialCap) lists
+// completely through the Win32 path (DirSnapshotOpen/Next, refilling), survives
+// a mid-listing rewind, and a Linux dirfd (DirSnapshotOpenFull, which getdents
+// reads directly with no refill) publishes every entry in one array.
+void ExerciseDirWindowRoute(const Volume* volume, u32 volume_idx)
+{
+    using ::duetos::core::Process;
+    constexpr u32 kFiles = 300; // > kDirSnapshotInitialCap (256)
+
+    char mount_point[16]{};
+    if (!VfsFormatDiskMountPoint(volume_idx, mount_point, sizeof(mount_point)))
+        ::duetos::core::Panic("fs/dirwin", "mount-point format failed");
+    const MountId mount_id = VfsMount(mount_point, FsType::Fat32, volume_idx);
+    if (mount_id == kInvalidMountId)
+        ::duetos::core::Panic("fs/dirwin", "fixture mount failed");
+
+    if (!Fat32MkdirAtPath(volume, "/WINDIR"))
+        ::duetos::core::Panic("fs/dirwin", "mkdir failed");
+    char leaf[24]{};
+    const char kPrefix[] = "/WINDIR/W";
+    for (u32 i = 0; i < sizeof(kPrefix) - 1; ++i)
+        leaf[i] = kPrefix[i];
+    const u32 pfx = sizeof(kPrefix) - 1;
+    const char kSuffix[] = ".TXT";
+    const u8 byte = 0x5A;
+    for (u32 n = 0; n < kFiles; ++n)
+    {
+        for (u32 d = 0; d < 4; ++d)
+            leaf[pfx + d] = static_cast<char>('0' + (n / (d == 0 ? 1000u : d == 1 ? 100u : d == 2 ? 10u : 1u)) % 10u);
+        for (u32 i = 0; i < sizeof(kSuffix); ++i)
+            leaf[pfx + 4 + i] = kSuffix[i];
+        if (Fat32CreateAtPath(volume, leaf, &byte, 1) != 1)
+            ::duetos::core::Panic("fs/dirwin", "fixture file create failed");
+    }
+
+    char path[32]{};
+    u32 path_len = 0;
+    while (mount_point[path_len] != '\0')
+    {
+        path[path_len] = mount_point[path_len];
+        ++path_len;
+    }
+    const char kDir[] = "/WINDIR";
+    for (u32 i = 0; i < sizeof(kDir); ++i)
+        path[path_len + i] = kDir[i];
+
+    static Process process{};
+    process.pid = 0xF34EU;
+    process.root = RamfsTrustedRoot();
+
+    // Win32 path: windowed. Enumerate everything, rewind mid-way, enumerate again.
+    const i32 slot = DirSnapshotOpen(&process, path);
+    if (slot < 0)
+        ::duetos::core::Panic("fs/dirwin", "windowed open failed");
+    for (u32 pass = 0; pass < 2; ++pass)
+    {
+        u32 seen = 0;
+        DirSnapshotEntry e{};
+        i32 rc;
+        while ((rc = DirSnapshotNext(&process, static_cast<u32>(slot), &e)) == 1)
+        {
+            if (e.name[0] == 'W')
+                ++seen;
+            if (pass == 0 && seen == 270) // past the first window boundary
+                break;
+        }
+        if (rc < 0)
+            ::duetos::core::Panic("fs/dirwin", "windowed next failed");
+        if (pass == 0)
+        {
+            if (seen != 270)
+                ::duetos::core::Panic("fs/dirwin", "first pass ended before the second window");
+            if (DirSnapshotRewind(&process, static_cast<u32>(slot)) != 0)
+                ::duetos::core::Panic("fs/dirwin", "mid-listing rewind failed");
+        }
+        else if (seen != kFiles)
+            ::duetos::core::Panic("fs/dirwin", "windowed listing lost entries after rewind");
+    }
+    DirSnapshotClose(&process, static_cast<u32>(slot));
+
+    // Linux dirfd path: whole directory in one array (getdents never refills).
+    const i32 full = DirSnapshotOpenFull(&process, path);
+    if (full < 0)
+        ::duetos::core::Panic("fs/dirwin", "full open failed");
+    const auto& dh = process.win32_dirs[static_cast<u32>(full)];
+    u32 listed = 0;
+    const auto* ents = static_cast<const DirEntry*>(dh.entries);
+    for (u32 i = 0; ents != nullptr && i < dh.entry_count; ++i)
+    {
+        if (ents[i].name[0] == 'W')
+            ++listed;
+    }
+    if (dh.cursor_more || listed != kFiles)
+        ::duetos::core::Panic("fs/dirwin", "dirfd snapshot is not the whole directory");
+    DirSnapshotClose(&process, static_cast<u32>(full));
+
+    for (u32 n = 0; n < kFiles; ++n)
+    {
+        for (u32 d = 0; d < 4; ++d)
+            leaf[pfx + d] = static_cast<char>('0' + (n / (d == 0 ? 1000u : d == 1 ? 100u : d == 2 ? 10u : 1u)) % 10u);
+        if (!Fat32DeleteAtPath(volume, leaf))
+            ::duetos::core::Panic("fs/dirwin", "cleanup delete failed");
+    }
+    if (!Fat32RmdirAtPath(volume, "/WINDIR"))
+        ::duetos::core::Panic("fs/dirwin", "cleanup rmdir failed");
+    if (!VfsUmount(mount_id))
+        ::duetos::core::Panic("fs/dirwin", "unmount failed");
+    arch::SerialWrite("[fs/dirwin-selftest] windowed-listing PASS (RAM FAT32)\n");
 }
 } // namespace
 
@@ -1117,6 +1313,8 @@ void Fat32OwnershipSelfTest()
         return;
     }
     ExerciseEmptyFileRoute(fmt_v, fmt_idx);
+    ExerciseTruncateRaceRoute(fmt_v, fmt_idx);
+    ExerciseDirWindowRoute(fmt_v, fmt_idx);
     SerialWrite(
         "[fs/fat32] format-self-test OK (probe + owned + oversized append + stage-first replacement recovery)\n");
 

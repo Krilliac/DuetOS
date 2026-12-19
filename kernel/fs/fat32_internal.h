@@ -38,6 +38,8 @@ inline constexpr u8 kAttrLongName = 0x0F; // read_only | hidden | system | volum
 // Size of each per-volume (and mount-table) direct-mapped I/O scratch buffer.
 // Fits one 512 B..4 KiB sector or cluster (<= 4 KiB).
 inline constexpr u32 kScratchBytes = 4096u;
+// FAT spec: at most 65536 x 32-byte records per directory.
+inline constexpr u32 kMaxDirBytes = 2u * 1024u * 1024u;
 inline constexpr u32 kInvalidVolumeSlot = kMaxVolumes;
 
 // Portable relaxed / acquire / release atomic primitives.
@@ -454,12 +456,21 @@ using DirVisitor = bool (*)(const DirEntry& e, void* ctx);
 // (stitching LFN fragments into DirEntry.name when present), and
 // feed it to `visit`. Returns true on clean completion (end-of-dir,
 // EOC, or visitor stop) and false on I/O error, including a failed or
-// invalid FAT link (ReadFatLink Error).
-// GAP: a chain longer than 64 clusters is reported as complete after the
-// 64th cluster - revisit with a 2 MiB bound like WalkDirOnDisk. Write paths
-// that decide from a walk (name absent, directory empty, the system-reserved
-// gate's tree walk in fat32_reserved.cpp) use WalkDirOnDisk.
+// invalid FAT link (ReadFatLink Error), and on a chain that continues past
+// kMaxDirBytes (the FAT 2 MiB / 65536-record directory limit: a corrupt or
+// cyclic chain), the same bound WalkDirOnDisk applies. Never reports a
+// truncated walk as complete. Write paths that decide from a walk (name
+// absent, directory empty, the system-reserved gate's tree walk in
+// fat32_reserved.cpp) use WalkDirOnDisk.
 bool WalkDirChain(const Volume& v, u32 first_cluster, DirVisitor visit, void* ctx);
+
+// WalkDirChain starting at raw 32-byte record ordinal `start_slot` (a resume
+// point just past an SFN record). `*out_resume_slot` receives the ordinal past
+// the last record handed to `visit`; `*out_at_end` is set when the walk
+// reached the end of the directory (0x00 record or end of chain). Both
+// out-pointers may be null. Same failure contract as WalkDirChain.
+bool WalkDirChainFrom(const Volume& v, u32 first_cluster, u64 start_slot, DirVisitor visit, void* ctx,
+                      u64* out_resume_slot, bool* out_at_end);
 
 // Directory-slot generations (DirEntry::slot_pos / slot_gen).
 //

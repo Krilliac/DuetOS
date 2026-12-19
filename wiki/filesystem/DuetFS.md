@@ -427,11 +427,13 @@ the call) and `tests/host/test_w2j_duetfs_meta_lock.cpp`.
 
 `tools/test/test-rust-ingress-hardening-contract.py` pins both checks.
 A write past EOF also zero-fills the hole up to its offset with allocated
-CoW blocks (as truncate-grow does): POSIX requires the hole and the extent
-format has no unallocated form, so that work is bounded only by the volume
-(at most `MAX_TOTAL_BLOCKS`, 128 MiB, per call, under the metadata lock).
-GAP marker at `duetfs_write_at`: sparse holes would let a per-call fill cap
-apply.
+CoW blocks (as truncate-grow does) because the extent format has no unallocated
+form. A hole larger than `kMaxHoleFillBytes` (4 MiB, mirrored by
+`FFI_MAX_HOLE_FILL_BYTES`) past the live size is refused with
+`kStatusHoleTooLarge` (Linux `EFBIG`) and the file is unchanged; the check and
+the write share one metadata-lock hold. `duetfs_truncate` grow is still
+volume-bounded. GAP marker at `duetfs_write_at`: sparse holes (an unallocated-extent
+format change) would lift the refusal.
 Until 2026-12-12 the FFI refused any write *ending* past 4 MiB, so no file
 written through it could pass 4 MiB (truncate could still grow one).
 GAP marker on `duetfs_write_at`: files past 4 GiB - 1 need a node format

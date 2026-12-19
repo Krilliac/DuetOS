@@ -41,6 +41,12 @@ i64 DirSnapshotCollectNode(const VfsNode& dir, fat32::DirEntry*& out_entries, u3
 /// a directory over `kDirSnapshotEntryMax` entries.
 i32 DirSnapshotOpen(core::Process* proc, const char* path);
 
+/// Like `DirSnapshotOpen` but never windowed: the whole directory is collected
+/// (up to `kDirSnapshotEntryMax`) so a consumer that reads
+/// `proc->win32_dirs[slot].entries` directly (Linux getdents/getdents64) sees
+/// every entry with stable indices. A larger directory is refused (-1).
+i32 DirSnapshotOpenFull(core::Process* proc, const char* path);
+
 /// Peek the next entry from `slot` without holding `win32_file_lock`
 /// across a subsequent `CopyToUser`. Returns `1` if an entry was copied
 /// into `*out_entry`, `0` at end-of-iteration, or `-1` on invalid slot.

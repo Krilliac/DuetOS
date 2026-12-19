@@ -2156,13 +2156,15 @@ i64 Fat32WriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
     // Only an entry without a slot identity (slot_pos == 0) trusts the
     // snapshot.
     //
-    // GAP (ledger FL-61): when another holder truncated the file below
-    // `offset + len` since the snapshot, the bound check below fails the
-    // whole write (-1; the Linux write path reports EIO). Linux would
-    // instead write at `offset` and extend the file (zero-filling any hole
-    // up to it), as for any write past EOF. Extending here needs the
-    // append/extend path to run under this same guard hold against the
-    // live entry, which this in-place writer does not do.
+    // A stale-snapshot caller whose file another holder truncated below
+    // `offset + len` gets -1 here (this writer never extends). Callers that
+    // need POSIX extend semantics across such a race use Fat32WriteAtSlot,
+    // which resolves the live size and extends under one guard hold
+    // (ledger FL-61).
+    // GAP: Linux write(2)/pwrite(2) (syscall_io.cpp WriteRegularAcquired)
+    // still calls this on a size snapshot, then Fat32AppendAtSlot in another
+    // hold, so a racing truncate gives EIO there (ledger FL-65) - revisit
+    // when that caller moves to Fat32WriteAtSlot.
     DirEntry live{};
     if (e->slot_pos != 0)
     {
@@ -2548,6 +2550,35 @@ bool Fat32EntryAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, DirEntry* out
     return true;
 }
 
+i64 Fat32ListDirWindowAtSlot(const Volume* v, u32 first_cluster, u64 dir_slot_pos, u64 dir_gen, u64 start_slot,
+                             DirEntry* out, u32 cap, u64* out_next_slot, bool* out_end)
+{
+    if (out_next_slot == nullptr || out_end == nullptr)
+        return -1;
+    *out_next_slot = start_slot;
+    *out_end = false;
+    if (v == nullptr || out == nullptr || cap == 0 || !ValidateGeometry(*v, kScratchBytes))
+        return -1;
+    // One hold for the identity check AND the walk (the nested
+    // Fat32ListDirWindow re-enters the recursive guard): between two holds an
+    // rmdir could free the chain and a new file could take its clusters.
+    Fat32VolumeGuard guard(v);
+    if (dir_slot_pos != 0)
+    {
+        RecordLoc loc{0, 0, kNoOrphan};
+        DirEntry live{};
+        if (!Fat32TrackResolve(*v, dir_slot_pos, dir_gen, &loc) || !Fat32RecordLoad(*v, loc, &live))
+            return -1;
+        if ((live.attributes & kAttrDirectory) == 0 || live.first_cluster != first_cluster)
+            return -1;
+    }
+    else if (dir_gen != static_cast<u64>(v->block_handle))
+    {
+        return -1; // root: the volume at this index is not the one opened
+    }
+    return Fat32ListDirWindow(v, first_cluster, start_slot, out, cap, out_next_slot, out_end);
+}
+
 i64 Fat32AppendAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, const void* buf, u64 len)
 {
     if (v == nullptr || v->read_only || buf == nullptr || slot_pos == 0 || !ValidateGeometry(*v, kScratchBytes))
@@ -2593,6 +2624,75 @@ i64 Fat32TruncateAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, u64 new_siz
         (void)Fat32Barrier(*v); // trailing: a failure WARNs and blocks the clean unmount
     }
     return rc;
+}
+
+i64 Fat32WriteAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, u64 offset, const void* buf, u64 len,
+                     Fat32SlotWriteMode mode, u64* out_size_before, DirEntry* out_after)
+{
+    if (v == nullptr || v->read_only || buf == nullptr || slot_pos == 0)
+        return -1;
+    if (!ValidateGeometry(*v, kScratchBytes))
+        return -1;
+    // One hold for the whole sequence: every nested *AtSlot call below
+    // re-enters the recursive guard, so no truncate can interleave.
+    Fat32VolumeGuard guard(v);
+    DirEntry live{};
+    if (!Fat32EntryAtSlot(v, slot_pos, slot_gen, &live) || (live.attributes & kAttrDirectory) != 0)
+        return -1;
+    u64 size = live.size_bytes;
+    if (out_size_before != nullptr)
+        *out_size_before = size;
+    if (offset > size)
+    {
+        if (mode == Fat32SlotWriteMode::InPlaceClip)
+            return 0;
+        if (mode == Fat32SlotWriteMode::ExtendNoHole)
+            return -1;
+        if (Fat32TruncateAtSlot(v, slot_pos, slot_gen, offset) < 0)
+            return -1;
+        size = offset;
+    }
+    const u64 room = size - offset;
+    const u64 in_file = (len < room) ? len : room;
+    u64 done = 0;
+    if (in_file != 0)
+    {
+        DirEntry id{};
+        id.slot_pos = slot_pos;
+        id.slot_gen = slot_gen;
+        const i64 w = Fat32WriteInPlace(v, &id, offset, buf, in_file);
+        if (w < 0)
+            return -1;
+        done = static_cast<u64>(w);
+    }
+    if (mode != Fat32SlotWriteMode::InPlaceClip && done == in_file && done < len)
+    {
+        const i64 a = Fat32AppendAtSlot(v, slot_pos, slot_gen, static_cast<const u8*>(buf) + done, len - done);
+        if (a < 0 && done == 0)
+            return -1;
+        if (a > 0)
+            done += static_cast<u64>(a);
+    }
+    if (out_after != nullptr && !Fat32EntryAtSlot(v, slot_pos, slot_gen, out_after))
+    {
+        // The data is already on disk and the file may have grown: report the
+        // bytes written, never -1 for a write that happened. The caller gets the
+        // entry as it was read at entry. An extend or append keeps a non-zero
+        // chain head, so its size is clamped up to the write's end (the least
+        // the live size can be). A file that was empty got its first cluster
+        // from this write and that cluster is not known here: it is reported
+        // as it was (no chain, size 0), never as a size without a chain; the
+        // holder re-resolves by identity on its next access.
+        *out_after = live;
+        if (live.first_cluster != 0)
+        {
+            const u64 end = offset + done;
+            if (end > size)
+                size = end;
+            out_after->size_bytes = static_cast<u32>(size);
+        }
+    }
+    return static_cast<i64>(done);
 }
 
 void Fat32ReapUnreferenced(const Volume* v)

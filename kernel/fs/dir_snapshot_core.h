@@ -21,8 +21,11 @@ namespace duetos::fs
 /// small directory costs one small allocation; a directory with more than
 /// `kDirSnapshotEntryMax` entries fails the open (`kDirSnapshotOverflow`)
 /// instead of silently ending early.
-// GAP: directories over kDirSnapshotEntryMax entries fail to open (the snapshot
-// is one array, not a backend cursor) — revisit when a cursor-based refill lands.
+// GAP: a single-pass snapshot (every backend except a windowed FAT32 directory
+// opened through DirSnapshotOpen) is one array: a directory over
+// kDirSnapshotEntryMax entries fails to open there. DirSnapshotCollectNode
+// callers and Linux dirfds (DirSnapshotOpenFull, read directly by getdents with
+// no refill) stay on this path for FAT32 too.
 inline constexpr u32 kDirSnapshotEntryMax = 4096;
 inline constexpr u32 kDirSnapshotInitialCap = 256;
 
@@ -38,6 +41,11 @@ struct DirSnapshotEntry
     u64 size_bytes;
 };
 
+/// `DirSnapshotSlotPeek` / `DirSnapshotSlotNext` result: the current window is
+/// drained but the directory has more records; the caller fetches the next
+/// window (no lock held) and installs it with `DirSnapshotSlotInstallWindow`.
+inline constexpr i32 kDirSnapshotPeekRefill = 2;
+
 struct DirSnapshotSlot
 {
     bool in_use;
@@ -45,6 +53,22 @@ struct DirSnapshotSlot
     u32 next_index;
     void* entries;
     char path[64];
+    // Windowed (cursor-backed) listing, FAT32 directories only. `entries` then
+    // holds ONE window of the directory; `cursor_next` is the raw-record resume
+    // ordinal that follows it and `cursor_more` says more records exist.
+    // `window_start` is the ordinal this window started at (0 = the first
+    // window, which Rewind keeps).
+    bool cursor_more;
+    u32 cursor_volume;
+    u32 cursor_dir;
+    u64 cursor_next;
+    u64 window_start;
+    u64 cursor_slot_pos; // identity of the directory itself (0 = root / none)
+    u64 cursor_slot_gen;
+    // Incremented by every Reserve and never reset: a refill that started
+    // against a previous incarnation of this slot (closed, reopened, with the
+    // allocator handing back the same window pointer) never installs.
+    u64 epoch;
 };
 
 /// Strip a leading `/disk/<idx>/` prefix; on hit, set `*out_volume_idx`,
@@ -217,6 +241,17 @@ inline i64 DirSnapshotCollect(Fill&& fill, FreeEntries&& free_entries, fat32::Di
     }
 }
 
+template <typename Slot> inline void DirSnapshotSlotClearCursor(Slot& row)
+{
+    row.cursor_more = false;
+    row.cursor_volume = 0;
+    row.cursor_dir = 0;
+    row.cursor_next = 0;
+    row.window_start = 0;
+    row.cursor_slot_pos = 0;
+    row.cursor_slot_gen = 0;
+}
+
 template <typename Slot> inline i32 DirSnapshotSlotReserve(Slot* slots, u32 cap)
 {
     if (slots == nullptr)
@@ -230,6 +265,8 @@ template <typename Slot> inline i32 DirSnapshotSlotReserve(Slot* slots, u32 cap)
             slots[i].next_index = 0;
             slots[i].entries = nullptr;
             slots[i].path[0] = '\0';
+            DirSnapshotSlotClearCursor(slots[i]);
+            ++slots[i].epoch;
             return static_cast<i32>(i);
         }
     }
@@ -247,6 +284,7 @@ template <typename Slot> inline void DirSnapshotSlotAbort(Slot* slots, u32 cap, 
         row.entry_count = 0;
         row.next_index = 0;
         row.path[0] = '\0';
+        DirSnapshotSlotClearCursor(row);
     }
 }
 
@@ -262,6 +300,7 @@ inline bool DirSnapshotSlotPublish(Slot* slots, u32 cap, u32 slot, fat32::DirEnt
     dh.entry_count = count;
     dh.next_index = 0;
     dh.entries = entries;
+    DirSnapshotSlotClearCursor(dh);
     const char* rel = (rel_path != nullptr) ? rel_path : "/";
     u32 pi = 0;
     for (; pi + 1 < sizeof(dh.path) && rel[pi] != '\0'; ++pi)
@@ -280,7 +319,7 @@ inline i32 DirSnapshotSlotPeek(const Slot* slots, u32 cap, u32 slot, DirSnapshot
     if (!dh.in_use || dh.entries == nullptr)
         return -1;
     if (dh.next_index >= dh.entry_count)
-        return 0;
+        return dh.cursor_more ? kDirSnapshotPeekRefill : 0;
 
     const auto* entries = static_cast<const fat32::DirEntry*>(dh.entries);
     const u32 idx = dh.next_index;
@@ -310,8 +349,8 @@ template <typename Slot> inline i32 DirSnapshotSlotNext(Slot* slots, u32 cap, u3
     u32 expected_idx = 0;
     void* entries_tok = nullptr;
     const i32 peek = DirSnapshotSlotPeek(slots, cap, slot, out_entry, &expected_idx, &entries_tok);
-    if (peek <= 0)
-        return peek;
+    if (peek != 1)
+        return peek; // 0 = end, < 0 = error, kDirSnapshotPeekRefill = fetch the next window
     if (!DirSnapshotSlotCommitAdvance(slots, cap, slot, expected_idx, entries_tok))
         return -1;
     return 1;
@@ -325,7 +364,68 @@ template <typename Slot> inline i32 DirSnapshotSlotRewind(Slot* slots, u32 cap, 
     if (!dh.in_use || dh.entries == nullptr)
         return -1;
     dh.next_index = 0;
+    if (dh.window_start != 0)
+    {
+        // The first window is gone: restart the cursor at record 0 and let
+        // the next Peek refill (the drained window stays until it is replaced).
+        dh.entry_count = 0;
+        dh.cursor_next = 0;
+        dh.cursor_more = true;
+        dh.window_start = 0;
+    }
     return 0;
+}
+
+/// Publish the FIRST window of a cursor-backed directory listing. `next` is
+/// the resume ordinal after the window and `more` whether records remain.
+template <typename Slot>
+inline bool DirSnapshotSlotPublishWindow(Slot* slots, u32 cap, u32 slot, fat32::DirEntry* entries, u32 count,
+                                         const char* rel_path, u32 volume, u32 dir_cluster, u64 dir_slot_pos,
+                                         u64 dir_slot_gen, u64 next, bool more)
+{
+    if (!DirSnapshotSlotPublish(slots, cap, slot, entries, count, rel_path))
+        return false;
+    Slot& dh = slots[slot];
+    dh.cursor_more = more;
+    dh.cursor_volume = volume;
+    dh.cursor_dir = dir_cluster;
+    dh.cursor_slot_pos = dir_slot_pos;
+    dh.cursor_slot_gen = dir_slot_gen;
+    dh.cursor_next = next;
+    dh.window_start = 0;
+    return true;
+}
+
+/// Install the window fetched (with no lock held) after a
+/// kDirSnapshotPeekRefill. Installs only if the slot is still the same
+/// incarnation (`expected_epoch`), still holds the drained window
+/// (`expected_token`), still waits at `expected_next` and still has more
+/// records; otherwise nothing changes and `*installed` is false. Returns the
+/// replaced window buffer (the caller frees it outside the lock; nullptr when
+/// nothing was installed).
+template <typename Slot>
+inline void* DirSnapshotSlotInstallWindow(Slot* slots, u32 cap, u32 slot, u64 expected_epoch, void* expected_token,
+                                          u64 expected_next, fat32::DirEntry* entries, u32 count, u64 next, bool more,
+                                          bool* installed)
+{
+    if (installed != nullptr)
+        *installed = false;
+    if (slots == nullptr || slot >= cap || entries == nullptr)
+        return nullptr;
+    Slot& dh = slots[slot];
+    if (!dh.in_use || dh.epoch != expected_epoch || dh.entries != expected_token || dh.next_index < dh.entry_count ||
+        !dh.cursor_more || dh.cursor_next != expected_next)
+        return nullptr;
+    void* const old = dh.entries;
+    dh.entries = entries;
+    dh.entry_count = count;
+    dh.next_index = 0;
+    dh.window_start = expected_next;
+    dh.cursor_next = next;
+    dh.cursor_more = more;
+    if (installed != nullptr)
+        *installed = true;
+    return old;
 }
 
 template <typename Slot> inline void* DirSnapshotSlotDetach(Slot* slots, u32 cap, u32 slot)
@@ -341,6 +441,7 @@ template <typename Slot> inline void* DirSnapshotSlotDetach(Slot* slots, u32 cap
     dh.entry_count = 0;
     dh.next_index = 0;
     dh.path[0] = '\0';
+    DirSnapshotSlotClearCursor(dh);
     return detached;
 }
 

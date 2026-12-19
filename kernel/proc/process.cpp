@@ -843,6 +843,17 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
         p->win32_dirs[i].entries = nullptr;
         for (u32 j = 0; j < sizeof(p->win32_dirs[i].path); ++j)
             p->win32_dirs[i].path[j] = 0;
+        p->win32_dirs[i].cursor_more = false;
+        for (u32 j = 0; j < sizeof(p->win32_dirs[i]._cpad); ++j)
+            p->win32_dirs[i]._cpad[j] = 0;
+        p->win32_dirs[i].cursor_volume = 0;
+        p->win32_dirs[i].cursor_dir = 0;
+        p->win32_dirs[i]._cpad2 = 0;
+        p->win32_dirs[i].cursor_next = 0;
+        p->win32_dirs[i].window_start = 0;
+        p->win32_dirs[i].cursor_slot_pos = 0;
+        p->win32_dirs[i].cursor_slot_gen = 0;
+        p->win32_dirs[i].epoch = 0;
     }
     p->thread_stack_arena.Init();
     // Win32 TLS — no slots allocated, all generations zero.

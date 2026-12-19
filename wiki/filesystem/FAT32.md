@@ -196,7 +196,7 @@ finds `/boot` and `/EFI`, the breadth-first walk of their subdirectories,
 and the root-record name lookup) uses `WalkDirOnDisk`: the whole chain up
 to the 2 MiB FAT32 directory maximum, failing (and so refusing) past it or
 on any read or link error. `WalkDirChain` is not used there because it
-stops after 64 clusters and reports the walk complete; until 2026-12 a
+stopped after 64 clusters and reported the walk complete (it now fails past the same 2 MiB bound); until 2026-12 a
 reserved directory recorded past that point (a `/boot` subdirectory, or
 `/boot` itself in a long root) was never queued, and a write by identity
 into its tree was allowed. A chain-membership test (`ChainHolds`) that
@@ -272,12 +272,7 @@ chain walk now aborts on `Error`:
 
 The raw `internal::ReadFatEntry` (error reads as 0x0FFFFFFF) is left only
 for `Fat32Trim`, which discards free (0) entries only, so an error is the
-safe "not free". GAPs: `Fat32ListDirByCluster` returns the entries read so
-far on an I/O error, because its count API has no error channel. No
-mutator decides from that listing. `WalkDirChain` still reports a chain
-longer than 64 clusters as complete; no write decision uses it (name probes,
-the rmdir emptiness test and the reserved-path gate all walk with
-`WalkDirOnDisk`). Host test: `test_fat32_link_error_b2f` uses a fault device
+safe "not free". `WalkDirChain` bounds a directory by the FAT limit (`kMaxDirBytes`, 2 MiB = 65536 records): a chain still going past it (corrupt or cyclic) fails the walk instead of reading as complete, so a name in the 66th cluster resolves and a cyclic directory is an error (a root that does this refuses the mount, `RootWalkFailed`). `Fat32ListDirByClusterChecked` reports a failed walk; directory snapshots, the Trash emptier, the SxS assembly probe and `open_by_handle_at` use it and fail rather than act on a partial listing, and `Fat32FindInDirByCluster` resolves a name in the whole directory for the mount fallback. GAP: the legacy `Fat32ListDirByCluster` (display callers) still returns the entries read so far on an I/O error. Write decisions (name probes, the rmdir emptiness test, the reserved-path gate) walk with `WalkDirOnDisk`. Host test: `test_fat32_link_error_b2f` uses a fault device
 that fails chosen sector reads (persistent, fail-then-succeed, or one-shot),
 plus planted free, reserved, bad and out-of-range links. It has a case for
 each row above (the run-reservation row through create only, not mkdir or
@@ -322,6 +317,8 @@ sticks), use the explicit opt-in read-only helpers:
   its end with subtraction-first checked arithmetic and rejects anything
   beyond FAT32's 32-bit file-size ceiling before allocating or patching
   metadata.
+- **Identity writes extend under one lock hold** - `Fat32WriteAtSlot` resolves the live size and does the zero-extend (`ExtendWithHole`, cursor writes), the in-file overwrite and the append (`ExtendNoHole`, positional writes) or a clipped overwrite (`InPlaceClip`, mmap writeback) under ONE volume-lock hold, so a truncate by another holder between a caller's size snapshot and the write cannot turn into EIO (`Fat32WriteInPlace` on a stale snapshot still fails with -1). Win32 route writes and Linux mmap writeback use it. GAP: Linux `write(2)`/`pwrite(2)` (`syscall_io.cpp`) still composes these steps in separate holds (ledger FL-65). GAP: clusters leaked by an unknown-status failed write are not reclaimed online (`Fat32LeakUnpublished`, ledger FL-64).
+- **Windowed listings re-prove the directory in the same hold** - `Fat32ListDirWindowAtSlot` checks that the directory incarnation (`slot_pos`, `slot_gen`) still resolves to a directory with the expected first cluster (the root: that the volume index still holds the same `block_handle`) and walks the window under ONE volume-lock hold, so an rmdir followed by cluster reuse can never be listed as the directory. `DirSnapshotOpen` windows use it (`wiki/filesystem/VFS.md`). Host test: `test_fat32_dir_chain_bound`.
 - **Stage-first config replacement** — `Fat32ReplaceAtPathPreservingOld`
   creates the new bytes under a distinct staging name, reads them back,
   flushes them, and only then removes the old final name. A failure before

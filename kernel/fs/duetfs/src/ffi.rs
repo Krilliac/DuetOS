@@ -54,6 +54,7 @@ const STATUS_CORRUPT: u32 = 13;
 const STATUS_NOT_A_SYMLINK: u32 = 14;
 const STATUS_XDEV_LINK: u32 = 15;
 const STATUS_SYMLINK_LOOP: u32 = 16;
+const STATUS_HOLE_TOO_LARGE: u32 = 17;
 // duetfs_probe: 1 valid, 0 not DuetFS, PROBE_REFUSED could not look
 // (metadata lock refused inside a critical section). Mirrors kProbeRefused.
 const PROBE_REFUSED: c_uint = 2;
@@ -72,6 +73,12 @@ const PROBE_REFUSED: c_uint = 2;
 const FFI_PATH_CSTRING_MAX: usize = 4096 + 1;
 const FFI_MAX_IO_BYTES: usize = (CRC_ENTRIES_PER_BLOCK as usize) * BLOCK_SIZE;
 const FFI_MAX_FILE_BYTES: usize = u32::MAX as usize;
+// The largest zero-filled hole duetfs_write_at will create (the gap between the
+// live EOF and the write offset). The extent format has no unallocated-extent
+// form, so a hole costs real CoW blocks written under the metadata lock; a
+// larger one is refused (STATUS_HOLE_TOO_LARGE, Linux EFBIG) instead of filling
+// up to the whole volume in one hold. Mirrored by kMaxHoleFillBytes in duetfs.h.
+const FFI_MAX_HOLE_FILL_BYTES: usize = FFI_MAX_IO_BYTES;
 const _: () = assert!(FFI_MAX_IO_BYTES == 4 * 1024 * 1024);
 const _: () = assert!(FFI_MAX_IO_BYTES <= (MAX_TOTAL_BLOCKS as usize) * BLOCK_SIZE);
 
@@ -603,15 +610,15 @@ pub unsafe extern "C" fn duetfs_write_at(
     src_max: usize,
     out_written: *mut usize,
 ) -> c_uint {
-    // Work bound: FFI_MAX_IO_BYTES caps the bytes copied, but a write past
-    // EOF also zero-fills the hole [old size, offset) with allocated CoW
-    // blocks (as truncate-grow does). POSIX requires that hole, and the
-    // extent format has no unallocated-extent form, so the fill is bounded
-    // only by the volume: at most MAX_TOTAL_BLOCKS (128 MiB) per call,
-    // under the metadata lock.
-    // GAP: no sparse holes — a write far past EOF fills up to the whole
-    // volume in one call — revisit with an unallocated-extent marker (holes
-    // read as zeros, allocated on first write), then cap fill per call.
+    // Work bound: FFI_MAX_IO_BYTES caps the bytes copied; FFI_MAX_HOLE_FILL_BYTES
+    // caps the zero-fill of the hole [live size, offset) that a write past EOF
+    // allocates (the extent format has no unallocated-extent form), checked in
+    // the same metadata-lock hold as the write below. Growing a file further in
+    // one step is duetfs_truncate's job (volume-bounded: the allocator clamps
+    // to MAX_TOTAL_BLOCKS) or a sequence of appends.
+    // GAP: no sparse holes - a hole larger than FFI_MAX_HOLE_FILL_BYTES is
+    // refused (STATUS_HOLE_TOO_LARGE) rather than filled; revisit with an
+    // unallocated-extent marker (an on-disk format change).
     let Some(write_end) = (offset as usize).checked_add(src_max) else {
         return STATUS_INVALID;
     };
@@ -635,6 +642,13 @@ pub unsafe extern "C" fn duetfs_write_at(
     let Some(buf) = (unsafe { ffi_slice(src as *const u8, src_max, &src_scope) }) else {
         return STATUS_INVALID;
     };
+    // An unused or unreadable node falls through to write_at, which reports it.
+    if fs
+        .read_node(node_id)
+        .is_ok_and(|node| (offset as usize) > (node.size_bytes as usize).saturating_add(FFI_MAX_HOLE_FILL_BYTES))
+    {
+        return STATUS_HOLE_TOO_LARGE;
+    }
     match fs.write_at(node_id, offset, buf) {
         Ok(n) => {
             if !unsafe { ffi_write_optional(out_written, n as usize) } {

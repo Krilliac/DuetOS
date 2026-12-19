@@ -257,10 +257,9 @@ bool SubdirVisitor(u64, u32, const u8*, const DirEntry& e, void* cx)
 // directory below one? Breadth-first over directory chains only (files are
 // never read). Children are collected by one complete WalkDirOnDisk before the
 // next walk starts, so the shared volume scratch is never reused mid-walk.
-// Every walk here is WalkDirOnDisk, never WalkDirChain: WalkDirChain stops at
-// its 64th cluster and reports the walk complete, so a reserved directory
-// record past that point would be missed and its tree answered Free.
-// WalkDirOnDisk walks the whole chain (2 MiB FAT32 bound) and fails past it.
+// Every walk here is WalkDirOnDisk (the whole chain, bounded by the 2 MiB FAT32
+// directory limit; a longer or cyclic chain fails the walk, so the verdict is
+// never answered from a partial listing).
 Verdict ClusterInReservedTree(const Volume& v, u32 target)
 {
     u32 queue[kMaxReservedDirs];

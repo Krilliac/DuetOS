@@ -2089,7 +2089,9 @@ i64 DoOpenByHandleAt(u64 mount_fd, u64 user_handle, u64 flags)
     while (q_head < q_tail)
     {
         const HandleWalkDir cur = queue[q_head++];
-        const u32 n = fs::fat32::Fat32ListDirByCluster(v, cur.cluster, entries, 32);
+        u32 n = 0;
+        if (!fs::fat32::Fat32ListDirByClusterChecked(v, cur.cluster, entries, 32, &n))
+            return kEIO;
         for (u32 i = 0; i < n; ++i)
         {
             char full[64];

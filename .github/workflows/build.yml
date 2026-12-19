@@ -93,6 +93,10 @@ jobs:
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo clippy --workspace --release --locked -- -D warnings
+      - name: duetfs hosted unit tests
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          bash tools/dev/cargo-host-test.sh duetfs
 
   build-debug:
     name: build debug
@@ -301,6 +305,7 @@ jobs:
           python3 tools/test/test-usb-profiles-contract.py
           python3 tools/test/test-virtio-blk-flush-contract.py
           python3 tools/test/test-w2j-duetfs-offset-width-contract.py
+          python3 tools/test/test-fat32-dir-integrity-contract.py
           python3 tools/test/test-win32-file-access-contract.py
           python3 tools/test/test-win32-window-ownership-contract.py
           python3 tools/test/test-check-syscall-arg-contracts.py

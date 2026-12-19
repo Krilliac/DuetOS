@@ -800,8 +800,8 @@ bool PlantDirEntry(const Volume& v, u32 dir_cluster, const char* name, u32 first
 // "must be empty" precondition. False when the walk fails (a sector or
 // FAT link read error, an invalid link, an over-long chain): rmdir frees
 // the chain, so "empty" must never be concluded from a truncated walk.
-// WalkDirOnDisk (whole chain, 2 MiB bound) rather than WalkDirChain
-// (64-cluster cap) for the same reason.
+// WalkDirOnDisk (whole chain, 2 MiB bound; past it is an error)
+// for the same reason.
 bool DirHasOnlyDots(const Volume& v, u32 dir_cluster)
 {
     struct Ctx

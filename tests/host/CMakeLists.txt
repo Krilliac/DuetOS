@@ -7728,3 +7728,36 @@ add_host_test(duet_term_vt_lg)
 # LG-pty-terminal: duet-term's generated glyph table (font8x8_data.h) equals the kernel's Font8x8Lookup for all 256 codes.
 add_host_test(duet_term_font_lg)
 target_sources(test_duet_term_font_lg PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/font8x8.cpp")
+# L26 item 1/2: FAT32 directory walk bound (2 MiB, error not truncation) and the
+# checked listing / by-cluster name finder.
+add_host_test(fat32_dir_chain_bound)
+target_compile_definitions(test_fat32_dir_chain_bound PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_fat32_dir_chain_bound
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+)
+target_link_libraries(test_fat32_dir_chain_bound PRIVATE Threads::Threads)
+
+# L26 item 5 / FL-61: Fat32WriteAtSlot extends against the LIVE size under one
+# volume-lock hold (POSIX write past a truncated EOF), instead of -1/EIO.
+add_host_test(fat32_write_at_slot)
+target_compile_definitions(test_fat32_write_at_slot PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_fat32_write_at_slot
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+)
+target_link_libraries(test_fat32_write_at_slot PRIVATE Threads::Threads)

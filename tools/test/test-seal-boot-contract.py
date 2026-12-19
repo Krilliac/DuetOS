@@ -24,9 +24,11 @@ WHY
       - every seal file read keeps "absent" apart from a failed directory
         read (fs::SystemVolumeLookupRootFile), never Fat32LookupPath, whose
         false covers both;
-      - that lookup never walks the root through WalkDirChain / ReadFatEntry
-        (a failed FAT read there reads as end-of-chain) and a chain past its
-        cap is Error;
+      - that lookup never walks the root through WalkDirChain (one bool for a
+        miss and a failed walk) or ReadFatEntry (a failed FAT read reads as
+        end-of-chain), a chain past its cap is Error, and the header and
+        wiki/security/Sealing.md state the cap the code applies
+        (kRootChainMaxClusters), not WalkDirChain's 2 MiB bound;
       - the TPM anchor runs before any unseal, prompt or counter define, and
         a missing (or Downgraded) key file over a live counter locks the
         store instead of re-provisioning, unless the operator asks and
@@ -56,6 +58,8 @@ CONSOLE = (KERNEL / "security/seal_console.cpp").read_text(encoding="utf-8")
 SERIAL_CPP = (KERNEL / "arch/x86_64/serial.cpp").read_text(encoding="utf-8")
 SERIAL_H = (KERNEL / "arch/x86_64/serial.h").read_text(encoding="utf-8")
 SYSVOL = (KERNEL / "fs/system_volume.cpp").read_text(encoding="utf-8")
+SYSVOL_H = (KERNEL / "fs/system_volume.h").read_text(encoding="utf-8")
+SEALING_MD = (ROOT / "wiki/security/Sealing.md").read_text(encoding="utf-8")
 SEAL_KEY = (KERNEL / "security/seal_key.cpp").read_text(encoding="utf-8")
 SEAL_STORE = (KERNEL / "security/seal_store.cpp").read_text(encoding="utf-8")
 HOST_CMAKE = (ROOT / "tests/host/CMakeLists.txt").read_text(encoding="utf-8")
@@ -236,13 +240,36 @@ class SealBootContract(unittest.TestCase):
 
     def test_root_lookup_never_truncates_silently(self) -> None:
         lookup = body(SYSVOL, "SystemFileLookup SystemVolumeLookupRootFile(")
-        self.assertNotIn("WalkDirChain", lookup, "WalkDirChain ends the chain silently on a FAT read failure")
+        self.assertNotIn("WalkDirChain", lookup, "WalkDirChain's false covers both a miss and a failed walk")
         self.assertIn("return SystemFileLookup::Error; // longer than the cap", lookup)
         link = body(SYSVOL, "RootLink ReadRootLink(")
         for code in (lookup, link, body(SYSVOL, "RootScan ScanRootCluster(")):
             self.assertNotIn("ReadFatEntry", code, "ReadFatEntry folds a read failure into end-of-chain")
         self.assertIn("return RootLink::Error;", link)
         self.assertIn("link >= 0x0FFFFFF8u", link)
+
+    def test_root_lookup_cap_documented_as_coded(self) -> None:
+        # The lookup's Error threshold keeps "no key file" apart from "could not
+        # tell", so its documentation must name the cap the walk applies, not
+        # WalkDirChain's 2 MiB directory bound (which a 2026-12 rewrite of the
+        # header wrongly claimed).
+        m = re.search(r"constexpr u32 kRootChainMaxClusters = (\d+)u?;", SYSVOL)
+        self.assertIsNotNone(m, "kRootChainMaxClusters not found in system_volume.cpp")
+        cap = m.group(1)
+        lookup = body(SYSVOL, "SystemFileLookup SystemVolumeLookupRootFile(")
+        self.assertIn("step < kRootChainMaxClusters", lookup)
+        decl = SYSVOL_H.index("SystemFileLookup SystemVolumeLookupRootFile(")
+        doc_lines = []
+        for line in reversed(SYSVOL_H[:decl].rstrip("\n").split("\n")):
+            if not line.lstrip().startswith("///"):
+                break
+            doc_lines.insert(0, line.lstrip()[3:])
+        doc = " ".join(" ".join(doc_lines).split())
+        self.assertIn(f"a chain past kRootChainMaxClusters ({cap} clusters", doc)
+        self.assertNotIn("2 MiB", doc, "the seal lookup's cap is kRootChainMaxClusters, not the 2 MiB walk bound")
+        wiki = " ".join(SEALING_MD.split())
+        self.assertIn(f"root chain longer than {cap} clusters (`kRootChainMaxClusters`", wiki)
+        self.assertNotIn("stops silently at its 64-cluster", wiki, "WalkDirChain now fails past 2 MiB")
 
     def test_account_table_fits_sealed_payload(self) -> None:
         self.assertIn("static_assert(kAuthMaxPayloadBytes <= duetos::security::seal::kStoreMaxPayloadBytes", AUTH)

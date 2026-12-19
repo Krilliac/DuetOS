@@ -108,8 +108,31 @@ ramfs, RamVol, DuetFS, NTFS, ext4 (`Ext4ListDir`), exFAT
 re-reads with twice the capacity while the backend fills the buffer, so a
 listing is always one complete pass. A directory with more than
 `kDirSnapshotEntryMax` (4096) entries fails the open with a WARN instead
-of ending early at a normal end-of-directory (`// GAP:` — there is no
-backend cursor to refill from).
+of ending early at a normal end-of-directory (`// GAP:` — those backends have
+no cursor to refill from).
+
+A FAT32 directory opened through `DirSnapshotOpen` (the `/disk/N/` route and a
+resolved FAT32 node) is **windowed** instead: the slot holds one window of up to
+256 entries plus a cursor (the raw 32-byte record ordinal that follows it, FAT
+never compacts a directory). `DirSnapshotPeek` / `DirSnapshotNext` refill a
+drained window through `Fat32ListDirWindowAtSlot` with no `win32_file_lock`
+held and install it only if the slot is the same incarnation (`epoch`, never
+reset), still holds the drained window and still waits at the same cursor
+(`DirSnapshotSlotInstallWindow`); `Rewind` restarts at record 0. Every window
+(the first one at open too) re-proves the directory by its slot identity inside
+the same FAT32 volume-lock hold as the walk, so an rmdir'ed directory is never
+listed from reused clusters. Entries created or deleted between windows
+may or may not appear (POSIX readdir permits it). The root directory has no slot,
+so its cursor carries the volume's `block_handle`, checked in that same hold: a
+refill after the volume was forgotten and the index reused fails.
+
+Linux dirfds (`OpenDirSnapshotFd`) open through `DirSnapshotOpenFull` instead:
+`getdents` / `getdents64` read `win32_dirs[slot].entries` directly with a `d_off`
+of `next_index + 1` and never refill, so they need the whole directory in one
+array. GAP: that path keeps the 4096-entry cap (a larger FAT32 directory fails
+the open), as does every `DirSnapshotCollectNode` caller; they no longer
+truncate silently at 64 clusters (ledger FL-66, Roadmap "FAT32 - directory
+listing caps").
 
 ## File Handles
 

@@ -68,6 +68,9 @@ inline constexpr u32 kXattrNameMax = 255;
 inline constexpr u32 kXattrValueMax = 1024;
 inline constexpr u32 kPathMax = 4096;
 inline constexpr u32 kMaxIoBytes = 1024 * kBlockSize;
+/// Largest zero-filled hole duetfs_write_at creates past live EOF (mirrors
+/// FFI_MAX_HOLE_FILL_BYTES in src/ffi.rs); a larger one is kStatusHoleTooLarge.
+inline constexpr u32 kMaxHoleFillBytes = kMaxIoBytes;
 // Largest DuetFS file: the on-disk Node::size_bytes is u32. Bounds
 // duetfs_write_at's end offset and duetfs_truncate's size alike (mirrored by
 // FFI_MAX_FILE_BYTES in src/ffi.rs). kMaxIoBytes caps the bytes one call
@@ -128,6 +131,9 @@ inline constexpr u32 kStatusCorrupt = 13;
 inline constexpr u32 kStatusNotASymlink = 14;
 inline constexpr u32 kStatusXdevLink = 15;
 inline constexpr u32 kStatusSymlinkLoop = 16;
+/// duetfs_write_at: the write would zero-fill a hole larger than
+/// kMaxHoleFillBytes past the live EOF (Linux maps it to EFBIG). Nothing changed.
+inline constexpr u32 kStatusHoleTooLarge = 17;
 // duetfs_probe result: could not probe (metadata lock refused inside a
 // critical section). Not a verdict on the device. Mirrors PROBE_REFUSED.
 inline constexpr u32 kProbeRefused = 2;
@@ -256,7 +262,9 @@ extern "C"
     /// `offset`. Auto-grows the file (realloc + copy) if the write
     /// extends past the current extent. On success writes the byte
     /// count to `*out_written`. `src_max` above kMaxIoBytes or a
-    /// write ending past kMaxFileBytes is kStatusInvalid.
+    /// write ending past kMaxFileBytes is kStatusInvalid. A write whose offset
+    /// is more than kMaxHoleFillBytes past the live EOF is kStatusHoleTooLarge
+    /// (no sparse extents: the hole would be real zero blocks), file unchanged.
     ///
     /// Offsets and sizes here are u32 because the on-disk
     /// Node::size_bytes is u32. Callers hold u64 positions: range-check

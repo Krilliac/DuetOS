@@ -379,9 +379,10 @@ void TestMultiClusterFatReadFailure()
         EXPECT_TRUE(Lookup(v, n, &e) == SystemFileLookup::Found);
 }
 
-// 6. A root chain longer than the walk cap (64 clusters, as WalkDirChain)
-//    with the seal entries past it is Error, not Absent; the same entries in
-//    the 64th cluster are Found. A free (0) link mid-chain is Error too.
+// 6. A root chain longer than the seal walk cap (kRootChainMaxClusters, 64
+//    clusters, tighter than WalkDirChain's 2 MiB bound) with the seal
+//    entries past it is Error, not Absent; the same entries in the 64th
+//    cluster are Found. A free (0) link mid-chain is Error too.
 void TestRootChainCapAndBrokenLink()
 {
     const fat32::Volume* v = FreshVolume();

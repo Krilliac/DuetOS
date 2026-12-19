@@ -152,11 +152,12 @@ enum class SystemFileLookup : u8
 /// must not confuse them, or a transient read error reads as "no key file"
 /// and provisioning runs over the real one. `name` is a single component (a
 /// leading '/' is tolerated). Walks the directory itself, never the path
-/// cache, and never through WalkDirChain (which stops silently at its
-/// 64-cluster cap): Absent only after a real end-of-directory
+/// cache, and never through WalkDirChain (its single bool cannot keep a miss
+/// apart from a failed walk): Absent only after a real end-of-directory
 /// slot or a real end-of-chain marker; a failed FAT or cluster read, a free /
-/// bad / out-of-range link, or a chain past 64 clusters is Error. On Found
-/// fills `*out`. Task context; takes the volume guard.
+/// bad / out-of-range link, or a chain past kRootChainMaxClusters (64
+/// clusters, at most 256 KiB at the 4 KiB maximum cluster size) is Error. On
+/// Found fills `*out`. Task context; takes the volume guard.
 SystemFileLookup SystemVolumeLookupRootFile(const fat32::Volume* v, const char* name, fat32::DirEntry* out);
 
 /// Installer entry point: write the records of a fresh install. `esp` gets

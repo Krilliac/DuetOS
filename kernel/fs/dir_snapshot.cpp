@@ -45,25 +45,6 @@ void AbortDirSlot(core::Process* proc, u32 slot)
     sync::SpinLockRelease(proc->win32_file_lock, flags);
 }
 
-i64 SnapshotFat32(const fat32::Volume* v, const char* rel_path, u32 cap, fat32::DirEntry*& out_entries, u32& out_count)
-{
-    using fat32::DirEntry;
-    DirEntry probe;
-    if (!fat32::Fat32LookupPath(v, rel_path, &probe))
-        return -1;
-    // Refuse to interpret a regular file's data clusters as directory entries
-    // (0x10 = FAT32 ATTR_DIRECTORY).
-    if ((probe.attributes & 0x10u) == 0)
-        return -1;
-    auto* buf = static_cast<DirEntry*>(mm::KMalloc(sizeof(DirEntry) * cap));
-    if (buf == nullptr)
-        return -1;
-    const u32 n = fat32::Fat32ListDirByCluster(v, probe.first_cluster, buf, cap);
-    out_entries = buf;
-    out_count = n;
-    return 0;
-}
-
 i64 SnapshotRamfs(const RamfsNode* dir, u32 cap, fat32::DirEntry*& out_entries, u32& out_count)
 {
     using fat32::DirEntry;
@@ -241,7 +222,14 @@ i64 SnapshotFat32ByCluster(const fat32::Volume* v, u32 start_cluster, u32 cap, f
     auto* buf = static_cast<DirEntry*>(mm::KMalloc(sizeof(DirEntry) * cap));
     if (buf == nullptr)
         return -1;
-    out_count = fat32::Fat32ListDirByCluster(v, start_cluster, buf, cap);
+    u32 n = 0;
+    if (!fat32::Fat32ListDirByClusterChecked(v, start_cluster, buf, cap, &n))
+    {
+        mm::KFree(buf);
+        KLOG_WARN_V("fs/dir_snapshot", "FAT32 directory read failed; open refused; cluster", start_cluster);
+        return -1;
+    }
+    out_count = n;
     out_entries = buf;
     return 0;
 }
@@ -488,6 +476,93 @@ void FreeSnapshotEntries(fat32::DirEntry* entries)
         mm::KFree(entries);
 }
 
+// The generation stored in a window cursor. A directory below the root carries
+// its slot generation; the root has no slot (slot_pos == 0), so it carries the
+// volume's block handle instead: Fat32ForgetVolume clears the registry slot in
+// place and a later mount can reuse the index, and a refill must never list a
+// different volume's root from a stored cursor.
+u64 CursorGen(const fat32::Volume* v, const fat32::DirEntry& e)
+{
+    if (e.slot_pos != 0)
+        return e.slot_gen;
+    return v != nullptr ? static_cast<u64>(v->block_handle) : 0;
+}
+
+// One window of a FAT32 directory listing: up to kDirSnapshotInitialCap
+// entries from raw record ordinal `start`. The directory is re-proven on every
+// window by its slot identity (the root by its volume's block handle, see
+// CursorGen) inside the same volume-lock hold as the walk
+// (Fat32ListDirWindowAtSlot), so an rmdir'ed directory whose clusters were
+// reused is never listed. False = open / refill fails (I/O error, corrupt
+// chain, directory gone). The caller owns `out` on true.
+bool FillFat32Window(u32 volume_idx, u32 dir_cluster, u64 dir_slot_pos, u64 dir_gen, u64 start, fat32::DirEntry*& out,
+                     u32& count, u64& next, bool& more)
+{
+    using fat32::DirEntry;
+    const auto* v = fat32::Fat32Volume(volume_idx);
+    if (v == nullptr)
+        return false;
+    auto* buf = static_cast<DirEntry*>(mm::KMalloc(sizeof(DirEntry) * kDirSnapshotInitialCap));
+    if (buf == nullptr)
+        return false;
+    u64 resume = start;
+    bool end = false;
+    const i64 n = fat32::Fat32ListDirWindowAtSlot(v, dir_cluster, dir_slot_pos, dir_gen, start, buf,
+                                                  kDirSnapshotInitialCap, &resume, &end);
+    if (n < 0)
+    {
+        mm::KFree(buf);
+        KLOG_WARN_V("fs/dir_snapshot", "FAT32 directory gone or unreadable; window refused; cluster", dir_cluster);
+        return false;
+    }
+    out = buf;
+    count = static_cast<u32>(n);
+    next = resume;
+    more = !end;
+    return true;
+}
+
+// Refill a drained windowed slot: capture the cursor under the lock, read the
+// next window with no lock held (the volume lock may sleep), install it if the
+// slot is unchanged. True = the caller should peek again (installed, or the
+// state moved under us); false = the refill failed.
+bool RefillWindow(core::Process* proc, u32 slot)
+{
+    const u32 cap = static_cast<u32>(core::Process::kWin32DirCap);
+    sync::IrqFlags flags = sync::SpinLockAcquire(proc->win32_file_lock);
+    const core::Process::Win32DirHandle& dh = proc->win32_dirs[slot];
+    if (!dh.in_use || dh.entries == nullptr || !dh.cursor_more || dh.next_index < dh.entry_count)
+    {
+        sync::SpinLockRelease(proc->win32_file_lock, flags);
+        return true;
+    }
+    void* const token = dh.entries;
+    const u64 epoch = dh.epoch;
+    const u64 start = dh.cursor_next;
+    const u32 volume_idx = dh.cursor_volume;
+    const u32 dir_cluster = dh.cursor_dir;
+    const u64 dir_pos = dh.cursor_slot_pos;
+    const u64 dir_gen = dh.cursor_slot_gen;
+    sync::SpinLockRelease(proc->win32_file_lock, flags);
+
+    fat32::DirEntry* entries = nullptr;
+    u32 count = 0;
+    u64 next = 0;
+    bool more = false;
+    if (!FillFat32Window(volume_idx, dir_cluster, dir_pos, dir_gen, start, entries, count, next, more))
+        return false;
+
+    bool installed = false;
+    flags = sync::SpinLockAcquire(proc->win32_file_lock);
+    void* const old = DirSnapshotSlotInstallWindow(proc->win32_dirs, cap, slot, epoch, token, start, entries, count,
+                                                   next, more, &installed);
+    sync::SpinLockRelease(proc->win32_file_lock, flags);
+    DirSnapshotFreeEntries(old);
+    if (!installed)
+        DirSnapshotFreeEntries(entries); // lost the race (close / rewind / another refill)
+    return true;
+}
+
 void WarnIfOverflow(i64 rc, const char* path)
 {
     if (rc == kDirSnapshotOverflow)
@@ -505,7 +580,14 @@ i64 DirSnapshotCollectNode(const VfsNode& dir, fat32::DirEntry*& out_entries, u3
                               out_count);
 }
 
-i32 DirSnapshotOpen(core::Process* proc, const char* path)
+namespace
+{
+
+// Shared open. `allow_window` = FAT32 directories publish as one window with a
+// resume cookie (Win32 DIR_NEXT refills); false = the whole directory is
+// collected up to kDirSnapshotEntryMax (Linux dirfds: getdents reads the
+// published array directly and never refills).
+i32 OpenImpl(core::Process* proc, const char* path, bool allow_window)
 {
     if (proc == nullptr || path == nullptr)
         return -1;
@@ -516,6 +598,14 @@ i32 DirSnapshotOpen(core::Process* proc, const char* path)
 
     fat32::DirEntry* entries = nullptr;
     u32 count = 0;
+    // Windowed FAT32 listing (see FillFat32Window).
+    bool windowed = false;
+    u32 w_volume = 0;
+    u32 w_dir = 0;
+    u64 w_pos = 0;
+    u64 w_gen = 0;
+    u64 w_next = 0;
+    bool w_more = false;
 
     bool is_disk = false;
     u32 volume_idx = 0;
@@ -540,15 +630,50 @@ i32 DirSnapshotOpen(core::Process* proc, const char* path)
         if (rest == nullptr || *rest == '\0')
             rest = "/";
         const char* const disk_rel = rest;
-        if (v != nullptr)
-            rc = DirSnapshotCollect([v, disk_rel](u32 cap, fat32::DirEntry*& e, u32& n)
-                                    { return SnapshotFat32(v, disk_rel, cap, e, n); }, FreeSnapshotEntries, entries,
-                                    count);
+        fat32::DirEntry probe{};
+        // Refuse to interpret a regular file's data clusters as directory
+        // entries (0x10 = FAT32 ATTR_DIRECTORY).
+        if (v != nullptr && !allow_window)
+        {
+            if (fat32::Fat32LookupPath(v, disk_rel, &probe) && (probe.attributes & 0x10u) != 0)
+            {
+                const u32 cluster = probe.first_cluster;
+                rc = DirSnapshotCollect([v, cluster](u32 cap, fat32::DirEntry*& e, u32& n)
+                                        { return SnapshotFat32ByCluster(v, cluster, cap, e, n); }, FreeSnapshotEntries,
+                                        entries, count);
+            }
+        }
+        else if (v != nullptr && fat32::Fat32LookupPath(v, disk_rel, &probe) && (probe.attributes & 0x10u) != 0 &&
+                 FillFat32Window(volume_idx, probe.first_cluster, probe.slot_pos, CursorGen(v, probe), 0, entries,
+                                 count, w_next, w_more))
+        {
+            windowed = true;
+            w_volume = volume_idx;
+            w_dir = probe.first_cluster;
+            w_pos = probe.slot_pos;
+            w_gen = CursorGen(v, probe);
+            rc = kDirSnapshotOk;
+        }
     }
     else
     {
         const VfsNode resolved = VfsResolveForProcess(proc, path, 256);
-        rc = DirSnapshotCollectNode(resolved, entries, count);
+        if (allow_window && VfsNodeIsValid(resolved) && VfsNodeIsDir(resolved) &&
+            resolved.backend == VfsBackend::Fat32 &&
+            FillFat32Window(resolved.fat32_volume_idx, resolved.fat32_entry.first_cluster,
+                            resolved.fat32_entry.slot_pos,
+                            CursorGen(fat32::Fat32Volume(resolved.fat32_volume_idx), resolved.fat32_entry), 0, entries,
+                            count, w_next, w_more))
+        {
+            windowed = true;
+            w_volume = resolved.fat32_volume_idx;
+            w_dir = resolved.fat32_entry.first_cluster;
+            w_pos = resolved.fat32_entry.slot_pos;
+            w_gen = CursorGen(fat32::Fat32Volume(resolved.fat32_volume_idx), resolved.fat32_entry);
+            rc = kDirSnapshotOk;
+        }
+        else if (!allow_window || resolved.backend != VfsBackend::Fat32)
+            rc = DirSnapshotCollectNode(resolved, entries, count);
     }
     if (rc != kDirSnapshotOk)
     {
@@ -559,8 +684,11 @@ i32 DirSnapshotOpen(core::Process* proc, const char* path)
 
     const char* rel = is_disk ? (rest != nullptr ? rest : "/") : path;
     const sync::IrqFlags publish_flags = sync::SpinLockAcquire(proc->win32_file_lock);
-    const bool published = DirSnapshotSlotPublish(proc->win32_dirs, static_cast<u32>(core::Process::kWin32DirCap),
-                                                  static_cast<u32>(slot), entries, count, rel);
+    const u32 dir_cap = static_cast<u32>(core::Process::kWin32DirCap);
+    const bool published =
+        windowed ? DirSnapshotSlotPublishWindow(proc->win32_dirs, dir_cap, static_cast<u32>(slot), entries, count, rel,
+                                                w_volume, w_dir, w_pos, w_gen, w_next, w_more)
+                 : DirSnapshotSlotPublish(proc->win32_dirs, dir_cap, static_cast<u32>(slot), entries, count, rel);
     sync::SpinLockRelease(proc->win32_file_lock, publish_flags);
     if (!published)
     {
@@ -574,9 +702,21 @@ i32 DirSnapshotOpen(core::Process* proc, const char* path)
     arch::SerialWriteHex(static_cast<u64>(slot));
     arch::SerialWrite(" entries=");
     arch::SerialWriteHex(count);
-    arch::SerialWrite("\n");
+    arch::SerialWrite(windowed ? " paged=1\n" : "\n");
 
     return slot;
+}
+
+} // namespace
+
+i32 DirSnapshotOpen(core::Process* proc, const char* path)
+{
+    return OpenImpl(proc, path, true);
+}
+
+i32 DirSnapshotOpenFull(core::Process* proc, const char* path)
+{
+    return OpenImpl(proc, path, false);
 }
 
 i32 DirSnapshotPeek(core::Process* proc, u32 slot, DirSnapshotEntry* out_entry, u32* out_expected_index,
@@ -584,11 +724,20 @@ i32 DirSnapshotPeek(core::Process* proc, u32 slot, DirSnapshotEntry* out_entry, 
 {
     if (proc == nullptr || slot >= core::Process::kWin32DirCap || out_entry == nullptr)
         return -1;
-    const sync::IrqFlags flags = sync::SpinLockAcquire(proc->win32_file_lock);
-    const i32 rc = DirSnapshotSlotPeek(proc->win32_dirs, static_cast<u32>(core::Process::kWin32DirCap), slot, out_entry,
-                                       out_expected_index, out_entries_token);
-    sync::SpinLockRelease(proc->win32_file_lock, flags);
-    return rc;
+    // A windowed listing whose current window is drained refills (bounded retries:
+    // a concurrent close / rewind / refill on the same handle can move the slot).
+    for (u32 attempt = 0; attempt < 4; ++attempt)
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(proc->win32_file_lock);
+        const i32 rc = DirSnapshotSlotPeek(proc->win32_dirs, static_cast<u32>(core::Process::kWin32DirCap), slot,
+                                           out_entry, out_expected_index, out_entries_token);
+        sync::SpinLockRelease(proc->win32_file_lock, flags);
+        if (rc != kDirSnapshotPeekRefill)
+            return rc;
+        if (!RefillWindow(proc, slot))
+            return -1;
+    }
+    return -1;
 }
 
 bool DirSnapshotCommitAdvance(core::Process* proc, u32 slot, u32 expected_index, void* expected_entries_token)
@@ -606,11 +755,18 @@ i32 DirSnapshotNext(core::Process* proc, u32 slot, DirSnapshotEntry* out_entry)
 {
     if (proc == nullptr || slot >= core::Process::kWin32DirCap || out_entry == nullptr)
         return -1;
-    const sync::IrqFlags flags = sync::SpinLockAcquire(proc->win32_file_lock);
-    const i32 rc =
-        DirSnapshotSlotNext(proc->win32_dirs, static_cast<u32>(core::Process::kWin32DirCap), slot, out_entry);
-    sync::SpinLockRelease(proc->win32_file_lock, flags);
-    return rc;
+    for (u32 attempt = 0; attempt < 4; ++attempt)
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(proc->win32_file_lock);
+        const i32 rc =
+            DirSnapshotSlotNext(proc->win32_dirs, static_cast<u32>(core::Process::kWin32DirCap), slot, out_entry);
+        sync::SpinLockRelease(proc->win32_file_lock, flags);
+        if (rc != kDirSnapshotPeekRefill)
+            return rc;
+        if (!RefillWindow(proc, slot))
+            return -1;
+    }
+    return -1;
 }
 
 i32 DirSnapshotRewind(core::Process* proc, u32 slot)

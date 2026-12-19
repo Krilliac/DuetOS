@@ -72,6 +72,14 @@ cargo_test_standalone() {
     (
         set -euo pipefail
         cd "${dir}"
+        # The scratch dir is outside the repo, so rust-toolchain.toml is not
+        # found from here; export the pinned channel unless the caller set one.
+        if [[ -z "${RUSTUP_TOOLCHAIN:-}" && -f "${REPO_ROOT}/rust-toolchain.toml" ]]; then
+            pinned="$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${REPO_ROOT}/rust-toolchain.toml" | head -n1)"
+            if [[ -n "${pinned}" ]]; then
+                export RUSTUP_TOOLCHAIN="${pinned}"
+            fi
+        fi
         export CARGO_TARGET_DIR="${SCRATCH}/${name}-target"
         # Fall back to a networked resolve ONLY when the offline fetch
         # fails, so a genuine test failure is never re-run or masked.

@@ -1418,6 +1418,19 @@ struct Process
         // InotifyPublish receives. 64 byte cap matches the
         // kernel's other path-handling limits.
         char path[64];
+        // Windowed (cursor-backed) FAT32 listing, mirroring fs::DirSnapshotSlot
+        // (fs/dir_snapshot_core.h): `entries` holds one window of the directory.
+        bool cursor_more;
+        u8 _cpad[3];
+        u32 cursor_volume;
+        u32 cursor_dir;
+        u32 _cpad2;
+        u64 cursor_next;
+        u64 window_start;
+        u64 cursor_slot_pos;
+        u64 cursor_slot_gen;
+        // Incremented by every open (never reset), see DirSnapshotSlot::epoch.
+        u64 epoch;
     };
     Win32DirHandle win32_dirs[kWin32DirCap];
 

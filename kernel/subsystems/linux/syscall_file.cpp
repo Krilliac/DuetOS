@@ -561,7 +561,7 @@ u64 RenderVirtualProcBytes(const core::Process* p, u8 subkind, char* buf, u64 ca
 
 i64 OpenDirSnapshotFd(core::Process* p, const char* dir_snapshot_path, const char* canonical_dir_path, u64 flags)
 {
-    const i32 dslot_res = ::duetos::fs::DirSnapshotOpen(p, dir_snapshot_path);
+    const i32 dslot_res = ::duetos::fs::DirSnapshotOpenFull(p, dir_snapshot_path);
     if (dslot_res < 0)
         return kENOMEM;
     const u32 dslot = static_cast<u32>(dslot_res);
