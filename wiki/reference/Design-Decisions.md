@@ -16991,3 +16991,11 @@ Rejected:
 Rejected:
 - Always keeping the provider across origins: other providers (wget, pool internals) would then send and store cookies with no SameSite chain tracking.
 - Keeping `on_set_cookie` without a provider: it would file the new origin's Set-Cookie under the old origin.
+
+## L12: UDP fragment TX classifies fragments through an admission table, not by guessing ports (2026-12-19)
+
+UDP datagrams larger than one frame are fragmented on TX (`net/ip_fragment.h`). The egress firewall reads the real UDP ports from fragment 0 only. For IPv4, `FwEvaluateEgressIpv4Fragment` remembers each allowed first fragment's (src, dst, protocol, IP ID) for 10 s in a 16-entry table, and a non-first fragment passes only when that record exists. IPv6 frames are not gated by `DuetosNetIfaceTx`, so `IpSendUdpFragments` runs one `FwEvaluateV6` for the whole datagram before sending any fragment.
+
+Rejected:
+- Reading ports at the IHL offset of every fragment (the old behaviour): a later fragment's "ports" are payload bytes the sender picks, so a datagram could dodge a UDP port deny rule.
+- Stateless conservative matching (deny any fragment if some port rule could match the address tuple): it blocks legitimate fragmented sends under default-deny egress with a port allow rule.

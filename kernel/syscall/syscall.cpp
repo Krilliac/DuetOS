@@ -78,6 +78,7 @@
 #include "loader/sxs_dll.h"
 #include "util/random.h"
 #include "mm/kheap.h"
+#include "net/dgram_stage.h"
 #include "fs/vfs.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
@@ -2922,11 +2923,26 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
         case kSockOpSendto:
         {
-            constexpr u64 kStageCap = 1500;
+            // An IP datagram socket may send more than one frame's payload (the stack fragments it);
+            // stream sockets keep the 1500-byte staging clamp.
+            const u32 pre_idx = static_cast<u32>(frame->rsi);
+            const bool ip_dgram = ::duetos::net::SocketTypeOf(pre_idx) == ::duetos::net::kSocketTypeDgram;
             u64 len = frame->r10;
-            if (len > kStageCap)
-                len = kStageCap;
-            u8 stage[kStageCap];
+            if (ip_dgram && len > ::duetos::net::kIpv6UdpMaxPayload)
+            {
+                rv = -90; // -EMSGSIZE
+                break;
+            }
+            const u64 stage_cap = ip_dgram ? ::duetos::net::kIpv6UdpMaxPayload : ::duetos::net::kDgramStageInline;
+            if (len > stage_cap)
+                len = stage_cap;
+            ::duetos::net::DgramStage staging;
+            u8* stage = staging.Acquire(len);
+            if (stage == nullptr)
+            {
+                rv = -12; // -ENOMEM
+                break;
+            }
             if (len > 0 && !mm::CopyFromUser(stage, reinterpret_cast<const void*>(frame->rdx), len))
             {
                 rv = -14; // -EFAULT

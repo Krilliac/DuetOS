@@ -22,6 +22,7 @@
 #include "arch/x86_64/serial.h"
 #include "ipc/kfile.h"
 #include "mm/paging.h"
+#include "net/dgram_stage.h"
 #include "net/socket.h"
 #include "net/stack.h"
 #include "proc/process.h"
@@ -639,10 +640,19 @@ static i64 SendBufferToSocket(u32 idx, const u8* stage, u32 len, u64 flags, u64 
 
 static i64 SendToSocket(u32 idx, u64 user_buf, u64 len, u64 flags, u64 user_dest_addr, u64 addrlen, bool fd_nonblocking)
 {
-    constexpr u64 kStageCap = 1500;
-    if (len > kStageCap)
-        len = kStageCap;
-    u8 stage[kStageCap];
+    // An IP datagram socket may send more than one frame's payload (the stack fragments it); everything
+    // else (streams, AF_UNIX) keeps the 1500-byte staging clamp.
+    const bool ip_dgram = ::duetos::net::SocketTypeOf(idx) == ::duetos::net::kSocketTypeDgram &&
+                          ::duetos::net::SocketFamilyOf(idx) != kAfUnix;
+    if (ip_dgram && len > ::duetos::net::kIpv6UdpMaxPayload)
+        return -90; // -EMSGSIZE
+    ::duetos::net::DgramStage staging;
+    const u64 stage_cap = ip_dgram ? ::duetos::net::kIpv6UdpMaxPayload : ::duetos::net::kDgramStageInline;
+    if (len > stage_cap)
+        len = stage_cap;
+    u8* stage = staging.Acquire(len);
+    if (stage == nullptr)
+        return kENOMEM;
     if (len > 0 && !mm::CopyFromUser(stage, reinterpret_cast<const void*>(user_buf), len))
         return kEFAULT;
     return SendBufferToSocket(idx, stage, static_cast<u32>(len), flags, user_dest_addr, addrlen, fd_nonblocking);
@@ -746,13 +756,36 @@ static i64 SendMsgSocket(core::Process* p, u32 idx, u64 user_msg, u64 flags, boo
     if (mh.msg_iovlen > 16)
         return kEINVAL;
 
-    // Gather up to kStageCap bytes across msg_iov[0..msg_iovlen).
-    constexpr u64 kStageCap = 1500;
-    u8 stage[kStageCap];
+    // Gather up to stage_cap bytes across msg_iov[0..msg_iovlen). An IP datagram socket may carry more than one
+    // frame's payload (the stack fragments it), so its cap is the whole iov total (<= the IPv6 datagram maximum);
+    // streams and AF_UNIX keep the 1500-byte clamp.
+    const bool ip_dgram = ::duetos::net::SocketTypeOf(idx) == ::duetos::net::kSocketTypeDgram &&
+                          ::duetos::net::SocketFamilyOf(idx) != kAfUnix;
+    u64 stage_cap = ::duetos::net::kDgramStageInline;
+    if (ip_dgram && mh.msg_iovlen > 0 && mh.msg_iov != 0)
+    {
+        u64 iov_total = 0;
+        for (u64 i = 0; i < mh.msg_iovlen; ++i)
+        {
+            LinuxIovec iov{};
+            if (!mm::CopyFromUser(&iov, reinterpret_cast<const void*>(mh.msg_iov + i * sizeof(LinuxIovec)),
+                                  sizeof(iov)))
+                return kEFAULT;
+            if (iov.len > ::duetos::net::kIpv6UdpMaxPayload - iov_total)
+                return -90; // -EMSGSIZE
+            iov_total += iov.len;
+        }
+        if (iov_total > stage_cap)
+            stage_cap = iov_total;
+    }
+    ::duetos::net::DgramStage staging;
+    u8* stage = staging.Acquire(stage_cap);
+    if (stage == nullptr)
+        return kENOMEM;
     u32 total = 0;
     if (mh.msg_iovlen > 0 && mh.msg_iov != 0)
     {
-        for (u64 i = 0; i < mh.msg_iovlen && total < kStageCap; ++i)
+        for (u64 i = 0; i < mh.msg_iovlen && total < stage_cap; ++i)
         {
             LinuxIovec iov{};
             if (!mm::CopyFromUser(&iov, reinterpret_cast<const void*>(mh.msg_iov + i * sizeof(LinuxIovec)),
@@ -761,8 +794,8 @@ static i64 SendMsgSocket(core::Process* p, u32 idx, u64 user_msg, u64 flags, boo
             if (iov.len == 0)
                 continue;
             u64 take = iov.len;
-            if (take > kStageCap - total)
-                take = kStageCap - total;
+            if (take > stage_cap - total)
+                take = stage_cap - total;
             if (!mm::CopyFromUser(stage + total, reinterpret_cast<const void*>(iov.base), take))
                 return kEFAULT;
             total += static_cast<u32>(take);

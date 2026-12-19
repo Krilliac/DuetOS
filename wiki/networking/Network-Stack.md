@@ -432,8 +432,12 @@ throughput display.
   datagrams from its peer, on every path (wire IPv4/IPv6, loopback,
   IPv4-mapped). Local datagram sends (AF_UNIX, 127/8, ::1) larger than
   `kSocketDgramPayloadCap` (1500) fail with -EMSGSIZE and queue nothing. Wire
-  sends larger than one frame (1472 bytes IPv4, 1452 IPv6) also get
-  -EMSGSIZE, since there is no fragmentation (GAP). IPv6 wire UDP uses an
+  sends larger than one frame (1472 bytes IPv4, 1452 IPv6) are fragmented on TX (`net/ip_fragment.h`: RFC 791 / RFC 8200
+  Fragment header, 1500-byte link MTU, random fragment ID); only a datagram past the IP length field (65507 IPv4, 65527
+  IPv6) gets -EMSGSIZE. The egress firewall classifies the real ports once on fragment 0 (IPv4: a bounded admission
+  table admits the later fragments of that one datagram; a forged non-first fragment is denied; IPv6: one
+  `FwEvaluateV6` for the whole datagram). GAP: no RX reassembly (inbound fragments are dropped) and no path-MTU
+  discovery. IPv6 wire UDP uses an
   RFC 6724 source address and the NDP neighbour's MAC, or the RA default
   router's MAC for off-link destinations; with neither it returns
   -EHOSTUNREACH once a bounded solicit-and-wait (`Ipv6ResolveNeighbor`, `net/ndp_resolve.h`:

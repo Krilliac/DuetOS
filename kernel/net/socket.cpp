@@ -11,6 +11,7 @@
  */
 
 #include "net/socket.h"
+#include "net/ip_fragment.h"
 #include "net/ipv6.h"
 #include "net/ndp_resolve.h"
 #include "net/tcp.h"
@@ -1883,11 +1884,11 @@ i64 SocketSendDgram(u32 idx, Ipv4Address dst_ip, u16 dst_port, const u8* data, u
             NotifySocketPollWake();
         return static_cast<i64>(len);
     }
-    // GAP: no IPv4 fragmentation (a datagram must fit one Ethernet frame,
-    // 1472 payload bytes; larger ones get -EMSGSIZE instead of the old
-    // -ENETUNREACH from NetUdpSend) — revisit with IPv4 fragment TX.
-    if (len > kEthFrameMaxBytes - 14u - 20u - 8u)
+    // Datagrams past one Ethernet frame (1472 payload bytes) go out as IPv4 fragments (ip_fragment.h); only the
+    // IPv4 16-bit length field caps them.
+    if (len > kIpv4UdpMaxPayload)
         return -90; // -EMSGSIZE
+    const bool fits_one_frame = len <= kEthFrameMaxBytes - 14u - 20u - 8u;
     if (state.iface_index == kInvalidNetInterfaceIndex)
     {
         Ipv4InterfaceConfig config{};
@@ -1928,8 +1929,27 @@ i64 SocketSendDgram(u32 idx, Ipv4Address dst_ip, u16 dst_port, const u8* data, u
             for (u8& b : dst_mac.octets)
                 b = 0xFF;
     }
-    if (!NetUdpSend(interface.binding.iface_index, dst_mac, dst, port, src, state.local_port, data, len))
-        return -101;
+    if (fits_one_frame)
+    {
+        if (!NetUdpSend(interface.binding.iface_index, dst_mac, dst, port, src, state.local_port, data, len))
+            return -101;
+    }
+    else
+    {
+        UdpFragmentTx tx{};
+        tx.src_mac = interface.mac;
+        tx.dst_mac = dst_mac;
+        tx.is_ipv6 = false;
+        tx.src4 = src;
+        tx.dst4 = dst;
+        tx.src_port = state.local_port;
+        tx.dst_port = port;
+        tx.ttl = 64;
+        tx.payload = data;
+        tx.payload_len = len;
+        if (!IpSendUdpFragments(interface.binding.iface_index, tx))
+            return -101;
+    }
     {
         sync::SpinLockGuard guard(g_sock_lock);
         ++g_stats.dgram_tx;
@@ -3414,10 +3434,11 @@ i64 SocketSendtoV6(u32 idx, const Ipv6Address& dst_ip6, u16 dst_port, const u8* 
             NotifySocketPollWake();
         return static_cast<i64>(len);
     }
-    // GAP: no IPv6 fragment header on TX (a datagram must fit one Ethernet
-    // frame, 1452 payload bytes) — revisit with IPv6 fragmentation.
-    if (len > kEthFrameMaxBytes - 14u - kIpv6HeaderBytes - 8u)
+    // Datagrams past one Ethernet frame (1452 payload bytes) go out with an RFC 8200 Fragment header
+    // (ip_fragment.h); only the IPv6 16-bit payload length caps them.
+    if (len > kIpv6UdpMaxPayload)
         return -90; // -EMSGSIZE
+    const bool fits_one_frame = len <= kEthFrameMaxBytes - 14u - kIpv6HeaderBytes - 8u;
 
     // Real IPv6 wire UDP TX through a bound interface.
     const u32 iface_index = SelectIpv6Interface(state.iface_index);
@@ -3451,8 +3472,31 @@ i64 SocketSendtoV6(u32 idx, const Ipv6Address& dst_ip6, u16 dst_port, const u8* 
         return -113; // -EHOSTUNREACH
     }
 
-    if (!Ipv6SendUdp(iface_index, dst_mac, dst, port, src6, state.local_port, data, len))
-        return -101;
+    if (fits_one_frame)
+    {
+        if (!Ipv6SendUdp(iface_index, dst_mac, dst, port, src6, state.local_port, data, len))
+            return -101;
+    }
+    else
+    {
+        NetInterfaceSnapshot interface{};
+        if (!NetStackAcquireInterface(iface_index, &interface))
+            return -100; // -ENETDOWN
+        DUETOS_DEFER(NetStackReleaseInterface(interface.binding));
+        UdpFragmentTx tx{};
+        tx.src_mac = interface.mac;
+        tx.dst_mac = dst_mac;
+        tx.is_ipv6 = true;
+        tx.src6 = src6;
+        tx.dst6 = dst;
+        tx.src_port = state.local_port;
+        tx.dst_port = port;
+        tx.ttl = 64;
+        tx.payload = data;
+        tx.payload_len = len;
+        if (!IpSendUdpFragments(iface_index, tx))
+            return -101;
+    }
     {
         sync::SpinLockGuard guard(g_sock_lock);
         ++g_stats.dgram_tx;

@@ -20,6 +20,7 @@
  */
 
 #include "net/firewall.h"
+#include "net/ip_fragment.h"
 #include "net/ipv6.h"
 #include "net/ipv6_wire.h"
 #include "net/ndp_resolve.h"
@@ -37,6 +38,7 @@
 #if (!defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)) || defined(DUETOS_ENABLE_IPV6_WIRE_HOOK)
 #include "time/tick.h"
 #endif
+#include "util/random.h"
 #include "util/string.h"
 
 // Firewall-gated TX trampoline exported by stack.cpp. Going through
@@ -486,6 +488,54 @@ bool Ipv6SendUdp(u32 iface_index, const MacAddress& dst_mac, const Ipv6Address& 
     return false;
 }
 
+bool IpSendUdpFragments(u32 iface_index, UdpFragmentTx& tx)
+{
+    if (!InterfaceIsBound(iface_index))
+    {
+        if (tx.is_ipv6)
+            Ipv6StatIncrement(&Ipv6Stats::tx_failures);
+        return false;
+    }
+    tx.ident = static_cast<u32>(::duetos::core::RandomU64()); // RFC 7739: unpredictable fragment ID
+    const u32 count = UdpFragmentPrepare(tx);
+    if (count < 2u)
+        return false;
+    if (tx.is_ipv6)
+    {
+        // DuetosNetIfaceTx only gates IPv4 frames, so the IPv6 datagram is classified here exactly once, on its
+        // real ports (fragments 1..n carry none), the same way Ipv6SendUdp does for a single-frame datagram.
+        const bool both_v4_mapped = Ipv6AddressIsV4Mapped(tx.src6) && Ipv6AddressIsV4Mapped(tx.dst6);
+        const firewall::Action verdict =
+            both_v4_mapped ? firewall::FwEvaluate(firewall::Direction::Egress, firewall::Proto::Udp,
+                                                  Ipv6AddressExtractV4Mapped(tx.src6),
+                                                  Ipv6AddressExtractV4Mapped(tx.dst6), tx.src_port, tx.dst_port, 0,
+                                                  nullptr)
+                           : firewall::FwEvaluateV6(firewall::Direction::Egress, firewall::Proto::Udp, tx.src6,
+                                                    tx.dst6, tx.src_port, tx.dst_port, 0, nullptr);
+        if (verdict == firewall::Action::Deny)
+        {
+            Ipv6StatIncrement(&Ipv6Stats::tx_failures);
+            return false;
+        }
+    }
+    u8 frame[kIpFragFrameMaxBytes];
+    for (u32 i = 0; i < count; ++i)
+    {
+        u32 frame_len = 0;
+        if (!UdpFragmentBuild(tx, i, frame, sizeof(frame), &frame_len))
+            return false;
+        if (!DuetosNetIfaceTx(iface_index, frame, frame_len))
+        {
+            if (tx.is_ipv6)
+                Ipv6StatIncrement(&Ipv6Stats::tx_failures);
+            return false; // datagram lost, same as any dropped UDP frame
+        }
+    }
+    if (tx.is_ipv6)
+        Ipv6StatIncrement(&Ipv6Stats::tx_udp);
+    return true;
+}
+
 Ipv6Stats Ipv6StatsRead()
 {
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_ipv6_stats_lock);
@@ -750,6 +800,8 @@ bool Ipv6HandleIncoming(u32 iface_index, const void* frame, u64 len)
     }
 
     const Ipv6ParsedChain chain = Ipv6ParseExtensionHeaders(hdr.next_header, ip + payload_off, hdr.payload_len);
+    // GAP: no IPv6 reassembly - an inbound Fragment header drops the packet (fragment TX exists, ip_fragment.h);
+    // a peer reply larger than one frame is lost - revisit with a bounded RFC 8200 sec. 4.5 / RFC 5722 queue.
     if (chain.status == Ipv6ExtStatus::Fragmented)
     {
         Ipv6StatIncrement(&Ipv6Stats::rx_frag_dropped);
