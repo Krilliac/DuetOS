@@ -3,14 +3,12 @@
  * companion commands.
  *
  * Carries everything the original shell.cpp kept clustered
- * around the central `Dispatch` if/else chain: the canonical
- * command-list table (kCommandSet[] — also referenced by the
- * tab-completer), the `!`-history + pipe + alias + $VAR
- * preprocessing, the per-command if/else dispatch, and the
+ * around the central `Dispatch` if/else chain: the `!`-history +
+ * pipe + alias + $VAR preprocessing (quote rules: shell_tokenize.h), the per-command if/else dispatch, and the
  * companion handlers that were never able to leave shell.cpp
  * for a sibling TU because they (a) recurse through Dispatch
- * (CmdTime / CmdSource / CmdRepeat), (b) reference kCommandSet
- * (CmdWhich), (c) own a TU-private repaint helper (CmdTheme +
+ * (CmdTime / CmdSource / CmdRepeat), (b) read the command table
+ * (CmdHelp / CmdWhich, shell_command_table.h), (c) own a TU-private repaint helper (CmdTheme +
  * ApplyThemeAndRepaint), or (d) are long static text dumps
  * tightly coupled to the dispatch order (CmdHelp / CmdSysinfo /
  * CmdWindows). CmdRebootNow and CmdHaltNow ride along — they're
@@ -23,8 +21,6 @@
  *   - Prompt()                — invoked by ShellInit / ShellSubmit
  *                              and by the tab-completer's pretty-
  *                              print branch.
- *   - kCommandSet[]           — read by CmdWhich + by
- *                              CompleteCommandName.
  */
 
 #include "shell/shell.h"
@@ -56,6 +52,7 @@
 #include "shell/shell_internal.h"
 #include "shell/shell_pipe.h"
 #include "shell/shell_pkg_rdp.h"
+#include "shell/shell_tokenize.h"
 
 // ShellSessionOwnerWord masks the channel with &3: a 4th AuthChannel would
 // alias to Local and inherit Local session slots.
@@ -77,227 +74,236 @@ using duetos::drivers::video::ConsoleWriteln;
 // Companion commands clustered with the dispatcher.
 // ============================================================
 
-void CmdHelp()
+// `help` is driven by the command table (shell_command_table.h): the table
+// is the only place a command's usage text lives, so a command cannot be
+// dispatched without one.
+
+u32 HelpStrLen(const char* s)
 {
-    ConsoleWriteln("AVAILABLE COMMANDS:");
-    ConsoleWriteln("  HELP         LIST THIS HELP");
-    ConsoleWriteln("  ABOUT        ABOUT DUETOS");
-    ConsoleWriteln("  VERSION      DUETOS VERSION");
-    ConsoleWriteln("  CLEAR        CLEAR THE CONSOLE");
-    ConsoleWriteln("  UPTIME       WALL TIME, UPTIME, USERS, LOAD AVERAGES");
-    ConsoleWriteln("  DATE         WALL TIME + DATE");
-    ConsoleWriteln("  WINDOWS      LIST REGISTERED WINDOWS");
-    ConsoleWriteln("  THEME [N|LIST|NEXT]  SHOW / SWITCH / CYCLE DESKTOP THEME");
-    ConsoleWriteln("  MODE         SHOW CURRENT DISPLAY MODE");
-    ConsoleWriteln("  LS [PATH]    LIST DIRECTORY CONTENTS");
-    ConsoleWriteln("  CAT PATH     PRINT FILE CONTENTS");
-    ConsoleWriteln("  TOUCH PATH   CREATE EMPTY /tmp FILE");
-    ConsoleWriteln("  RM PATH      REMOVE /tmp FILE");
-    ConsoleWriteln("  CP SRC DST   COPY FILE INTO /tmp");
-    ConsoleWriteln("  MV SRC DST   MOVE /tmp FILE");
-    ConsoleWriteln("  HEAD [-N] P  FIRST N LINES (DEFAULT 5)");
-    ConsoleWriteln("  TAIL [-N] P  LAST N LINES (DEFAULT 5)");
-    ConsoleWriteln("  WC PATH      LINES / WORDS / BYTES");
-    ConsoleWriteln("  GREP PAT P   PRINT LINES OF P CONTAINING PAT");
-    ConsoleWriteln("  FIND NAME    LIST PATHS WHOSE LEAF CONTAINS NAME");
-    ConsoleWriteln("  SORT PATH    SORT LINES ALPHABETICALLY");
-    ConsoleWriteln("  UNIQ PATH    SUPPRESS CONSECUTIVE DUPLICATE LINES");
-    ConsoleWriteln("  WHICH CMD    SHOW WHETHER CMD IS A BUILTIN OR ALIAS");
-    ConsoleWriteln("  TIME CMD..   MEASURE WALL TIME (10 MS RESOLUTION)");
-    ConsoleWriteln("  SEQ N        PRINT 1..N (CAPPED AT 200)");
-    ConsoleWriteln("  ECHO ..  > PATH   PRINT OR REDIRECT TO /tmp (>> TO APPEND)");
-    ConsoleWriteln("  DMESG [TDIWE|C] DUMP KERNEL LOG RING (OR C=CLEAR)");
-    ConsoleWriteln("  STATS        SCHEDULER STATISTICS");
-    ConsoleWriteln("  MEM          PHYSICAL MEMORY USAGE");
-    ConsoleWriteln("  HISTORY      LIST RECENT COMMANDS (!N RECALL, !! REPEAT)");
-    ConsoleWriteln("  SET NAME VAL SET ENV VARIABLE  (SET PS1 '%' CUSTOMISES PROMPT)");
-    ConsoleWriteln("  UNSET NAME   REMOVE ENV VARIABLE");
-    ConsoleWriteln("  ENV          LIST ENV VARIABLES  (USE $NAME IN ARGS)");
-    ConsoleWriteln("  ALIAS N CMD  CREATE ALIAS (BARE ALIAS LISTS ALL)");
-    ConsoleWriteln("  UNALIAS N    REMOVE ALIAS");
-    ConsoleWriteln("  SYSINFO      ONE-SHOT SYSTEM STATUS SUMMARY");
-    ConsoleWriteln("  SOURCE PATH  RUN EACH LINE OF PATH AS A COMMAND");
-    ConsoleWriteln("  MAN NAME     DETAILED HELP FOR ONE COMMAND");
-    ConsoleWriteln("");
-    ConsoleWriteln("SYSTEM INTROSPECTION:");
-    ConsoleWriteln("  CPUID [LEAF] CPU VENDOR / FAMILY / FEATURES / BRAND");
-    ConsoleWriteln("  CR           CONTROL REGISTERS CR0/CR2/CR3/CR4");
-    ConsoleWriteln("  RFLAGS       CURRENT RFLAGS + DECODED BITS");
-    ConsoleWriteln("  TSC          TIME-STAMP COUNTER (RDTSC)");
-    ConsoleWriteln("  HPET         HPET COUNTER + PERIOD");
-    ConsoleWriteln("  TICKS        TIMER + SCHEDULER TICK COUNTERS");
-    ConsoleWriteln("  MSR HEX      READ ONE MODEL-SPECIFIC REGISTER");
-    ConsoleWriteln("  LAPIC        LOCAL APIC ID / VERSION / TIMER");
-    ConsoleWriteln("  SMP          CPUS ONLINE");
-    ConsoleWriteln("  LSPCI        LIST PCI DEVICES");
-    ConsoleWriteln("  HEAP         KERNEL HEAP USAGE");
-    ConsoleWriteln("  LEAKCHECK [CLASS NAME | PID N | HEAP] UNIFIED RESOURCE LEAK SCAN");
-    ConsoleWriteln("  PAGING       PAGE TABLE + MAPPING STATS");
-    ConsoleWriteln("  FB           FRAMEBUFFER GEOMETRY");
-    ConsoleWriteln("  KBDSTATS     PS/2 KEYBOARD IRQ COUNTERS");
-    ConsoleWriteln("  MOUSESTATS   PS/2 MOUSE IRQ COUNTERS");
-    ConsoleWriteln("  SMBIOS       BIOS / SYSTEM / CHASSIS INFO");
-    ConsoleWriteln("  POWER        AC / BATTERY / THERMAL SNAPSHOT");
-    ConsoleWriteln("  BRIGHTNESS [GET|SET N|UP|DOWN|LEVELS|STATUS]  DISPLAY BACKLIGHT");
-    ConsoleWriteln("  BRIGHTNESS DEVICES|POLICY [AUTO|NONE|VIDEO|NATIVE|APPLE_GMUX]  BACKLIGHT PROVIDERS");
-    ConsoleWriteln("  BRIGHTNESS ACPI [SET RAW]  RAW ACPI _BCL/_BQC VIEW, DIRECT _BCM WRITE");
-    ConsoleWriteln("  THERMAL      RE-READ MSR THERMAL SENSORS");
-    ConsoleWriteln("  HWMON        UNIFIED SENSORS VIEW (SMBIOS + THERMAL + POWER + FANS)");
-    ConsoleWriteln("  CPUFREQ      P-STATE WINDOW; `CPUFREQ SET <N>` NEEDS CAP PowerTune + cpufreq=tune");
-    ConsoleWriteln("               `CPUFREQ EPB <0..15|NAME>` SETS IA32_ENERGY_PERF_BIAS (SAME GATES)");
-    ConsoleWriteln("  CPUFEATURES  ENABLED CPU FEATURE BITS (SMEP/SMAP/UMIP/NX/FSGSBASE/PKU/...)");
-    ConsoleWriteln("  HDAJACKS     INTEL HDA CODEC PIN WIDGETS + JACK PRESENCE");
-    ConsoleWriteln("  MEI / MEPSP  INTEL MEI/HECI + AMD PSP / INTEL CSME STATUS");
-    ConsoleWriteln("  NPU / ML     NPU / GNA ACCELERATOR STATUS");
-    ConsoleWriteln("  AUTONOMIC    AUTONOMIC SELF-TUNING CONTROLLER STATUS / MODE");
-    ConsoleWriteln("  GPU          LIST DISCOVERED GPUS");
-    ConsoleWriteln("  VBE [W H [B]]  QUERY / SET BOCHS-VBE DISPLAY MODE");
-    ConsoleWriteln("  FBDUMP [SCALED]  FRAMEBUFFER -> BASE64 PPM ON SERIAL (^C ABORT)");
-    ConsoleWriteln("  NIC          LIST NICS + MAC + LINK");
-    ConsoleWriteln("  IFCONFIG     PER-IFACE: LINK / MAC / IP / GATEWAY / DNS / LEASE");
-    ConsoleWriteln("  NETSCAN      LIST WIRELESS + WIRED NETWORKS WE COULD CONNECT TO");
-    ConsoleWriteln("  DHCP [RENEW] SHOW LEASE; `DHCP RENEW` SENDS A FRESH DISCOVER");
-    ConsoleWriteln("  ROUTE [-V]   DEFAULT GATEWAY + DNS  (-V = ALSO DUMP GATEWAY ARP)");
-    ConsoleWriteln("  NET UP|STATUS|TEST  BRING UP / STATUS / END-TO-END SMOKE");
-    ConsoleWriteln("  ARP          ARP CACHE + STATS");
-    ConsoleWriteln("  PING IP      ICMP ECHO REQUEST + WAIT 1S FOR REPLY");
-    ConsoleWriteln("  NSLOOKUP NAME DNS A-RECORD LOOKUP (RESOLVER 10.0.2.3)");
-    ConsoleWriteln("  NTP [IP]     NTP QUERY (DEFAULT 216.239.35.0 — GOOGLE TIME1)");
-    ConsoleWriteln("  HTTP IP [P [PATH]] TCP CONNECT + GET / AND PRINT 16 LINES");
-    ConsoleWriteln("  IPV4         IPV4 RX COUNTERS");
-    ConsoleWriteln("  IPV6 / NDP   IPV6 LINK-LOCAL / NDP CACHE & WIRE DEMUX STATS");
-    ConsoleWriteln("  NFS          NFSv3 / MOUNT v3 MOUNT & RPC CLIENT");
-    ConsoleWriteln("  PRINT        IPP / USB PRINT SPOOLER QUEUE");
-    ConsoleWriteln("  PKG / RDP    PACKAGE STORE (`PKG`) & RDP SESSION (`RDP`) CONTROL");
-    ConsoleWriteln("  CHECKPOINT / LIVEPATCH  PROCESS CHECKPOINTS & SIGNED LIVEPATCHES");
-    ConsoleWriteln("  BT           BLUETOOTH / VHCI CONTROLLER STATUS & SCAN");
-    ConsoleWriteln("  SVC / DRSHD  SYSTEM SERVICE TABLE / REMOTE SHELL DAEMON CONTROL");
-    ConsoleWriteln("  HEALTH       RUN RUNTIME INVARIANT SCAN (HEAP/FRAMES/SCHED/CRX)");
-    ConsoleWriteln("  UUID [N]     GENERATE N V4 UUIDS FROM THE ENTROPY POOL");
-    ConsoleWriteln("  ATTACKSIM    RUN RED-TEAM ATTACK SUITE (IDT/GDT/LSTAR/CANARY/LBA0)");
-    ConsoleWriteln("  EXPLOIT-SELFTEST  RUN EXPLOIT-REGRESSION + BOUNDARY SUITE (ADMIN)");
-    ConsoleWriteln("  LOADTEST ... STRESS CPU/HEAP TO TEST STABILITY UNDER LOAD");
-    ConsoleWriteln("  MEMDUMP A [N]  HEX+ASCII DUMP OF KERNEL MEMORY -> SERIAL");
-    ConsoleWriteln("  INSTR A [N]  INSTRUCTION-BYTE DUMP AT ADDRESS -> SERIAL");
-    ConsoleWriteln("  INSPECT ...  RE / TRIAGE UMBRELLA (SYSCALLS|OPCODES|ARM) -> SERIAL");
-    ConsoleWriteln("  BP ...       KERNEL BREAKPOINTS (SOFTWARE + HARDWARE)");
-    ConsoleWriteln("  PROBE ...    LIST / ARM / DISARM DYNAMIC KERNEL PROBES");
-    ConsoleWriteln("  TRACER ...   RING-BUFFER TRACER CONTROL & DUMP");
-    ConsoleWriteln("  PERF ...     HARDWARE PMU COUNTER SAMPLING");
-    ConsoleWriteln("  DOMAIN ...   DRIVER FAULT-DOMAIN STATUS / ISOLATE / RESET");
-    ConsoleWriteln("  MODULE ...   LOADABLE KERNEL MODULE TABLE");
-    ConsoleWriteln("  LOCKDEP ...  LOCK-ORDER VALIDATOR STATUS / PANIC MODE");
-    ConsoleWriteln("  DUMPSTATE    SNAPSHOT EVERY KERNEL SUBSYSTEM -> SERIAL");
-    ConsoleWriteln("");
-    ConsoleWriteln("RUNTIME CONTROL:");
-    ConsoleWriteln("  LOGLEVEL [L] GET / SET KLOG THRESHOLD (D/I/W/E)");
-    ConsoleWriteln("  GETENV NAME  READ ONE ENV VARIABLE");
-    ConsoleWriteln("  YIELD        FORCE A SCHEDULER YIELD");
-    ConsoleWriteln("  REBOOT       RESET THE MACHINE (NO CONFIRM)");
-    ConsoleWriteln("  HALT         STOP THE CPU (NO CONFIRM)");
-    ConsoleWriteln("  SHUTDOWN     ACPI SOFT-OFF VIA _S5 (QEMU EXITS; HALT ON FALLBACK)");
-    ConsoleWriteln("  BEEP [HZ [MS]]  PC SPEAKER TONE (DEFAULT 1000 HZ, 200 MS)");
-    ConsoleWriteln("");
-    ConsoleWriteln("ACCOUNTS / LOGIN:");
-    ConsoleWriteln("  USERS / WHO  LIST ACCOUNTS (* = CURRENT SESSION)");
-    ConsoleWriteln("  USERADD N P [ROLE]  CREATE ACCOUNT (ADMIN ONLY)");
-    ConsoleWriteln("  USERDEL N    DELETE ACCOUNT (ADMIN ONLY)");
-    ConsoleWriteln("  PASSWD OLD NEW           CHANGE OWN PASSWORD");
-    ConsoleWriteln("  PASSWD USER NEW --force  ADMIN FORCE-RESET");
-    ConsoleWriteln("  SU USER PW   SWITCH SESSION TO ANOTHER USER");
-    ConsoleWriteln("  LOGIN U P    LOG IN NON-INTERACTIVELY");
-    ConsoleWriteln("  LOGOUT       END SESSION + REOPEN LOGIN GATE");
-    ConsoleWriteln("  UNLOCK USER  CLEAR FAILED-LOGIN LOCKOUT (ADMIN ONLY)");
-    ConsoleWriteln("  ROLES / ROLEADD / ROLEDEL  RBAC ROLE TABLE MANAGEMENT");
-    ConsoleWriteln("  ELEVATE CAP  REQUEST TEMPORARY CAPABILITY ELEVATION");
-    ConsoleWriteln("  ELEVATIONS   LIST ACTIVE ELEVATION GRANTS");
-    ConsoleWriteln("");
-    ConsoleWriteln("COMPAT / IDENTITY:");
-    ConsoleWriteln("  UNAME [-A]   KERNEL IDENTITY (-A VERBOSE)");
-    ConsoleWriteln("  WHOAMI       EFFECTIVE USER");
-    ConsoleWriteln("  HOSTNAME     HOST NAME (OR $HOSTNAME)");
-    ConsoleWriteln("  PWD          CURRENT DIRECTORY (ALWAYS /)");
-    ConsoleWriteln("  TRUE / FALSE NO-OP SUCCESS / FAILURE");
-    ConsoleWriteln("  MOUNT        LIST FS MOUNTS");
-    ConsoleWriteln("  LSMOD        LIST ACTIVE KERNEL SUBSYSTEMS");
-    ConsoleWriteln("  INSTALL H INSTALL [--duetfs]  PARTITION + STAGE ESP & SYSTEM DISK (ADMIN)");
-    ConsoleWriteln("  UPDATE {STATUS|COMMIT|ROLLBACK|SELFTEST}  SIGNED A/B SYSTEM UPDATER");
-    ConsoleWriteln("  LSBLK        LIST REGISTERED BLOCK DEVICES");
-    ConsoleWriteln("  LSGPT        LIST PARTITIONS FROM GPT-PROBED DISKS");
-    ConsoleWriteln("  METRICS      LOG RESOURCE SNAPSHOT (HEAP / FRAMES / TASKS)");
-    ConsoleWriteln("  TRACE [ON|OFF] TOGGLE TRACE THRESHOLD + SHOW IN-FLIGHT SCOPES");
-    ConsoleWriteln("  READ H LBA [C] HEXDUMP C SECTORS FROM BLOCK HANDLE H AT LBA");
-    ConsoleWriteln("  GUARD [SUB]  SECURITY GUARD: STATUS OR ON/ENFORCE/OFF/TEST");
-    ConsoleWriteln("  TOP          PER-TASK CPU% + SYSTEM IDLE FRACTION");
-    ConsoleWriteln("  RESMON       CPU + MEM + BOX UTILISATION (ONE SNAPSHOT)");
-    ConsoleWriteln("  FATLS [VOL]  LIST ROOT DIR OF FAT32 VOLUME (default vol 0)");
-    ConsoleWriteln("  FATCAT [VOL] NAME  READ FILE FROM FAT32 VOLUME TO CONSOLE");
-    ConsoleWriteln("  FATWRITE PATH OFF BYTES  OVERWRITE EXISTING FILE BYTES IN-PLACE");
-    ConsoleWriteln("  FATAPPEND NAME BYTES     APPEND BYTES TO EXISTING ROOT-DIR FILE (GROWS)");
-    ConsoleWriteln("  FATNEW NAME [BYTES...]   CREATE NEW FAT32 FILE IN ROOT (8.3 NAME)");
-    ConsoleWriteln("  FATRM NAME               DELETE A FAT32 FILE FROM ROOT");
-    ConsoleWriteln("  FATTRUNC NAME NEW_SIZE   SHRINK OR ZERO-GROW AN EXISTING FILE");
-    ConsoleWriteln("  FATMKDIR PATH            CREATE A NEW DIRECTORY");
-    ConsoleWriteln("  FATRMDIR PATH            REMOVE AN EMPTY DIRECTORY");
-    ConsoleWriteln("  LINUXEXEC PATH           LOAD ELF FROM FAT32 AS A LINUX-ABI PROCESS");
-    ConsoleWriteln("  PEEXEC PATH              LOAD WINDOWS PE/.EXE FROM FAT32 AS A WIN32 PROCESS");
-    ConsoleWriteln("  TRANSLATE                ABI TRANSLATION-UNIT HIT TABLE");
-    ConsoleWriteln("  FREE         MEMORY USAGE (PHYS + HEAP)");
-    ConsoleWriteln("  PS           LIST EVERY SCHEDULER TASK");
-    ConsoleWriteln("  SPAWN KIND   LAUNCH A RING-3 TASK (hello/sandbox/jail/...)");
-    ConsoleWriteln("  KILL TID     TERMINATE A TASK BY ID (USE `ps` TO FIND TIDS)");
-    ConsoleWriteln("  EXEC PATH    DRY-RUN ELF64 LOAD PLAN (PRE-SYS_SPAWN)");
-    ConsoleWriteln("  READELF PATH PARSE AN ELF64 HEADER + PROGRAM HEADERS");
-    ConsoleWriteln("  HEXDUMP PATH 16-BYTE ROWS OF HEX + ASCII");
-    ConsoleWriteln("  STAT PATH    FILE / DIR METADATA");
-    ConsoleWriteln("  BASENAME P   STRIP LEADING DIRS");
-    ConsoleWriteln("  DIRNAME P    STRIP TRAILING COMPONENT");
-    ConsoleWriteln("  CAL          CURRENT MONTH CALENDAR");
-    ConsoleWriteln("  SLEEP N      PAUSE FOR N SECONDS (^C ABORTS)");
-    ConsoleWriteln("  RESET        CLEAR + REPRINT MOTD");
-    ConsoleWriteln("  TAC PATH     PRINT LINES IN REVERSE ORDER");
-    ConsoleWriteln("  NL PATH      NUMBER LINES");
-    ConsoleWriteln("  REV PATH     REVERSE EACH LINE'S CHARACTERS");
-    ConsoleWriteln("  EXPR A OP B  INTEGER ARITHMETIC (+ - * / %)");
-    ConsoleWriteln("  COLOR FG[BG] SET SHELL CONSOLE PALETTE (HEX)");
-    ConsoleWriteln("  RAND [N]     N PSEUDO-RANDOM 64-BIT HEX VALUES");
-    ConsoleWriteln("  FLUSHTLB     RELOAD CR3 (FLUSH NON-GLOBAL TLB)");
-    ConsoleWriteln("  CHECKSUM P   FNV1A-32 HASH OF FILE CONTENT");
-    ConsoleWriteln("  REPEAT N CMD RUN CMD N TIMES (^C ABORTS)");
-    ConsoleWriteln("");
-    ConsoleWriteln("EXTENDED GET/SET/MANIPULATE:");
-    ConsoleWriteln("  MKDIR P / RMDIR P  CREATE / REMOVE DIRECTORY (/fat ONLY)");
-    ConsoleWriteln("  TRUNCATE P SIZE    RESIZE A /tmp FILE (ZERO-FILLS ON GROW)");
-    ConsoleWriteln("  REALPATH P         CANONICALISE PATH (RESOLVE . AND ..)");
-    ConsoleWriteln("  ID                 CURRENT USER + ROLE");
-    ConsoleWriteln("  GROUPS             ACTIVE ROLE");
-    ConsoleWriteln("  NPROC              ONLINE CPU COUNT");
-    ConsoleWriteln("  ARCH               ARCHITECTURE TAG (x86_64)");
-    ConsoleWriteln("  TTY                CONSOLE DEVICE NAME");
-    ConsoleWriteln("  TYPE NAME          IS NAME A BUILTIN OR ALIAS?");
-    ConsoleWriteln("  PRINTENV [NAME]    DUMP ENV (OR ONE VAR'S VALUE)");
-    ConsoleWriteln("  DF                 FILESYSTEM USAGE (TMPFS / RAMFS / BLOCKDEVS)");
-    ConsoleWriteln("  DU PATH            FILE SIZE IN BYTES");
-    ConsoleWriteln("  LOADAVG            TASK COUNTS (TOTAL / READY / CPUS)");
-    ConsoleWriteln("  CLEARHIST          WIPE COMMAND HISTORY RING");
-    ConsoleWriteln("  PAUSE              BLOCK UNTIL CTRL+C");
-    ConsoleWriteln("  YES [STR]          PRINT STR REPEATEDLY (CAP 100, ^C ABORTS)");
-    ConsoleWriteln("  SYNC               FLUSH FS BUFFERS (NO-OP IN V0)");
-    ConsoleWriteln("  PORT R PORT        READ ONE BYTE FROM I/O PORT (ADMIN)");
-    ConsoleWriteln("  PORT W PORT VAL    WRITE ONE BYTE TO I/O PORT (ADMIN)");
-    ConsoleWriteln("");
-    ConsoleWriteln("SCRIPTING:");
-    ConsoleWriteln("  ASSERT CMD ARGS    RUN CMD; PASS IF $? = 0, ELSE PRINT FAIL");
-    ConsoleWriteln("  WATCH SECS CMD     RE-RUN CMD EVERY SECS SECONDS (^C ABORTS)");
-    ConsoleWriteln("  SCRIPT /tmp/X CMD  RUN CMD WITH OUTPUT CAPTURED TO /tmp/X");
-    ConsoleWriteln("  EXIT [N]           SHORT-CIRCUIT THE ENCLOSING SCRIPT (CODE N, DEFAULT 0)");
-    ConsoleWriteln("  $?                 EXIT CODE OF THE LAST DISPATCHED COMMAND");
-    ConsoleWriteln("");
+    u32 n = 0;
+    while (s[n] != '\0')
+    {
+        ++n;
+    }
+    return n;
+}
+
+// Case-insensitive substring test (ASCII letters only).
+bool HelpContains(const char* hay, const char* needle)
+{
+    const auto lower = [](char c) -> char { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; };
+    for (u32 i = 0; hay[i] != '\0'; ++i)
+    {
+        u32 k = 0;
+        while (needle[k] != '\0' && hay[i + k] != '\0' && lower(hay[i + k]) == lower(needle[k]))
+        {
+            ++k;
+        }
+        if (needle[k] == '\0')
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// One table row: "  <synopsis>   <SUMMARY>" with the summary at a fixed
+// column, or on its own indented line when the pair would pass column 78
+// (the console is 80 wide).
+void WriteCommandRow(const ShellCommandInfo& c)
+{
+    constexpr u32 kSummaryCol = 24;
+    constexpr u32 kLineMax = 78;
+    const u32 syn_len = HelpStrLen(c.synopsis);
+    ConsoleWrite("  ");
+    ConsoleWrite(c.synopsis);
+    const u32 pad_to = (syn_len + 2u > kSummaryCol) ? syn_len + 2u : kSummaryCol;
+    if (2u + pad_to + HelpStrLen(c.summary) > kLineMax)
+    {
+        ConsoleWriteChar('\n');
+        ConsoleWrite("        ");
+    }
+    else
+    {
+        for (u32 i = syn_len; i < pad_to; ++i)
+        {
+            ConsoleWriteChar(' ');
+        }
+    }
+    ConsoleWriteln(c.summary);
+}
+
+// The extra usage lines of one command (`help <cmd>` and the `man`
+// fallback), each indented under its row.
+void WriteCommandDetail(const ShellCommandInfo& c)
+{
+    if (c.detail == nullptr)
+    {
+        return;
+    }
+    ConsoleWrite("      ");
+    for (u32 i = 0; c.detail[i] != '\0'; ++i)
+    {
+        ConsoleWriteChar(c.detail[i]);
+        if (c.detail[i] == '\n')
+        {
+            ConsoleWrite("      ");
+        }
+    }
+    ConsoleWriteChar('\n');
+}
+
+// One group's commands. False when ^C stopped the listing.
+bool WriteHelpGroup(const ShellHelpGroupInfo& g)
+{
+    ConsoleWrite(g.title);
+    ConsoleWriteln(":");
+    for (u32 i = 0; i < kCommandCount; ++i)
+    {
+        if (kCommandSet[i].group != g.id)
+        {
+            continue;
+        }
+        if (ShellInterruptRequested())
+        {
+            ConsoleWriteln("^C");
+            return false;
+        }
+        WriteCommandRow(kCommandSet[i]);
+    }
+    return true;
+}
+
+void WriteHelpKeys()
+{
     ConsoleWriteln("KEYS:  UP/DOWN = HISTORY   TAB = COMPLETE");
     ConsoleWriteln("       CTRL+ALT+T = TOGGLE MODE");
     ConsoleWriteln("       CTRL+ALT+F1 = SHELL   CTRL+ALT+F2 = KLOG");
     ConsoleWriteln("       CTRL+ALT+F5/F6 = BRIGHTNESS DOWN/UP");
     ConsoleWriteln("       ALT+TAB = CYCLE WINDOW  ALT+F4 = CLOSE WINDOW");
+}
+
+// The no-argument index: the groups with their command counts. It fits one
+// 80x24 screen, so nothing scrolls away; there is no pager because Dispatch
+// also serves serial / drsh / scripts and cannot block for a keypress.
+void WriteHelpIndex()
+{
+    ConsoleWriteln("HELP <GROUP>   LIST A GROUP          HELP <CMD>   USAGE OF ONE COMMAND");
+    ConsoleWriteln("HELP -K WORD   SEARCH ALL COMMANDS   HELP ALL     EVERYTHING (^C STOPS)");
+    ConsoleWriteln("HELP KEYS      KEYBOARD SHORTCUTS    MAN <CMD>    DETAILED PAGE OR USAGE");
+    ConsoleWriteln("GROUPS:");
+    for (u32 g = 0; g < kShellHelpGroupCount; ++g)
+    {
+        u32 count = 0;
+        for (u32 i = 0; i < kCommandCount; ++i)
+        {
+            if (kCommandSet[i].group == kShellHelpGroups[g].id)
+            {
+                ++count;
+            }
+        }
+        ConsoleWrite("  ");
+        ConsoleWrite(kShellHelpGroups[g].name);
+        for (u32 len = HelpStrLen(kShellHelpGroups[g].name); len < 12u; ++len)
+        {
+            ConsoleWriteChar(' ');
+        }
+        ConsoleWrite(kShellHelpGroups[g].title);
+        ConsoleWrite(" (");
+        WriteU64Dec(count);
+        ConsoleWriteln(")");
+    }
+    ConsoleWriteln("QUOTES: \"A B\" / 'A B' KEEP BLANKS AND | IN ONE ARGUMENT; '$X' STAYS LITERAL");
+}
+
+// help              group index (one screen)
+// help <group>      that group's commands
+// help <cmd>        one command's usage row + its extra usage lines
+// help -k WORD      every command whose name / usage / summary holds WORD
+// help all          every group (^C stops)
+// help keys         keyboard shortcuts
+// $? = 1 for an unknown topic or a search with no match, 2 for misuse.
+void CmdHelp(u32 argc, char** argv)
+{
+    const bool keyword = argc == 3 && StrEq(argv[1], "-k");
+    if (argc > 2 && !keyword)
+    {
+        ShellSetExit(2);
+        ConsoleWriteln("HELP: USAGE: HELP [GROUP|CMD|ALL|KEYS] | HELP -K WORD");
+        return;
+    }
+    if (argc < 2)
+    {
+        WriteHelpIndex();
+        return;
+    }
+    if (keyword)
+    {
+        u32 hits = 0;
+        for (u32 i = 0; i < kCommandCount; ++i)
+        {
+            const ShellCommandInfo& c = kCommandSet[i];
+            if (!HelpContains(c.name, argv[2]) && !HelpContains(c.synopsis, argv[2]) &&
+                !HelpContains(c.summary, argv[2]) && (c.detail == nullptr || !HelpContains(c.detail, argv[2])))
+            {
+                continue;
+            }
+            if (ShellInterruptRequested())
+            {
+                ConsoleWriteln("^C");
+                return;
+            }
+            WriteCommandRow(c);
+            ++hits;
+        }
+        if (hits == 0)
+        {
+            ShellSetExit(1);
+            ConsoleWriteln("HELP: NO MATCHES");
+        }
+        return;
+    }
+    const char* topic = argv[1];
+    if (StrEq(topic, "all"))
+    {
+        for (u32 g = 0; g < kShellHelpGroupCount; ++g)
+        {
+            if (!WriteHelpGroup(kShellHelpGroups[g]))
+            {
+                return;
+            }
+            ConsoleWriteln("");
+        }
+        WriteHelpKeys();
+        return;
+    }
+    if (StrEq(topic, "keys"))
+    {
+        WriteHelpKeys();
+        return;
+    }
+    if (const ShellHelpGroupInfo* g = ShellHelpGroupFind(topic); g != nullptr)
+    {
+        (void)WriteHelpGroup(*g);
+        return;
+    }
+    if (const ShellCommandInfo* c = ShellCommandFind(topic); c != nullptr)
+    {
+        WriteCommandRow(*c);
+        WriteCommandDetail(*c);
+        return;
+    }
+    ShellSetExit(1);
+    if (AliasFind(topic) != nullptr)
+    {
+        ConsoleWrite("HELP: ");
+        ConsoleWrite(topic);
+        ConsoleWriteln(" IS AN ALIAS; `ALIAS` SHOWS ITS EXPANSION");
+        return;
+    }
+    ConsoleWrite("HELP: NO SUCH COMMAND OR GROUP: ");
+    ConsoleWriteln(topic);
+    ConsoleWriteln("HELP: TRY `help` FOR THE GROUPS OR `help -k WORD` TO SEARCH");
 }
 
 // CmdAbout / CmdVersion / CmdClear / CmdUptime / CmdDate moved
@@ -456,14 +462,11 @@ void CmdWhich(u32 argc, char** argv)
         ConsoleWriteln("WHICH: MISSING NAME");
         return;
     }
-    for (u32 i = 0; i < kCommandCount; ++i)
+    if (ShellCommandFind(argv[1]) != nullptr)
     {
-        if (StrEq(kCommandSet[i], argv[1]))
-        {
-            ConsoleWrite(argv[1]);
-            ConsoleWriteln(": SHELL BUILTIN");
-            return;
-        }
+        ConsoleWrite(argv[1]);
+        ConsoleWriteln(": SHELL BUILTIN");
+        return;
     }
     if (AliasFind(argv[1]) != nullptr)
     {
@@ -487,21 +490,17 @@ void CmdTime(u32 argc, char** argv)
     // env / redirect), so `time alias` and `time ls /etc`
     // both work.
     // May hold a secret verb's line (`time login a pw`): wiped on exit.
+    // Each token is re-quoted (ShellJoinQuoted) so a quoted '|' / blank /
+    // literal '$X' stays one literal token on re-dispatch; a line that
+    // will not fit is refused, never run cut off.
     char buf[kInputMax];
     duetos::crypto::ScopeWipe wipe_buf{buf, sizeof(buf)};
-    u32 o = 0;
-    for (u32 i = 1; i < argc; ++i)
+    if (!ShellJoinQuoted(argv, 1, argc, buf, sizeof(buf)))
     {
-        if (i > 1 && o + 1 < sizeof(buf))
-        {
-            buf[o++] = ' ';
-        }
-        for (u32 j = 0; argv[i][j] != '\0' && o + 1 < sizeof(buf); ++j)
-        {
-            buf[o++] = argv[i][j];
-        }
+        ShellSetExit(2);
+        ConsoleWriteln("TIME: COMMAND TOO LONG OR NOT QUOTABLE, NOT RUN");
+        return;
     }
-    buf[o] = '\0';
     const u64 t0 = duetos::sched::SchedNowTicks();
     Dispatch(buf);
     const u64 t1 = duetos::sched::SchedNowTicks();
@@ -670,23 +669,22 @@ void CmdRepeat(u32 argc, char** argv)
     {
         n = 100;
     }
-    // Join argv[2..] into one line for Dispatch. Tokenisation
-    // of args is preserved verbatim on the join.
+    // Join argv[2..] into one line for Dispatch, re-quoting every token
+    // (ShellJoinQuoted) so a quoted '|' / blank / literal '$X' stays one
+    // literal token on re-dispatch. A line that will not fit is refused,
+    // never run cut off.
     // The joined line may be a secret verb's (`repeat 1 login a pw`):
     // wiped with its per-iteration copy on every exit.
     char line[kInputMax];
     char copy[kInputMax];
     duetos::crypto::ScopeWipe wipe_line{line, sizeof(line)};
     duetos::crypto::ScopeWipe wipe_copy{copy, sizeof(copy)};
-    u32 o = 0;
-    for (u32 i = 2; i < argc; ++i)
+    if (!ShellJoinQuoted(argv, 2, argc, line, sizeof(line)))
     {
-        if (i > 2 && o + 1 < sizeof(line))
-            line[o++] = ' ';
-        for (u32 j = 0; argv[i][j] != '\0' && o + 1 < sizeof(line); ++j)
-            line[o++] = argv[i][j];
+        ShellSetExit(2);
+        ConsoleWriteln("REPEAT: COMMAND TOO LONG OR NOT QUOTABLE, NOT RUN");
+        return;
     }
-    line[o] = '\0';
     for (u32 i = 0; i < n; ++i)
     {
         if (ShellInterruptRequested())
@@ -729,45 +727,20 @@ void CmdRepeat(u32 argc, char** argv)
     duetos::arch::Halt();
 }
 
-// Tokenize `buf` in place. Spaces and tabs are separators; runs
-// of whitespace collapse to a single break. Mutates `buf` —
-// separator bytes get NUL'd so each argv entry is a proper
-// NUL-terminated string sitting inside the original buffer.
-// Stops at kMaxArgs; *truncated reports whether a token was left over
-// (callers refuse such a line: running it would drop arguments).
+// Pipeline-stage tokenizer (ExecuteMultiAbiPipeline): the ShellTokenize
+// quote rules (shell_tokenize.h) capped at kMaxArgs. Mutates `buf` in place.
+// *truncated reports a token left over OR an unterminated quote (callers
+// refuse such a stage: running it would drop or alter arguments).
+// *literal_mask: bit i set = token i held a '...' span; the stage $NAME loop
+// skips those tokens exactly as Dispatch does.
 static_assert(kMaxArgs == 8, "the TOO MANY ARGUMENTS (MAX 8) messages name kMaxArgs");
 
-u32 Tokenize(char* buf, char** argv, bool* truncated)
+u32 Tokenize(char* buf, char** argv, bool* truncated, u32* literal_mask)
 {
-    u32 count = 0;
-    char* p = buf;
-    while (*p != '\0' && count < kMaxArgs)
-    {
-        while (*p == ' ' || *p == '\t')
-        {
-            ++p;
-        }
-        if (*p == '\0')
-        {
-            break;
-        }
-        argv[count++] = p;
-        while (*p != '\0' && *p != ' ' && *p != '\t')
-        {
-            ++p;
-        }
-        if (*p != '\0')
-        {
-            *p = '\0';
-            ++p;
-        }
-    }
-    while (*p == ' ' || *p == '\t')
-    {
-        ++p;
-    }
-    *truncated = *p != '\0';
-    return count;
+    const ShellTokens t = ShellTokenize(buf, argv, kMaxArgs);
+    *truncated = t.overflow || t.unterminated;
+    *literal_mask = t.literal_mask;
+    return t.argc;
 }
 
 void CmdExploitSelftest()
@@ -931,58 +904,42 @@ u32 SplitPipelineStages(const char* line, char (*out_stages)[kInputMax], bool* o
     return count;
 }
 
+// True when a stage of the pipeline `line` runs `linuxexec` / `peexec`
+// (directly or through an alias). Stages split at '|' outside quotes and the
+// command word is read with its quotes dropped (shell_tokenize.h), the same
+// way ExecuteMultiAbiPipeline splits and tokenizes them.
 bool PipelineHasExternalStage(const char* line)
 {
-    bool has_pipe = false;
-    for (u32 i = 0; line[i] != '\0'; ++i)
-    {
-        if (line[i] == '|')
-        {
-            has_pipe = true;
-            break;
-        }
-    }
-    if (!has_pipe)
+    if (ShellFindUnquoted(line, '|') < 0)
         return false;
 
-    u32 i = 0;
-    while (line[i] != '\0')
+    const char* stage = line;
+    for (;;)
     {
-        while (line[i] == ' ' || line[i] == '\t')
-            ++i;
-        char verb[32] = {};
+        while (*stage == ' ' || *stage == '\t')
+            ++stage;
+        // Alias lookup takes the raw first word, as ExpandStageAlias does.
+        char verb[kEnvNameMax] = {};
         u32 vw = 0;
-        while (line[i] != '\0' && line[i] != ' ' && line[i] != '\t' && line[i] != '|')
+        while (stage[vw] != '\0' && stage[vw] != ' ' && stage[vw] != '\t' && stage[vw] != '|' && vw + 1 < sizeof(verb))
         {
-            if (vw + 1 < sizeof(verb))
-                verb[vw++] = line[i];
-            ++i;
+            verb[vw] = stage[vw];
+            ++vw;
         }
         verb[vw] = '\0';
-
-        const char* eff_verb = verb;
-        char alias_verb[32] = {};
-        if (AliasSlot* a = AliasFind(verb); a != nullptr)
-        {
-            u32 aw = 0;
-            while (a->expansion[aw] != '\0' && a->expansion[aw] != ' ' && a->expansion[aw] != '\t' &&
-                   aw + 1 < sizeof(alias_verb))
-            {
-                alias_verb[aw] = a->expansion[aw];
-                ++aw;
-            }
-            alias_verb[aw] = '\0';
-            eff_verb = alias_verb;
-        }
-        if (StrEq(eff_verb, "linuxexec") || StrEq(eff_verb, "peexec"))
+        // A first word too long for an alias name names no alias.
+        const char after = stage[vw];
+        const bool whole = after == '\0' || after == ' ' || after == '\t' || after == '|';
+        const AliasSlot* a = whole ? AliasFind(verb) : nullptr;
+        const char* eff = (a != nullptr) ? a->expansion : stage;
+        if (ShellFirstWordIs(eff, "linuxexec") || ShellFirstWordIs(eff, "peexec"))
             return true;
 
-        while (line[i] != '\0' && line[i] != '|')
-            ++i;
-        if (line[i] == '|')
-            ++i;
+        const i32 bar = ShellFindUnquoted(stage, '|');
+        if (bar < 0)
+            return false;
+        stage += static_cast<u32>(bar) + 1u;
     }
-    return false;
 }
 
 bool DrainPipeToBufferOrConsole(u32 pipe_idx, char* dst_buf, u32 dst_cap, u32* out_len, bool echo_console,
@@ -1127,6 +1084,14 @@ void ExecuteMultiAbiPipeline(const char* line, u32 chain_index)
     for (u32 s = 0; s < stage_count; ++s)
     {
         ExpandStageAlias(ws->raw_stages[s]);
+        // The line's quotes were balanced before the split (Dispatch); an
+        // alias expansion can still bring an open quote.
+        if (!ShellQuotesBalanced(ws->raw_stages[s]))
+        {
+            ShellSetExit(2);
+            ConsoleWriteln("SHELL: UNTERMINATED QUOTE, PIPELINE NOT RUN");
+            return;
+        }
         for (u32 j = 0; j < kInputMax; ++j)
         {
             ws->tok_stages[s][j] = ws->raw_stages[s][j];
@@ -1137,7 +1102,8 @@ void ExecuteMultiAbiPipeline(const char* line, u32 chain_index)
             ws->argv[s][a] = nullptr;
 
         bool too_many = false;
-        ws->argc[s] = Tokenize(ws->tok_stages[s], ws->argv[s], &too_many);
+        u32 stage_literal = 0;
+        ws->argc[s] = Tokenize(ws->tok_stages[s], ws->argv[s], &too_many, &stage_literal);
         if (too_many)
         {
             ShellSetExit(2);
@@ -1153,6 +1119,8 @@ void ExecuteMultiAbiPipeline(const char* line, u32 chain_index)
 
         for (u32 a = 1; a < ws->argc[s]; ++a)
         {
+            if (((stage_literal >> a) & 1u) != 0u)
+                continue; // '$X' stays literal, as in Dispatch
             if (ws->argv[s][a][0] != '$' || ws->argv[s][a][1] == '\0')
                 continue;
             if (ws->argv[s][a][1] == '?' && ws->argv[s][a][2] == '\0')
@@ -1422,55 +1390,16 @@ void ExecuteMultiAbiPipeline(const char* line, u32 chain_index)
 // Cross-TU surface.
 // ============================================================
 
-// Canonical built-in command list. Single source of truth used
-// by CmdWhich and the tab-completer's CompleteCommandName.
-// New commands added here + dispatched in Dispatch — keeping
-// the two in sync is the price of not having reflection.
-constinit const char* const kCommandSet[] = {
-    "help",      "about",      "version",    "clear",      "console",     "panic-test",  "uptime",
-    "date",      "windows",    "mode",       "ls",         "cat",         "touch",       "rm",
-    "echo",      "cp",         "mv",         "wc",         "head",        "tail",        "dmesg",
-    "stats",     "mem",        "history",    "set",        "unset",       "env",         "alias",
-    "unalias",   "sysinfo",    "source",     "man",        "grep",        "find",        "time",
-    "which",     "seq",        "sort",       "uniq",       "cpuid",       "cr",          "rflags",
-    "tsc",       "hpet",       "ticks",      "msr",        "lapic",       "smp",         "lspci",
-    "heap",      "paging",     "fb",         "kbdstats",   "mousestats",  "loglevel",    "logcolor",
-    "logarea",   "kdbg",       "getenv",     "yield",      "reboot",      "halt",        "uname",
-    "whoami",    "hostname",   "pwd",        "true",       "false",       "mount",       "lsmod",
-    "lsblk",     "lsgpt",      "free",       "ps",         "spawn",       "readelf",     "hexdump",
-    "stat",      "basename",   "dirname",    "cal",        "sleep",       "reset",       "tac",
-    "nl",        "rev",        "expr",       "color",      "rand",        "flushtlb",    "checksum",
-    "repeat",    "kill",       "exec",       "unzip",      "wget",        "curl",        "sha256sum",
-    "shasum",    "base64",     "xxd",        "tr",         "dd",          "crc32",       "cmp",
-    "tee",       "metrics",    "trace",      "read",       "guard",       "top",         "resmon",
-    "fatcat",    "fatls",      "fatwrite",   "fatappend",  "fatnew",      "fatrm",       "fattrunc",
-    "fatmkdir",  "fatrmdir",   "fstrim",     "slotinfo",   "bootslot",    "linuxexec",   "peexec",
-    "translate", "smbios",     "power",      "battery",    "brightness",  "thermal",     "temp",
-    "hw",        "hardware",   "gpu",        "lsgpu",      "gfx",         "nic",         "lsnic",
-    "ip",        "arp",        "ipv4",       "ipv6",       "ndp",         "nfs",         "print",
-    "spooler",   "pkg",        "rdp",        "checkpoint", "livepatch",   "uuid",        "uuidgen",
-    "health",    "checkup",    "attacksim",  "redteam",    "memdump",     "leakcheck",   "ifconfig",
-    "netinfo",   "dhcp",       "route",      "netscan",    "wifi",        "firewall",    "fwpolicy",
-    "fwtrace",   "crtrace",    "crprobe",    "net",        "usbnet",      "instr",       "dumpstate",
-    "bp",        "breakpoint", "login",      "logout",     "passwd",      "useradd",     "userdel",
-    "users",     "who",        "su",         "idlelock",   "hwmon",       "vbe",         "ping",
-    "nslookup",  "ntp",        "http",       "shutdown",   "poweroff",    "beep",        "inspect",
-    "theme",     "tactility",  "addr2sym",   "cap-audit",  "monitor",     "secevents",   "events",
-    "policy",    "purple",     "purpleteam", "mkdir",      "rmdir",       "truncate",    "realpath",
-    "id",        "groups",     "nproc",      "arch",       "tty",         "type",        "printenv",
-    "df",        "du",         "loadavg",    "clearhist",  "pause",       "yes",         "sync",
-    "port",      "assert",     "watch",      "script",     "exit",        "mkfs",        "mkfs.duetfs",
-    "install",   "lastdump",   "loadtest",   "stress",     "bench",       "dbg",         "dfix",
-    "dintro",    "selfthink",  "drshd",      "pe-triage",  "caplog",      "live-update", "fault-inject",
-    "suspend",   "resume",     "affinity",   "vtop",       "logclock",    "dpms",        "wrmsr",
-    "io",        "peek",       "poke",       "fbdump",     "kpath",       "svc",         "amt",
-    "auto",      "autonomic",  "bluetooth",  "bt",         "cpufeatures", "cpufreq",     "domain",
-    "elevate",   "elevations", "flush-tlb",  "hdajacks",   "heci",        "lockdep",     "mei",
-    "mepsp",     "ml",         "module",     "npu",        "perf",        "probe",       "roleadd",
-    "roledel",   "roles",      "terminate",  "tracer",     "unlock",      "vpro",        "exploit-selftest",
-    "update",    ".",
-};
-constinit const u32 kCommandCount = sizeof(kCommandSet) / sizeof(kCommandSet[0]);
+void ShellWriteCommandUsage(const ShellCommandInfo& info)
+{
+    WriteCommandRow(info);
+    WriteCommandDetail(info);
+}
+
+// The canonical command table (kCommandSet: name, help group, usage) lives
+// in shell_command_table.h; a new command needs a row there and a branch in
+// Dispatch (tools/test/test-shell-dispatch-commandset-contract.py checks the
+// two agree).
 
 namespace
 {
@@ -1483,16 +1412,161 @@ namespace
 // decode_hash.py reverses command names only). The name is hashed only
 // when it is a known command (kCommandSet), so a password typed at the
 // prompt by mistake ("command not found") records 0, not its hash. The
-// lookup is a linear scan of kCommandSet once per command: not a hot path.
+// lookup (ShellCommandFind) is a linear scan once per command: not a hot
+// path.
 void TraceShellCommand(u32 argc, char** argv)
 {
-    bool known = false;
-    for (u32 i = 0; i < kCommandCount && !known; ++i)
-    {
-        known = StrEq(kCommandSet[i], argv[0]);
-    }
+    const bool known = ShellCommandFind(argv[0]) != nullptr;
     duetos::core::CleanroomTraceRecord("shell", "command", known ? duetos::core::CleanroomTraceHashToken(argv[0]) : 0,
                                        argc, 0);
+}
+
+// $NAME substitution - only for whole-token matches. `$PATH` becomes its
+// env value; `/etc/$PATH` stays verbatim; "$PATH" (double-quoted)
+// substitutes; a token that held a '...' span (bit set in `literal_mask`)
+// stays literal. An undefined variable substitutes as "" (`empty`). `$?` is
+// the last command's exit code, decimal-formatted into `exit_buf`.
+// Substituted values are never re-split. `empty` and `exit_buf` are the
+// caller's frame: argv points into them afterwards.
+void SubstituteShellVars(char** argv, u32 argc, u32 literal_mask, char* empty, char (&exit_buf)[16])
+{
+    for (u32 i = 1; i < argc; ++i)
+    {
+        if (((literal_mask >> i) & 1u) != 0u)
+            continue;
+        if (argv[i][0] != '$' || argv[i][1] == '\0')
+            continue;
+        if (argv[i][1] == '?' && argv[i][2] == '\0')
+        {
+            FormatShellLastExit(exit_buf);
+            argv[i] = exit_buf;
+            continue;
+        }
+        EnvSlot* s = EnvFind(argv[i] + 1);
+        argv[i] = (s != nullptr) ? s->value : empty;
+    }
+}
+
+// Length of `s` is below `cap` (it fits a `cap`-byte slot with its NUL).
+bool FitsSlot(const char* s, u32 cap)
+{
+    u32 n = 0;
+    while (s[n] != '\0' && n < cap)
+    {
+        ++n;
+    }
+    return n < cap;
+}
+
+// Runs `echo` / `set` / `alias`, the commands whose trailing words are one
+// free-text value, so they are not cut at kMaxArgs:
+//   - echo WORDS.. [> PATH | >> PATH]: the words before the first UNQUOTED
+//     `>` / `>>` join with single spaces (a quoted '>' is text);
+//   - set NAME VALUE..: argv[2..] joins with single spaces (it is data);
+//   - alias NAME CMD..: one value word is stored as is (`alias ll 'ls -l'`);
+//     two or more are re-quoted (ShellJoinQuoted) so `alias g grep "a b"`
+//     stores `grep 'a b'` and later runs grep with one pattern argument.
+// A value that does not fit is refused, never stored or printed cut off.
+// The kMaxLineTokens argv and the fold buffer live in THIS frame, not
+// Dispatch's: the three handlers are leaves (they never re-enter Dispatch),
+// so the buffers exist once instead of once per kMaxDispatchNesting level
+// (shell_depth.h). `line` is tokenized in place. Precondition: the first
+// token of `line` is one of the three (Dispatch checks with ShellFirstWordIs).
+[[gnu::noinline]] void DispatchFreeText(char* line)
+{
+    char* argv[kMaxLineTokens] = {};
+    const ShellTokens toks = ShellTokenize(line, argv, kMaxLineTokens);
+    static_assert(kMaxLineTokens == 32, "the LINE HAS TOO MANY WORDS (MAX 32) message names kMaxLineTokens");
+    if (toks.unterminated)
+    {
+        ShellSetExit(2);
+        ConsoleWriteln("SHELL: UNTERMINATED QUOTE, COMMAND NOT RUN");
+        return;
+    }
+    if (toks.overflow)
+    {
+        ShellSetExit(2);
+        ConsoleWriteln("SHELL: LINE HAS TOO MANY WORDS (MAX 32), COMMAND NOT RUN");
+        return;
+    }
+    u32 argc = toks.argc;
+    char env_empty[1] = {'\0'};
+    char exit_buf[16] = {'\0'};
+    SubstituteShellVars(argv, argc, toks.literal_mask, env_empty, exit_buf);
+
+    ShellSetExit(0);
+    const char* cmd = argv[0];
+    TraceShellCommand(argc, argv);
+
+    // May hold a value typed for a secret-bearing variable: wiped on exit.
+    char folded[kInputMax];
+    duetos::crypto::ScopeWipe wipe_folded{folded, sizeof(folded)};
+    const auto refuse_long = []
+    {
+        ShellSetExit(2);
+        ConsoleWriteln("SHELL: VALUE TOO LONG OR NOT QUOTABLE, COMMAND NOT RUN");
+    };
+    if (StrEq(cmd, "echo"))
+    {
+        u32 redirect = argc;
+        for (u32 i = 1; i < argc; ++i)
+        {
+            const bool quoted = ((toks.quoted_mask >> i) & 1u) != 0u;
+            if (!quoted && (StrEq(argv[i], ">") || StrEq(argv[i], ">>")))
+            {
+                redirect = i;
+                break;
+            }
+        }
+        const bool has_redirect = redirect < argc;
+        const u32 n = ShellFoldTokens(argv, argc, 1, argc - redirect, folded, sizeof(folded));
+        if (n == 0)
+        {
+            refuse_long();
+            return;
+        }
+        if (n > kMaxArgs)
+        {
+            ShellSetExit(2);
+            ConsoleWriteln("SHELL: TOO MANY ARGUMENTS (MAX 8), COMMAND NOT RUN");
+            return;
+        }
+        // After the fold the text is argv[1] at most, so the operator sits
+        // at index 1 (no text) or 2.
+        CmdEcho(n, argv, has_redirect ? (redirect < 2 ? redirect : 2) : n);
+        return;
+    }
+    if (StrEq(cmd, "set"))
+    {
+        argc = ShellFoldTokens(argv, argc, 2, 0, folded, sizeof(folded));
+        if (argc == 0 || (argc >= 3 && !FitsSlot(argv[2], kEnvValueMax)))
+        {
+            refuse_long();
+            return;
+        }
+        CmdSet(argc, argv);
+        return;
+    }
+    if (StrEq(cmd, "alias"))
+    {
+        if (argc > 3)
+        {
+            if (!ShellJoinQuoted(argv, 2, argc, folded, sizeof(folded)))
+            {
+                refuse_long();
+                return;
+            }
+            argv[2] = folded;
+            argc = 3;
+        }
+        if (argc == 3 && !FitsSlot(argv[2], kAliasExpansionMax))
+        {
+            refuse_long();
+            return;
+        }
+        CmdAlias(argc, argv);
+        return;
+    }
 }
 
 } // namespace
@@ -1609,27 +1683,27 @@ void Dispatch(char* line)
         return;
     }
 
+    // An open quote would swallow a pipe or the rest of the line: refuse
+    // the whole line before any half of it runs.
+    if (!ShellQuotesBalanced(line))
+    {
+        ShellSetExit(2);
+        ConsoleWriteln("SHELL: UNTERMINATED QUOTE, COMMAND NOT RUN");
+        return;
+    }
+
     // Pipe dispatch — `A | B` (and multi-stage `A | B | C`)
     // routes each segment's output into the next segment as a
-    // trailing path argument, via a tmpfs temp file. Detection
-    // is the simplest possible: find an UNQUOTED '|' outside
-    // any '>' or '>>' redirect. We don't have quotes yet, so
-    // every '|' is unquoted; the redirect edge-case is the
-    // only thing to skip. A whole-pipeline recursion keeps
-    // the implementation self-contained.
+    // trailing path argument, via a tmpfs temp file. The first '|'
+    // outside a '...' / "..." span splits (ShellFindUnquoted: the
+    // same quote rules as ShellTokenize and the multi-ABI stage
+    // splitter); a quoted '|' stays in its argument. A whole-
+    // pipeline recursion keeps the implementation self-contained.
     {
         constexpr u32 kMaxPipeDepth = 8;
-        u32 pipe_at = 0;
-        bool have_pipe = false;
-        for (u32 i = 0; line[i] != '\0'; ++i)
-        {
-            if (line[i] == '|')
-            {
-                pipe_at = i;
-                have_pipe = true;
-                break;
-            }
-        }
+        const i32 pipe_idx = ShellFindUnquoted(line, '|');
+        const bool have_pipe = pipe_idx >= 0;
+        const u32 pipe_at = have_pipe ? static_cast<u32>(pipe_idx) : 0u;
         if (have_pipe)
         {
             if (depth.pipe >= kMaxPipeDepth)
@@ -1741,10 +1815,26 @@ void Dispatch(char* line)
         }
     }
 
+    // echo / set / alias take the rest of the line as one value: they
+    // tokenize up to kMaxLineTokens in their own leaf frame, so this frame
+    // (one per nesting level, shell_depth.h) keeps a kMaxArgs argv.
+    if (ShellFirstWordIs(line, "echo") || ShellFirstWordIs(line, "set") || ShellFirstWordIs(line, "alias"))
+    {
+        DispatchFreeText(line);
+        return;
+    }
+
+    // Quote-aware split (shell_tokenize.h). An alias expansion can still
+    // bring an open quote, hence the second refusal.
     char* argv[kMaxArgs] = {};
-    bool too_many_args = false;
-    const u32 argc = Tokenize(line, argv, &too_many_args);
-    if (too_many_args)
+    const ShellTokens toks = ShellTokenize(line, argv, kMaxArgs);
+    if (toks.unterminated)
+    {
+        ShellSetExit(2);
+        ConsoleWriteln("SHELL: UNTERMINATED QUOTE, COMMAND NOT RUN");
+        return;
+    }
+    if (toks.overflow)
     {
         // Running it with the extra tokens dropped would run a different
         // command (a cut-off pipe path, a lost flag).
@@ -1752,34 +1842,17 @@ void Dispatch(char* line)
         ConsoleWriteln("SHELL: TOO MANY ARGUMENTS (MAX 8), COMMAND NOT RUN");
         return;
     }
+    const u32 argc = toks.argc;
     if (argc == 0)
     {
         return; // empty submission — no diagnostic, just re-prompt
     }
 
-    // $VAR substitution — only for whole-token matches. `$PATH`
-    // becomes its env value; `/etc/$PATH` stays verbatim. Empty
-    // value (undefined var) substitutes as "". `$?` is special-
-    // cased to the last command's exit code, decimal-formatted into
-    // `exit_buf` on this frame (Dispatch runs on several tasks at
-    // once, so no shared scratch). Keeping the whole-token rule
-    // makes substitution trivial + safe; a real parser lands when
-    // someone needs quoted / concatenated expansions.
+    // $NAME / $? substitution on this frame's buffers (Dispatch runs on
+    // several tasks at once, so no shared scratch).
     char env_empty[1] = {'\0'};
     char exit_buf[16] = {'\0'};
-    for (u32 i = 1; i < argc; ++i)
-    {
-        if (argv[i][0] != '$' || argv[i][1] == '\0')
-            continue;
-        if (argv[i][1] == '?' && argv[i][2] == '\0')
-        {
-            FormatShellLastExit(exit_buf);
-            argv[i] = exit_buf;
-            continue;
-        }
-        EnvSlot* s = EnvFind(argv[i] + 1);
-        argv[i] = (s != nullptr) ? s->value : env_empty;
-    }
+    SubstituteShellVars(argv, argc, toks.literal_mask, env_empty, exit_buf);
 
     // Reset the exit-code slot before dispatch. Handlers that want
     // to report failure call ShellSetExit() in their failure path;
@@ -1792,7 +1865,7 @@ void Dispatch(char* line)
     TraceShellCommand(argc, argv);
     if (StrEq(cmd, "help"))
     {
-        CmdHelp();
+        CmdHelp(argc, argv);
         return;
     }
     if (StrEq(cmd, "about"))
@@ -1848,11 +1921,6 @@ void Dispatch(char* line)
     if (StrEq(cmd, "mode"))
     {
         CmdMode();
-        return;
-    }
-    if (StrEq(cmd, "echo"))
-    {
-        CmdEcho(argc, argv);
         return;
     }
     if (StrEq(cmd, "ls"))
@@ -1920,11 +1988,6 @@ void Dispatch(char* line)
         CmdTail(argc, argv);
         return;
     }
-    if (StrEq(cmd, "set"))
-    {
-        CmdSet(argc, argv);
-        return;
-    }
     if (StrEq(cmd, "unset"))
     {
         CmdUnset(argc, argv);
@@ -1933,11 +1996,6 @@ void Dispatch(char* line)
     if (StrEq(cmd, "env"))
     {
         CmdEnv();
-        return;
-    }
-    if (StrEq(cmd, "alias"))
-    {
-        CmdAlias(argc, argv);
         return;
     }
     if (StrEq(cmd, "unalias"))

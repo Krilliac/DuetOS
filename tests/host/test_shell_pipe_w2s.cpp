@@ -427,6 +427,39 @@ void TestThreadChurnReleasesSlots()
     Check(g_fs.empty(), "churn-pipe-files-unlinked");
 }
 
+// A '|' or blank inside quotes is part of its argument (shell_tokenize.h):
+// the pipe path goes after the whole first command, and a quoted multi-word
+// argument counts as one token toward kMaxArgs (L04).
+void TestQuotedPipeAndBlanksStayInTheirArgument()
+{
+    Check(CountShellTokens("grep \"a b\" 'c|d' e", 64) == 4u, "count-quoted-span-one-token");
+    Check(CountShellTokens("x\"y z\"w ''", 64) == 2u, "count-adjacent-spans-and-empty");
+    std::thread th(
+        []
+        {
+            DispatchChain chain;
+            Check(chain.Ok(), "quoted-chain-ok");
+            char name[kPipeFileNameMax];
+            PipeFileName(chain.Index(), name);
+            char left[] = "emit x";
+            t_last_line[0] = '\0';
+            Check(RunBuiltinPipeStage(left, "grep 'a|b'", chain.Index(), &Record) == PipeStageResult::Ran,
+                  "quoted-bar-ran");
+            Check(std::string("grep 'a|b' /tmp/") + name == t_last_line, "quoted-bar-path-after-pattern");
+            char left2[] = "emit x";
+            Check(RunBuiltinPipeStage(left2, "grep \"a|b\" | wc", chain.Index(), &Record) == PipeStageResult::Ran,
+                  "quoted-bar-multi-ran");
+            Check(std::string("grep \"a|b\" /tmp/") + name + " | wc" == t_last_line, "quoted-bar-multi-path");
+            // Seven tokens, one of them a quoted three-word argument: runs.
+            char left3[] = "emit x";
+            Check(RunBuiltinPipeStage(left3, "grep 'a b c' d e f g h", chain.Index(), &Record) == PipeStageResult::Ran,
+                  "quoted-words-count-once");
+            std::lock_guard<std::mutex> g(g_fs_lock);
+            Check(g_fs.empty(), "quoted-no-file-left");
+        });
+    th.join();
+}
+
 } // namespace
 
 int main()
@@ -440,6 +473,7 @@ int main()
     TestMultiStagePathGoesToFirstCommand();
     TestStageWithMaxArgsRefused();
     TestThreadChurnReleasesSlots();
+    TestQuotedPipeAndBlanksStayInTheirArgument();
     if (g_failures.load() != 0)
     {
         std::fprintf(stderr, "shell_pipe_w2s: %d of %d checks failed\n", g_failures.load(), g_checks.load());

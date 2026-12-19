@@ -11,9 +11,16 @@
  * TraceShellCommand is compiled verbatim from kernel/shell/shell_dispatch.cpp
  * (host_kernel_function). The record may hold only the hash of a known
  * command name and the argument count: no function of any argument.
+ * "Known" is the real command table (kernel/shell/shell_command_table.h).
+ *
+ * Tokenize (the Dispatch wrapper over shell_tokenize.h) is compiled the same
+ * way: it must report a ninth token and an unterminated quote instead of
+ * running an altered line, and must flag single-quoted tokens as literal.
  */
 
 #include "host_test_helper.h"
+#include "shell/shell_command_table.h"
+#include "shell/shell_tokenize.h"
 #include "util/types.h"
 
 #include <cstring>
@@ -65,9 +72,6 @@ inline bool StrEq(const char* a, const char* b)
 {
     return a != nullptr && b != nullptr && std::strcmp(a, b) == 0;
 }
-[[maybe_unused]] const char* const kCommandSet[] = {"ls", "login", "passwd", "su", "bt", "wifi"};
-[[maybe_unused]] const u32 kCommandCount = sizeof(kCommandSet) / sizeof(kCommandSet[0]);
-
 constexpr u32 kMaxArgs = 8; // mirrors shell_internal.h
 
 namespace
@@ -155,20 +159,38 @@ void TestTokenizeReportsTruncation()
 {
     char* argv[duetos::core::shell::internal::kMaxArgs] = {};
     bool truncated = true;
+    duetos::u32 literal = 0xFFu;
     char eight[] = "grep a b c d e f /tmp/__pipe00__  ";
-    EXPECT_EQ(Tokenize(eight, argv, &truncated), 8u);
+    EXPECT_EQ(Tokenize(eight, argv, &truncated, &literal), 8u);
     EXPECT_FALSE(truncated);
+    EXPECT_EQ(literal, 0u);
     EXPECT_TRUE(std::strcmp(argv[7], "/tmp/__pipe00__") == 0);
 
     char nine[] = "grep a b c d e f g /tmp/__pipe00__";
     truncated = false;
-    EXPECT_EQ(Tokenize(nine, argv, &truncated), 8u);
+    EXPECT_EQ(Tokenize(nine, argv, &truncated, &literal), 8u);
     EXPECT_TRUE(truncated);
 
     char empty[] = "   ";
     truncated = true;
-    EXPECT_EQ(Tokenize(empty, argv, &truncated), 0u);
+    EXPECT_EQ(Tokenize(empty, argv, &truncated, &literal), 0u);
     EXPECT_FALSE(truncated);
+
+    // A quoted span is one token; a single-quoted one is flagged literal so
+    // Dispatch leaves its $NAME alone; an open quote is reported.
+    char quoted[] = "grep 'a b|c' \"$X\" '$Y' f";
+    truncated = true;
+    EXPECT_EQ(Tokenize(quoted, argv, &truncated, &literal), 5u);
+    EXPECT_FALSE(truncated);
+    EXPECT_TRUE(std::strcmp(argv[1], "a b|c") == 0);
+    EXPECT_TRUE(std::strcmp(argv[2], "$X") == 0);
+    EXPECT_TRUE(std::strcmp(argv[3], "$Y") == 0);
+    EXPECT_EQ(literal, (1u << 1) | (1u << 3));
+
+    char open[] = "echo 'never closed";
+    truncated = false;
+    (void)Tokenize(open, argv, &truncated, &literal);
+    EXPECT_TRUE(truncated);
 }
 
 int main()

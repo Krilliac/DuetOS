@@ -21,6 +21,8 @@
  *   drshd   passwd|password <key>                   secret from word 2
  *   wifi    connect <ssid> [psk]                    secret from word 3
  *   bt | bluetooth  passkey <handle> <000000-999999> secret from word 3
+ *           (a sub-verb word the lookup expands, `wifi $C ssid psk`, counts
+ *            as the sub-verb whatever its value: over-masks, fails closed)
  *   mount   ...                                     secret from word 5
  *           (`mount -t smb2 [-o ro|rw] <src> <mp> <password>`: the parser
  *            in fs/mount_request.h refuses an option after an operand, so
@@ -47,7 +49,9 @@
  * secret (fails closed: `time` re-dispatches through alias expansion with
  * no limit of its own); a direct self-reference (`alias ls=ls -la`) is
  * skipped, so it is not over-masked.
- * Matching is case-insensitive and ignores one pair of surrounding quotes.
+ * Matching is case-insensitive and drops every quote character of a word
+ * (`"login"`, `lo"gin"`, `'login a pw'`), as the tokenizer does; the lookup
+ * resolves a quoted `"$NAME"` / `"alias"` word like the bare one.
  *
  * Pure, freestanding, no state: safe from any context. Header-only so the
  * hosted tests exercise the exact logic the kernel shell runs.
@@ -97,28 +101,31 @@ constexpr char Lower(char c)
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
 }
 
-// Case-insensitive compare of line[b..e) with `tok`, ignoring one pair of
-// surrounding quotes.
+// Case-insensitive compare of line[b..e) with `tok`, with every ' and "
+// dropped: the tokenizer (shell_tokenize.h) strips quote characters, so
+// "login", 'login', lo"gin" and the first word of 'login a pw' all run
+// `login`. Words are still split on blanks inside quotes, which can only move
+// the secret start earlier (over-masks, never under-masks).
 constexpr bool WordIs(const char* line, u32 b, u32 e, const char* tok)
 {
     if (tok == nullptr)
     {
         return false;
     }
-    if (e - b >= 2 && (line[b] == '"' || line[b] == '\'') && line[e - 1] == line[b])
-    {
-        ++b;
-        --e;
-    }
     u32 j = 0;
-    for (; b + j < e; ++j)
+    for (u32 k = b; k < e; ++k)
     {
-        if (tok[j] == '\0' || Lower(line[b + j]) != tok[j])
+        if (line[k] == '"' || line[k] == '\'')
+        {
+            continue;
+        }
+        if (tok[j] == '\0' || Lower(line[k]) != tok[j])
         {
             return false;
         }
+        ++j;
     }
-    return tok[j] == '\0';
+    return j > 0 && tok[j] == '\0';
 }
 
 constexpr const ShellSecretVerb* VerbAt(const char* line, u32 b, u32 e)
@@ -283,8 +290,17 @@ constexpr bool WordExpandsToSecret(const char* line, u32 b, u32 e, ShellAliasLoo
             bool ok = true;
             if (v->sub_a != nullptr)
             {
-                ok = w + 1 < n && finished(w + 1) &&
-                     (WordIs(line, wb[w + 1], we[w + 1], v->sub_a) || WordIs(line, wb[w + 1], we[w + 1], v->sub_b));
+                // A sub-verb word that the lookup expands (`set C connect`,
+                // then `wifi $C ssid psk`) counts as the sub-verb whatever
+                // its value: Dispatch substitutes it after the echo.
+                ok = w + 1 < n && finished(w + 1);
+                if (ok)
+                {
+                    const u32 sb = wb[w + 1];
+                    const u32 se = we[w + 1];
+                    ok = WordIs(line, sb, se, v->sub_a) || WordIs(line, sb, se, v->sub_b) ||
+                         (alias != nullptr && alias(line + sb, se - sb) != nullptr);
+                }
             }
             // Every word before the first secret word must be complete.
             for (u32 k = 1; ok && k < v->first_secret_word; ++k)

@@ -4,6 +4,7 @@
 #include "core/init.h"
 #include "diag/fix_journal.h"
 #include "diag/kstat.h"
+#include "fs/tmpfs.h"
 #include "loader/pe_loader.h"
 #include "log/klog.h"
 #include "proc/spawn.h"
@@ -240,7 +241,7 @@ constexpr u8 kEtcMotdBytes[] = "------------------------------------------------
                                " Ctrl+Alt+F1  shell console     Ctrl+Alt+F2  kernel log\n"
                                " Alt+Tab      cycle window      Alt+F4       close window\n"
                                " Tab          complete          Up/Down      history\n"
-                               " help         command list      sysinfo      system status\n"
+                               " help [TOPIC] grouped help      sysinfo      system status\n"
                                "------------------------------------------------------------\n";
 
 // Default shell profile — auto-sourced by the shell on init.
@@ -252,11 +253,11 @@ constexpr u8 kEtcMotdBytes[] = "------------------------------------------------
 // needing keyboard input. See tools/cleanroom/run-trace-survey.sh.
 //
 // Under DUETOS_SHELL_SELFTEST the profile also sources
-// /etc/selftest.sh — same self-validation pattern as the trace
-// survey, scoped to the scripting v0 surface.
+// /etc/selftest-quote.sh and /etc/selftest.sh - same self-validation
+// pattern as the trace survey, scoped to the scripting v0 surface.
 constexpr u8 kEtcProfileBytes[] = "# DuetOS default profile\n"
                                   "# Runs every time the shell starts.\n"
-                                  "set PS1 duetos> \n"
+                                  "set PS1 'duetos> '\n"
                                   "alias ll ls\n"
                                   "alias l ls\n"
                                   "alias cls clear\n"
@@ -265,6 +266,7 @@ constexpr u8 kEtcProfileBytes[] = "# DuetOS default profile\n"
                                   "crtrace show 256\n"
 #endif
 #ifdef DUETOS_SHELL_SELFTEST
+                                  "source /etc/selftest-quote.sh\n"
                                   "source /etc/selftest.sh\n"
 #endif
     ;
@@ -278,10 +280,12 @@ constexpr u8 kEtcProfileBytes[] = "# DuetOS default profile\n"
 // produces a grep-able trace that "shell scripting v0 still works"
 // without anyone typing at the prompt.
 //
-// Lines stay under 64 bytes (kScriptLineMax) and the file stays
-// under 64 lines (kScriptMaxLines). Bumping either would silently
-// truncate at source-time — keep it tight.
-constexpr u8 kEtcSelftestBytes[] = "# DuetOS scripting v0 self-test.\n"
+// Lines stay under 64 bytes (kScriptLineMax), the file stays under
+// 64 lines (kScriptMaxLines) and under kTmpFsContentMax bytes (the
+// buffer `source` reads a script into). Passing a cap truncates at
+// source-time, so the byte cap is a static_assert below. The file was
+// 522 bytes until 2026-12-19, which cut its last line short.
+constexpr u8 kEtcSelftestBytes[] = "# scripting self-test\n"
                                    "echo SELFTEST BEGIN\n"
                                    "true\n"
                                    "assert true\n"
@@ -315,6 +319,25 @@ constexpr u8 kEtcSelftestBytes[] = "# DuetOS scripting v0 self-test.\n"
                                    "echo SELFTEST EXIT-OK\n"
                                    "exit 0\n"
                                    "echo SELFTEST FAIL: exit did not stop\n";
+static_assert(sizeof(kEtcSelftestBytes) - 1 < kTmpFsContentMax, "/etc/selftest.sh must fit `source`'s read buffer");
+
+// Quoting self-test, sourced by the profile before /etc/selftest.sh under
+// DUETOS_SHELL_SELFTEST (that script ends in `exit`). Covers the quote
+// rules (shell_tokenize.h) as scripts see them: more than 8 words to echo,
+// a quoted ';' in an `if` header, and a quoted `for` word that stays one
+// argument when passed on as "$q". Its own file because `source` reads at
+// most kTmpFsContentMax bytes of a script.
+constexpr u8 kEtcSelftestQuoteBytes[] = "# shell quoting self-test\n"
+                                        "echo SELFTEST TAIL 1 2 3 4 5 6 7 8 9\n"
+                                        "if echo 'x ; y' ; then\n"
+                                        "echo SELFTEST QUOTED-SEMI OK\n"
+                                        "fi\n"
+                                        "for q in 'a b' c ; do\n"
+                                        "echo SELFTEST QFOR \"$q\" END\n"
+                                        "done\n"
+                                        "echo SELFTEST QUOTE-OK\n";
+static_assert(sizeof(kEtcSelftestQuoteBytes) - 1 < kTmpFsContentMax,
+              "/etc/selftest-quote.sh must fit `source`'s read buffer");
 
 // Man pages — plain-text per-command help. Each file here lands
 // at /etc/man/<name> and is read by the shell's `man` command
@@ -332,8 +355,12 @@ constexpr u8 kManCatBytes[] = "CAT PATH\n"
 
 constexpr u8 kManEchoBytes[] = "ECHO ARG..  [> PATH | >> PATH]\n"
                                "  Prints args separated by single spaces + newline.\n"
+                               "  Takes the rest of the line, up to 32 words.\n"
+                               "  \"A  B\" or 'A  B' is one argument, blanks kept; '$X' is\n"
+                               "  not substituted, \"$X\" is.\n"
                                "  With >, writes to /tmp/<NAME> (replaces).\n"
-                               "  With >>, appends. Target must be /tmp.\n";
+                               "  With >>, appends. Target must be /tmp.\n"
+                               "  A quoted '>' is text, not a redirect.\n";
 
 constexpr u8 kManCpBytes[] = "CP SRC DST\n"
                              "  Copies SRC to DST. DST must be /tmp/<NAME>.\n"
@@ -356,16 +383,36 @@ constexpr u8 kManHistoryBytes[] = "HISTORY\n"
                                   "  !N runs command N, !! repeats the last.\n"
                                   "  Up/Down arrows also cycle history in-place.\n";
 
-constexpr u8 kManAliasBytes[] = "ALIAS NAME CMD   Create or redefine an alias.\n"
+constexpr u8 kManAliasBytes[] = "ALIAS NAME CMD.. Create or redefine an alias.\n"
+                                "ALIAS NAME       Show one alias.\n"
                                 "ALIAS            List all aliases.\n"
                                 "UNALIAS NAME     Remove an alias.\n"
-                                "Aliases expand once before dispatch; no recursion.\n";
+                                "CMD is the rest of the line: alias ll 'ls -l' and\n"
+                                "alias ll ls -l store the same text; with several words\n"
+                                "a quoted word keeps its quotes (alias g grep \"a b\").\n"
+                                "Aliases expand once before dispatch; no recursion.\n"
+                                "NAME cannot hold a quote, a blank or |, or start with $.\n";
 
-constexpr u8 kManEnvBytes[] = "SET NAME VALUE   Store an environment variable.\n"
+constexpr u8 kManEnvBytes[] = "SET NAME VALUE.. Store an environment variable.\n"
                               "UNSET NAME       Remove a variable.\n"
                               "ENV              List all variables.\n"
+                              "VALUE is the rest of the line joined by single spaces;\n"
+                              "quote it to keep other blanks: set PS1 'duetos> '.\n"
                               "Reference a variable in args as $NAME (whole-token only).\n"
+                              "'$NAME' in single quotes is not substituted.\n"
                               "Set PS1 to customise the shell prompt.\n";
+
+constexpr u8 kManHelpBytes[] = "HELP            Command groups, one screen.\n"
+                               "HELP GROUP      The commands of one group.\n"
+                               "HELP CMD        Usage of one command.\n"
+                               "HELP -K WORD    Search names and usage for WORD.\n"
+                               "HELP ALL        Every group (Ctrl+C stops).\n"
+                               "HELP KEYS       Keyboard shortcuts.\n"
+                               "MAN CMD         Long page, else the HELP CMD line.\n"
+                               "QUOTING: \"..\" and '..' keep blanks, | and ; in one\n"
+                               "argument; '$X' stays literal. No backslash escapes.\n"
+                               "A command takes at most 8 words; echo, set and\n"
+                               "alias take the rest of the line.\n";
 
 constexpr u8 kManTimeBytes[] = "TIME CMD..\n"
                                "  Measure wall time of CMD at 10 ms resolution.\n"
@@ -420,9 +467,18 @@ constinit RamfsNode k_trusted_etc_selftest = {
     .file_size = sizeof(kEtcSelftestBytes) - 1,
 };
 
+constinit RamfsNode k_trusted_etc_selftest_quote = {
+    .name = "selftest-quote.sh",
+    .type = RamfsNodeType::kFile,
+    .children = nullptr,
+    .file_bytes = kEtcSelftestQuoteBytes,
+    .file_size = sizeof(kEtcSelftestQuoteBytes) - 1,
+};
+
 // /etc/man — one RamfsNode per page. Macro-tight since the
 // shape is identical for every entry.
 #define MAN_NODE(name_str, bytes_sym)                                                                                  \
+    static_assert(sizeof(bytes_sym) - 1 < kTmpFsContentMax, "man page must fit `man`'s read buffer");                  \
     constinit RamfsNode k_man_##bytes_sym = {.name = name_str,                                                         \
                                              .type = RamfsNodeType::kFile,                                             \
                                              .children = nullptr,                                                      \
@@ -439,6 +495,7 @@ MAN_NODE("find", kManFindBytes);
 MAN_NODE("history", kManHistoryBytes);
 MAN_NODE("alias", kManAliasBytes);
 MAN_NODE("env", kManEnvBytes);
+MAN_NODE("help", kManHelpBytes);
 MAN_NODE("time", kManTimeBytes);
 MAN_NODE("uptime", kManUptimeBytes);
 MAN_NODE("loadavg", kManLoadavgBytes);
@@ -447,9 +504,10 @@ MAN_NODE("source", kManSourceBytes);
 #undef MAN_NODE
 
 constinit const RamfsNode* const k_trusted_etc_man_children[] = {
-    &k_man_kManLsBytes,   &k_man_kManCatBytes,    &k_man_kManEchoBytes,    &k_man_kManCpBytes,     &k_man_kManMvBytes,
-    &k_man_kManGrepBytes, &k_man_kManFindBytes,   &k_man_kManHistoryBytes, &k_man_kManAliasBytes,  &k_man_kManEnvBytes,
-    &k_man_kManTimeBytes, &k_man_kManUptimeBytes, &k_man_kManLoadavgBytes, &k_man_kManSourceBytes, nullptr,
+    &k_man_kManLsBytes,      &k_man_kManCatBytes,    &k_man_kManEchoBytes, &k_man_kManCpBytes,
+    &k_man_kManMvBytes,      &k_man_kManGrepBytes,   &k_man_kManFindBytes, &k_man_kManHistoryBytes,
+    &k_man_kManAliasBytes,   &k_man_kManEnvBytes,    &k_man_kManTimeBytes, &k_man_kManUptimeBytes,
+    &k_man_kManLoadavgBytes, &k_man_kManSourceBytes, &k_man_kManHelpBytes, nullptr,
 };
 
 constinit RamfsNode k_trusted_etc_man_dir = {
@@ -461,8 +519,13 @@ constinit RamfsNode k_trusted_etc_man_dir = {
 };
 
 constinit const RamfsNode* const k_trusted_etc_children[] = {
-    &k_trusted_etc_version,  &k_trusted_etc_motd,    &k_trusted_etc_profile,
-    &k_trusted_etc_selftest, &k_trusted_etc_man_dir, nullptr,
+    &k_trusted_etc_version,
+    &k_trusted_etc_motd,
+    &k_trusted_etc_profile,
+    &k_trusted_etc_selftest,
+    &k_trusted_etc_selftest_quote,
+    &k_trusted_etc_man_dir,
+    nullptr,
 };
 
 constinit RamfsNode k_trusted_etc_dir = {

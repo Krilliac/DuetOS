@@ -5,8 +5,9 @@
 /*
  * DuetOS kernel shell: the builtin pipe stage (`A | B`).
  *
- * Dispatch splits a line at its first `|` and hands the halves here: the
- * left half runs with its console output captured, the output is published
+ * Dispatch splits a line at its first `|` outside quotes and hands the
+ * halves here: the left half runs with its console output captured, the
+ * output is published
  * as a tmpfs file, and the first command of the right half runs with that
  * file's path as its last argument (`cat`, `grep`, `head`, `wc`, ... read
  * a path last). For `a | b | c` the right half becomes
@@ -45,8 +46,9 @@ enum class PipeStageResult : u8
     TooManyArgs,   // right half's first command already has kMaxArgs tokens: nothing ran
 };
 
-/// Whitespace-separated tokens in text[0..len) (stops early at a NUL),
-/// counted the way Dispatch's Tokenize splits them.
+/// Tokens in text[0..len) (stops early at a NUL), counted the way the shell
+/// tokenizer splits them (shell_tokenize.h): blanks separate, a quoted span
+/// never ends a token.
 u32 CountShellTokens(const char* text, u32 len);
 
 /// Command runner (Dispatch in the kernel; the line is tokenised in place).

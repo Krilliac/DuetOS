@@ -1036,17 +1036,23 @@ void CmdStats()
     ConsoleWriteChar('\n');
 }
 
+// man NAME: the long page /etc/man/NAME when one exists, else the command
+// table's usage row for NAME (so every dispatched command answers `man`).
+// $? = 2 with no name, 1 for a name that is neither a page nor a command.
+// NAME is a leaf: one holding '/' or a leading '.', or too long for the
+// path buffer, is refused instead of being cut short and read as some
+// other file.
 void CmdMan(u32 argc, char** argv)
 {
     if (argc < 2)
     {
+        ShellSetExit(2);
         ConsoleWriteln("MAN: MISSING COMMAND NAME");
-        ConsoleWriteln("MAN: TRY `help` FOR A COMMAND LIST");
+        ConsoleWriteln("MAN: TRY `help` FOR THE COMMAND GROUPS");
         return;
     }
     const char* name = argv[1];
 
-    // Build "/etc/man/<name>" in a scratch buffer and cat it.
     char path[64];
     const char prefix[] = "/etc/man/";
     u32 o = 0;
@@ -1054,30 +1060,54 @@ void CmdMan(u32 argc, char** argv)
     {
         path[o] = prefix[o];
     }
-    for (u32 i = 0; name[i] != '\0' && o + 1 < sizeof(path); ++i)
+    bool leaf_ok = name[0] != '\0' && name[0] != '.';
+    for (u32 i = 0; leaf_ok && name[i] != '\0'; ++i)
     {
+        if (name[i] == '/' || o + 1 >= sizeof(path))
+        {
+            leaf_ok = false;
+            break;
+        }
         path[o++] = name[i];
     }
     path[o] = '\0';
+    // "." is the one command whose name starts with a dot; it has no page.
+    const ShellCommandInfo* info = ShellCommandFind(name);
 
-    char scratch[duetos::fs::kTmpFsContentMax];
-    const u32 n = ReadFileToBuf(path, scratch, sizeof(scratch));
-    if (n == static_cast<u32>(-1))
+    if (leaf_ok)
+    {
+        char scratch[duetos::fs::kTmpFsContentMax];
+        const u32 n = ReadFileToBuf(path, scratch, sizeof(scratch));
+        if (n != static_cast<u32>(-1))
+        {
+            for (u32 i = 0; i < n; ++i)
+            {
+                ConsoleWriteChar(scratch[i]);
+            }
+            if (n == 0 || scratch[n - 1] != '\n')
+            {
+                ConsoleWriteChar('\n');
+            }
+            return;
+        }
+    }
+    if (info != nullptr)
+    {
+        ShellWriteCommandUsage(*info);
+        return;
+    }
+    ShellSetExit(1);
+    if (leaf_ok)
     {
         ConsoleWrite("MAN: NO PAGE FOR: ");
         ConsoleWriteln(name);
-        ConsoleWriteln("MAN: TRY `help` FOR A COMMAND LIST");
-        ConsoleWriteln("MAN: OR `ls /etc/man` TO SEE WHAT'S AVAILABLE");
-        return;
     }
-    for (u32 i = 0; i < n; ++i)
+    else
     {
-        ConsoleWriteChar(scratch[i]);
+        ConsoleWriteln("MAN: NOT A COMMAND NAME");
     }
-    if (n == 0 || scratch[n - 1] != '\n')
-    {
-        ConsoleWriteChar('\n');
-    }
+    ConsoleWriteln("MAN: TRY `help` FOR THE COMMAND GROUPS, `help -k WORD` TO SEARCH");
+    ConsoleWriteln("MAN: OR `ls /etc/man` FOR THE LONG PAGES");
 }
 
 } // namespace duetos::core::shell::internal

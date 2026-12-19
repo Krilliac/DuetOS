@@ -88,9 +88,9 @@ void CompleteCommandName()
     u32 match_count = 0;
     for (u32 i = 0; i < kCmdCount; ++i)
     {
-        if (StrStartsWith(kCommandSet[i], g_input))
+        if (StrStartsWith(kCommandSet[i].name, g_input))
         {
-            match = kCommandSet[i];
+            match = kCommandSet[i].name;
             ++match_count;
         }
     }
@@ -106,10 +106,10 @@ void CompleteCommandName()
     ConsoleWriteChar('\n');
     for (u32 i = 0; i < kCmdCount; ++i)
     {
-        if (StrStartsWith(kCommandSet[i], g_input))
+        if (StrStartsWith(kCommandSet[i].name, g_input))
         {
             ConsoleWrite("  ");
-            ConsoleWriteln(kCommandSet[i]);
+            ConsoleWriteln(kCommandSet[i].name);
         }
     }
     Prompt();
@@ -275,6 +275,9 @@ void ShellTabComplete()
     }
     g_input[g_len] = '\0';
 
+    // GAP: completion splits on whitespace only; inside an open quote it
+    // completes the text after the last blank, not the quoted argument -
+    // revisit when completion adopts the ShellTokenize rules.
     // Split the buffer at the FIRST whitespace. If there isn't
     // one, this is command-name completion. Otherwise the first
     // token is a command name and we complete the last token as

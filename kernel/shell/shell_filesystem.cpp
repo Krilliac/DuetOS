@@ -1268,29 +1268,14 @@ void CmdFatcat(u32 argc, char** argv)
     }
 }
 
-void CmdEcho(u32 argc, char** argv)
+void CmdEcho(u32 argc, char** argv, u32 redirect_idx)
 {
-    // Scan for a ">" redirect token. If present, arguments
-    // before it form the payload and the token immediately
-    // after is the target path (tmpfs-only in v0). Plain echo
-    // without a redirect just prints.
-    u32 redirect_idx = argc;
-    bool append = false;
-    for (u32 i = 1; i < argc; ++i)
-    {
-        if (argv[i][0] == '>' && argv[i][1] == '\0')
-        {
-            redirect_idx = i;
-            append = false;
-            break;
-        }
-        if (argv[i][0] == '>' && argv[i][1] == '>' && argv[i][2] == '\0')
-        {
-            redirect_idx = i;
-            append = true;
-            break;
-        }
-    }
+    // `redirect_idx` is the index of the `>` / `>>` operator token, or argc
+    // for a plain print. The dispatcher locates it (DispatchFreeText): only
+    // it knows which tokens were quoted, and a quoted '>' is text. Arguments
+    // before the operator form the payload and the token right after it is
+    // the target path (tmpfs-only in v0).
+    const bool append = redirect_idx < argc && argv[redirect_idx][1] == '>';
 
     if (redirect_idx < argc)
     {

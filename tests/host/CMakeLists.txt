@@ -7931,3 +7931,9 @@ add_test(
     COMMAND Python3::Interpreter
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-power-shutdown-wiring-contract.py"
 )
+
+# L04 (fleet 2026-12-19): the shell's quote rules (header-only tokenizer the
+# Dispatch / pipe / script splitters share) and its command table (the single
+# source of `help`, the `man` fallback, `which` and tab completion).
+add_host_test(shell_tokenize)
+add_host_test(shell_command_table)

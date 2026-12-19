@@ -259,6 +259,12 @@ void CmdSet(u32 argc, char** argv)
         ConsoleWriteln("SET: DENIED (THIS CONSOLE DOES NOT OWN THE SESSION)");
         return;
     }
+    if (!ShellNameValid(argv[1]))
+    {
+        ShellSetExit(2);
+        ConsoleWriteln("SET: NAME CANNOT HOLD A QUOTE, A BLANK OR |");
+        return;
+    }
     if (!EnvSet(argv[1], argv[2]))
     {
         ShellSetExit(1);
@@ -355,6 +361,12 @@ void CmdAlias(u32 argc, char** argv)
         ConsoleWrite(argv[1]);
         ConsoleWrite(" = ");
         ConsoleWriteln(s->expansion);
+        return;
+    }
+    if (!ShellAliasNameValid(argv[1]))
+    {
+        ShellSetExit(2);
+        ConsoleWriteln("ALIAS: NAME CANNOT HOLD A QUOTE, A BLANK OR |, OR START WITH $");
         return;
     }
     // 3+ args — join args[2..argc] with single spaces into the

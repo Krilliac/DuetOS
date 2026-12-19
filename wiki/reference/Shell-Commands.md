@@ -76,12 +76,15 @@ the dispatcher (`RequireAdmin`).
   `$?` = 2).
 - A command takes at most 8 tokens (`kMaxArgs`, command word included).
   A longer line is refused with `SHELL: TOO MANY ARGUMENTS (MAX 8)` and
-  `$?` = 2, never run with the extra tokens dropped.
+  `$?` = 2, never run with the extra tokens dropped. `echo`, `set` and
+  `alias` are the exception: they take the rest of the line, up to 32
+  tokens (see [Quoting](#quoting)).
 - Commands that re-dispatch (`time`, `repeat`, `watch`, `assert`, aliases
   of them) nest at most `kMaxDispatchNesting` (16) Dispatch frames per
   chain; `alias t=time t` stops with `SHELL: COMMAND NESTING TOO DEEP`.
-- `$VAR` substitutes a whole token from the env table. Env and alias slots
-  are owned (`kernel/shell/shell_line_owner.h`): boot seeds (`/etc/profile`,
+- `$VAR` substitutes a whole token from the env table (not inside a
+  larger token: `a$X` and `"hello $X"` stay as typed). Env and alias
+  slots are owned (`kernel/shell/shell_line_owner.h`): boot seeds (`/etc/profile`,
   written inside the one-shot boot window sealed in `BootBringupDesktop`) are
   global, every other slot is visible only to the console and session
   generation that wrote it, and only the line that owns the session may
@@ -92,10 +95,119 @@ the dispatcher (`RequireAdmin`).
   require the line to own the session (`opus-sec-authz:5`). COM1 stays a
   privileged observer through the serial mirror and klog.
 - `!N` recalls history entry N; `!!` repeats the last command.
-- `alias name = expansion` registers a one-level alias (no recursion).
+- `alias NAME CMD..` registers a one-level alias (no recursion).
+
+## Quoting
+
+One tokenizer (`kernel/shell/shell_tokenize.h`) serves the prompt, pipes,
+scripts and the commands that re-run a line. Its rules:
+
+- Unquoted spaces and tabs separate tokens; runs collapse.
+- `"..."` and `'...'` are copied without the quote characters and keep
+  blanks, `|`, `>` and `;` inside one argument: `echo "a  b"` prints
+  `a  b`, `grep 'a|b' /tmp/f` searches for `a|b` instead of starting a
+  pipe, `set PS1 'duetos> '` keeps the trailing blank.
+- Adjacent spans join one token (`x"y z"w` is `xy zw`); `""` is an empty
+  argument. The other quote kind is plain text inside a span
+  (`"it's"`). The command word may be quoted too (`"ls"` runs `ls`).
+- `'$X'` is literal; `"$X"` and bare `$X` substitute.
+- There are no backslash escapes: a span cannot hold its own quote
+  character. An argument that needs both kinds is typed as adjacent
+  spans, one per kind (`'a"b'"c'd"` is `a"bc'd`).
+- A quote still open at the end of the line refuses the line:
+  `SHELL: UNTERMINATED QUOTE, COMMAND NOT RUN`, `$?` = 2.
+
+Free-text commands: `echo`, `set` and `alias` take the rest of the line
+(up to 32 tokens; more is refused with `SHELL: LINE HAS TOO MANY WORDS
+(MAX 32)`). `echo` and `set` join their words with single spaces;
+`alias` with several words keeps each word's quoting (`alias g grep "a
+b"` stores `grep 'a b'`), while one quoted word is stored as it is
+(`alias ll 'ls -l'`). A value too long for its slot (127 bytes for a
+variable, 95 for an alias) is refused, never cut. `echo`'s redirect is
+the first unquoted `>` / `>>`; a quoted `'>'` is text. A pipeline stage
+is not free text: `echo a b c d e f g h i | wc` is still refused past 8
+tokens.
+
+Commands that re-run a line (`time`, `repeat`, `watch`, `assert`,
+`script`) quote each argument again before the inner run, so
+`repeat 2 echo 'x|y'` prints `x|y` twice instead of piping. A word that
+came from `$X` is not split again: after `set X "ls -l"`, `time $X`
+looks for a command named `ls -l`; use an alias for a stored command
+line. An unquoted `>` handed to one of these still redirects the inner
+`echo`, and so does a quoted `'>'`; a first argument `!!` / `!N` is run
+as history recall whether or not it was quoted (`time '!!'` is
+`time !!`). Both are marked `GAP` in `shell_tokenize.h`. A line they
+cannot rebuild (too long, or an argument holding
+both quote kinds) is refused with `$?` = 2.
+
+Secret arguments (`login`, `passwd`, `su`, `wifi connect`, ...) are
+masked and kept out of history however the verb is quoted: `"login"`,
+`lo"gin"` and `time 'login' ...` mask like the bare word. A sub-verb
+given through a variable (`wifi $C ssid psk`) masks as if it were the
+sub-verb, whatever the variable holds.
+
+A secret argument is tokenized like any other argument, so a quote
+character in a password typed at the shell is syntax, not a password
+byte:
+
+- `useradd bob p"w"d` and `passwd old n"e"w` store `pwd` and `new`: the
+  quote pair is dropped.
+- `su root pa'ss` is refused (`SHELL: UNTERMINATED QUOTE`); the password
+  `pa'ss` is typed `"pa'ss"`, and `pa"ss` is typed `'pa"ss'`.
+- A password with a blank needs quotes (`login alice 'two words'`); one
+  with both quote kinds is typed as adjacent spans (`'a"b'"c'd"`). `time`
+  / `repeat` / `watch` / `assert` / `script` refuse to re-run a line
+  with such an argument.
+
+The login screen (`kernel/security/login.cpp`) reads its password field
+without this tokenizer: the bytes typed there are the password. A
+password set through `useradd` or `passwd` is the bytes left after the
+quotes are dropped, so set `"pa'ss"` at the shell and type `pa'ss` at
+the login screen. The same holds for the `drshd passwd` key against the
+key a remote client sends. `tests/host/test_shell_tokenize.cpp` pins the
+shell cases.
+
+Variable and alias names cannot hold a quote character, a blank or `|`:
+`set "'X'" v` and `alias "a b" ls` are refused (`$?` = 2), and so is
+such a `for` variable. The masker looks a typed word up with its quotes
+dropped, so a name holding one would run under a spelling it never
+checks. An alias name also cannot start with `$`: `alias '$x' login`
+and `alias $ login` are refused (`$?` = 2). The masker reads a word
+that starts with `$` as a variable reference, while the first word of a
+line is expanded as an alias before any substitution, so such an alias
+would run `login` from a line the masker judged by the variable `x`.
+
+Not done: Tab completion does not understand an open quote (it completes
+the raw text).
+
+## Discovering commands
+
+- `help` prints the command groups with their sizes; it fits one screen.
+- `help <group>` lists one group (`help network`); `help <cmd>` prints
+  one command's usage line and any extra forms (`help firewall`).
+- `help -k WORD` lists every command whose name, usage or summary
+  contains WORD, case-insensitively (`help -k sha-256`). It replaces
+  piping help through `grep`.
+- `help all` prints every group (Ctrl+C stops it); `help keys` the
+  keyboard shortcuts. There is no pager: the same dispatcher serves the
+  serial console, `drshd` and scripts, which cannot wait for a key.
+- `man <cmd>` prints the long page from `/etc/man` when there is one,
+  and otherwise the same usage line `help <cmd>` prints. `$?` is 1 for a
+  name that is neither, 2 with no name.
+- `help` and `man` set `$?` = 1 for an unknown topic.
+
+Every command the dispatcher handles has a row in
+`kernel/shell/shell_command_table.h` (name, group, synopsis, summary,
+extra usage lines). `help`, the `man` fallback, `which` / `type`, Tab
+completion and the crash-trace "known command" check all read that one
+table; a row without usage text does not compile, and
+`tools/test/test-shell-dispatch-commandset-contract.py` fails when the
+rows and the dispatcher's branches differ.
 
 ## Quick categories
 
+- [Quoting](#quoting)
+- [Discovering commands](#discovering-commands)
 - [Information & banners](#information--banners)
 - [Filesystem (read)](#filesystem-read)
 - [Filesystem (write)](#filesystem-write)
@@ -116,7 +228,7 @@ the dispatcher (`RequireAdmin`).
 
 | Command | Synopsis | Notes |
 |---|---|---|
-| `help` | List every builtin grouped by category | First stop for discovery |
+| `help [group\|cmd\|all\|keys]`, `help -k <word>` | Group index, one group, one command's usage, or a keyword search | First stop for discovery; see [Discovering commands](#discovering-commands) |
 | `about` | One-line project banner | |
 | `version` | DuetOS version string | |
 | `uname [-a]` | Kernel identity; `-a` prints arch + tick count | |
@@ -132,7 +244,7 @@ the dispatcher (`RequireAdmin`).
 | `theme [LIST\|NEXT\|<name>]` | Show / cycle / set desktop theme | |
 | `tactility [args...]` | Desktop tactile feedback / chrome tuning | |
 | `sysinfo` | One-shot system status summary | |
-| `man <name>` | Detailed help for one command | |
+| `man <name>` | Long page from `/etc/man`, else the command's usage line | `$?` = 1 for an unknown name |
 | `which <cmd>` | Whether CMD is a builtin or alias | Same data as `type` |
 | `time <cmd> ...` | Wall time of a sub-command (10ms) | |
 
@@ -207,12 +319,12 @@ All write-side FAT operations are admin-gated.
 
 | Command | Synopsis | Notes |
 |---|---|---|
-| `set <name> <value>` | Set env variable | `set PS1 '%'` customises prompt |
+| `set <name> <value...>` | Set env variable to the rest of the line | `set PS1 'duetos> '` customises the prompt; quotes keep the blank |
 | `unset <name>` | Remove env variable | |
 | `getenv <name>` | Read one env variable | |
 | `env` | List env variables | |
 | `printenv [name]` | POSIX-flavour env dump (or one value) | |
-| `alias [name [cmd...]]` | List / show / set alias | One level expansion |
+| `alias [name [cmd...]]` | List / show / set alias | One level expansion; the rest of the line is the command |
 | `unalias <name>` | Remove alias | |
 | `history` | Recent commands; `!N` recalls, `!!` repeats | |
 | `clearhist` | Wipe the history ring | Zeroes the ring's bytes, not just its counters |
@@ -506,8 +618,8 @@ summary:
 - **While loops** — `while CMD ; do ... done`. Loops while the
   condition's `$?` is `0`. Capped at 10 000 iterations.
 - **For loops** — `for VAR in W1 W2 W3 ; do ... done`. Iterates the
-  whitespace-split word list, writing each value into `$VAR` via the
-  env table.
+  word list (quoted words keep their blanks), writing each value into
+  `$VAR` via the env table.
 - **Source files** — `source <path>` (or `.`) runs the file as a
   script. Used by `/etc/profile` at shell startup.
 
@@ -527,7 +639,10 @@ Four commands target script authors directly:
 
 ## Source-of-truth pointers
 
-- Dispatch table & alias mapping: `kernel/shell/shell_dispatch.cpp`
+- Dispatch chain & alias mapping: `kernel/shell/shell_dispatch.cpp`
+- Command table (names, help groups, usage text):
+  `kernel/shell/shell_command_table.h`
+- Quote rules / tokenizer: `kernel/shell/shell_tokenize.h`
 - Per-command handlers split by topic:
   - Trivial: `shell_core.cpp`
   - Filesystem: `shell_filesystem.cpp`
@@ -552,13 +667,16 @@ Four commands target script authors directly:
 2. Add the `Cmd<Name>` declaration to `shell_internal.h` under the
    matching section comment.
 3. Implement the handler in the chosen TU.
-4. Register the canonical name in `kCommandSet[]` in
-   `shell_dispatch.cpp` so `which` / `type` / Tab-complete know it.
+4. Add a row to `kCommandSet[]` in `shell_command_table.h`: name, help
+   group, synopsis (starts with the name), one-line summary, and extra
+   usage lines if the command has several forms. This is what `help`,
+   `man`, `which` / `type` and Tab-complete show; the build fails on a
+   row with no usage text.
 5. Add an `if (StrEq(cmd, "<name>")) { Cmd<Name>(...); return; }` arm
    to `Dispatch()`. Apply `RequireAdmin("<NAME>")` first if the
    command can hurt the system.
-6. Append a one-line summary to the relevant section in `CmdHelp()`
-   so it shows in `help`.
+6. Run `python3 tools/test/test-shell-dispatch-commandset-contract.py`:
+   it fails when the table and the dispatcher disagree.
 7. Update this page (`wiki/reference/Shell-Commands.md`) with a row in
    the right table.
 8. Run `clang-format -i` over the touched files; build with

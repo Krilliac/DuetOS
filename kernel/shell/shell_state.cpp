@@ -103,6 +103,10 @@ bool EnvSlotVisibleNow(const EnvSlot& s)
 
 bool EnvSet(const char* name, const char* value)
 {
+    if (!ShellNameValid(name))
+    {
+        return false;
+    }
     u64 owner = kShellOwnerNone;
     EnvSlot* s = ShellCfgClaim(g_env, name, ShellCurrentLineView(), &owner);
     if (s == nullptr)
@@ -138,6 +142,10 @@ bool AliasSlotVisibleNow(const AliasSlot& s)
 
 bool AliasSet(const char* name, const char* expansion)
 {
+    if (!ShellAliasNameValid(name))
+    {
+        return false;
+    }
     u64 owner = kShellOwnerNone;
     AliasSlot* s = ShellCfgClaim(g_aliases, name, ShellCurrentLineView(), &owner);
     if (s == nullptr)
@@ -371,18 +379,47 @@ const char* ShellSecretLookup(const char* word, u32 len)
     {
         return nullptr;
     }
+    // Quote characters are dropped first, as the tokenizer drops them
+    // (shell_tokenize.h): `time "$X" a pw` substitutes $X, and `time "l" a pw`
+    // re-dispatches the alias `l`. A single-quoted '$X' is looked up too
+    // although Dispatch leaves it literal: that only over-masks.
+    // Dispatch itself resolves other spellings (the raw first word for an
+    // alias, "$'X'" as the name 'X'), but no stored name holds a quote,
+    // blank or '|' (ShellNameValid, enforced by EnvSet / AliasSet), so those
+    // spellings never resolve there.
     // `$NAME` is what Dispatch substitutes with the env value (`$?` is
-    // the exit code, never a verb, and EnvFind("?") finds nothing).
-    const bool is_var = word[0] == '$';
-    const char* src = is_var ? word + 1 : word;
-    const u32 n = is_var ? len - 1 : len;
-    if (n == 0 || n >= sizeof(name))
+    // the exit code, never a verb, and EnvFind("?") finds nothing). A word
+    // that starts with '$' is looked up as a variable only: Dispatch would
+    // also expand it as an alias when it is the first word, but no alias
+    // name starts with '$' (ShellAliasNameValid, enforced by AliasSet).
+    bool is_var = false;
+    bool first = true;
+    u32 n = 0;
+    for (u32 i = 0; i < len; ++i)
+    {
+        const char c = word[i];
+        if (c == '"' || c == '\'')
+        {
+            continue;
+        }
+        if (first)
+        {
+            first = false;
+            if (c == '$')
+            {
+                is_var = true;
+                continue;
+            }
+        }
+        if (n + 1 >= sizeof(name))
+        {
+            return nullptr;
+        }
+        name[n++] = c;
+    }
+    if (n == 0)
     {
         return nullptr;
-    }
-    for (u32 i = 0; i < n; ++i)
-    {
-        name[i] = src[i];
     }
     name[n] = '\0';
     if (is_var)

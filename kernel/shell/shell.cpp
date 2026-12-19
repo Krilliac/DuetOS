@@ -136,7 +136,7 @@ using duetos::drivers::video::ConsoleWriteln;
 
 // CmdHelp / CmdWindows / CmdTheme + ApplyThemeAndRepaint /
 // CmdWhich / CmdTime / CmdSource / CmdSysinfo / CmdRepeat /
-// CmdRebootNow / CmdHaltNow + the kCommandSet[] table + the
+// CmdRebootNow / CmdHaltNow + the
 // Prompt + Tokenize / kMaxArgs helpers + the Dispatch entry
 // point all moved to shell_dispatch.cpp. Dispatch and Prompt
 // are declared cross-TU in shell_internal.h so this TU's public
@@ -241,6 +241,60 @@ ShellSessionLiveView LiveSessionView()
         &g_history_count, &g_history_cursor,
         &g_shell_session, &g_redraw_suppressed,
     };
+}
+
+// Self-test helper: dispatch `line` with console capture into out[0..cap).
+// False when the capture could not start (the line is then not run).
+bool CaptureDispatch(char* line, char* out, u32 cap, u32* len)
+{
+    *len = 0u;
+    const bool capturing = duetos::drivers::video::ConsoleBeginCapture(out, cap, len);
+    if (capturing)
+    {
+        Dispatch(line);
+    }
+    duetos::drivers::video::ConsoleEndCapture();
+    return capturing;
+}
+
+// True when `line`'s captured output starts with `want` and $? == want_exit.
+bool CaptureStarts(char* line, const char* want, i32 want_exit)
+{
+    char out[160] = {};
+    u32 len = 0u;
+    if (!CaptureDispatch(line, out, static_cast<u32>(sizeof(out)), &len))
+    {
+        return false;
+    }
+    u32 k = 0u;
+    while (want[k] != '\0' && k < len && out[k] == want[k])
+    {
+        ++k;
+    }
+    return want[k] == '\0' && ShellLastExit() == want_exit;
+}
+
+// True when `needle` occurs in the first `len` captured console bytes.
+bool CaptureHas(const char* buf, u32 len, const char* needle)
+{
+    u32 nl = 0u;
+    while (needle[nl] != '\0')
+    {
+        ++nl;
+    }
+    for (u32 i = 0u; i + nl <= len; ++i)
+    {
+        u32 k = 0u;
+        while (k < nl && buf[i + k] == needle[k])
+        {
+            ++k;
+        }
+        if (k == nl)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace
@@ -952,11 +1006,12 @@ void ShellSelfTest()
             ok = false;
         }
 
-        // A line with more than kMaxArgs tokens is refused, not run with
-        // the extra tokens dropped (`echo` would print only 7 of them).
+        // A line with more than kMaxArgs tokens to a command that is not
+        // free-text (echo / set / alias fold theirs) is refused, not run
+        // with the extra tokens dropped.
         char args_out[96] = {};
         u32 args_len = 0u;
-        char args_line[] = "echo 1 2 3 4 5 6 7 8";
+        char args_line[] = "cat 1 2 3 4 5 6 7 8";
         const bool args_capturing =
             duetos::drivers::video::ConsoleBeginCapture(args_out, static_cast<u32>(sizeof(args_out)), &args_len);
         if (args_capturing)
@@ -976,6 +1031,158 @@ void ShellSelfTest()
             arch::SerialWrite("[shell-selftest] FAIL (max-args)\n");
             ok = false;
         }
+
+        // Quoting (shell_tokenize.h): quotes are stripped and keep inner
+        // blanks, a quoted '|' is an argument not a pipe (on either side of
+        // a real pipe too), '$NAME' stays literal while "$NAME" substitutes,
+        // a wrapper re-dispatch keeps a quoted token whole, an open quote
+        // is refused, and a quoted value keeps its trailing blank (the
+        // /etc/profile PS1 case).
+        bool quote_ok = EnvSet("W2SQ", "sub");
+        char q_line[] = "echo \"a  b\" 'c|d' '$W2SQ' \"$W2SQ\"";
+        quote_ok = CaptureStarts(q_line, "a  b c|d $W2SQ sub", 0) && quote_ok;
+        (void)EnvUnset("W2SQ");
+        char r_line[] = "repeat 1 echo 'x|y'";
+        quote_ok = CaptureStarts(r_line, "x|y", 0) && quote_ok;
+        char t_line[] = "time echo 'p|q'";
+        quote_ok = CaptureStarts(t_line, "p|q", 0) && quote_ok;
+        char g_line[] = "echo 'm|n' | grep 'm|n'";
+        quote_ok = CaptureStarts(g_line, "m|n", 0) && quote_ok;
+        char u_line[] = "echo \"open";
+        quote_ok = CaptureStarts(u_line, "SHELL: UNTERMINATED QUOTE", 2) && quote_ok;
+        char p_line[] = "set W2SP 'p> '";
+        char p_out[64] = {};
+        u32 p_len = 0u;
+        quote_ok = CaptureDispatch(p_line, p_out, static_cast<u32>(sizeof(p_out)), &p_len) && quote_ok;
+        const EnvSlot* const p_slot = EnvFind("W2SP");
+        quote_ok = quote_ok && p_slot != nullptr && StrEq(p_slot->value, "p> ");
+        (void)EnvUnset("W2SP");
+        if (!quote_ok)
+        {
+            arch::SerialWrite("[shell-selftest] FAIL (quoting)\n");
+            ok = false;
+        }
+
+        // echo takes more words than kMaxArgs (free-text fold).
+        char many_line[] = "echo w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12";
+        if (!CaptureStarts(many_line, "w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12", 0))
+        {
+            arch::SerialWrite("[shell-selftest] FAIL (variadic-echo)\n");
+            ok = false;
+        }
+
+        // set / alias take the rest of the line; an alias with several
+        // value words keeps their quoting; echo keeps a trailing `> PATH`
+        // redirect after folding its words, and a quoted '>' is text.
+        char fold_out[64] = {};
+        u32 fold_len = 0u;
+        char set_line[] = "set W2SV a b c";
+        bool fold_ok = CaptureDispatch(set_line, fold_out, static_cast<u32>(sizeof(fold_out)), &fold_len);
+        const EnvSlot* const v_slot = EnvFind("W2SV");
+        fold_ok = fold_ok && v_slot != nullptr && StrEq(v_slot->value, "a b c");
+        (void)EnvUnset("W2SV");
+        char al_set[] = "alias w2sa echo \"p  q\" r";
+        fold_ok = CaptureDispatch(al_set, fold_out, static_cast<u32>(sizeof(fold_out)), &fold_len) && fold_ok;
+        char al_run[] = "w2sa";
+        fold_ok = CaptureStarts(al_run, "p  q r", 0) && fold_ok;
+        (void)AliasUnset("w2sa");
+        char rd_line[] = "echo r1 r2 r3 > /tmp/W2SRD";
+        fold_ok = CaptureDispatch(rd_line, fold_out, static_cast<u32>(sizeof(fold_out)), &fold_len) && fold_ok;
+        char rd_cat[] = "cat /tmp/W2SRD";
+        fold_ok = CaptureStarts(rd_cat, "r1 r2 r3", 0) && fold_ok;
+        char rd_rm[] = "rm /tmp/W2SRD";
+        (void)CaptureDispatch(rd_rm, fold_out, static_cast<u32>(sizeof(fold_out)), &fold_len);
+        char gt_line[] = "echo '>'";
+        fold_ok = CaptureStarts(gt_line, ">", 0) && fold_ok;
+        if (!fold_ok)
+        {
+            arch::SerialWrite("[shell-selftest] FAIL (free-text-fold)\n");
+            ok = false;
+        }
+
+        // `help <cmd>` prints that command's usage row, `help <group>` a
+        // group, `help -k WORD` searches, and bare `help` is a group index
+        // that fits one screen; an unknown topic fails. `man <cmd>` falls
+        // back to the usage row when /etc/man has no page (wget has none -
+        // if one is ever added, switch this probe to a page-less command),
+        // and still prints the real page when there is one (ls).
+        char help_out[2048] = {};
+        u32 help_len = 0u;
+        char h_cmd[] = "help wget";
+        bool help_ok = CaptureDispatch(h_cmd, help_out, static_cast<u32>(sizeof(help_out)), &help_len) &&
+                       ShellLastExit() == 0 && CaptureHas(help_out, help_len, "wget [-O DEST] URL") &&
+                       !CaptureHas(help_out, help_len, "AVAILABLE COMMANDS");
+        char h_grp[] = "help text";
+        help_ok = CaptureDispatch(h_grp, help_out, static_cast<u32>(sizeof(help_out)), &help_len) && help_ok &&
+                  ShellLastExit() == 0 && CaptureHas(help_out, help_len, "grep PATTERN PATH");
+        char h_key[] = "help -k sha-256";
+        help_ok = CaptureDispatch(h_key, help_out, static_cast<u32>(sizeof(help_out)), &help_len) && help_ok &&
+                  ShellLastExit() == 0 && CaptureHas(help_out, help_len, "sha256sum");
+        char h_idx[] = "help";
+        help_ok = CaptureDispatch(h_idx, help_out, static_cast<u32>(sizeof(help_out)), &help_len) && help_ok &&
+                  CaptureHas(help_out, help_len, "network");
+        u32 idx_lines = 0u;
+        for (u32 k = 0u; k < help_len; ++k)
+        {
+            idx_lines += help_out[k] == '\n' ? 1u : 0u;
+        }
+        help_ok = help_ok && idx_lines >= 8u && idx_lines <= 24u;
+        char h_bad[] = "help no-such-topic";
+        help_ok = CaptureDispatch(h_bad, help_out, static_cast<u32>(sizeof(help_out)), &help_len) && help_ok &&
+                  ShellLastExit() == 1;
+        char m_fall[] = "man wget";
+        help_ok = CaptureDispatch(m_fall, help_out, static_cast<u32>(sizeof(help_out)), &help_len) && help_ok &&
+                  ShellLastExit() == 0 && CaptureHas(help_out, help_len, "wget [-O DEST] URL");
+        char m_page[] = "man ls";
+        help_ok = CaptureDispatch(m_page, help_out, static_cast<u32>(sizeof(help_out)), &help_len) && help_ok &&
+                  ShellLastExit() == 0 && CaptureHas(help_out, help_len, "Lists the children of PATH");
+        char m_bad[] = "man ..";
+        help_ok = CaptureDispatch(m_bad, help_out, static_cast<u32>(sizeof(help_out)), &help_len) && help_ok &&
+                  ShellLastExit() == 1;
+        if (!help_ok)
+        {
+            arch::SerialWrite("[shell-selftest] FAIL (help-table)\n");
+            ok = false;
+        }
+
+        // Quote rules as the script interpreter applies them, on every boot
+        // (the profile sources this script only under DUETOS_SHELL_SELFTEST):
+        // a quoted ';' in an `if` header is not the `; then` split, and a
+        // quoted `for` word stays one word.
+        char sq_line[] = "source /etc/selftest-quote.sh";
+        const bool script_ok =
+            CaptureDispatch(sq_line, help_out, static_cast<u32>(sizeof(help_out)), &help_len) &&
+            CaptureHas(help_out, help_len, "SELFTEST TAIL 1 2 3 4 5 6 7 8 9\n") &&
+            CaptureHas(help_out, help_len, "x ; y\nSELFTEST QUOTED-SEMI OK\n") &&
+            CaptureHas(help_out, help_len, "SELFTEST QFOR a b END\nSELFTEST QFOR c END\nSELFTEST QUOTE-OK\n") &&
+            !CaptureHas(help_out, help_len, "SCRIPT:");
+        (void)EnvUnset("q");
+        if (!script_ok)
+        {
+            arch::SerialWrite("[shell-selftest] FAIL (script-quoting)\n");
+            ok = false;
+        }
+
+        // A variable or alias name holding a quote, blank or '|' is refused:
+        // Dispatch would resolve it under a spelling the secret masker never
+        // looks up (shell_internal.h ShellNameValid).
+        char nm_alias[] = "alias \"'w2sn'\" login";
+        bool name_ok = CaptureStarts(nm_alias, "ALIAS: NAME CANNOT HOLD", 2) && AliasFind("'w2sn'") == nullptr;
+        char nm_set[] = "set \"'W2SN'\" login";
+        name_ok = CaptureStarts(nm_set, "SET: NAME CANNOT HOLD", 2) && EnvFind("'W2SN'") == nullptr && name_ok;
+        // An alias name that starts with '$' is refused too: the masker
+        // reads `$w2sn ...` as a variable, Dispatch would expand the alias.
+        char nm_dollar[] = "alias '$w2sn' login";
+        name_ok = CaptureStarts(nm_dollar, "ALIAS: NAME CANNOT HOLD", 2) && AliasFind("$w2sn") == nullptr && name_ok;
+        char nm_bare[] = "alias $ login";
+        name_ok = CaptureStarts(nm_bare, "ALIAS: NAME CANNOT HOLD", 2) && AliasFind("$") == nullptr && name_ok;
+        (void)AliasUnset("$w2sn");
+        (void)AliasUnset("$");
+        if (!name_ok)
+        {
+            arch::SerialWrite("[shell-selftest] FAIL (name-chars)\n");
+            ok = false;
+        }
         ok &= ShellSwitchSession(saved_sid);
 
         ok &= ConsoleMuxCloseSession(sid);
@@ -988,12 +1195,7 @@ void ShellSelfTest()
     // its new spelling unmasked.
     for (const ShellSecretVerb& v : kShellSecretVerbs)
     {
-        bool known = false;
-        for (u32 i = 0; i < kCommandCount && !known; ++i)
-        {
-            known = StrEq(kCommandSet[i], v.verb);
-        }
-        if (!known)
+        if (ShellCommandFind(v.verb) == nullptr)
         {
             arch::SerialWrite("[shell-selftest] FAIL (secret verb not a command: ");
             arch::SerialWrite(v.verb);
@@ -1006,7 +1208,8 @@ void ShellSelfTest()
     if (ok)
     {
         arch::SerialWrite("[shell-selftest] PASS (session-mux-isolation, bang-recall, alias-bound, builtin-pipe, "
-                          "dispatch-nesting, max-args, secret-verbs)\n");
+                          "dispatch-nesting, max-args, quoting, variadic-echo, free-text-fold, help-table, "
+                          "script-quoting, name-chars, secret-verbs)\n");
     }
     else
     {
