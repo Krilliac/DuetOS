@@ -7785,3 +7785,42 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
 )
 target_link_libraries(test_checkpoint_io_unlink_race PRIVATE Threads::Threads)
+# LG-netfs: SMB2 VFS helpers report partial progress (BS7), use per-mount wire
+# buffers and serialize same-mount calls (BS8), and page past 64 directory
+# replies (BS27).
+add_host_test(smb2_vfs_io_lg)
+target_compile_definitions(test_smb2_vfs_io_lg PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_smb2_vfs_io_lg
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/smb2_auth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/smb2.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+        ${_w2e_smb2_sign_srcs}
+)
+target_link_libraries(test_smb2_vfs_io_lg PRIVATE Threads::Threads)
+# LG-netfs: NFSv3 VFS helpers report partial progress (BS7), wait on a busy
+# mount (BS25), refuse UNSTABLE replies to FILE_SYNC writes (BS26), and page
+# past 64 READDIRPLUS replies (BS27).
+add_host_test(nfs_vfs_io_lg)
+target_compile_definitions(test_nfs_vfs_io_lg PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_nfs_vfs_io_lg PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/nfs.cpp")
+target_link_libraries(test_nfs_vfs_io_lg PRIVATE Threads::Threads)
+# LG-netfs U7/U8: `mount -t` / `mount -u` argument parser (header-only).
+add_host_test(mount_request_lg)
+# LG-netfs U8 (SMB2): `mount -t smb2` parser and password masking (header-only).
+add_host_test(smb2_mount_lg)
+# LG-netfs U8 (SMB2): SMB2 over direct TCP (smb2_tcp.cpp) against a fake
+# socket backend bridged to the in-memory SMB2 server.
+add_host_test(smb2_tcp_lg)
+target_compile_definitions(test_smb2_tcp_lg PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_smb2_tcp_lg
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/smb2_tcp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/smb2_auth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/smb2.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+        ${_w2e_smb2_sign_srcs}
+)
+target_link_libraries(test_smb2_tcp_lg PRIVATE Threads::Threads)

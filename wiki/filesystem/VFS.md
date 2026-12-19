@@ -134,6 +134,30 @@ the open), as does every `DirSnapshotCollectNode` caller; they no longer
 truncate silently at 64 clusters (ledger FL-66, Roadmap "FAT32 - directory
 listing caps").
 
+## Network Filesystem Backends (SMB2, NFSv3)
+
+`VfsBackend::Smb2` and `VfsBackend::Nfs3` dispatch to the VFS-facing
+helpers in `kernel/net/smb2.cpp` ([SMB2 Client](../networking/SMB2-Client.md))
+and `kernel/net/nfs.cpp`. Both follow the same rules:
+
+- Reads and writes go in 32 KiB chunks. A chunk that fails after earlier
+  chunks moved gives a short result (the bytes that moved); -1 only when
+  nothing moved. `VfsWriteNode` commits `offset + rc` to quota for any
+  `rc >= 0`.
+- NFS writes ask for `FILE_SYNC` and count a chunk only when the reply's
+  `committed` is `FILE_SYNC` (RFC 1813 3.3.7 requires it); an `UNSTABLE` or
+  `DATA_SYNC` reply ends the write there.
+- Directory streams page until the server's end marker (`STATUS_NO_MORE_FILES`,
+  READDIRPLUS `eof`). A reply that makes no progress, or 65536 pages
+  without an end, returns -1 instead of a truncated listing.
+- Each mount slot has a sleeping lock held across the whole call. A second
+  call on a busy mount waits; it fails only if the mount is gone or is
+  read-only for a mutation. Calls on different mounts run in parallel,
+  each with its own wire buffer. Task context only.
+
+Host tests: `tests/host/test_smb2_vfs_io_lg.cpp`,
+`tests/host/test_nfs_vfs_io_lg.cpp`.
+
 ## File Handles
 
 Every Win32-PE-side `FILE*` from `ucrtbase` wraps a `FILE*` struct

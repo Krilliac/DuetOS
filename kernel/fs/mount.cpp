@@ -161,8 +161,8 @@ MountId VfsMount(const char* mount_point, FsType fs_type, u32 block_handle)
             }
             else if (fs_type == FsType::Smb2)
             {
-                const net::smb2::Smb2MountInfo* m = net::smb2::Smb2GetMount(block_handle);
-                if (m != nullptr && m->read_only)
+                bool smb2_ro = false;
+                if (net::smb2::Smb2MountReadOnly(block_handle, &smb2_ro) && smb2_ro)
                 {
                     g_mounts[i].read_only = true;
                 }
@@ -295,8 +295,8 @@ MountId VfsMountSmb2Share(const char* mount_point, u32 smb2_handle, bool read_on
     {
         return kInvalidMountId;
     }
-    const net::smb2::Smb2MountInfo* m = net::smb2::Smb2GetMount(smb2_handle);
-    if (m == nullptr)
+    bool smb2_ro = false;
+    if (!net::smb2::Smb2MountReadOnly(smb2_handle, &smb2_ro))
     {
         return kInvalidMountId;
     }
@@ -305,7 +305,7 @@ MountId VfsMountSmb2Share(const char* mount_point, u32 smb2_handle, bool read_on
     {
         return kInvalidMountId;
     }
-    g_mounts[id].read_only = read_only || m->read_only;
+    g_mounts[id].read_only = read_only || smb2_ro;
     return id;
 }
 
@@ -1436,8 +1436,8 @@ bool Smb2Lookup(u32 block_handle, const char* subpath, void* out_node)
     {
         return false;
     }
-    const net::smb2::Smb2MountInfo* m = net::smb2::Smb2GetMount(block_handle);
-    if (m == nullptr)
+    bool smb2_ro = false;
+    if (!net::smb2::Smb2MountReadOnly(block_handle, &smb2_ro))
     {
         return false;
     }
@@ -1452,7 +1452,7 @@ bool Smb2Lookup(u32 block_handle, const char* subpath, void* out_node)
     out->smb2_mount_handle = block_handle;
     out->smb2_size_bytes = entry.size_bytes;
     out->smb2_is_dir = entry.is_dir;
-    out->smb2_read_only = m->read_only;
+    out->smb2_read_only = smb2_ro;
     SetBackendPathCanonical(out, subpath);
     if (out->backend_path[0] != '/')
     {
@@ -1478,8 +1478,8 @@ bool Smb2LookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel
     {
         return false;
     }
-    const net::smb2::Smb2MountInfo* m = net::smb2::Smb2GetMount(root->smb2_mount_handle);
-    if (m == nullptr)
+    bool smb2_ro = false;
+    if (!net::smb2::Smb2MountReadOnly(root->smb2_mount_handle, &smb2_ro))
     {
         return false;
     }
@@ -1499,7 +1499,7 @@ bool Smb2LookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel
     out->smb2_mount_handle = root->smb2_mount_handle;
     out->smb2_size_bytes = entry.size_bytes;
     out->smb2_is_dir = entry.is_dir;
-    out->smb2_read_only = root->smb2_read_only || m->read_only;
+    out->smb2_read_only = root->smb2_read_only || smb2_ro;
     StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
     return true;
 }

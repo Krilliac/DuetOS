@@ -299,7 +299,11 @@ writable volumes and added to `BlockOwnedRegionAdd`.
 For deliberate interop reads of foreign media (Windows ESP, Linux FAT, USB
 sticks), use the explicit opt-in read-only helpers:
 `Fat32MountForeignReadOnly(block_handle, &idx)` or
-`VfsMountForeignFat32ReadOnly(mount_point, block_handle, &idx)`. Both:
+`VfsMountForeignFat32ReadOnly(mount_point, block_handle, &idx)`. The shell
+reaches the latter (and the exFAT twin) through the admin-only
+`mount -t fat32|exfat <block-handle> <mount-point>`, which has no read-write
+option; `mount -u <mount-point>` detaches it and forgets the volume once no
+other mount point uses it (`kernel/shell/shell_netfs_mount.cpp`). Both helpers:
 
 1. Run full `ValidateGeometry` before touching the FAT or directory chains.
 2. Always register at a volume slot `>= 1` (**never slot 0**, even when no DuetOS-owned volume is present), so `Fat32Volume(0)` and boot persistence sinks can never target a foreign partition.

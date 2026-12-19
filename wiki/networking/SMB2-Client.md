@@ -18,12 +18,98 @@ lives in `kernel/net/smb2_sign.{h,cpp}` on top of `kernel/crypto/hmac`,
 `kernel/crypto/aes` and `kernel/crypto/aes_cmac`. An in-memory loopback
 server in the same TU backs the boot self-test and the host tests.
 
+## Direct TCP transport and the shell mount
+
+`kernel/net/smb2_tcp.{h,cpp}` carries SMB2 over direct TCP (MS-SMB2 2.1,
+port 445). The client already frames every PDU with the 4-byte direct-TCP
+header, so `Smb2TcpTransport` is a plain byte stream over a kernel socket,
+using the generic socket ops table the NFS transport defined
+(`nfs::NfsNetOps`, `nfs::MakeKernelNfsNetOps()` in the kernel, a fake in host
+tests).
+
+- A read or write that makes no progress for `timeout_ticks` (default
+  1000 ticks, 10 s) fails, and so do EOF, a socket error, or a backend that
+  reports more bytes than it was given. The failure is sticky
+  (`Smb2TcpSession::failed`): the stream is then out of step with the PDU
+  framing, so every later call fails at once rather than parsing the middle
+  of a reply. A dead mount is detached and mounted again.
+- At most `kSmb2TcpMaxPollIters` poll passes per call, so a backend whose
+  clock never moves cannot spin forever.
+- `Smb2TcpMount` runs connect, NEGOTIATE, NTLMv2 SESSION_SETUP (signing
+  required, as above), TREE_CONNECT `\\<a.b.c.d>\<share>` and
+  `Smb2RegisterMount`. On any failure it closes the socket and wipes the
+  client's keys. The session is caller-owned and must stay at a fixed
+  address until `Smb2UnregisterMount` has returned; only then may
+  `Smb2TcpClose` run.
+
+The production caller is the shell (`kernel/shell/shell_netfs_mount.cpp`),
+behind the `mount` admin gate:
+
+```
+mount -t smb2 [-o ro|rw] //[<domain>;]<user>@<a.b.c.d>/<share> <mount-point> <password>
+mount -u <mount-point>
+```
+
+- Read-only unless `-o rw`. Outbound only: nothing listens.
+- Options come before operands: the parser refuses a `-t` or `-o` after the
+  source, mount point or password (`mount <src> <mp> <pw> -t smb2` and
+  `mount <src> -t smb2 <mp> <pw>` are syntax errors). With `-t` required
+  first, the password is word 5 or later in every order the parser accepts.
+  The `{"mount", nullptr, nullptr, 5}` row of `kShellSecretVerbs`
+  (`kernel/shell/shell_secret_line.h`) echoes every `mount` line as `*` from
+  word 5 on, whatever word 1 is (a `$NAME` there only becomes `-t` after the
+  echo, when the dispatcher substitutes it), and keeps the line out of
+  history. Other long `mount` lines are masked from word 5 too (over-masking
+  fails safe), and no `mount` line is recorded in history. The password is used in place from argv and never
+  copied; the shell wipes its line buffers after the command.
+- Refused until the kernel RNG is seeded (`RandomIsSeeded`): the NTLMv2
+  client challenge is drawn from it.
+- `mount -u` drops the VFS entry, unregisters the mount (waits for an
+  in-flight call, wipes the keys) and closes the socket. No LOGOFF is sent;
+  closing the connection ends the session on the server.
+- Server names are not resolved: the source takes a dotted IPv4 address,
+  which is also the UNC host part.
+
 ## Threading & Locking Model
 
-None internally. A `Smb2Client` (and the module-static wire buffer it
-falls back to when `io_buf` is unset) must be used by one thread at a
-time; the VFS serialises calls per mount. No allocation, every stack
-frame stays under 4 KiB.
+A `Smb2Client` is single-threaded: one caller drives it at a time.
+Registered mounts are safe to call from several tasks:
+
+- `Smb2RegisterMount` binds the slot to its own static wire buffer
+  (`g_smb2_mount_io_bufs`, one per slot), replacing any caller-supplied
+  `io_buf`, so calls on different mounts never share a buffer.
+- `Smb2StatPath`, `Smb2ReadFile`, `Smb2WriteFile` and `Smb2ListDirStream`
+  hold the slot's sleeping lock for the whole call, transport I/O
+  included. A second call on the same mount waits; a mount that is gone
+  (also one unmounted while the caller waited) fails.
+- `Smb2UnregisterMount` and `Smb2ResetMounts` take the registry lock, then
+  the slot lock, so a session is never wiped under an in-flight call.
+- Mount handles are opaque and generation-tagged (slot + 1 in the low 3
+  bits, a per-slot generation above). A handle kept past
+  `Smb2UnregisterMount`, such as an open file's `VfsNode`, resolves to
+  nothing once its mount is gone, even after `mount -u` and a new mount
+  reuse the slot; a stale `Smb2UnregisterMount` unregisters nothing.
+- The VFS lookups in `kernel/fs/mount.cpp` read a mount's read-only flag
+  through `Smb2MountReadOnly`, under the slot lock. `Smb2GetMount` /
+  `Smb2GetMountMut` stay unlocked (self-tests, setup); `VfsMapPathFromNode`
+  in `vfs.cpp` still uses the unlocked read.
+- A standalone client with no `io_buf` leases the module fallback buffer
+  exclusively; another client waits for the holder's outermost call to
+  finish, and the holder may re-enter (session setup's best-effort LOGOFF).
+
+The locks are `NetfsSleepLock` (`kernel/net/netfs_sleep_lock.h`):
+`sync::AdaptiveMutex` in the kernel, so task context only and never under
+a spinlock. No allocation, every stack frame stays under 4 KiB.
+
+## VFS-facing results
+
+- `Smb2ReadFile` / `Smb2WriteFile` work in 32 KiB chunks. If a later chunk
+  fails, they return the bytes that already moved (a short read or write),
+  not -1, so `VfsWriteNode` commits the real size to the quota ledger. -1
+  means nothing was transferred.
+- `Smb2ListDirStream` pages QUERY_DIRECTORY until `STATUS_NO_MORE_FILES`.
+  A success reply with no entries, or 65536 pages without an end, returns
+  -1 (incomplete) rather than a truncated count.
 
 ## Message signing
 
@@ -115,6 +201,14 @@ RFC 4231, Microsoft's published SMB 3.0 / 3.1.1 KDF and signing examples,
 an on-path tamper shim, validate-negotiate downgrades, encryption
 refusal and async interims. `tests/host/test_smb2_client_wave19.cpp`
 covers protocol, NTLMv2 and mount-registry behaviour.
+`tests/host/test_smb2_vfs_io_lg.cpp` covers partial-progress results,
+listings longer than 64 pages, per-mount buffers and same-mount
+serialization (two threads over a gated loopback transport).
+`tests/host/test_smb2_tcp_lg.cpp` runs `Smb2TcpMount` and share I/O over a
+fake socket that splits every send and recv and answers `-EAGAIN` between
+them, plus the failure, timeout and sticky-failure paths.
+`tests/host/test_smb2_mount_lg.cpp` covers the `mount -t smb2` parser and
+the password masking.
 
 ## Known Limits / GAPs
 
@@ -128,6 +222,10 @@ covers protocol, NTLMv2 and mount-registry behaviour.
   large MTU, multichannel, persistent handles and directory leasing are
   not implemented.
 - No Kerberos, no multichannel, no compounding, no credits beyond 1.
+- The direct TCP transport is IPv4 only, and the shell mount takes a dotted
+  address (no name resolution, no NetBIOS-over-TCP on port 139).
+- A password containing a space or `|` cannot be typed as one shell word
+  until the shell tokenizer understands quotes.
 
 ## Related Pages
 

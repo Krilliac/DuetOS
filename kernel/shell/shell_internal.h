@@ -833,6 +833,9 @@ void CmdElevations();
 // (Fat* commands and CmdRead are queued for a follow-up slice.)
 // ---------------------------------------------------------------
 void CmdMount();
+// `mount -t ...` / `mount -u ...` (shell_netfs_mount.cpp): foreign FAT32 /
+// exFAT read-only and NFSv3 attach, detach of those mounts only.
+void CmdMountAttach(u32 argc, char** argv);
 void CmdLsblk();
 void CmdLsgpt();
 void CmdLsmod();

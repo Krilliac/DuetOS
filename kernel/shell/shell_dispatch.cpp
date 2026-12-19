@@ -2765,7 +2765,10 @@ void Dispatch(char* line)
     {
         if (!RequireAdmin("MOUNT"))
             return;
-        CmdMount();
+        if (argc > 1)
+            CmdMountAttach(argc, argv);
+        else
+            CmdMount();
         return;
     }
     if (StrEq(cmd, "lsmod"))

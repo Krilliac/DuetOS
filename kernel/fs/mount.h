@@ -89,7 +89,7 @@ MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, 
 /// `kInvalidMountId` on any failure without leaking a volume slot.
 MountId VfsMountForeignExfatReadOnly(const char* mount_point, u32 block_handle, u32* out_volume_idx = nullptr);
 
-/// Mount a registered SMB2/SMB3 share handle (`1..net::smb2::kSmb2MaxMounts`)
+/// Mount a registered SMB2/SMB3 share handle (opaque, from `Smb2RegisterMount`)
 /// into the VFS mount registry at `mount_point` (e.g. `"/smb/public"`).
 /// Validates the mount point and verifies `smb2_handle` refers to an active
 /// SMB2 mount slot before binding. Returns `kInvalidMountId` on failure.

@@ -21,6 +21,13 @@
  *   drshd   passwd|password <key>                   secret from word 2
  *   wifi    connect <ssid> [psk]                    secret from word 3
  *   bt | bluetooth  passkey <handle> <000000-999999> secret from word 3
+ *   mount   ...                                     secret from word 5
+ *           (`mount -t smb2 [-o ro|rw] <src> <mp> <password>`: the parser
+ *            in fs/mount_request.h refuses an option after an operand, so
+ *            the password is word 5 or later in every order it accepts.
+ *            Word 1 is not checked: a `$NAME` there becomes `-t` only after
+ *            the echo. Other long `mount` lines are over-masked from word
+ *            5; `mount` and `mount -u <mp>` are not masked)
  *
  * Everything from the first secret word to the end of the line is masked
  * (later words, pipe stages and flags included): the echo can never be
@@ -63,6 +70,7 @@ inline constexpr ShellSecretVerb kShellSecretVerbs[] = {
     {"login", nullptr, nullptr, 2u},   {"su", nullptr, nullptr, 2u},          {"passwd", nullptr, nullptr, 1u},
     {"useradd", nullptr, nullptr, 2u}, {"drshd", "passwd", "password", 2u},   {"wifi", "connect", nullptr, 3u},
     {"bt", "passkey", nullptr, 3u},    {"bluetooth", "passkey", nullptr, 3u}, {"unlock", "--auth-store", nullptr, 2u},
+    {"mount", nullptr, nullptr, 5u},
 };
 
 /// Alias lookup supplied by the shell: the expansion of the alias named by

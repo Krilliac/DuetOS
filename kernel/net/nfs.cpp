@@ -1,6 +1,7 @@
 #include "net/nfs.h"
 
 #include "arch/x86_64/serial.h"
+#include "net/netfs_sleep_lock.h"
 #include "debug/probes.h"
 #include "util/compiler.h"
 
@@ -30,11 +31,19 @@ constexpr u32 kMaxWireAuthFlavors = 64u;
 constexpr u32 kMaxNseconds = 1000000000u;
 constexpr u32 kLoopbackFhMagic = 0x444E4633u; // "DNF3"
 constexpr u32 kLoopbackFhBytes = 16u;
+// READDIRPLUS replies NfsListDirStream follows before it reports an
+// incomplete listing (-1). Each reply is capped at 8 KiB, so the cap allows
+// about 512 MiB of directory data; it only bounds a server that never ends.
+constexpr u32 kNfsMaxDirPages = 65536u;
 
 // Per-mount static wire buffers + serialized standalone fallback (zero heap,
 // keeps all stack frames < 2048 B and prevents cross-mount data races).
 u8 g_nfs_mount_io_bufs[kNfsMaxMounts][kDefaultIoBufBytes] = {};
 bool g_nfs_mount_busy[kNfsMaxMounts] = {};
+// One sleeping lock per mount slot, held by MountSnapshotGuard for the whole
+// operation (transport I/O included). A second caller on a busy slot waits on
+// it instead of failing (BS25). Lock order: slot lock, then g_nfs_mount_lock.
+constinit duetos::net::NetfsSleepLock g_nfs_mount_io_locks[kNfsMaxMounts] = {};
 u8 g_nfs_fallback_io_buf[kDefaultIoBufBytes] = {};
 bool g_nfs_fallback_io_busy = false;
 
@@ -692,6 +701,11 @@ struct MountSnapshot
 /// RAII lease on a mount slot: binds its exclusive per-mount I/O buffer,
 /// serializes concurrent RPCs on the same slot without holding `g_nfs_mount_lock`
 /// across transport I/O, and always commits + clears busy on scope exit.
+/// A second caller on the same slot sleeps on the slot lock until the first
+/// releases (BS25); it fails only if the mount is gone or read-only for a
+/// mutation. Task context only (the slot lock may sleep). Not re-entrant: one
+/// guard per slot per call chain. Owned by the calling stack frame; not
+/// copyable or movable.
 class MountSnapshotGuard
 {
   public:
@@ -705,27 +719,36 @@ class MountSnapshotGuard
         {
             return false;
         }
-        NfsLockGuard guard(g_nfs_mount_lock);
         const u32 idx = handle - 1u;
-        if (!g_nfs_mounts[idx].in_use || g_nfs_mount_busy[idx])
+        // Wait for any in-flight operation on this slot. The slot lock is a
+        // sleeping lock taken before (never under) g_nfs_mount_lock.
+        duetos::net::NetfsSleepLockAcquire(g_nfs_mount_io_locks[idx]);
         {
+            NfsLockGuard guard(g_nfs_mount_lock);
+            // Unmounted (or unmounted while we waited), read-only for a
+            // mutation, or marked busy by a reset path: fail, do not wait.
+            const bool usable = g_nfs_mounts[idx].in_use && !g_nfs_mount_busy[idx] &&
+                                !(require_writable && g_nfs_mounts[idx].read_only);
+            if (usable)
+            {
+                g_nfs_mount_busy[idx] = true;
+                snap.client = g_nfs_mounts[idx].client;
+                if (snap.client.io_buf == nullptr || snap.client.io_buf_cap < 1024u)
+                {
+                    snap.client.io_buf = g_nfs_mount_io_bufs[idx];
+                    snap.client.io_buf_cap = sizeof(g_nfs_mount_io_bufs[idx]);
+                }
+                snap.read_only = g_nfs_mounts[idx].read_only;
+                snap.generation = g_nfs_mounts[idx].generation;
+                snap.slot_idx = idx;
+                m_active = true;
+            }
+        }
+        if (!m_active)
+        {
+            duetos::net::NetfsSleepLockRelease(g_nfs_mount_io_locks[idx]);
             return false;
         }
-        if (require_writable && g_nfs_mounts[idx].read_only)
-        {
-            return false;
-        }
-        g_nfs_mount_busy[idx] = true;
-        snap.client = g_nfs_mounts[idx].client;
-        if (snap.client.io_buf == nullptr || snap.client.io_buf_cap < 1024u)
-        {
-            snap.client.io_buf = g_nfs_mount_io_bufs[idx];
-            snap.client.io_buf_cap = sizeof(g_nfs_mount_io_bufs[idx]);
-        }
-        snap.read_only = g_nfs_mounts[idx].read_only;
-        snap.generation = g_nfs_mounts[idx].generation;
-        snap.slot_idx = idx;
-        m_active = true;
         return true;
     }
 
@@ -736,9 +759,12 @@ class MountSnapshotGuard
             return;
         }
         m_active = false;
-        NfsLockGuard guard(g_nfs_mount_lock);
-        if (snap.slot_idx < kNfsMaxMounts)
+        if (snap.slot_idx >= kNfsMaxMounts)
         {
+            return;
+        }
+        {
+            NfsLockGuard guard(g_nfs_mount_lock);
             if (g_nfs_mounts[snap.slot_idx].in_use && g_nfs_mounts[snap.slot_idx].generation == snap.generation)
             {
                 g_nfs_mounts[snap.slot_idx].client.next_xid = snap.client.next_xid;
@@ -751,6 +777,7 @@ class MountSnapshotGuard
             }
             g_nfs_mount_busy[snap.slot_idx] = false;
         }
+        duetos::net::NetfsSleepLockRelease(g_nfs_mount_io_locks[snap.slot_idx]);
     }
 
     MountSnapshotGuard(const MountSnapshotGuard&) = delete;
@@ -3792,7 +3819,9 @@ i64 NfsReadFile(u32 handle, const char* subpath, u64 offset, u8* out_buf, usize 
         }
     }
 
-    return ok ? static_cast<i64>(total) : -1;
+    // A chunk that fails after earlier chunks landed is a short read: report
+    // the bytes delivered; -1 only when nothing was read (BS7).
+    return (ok || total > 0u) ? static_cast<i64>(total) : -1;
 }
 
 i64 NfsWriteFile(u32 handle, const char* subpath, u64 offset, const u8* data, usize len, bool create_if_missing)
@@ -3864,9 +3893,14 @@ i64 NfsWriteFile(u32 handle, const char* subpath, u64 offset, const u8* data, us
         const usize rem = len - total;
         const u32 want = static_cast<u32>((rem > kNfsIoChunkBytes) ? kNfsIoChunkBytes : rem);
         NfsWriteResult wres{};
+        // Every chunk is sent FILE_SYNC, and RFC 1813 3.3.7 requires the
+        // server to answer FILE_SYNC then. A weaker `committed` means the
+        // bytes may still be lost on a server crash, so the chunk is not
+        // counted as written (BS26). No COMMIT retry: a server that ignores
+        // FILE_SYNC is non-conforming.
         if (!NfsWrite(&lease.snap.client, file_fh, offset + static_cast<u64>(total), data + total, want,
                       NfsStableHow::FileSync, &wres) ||
-            wres.count == 0u || wres.count > want)
+            wres.count == 0u || wres.count > want || wres.committed != NfsStableHow::FileSync)
         {
             ok = false;
             break;
@@ -3874,7 +3908,9 @@ i64 NfsWriteFile(u32 handle, const char* subpath, u64 offset, const u8* data, us
         total += static_cast<usize>(wres.count);
     }
 
-    return ok ? static_cast<i64>(total) : -1;
+    // Earlier chunks are on stable storage even if a later one failed: report
+    // them so the VFS commits the real size; -1 only when nothing landed (BS7).
+    return (ok || total > 0u) ? static_cast<i64>(total) : -1;
 }
 
 bool NfsCreateFile(u32 handle, const char* subpath, u32 mode, NfsCreateMode create_mode)
@@ -3960,7 +3996,12 @@ i32 NfsListDirStream(u32 handle, const char* subpath, NfsDirEntryCallback cb, vo
     u64 dir_cookie = 0u;
     u8 cookieverf[kNfsCookieVerfBytes] = {};
     bool ok = true;
-    for (u32 page = 0u; page < 64u && !fctx.stopped; ++page)
+    bool complete = false;
+    // Page until the server reports eof (BS27). A reply that makes no
+    // progress without eof, or a server that never ends within
+    // kNfsMaxDirPages, yields an incomplete listing: report -1 rather than a
+    // silently truncated success count.
+    for (u32 page = 0u; page < kNfsMaxDirPages && !fctx.stopped; ++page)
     {
         u64 next_cookie = dir_cookie;
         bool eof = false;
@@ -3971,14 +4012,19 @@ i32 NfsListDirStream(u32 handle, const char* subpath, NfsDirEntryCallback cb, vo
             ok = false;
             break;
         }
-        if (eof || parsed == 0u || next_cookie == dir_cookie)
+        if (eof)
+        {
+            complete = true;
+            break;
+        }
+        if (parsed == 0u || next_cookie == dir_cookie)
         {
             break;
         }
         dir_cookie = next_cookie;
     }
 
-    return ok ? static_cast<i32>(fctx.delivered) : -1;
+    return (ok && (complete || fctx.stopped)) ? static_cast<i32>(fctx.delivered) : -1;
 }
 
 // ===========================================================================
