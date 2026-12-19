@@ -250,6 +250,9 @@ PPM → PNG with `pnmtopng` before committing to `docs/usability/screenshots/`.
   (cursor-init fixed this campaign).
 - `tools/test/drivers/chaos-{gui,pe,syscall}-driver.py`, `chaos-shot-probe.py` —
   chaos vectors.
+- `tools/test/check-doc-paths.sh` — fails if a `docs/usability/*.md` page names a
+  repo path that does not exist or a host-specific checkout path; run it before
+  committing edits to these docs.
 
 ---
 

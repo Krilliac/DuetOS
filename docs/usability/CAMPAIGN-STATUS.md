@@ -82,3 +82,5 @@ fidelity of the PE surface was also out of scope (evaluation §2).
    `docs/usability/2026-06-07-evaluation.md` §6. Triage every boot with
    `tools/test/boot-log-analyze.sh` (rc=0 = healthy).
 5. Read this page, then `findings.md`, then the evaluation report.
+6. Before committing edits to these docs, run `tools/test/check-doc-paths.sh`
+   (exit 0 required).

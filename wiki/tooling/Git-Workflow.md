@@ -48,6 +48,7 @@ Proofread. Run any doc generators that exist at the time:
 docs/sync-wiki.sh sync          # refresh AUTO:* sections
 tools/check-wiki-nav.sh         # validate sidebar
 tools/check-wiki-quality.sh     # quality checks
+tools/test/check-doc-paths.sh   # docs/usability: named repo paths exist, no host-specific checkout paths
 ```
 
 ### Code changes (`.h`, `.hpp`, `.c`, `.cpp`, `.rs`, `.S`,
