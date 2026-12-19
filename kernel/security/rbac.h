@@ -157,7 +157,8 @@ u32 RbacPruneOrphanMemberships();
 
 /// True while `username` has a membership change that is live but not yet in
 /// the store (a purge or a role removal whose save failed). The next purge for
-/// the name retries the save; any successful save clears every mark.
+/// the name retries the save; a successful save clears every mark set before
+/// it exported the live table (a mark set while it ran is kept).
 bool RbacPurgePending(const char* username);
 
 /// Outcome of RbacRemoveMembership.
@@ -346,6 +347,10 @@ bool RbacBootKeyReadyForTest();
 /// Host tests only: add a membership row WITHOUT the account-exists check,
 /// the way an older sealed store or a purge lost to a crash leaves one.
 bool RbacInjectStaleMembershipForTest(const char* username, RoleId role);
+/// Host tests only: run `hook` (nullptr = none) inside every tracked save, after
+/// the store write and before its pending purge marks are retired, so a test
+/// can land a concurrent failed purge in that window.
+void RbacSetAfterTrackedSaveHookForTest(void (*hook)());
 #endif
 
 /// Clear the built-in persisted sealed store (test helper for simulating a

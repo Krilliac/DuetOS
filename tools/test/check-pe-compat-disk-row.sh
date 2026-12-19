@@ -12,7 +12,9 @@
 #      (proc/pe_compat_gate.h: disk rows need smoke=ring3 + emulator).
 #   4. /fat/LINUX.ELF is gated on smoke=linux + emulator, never trusted.
 #   5. The peexec= / elfexec= boot runners arm only through
-#      BootExecRunnerEnabled (core/boot_exec_gate.h: emulator, no smoke=) and
+#      BootExecRunnerEnabled (core/boot_exec_gate.h: Debug-flavour kernel,
+#      emulator, no smoke=; the call site passes core::kIsDebugBuild, so a
+#      Release kernel in a VM never runs them) and
 #      spawn with CapSetUserLaunch() (caps and ceiling), never CapSetTrusted();
 #      peexec in RamfsSandboxRoot() (elfexec keeps the boot namespace for
 #      PT_INTERP / dlopen on /disk/0, without kCapFsWrite).
@@ -52,14 +54,19 @@ elif grep -nE 'CapSetTrusted\(|RamfsTrustedRoot\(' <<<"$linux_block"; then
 fi
 
 # 5. peexec= / elfexec= boot runners (kernel/core/boot_bringup.cpp): armed only
-#    through BootExecRunnerEnabled (core/boot_exec_gate.h: emulator + no smoke=
-#    profile), and the spawn gets the user-launch profile (see 5. above).
+#    through BootExecRunnerEnabled (core/boot_exec_gate.h: Debug kernel +
+#    emulator + no smoke= profile), and the spawn gets the user-launch profile
+#    (see 5. above). IsEmulator() is true in any VM, so the build flavour is the
+#    part that keeps Release kernels from honouring the runners.
 boot="$root/kernel/core/boot_bringup.cpp"
-if ! grep -q 'return ctx.emulator && ctx.profile_none;' "$root/kernel/core/boot_exec_gate.h" 2>/dev/null; then
+if ! grep -q 'return ctx.debug_build && ctx.emulator && ctx.profile_none;' "$root/kernel/core/boot_exec_gate.h" 2>/dev/null; then
     echo "FAIL: boot_exec_gate.h runner policy missing or changed"; fail=1
 fi
-if ! grep -q 'const bool boot_exec_allowed = duetos::core::BootExecRunnerEnabled(' "$boot"; then
+if ! grep -q 'const bool boot_exec_allowed = duetos::core::BootExecRunnerEnabled(boot_exec_ctx);' "$boot"; then
     echo "FAIL: boot runners are not gated through BootExecRunnerEnabled"; fail=1
+fi
+if ! grep -qE '^[[:space:]]*\.debug_build = duetos::core::kIsDebugBuild,' "$boot"; then
+    echo "FAIL: boot runner gate does not take core::kIsDebugBuild (Release kernels in a VM would arm them)"; fail=1
 fi
 for key in peexec elfexec; do
     var=hit; [[ $key == elfexec ]] && var=ehit

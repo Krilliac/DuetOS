@@ -3876,10 +3876,10 @@ void ElfexecDeferredTask(void*)
     // PT_INTERP through the RamfsNode* root before the Process exists, so with
     // RamfsSandboxRoot() every dynamic ELF fails to spawn ("PT_INTERP not
     // found"; tools/test/linux-dyn-smoke.sh). Without kCapFsWrite the image can
-    // read that namespace but not change it, and the runner only runs under an
-    // emulator (core/boot_exec_gate.h). Roadmap: "elfexec= boot runner -
-    // confined namespace for dynamic ELFs" (read-only loader/library graft or
-    // a per-runner namespace).
+    // read that namespace but not change it, and the runner only runs in a
+    // debug kernel under an emulator (core/boot_exec_gate.h). Roadmap:
+    // "elfexec= boot runner - confined namespace for dynamic ELFs" (read-only
+    // loader/library graft or a per-runner namespace).
     // Frame budget: kFrameBudgetTrusted, as the LINUXEXEC shell twin uses for
     // dynamic ELFs; it is a resource limit, not authority.
     duetos::core::CapSet spawn_caps = duetos::core::CapSetUserLaunch();
@@ -5196,15 +5196,20 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
             return nullptr;
         };
         // Both runners spawn an image read off a volume (possibly removable
-        // media) before login: only under an emulator, on the harnesses'
-        // desktop boot (no smoke=), never on bare metal (core/boot_exec_gate.h).
-        const bool boot_exec_allowed = duetos::core::BootExecRunnerEnabled(
-            {duetos::arch::IsEmulator(), duetos::test::SmokeProfileGet() == duetos::test::SmokeProfile::None});
+        // media) before login: only in a Debug kernel (folded out of Release
+        // at compile time), under an emulator, on the harnesses' desktop boot
+        // (no smoke=), never on bare metal (core/boot_exec_gate.h).
+        const duetos::core::BootExecRunContext boot_exec_ctx{
+            .debug_build = duetos::core::kIsDebugBuild,
+            .emulator = duetos::arch::IsEmulator(),
+            .profile_none = duetos::test::SmokeProfileGet() == duetos::test::SmokeProfile::None,
+        };
+        const bool boot_exec_allowed = duetos::core::BootExecRunnerEnabled(boot_exec_ctx);
         const char* hit = find_param("peexec=");
         if (hit != nullptr && !boot_exec_allowed)
         {
-            SerialWrite("[peexec] refused: boot runners run only under an emulator with no smoke= profile "
-                        "(the image is unauthenticated volume content)\n");
+            SerialWrite("[peexec] refused: boot runners run only in a debug kernel under an emulator with no "
+                        "smoke= profile (the image is unauthenticated volume content)\n");
             hit = nullptr;
         }
         if (hit != nullptr)
@@ -5296,8 +5301,8 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
         const char* ehit = find_param("elfexec=");
         if (ehit != nullptr && !boot_exec_allowed)
         {
-            SerialWrite("[elfexec] refused: boot runners run only under an emulator with no smoke= profile "
-                        "(the image is unauthenticated volume content)\n");
+            SerialWrite("[elfexec] refused: boot runners run only in a debug kernel under an emulator with no "
+                        "smoke= profile (the image is unauthenticated volume content)\n");
             ehit = nullptr;
         }
         if (ehit != nullptr)

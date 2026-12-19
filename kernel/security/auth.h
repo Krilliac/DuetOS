@@ -346,8 +346,11 @@ using AuthSessionChangeHook = void (*)(u64 session_generation);
 void AuthSetSessionChangeHook(AuthSessionChangeHook hook);
 
 /// Create a new account. Returns false if the table is full, the
-/// username already exists, the name is empty, exceeds the length
-/// cap, or contains a non-printable / whitespace character.
+/// username already exists (or another AuthAddUser is creating it), the
+/// name is empty, exceeds the length cap, or contains a non-printable /
+/// whitespace character; while AuthAccountTableBlocked(); and when the
+/// name's stale RBAC rows cannot be purged from the store. The purge runs
+/// before the account exists, so nothing sees or saves it until then.
 /// Caller-side policy (only Admin may call this) is enforced by
 /// the shell command, not here — the kernel API is pure data.
 bool AuthAddUser(const char* username, const char* password, AuthRole role);
@@ -510,6 +513,14 @@ bool AuthLoadPersisted();
 /// default accounts, the store is kept untouched, and AuthSavePersisted
 /// refuses until an admin calls AuthReplaceUnreadableStore.
 bool AuthPersistenceBlocked();
+
+/// True while the attached sealed AUTH.DUE exists but is unusable this boot
+/// (AuthSealedAttach::Blocked: unreadable, rolled back, counter or I/O error)
+/// and no admin has replaced it: the account table is RAM-only seeded defaults
+/// while durable accounts exist, so AuthAddUser refuses every create (their
+/// RBAC.DUE rows are keyed by name). False for a locked (Unavailable) store and
+/// for MigrationFailed (no AUTH.DUE yet). Boot self-tests skip account legs.
+bool AuthAccountTableBlocked();
 
 /// Outcome of AuthReplaceUnreadableStore.
 enum class AuthReplaceResult : u8

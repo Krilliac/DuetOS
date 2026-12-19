@@ -405,19 +405,52 @@ again after the add so a racing `userdel` cannot leave an orphan row).
 `AuthDeleteUser` and `AuthAddUser` both drop every membership row for the name
 after releasing `g_auth_lock` (lock order: never auth -> rbac), so a new account
 always starts with no roles whatever an older sealed `RBAC.DUE`, a crash or the
-attach order left behind. The purge fails closed: `RbacRemoveAllMemberships`
+attach order left behind. `AuthAddUser` purges *before* the account exists: it
+first claims the name in a reservation table under `g_auth_lock` (refusing an
+existing name, a second create of the same name and a full table; a claim holds
+a table slot), then purges, hashes the password, and turns the claim into the
+account in one hold. A claimed name is not an account: no lookup, login, export
+or auth save sees it and `RbacAddMembership` refuses it, so no save made by
+another admin's `userdel` / `passwd` or a hash-upgrade login can persist the
+account before its stale rows are gone, and there is nothing to roll back. The
+purge fails closed: `RbacRemoveAllMemberships`
 reports `PersistFailed` when the sealed store could not be rewritten, the name
 is then marked purge-pending (retried on the next call for it and on any later
-successful save), `AuthAddUser` rolls the new account back and refuses it while
-the old row may still be in the store, and `AuthDeleteUser` logs a warning (the
-account is deleted either way). `RbacPruneOrphanMemberships` drops every row
+successful save that exported the live table after the mark), `AuthAddUser`
+releases its claim and refuses the account while the old row may still be in
+the store, and `AuthDeleteUser` logs a warning (the
+account is deleted either way). Each purge-pending mark carries a sequence
+number; `SaveTracked` reads the sequence before `RbacSavePersisted` exports the
+table and, on success, retires only marks no newer than that, so a purge whose
+own save failed while another save was finishing keeps its mark (the store just
+written still holds its row). `RbacPruneOrphanMemberships` drops every row
 whose name has no account and persists the result; it runs in `RbacInit` after a
 restore, and after `SealBootAttach` restores `RBAC.DUE` only when the account
 table itself came from the durable auth store (a prune against auth's seeded
 defaults would delete real rows; `tests/host/test_seal_boot_s4.cpp`
 `TestOrphanPruneOnlyAfterDurableRestores` pins all 16 auth x RBAC attach
-outcomes). If a rollback finds a session already opened on the new account, it
-ends it and fires the session-change hook.
+outcomes).
+
+While the sealed `AUTH.DUE` exists but is attached unusable for the boot (it
+does not authenticate, is rolled back, or the counter / volume errors;
+`AuthAccountTableBlocked()`), the account table
+is the RAM-only seeded one while `RBAC.DUE` may have been restored and stays
+writable. Because rows are keyed by name, a RAM-only account named like a
+durable one would purge that account's stored rows, and roles granted to it
+would be saved and apply to the durable account at the next boot. `AuthAddUser`
+therefore refuses every new account in that state (the auth-side twin of the
+`RBAC.DUE` rule below), checked at the claim and again at the insert. An admin
+who replaces the blocked store (`unlock --auth-store`,
+`AuthReplaceUnreadableStore`) makes the table durable and creates work again.
+The locked mode (`AuthSealedStoreUnavailable`) is not refused: RBAC is locked
+with it. Neither is `MigrationFailed` (no `AUTH.DUE` yet, so no durable account
+shares a name with a RAM one). Boot self-tests that create accounts skip those
+legs in this state instead of panicking. Attaching `RBAC.DUE` read-only instead was ruled out (see
+Design-Decisions): it drops the durable role policies for the boot and could not
+purge stale rows after the auth store is replaced. GAP: role grants and
+`userdel` on the seeded `admin` / `guest` in that state still write `RBAC.DUE`
+rows for the durable accounts of those names; the local-console admin who can do
+that can also replace the auth store, so it is no wider authority.
 
 While `RBAC.DUE` is attached but blocked for the boot (it does not
 authenticate, is rolled back, or the counter / volume errors), the live table
@@ -453,7 +486,8 @@ intentional grant): review with `roles` and `roledel`.
 `kCapDebug`. Tests: `tests/host/test_auth_persist_wave22.cpp`
 (`TestRbacMembershipsFollowAccounts`, `TestRbacBlockedStoreRefusesNewAccounts`,
 `TestRbacRoleRemovalThatCannotPersistIsReported`,
-`TestAuthAddUserRollbackEndsSessionOnTheAccount`),
+`TestAuthAddUserPurgeWindowHidesAccount`, `TestBlockedAuthStoreRefusesNewAccounts`,
+`TestConcurrentFailedPurgeMarkSurvivesSave`), `tests/host/test_auth_sealed_s4.cpp`,
 `tools/test/check-shell-authz-lines.sh`.
 
 ## Related pages

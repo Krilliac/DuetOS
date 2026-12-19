@@ -178,10 +178,19 @@ bool RemoveAllMembershipsLocked(const char* username, bool* out_should_persist)
 // table is already purged, so any later successful save repairs the store;
 // until one succeeds, an account of that name must not be created (it would
 // inherit the old row after a reboot). A full list sets the overflow flag,
-// which treats every name as pending. Guarded by g_rbac_lock.
+// which treats every name as pending. Each mark carries the mark sequence
+// number current when it was (last) set, so a save retires only marks older
+// than its export (SaveTracked). Guarded by g_rbac_lock.
 char g_purge_pending[kRbacMaxMemberships][duetos::core::kAuthNameMax];
+u64 g_purge_pending_seq[kRbacMaxMemberships];
 u32 g_purge_pending_count = 0;
 bool g_purge_pending_overflow = false;
+u64 g_purge_overflow_seq = 0;
+u64 g_purge_mark_seq = 0;
+
+#if defined(DUETOS_HOST_TEST)
+void (*g_after_tracked_save_hook)() = nullptr;
+#endif
 
 bool PurgePendingLocked(const char* username)
 {
@@ -197,27 +206,61 @@ bool PurgePendingLocked(const char* username)
 
 void PurgePendingAddLocked(const char* username)
 {
-    if (PurgePendingLocked(username))
-        return;
+    const u64 seq = ++g_purge_mark_seq;
+    for (u32 i = 0; i < g_purge_pending_count; ++i)
+    {
+        if (StrEqual(g_purge_pending[i], username))
+        {
+            g_purge_pending_seq[i] = seq; // re-marked after a newer removal
+            return;
+        }
+    }
     if (g_purge_pending_count >= kRbacMaxMemberships)
     {
         g_purge_pending_overflow = true;
+        g_purge_overflow_seq = seq;
         return;
     }
     StrCopy(g_purge_pending[g_purge_pending_count], username, duetos::core::kAuthNameMax);
+    g_purge_pending_seq[g_purge_pending_count] = seq;
     ++g_purge_pending_count;
 }
 
-// RbacSavePersisted that retires the pending purges on success: the store was
-// just rewritten from the live table, which no longer holds those rows.
+// RbacSavePersisted that retires pending purges on success. A mark is set only
+// after the live-table change it records, so a mark no newer than `cutoff`
+// (read before the save exports the live table) is in the store just written.
+// A mark set while the save ran (a concurrent purge whose own save failed) may
+// record a change the export missed: it is kept for the next save.
 bool SaveTracked()
 {
+    u64 cutoff = 0;
+    {
+        sync::SpinLockGuard guard(g_rbac_lock);
+        cutoff = g_purge_mark_seq;
+    }
     const bool ok = RbacSavePersisted();
+#if defined(DUETOS_HOST_TEST)
+    if (g_after_tracked_save_hook != nullptr)
+        g_after_tracked_save_hook();
+#endif
     if (ok)
     {
         sync::SpinLockGuard guard(g_rbac_lock);
-        g_purge_pending_count = 0;
-        g_purge_pending_overflow = false;
+        u32 kept = 0;
+        for (u32 i = 0; i < g_purge_pending_count; ++i)
+        {
+            if (g_purge_pending_seq[i] <= cutoff)
+                continue;
+            if (kept != i)
+            {
+                StrCopy(g_purge_pending[kept], g_purge_pending[i], duetos::core::kAuthNameMax);
+                g_purge_pending_seq[kept] = g_purge_pending_seq[i];
+            }
+            ++kept;
+        }
+        g_purge_pending_count = kept;
+        if (g_purge_pending_overflow && g_purge_overflow_seq <= cutoff)
+            g_purge_pending_overflow = false;
     }
     return ok;
 }
@@ -361,6 +404,11 @@ bool RbacInjectStaleMembershipForTest(const char* username, RoleId role)
 {
     sync::SpinLockGuard guard(g_rbac_lock);
     return AddMembershipLocked(username, role, nullptr);
+}
+
+void RbacSetAfterTrackedSaveHookForTest(void (*hook)())
+{
+    g_after_tracked_save_hook = hook;
 }
 #endif
 
@@ -1001,6 +1049,12 @@ void RbacSelfTest()
     const RoleId sandbox_id = RbacFindRole("sandbox");
     if (RbacAddMembership("rbac-st-ghost", sandbox_id))
         Panic("rbac", "self-test: membership granted to a name with no account");
+    if (duetos::core::AuthAccountTableBlocked())
+    {
+        arch::SerialWrite("[rbac] self-test: account-create leg SKIP (auth store unusable: no account can be "
+                          "created)\n");
+    }
+    else
     {
         // A stale row, as an older sealed store or a lost purge would leave it.
         {

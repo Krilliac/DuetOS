@@ -14,6 +14,13 @@
  * FAT32 volume holds it (removable media included) and spawn it before anyone
  * logs in. Those bytes are unauthenticated, so the runners follow the rule for
  * every volume-sourced autospawn (proc/pe_compat_gate.h, opus-sec-authz:2):
+ *   - they exist only in Debug-flavour kernels (core::kIsDebugBuild, from
+ *     CMAKE_BUILD_TYPE): every harness boots x86_64-debug (tools/qemu/run.sh's
+ *     default preset, CI's tool-smokes job). A Release kernel never runs them,
+ *     in a VM or not. "Emulator" is not a harness marker: arch::IsEmulator()
+ *     is true whenever CPUID reports any hypervisor, i.e. in every VM a
+ *     release kernel may be deployed in, and a cmdline marker would be no
+ *     better (whoever writes peexec= on the cmdline can write the marker too);
  *   - they run only under an emulator, never on bare metal;
  *   - they run only on the boot their harnesses use: the full desktop boot
  *     with no smoke= profile (SmokeProfile::None). Every caller
@@ -34,13 +41,14 @@ namespace duetos::core
 
 struct BootExecRunContext
 {
-    bool emulator;     // arch::IsEmulator()
+    bool debug_build;  // core::kIsDebugBuild (compile-time: folds the runners out of Release)
+    bool emulator;     // arch::IsEmulator(): any CPUID hypervisor bit, so true in every VM
     bool profile_none; // test::SmokeProfileGet() == test::SmokeProfile::None
 };
 
 constexpr bool BootExecRunnerEnabled(const BootExecRunContext& ctx)
 {
-    return ctx.emulator && ctx.profile_none;
+    return ctx.debug_build && ctx.emulator && ctx.profile_none;
 }
 
 } // namespace duetos::core

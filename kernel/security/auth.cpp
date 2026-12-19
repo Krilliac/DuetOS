@@ -76,6 +76,16 @@ constinit duetos::sync::SpinLock g_auth_lock = {
 
 constinit Account g_accounts[kAuthMaxAccounts] = {};
 
+// Names an AuthAddUser has claimed but not yet inserted: it purges the name's
+// RBAC rows between the claim and the insert, outside g_auth_lock. A reserved
+// name is not an account: no lookup, login, export or save sees it, so nothing
+// can use or persist it before its stale rows are gone. It does refuse a second
+// create of the same name, and it holds a table slot (active accounts plus
+// reservations never exceed kAuthMaxAccounts). The owning AuthAddUser always
+// releases its entry before returning. Guarded by g_auth_lock.
+constinit char g_reserved_names[kAuthMaxAccounts][kAuthNameMax] = {};
+constinit u32 g_reserved_count = 0;
+
 struct Session
 {
     bool active;
@@ -214,6 +224,11 @@ enum class SealedMode : u8
 };
 SealedMode g_sealed_mode = SealedMode::None;
 AuthSealedStore g_sealed_store{};
+// An attached AUTH.DUE exists but was not adopted this boot (AuthSealedAttach::
+// Blocked: unreadable, rolled back, counter or I/O error), so durable accounts
+// exist that the RAM table does not hold. Not set for MigrationFailed (no store
+// yet). Cleared when an admin replaces the store. Guarded by g_auth_lock.
+bool g_sealed_store_unusable = false;
 bool g_restored_public_key = false;
 
 // In-kernel sealed snapshot fallback store (used when RamVol is unavailable
@@ -722,6 +737,64 @@ u32 CountActiveAccountsLocked()
         }
     }
     return n;
+}
+
+bool NameReservedLocked(const char* username)
+{
+    for (u32 i = 0; i < g_reserved_count; ++i)
+    {
+        if (StrEqual(g_reserved_names[i], username))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The live table is not the durable account table: a sealed AUTH.DUE exists
+// and is attached but unusable this boot (it does not authenticate, is rolled
+// back, or the counter / volume errors), so the RAM table holds seeded defaults
+// and nothing is saved. RBAC.DUE may still be live, and its rows are keyed by
+// name: a RAM-only account named like a durable one would purge that account's
+// stored rows, and roles granted to it would be saved and apply to the durable
+// account at the next boot. Mirrors rbac_internal::DurableStoreBlocked.
+// Not this case: an Unavailable (locked) store, where RBAC is locked with it,
+// and MigrationFailed, where no AUTH.DUE exists, so no durable account does.
+bool DurableAccountTableBlockedLocked()
+{
+    return g_sealed_mode == SealedMode::Attached && g_persist_blocked && g_sealed_store_unusable;
+}
+
+// Claim `username` for an AuthAddUser: false when it is an account, already
+// claimed, or no slot is left for it.
+bool ReserveNameLocked(const char* username)
+{
+    if (FindAccountLocked(username) != nullptr || NameReservedLocked(username) ||
+        CountActiveAccountsLocked() + g_reserved_count >= kAuthMaxAccounts)
+    {
+        return false;
+    }
+    StrCopy(g_reserved_names[g_reserved_count], username, kAuthNameMax);
+    ++g_reserved_count;
+    return true;
+}
+
+void ReleaseNameLocked(const char* username)
+{
+    for (u32 i = 0; i < g_reserved_count; ++i)
+    {
+        if (StrEqual(g_reserved_names[i], username))
+        {
+            const u32 last = g_reserved_count - 1u;
+            if (i != last)
+            {
+                StrCopy(g_reserved_names[i], g_reserved_names[last], kAuthNameMax);
+            }
+            SecureZero(g_reserved_names[last], kAuthNameMax);
+            g_reserved_count = last;
+            return;
+        }
+    }
 }
 
 void PopulateViewLocked(const Account* a, u64 now_ns, AccountView* view)
@@ -1695,13 +1768,45 @@ bool AuthAddUser(const char* username, const char* password, AuthRole role)
         return false;
     }
 
-    // Quick pre-check before spending Argon2id CPU/heap on a duplicate or full table.
+    char name_copy[kAuthNameMax] = {};
+    StrCopy(name_copy, username, kAuthNameMax);
+
+    // Claim the name first: a duplicate, a second create of the same name or a
+    // full table is refused before any RBAC write or Argon2id work, and so is
+    // every create while the durable account table is blocked this boot.
+    bool table_blocked = false;
+    bool claimed = false;
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);
-        if (FindAccountLocked(username) != nullptr || AllocAccountLocked() == nullptr)
+        table_blocked = DurableAccountTableBlockedLocked();
+        claimed = !table_blocked && ReserveNameLocked(name_copy);
+    }
+    if (table_blocked)
+    {
+        KLOG_WARN("auth", "account not created: the auth store is attached but blocked this boot (RAM-only table)");
+        return false;
+    }
+    if (!claimed)
+    {
+        return false;
+    }
+
+    // RBAC memberships are keyed by name. A new account never inherits rows
+    // left by an earlier account with this name, an older sealed RBAC store,
+    // or a delete whose purge did not persist. The purge runs before the
+    // account exists (g_auth_lock released; order: never g_auth_lock ->
+    // g_rbac_lock): no login, save or export sees the name meanwhile and
+    // RbacAddMembership refuses a name that is not an account, so nothing can
+    // persist the account before its rows are gone, and a purge that cannot be
+    // persisted leaves nothing to roll back.
+    if (duetos::security::RbacRemoveAllMemberships(name_copy) == duetos::security::RbacPurgeResult::PersistFailed)
+    {
         {
-            return false;
+            duetos::sync::SpinLockGuard guard(g_auth_lock);
+            ReleaseNameLocked(name_copy);
         }
+        KLOG_WARN("auth", "account not created: stale RBAC memberships could not be purged from the store");
+        return false;
     }
 
     // Derive password hash OUTSIDE g_auth_lock.
@@ -1709,18 +1814,17 @@ bool AuthAddUser(const char* username, const char* password, AuthRole role)
     staged.in_use = true;
     staged.role = role;
     SetAccountPassword(&staged, password);
-    StrCopy(staged.name, username, kAuthNameMax);
+    StrCopy(staged.name, name_copy, kAuthNameMax);
     staged.created_ns = NowNs();
 
     bool inserted = false;
-    bool has_password = staged.has_password;
+    const bool has_password = staged.has_password;
     bool should_persist = false;
-    char name_copy[kAuthNameMax] = {};
-    StrCopy(name_copy, staged.name, kAuthNameMax);
-
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);
-        if (FindAccountLocked(username) == nullptr)
+        // Publish: the claim becomes the account in one hold.
+        ReleaseNameLocked(name_copy);
+        if (!DurableAccountTableBlockedLocked() && FindAccountLocked(name_copy) == nullptr)
         {
             Account* a = AllocAccountLocked();
             if (a != nullptr)
@@ -1736,39 +1840,6 @@ bool AuthAddUser(const char* username, const char* password, AuthRole role)
 
     if (!inserted)
     {
-        return false;
-    }
-
-    // RBAC memberships are keyed by name. A new account never inherits rows
-    // left by an earlier account with this name, an older sealed RBAC store,
-    // or a delete whose purge did not persist. g_auth_lock is released here
-    // (order: never g_auth_lock -> g_rbac_lock). If the old row cannot be
-    // removed from the sealed store the account is rolled back: it would
-    // otherwise inherit the row's roles after the next boot.
-    if (duetos::security::RbacRemoveAllMemberships(name_copy) == duetos::security::RbacPurgeResult::PersistFailed)
-    {
-        bool ended_session = false;
-        {
-            duetos::sync::SpinLockGuard guard(g_auth_lock);
-            Account* a = FindAccountLocked(name_copy);
-            if (a != nullptr)
-            {
-                // The account was visible between the insert and here, so a
-                // login could have opened a session on it: end that session in
-                // the same hold, as AuthDeleteUser does.
-                if (g_session.active && StrEqual(g_session.name, a->name))
-                {
-                    ended_session = EndSessionLocked();
-                }
-                SecureZero(a, sizeof(Account));
-            }
-        }
-        NotifySessionChange();
-        if (ended_session)
-        {
-            KLOG_INFO("auth", "session end");
-        }
-        KLOG_WARN("auth", "account not created: stale RBAC memberships could not be purged from the store");
         return false;
     }
 
@@ -2783,6 +2854,7 @@ bool SavePersistedHeld(bool replace_unreadable, const ReplaceAuthority* authorit
         {
             duetos::sync::SpinLockGuard guard(g_auth_lock);
             g_persist_blocked = false;
+            g_sealed_store_unusable = false; // the RAM table is now the durable one
         }
         return sealed_ok;
     }
@@ -2931,6 +3003,12 @@ bool AuthPersistenceBlocked()
     return g_persist_blocked;
 }
 
+bool AuthAccountTableBlocked()
+{
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    return DurableAccountTableBlockedLocked();
+}
+
 AuthReplaceResult AuthReplaceUnreadableStore(AuthChannel from, const char* password)
 {
     char admin_name[kAuthNameMax] = {};
@@ -3026,10 +3104,13 @@ AuthSealedAttach AuthAttachSealedStore(const AuthSealedStore& store)
             }
             result = SavePersistedHeld(false, nullptr) ? AuthSealedAttach::Migrated : AuthSealedAttach::MigrationFailed;
         }
-        if (result != AuthSealedAttach::Restored && result != AuthSealedAttach::Migrated)
         {
             duetos::sync::SpinLockGuard guard(g_auth_lock);
-            g_persist_blocked = true; // RAM-only; the store is kept as it is
+            if (result != AuthSealedAttach::Restored && result != AuthSealedAttach::Migrated)
+            {
+                g_persist_blocked = true; // RAM-only; the store is kept as it is
+            }
+            g_sealed_store_unusable = result == AuthSealedAttach::Blocked;
         }
     }
 
@@ -3061,6 +3142,7 @@ void AuthSealedStoreUnavailable()
     g_sealed_mode = SealedMode::Unavailable;
     g_sealed_store = AuthSealedStore{};
     g_persist_blocked = true;
+    g_sealed_store_unusable = false;
 }
 
 #if defined(DUETOS_HOST_TEST)
@@ -3070,6 +3152,7 @@ void AuthSealedResetForTest()
     duetos::sync::SpinLockGuard guard(g_auth_lock);
     g_sealed_mode = SealedMode::None;
     g_sealed_store = AuthSealedStore{};
+    g_sealed_store_unusable = false;
 }
 #endif
 
@@ -3103,6 +3186,11 @@ void AuthPersistSelfTest()
         // Restored store holding an operator password: nothing to prove
         // against, and the probe must not disturb the operator's store.
         duetos::arch::SerialWrite("[auth-persist-selftest] SKIP (restored store, admin credential unknown)\n");
+        return;
+    }
+    if (AuthAccountTableBlocked())
+    {
+        duetos::arch::SerialWrite("[auth-persist-selftest] SKIP (auth store unusable: no account can be created)\n");
         return;
     }
     auto cleanup_default = []()
@@ -3284,6 +3372,11 @@ void AuthSnapshotSelfTest()
         duetos::arch::SerialWrite("[auth-snapshot-selftest] SKIP (restored store, admin credential unknown)\n");
         return;
     }
+    if (AuthAccountTableBlocked())
+    {
+        duetos::arch::SerialWrite("[auth-snapshot-selftest] SKIP (auth store unusable: no account can be created)\n");
+        return;
+    }
     KASSERT(AuthAddUser("snapseed", "snapseed-pw", AuthRole::User), "auth/snapshot",
             "self-test: failed to seed snapseed");
 
@@ -3353,6 +3446,11 @@ void AuthLazyMigrationSelfTest()
     // a PBKDF2-tagged V2 record that hashes the same plaintext
     // password. This simulates a record imported from a legacy
     // V1 / V2-PBKDF2 snapshot.
+    if (AuthAccountTableBlocked())
+    {
+        duetos::arch::SerialWrite("[auth-lazy-selftest] SKIP (auth store unusable: no account can be created)\n");
+        return;
+    }
     const char* pw = "lazy-up-pw";
     const u32 pw_len = BoundedStrLenU32(pw);
     KASSERT(AuthAddUser("lazyprobe", pw, AuthRole::User), "auth/lazy-migrate", "self-test: failed to add lazyprobe");
@@ -3479,6 +3577,13 @@ void AuthSelfTest()
     // The guest probe above counted one failure; keep the seed state clean.
     (void)AuthUnlockUser("guest");
 
+    if (AuthAccountTableBlocked())
+    {
+        duetos::arch::SerialWrite("[auth-selftest] lockout leg SKIP (auth store unusable: no account can be "
+                                  "created)\n");
+        KLOG_INFO("auth", "self-test OK");
+        return;
+    }
     // Lockout state machine: drive a probe account through the
     // threshold, confirm it locks, confirm AuthUnlockUser releases
     // it, confirm a successful verify after unlock zeros the

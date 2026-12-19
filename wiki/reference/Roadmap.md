@@ -664,6 +664,19 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md); the wiki's KDF
   full-screen surface. (v0 broker + role table + grace cache +
   CLI/GUI prompt + `NtAdjustPrivilegesToken` facade routing
   landed.)
+- **Memberships bound to an account, not a name (residual).** RBAC rows are
+  keyed by name. (1) `RbacAddMembership` checks `AuthAccountExists` before and
+  after the add; a `userdel` plus a new `useradd` of the same name that both
+  finish between the first check and the add put the grant meant for the old
+  account on the new one (all three are admin actions). (2) While `AUTH.DUE` is
+  attached but blocked, `AuthAddUser` refuses, but `roleadd` / `roledel` /
+  `userdel` on the seeded `admin` / `guest` still write `RBAC.DUE` rows that
+  apply to the durable accounts of those names. Work: (1) an in-RAM account
+  incarnation number set at insert (no sealed-format change; a persisted
+  per-row id was rejected in Design-Decisions), read by `RbacAddMembership`
+  before the add and compared after it; (2) refuse RBAC membership writes while
+  the auth table is attached but blocked, like `AuthAddUser`. Acceptance: host
+  tests for both interleavings in `tests/host/test_auth_persist_wave22.cpp`.
 
 ### Network Status — real RF scan
 
@@ -958,7 +971,7 @@ not done.
 - **Today (GAP, deliberate):** `ElfexecDeferredTask`
   (`kernel/core/boot_bringup.cpp`) spawns the volume image with
   `CapSetUserLaunch()` but in `RamfsTrustedRoot()`, so the image can read the
-  whole boot namespace (no `kCapFsWrite`; emulator-only gate in
+  whole boot namespace (no `kCapFsWrite`; debug-kernel, emulator-only gate in
   `kernel/core/boot_exec_gate.h`). With `RamfsSandboxRoot()` every dynamic ELF
   fails to spawn: `SpawnElfLinux` loads `PT_INTERP` through the `RamfsNode*`
   root before the Process exists, and the sandbox root does not graft

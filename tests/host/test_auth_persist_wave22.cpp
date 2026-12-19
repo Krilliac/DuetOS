@@ -1553,6 +1553,105 @@ void TestRbacBlockedStoreRefusesNewAccounts()
     RbacInit();
 }
 
+// The sealed AUTH.DUE is attached but blocked this boot (it does not
+// authenticate): the account table is the RAM-only seeded one, while RBAC.DUE
+// was restored and holds rows of durable accounts, keyed by name. A RAM-only
+// account named like a durable one would purge that account's stored rows, and
+// roles granted to it would be saved and apply to the durable account at the
+// next boot. So no account is created until an admin replaces the auth store.
+struct PlainSealedBlob
+{
+    std::vector<u8> blob;
+    u32 saves = 0;
+};
+
+duetos::security::RbacSealedLoad PlainRbacLoad(void* ctx, u8* plain, u32 cap, u32* out_len)
+{
+    auto* s = static_cast<PlainSealedBlob*>(ctx);
+    if (s->blob.empty())
+        return duetos::security::RbacSealedLoad::NoStore;
+    if (s->blob.size() > cap)
+        return duetos::security::RbacSealedLoad::IoError;
+    std::memcpy(plain, s->blob.data(), s->blob.size());
+    *out_len = static_cast<u32>(s->blob.size());
+    return duetos::security::RbacSealedLoad::Ok;
+}
+
+bool PlainSealedSave(void* ctx, const u8* plain, u32 len)
+{
+    auto* s = static_cast<PlainSealedBlob*>(ctx);
+    ++s->saves;
+    s->blob.assign(plain, plain + len);
+    return true;
+}
+
+duetos::core::AuthSealedLoad UnreadableAuthLoad(void*, u8*, u32, u32*)
+{
+    return duetos::core::AuthSealedLoad::Unreadable;
+}
+
+void TestBlockedAuthStoreRefusesNewAccounts()
+{
+    using namespace duetos::core;
+    using namespace duetos::security;
+
+    // Boot 1: carl is a durable account with a role sealed in RBAC.DUE.
+    ResetCleanAuth();
+    AuthSealedResetForTest();
+    RbacSetPersistenceBackend(nullptr);
+    RbacSealedResetForTest();
+    RbacInit();
+    const RoleId dev = RbacFindRole("developer");
+    EXPECT_NE(dev, kRbacRoleInvalid);
+    EXPECT_TRUE(AuthAddUser("carl", "carl-pw-1234", AuthRole::User));
+    PlainSealedBlob rbac_due{};
+    const RbacSealedStore rbac_store{&PlainRbacLoad, &PlainSealedSave, &rbac_due};
+    EXPECT_TRUE(RbacAttachSealedStore(rbac_store) == RbacSealedAttach::Migrated);
+    EXPECT_TRUE(RbacAddMembership("carl", dev));
+    const std::vector<u8> stored = rbac_due.blob;
+
+    // Boot 2: AUTH.DUE is blocked (seeded RAM table), RBAC.DUE restores.
+    ResetCleanAuth();
+    PlainSealedBlob auth_due{};
+    const AuthSealedStore auth_store{&UnreadableAuthLoad, &PlainSealedSave, &auth_due};
+    EXPECT_TRUE(AuthAttachSealedStore(auth_store) == AuthSealedAttach::Blocked);
+    EXPECT_TRUE(AuthPersistenceBlocked());
+    EXPECT_TRUE(AuthAccountTableBlocked());
+    RbacSealedResetForTest();
+    RbacInit();
+    EXPECT_TRUE(RbacAttachSealedStore(rbac_store) == RbacSealedAttach::Restored);
+    EXPECT_FALSE(AuthAccountExists("carl"));
+    EXPECT_TRUE(RbacIsMember("carl", dev)); // the durable carl's row
+
+    const u32 rbac_saves = rbac_due.saves;
+    EXPECT_FALSE(AuthAddUser("carl", "carl-tmp-pw-1", AuthRole::User));
+    EXPECT_FALSE(AuthAddUser("zed", "zed-tmp-pw-12", AuthRole::User));
+    EXPECT_FALSE(AuthAccountExists("carl"));
+    EXPECT_FALSE(AuthAccountExists("zed"));
+    EXPECT_TRUE(RbacIsMember("carl", dev));
+    EXPECT_EQ(rbac_due.saves, rbac_saves);
+    EXPECT_TRUE(rbac_due.blob == stored); // the durable carl's row is untouched
+
+    // An admin replaces the blocked store: the RAM table is now the durable one,
+    // creates work again and a new carl does not inherit the old row.
+    const std::string otp = AdminOtp();
+    EXPECT_TRUE(AuthChangePassword("admin", otp.c_str(), "blocked-admin-pw"));
+    EXPECT_TRUE(AuthLogin("admin", "blocked-admin-pw"));
+    EXPECT_TRUE(AuthReplaceUnreadableStore(AuthChannel::Local, "blocked-admin-pw") == AuthReplaceResult::Replaced);
+    AuthLogout();
+    EXPECT_FALSE(AuthPersistenceBlocked());
+    EXPECT_FALSE(AuthAccountTableBlocked());
+    EXPECT_TRUE(AuthAddUser("carl", "carl-new-pw-1", AuthRole::User));
+    EXPECT_FALSE(RbacIsMember("carl", dev));
+    EXPECT_TRUE(rbac_due.saves > rbac_saves);
+
+    AuthSealedResetForTest();
+    RbacSealedResetForTest();
+    RbacInit();
+    AuthSetPersistenceBackend(nullptr);
+    AuthClearPersistedForTest();
+}
+
 // A role removal whose save fails is reported, not swallowed: the role is gone
 // for this boot, the store still holds it, and the name is marked pending so the
 // next change rewrites the store.
@@ -1594,18 +1693,23 @@ void TestRbacRoleRemovalThatCannotPersistIsReported()
     RbacClearPersistedForTest();
 }
 
-// A session opened on an account between its insert and a failed purge ends
-// with the rollback (the account it names no longer exists).
-const char* g_rollback_login_pw = nullptr;
-bool g_rollback_login_ok = false;
+// A purge whose own save fails while another save is finishing keeps its mark.
+// The other save exported the live table before the row went, so the store it
+// wrote still holds the row: retiring every mark on its success would let the
+// name be recreated without a retry and inherit the row after a reboot.
+SwitchableRbacStore* g_hook_store = nullptr;
+bool g_hook_delete_ok = false;
 
-bool LoginThenRefuseRbacWrite(const char*, const duetos::u8*, duetos::u32, void*)
+void DeleteNinaWithRefusedSave()
 {
-    g_rollback_login_ok = duetos::core::AuthLogin("hank", g_rollback_login_pw);
-    return false;
+    // One shot: the nested purge below runs a tracked save of its own.
+    duetos::security::RbacSetAfterTrackedSaveHookForTest(nullptr);
+    g_hook_store->refuse_writes = true;
+    g_hook_delete_ok = duetos::core::AuthDeleteUser("nina");
+    g_hook_store->refuse_writes = false;
 }
 
-void TestAuthAddUserRollbackEndsSessionOnTheAccount()
+void TestConcurrentFailedPurgeMarkSurvivesSave()
 {
     using namespace duetos::core;
     using namespace duetos::security;
@@ -1617,21 +1721,126 @@ void TestAuthAddUserRollbackEndsSessionOnTheAccount()
     RbacSetPersistenceBackend(&backend);
     RbacInit();
     const RoleId dev = RbacFindRole("developer");
-    EXPECT_TRUE(RbacInjectStaleMembershipForTest("hank", dev)); // forces a purge save
+    EXPECT_NE(dev, kRbacRoleInvalid);
+    EXPECT_TRUE(AuthAddUser("nina", "nina-pw-1234", AuthRole::User));
+    EXPECT_TRUE(AuthAddUser("omar", "omar-pw-1234", AuthRole::User));
+    EXPECT_TRUE(RbacAddMembership("nina", dev)); // the store holds nina's row
 
-    RbacPersistenceBackend login_backend{&SwitchableRbacRead, &LoginThenRefuseRbacWrite, &SwitchableRbacSealKey,
+    // omar's grant saves; right after its write, nina is deleted and that
+    // purge's save is refused, marking nina.
+    g_hook_store = &store;
+    g_hook_delete_ok = false;
+    RbacSetAfterTrackedSaveHookForTest(&DeleteNinaWithRefusedSave);
+    EXPECT_TRUE(RbacAddMembership("omar", dev));
+    RbacSetAfterTrackedSaveHookForTest(nullptr);
+    EXPECT_TRUE(g_hook_delete_ok);
+    EXPECT_FALSE(AuthAccountExists("nina"));
+    EXPECT_TRUE(RbacPurgePending("nina"));
+
+    // Recreating nina retries the save first; after a reboot she has no role.
+    EXPECT_TRUE(AuthAddUser("nina", "nina-pw-5678", AuthRole::User));
+    EXPECT_FALSE(RbacPurgePending("nina"));
+    RbacInit();
+    EXPECT_FALSE(RbacIsMember("nina", dev));
+    EXPECT_TRUE(RbacIsMember("omar", dev));
+
+    g_hook_store = nullptr;
+    RbacSetPersistenceBackend(nullptr);
+    RbacClearPersistedForTest();
+    RbacInit();
+}
+
+// AuthAddUser purges the name's RBAC rows before the account exists. Probes run
+// inside that window (the RBAC store write of the purge): the account must not
+// be visible, open a session, be created a second time, or be carried to disk
+// by an unrelated auth save (another admin's passwd / userdel, a hash-upgrade
+// login). A refused purge then leaves no account after a reboot; an accepted
+// one publishes the account only afterwards.
+struct PurgeWindowProbe
+{
+    bool refuse = false;
+    bool ran = false;
+    bool visible = false;
+    bool login_ok = false;
+    bool second_create_ok = false;
+    bool auth_save_ok = false;
+};
+PurgeWindowProbe g_window_probe;
+
+bool ProbePurgeWindowRbacWrite(const char* path, const duetos::u8* data, duetos::u32 len, void* ctx)
+{
+    using namespace duetos::core;
+    PurgeWindowProbe& p = g_window_probe;
+    if (!p.ran)
+    {
+        p.ran = true;
+        p.visible = AuthAccountExists("hank");
+        p.login_ok = AuthLogin("hank", "hank-pw-1234");
+        p.second_create_ok = AuthAddUser("hank", "hank-pw-other", AuthRole::Admin);
+        p.auth_save_ok = AuthSavePersisted();
+    }
+    if (p.refuse)
+        return false;
+    return SwitchableRbacWrite(path, data, len, ctx);
+}
+
+void TestAuthAddUserPurgeWindowHidesAccount()
+{
+    using namespace duetos::core;
+    using namespace duetos::security;
+
+    MockAuthStore auth_store{};
+    AuthPersistenceBackend auth_backend{&MockAuthRead, &MockAuthWrite, &MockAuthSealKey, &auth_store};
+    AuthSetPersistenceBackend(&auth_backend);
+    AuthInit();
+    RbacSealedResetForTest();
+    SwitchableRbacStore store{};
+    RbacPersistenceBackend backend{&SwitchableRbacRead, &SwitchableRbacWrite, &SwitchableRbacSealKey, &store};
+    RbacSetPersistenceBackend(&backend);
+    RbacInit();
+    const RoleId dev = RbacFindRole("developer");
+    EXPECT_NE(dev, kRbacRoleInvalid);
+    RbacPersistenceBackend probe_backend{&SwitchableRbacRead, &ProbePurgeWindowRbacWrite, &SwitchableRbacSealKey,
                                          &store};
-    RbacSetPersistenceBackend(&login_backend);
-    g_rollback_login_pw = "hank-pw-1234";
-    g_rollback_login_ok = false;
+
+    // 1. The purge cannot be persisted: no account, now or after a reboot,
+    //    although an auth save ran inside the window.
+    EXPECT_TRUE(RbacInjectStaleMembershipForTest("hank", dev)); // forces a purge save
+    RbacSetPersistenceBackend(&probe_backend);
+    g_window_probe = PurgeWindowProbe{};
+    g_window_probe.refuse = true;
     EXPECT_FALSE(AuthAddUser("hank", "hank-pw-1234", AuthRole::User));
-    EXPECT_TRUE(g_rollback_login_ok); // the window was real
+    EXPECT_TRUE(g_window_probe.ran);
+    EXPECT_FALSE(g_window_probe.visible);
+    EXPECT_FALSE(g_window_probe.login_ok);
+    EXPECT_FALSE(g_window_probe.second_create_ok);
+    EXPECT_TRUE(g_window_probe.auth_save_ok);
     EXPECT_FALSE(AuthAccountExists("hank"));
     EXPECT_FALSE(AuthCurrentSession().active);
+    AuthInit(); // reboot: the auth store never held hank
+    EXPECT_FALSE(AuthAccountExists("hank"));
+
+    // 2. The purge persists: the account appears only after it, and is saved.
+    EXPECT_TRUE(RbacInjectStaleMembershipForTest("hank", dev));
+    g_window_probe = PurgeWindowProbe{};
+    EXPECT_TRUE(AuthAddUser("hank", "hank-pw-1234", AuthRole::User));
+    EXPECT_TRUE(g_window_probe.ran);
+    EXPECT_FALSE(g_window_probe.visible);
+    EXPECT_FALSE(g_window_probe.login_ok);
+    EXPECT_FALSE(g_window_probe.second_create_ok);
+    EXPECT_TRUE(g_window_probe.auth_save_ok);
+    EXPECT_TRUE(AuthAccountExists("hank"));
+    EXPECT_EQ(RbacAccountRoleMask("hank"), 0u);
+    EXPECT_TRUE(AuthLogin("hank", "hank-pw-1234"));
+    AuthLogout();
+    AuthInit();
+    EXPECT_TRUE(AuthAccountExists("hank"));
 
     RbacSetPersistenceBackend(nullptr);
     RbacClearPersistedForTest();
     RbacInit();
+    AuthSetPersistenceBackend(nullptr);
+    AuthClearPersistedForTest();
 }
 
 // opus-sec-authz:3: every write to the session slot is delivered to the
@@ -1772,8 +1981,10 @@ int main()
     TestRbacDeleteRecreateWithUnpersistablePurgeKeepsNoRole();
     TestRbacInitDropsStoredRowsOfMissingAccounts();
     TestRbacBlockedStoreRefusesNewAccounts();
+    TestBlockedAuthStoreRefusesNewAccounts();
     TestRbacRoleRemovalThatCannotPersistIsReported();
-    TestAuthAddUserRollbackEndsSessionOnTheAccount();
+    TestConcurrentFailedPurgeMarkSurvivesSave();
+    TestAuthAddUserPurgeWindowHidesAccount();
     TestSessionChangeHook();
     TestSelfTestsAndLockContract();
     return ::duetos_host_test::finish_main("tests/host/test_auth_persist_wave22.cpp");

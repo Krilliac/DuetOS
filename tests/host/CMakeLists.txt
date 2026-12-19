@@ -7852,7 +7852,7 @@ add_test(
     NAME pe_compat_disk_row_contract
     COMMAND bash "${CMAKE_SOURCE_DIR}/../../tools/test/check-pe-compat-disk-row.sh" "${CMAKE_SOURCE_DIR}/../.."
 )
-# peexec= / elfexec= boot runners: emulator + no smoke= profile only (core/boot_exec_gate.h); the
+# peexec= / elfexec= boot runners: Debug kernel + emulator + no smoke= profile only (core/boot_exec_gate.h); the
 # least-privilege spawn is pinned by pe_compat_disk_row_contract above.
 add_host_test(boot_exec_gate)
 # opus-sec-authz:1: shell env/alias slots are owned by the console+session that wrote them (owner-filtered table ops).

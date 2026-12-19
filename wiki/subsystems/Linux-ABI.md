@@ -347,8 +347,9 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   than stalling. The wait is bounded at about 180 s, which covers a debug TCG
   boot, and running out also logs a WARN naming the missing condition, then
   goes ahead. With the disk already probed, the spawn follows the mount loop
-  within one 100 ms poll. Both runners arm only under an emulator on a boot
-  with no `smoke=` profile (`kernel/core/boot_exec_gate.h`, else
+  within one 100 ms poll. Both runners arm only in a Debug-flavour kernel,
+  under an emulator, on a boot with no `smoke=` profile
+  (`kernel/core/boot_exec_gate.h`, else
   `[elfexec] refused`), and spawn with `CapSetUserLaunch()` as caps and grant
   ceiling, never `CapSetTrusted()`. `elfexec` keeps the boot namespace, since
   the interpreter and libraries are read from `/disk/0`, which the sandbox
