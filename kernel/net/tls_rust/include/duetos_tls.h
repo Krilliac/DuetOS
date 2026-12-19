@@ -36,7 +36,7 @@ extern "C"
         uint16_t sig_scheme;
         uint32_t params_len;
         uint16_t sig_len;
-        uint8_t point_len;        // 32 (x25519) or 65 (secp256r1 uncompressed)
+        uint8_t point_len; // 32 (x25519) or 65 (secp256r1 uncompressed)
         uint8_t server_pubkey[65];
         const uint8_t* signature;
     } DuetosTlsServerKeyExchangeView;

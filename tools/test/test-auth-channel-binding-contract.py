@@ -689,9 +689,11 @@ class AuthChannelBindingContract(unittest.TestCase):
         self.assertIn("LoginDesktopLogout(g_login.mode)", callers["LoginSwitchUser"])
 
         # Plain AuthLogout outside auth.cpp: only the secure attention chord
-        # (physical presence: ends any session) and the broker self-test (its
-        # own synthetic session, before any login surface). Nothing calls a
-        # LoginReopen any more.
+        # (physical presence: ends any session) and the broker self-tests
+        # (BrokerSelfTest, BrokerRateLimitSelfTest, BrokerSessionBindingSelfTest:
+        # their own synthetic sessions, before any login surface). Every
+        # broker.cpp call must sit inside a Broker*SelfTest body. Nothing calls
+        # a LoginReopen any more.
         sites = []
         for path in sorted(KERNEL_DIR.rglob("*.cpp")):
             rel = path.relative_to(KERNEL_DIR).as_posix()
@@ -700,7 +702,14 @@ class AuthChannelBindingContract(unittest.TestCase):
             src = path.read_text(encoding="utf-8", errors="replace")
             sites += [rel] * len(re.findall(r"\bAuthLogout\(\)", src))
             self.assertIsNone(re.search(r"\bLoginReopen\(\)", src), rel)
-        self.assertEqual(sorted(sites), ["core/boot_tasks.cpp", "security/broker.cpp"])
+        self.assertEqual(sorted(set(sites)), ["core/boot_tasks.cpp", "security/broker.cpp"])
+        self.assertEqual(sites.count("core/boot_tasks.cpp"), 1)
+        broker = (KERNEL_DIR / "security/broker.cpp").read_text(encoding="utf-8", errors="replace")
+        defs = [(m.start(), m.group(1)) for m in re.finditer(r"(?m)^(?:static\s+)?(?:void|bool|int)\s+(\w+)\s*\(", broker)]
+        for m in re.finditer(r"\bAuthLogout\(\)", broker):
+            owner = [name for pos, name in defs if pos < m.start()]
+            self.assertTrue(owner and re.fullmatch(r"Broker\w*SelfTest", owner[-1]),
+                            f"broker.cpp AuthLogout() outside a Broker*SelfTest body (in {owner[-1] if owner else '?'})")
         sas = BOOT_TASKS.index("if (ctrl && alt && (ev.code == 'k' || ev.code == 'K'))")
         sas_body = BOOT_TASKS[sas : BOOT_TASKS.index("continue;", sas)]
         self.assertIn("duetos::core::AuthLogout();", sas_body)

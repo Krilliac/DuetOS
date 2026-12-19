@@ -72,8 +72,8 @@ pub struct DuetosTlsHandshakeView {
 /// Parsed TLS 1.2 ServerKeyExchange body (RFC 4492 / RFC 8422, X25519).
 /// `signature` points into the caller's `body` buffer and is valid only while
 /// that buffer is live. `params_len` is the byte length of `ServerECDHParams`
-/// at `body[0..params_len]` (36 for X25519: 1 curve_type + 2 named_curve
-/// + 1 point_len + 32 pubkey; 69 for secp256r1 with a 65-byte point) over which
+/// at `body[0..params_len]` (36 for X25519: 1 curve_type + 2 named_curve +
+/// 1 point_len + 32 pubkey; 69 for secp256r1 with a 65-byte point) over which
 /// the signature is computed.
 #[repr(C)]
 #[derive(Clone, Copy)]
