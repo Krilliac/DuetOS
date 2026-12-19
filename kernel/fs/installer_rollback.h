@@ -1,0 +1,58 @@
+#pragma once
+
+#include "drivers/storage/block.h"
+#include "fs/fat32.h"
+#include "fs/mount.h"
+#include "util/types.h"
+
+/*
+ * DuetOS - installer partition rollback.
+ *
+ * `Install()` creates three partition block devices (ESP, system, crash-dump),
+ * then probes FAT32 volumes on them and mounts /esp and /system. Any failure
+ * after the devices exist used to leave them registered: the next install
+ * attempt (or a retry in the same boot) then ran against stale partition
+ * handles and leaked block-registry slots. This guard undoes the registrations
+ * on every early return and is released by Commit() once the install is whole.
+ *
+ * Teardown order is the reverse of creation: mounts first (they name a
+ * handle), then the FAT32 volumes riding the partition handles (a volume must
+ * never outlive its device), then the devices. Entries still holding
+ * `kBlockHandleInvalid` / `kInvalidMountId` were never created and are
+ * skipped, so the guard can be armed right after the first create call.
+ *
+ * Ownership: the guard owns no memory; it holds handle / mount ids by value.
+ * Thread affinity: construct, Commit and destroy on the installing task
+ * (VfsUmount, Fat32ForgetVolume and BlockDeviceUnregister take their own
+ * locks). Not copyable or movable.
+ *
+ * GAP: the partition-device cookies (PartitionBlockDeviceCreate) are not
+ * freed by BlockDeviceUnregister and leak until the block-cookie-leak lane
+ * lands; this guard only keeps the registry and the FAT32 / VFS tables clean.
+ */
+
+namespace duetos::fs::installer
+{
+
+struct InstallPartitionRollback
+{
+    u32 handles[3]; // ESP, system, crash-dump partition devices
+    MountId mounts[2]; // /esp, /system
+    bool active;
+
+    InstallPartitionRollback(u32 esp, u32 sys, u32 crash)
+        : handles{esp, sys, crash}, mounts{kInvalidMountId, kInvalidMountId}, active(true)
+    {
+    }
+    InstallPartitionRollback(const InstallPartitionRollback&) = delete;
+    InstallPartitionRollback& operator=(const InstallPartitionRollback&) = delete;
+    InstallPartitionRollback(InstallPartitionRollback&&) = delete;
+    InstallPartitionRollback& operator=(InstallPartitionRollback&&) = delete;
+
+    // RED scaffold: no teardown yet.
+    ~InstallPartitionRollback() {}
+
+    void Commit() { active = false; }
+};
+
+} // namespace duetos::fs::installer

@@ -7436,3 +7436,9 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/mm/dma.cpp"
 )
 target_link_libraries(test_mm_zone_w4 PRIVATE Threads::Threads)
+
+# L02 item 4: Install() unregisters the partition devices / FAT32 volumes /
+# mounts it created on every failure after the creates (RAII guard, compiled
+# verbatim, plus a source-shape scan that installer.cpp arms and commits it).
+add_host_test(installer_partition_rollback_l02)
+target_compile_definitions(test_installer_partition_rollback_l02 PRIVATE DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
