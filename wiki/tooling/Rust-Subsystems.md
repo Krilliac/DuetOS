@@ -364,8 +364,12 @@ Workspace `.cargo/config.toml` forces `target = x86_64-unknown-none` +
 test harness needs std). `tools/dev/cargo-host-test.sh` works around
 this by calling `rustc --test` directly against each crate's
 `src/lib.rs`, building a hosted binary with the system libcore +
-libstd. New crates that ship `#[cfg(test)]` modules add themselves to
-the `HOST_TEST_CRATES` list at the top of the script.
+libstd. New crates that ship `#[cfg(test)]` modules must be added to
+the `HOST_TEST_CRATES` list at the top of the script: CI runs
+`tools/dev/cargo-host-test.sh --check-list` (job `rust-host-tests`), which
+fails when a tracked kernel crate has a `#[test]` and is not listed. The
+script also fails on a stale list entry and on a run that executes zero
+crates (`tools/test/test-cargo-host-test-failclosed.py` pins both).
 
 ## Contract for a new crate
 

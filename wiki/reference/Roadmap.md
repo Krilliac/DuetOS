@@ -1003,10 +1003,21 @@ across all parser targets under `tests/fuzz/` — see
 [Testing](../advanced/Testing.md#contract--fuzz-suites).
 
 - **Residual:** optional scheduled long-run fuzzing (`FUZZ_SECONDS=900` +
-  persisted corpus cache) when CI budget warrants. The CI fuzz run does not
-  cover the Rust `cargo-fuzz` targets (`kernel/net/wifi80211_rust/fuzz`) or
-  harnesses without seeds (backlog: `tests-coverage:rust-wifi-fuzz-not-in-ci`,
-  `tests-coverage:fuzz-missing-seeds`, `net-wireless-bt:rust-host-tests-not-in-ci`).
+  persisted corpus cache) when CI budget warrants. The Rust `cargo-fuzz`
+  targets and the hosted Rust unit tests now run in CI (fleet B1: `fuzz` job via
+  `tools/test/fuzz-rust-wifi80211.sh`, `rust-host-tests` job); harnesses without
+  seeds are still fuzzed from empty input (backlog: `tests-coverage:fuzz-missing-seeds`).
+- **Residual (2026-12-19, fleet B1): split smoke verdict writes, ratchet to 0.**
+  `build.yml`'s `ci-guards` job runs
+  `tools/test/check-smoke-line-atomicity.py --gate --max-verdict 539`: 539
+  PASS/FAIL verdict lines in 143 `userland/apps` are written in pieces (most as
+  `SmokeOut("... = ")` then `SmokeExpect(...)` from `smoke_common.h`), so another
+  CPU's klog can land between the writes and split the line a smoke grep
+  looks for. Convert apps to
+  the single-write `OutVerdict` pattern (`userland/apps/thread2_smoke`), or make
+  `SmokeExpect` take the whole line and write it once, and
+  lower the pin in the same commit. **Acceptance:** `--max-verdict 0` in
+  `build.yml` and `check-smoke-line-atomicity.py --gate` exits 0.
 
 ---
 

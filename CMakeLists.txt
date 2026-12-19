@@ -636,8 +636,9 @@ message(STATUS "")
 # without polluting the kernel's compiler flags.
 #
 # OFF by default — most kernel-only flows don't need duet-pkg, and the
-# ExternalProject pulls toml++ (and later libcurl + libsodium) via
-# FetchContent the first time it configures. Operators wanting the
+# ExternalProject pulls toml++ via FetchContent the first time it
+# configures and needs the libsodium + libcurl development packages
+# (pkg-config) on the host. Operators wanting the
 # package manager run: `cmake -DDUETOS_BUILD_TOOLS=ON ...`.
 # ----------------------------------------------------------------------------
 option(DUETOS_BUILD_TOOLS "Build host-side tools (duet-pkg, ...)" OFF)

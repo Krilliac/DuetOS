@@ -311,8 +311,43 @@ CI is wired in `.github/workflows/`:
   `publish-rolling` job is the **sole automatic publisher entered by a
   qualifying push to `main`** (documentation-only pushes are path-ignored).
   Publication waits for format, Rust, debug, release, QEMU smoke, hosted tests,
+  the CI guard jobs (`ci-guards`, `rust-host-tests`, `pkg-host-tests`),
   and the pre-publish lifetime-download snapshot before replacing
   `latest-debug` and `latest-release`.
+- `workflow-lint.yml` runs `tools/test/check-workflow-contexts.py` (self-test,
+  then every workflow: a job-level `env`/`if`/`runs-on`/`name` that uses a
+  step-scoped context such as `runner.*` or `hashFiles()` makes GitHub reject
+  the whole workflow as a 0-second `startup_failure`; bare job-level `if:`
+  strings are scanned too). It is a separate workflow, triggered by changes
+  under `.github/workflows/` and to the checker, because an error in
+  `build.yml` (or in `lifetime-downloads.yml`, which `build.yml` calls as a
+  reusable workflow) stops `build.yml` from starting, so a `build.yml` job
+  could not report it. Needs PyYAML (`python3-yaml`).
+- `build.yml`'s `ci-guards` job runs `tools/test/test-ci-guard-wiring-contract.py`,
+  which fails if a guard job (or `workflow-lint.yml`) or a publish gate is
+  dropped, if a `tools/test/*.py` is referenced by no workflow or CMake file and
+  is not in its `MANUAL` table, or if a directly run script lacks mode 100755.
+  The same job runs `check-native-syscall-idl.py` (drift gate for the generated
+  syscall `.def`/`.h` files) and the previously unwired `vmm-parser-vectors.py`,
+  `test-gpt-image-lfn.py` and `check-smoke-line-atomicity.py` (`--self-test`,
+  and `--gate --max-verdict N` as a ratchet on split PASS/FAIL verdict writes in
+  `userland/apps`; lower N as apps move to the single-write `OutVerdict`
+  pattern).
+- `build.yml`'s `rust-host-tests` job runs `tools/dev/cargo-host-test.sh`
+  (`rustc --test` per crate in `HOST_TEST_CRATES`, standalone `cargo test` for
+  crates with crates.io deps) with the toolchain pinned from
+  `rust-toolchain.toml`. The script fails closed: a stale list entry or zero
+  crates run is an error, and `--check-list` fails when a kernel crate with
+  `#[test]`s is missing from the list.
+- `build.yml`'s `pkg-host-tests` job builds `tools/pkg` (duet-pkg) standalone
+  with g++ and runs its ctest suite (at least 9 tests registered). The job
+  fails on any skipped test not named in `ALLOWED_SKIPS` (empty), on any ctest
+  `DISABLED` property, and on fewer than 9 registered tests; the apt step
+  installs `python3` and `tar` so no exit-77 skip is expected.
+- The `fuzz` job also runs `tools/test/fuzz-rust-wifi80211.sh`: it builds the
+  five `duetos_wifi80211` cargo-fuzz targets from a scratch copy (the repo-root
+  `build-std` pin cannot be cleared by a nested cargo config), replays the
+  checked-in corpus and fuzzes each target for 30 s.
 - `release.yml` is the intentional promotion path. It runs only for `v*` tag
   pushes or manual dispatch, builds and smoke-gates the release assets, and can
   refresh `latest-debug`, `latest-release`, and `latest-flavors`. A push to

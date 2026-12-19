@@ -26,6 +26,7 @@ HOST_TEST_CRATES=(
     "kernel/fs/exfat_rust"
     "kernel/fs/ext4_rust"
     "kernel/acpi/acpi_rust"
+    "kernel/acpi/aml_rust"
     "kernel/arch/x86_64/smbios_rust"
     "kernel/drivers/pci/caps_rust"
     "kernel/mm/multiboot2_rust"
@@ -52,7 +53,7 @@ HOST_TEST_CRATES=(
 # artifact lands under ${SCRATCH}. `--offline` first (registry cache),
 # plain `cargo test` as the fallback for a host with a cold cache.
 crate_has_deps() {
-    awk '/^\[dependencies\]/{d=1;next} /^\[/{d=0} d && /^[A-Za-z0-9_-]+[[:space:]]*=/{f=1} END{exit !f}' "$1"
+    awk '/^\[(dev-)?dependencies\]/{d=1;next} /^\[/{d=0} d && /^[A-Za-z0-9_-]+[[:space:]]*=/{f=1} END{exit !f}' "$1"
 }
 
 cargo_test_standalone() {
@@ -63,7 +64,7 @@ cargo_test_standalone() {
     {
         printf '[package]\nname = "%s"\nversion = "0.0.0"\nedition = "2021"\npublish = false\n\n' "${name}"
         printf '[lib]\npath = "src/lib.rs"\n\n[workspace]\n\n'
-        awk '/^\[dependencies\]/{d=1;print;next} /^\[/{d=0} d' "${REPO_ROOT}/${crate}/Cargo.toml"
+        awk '/^\[(dev-)?dependencies\]/{d=1;print;next} /^\[/{d=0} d' "${REPO_ROOT}/${crate}/Cargo.toml"
     } >"${dir}/Cargo.toml" || return 1
     if [[ -f "${REPO_ROOT}/Cargo.lock" ]]; then
         cp "${REPO_ROOT}/Cargo.lock" "${dir}/Cargo.lock" || return 1
@@ -83,9 +84,44 @@ cargo_test_standalone() {
 }
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
+# Test seams (tools/test/test-cargo-host-test-failclosed.py): point the
+# script at a scratch tree and/or a different crate list. Unset in CI.
+REPO_ROOT="${CARGO_HOST_TEST_REPO_ROOT:-$(cd -- "${SCRIPT_DIR}/../.." && pwd)}"
+if [[ -n "${CARGO_HOST_TEST_CRATES+set}" ]]; then
+    read -r -a HOST_TEST_CRATES <<<"${CARGO_HOST_TEST_CRATES}"
+fi
 SCRATCH="$(mktemp -d)"
 trap 'rm -rf "${SCRATCH}"' EXIT
+
+# cargo_test_standalone runs cargo from ${SCRATCH}, outside the repo, where
+# /rust-toolchain.toml is not discovered. On a rustup install with no
+# default toolchain (CI uses --default-toolchain none) that cargo would
+# refuse to run. Pin the repo's channel unless the caller already chose one.
+if [[ -z "${RUSTUP_TOOLCHAIN:-}" && -f "${REPO_ROOT}/rust-toolchain.toml" ]]; then
+    RUSTUP_TOOLCHAIN="$(awk -F'"' '/^channel = /{print $2}' "${REPO_ROOT}/rust-toolchain.toml")"
+    export RUSTUP_TOOLCHAIN
+fi
+
+# --check-list: every tracked kernel crate that contains a #[test] must be
+# in HOST_TEST_CRATES, so a new crate cannot silently go untested.
+check_list() {
+    local missing=0 dir
+    while IFS= read -r dir; do
+        [[ " ${HOST_TEST_CRATES[*]} " == *" ${dir} "* ]] && continue
+        echo "cargo-host-test.sh: ${dir} has #[test]s but is not in HOST_TEST_CRATES" >&2
+        missing=1
+    done < <(cd "${REPO_ROOT}" && git ls-files -- ':(glob)kernel/**/src/**/*.rs' |
+             xargs -r grep -l '#\[test\]' | sed -E 's#/src/.*##' | sort -u)
+    return "${missing}"
+}
+
+if [[ "${1:-}" == "--check-list" ]]; then
+    if check_list; then
+        echo 'cargo-host-test.sh: HOST_TEST_CRATES covers every crate with #[test]'
+        exit 0
+    fi
+    exit 1
+fi
 
 # Optional crate filter: positional arg selects a single crate path.
 select_crates=()
@@ -104,13 +140,16 @@ else
 fi
 
 rc=0
+ran=0
 for crate in "${select_crates[@]}"; do
     name="$(basename "${crate}")"
     lib="${REPO_ROOT}/${crate}/src/lib.rs"
     if [[ ! -f "${lib}" ]]; then
-        echo "cargo-host-test.sh: ${lib} not found — skipping ${name}" >&2
+        echo "cargo-host-test.sh: ${lib} not found; HOST_TEST_CRATES entry is stale" >&2
+        rc=1
         continue
     fi
+    ran=$((ran + 1))
     bin="${SCRATCH}/${name}-test"
     if crate_has_deps "${REPO_ROOT}/${crate}/Cargo.toml"; then
         printf '\n==> cargo test (standalone) %s\n' "${crate}"
@@ -130,4 +169,6 @@ for crate in "${select_crates[@]}"; do
         rc=1
     fi
 done
+printf '\ncargo-host-test.sh: %d crate(s) run, rc=%d\n' "${ran}" "${rc}"
+[[ ${ran} -gt 0 ]] || rc=1
 exit $rc

@@ -15,7 +15,8 @@
 # parsing logic now lives in the memory-safe `duetos_wifi80211` Rust
 # crate (kernel/net/wifi80211_rust/), which is fuzzed with cargo-fuzz,
 # not this C++ host harness. The C++ beacon shim is a thin FFI caller
-# with no byte-level parsing left to fuzz.
+# with no byte-level parsing left to fuzz. CI runs those cargo-fuzz targets
+# through tools/test/fuzz-rust-wifi80211.sh (build.yml job `fuzz`).
 
 # libFuzzer is clang-only; pin clang++ and ignore a g++ in the
 # environment. Override on the command line if needed: make CXX=clang++-18

@@ -504,6 +504,25 @@ jobs:
         run: rustup show
       - name: Fuzz everything (CI gate)
         run: FUZZ_SECONDS=90 tools/test/fuzz-all.sh
+      # The 802.11 walker is fuzzed with cargo-fuzz (tests/fuzz/Makefile
+      # header), not the C++ harnesses above. The driver builds all targets,
+      # replays the checked-in corpus (-runs=0), then fuzzes each target for
+      # CARGO_FUZZ_SECONDS. It runs from a scratch copy because the repo-root
+      # .cargo/config.toml build-std pin cannot be cleared from a nested
+      # config; cargo install also runs from RUNNER_TEMP for that reason.
+      - name: Install cargo-fuzz
+        if: ${{ !cancelled() }}
+        run: |
+          CHANNEL="$(awk -F'"' '/^channel = /{print $2}' rust-toolchain.toml)"
+          [ -n "$CHANNEL" ] || { echo '::error::no channel in rust-toolchain.toml'; exit 1; }
+          rustup toolchain install "$CHANNEL" --profile minimal
+          cd "$RUNNER_TEMP" && RUSTUP_TOOLCHAIN="$CHANNEL" cargo install cargo-fuzz --locked --version 0.12.0
+      - name: Rust 802.11 cargo-fuzz (build + corpus replay + short run)
+        if: ${{ !cancelled() }}
+        env:
+          CARGO_FUZZ_SECONDS: '30'
+          CARGO_FUZZ_ARTIFACTS: ${{ github.workspace }}/wifi80211-fuzz-artifacts
+        run: tools/test/fuzz-rust-wifi80211.sh
       # fuzz-all.sh writes each harness's crash/timeout/oom/leak input
       # under tests/fuzz/build/art/<name>/ and, for a failing harness,
       # copies its libFuzzer + sanitizer log there as fuzz.log. Upload
@@ -519,6 +538,7 @@ jobs:
           path: |
             tests/fuzz/build/art/**
             tests/fuzz/corpus/*/crash-*
+            wifi80211-fuzz-artifacts/**
           retention-days: 7
 
   # Build-flavor matrix: each non-default preset that exposes a
@@ -1070,6 +1090,127 @@ jobs:
       - name: Test
         run: ctest --test-dir build/host-tests --output-on-failure --parallel $(nproc)
 
+  ci-guards:
+    # Python guards that previously ran nowhere.
+    # test-ci-guard-wiring-contract.py pins that this job, the other guard
+    # jobs below and workflow-lint.yml keep running their suites (and that
+    # these jobs gate publishing). The job-level-context lint is not here:
+    # a context error in build.yml stops build.yml from starting, so it
+    # lives in its own workflow-lint.yml.
+    name: ci guards
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install python3-yaml
+        run: |
+          for attempt in 1 2 3 4; do
+            if sudo apt-get update; then break; fi
+            sleep $((attempt * 5))
+          done
+          for attempt in 1 2 3 4; do
+            if sudo timeout 600 apt-get install -y python3 python3-yaml; then break; fi
+            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
+            sleep $((attempt * 5))
+          done
+      - name: CI guard wiring contract
+        run: |
+          python3 tools/test/test-ci-guard-wiring-contract.py
+          python3 tools/test/test-cargo-host-test-failclosed.py
+      - name: Tooling regression suites
+        # Ratchet: 539 split PASS/FAIL verdict writes exist in userland/apps
+        # today (see check-smoke-line-atomicity.py; SmokeOut + SmokeExpect
+        # from smoke_common.h count as split writes). New ones fail the job;
+        # lower --max-verdict as apps move to the single-write OutVerdict
+        # pattern.
+        run: |
+          python3 tools/test/vmm-parser-vectors.py
+          python3 tools/test/test-gpt-image-lfn.py
+          python3 tools/test/check-smoke-line-atomicity.py --self-test
+          python3 tools/test/check-smoke-line-atomicity.py --gate --max-verdict 539
+          python3 tools/test/check-native-syscall-idl.py
+
+  rust-host-tests:
+    # Hosted #[test]s for every crate in tools/dev/cargo-host-test.sh
+    # HOST_TEST_CRATES (rustc --test, or standalone cargo test for crates
+    # with crates.io deps). The script fails closed: a stale list entry or
+    # zero crates run is an error, and --check-list fails when a crate with
+    # #[test]s is not listed.
+    name: rust host tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --default-toolchain none --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.cargo/bin"
+      - name: Provision pinned toolchain
+        run: |
+          CHANNEL="$(awk -F'"' '/^channel = /{print $2}' rust-toolchain.toml)"
+          [ -n "$CHANNEL" ] || { echo '::error::no channel in rust-toolchain.toml'; exit 1; }
+          rustup toolchain install "$CHANNEL" --profile minimal
+      - name: Crate list covers every crate with tests
+        run: tools/dev/cargo-host-test.sh --check-list
+      - name: Hosted Rust unit tests
+        run: tools/dev/cargo-host-test.sh
+
+  pkg-host-tests:
+    # duet-pkg (tools/pkg) built standalone with the runner's g++ (the same
+    # compiler the root ExternalProject uses) and its ctest suite. The trust
+    # path tests (verifier, manifest_parse, resolver, search) never skip;
+    # tests that exit 77 (missing python3 or tar) fail the job unless allow-listed.
+    name: duet-pkg host tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          for attempt in 1 2 3 4; do
+            if sudo apt-get update; then break; fi
+            sleep $((attempt * 5))
+          done
+          for attempt in 1 2 3 4; do
+            if sudo timeout 600 apt-get install -y cmake ninja-build g++ pkg-config python3 tar libsodium-dev libcurl4-openssl-dev; then break; fi
+            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
+            sleep $((attempt * 5))
+          done
+      - name: Configure
+        run: cmake -S tools/pkg -B build/duet-pkg -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++
+      - name: Build
+        run: cmake --build build/duet-pkg --parallel "$(nproc)"
+      - name: Test
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Every exit-77 path in tools/pkg tests only checks for python3 or
+          # tar on PATH, and the apt step installs both, so no test may skip
+          # on this runner. A skip outside ALLOWED_SKIPS is an error: the
+          # installer and repo_manager tests cover the signed-manifest trust
+          # path and must not skip forever behind a green job. Add a test
+          # name here only with the reason on the same line.
+          ALLOWED_SKIPS=""
+          if grep -rIl 'DISABLED' --include=CTestTestfile.cmake build/duet-pkg; then
+            echo '::error::a duet-pkg ctest has the DISABLED property'; exit 1
+          fi
+          total=$(ctest --test-dir build/duet-pkg -N | awk '/^Total Tests:/{print $3}')
+          [ "${total:-0}" -ge 9 ] || { echo "::error::duet-pkg registers ${total:-0} tests, expected >= 9"; exit 1; }
+          ctest --test-dir build/duet-pkg --output-on-failure --no-tests=error --parallel "$(nproc)" | tee ctest.log
+          bad=0
+          while IFS= read -r name; do
+            case " ${ALLOWED_SKIPS} " in
+              *" ${name} "*) echo "::warning::duet-pkg test ${name} skipped (allow-listed)" ;;
+              *) echo "::error::duet-pkg test ${name} skipped and is not allow-listed"; bad=1 ;;
+            esac
+          done < <(sed -nE 's/^.*Test +#[0-9]+: ([^ .]+) .*\*\*\*Skipped.*$/\1/p' ctest.log)
+          if grep -q 'Skipped' ctest.log && [ "$bad" = 0 ] && [ -z "${ALLOWED_SKIPS}" ]; then
+            echo '::error::ctest reported a skip that could not be attributed to a test'; exit 1
+          fi
+          [ "$bad" = 0 ]
+
   pre-publish-lifetime-snapshot:
     # Snapshot current asset download counts into the persisted
     # lifetime tally BEFORE the rolling assets get deleted by
@@ -1078,7 +1219,7 @@ jobs:
     # would be silently lost when the asset object is replaced.
     name: snapshot lifetime downloads
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [check-format, check-rust, build-debug, build-release, qemu-smoke, host-tests]
+    needs: [check-format, check-rust, build-debug, build-release, qemu-smoke, host-tests, ci-guards, rust-host-tests, pkg-host-tests]
     uses: ./.github/workflows/lifetime-downloads.yml
     permissions:
       contents: write
@@ -1092,7 +1233,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [check-format, check-rust, build-debug, build-release, qemu-smoke, host-tests, pre-publish-lifetime-snapshot]
+    needs: [check-format, check-rust, build-debug, build-release, qemu-smoke, host-tests, ci-guards, rust-host-tests, pkg-host-tests, pre-publish-lifetime-snapshot]
     permissions:
       contents: write
     steps:
