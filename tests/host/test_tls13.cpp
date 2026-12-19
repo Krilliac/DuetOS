@@ -56,12 +56,16 @@
 #include <string>
 #include <vector>
 
-static_assert(sizeof(DuetosTls13ServerHello) == 128, "DuetosTls13ServerHello ABI size mismatch");
-static_assert(offsetof(DuetosTls13ServerHello, has_cookie) == 107, "has_cookie offset");
-static_assert(offsetof(DuetosTls13ServerHello, cookie_len) == 108, "cookie_len offset");
-static_assert(offsetof(DuetosTls13ServerHello, psk_identity) == 110, "psk_identity offset");
-static_assert(offsetof(DuetosTls13ServerHello, cookie) == 112, "cookie offset");
-static_assert(offsetof(DuetosTls13ServerHello, has_psk) == 120, "has_psk offset");
+static_assert(sizeof(DuetosTls13ServerHello) == 168, "DuetosTls13ServerHello ABI size mismatch");
+static_assert(offsetof(DuetosTls13ServerHello, has_cookie) == 140, "has_cookie offset");
+static_assert(offsetof(DuetosTls13ServerHello, cookie_len) == 142, "cookie_len offset");
+static_assert(offsetof(DuetosTls13ServerHello, psk_identity) == 144, "psk_identity offset");
+static_assert(offsetof(DuetosTls13ServerHello, cookie) == 152, "cookie offset");
+static_assert(offsetof(DuetosTls13ServerHello, has_psk) == 160, "has_psk offset");
+static_assert(offsetof(DuetosTls13ServerHello, key_share) == 40, "key_share offset");
+static_assert(offsetof(DuetosTls13ServerHello, has_key_share) == 105, "has_key_share offset");
+static_assert(offsetof(DuetosTlsServerKeyExchangeView, server_pubkey) == 11, "server_pubkey offset");
+static_assert(sizeof(DuetosTlsServerKeyExchangeView) == 88, "DuetosTlsServerKeyExchangeView ABI size mismatch");
 
 static_assert(sizeof(DuetosTls13NewSessionTicket) == 32, "DuetosTls13NewSessionTicket ABI size mismatch");
 static_assert(offsetof(DuetosTls13NewSessionTicket, ticket_lifetime) == 0, "ticket_lifetime offset");

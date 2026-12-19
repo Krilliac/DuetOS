@@ -351,13 +351,25 @@ Sourced from live `// GAP:` markers — re-derive with
 - **TLS 1.2 warning alerts other than `close_notify` are fatal**
   (`tls.cpp` `ConnectionDecryptApp` GAP), and so is a HelloRequest on an
   established connection.
-- **`supported_groups` = { x25519 } only** (`tls13.cpp` GAP). A strict
-  TLS 1.2 server whose ECDSA certificate sits on P-256/P-384 will not
-  select ECDHE-ECDSA (RFC 8422 §5.1). `kernel/crypto/p256.{h,cpp}` now
-  provides the constant-time P-256 ECDH primitive (RFC 5903 KATs in
-  `test_p256_ecdh`), but it is not yet advertised or wired: GAP until the
-  ClientHello, the TLS 1.2 ServerKeyExchange walker (named_curve 23, 65-byte
-  point) and the ClientKeyExchange builder use it, since advertising the group
+- **`supported_groups` = { x25519, secp256r1 }** (`kClientSupportedGroups` in
+  `tls.h`, written by every ClientHello builder: the TLS 1.2-only one in
+  `tls.cpp` and the TLS 1.3-capable ones in `tls13.cpp`). secp256r1 is
+  computed by the constant-time `kernel/crypto/p256.{h,cpp}` (RFC 5903 KATs
+  in `test_p256_ecdh`). It is used in two places only: a TLS 1.2 ECDHE
+  ServerKeyExchange with `named_curve` 0x0017 and a 65-byte uncompressed
+  point (the Rust walker, `duetos_tls_parse_server_key_exchange`, checks
+  the length and the 0x04 prefix; `tls.cpp` validates the point on the
+  curve before any scalar multiplication), and a TLS 1.3 HelloRetryRequest
+  that selects 0x0017 (ClientHello2 then carries exactly one 65-byte share;
+  the ServerHello share must be 65 bytes and the secret is the X
+  coordinate). The first-flight TLS 1.3 key_share stays a single x25519 share.
+  The ephemeral scalar is rejection-sampled in `tls_socket.cpp` (`tls.cpp`
+  / `tls13.cpp` stay RNG-free) and is wiped when x25519 is chosen, when the
+  premaster is derived, when TLS 1.3 is committed (TLS 1.2 copy) and when the
+  ServerHello is consumed (TLS 1.3 copy). GAP: no secp384r1 (no
+  constant-time P-384 ECDH, so it is never advertised) and no secp256r1
+  first-flight key_share (an HRR costs one extra round trip against servers
+  that prefer it).
   first would let a server pick one the handshake cannot finish.
 
 ## Troubleshooting

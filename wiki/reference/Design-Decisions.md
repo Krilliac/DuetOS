@@ -16999,3 +16999,12 @@ UDP datagrams larger than one frame are fragmented on TX (`net/ip_fragment.h`). 
 Rejected:
 - Reading ports at the IHL offset of every fragment (the old behaviour): a later fragment's "ports" are payload bytes the sender picks, so a datagram could dodge a UDP port deny rule.
 - Stateless conservative matching (deny any fragment if some port rule could match the address tuple): it blocks legitimate fragmented sends under default-deny egress with a port allow rule.
+
+## L12: advertise secp256r1 because TLS 1.3 HRR to it is handled, not refused (2026-12-19)
+
+The ClientHello now lists {x25519, secp256r1} through one shared `kClientSupportedGroups` (all builders, TLS 1.2-only and TLS 1.3-capable). Listing the group obliges the client to finish whatever a server picks from the list (RFC 8446 section 4.1.4), so the constant-time P-256 ECDH backs three paths: TLS 1.2 ECDHE (`named_curve` 0x0017, 65-byte point, CKE `0x41 || point`), a TLS 1.3 HRR that selects 0x0017 (CH2 with a single 65-byte share, ServerHello share validated on the curve), and nothing else. The first TLS 1.3 flight keeps one x25519 share. The Rust SKE and ServerHello views were widened (`point_len`, `[u8; 65]`); the P-256 scalar is rejection-sampled by `tls_socket.cpp` and wiped on every path that cannot use it. GAP: no secp384r1.
+
+Rejected:
+- Advertising secp256r1 while refusing an HRR that selects it: a server that ranks P-256 above x25519 would abort a connection that works today.
+- Dropping 0xC02B from the offer instead: loses lenient servers and gives no forward secrecy on TLS 1.2-only servers without x25519.
+- Reusing `net/ec.cpp`: its BigInt arithmetic is variable-time and verify-only, not safe for a secret ECDH scalar.
