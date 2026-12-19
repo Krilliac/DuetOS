@@ -2639,7 +2639,8 @@ constexpr ::duetos::mm::DmaIommuOps kDmaIommuOps{&DmaOpsAttach, &DmaOpsMap, &Dma
 
 // ---- Fault ring --------------------------------------------------------------
 //
-// Multi-producer (fault IRQ on any CPU, the AMD drain in process context),
+// Multi-producer (VT-d fault IRQ and AMD-Vi event-log IRQ on any CPU, plus
+// the process-context drains below),
 // single consumer (IommuFaultPoll, process context; the heartbeat and the
 // AHCI fault probe both call it, so the consumer side is a try-lock,
 // g_fault_consumer_busy: a second caller returns 0 and the holder drains
@@ -3000,11 +3001,12 @@ u32 IommuFaultPoll()
     if (__atomic_exchange_n(&g_fault_consumer_busy, true, __ATOMIC_ACQUIRE))
         return 0u;
 
-    // Pull pending hardware records into the ring (the VT-d IRQ already
-    // pushes as it drains; this catches anything left and the AMD log,
-    // whose event interrupt is not wired).
-    // GAP: AMD-Vi event-log interrupt not wired; AMD faults surface at
-    // heartbeat cadence — revisit with AMD MSI routing.
+    // Pull pending hardware records into the ring. Both vendors' interrupts
+    // already push as they drain (VtdInstallFaultIrqHandler, AmdViArmEventIrq):
+    // the IRQ captures into the ring, so the hardware log does not overflow;
+    // this catches anything left and is the only drain on a unit whose
+    // interrupt could not be armed. Reporting (WARN lines, storm suppression)
+    // stays here at heartbeat cadence, and ring-lap drops stay counted.
     VtdFaultPoll();
     (void)AmdViPollEvents();
 

@@ -1783,6 +1783,12 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     SerialWrite("[boot] Bringing up IOAPIC.\n");
     IoApicInit();
 
+    // AMD-Vi event-log MSI: needs the BSP APIC id and the IRQ vector pool.
+    // Faults are captured at IRQ time instead of waiting for the heartbeat
+    // poll, which stays the fallback (and the reporter). Silent when no AMD
+    // unit is enabled.
+    (void)duetos::drivers::iommu::AmdViArmEventIrq();
+
     SerialWrite("[boot] Bringing up HPET (if present).\n");
     HpetInit();
     if constexpr (duetos::core::kBootSelfTests)

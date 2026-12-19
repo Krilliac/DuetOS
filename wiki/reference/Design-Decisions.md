@@ -17322,3 +17322,11 @@ Rejected:
 - Pointing the alias id's context entry / DTE at the device's own domain in the backends (`VtdAttachAlias`, `AmdViSetAliasDte`). It touches both vendor backends and the VT-d context-change flush path for the same effect; the mirror uses only the public domain API, so both vendors are covered at once.
 - Shared group domains for functions behind one bridge. They cannot be isolated from each other anyway; refusing the second claimant matches the pre-alias behaviour (it was blocked) and keeps isolation fail-closed. Revisit with iommu groups when a supported board needs both bound.
 - Trusting `IommuCreateDeviceDomain` to refuse a second user of an id. It is idempotent per id by design and would hand back the other function's domain.
+
+### AMD-Vi event-log IRQ: busy/pending drain serialisation, report from process context (2026-12-19, claude/fl-l18-pci-iommu-virtio)
+The event-log MSI drains every unit from IRQ context through a per-unit busy/pending pair shared with `AmdViPollEvents`; the IRQ writes no serial and only captures (page faults into the fault ring, the last other event into a stash), and the heartbeat poll stays the single reporter.
+
+Rejected:
+- A spinlock around the drain. The IRQ handler would spin on a process-context drainer on another CPU, and on the same CPU it would deadlock unless every poll disabled interrupts for a whole ring walk; busy/pending never waits.
+- Printing `[amdvi] EVENT` lines from the IRQ. Serial output from interrupt context can take milliseconds per line; the VT-d fault IRQ already follows capture-now, report-later.
+- Polling faster instead of an interrupt. It costs a timer wakeup per tick and still lets a fault burst overflow the 256-entry hardware log between polls.

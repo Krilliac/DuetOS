@@ -53,7 +53,9 @@
 #                     (hw/i386/amd_iommu.c amdvi_page_walk returns on `!pte`
 #                     before amdvi_page_fault; v10.2.0's fetch_pte walk logs
 #                     it). The event leg is checked again once CI's QEMU is
-#                     10.2.0 or newer.
+#                     10.2.0 or newer. On amd with PASS, also requires
+#                     `[amdvi] event irq delivered vector=` (the fault came
+#                     in through the event-log MSI).
 #   IOMMU_MODE      — "strict" (default with IOMMU_STRICT=1) or "passthrough":
 #                     the negative control. passthrough + IOMMU_FAULT_PROBE=1
 #                     requires `[dma-fault-probe] NOFAULT` (no fault AND the
@@ -410,6 +412,14 @@ elif [[ "${STRICT}" == "1" ]]; then
             fail_dp20 "a bridge alias attach was refused or failed"
         fi
     fi
+    # drivers-misc:amdvi-event-irq: an enabled AMD unit gets an event-log MSI;
+    # a non-AMD boot prints no AMD event-irq line.
+    if [[ "${VENDOR}" == "amd" ]]; then
+        grep -qE "^\[amdvi\] event irq armed vector=0x[0-9a-fA-F]+ units=[1-9]" "${LOG}" ||
+            fail_dp20 "no '[amdvi] event irq armed vector=.. units=..' line"
+    elif grep -qE "^\[amdvi\] (event irq|EVENT .*drained at irq)" "${LOG}"; then
+        fail_dp20 "non-AMD boot printed an AMD event-irq line"
+    fi
     if [[ "${VIRTIO_PLATFORM}" == "0" ]]; then
         grep -qE "ACCESS_PLATFORM" "${LOG}" ||
             fail_dp20 "virtio without iommu_platform: kernel did not log the missing ACCESS_PLATFORM"
@@ -440,6 +450,10 @@ elif [[ "${STRICT}" == "1" ]]; then
             [[ -n "${PROBE_ADDR}" ]] || fail_dp20 "probe PASS line carries no addr="
             grep -qiE "^\[iommu\] DMA fault .*addr=${PROBE_ADDR}( |$)" "${LOG}" ||
                 fail_dp20 "no [iommu] DMA fault line with the probe address ${PROBE_ADDR}"
+            if [[ "${VENDOR}" == "amd" ]]; then
+                grep -qE "^\[amdvi\] event irq delivered vector=0x[0-9a-fA-F]+" "${LOG}" ||
+                    fail_dp20 "the probe's AMD IO_PAGE_FAULT raised no event-log interrupt"
+            fi
         fi
     fi
     # Every DMA fault must be the probe's own.

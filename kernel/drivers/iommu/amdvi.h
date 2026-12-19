@@ -267,8 +267,27 @@ const AmdViIommuInfo* AmdViGetIommu(u32 idx);
 /// invalidation + COMPLETION_WAIT, and set Control.IommuEn.
 ::duetos::core::Result<void> AmdViProgramAndEnable();
 
-/// Poll the Event Log ring on every discovered AMD-Vi IOMMU.
+/// Poll the Event Log ring on every discovered AMD-Vi IOMMU (process
+/// context; logs each event, prints what the event-log IRQ deferred).
 u32 AmdViPollEvents();
+
+/// AMD-Vi event-log interrupt handler (vector from AmdViArmEventIrq).
+/// IRQ-safe: no allocation, no serial output, never spins on another
+/// drainer. Drains every unit through the same serialised path as
+/// AmdViPollEvents; I/O page faults go to the fault sink, other events are
+/// printed by the next AmdViPollEvents.
+void AmdViHandleEventIrq();
+
+/// Give every enabled segment-0 unit with its event log on an event-log MSI
+/// (one shared pool vector, BSP destination) and set Control.EventIntEn.
+/// Call once after LAPIC + IOAPIC bring-up. Returns the units armed; 0
+/// leaves the heartbeat poll as the only drain (silent when no unit is
+/// eligible). The IRQ captures into the fault ring (no hardware event-log
+/// overflow); reporting stays at heartbeat cadence, same as VT-d.
+u32 AmdViArmEventIrq();
+
+/// Event-log interrupts taken since boot.
+u64 AmdViEventIrqCount();
 
 /// Receiver for every drained IO_PAGE_FAULT event (`write` = event flag RW,
 /// 0x020). Called from AmdViDrainEventsOnMmio with no amdvi lock held.
@@ -287,7 +306,9 @@ void AmdViDecodeFromMmio(AmdViIommuInfo* info, void* mmio, u64 ivhd_efr_fallback
 /// Enqueue one 128-bit command descriptor into an IOMMU's 4 KiB Command Buffer.
 bool AmdViEnqueueCommand(AmdViIommuInfo& info, const amdvi::AmdViCommand& cmd);
 
-/// Drain pending 128-bit events from one IOMMU's Event Log ring.
+/// Drain pending 128-bit events from one IOMMU's Event Log ring. Raw,
+/// unserialised: for synthetic windows (self-test, host tests) only. A
+/// g_iommus[] unit is drained through AmdViPollEvents / the event-log IRQ.
 u32 AmdViDrainEventsOnMmio(AmdViIommuInfo& info, amdvi::AmdViEvent* last_out, bool* overflow_out, bool log_serial);
 
 /// Program one IOMMU's MMIO register window with the given paging state and
@@ -605,6 +626,8 @@ void AmdViSelfTest();
 #if defined(DUETOS_HOST_TEST)
 void AmdViResetForHostTest();
 bool AmdViRegisterFakeIommuForHostTest(const AmdViIommuInfo& info);
+void AmdViEventIrqResetForHostTest();
+u32 AmdViDeferredEventCountForHostTest();
 void AmdViAttachHostDteTableForHostTest(amdvi::AmdViDte* dte_table, u32 dte_entries);
 #endif
 

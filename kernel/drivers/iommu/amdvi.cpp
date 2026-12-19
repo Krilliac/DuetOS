@@ -4,9 +4,12 @@
 #if !defined(DUETOS_HOST_TEST)
 #include "acpi/acpi.h"
 #include "arch/x86_64/ioapic.h"
+#include "arch/x86_64/lapic.h"
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/traps.h"
 #include "core/panic.h"
 #include "drivers/iommu/ivrs.h"
+#include "drivers/pci/pci.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
@@ -55,6 +58,27 @@ u32 LiveAmdIrTableCount()
 }
 constinit bool g_amd_ir_active = false;  // every MADT IOAPIC remapped (HPET raises no IRQs)
 constinit bool g_amd_ir_partial = false; // per-device IRT(s) live, not every IOAPIC remapped
+
+// Event-log drain serialisation (event-log IRQ on any CPU + process-context
+// polls). Every drain of a g_iommus[] unit goes through DrainUnitSerialized:
+// a drainer that finds the unit busy only sets `pending` and leaves; the
+// holder re-checks it after releasing, so a record logged mid-drain is
+// neither lost nor replayed and EventHead is never rewound. Bounded passes:
+// the IRQ path never spins on another drainer.
+constexpr u32 kEventDrainPasses = 4u;
+constinit bool g_event_drain_busy[kMaxAmdViIommus]{};
+constinit bool g_event_drain_pending[kMaxAmdViIommus]{};
+constinit u64 g_event_irq_count = 0ULL;
+// Last non-page-fault event drained by the IRQ (which writes no serial),
+// printed by the next AmdViPollEvents. Relaxed field stores: a torn pair
+// costs one diagnostic line, never correctness.
+constinit u32 g_deferred_event_count = 0u;
+constinit u64 g_deferred_event_q0 = 0ULL;
+constinit u64 g_deferred_event_q1 = 0ULL;
+#if !defined(DUETOS_HOST_TEST)
+constinit u8 g_event_irq_vector = 0u;        // 0 = not armed: heartbeat polling only
+constinit bool g_event_irq_reported = false; // process context only
+#endif
 
 // IOAPIC remapping state (AmdViEnableIoapicRemapWithIds / the RTE hook).
 // Guarded by g_amd_ioapic_lock: kernel IRQ-disabling spinlock (the hook may
@@ -912,7 +936,13 @@ bool AmdViEnqueueCommand(AmdViIommuInfo& info, const amdvi::AmdViCommand& cmd)
     return true;
 }
 
-u32 AmdViDrainEventsOnMmio(AmdViIommuInfo& info, amdvi::AmdViEvent* last_out, bool* overflow_out, bool log_serial)
+namespace
+{
+
+// `defer_non_fault`: keep the last non-page-fault event for the next
+// AmdViPollEvents to print (only the IRQ drain, which writes no serial).
+u32 DrainEventsImpl(AmdViIommuInfo& info, amdvi::AmdViEvent* last_out, bool* overflow_out, bool log_serial,
+                    bool defer_non_fault)
 {
     using namespace amdvi;
     if (info.register_mmio == nullptr || info.event_log_virt == nullptr)
@@ -922,6 +952,15 @@ u32 AmdViDrainEventsOnMmio(AmdViIommuInfo& info, amdvi::AmdViEvent* last_out, bo
     const bool has_overflow = (status & kStatusEventOverflow) != 0ULL;
     if (overflow_out != nullptr)
         *overflow_out = has_overflow;
+
+    // Acknowledge before reading the tail: an event logged after the tail
+    // snapshot sets EventLogInt again (and signals again when EventIntEn is
+    // set) instead of being cleared unseen by a write-back after the drain.
+    const u64 clear_bits = status & (kStatusEventOverflow | kStatusEventLogInt);
+    if (clear_bits != 0ULL)
+    {
+        WriteReg64(info.register_mmio, kRegStatus, clear_bits);
+    }
 
     u32 head = static_cast<u32>(ReadReg64(info.register_mmio, kRegEventHead) & kRingPtrMask);
     const u32 tail = static_cast<u32>(ReadReg64(info.register_mmio, kRegEventTail) & kRingPtrMask);
@@ -963,6 +1002,12 @@ u32 AmdViDrainEventsOnMmio(AmdViIommuInfo& info, amdvi::AmdViEvent* last_out, bo
 #else
         (void)log_serial;
 #endif
+        if (!log_serial && defer_non_fault && ev.valid && ev.code != AmdViEventCode::IoPageFault)
+        {
+            __atomic_store_n(&g_deferred_event_q0, q0, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_deferred_event_q1, q1, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_deferred_event_count, 1u, __ATOMIC_RELEASE);
+        }
         head = RingAdvanceOffset(head, kRing4KBytes);
     }
 
@@ -972,13 +1017,224 @@ u32 AmdViDrainEventsOnMmio(AmdViIommuInfo& info, amdvi::AmdViEvent* last_out, bo
         WriteReg64(info.register_mmio, kRegEventHead, static_cast<u64>(head));
     }
 
-    const u64 clear_bits = status & (kStatusEventOverflow | kStatusEventLogInt);
-    if (clear_bits != 0ULL)
-    {
-        WriteReg64(info.register_mmio, kRegStatus, clear_bits);
-    }
-
     return drained;
+}
+
+// Drain unit `idx` unless another context holds it (then leave `pending`
+// set for the holder). Safe from IRQ and process context: no lock is spun
+// on, passes are bounded. `from_irq`: no serial, defer non-fault events.
+u32 DrainUnitSerialized(u32 idx, bool from_irq)
+{
+    using namespace amdvi;
+    AmdViIommuInfo& info = g_iommus[idx];
+    if (info.register_mmio == nullptr || info.event_log_virt == nullptr)
+        return 0u;
+    __atomic_store_n(&g_event_drain_pending[idx], true, __ATOMIC_SEQ_CST);
+    u32 drained = 0u;
+    for (u32 pass = 0u; pass < kEventDrainPasses; ++pass)
+    {
+        if (__atomic_exchange_n(&g_event_drain_busy[idx], true, __ATOMIC_SEQ_CST))
+            return drained; // the holder re-checks `pending` after it releases
+        if (__atomic_exchange_n(&g_event_drain_pending[idx], false, __ATOMIC_SEQ_CST))
+        {
+            AmdViEvent last{};
+            bool overflow = false;
+            const u32 n = DrainEventsImpl(info, &last, &overflow, /*log_serial=*/!from_irq,
+                                          /*defer_non_fault=*/from_irq);
+            if (n > 0u)
+            {
+                drained += n;
+                AtomicAddU64(&g_events_drained_total, n);
+                StoreLastEvent(last);
+            }
+            if (overflow)
+                AtomicAddU64(&g_event_overflows_total, 1ULL);
+        }
+        __atomic_store_n(&g_event_drain_busy[idx], false, __ATOMIC_SEQ_CST);
+        if (!__atomic_load_n(&g_event_drain_pending[idx], __ATOMIC_SEQ_CST))
+            return drained;
+    }
+    // Still pending after the bound: the next IRQ or heartbeat poll takes it.
+    return drained;
+}
+
+#if !defined(DUETOS_HOST_TEST)
+// PCI MSI capability (PCI Local Bus 3.0 sec. 6.8.1).
+constexpr u8 kPciCapMsi = 0x05u;
+constexpr u32 kMsiCtrlEnable = 1u << 0;
+constexpr u32 kMsiCtrlMmeMask = 0x7u << 4;
+constexpr u32 kMsiCtrl64Bit = 1u << 7;
+constexpr u32 kMsiCtrlPvm = 1u << 8;
+constexpr u32 kMsiAddrBase = 0xFEE00000u;
+constexpr u32 kPciCmdBusMaster = 1u << 2;
+
+// Point the IOMMU function's MSI at (apic_id, vector): one message, fixed
+// delivery, edge. True when MSI reads back enabled.
+bool ProgramIommuMsi(pci::DeviceAddress a, u8 apic_id, u8 vector)
+{
+    const u32 cmd_status = pci::PciConfigRead32(a, 0x04u);
+    if ((cmd_status & 0xFFFFu) == 0xFFFFu)
+        return false;
+    const u8 cap = pci::PciFindCapability(a, kPciCapMsi);
+    if (cap == 0u)
+        return false;
+    // The MSI is an upstream memory write by this function: it needs Bus
+    // Master Enable. Status (upper half, RW1C) written as 0.
+    if ((cmd_status & kPciCmdBusMaster) == 0u)
+        pci::PciConfigWrite32(a, 0x04u, (cmd_status & 0xFFFFu) | kPciCmdBusMaster);
+    const u32 hdr = pci::PciConfigRead32(a, cap);
+    const u32 ctrl = (hdr >> 16u) & ~kMsiCtrlMmeMask;
+    pci::PciConfigWrite32(a, cap, (hdr & 0xFFFFu) | ((ctrl & ~kMsiCtrlEnable) << 16u));
+    pci::PciConfigWrite32(a, static_cast<u8>(cap + 4u), kMsiAddrBase | (static_cast<u32>(apic_id) << 12u));
+    const bool is64 = (ctrl & kMsiCtrl64Bit) != 0u;
+    if (is64)
+        pci::PciConfigWrite32(a, static_cast<u8>(cap + 8u), 0u);                                  // upper address
+    pci::PciConfigWrite32(a, static_cast<u8>(cap + (is64 ? 12u : 8u)), static_cast<u32>(vector)); // fixed, edge
+    if ((ctrl & kMsiCtrlPvm) != 0u)
+    {
+        // Firmware may have left the single vector masked: an "armed" unit
+        // would then never signal.
+        pci::PciConfigWrite32(a, static_cast<u8>(cap + (is64 ? 0x10u : 0x0Cu)), 0u);
+    }
+    pci::PciConfigWrite32(a, cap, (hdr & 0xFFFFu) | ((ctrl | kMsiCtrlEnable) << 16u));
+    return (pci::PciConfigRead16(a, static_cast<u8>(cap + 2u)) & kMsiCtrlEnable) != 0u;
+}
+
+// Process context: print what the IRQ drain could not, and the one-shot
+// delivery sentinel. Nothing until a vector is armed.
+void ReportIrqDrainedEvents()
+{
+    if (__atomic_load_n(&g_event_irq_vector, __ATOMIC_ACQUIRE) == 0u)
+        return;
+    const u32 n = __atomic_exchange_n(&g_deferred_event_count, 0u, __ATOMIC_ACQUIRE);
+    if (n != 0u)
+    {
+        const amdvi::AmdViEvent ev = amdvi::DecodeEvent(__atomic_load_n(&g_deferred_event_q0, __ATOMIC_RELAXED),
+                                                        __atomic_load_n(&g_deferred_event_q1, __ATOMIC_RELAXED));
+        arch::SerialWrite("[amdvi] EVENT ");
+        arch::SerialWrite(amdvi::EventCodeName(ev.code));
+        arch::SerialWrite(" devid=");
+        SerialWriteHex64(ev.device_id);
+        arch::SerialWrite(" addr=");
+        SerialWriteHex64(ev.address);
+        arch::SerialWrite(" (drained at irq; non-fault events since last poll=");
+        SerialWriteDec(n);
+        arch::SerialWrite(")\n");
+    }
+    if (!g_event_irq_reported && __atomic_load_n(&g_event_irq_count, __ATOMIC_RELAXED) != 0ULL)
+    {
+        g_event_irq_reported = true; // smoke sentinel, once per boot
+        arch::SerialWrite("[amdvi] event irq delivered vector=");
+        SerialWriteHex64(__atomic_load_n(&g_event_irq_vector, __ATOMIC_ACQUIRE));
+        arch::SerialWrite("\n");
+    }
+}
+#endif
+
+} // namespace
+
+u32 AmdViDrainEventsOnMmio(AmdViIommuInfo& info, amdvi::AmdViEvent* last_out, bool* overflow_out, bool log_serial)
+{
+    return DrainEventsImpl(info, last_out, overflow_out, log_serial, /*defer_non_fault=*/false);
+}
+
+void AmdViHandleEventIrq()
+{
+    // IRQ context: lock-free apart from the IRQ-disabling stats lock, no
+    // allocation, no serial. Page faults reach the fault ring through the
+    // sink; IommuFaultPoll reports them at heartbeat cadence.
+    __atomic_add_fetch(&g_event_irq_count, 1ULL, __ATOMIC_RELAXED);
+    const u32 count = __atomic_load_n(&g_iommu_count, __ATOMIC_ACQUIRE);
+    for (u32 i = 0u; i < count; ++i)
+        (void)DrainUnitSerialized(i, /*from_irq=*/true);
+}
+
+u64 AmdViEventIrqCount()
+{
+    return __atomic_load_n(&g_event_irq_count, __ATOMIC_RELAXED);
+}
+
+u32 AmdViArmEventIrq()
+{
+    using namespace amdvi;
+    // Eligible: enabled, event log on, PCI segment 0 (config access is
+    // segment 0 only). Counted before touching the LAPIC or the vector pool
+    // so iommu=off / Intel / failed-enable boots stay silent.
+    // GAP: units on a non-zero PCI segment and XT-interrupt-only units stay
+    // heartbeat-polled -- revisit with multi-segment PCI / the MMIO IntCapXT
+    // registers.
+    u32 eligible = 0u;
+    for (u32 i = 0u; i < g_iommu_count; ++i)
+    {
+        const AmdViIommuInfo& info = g_iommus[i];
+        if (info.enabled && info.register_mmio != nullptr && info.event_log_virt != nullptr && info.pci_segment == 0u &&
+            (ReadReg64(info.register_mmio, kRegControl) & kCtrlEventLogEn) != 0u)
+            ++eligible;
+    }
+    if (eligible == 0u)
+        return 0u;
+#if !defined(DUETOS_HOST_TEST)
+    if (__atomic_load_n(&g_event_irq_vector, __ATOMIC_ACQUIRE) != 0u)
+        return 0u; // already armed
+    // Compatibility-format MSI carries 8 destination bits (same limit as
+    // PciMsixBindSimple).
+    const u32 apic_id = arch::LapicCurrentId();
+    if (apic_id > 0xFFu)
+    {
+        arch::SerialWrite("[amdvi] event irq unavailable (apic id > 0xff); heartbeat poll\n");
+        return 0u;
+    }
+    const u8 vector = arch::IrqAllocVector();
+    if (vector == 0u)
+    {
+        arch::SerialWrite("[amdvi] event irq unavailable (no vector); heartbeat poll\n");
+        return 0u;
+    }
+    // Handler first: an event logged the instant MSI is live must find it.
+    arch::IrqInstall(vector, &AmdViHandleEventIrq);
+
+    u32 armed = 0u;
+    for (u32 i = 0u; i < g_iommu_count; ++i)
+    {
+        AmdViIommuInfo& info = g_iommus[i];
+        if (!info.enabled || info.register_mmio == nullptr || info.event_log_virt == nullptr || info.pci_segment != 0u)
+            continue;
+        u64 ctrl = ReadReg64(info.register_mmio, kRegControl);
+        if ((ctrl & kCtrlEventLogEn) == 0u)
+            continue;
+        const pci::DeviceAddress addr{static_cast<u8>(info.device_id >> 8u),
+                                      static_cast<u8>((info.device_id >> 3u) & 0x1Fu),
+                                      static_cast<u8>(info.device_id & 0x7u), 0u};
+        if (!ProgramIommuMsi(addr, static_cast<u8>(apic_id), vector))
+        {
+            arch::SerialWrite("[amdvi] unit has no usable MSI; heartbeat poll devid=");
+            SerialWriteHex64(info.device_id);
+            arch::SerialWrite("\n");
+            continue;
+        }
+        ctrl |= kCtrlEventIntEn;
+        WriteReg64(info.register_mmio, kRegControl, ctrl);
+        info.control_raw = ctrl;
+        ++armed;
+    }
+    if (armed == 0u)
+    {
+        arch::IrqFreeVector(vector); // no MSI was enabled: nothing can signal it
+        arch::SerialWrite("[amdvi] event irq unavailable; heartbeat poll\n");
+        return 0u;
+    }
+    __atomic_store_n(&g_event_irq_vector, vector, __ATOMIC_RELEASE);
+    arch::SerialWrite("[amdvi] event irq armed vector=");
+    SerialWriteHex64(vector);
+    arch::SerialWrite(" units=");
+    SerialWriteDec(armed);
+    arch::SerialWrite("\n");
+    // Anything logged before EventIntEn raised no interrupt: take it now.
+    (void)AmdViPollEvents();
+    return armed;
+#else
+    return 0u;
+#endif
 }
 
 ::duetos::core::Result<void> AmdViDisableOnMmio(AmdViIommuInfo& info, bool wait_hw_ready)
@@ -989,7 +1245,7 @@ u32 AmdViDrainEventsOnMmio(AmdViIommuInfo& info, amdvi::AmdViEvent* last_out, bo
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
 
     u64 ctrl = ReadReg64(mmio, kRegControl);
-    ctrl &= ~(kCtrlIommuEn | kCtrlCmdBufEn | kCtrlEventLogEn | kCtrlPprLogEn | kCtrlPprEn);
+    ctrl &= ~(kCtrlIommuEn | kCtrlCmdBufEn | kCtrlEventLogEn | kCtrlEventIntEn | kCtrlPprLogEn | kCtrlPprEn);
     WriteReg64(mmio, kRegControl, ctrl);
 
     if (wait_hw_ready)
@@ -1269,21 +1525,10 @@ u32 AmdViPollEvents()
 
     u32 total = 0u;
     for (u32 i = 0; i < g_iommu_count; ++i)
-    {
-        amdvi::AmdViEvent last{};
-        bool overflow = false;
-        const u32 drained = AmdViDrainEventsOnMmio(g_iommus[i], &last, &overflow, /*log_serial=*/true);
-        if (drained > 0u)
-        {
-            total += drained;
-            AtomicAddU64(&g_events_drained_total, drained);
-            StoreLastEvent(last);
-        }
-        if (overflow)
-        {
-            AtomicAddU64(&g_event_overflows_total, 1ULL);
-        }
-    }
+        total += DrainUnitSerialized(i, /*from_irq=*/false);
+#if !defined(DUETOS_HOST_TEST)
+    ReportIrqDrainedEvents();
+#endif
     return total;
 }
 
@@ -3476,6 +3721,22 @@ void AmdViResetForHostTest()
     std::atomic_ref<u64>(g_events_drained_total).store(0ULL, std::memory_order_relaxed);
     std::atomic_ref<u64>(g_event_overflows_total).store(0ULL, std::memory_order_relaxed);
     StoreLastEvent(amdvi::AmdViEvent{});
+}
+
+void AmdViEventIrqResetForHostTest()
+{
+    for (u32 i = 0u; i < kMaxAmdViIommus; ++i)
+    {
+        __atomic_store_n(&g_event_drain_busy[i], false, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&g_event_drain_pending[i], false, __ATOMIC_SEQ_CST);
+    }
+    __atomic_store_n(&g_event_irq_count, 0ULL, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_deferred_event_count, 0u, __ATOMIC_SEQ_CST);
+}
+
+u32 AmdViDeferredEventCountForHostTest()
+{
+    return __atomic_load_n(&g_deferred_event_count, __ATOMIC_ACQUIRE);
 }
 
 bool AmdViRegisterFakeIommuForHostTest(const AmdViIommuInfo& info)

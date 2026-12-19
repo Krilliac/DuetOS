@@ -274,6 +274,37 @@ Passthrough and Off are unchanged; with no IOMMU or translation inactive every
   `build.yml` `tool-smokes` leg; the strict, intremap, AMD and negative-control
   variants are run by hand.
 
+## AMD-Vi event-log interrupt
+
+`AmdViArmEventIrq` (boot, right after `IoApicInit`) gives every enabled
+segment-0 AMD-Vi unit with its event log on one shared pool vector: it sets
+Bus Master Enable on the IOMMU's own PCI function, programs its MSI
+capability (compatibility format, fixed, edge, BSP destination; clears a
+firmware-set per-vector mask) and sets Control.EventIntEn
+(`[amdvi] event irq armed vector=.. units=..`). It is silent when no unit
+is eligible (Intel, `iommu=off`, failed enable).
+
+- Every drain of a live unit, from `AmdViHandleEventIrq` on any CPU or from
+  `AmdViPollEvents`, goes through one per-unit busy/pending pair: a drainer
+  that finds the unit busy sets `pending` and leaves, and the holder drains
+  again after releasing (bounded passes). A record logged mid-drain is
+  neither lost nor replayed. The raw `AmdViDrainEventsOnMmio` is for
+  synthetic windows only.
+- The drain acknowledges EventLogInt/EventOverflow before reading the tail,
+  so an event logged after the snapshot signals again.
+- The IRQ path writes no serial. I/O page faults go to the fault ring;
+  other events are kept and printed by the next `AmdViPollEvents`
+  (`(drained at irq ...)`), together with a one-shot
+  `[amdvi] event irq delivered vector=..` sentinel.
+- The IRQ captures into the fault ring (no hardware event-log overflow);
+  reporting stays at heartbeat cadence, same as VT-d, and ring-lap drops
+  stay counted.
+- `AmdViDisableOnMmio` clears EventIntEn with the other enables.
+- Proof: `tests/host/test_amdvi_event_irq.cpp` and
+  `IOMMU_VENDOR=amd IOMMU_STRICT=1 IOMMU_FAULT_PROBE=1 tools/test/iommu-smoke.sh`
+  (armed line; on QEMU >= 10.2.0 the probe fault must arrive through the
+  interrupt).
+
 ## Requester-id aliasing
 
 A conventional PCI function behind a PCIe-to-PCI bridge reaches the IOMMU
@@ -313,8 +344,11 @@ resolved over the device table by `pci::PciDmaAlias`).
   refused (`[iommu] domain REFUSED ...`). There are no iommu groups.
   Aliases come from the PCI topology only: no quirk table, and IVRS alias
   entries (IVHD 0x42/0x43) are not consulted on AMD.
-- **AMD event-log interrupt is not wired:** AMD faults surface at heartbeat
-  cadence.
+- **AMD event-log interrupt: segment 0, compatibility MSI only.** Units on
+  a non-zero PCI segment, XT-interrupt-only units and a BSP APIC id above
+  0xFF stay heartbeat-polled (`[amdvi] event irq unavailable ...`). The MSI
+  and EventIntEn are not re-armed after S3 (DuetOS has no AMD-Vi resume
+  path yet).
 - **AMD fault events are not observable under QEMU before 10.2.0.** QEMU's
   amd-iommu up to v10.1 (`hw/i386/amd_iommu.c`, `amdvi_page_walk`) returns
   without calling `amdvi_page_fault` when the walk reads an all-zero PTE, so a
