@@ -35,7 +35,7 @@ struct ApiSetEntry
 
 constexpr ApiSetEntry kApiSetTable[] = {
     {"api-ms-win-core-apiquery-l1", "kernelbase.dll"},
-    {"api-ms-win-core-com", "ole32.dll"},
+    {"api-ms-win-core-com-l1", "ole32.dll"},
     {"api-ms-win-core-console-l1", "kernel32.dll"},
     {"api-ms-win-core-datetime-l1", "kernelbase.dll"},
     {"api-ms-win-core-debug-l1", "kernelbase.dll"},
@@ -332,6 +332,15 @@ void ApiSetSelfTest()
         !StringEqual(host, "kernelbase.dll"))
     {
         core::Panic("apiset-selftest", "sysinfo host wrong");
+    }
+    // Every row is a full contract head ending in its level tag ("-l<N>"):
+    // the lookup strips only ".dll" and two "-<digits>" groups, so the old
+    // bare "api-ms-win-core-com" row could never match a real import.
+    host = nullptr;
+    if (!ApiSetResolveStatic("api-ms-win-core-com-l1-1-0.dll", &host) || host == nullptr ||
+        !StringEqual(host, "ole32.dll"))
+    {
+        core::Panic("apiset-selftest", "com contract host wrong");
     }
 
     // (4) Case-insensitive lookup (uppercase variant).

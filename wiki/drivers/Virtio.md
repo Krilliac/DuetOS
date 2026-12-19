@@ -411,6 +411,21 @@ A probe failure rolls back its own allocations and logs a one-line
 explanation; it does not panic. The fabric keeps probing the next
 device.
 
+Host coverage of the rollback ladders: `tests/host/test_virtio_probe_unwind.cpp`
+runs the real `VirtioScsiProbe` and `VirtioVsockProbe` (and, as the separate
+target `test_virtio_console_probe_unwind`, `VirtioConsoleProbe` multiport and
+single-port) over a ledger-fake transport, in polling and MSI-X modes. Every
+`VirtioQueueSetup` and `VirtioDmaAllocPage` is failed in turn; after each
+failed probe (or after `Quiesce` when the driver tolerated the failure) no
+queue, page or MSI-X vector may stay live and nothing may be freed twice, and
+the first probe the sweep never reaches must succeed with the pinned
+allocation count (scsi 5, vsock 5, console 8 / 4). The unconfirmed-park leg
+(`VirtioPciParkUnclaimed` false) must keep every queue, page and the vector.
+The transport's own page accounting is covered by
+`test_dma_strict_audio_other`, the DMA domain lifetime by `test_dma_strict_*`.
+GAP: virtio-input, virtio-blk and virtio-gpu probe ladders and the HDA probe
+rollback (MMIO + scheduler) have source-contract coverage only.
+
 ## Threading and Locking
 
 - **Probe path**: single-threaded boot context; no locking needed.

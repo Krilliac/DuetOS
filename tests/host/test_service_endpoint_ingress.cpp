@@ -10,10 +10,17 @@
 #include "ipc/versioned_payload.h"
 #include "syscall/service_endpoint_ingress.h"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
+#include <latch>
+#include <memory>
 #include <mutex>
 #include <new>
+#include <thread>
+#include <vector>
 
 // Exercise the authoritative ChannelCore resource charge in this focused host
 // target without adding a production source-file dependency to the kernel.
@@ -494,6 +501,229 @@ duet_service_endpoint_result_v1 Execute(ServiceEndpointIngressState& state, cons
     return result;
 }
 
+// ---- L01b: racing-thread coverage of the receipt / cursor tables ----------
+// A service endpoint has one serving process, so each worker owns its own
+// endpoint pair (its own Fixture: endpoint owner, handle tables, resource
+// domain, client/server ProcessKeys). Every pair drives the SAME
+// ServiceEndpointIngressState, so receipt and cursor slot claims
+// (ReservePendingReceipt, PublishReceipt, ClaimReceipt, FinishReceipt,
+// ServiceEndpointIngressCancelProcess) race on the same rows and hints under
+// the same StateGuard. A guard dropped between check and commit hands one Free
+// row to two threads (a duplicate token or a double completion); TSan reports
+// the race either way. The thread bodies touch none of the directory/runtime
+// fakes above (those serve CONNECT only), and every pair is built before the
+// latch. No thread_local state.
+constexpr int kRaceWorkers = 4;
+constexpr int kRaceIters = 400;
+constexpr int kDoomed = 16;
+
+std::unique_ptr<Fixture> MakeRacePair(u32 serial)
+{
+    auto pair = std::make_unique<Fixture>();
+    pair->client_process = ProcessKey{0x30000U + serial, 3000U + serial};
+    pair->server_process = ProcessKey{0x40000U + serial, 4000U + serial};
+    if (!pair->Initialize())
+        return nullptr;
+    return pair;
+}
+
+// ServiceEndpointIngressExecute without the EXPECT side effects of Execute():
+// worker threads count failures in an atomic instead. An ingress-level
+// failure returns kRaceIngressFailed, which is no ABI status.
+constexpr int32_t kRaceIngressFailed = 0x7FFFFFFF;
+
+int32_t RaceExecute(ServiceEndpointIngressState& state, const ServiceEndpointIngressCaller& caller,
+                    const duet_service_endpoint_request_v1& request, const u8* request_frame, u8* result_frame,
+                    u32 result_frame_capacity, duet_service_endpoint_result_v1* result_out)
+{
+    duet_service_endpoint_result_v1 result{};
+    if (ServiceEndpointIngressExecute(&state, &caller, &request, request_frame, &result, result_frame,
+                                      result_frame_capacity) != ServiceEndpointIngressStatus::Ok)
+    {
+        return kRaceIngressFailed;
+    }
+    if (result_out != nullptr)
+        *result_out = result;
+    return result.status;
+}
+
+// One request through the shared ingress: SEND_REQUEST from the client,
+// RECEIVE on the server (allocates + publishes a receipt), REPLY_ACK (claims +
+// finishes it), a replayed REPLY_ACK (must be refused), and the client reads
+// the reply so the port never fills. Returns the receipt token, 0 on failure.
+u64 RaceRoundTrip(ServiceEndpointIngressState& state, Fixture& pair, u64 request_id, std::atomic<int>& failures)
+{
+    const ServiceEndpointIngressCaller client = pair.Client();
+    const ServiceEndpointIngressCaller server = pair.Server();
+    duet_service_endpoint_request_v1 send = Request(DUET_SERVICE_ENDPOINT_OP_SEND_REQUEST);
+    send.endpoint_handle = pair.client_endpoint;
+    const auto request_frame = Frame(MessageKind::Request, request_id);
+    send.frame_bytes = static_cast<u32>(request_frame.size());
+    if (RaceExecute(state, client, send, request_frame.data(), nullptr, 0, nullptr) != DUET_SERVICE_ENDPOINT_STATUS_OK)
+    {
+        failures.fetch_add(1);
+        return 0;
+    }
+    duet_service_endpoint_request_v1 receive = Request(DUET_SERVICE_ENDPOINT_OP_RECEIVE);
+    receive.flags = DUET_SERVICE_ENDPOINT_REQUEST_NONBLOCK;
+    receive.endpoint_handle = pair.server_endpoint;
+    std::array<u8, DUET_SERVICE_ENDPOINT_MAX_FRAME_BYTES> receive_frame{};
+    duet_service_endpoint_result_v1 received{};
+    if (RaceExecute(state, server, receive, nullptr, receive_frame.data(), static_cast<u32>(receive_frame.size()),
+                    &received) != DUET_SERVICE_ENDPOINT_STATUS_OK ||
+        received.completion_receipt == 0)
+    {
+        failures.fetch_add(1);
+        return 0;
+    }
+    duet_service_endpoint_request_v1 reply = Request(DUET_SERVICE_ENDPOINT_OP_REPLY_ACK);
+    reply.endpoint_handle = pair.server_endpoint;
+    reply.completion_receipt = received.completion_receipt;
+    const auto reply_frame = Frame(MessageKind::Reply, request_id);
+    reply.frame_bytes = static_cast<u32>(reply_frame.size());
+    if (RaceExecute(state, server, reply, reply_frame.data(), nullptr, 0, nullptr) != DUET_SERVICE_ENDPOINT_STATUS_OK)
+        failures.fetch_add(1);
+    // Exactly once: the consumed receipt is refused.
+    if (RaceExecute(state, server, reply, reply_frame.data(), nullptr, 0, nullptr) !=
+        DUET_SERVICE_ENDPOINT_STATUS_REPLAY_REJECTED)
+    {
+        failures.fetch_add(1);
+    }
+    if (!ReceiveReply(pair, request_id))
+        failures.fetch_add(1);
+    return received.completion_receipt;
+}
+
+void TestConcurrentReceiptLifecycle()
+{
+    auto shared = std::make_unique<ServiceEndpointIngressState>();
+    const bool shared_ok = ServiceEndpointIngressInitialize(shared.get()) == ServiceEndpointIngressStatus::Ok;
+    EXPECT_TRUE(shared_ok);
+    if (!shared_ok)
+        return;
+
+    std::vector<std::unique_ptr<Fixture>> live;
+    for (int w = 0; w < kRaceWorkers; ++w)
+    {
+        live.push_back(MakeRacePair(static_cast<u32>(w)));
+        EXPECT_TRUE(live.back() != nullptr);
+        if (live.back() == nullptr)
+            return;
+    }
+    std::vector<std::unique_ptr<Fixture>> doomed;
+    for (int d = 0; d < kDoomed; ++d)
+    {
+        doomed.push_back(MakeRacePair(static_cast<u32>(kRaceWorkers + d)));
+        EXPECT_TRUE(doomed.back() != nullptr);
+        if (doomed.back() == nullptr)
+            return;
+    }
+
+    std::latch start(kRaceWorkers + 1);
+    std::vector<std::vector<u64>> tokens(kRaceWorkers + 1);
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    for (int w = 0; w < kRaceWorkers; ++w)
+    {
+        threads.emplace_back(
+            [&, w]
+            {
+                Fixture& me = *live[static_cast<size_t>(w)];
+                std::vector<u64>& mine = tokens[static_cast<size_t>(w)];
+                start.arrive_and_wait();
+                for (int i = 0; i < kRaceIters; ++i)
+                {
+                    const u64 receipt = RaceRoundTrip(*shared, me, static_cast<u64>(i) + 1U, failures);
+                    if (receipt != 0)
+                        mine.push_back(receipt);
+                }
+            });
+    }
+
+    // Reaper: one receipt per doomed pair, then that server process's exit
+    // cleanup; the reclaimed receipt must never complete afterwards.
+    threads.emplace_back(
+        [&]
+        {
+            std::vector<u64>& mine = tokens[kRaceWorkers];
+            start.arrive_and_wait();
+            for (const auto& d : doomed)
+            {
+                const ServiceEndpointIngressCaller client = d->Client();
+                const ServiceEndpointIngressCaller server = d->Server();
+                duet_service_endpoint_request_v1 send = Request(DUET_SERVICE_ENDPOINT_OP_SEND_REQUEST);
+                send.endpoint_handle = d->client_endpoint;
+                const auto request_frame = Frame(MessageKind::Request, 1);
+                send.frame_bytes = static_cast<u32>(request_frame.size());
+                duet_service_endpoint_request_v1 receive = Request(DUET_SERVICE_ENDPOINT_OP_RECEIVE);
+                receive.flags = DUET_SERVICE_ENDPOINT_REQUEST_NONBLOCK;
+                receive.endpoint_handle = d->server_endpoint;
+                std::array<u8, DUET_SERVICE_ENDPOINT_MAX_FRAME_BYTES> receive_frame{};
+                duet_service_endpoint_result_v1 received{};
+                if (RaceExecute(*shared, client, send, request_frame.data(), nullptr, 0, nullptr) !=
+                        DUET_SERVICE_ENDPOINT_STATUS_OK ||
+                    RaceExecute(*shared, server, receive, nullptr, receive_frame.data(),
+                                static_cast<u32>(receive_frame.size()), &received) != DUET_SERVICE_ENDPOINT_STATUS_OK ||
+                    received.completion_receipt == 0)
+                {
+                    failures.fetch_add(1);
+                    continue;
+                }
+                mine.push_back(received.completion_receipt);
+                ServiceEndpointIngressCancelProcess(shared.get(), d->server_process);
+                duet_service_endpoint_request_v1 reply = Request(DUET_SERVICE_ENDPOINT_OP_REPLY_ACK);
+                reply.endpoint_handle = d->server_endpoint;
+                reply.completion_receipt = received.completion_receipt;
+                const auto reply_frame = Frame(MessageKind::Reply, 1);
+                reply.frame_bytes = static_cast<u32>(reply_frame.size());
+                if (RaceExecute(*shared, server, reply, reply_frame.data(), nullptr, 0, nullptr) !=
+                    DUET_SERVICE_ENDPOINT_STATUS_REPLAY_REJECTED)
+                {
+                    failures.fetch_add(1);
+                }
+            }
+        });
+
+    for (auto& t : threads)
+        t.join();
+
+    EXPECT_EQ(failures.load(), 0);
+    size_t worker_tokens = 0;
+    for (int w = 0; w < kRaceWorkers; ++w)
+        worker_tokens += tokens[static_cast<size_t>(w)].size();
+    EXPECT_EQ(worker_tokens, static_cast<size_t>(kRaceWorkers * kRaceIters));
+    EXPECT_EQ(tokens[kRaceWorkers].size(), static_cast<size_t>(kDoomed));
+
+    // Row generations only grow, and never wrap at this volume, so every
+    // receipt token handed out must be distinct.
+    std::vector<u64> all;
+    for (const auto& v : tokens)
+        all.insert(all.end(), v.begin(), v.end());
+    std::sort(all.begin(), all.end());
+    const bool unique = std::adjacent_find(all.begin(), all.end()) == all.end();
+    if (!unique)
+        std::fprintf(stderr, "  duplicate receipt token handed to two requests\n");
+    EXPECT_TRUE(unique);
+
+    // No receipt row is left in flight; no cancelled server keeps a cursor.
+    for (const auto& row : shared->receipts)
+    {
+        EXPECT_TRUE(row.state == ServiceEndpointIngressReceiptState::Free ||
+                    row.state == ServiceEndpointIngressReceiptState::Retired);
+    }
+    for (const auto& row : shared->cursors)
+    {
+        for (const auto& d : doomed)
+            EXPECT_FALSE(row.live && row.owner.identity == d->server_process.identity &&
+                         row.owner.pid == d->server_process.pid);
+    }
+
+    for (auto& pair : live)
+        pair->Cleanup();
+    for (auto& pair : doomed)
+        pair->Cleanup();
+}
+
 } // namespace
 
 int main()
@@ -800,5 +1030,6 @@ int main()
     EXPECT_EQ(cancelled.status, DUET_SERVICE_ENDPOINT_STATUS_REPLAY_REJECTED);
 
     fixture.Cleanup();
+    TestConcurrentReceiptLifecycle();
     return duetos_host_test::finish_main("test_service_endpoint_ingress");
 }

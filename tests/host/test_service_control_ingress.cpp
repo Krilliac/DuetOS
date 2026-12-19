@@ -1,9 +1,16 @@
 #include "syscall/service_control_ingress.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <latch>
+#include <mutex>
+#include <set>
+#include <thread>
+#include <vector>
 
 using namespace duetos;
 using namespace duetos::core;
@@ -65,6 +72,12 @@ struct Model
     ServiceControlPlatformTargetV1 last_target{};
     ProcessKey last_supervisor{};
 } g_model;
+
+// Serialises the fake broker / directory / platform callbacks: the
+// racing-thread tests call Execute from several threads and the callbacks
+// touch g_model. The code under test never takes it, so it cannot mask an
+// ingress lock bug. g_model stays a plain struct (ResetModel copies it).
+std::mutex g_model_lock;
 
 void ResetModel()
 {
@@ -175,6 +188,7 @@ ServiceRuntimeStatusV1 ServiceRuntimeBindActivationAuthorityV1(ServiceRuntimeV1*
 
 ServiceLifecycleBrokerInspectResult ServiceLifecycleBrokerDescribe(ServiceLifecycleBroker* broker)
 {
+    std::lock_guard<std::mutex> model_guard(g_model_lock);
     if (broker != Broker())
         return {ServiceLifecycleStatus::NullArgument, {}};
     ServiceLifecycleBrokerSnapshot snapshot{};
@@ -186,6 +200,7 @@ ServiceLifecycleBrokerInspectResult ServiceLifecycleBrokerDescribe(ServiceLifecy
 
 ServiceLifecycleInspectResult ServiceLifecycleBrokerInspectAt(ServiceLifecycleBroker* broker, u32 index)
 {
+    std::lock_guard<std::mutex> model_guard(g_model_lock);
     if (broker != Broker())
         return {ServiceLifecycleStatus::NullArgument, {}};
     if (index >= Model::kRows)
@@ -200,6 +215,7 @@ bool ServiceDirectoryNameIsCanonical(const ServiceDirectoryName& name)
 
 ServiceDirectoryLookupResult ServiceDirectoryLookup(ServiceDirectory* directory, const ServiceDirectoryName* name)
 {
+    std::lock_guard<std::mutex> model_guard(g_model_lock);
     ++g_model.directory_lookup_calls;
     if (directory != Directory() || name == nullptr || !ServiceDirectoryNameIsCanonical(*name))
         return {ServiceDirectoryStatus::InvalidArgument, kInvalidServiceDirectoryOperationPin};
@@ -208,6 +224,7 @@ ServiceDirectoryLookupResult ServiceDirectoryLookup(ServiceDirectory* directory,
 
 ServiceDirectoryStatus ServiceDirectoryReleaseOperation(ServiceDirectory* directory, ServiceDirectoryOperationPin* pin)
 {
+    std::lock_guard<std::mutex> model_guard(g_model_lock);
     ++g_model.directory_release_calls;
     if (directory != Directory() || pin == nullptr || !ServiceDirectoryOperationPinIsValid(*pin))
         return ServiceDirectoryStatus::InvalidArgument;
@@ -219,6 +236,7 @@ ServiceLifecycleDirectoryReadyResult ServiceLifecycleBrokerMarkReady(ServiceLife
                                                                      ServiceLifecycleInstanceToken instance,
                                                                      ServiceDirectory* directory, ServiceKey service)
 {
+    std::lock_guard<std::mutex> model_guard(g_model_lock);
     ++g_model.mark_ready_calls;
     if (broker != Broker() || directory != Directory() || !ServiceKeyIsValid(service) ||
         instance.start.broker_epoch != g_model.broker_epoch ||
@@ -238,6 +256,7 @@ ServiceLifecycleStatus ServiceLifecycleBrokerMarkDormant(ServiceLifecycleBroker*
                                                          ServiceLifecycleInstanceToken instance,
                                                          ServiceReadinessReason reason, u64 /*now_ns*/)
 {
+    std::lock_guard<std::mutex> model_guard(g_model_lock);
     ++g_model.mark_dormant_calls;
     if (broker != Broker() || instance.start.broker_epoch != g_model.broker_epoch ||
         instance.start.transition.service_identity != g_model.rows[0].service_identity ||
@@ -279,6 +298,7 @@ namespace
 ServiceControlPlatformStatusV1 Activate(void*, const ServiceRuntimeActivationAuthorityV1* authority,
                                         ProcessKey supervisor, ServiceControlPlatformTargetV1 target)
 {
+    std::lock_guard<std::mutex> model_guard(g_model_lock);
     ++g_model.activate_calls;
     g_model.last_target = target;
     g_model.last_supervisor = supervisor;
@@ -297,6 +317,7 @@ ServiceControlPlatformStatusV1 Activate(void*, const ServiceRuntimeActivationAut
 ServiceControlPlatformStatusV1 Stop(void*, const ServiceRuntimeActivationAuthorityV1*, ProcessKey supervisor,
                                     ServiceControlPlatformTargetV1 target)
 {
+    std::lock_guard<std::mutex> model_guard(g_model_lock);
     ++g_model.stop_calls;
     g_model.last_target = target;
     g_model.last_supervisor = supervisor;
@@ -307,6 +328,7 @@ ServiceControlPlatformStatusV1 Stop(void*, const ServiceRuntimeActivationAuthori
 ServiceControlPlatformStatusV1 Restage(void*, const ServiceRuntimeActivationAuthorityV1*, ProcessKey supervisor,
                                        ServiceControlPlatformTargetV1 target)
 {
+    std::lock_guard<std::mutex> model_guard(g_model_lock);
     ++g_model.restage_calls;
     g_model.last_target = target;
     g_model.last_supervisor = supervisor;
@@ -316,6 +338,7 @@ ServiceControlPlatformStatusV1 Restage(void*, const ServiceRuntimeActivationAuth
 ServiceControlPlatformStatusV1 ExitDequeue(void*, const ServiceRuntimeActivationAuthorityV1*, ProcessKey,
                                            ServiceControlPlatformExitEventV1* event_out)
 {
+    std::lock_guard<std::mutex> model_guard(g_model_lock);
     ++g_model.dequeue_calls;
     if (g_model.dequeue_calls == 1)
         return ServiceControlPlatformStatusV1::WouldBlock;
@@ -336,6 +359,7 @@ ServiceControlPlatformStatusV1 ExitDequeue(void*, const ServiceRuntimeActivation
 ServiceControlPlatformStatusV1 ExitAck(void*, const ServiceRuntimeActivationAuthorityV1*, ProcessKey supervisor,
                                        ServiceControlPlatformTargetV1 target, u64 token)
 {
+    std::lock_guard<std::mutex> model_guard(g_model_lock);
     ++g_model.ack_calls;
     g_model.last_target = target;
     g_model.last_supervisor = supervisor;
@@ -648,6 +672,299 @@ void TestExitDeliveryAndAckReplay()
     EXPECT_EQ(result.status, DUET_SERVICE_CONTROL_STATUS_CORRUPT_STATE);
 }
 
+// ---- L01b: racing-thread coverage -----------------------------------------
+// The callback table is copied under the ingress lock (SnapshotPlatform) and
+// installed once under it (ServiceControlIngressInstallPlatformV1); callbacks
+// run after the lock is released. These cases drive both from several
+// threads. Worker threads never use EXPECT_* (it calls std::exit): they count
+// failures in atomics that the main thread checks after join. No
+// thread_local state.
+
+constexpr int kInstallRounds = 64;
+constexpr int kInstallRacers = 8;
+constexpr int kExecRacers = 4;
+constexpr int kExecPostInstallIters = 500;
+constexpr int kExitEvents = 256;
+
+// One distinct context per installer, so the winner is identifiable.
+int g_install_contexts[kInstallRacers];
+
+// Stateless STOP: counts calls under the model lock and answers OK, so a
+// repeated STOP on the Running row is OK every time (Stop() above moves the
+// row to Stopping and is not repeat-safe).
+ServiceControlPlatformStatusV1 RaceStop(void*, const ServiceRuntimeActivationAuthorityV1* authority, ProcessKey,
+                                        ServiceControlPlatformTargetV1 target)
+{
+    std::lock_guard<std::mutex> model_guard(g_model_lock);
+    ++g_model.stop_calls;
+    if (authority == nullptr || authority->lifecycle != Broker() ||
+        target.service_identity != g_model.rows[0].service_identity)
+    {
+        return ServiceControlPlatformStatusV1::CorruptState;
+    }
+    return ServiceControlPlatformStatusV1::Ok;
+}
+
+// Queue-backed exit ledger: each event is delivered once and acked once.
+std::mutex g_exit_lock;
+std::deque<u64> g_exit_pending;
+std::set<u64> g_exit_delivered;
+std::set<u64> g_exit_acked;
+std::atomic<int> g_exit_double_ack{0};
+std::atomic<int> g_exit_unknown_ack{0};
+
+constexpr u64 kExitAckBase = 0xAC000000ULL;
+
+ServiceControlPlatformStatusV1 RaceExitDequeue(void*, const ServiceRuntimeActivationAuthorityV1*, ProcessKey,
+                                               ServiceControlPlatformExitEventV1* event_out)
+{
+    u64 sequence = 0;
+    {
+        std::lock_guard<std::mutex> exit_guard(g_exit_lock);
+        if (g_exit_pending.empty())
+            return ServiceControlPlatformStatusV1::WouldBlock;
+        sequence = g_exit_pending.front();
+        g_exit_pending.pop_front();
+        g_exit_delivered.insert(sequence);
+    }
+    // Same valid row / instance template as ExitDequeue(); only the event
+    // identity (event_sequence) and its acknowledgement token vary.
+    *event_out = {};
+    event_out->instance = ServiceLifecycleInstanceToken{
+        ServiceLifecycleStartTicket{g_model.broker_epoch, ServiceStartTicket{0x300, 4}},
+        ServiceInstanceKey{0x30003, 303},
+    };
+    event_out->event_sequence = sequence;
+    event_out->acknowledgement_token = kExitAckBase + sequence;
+    event_out->exit_status = -7;
+    event_out->failed = true;
+    return ServiceControlPlatformStatusV1::Ok;
+}
+
+ServiceControlPlatformStatusV1 RaceExitAck(void*, const ServiceRuntimeActivationAuthorityV1*, ProcessKey,
+                                           ServiceControlPlatformTargetV1 target, u64 token)
+{
+    std::lock_guard<std::mutex> exit_guard(g_exit_lock);
+    const u64 sequence = token - kExitAckBase;
+    if (target.event_sequence != sequence || g_exit_delivered.count(sequence) == 0)
+    {
+        g_exit_unknown_ack.fetch_add(1);
+        return ServiceControlPlatformStatusV1::Stale;
+    }
+    if (!g_exit_acked.insert(sequence).second)
+    {
+        g_exit_double_ack.fetch_add(1);
+        return ServiceControlPlatformStatusV1::ReplayRejected;
+    }
+    return ServiceControlPlatformStatusV1::Ok;
+}
+
+ServiceControlIngressPlatformV1 RacePlatform(void* context)
+{
+    ServiceControlIngressPlatformV1 platform = Platform();
+    platform.context = context;
+    platform.stop = RaceStop;
+    platform.exit_dequeue = RaceExitDequeue;
+    platform.exit_ack = RaceExitAck;
+    return platform;
+}
+
+// 64 rounds x 8 threads installing distinct-context platforms on a fresh
+// state: exactly one install succeeds and its table is the one installed.
+void TestConcurrentInstallExactlyOnce()
+{
+    ResetModel();
+    for (int round = 0; round < kInstallRounds; ++round)
+    {
+        ServiceControlIngressState state{};
+        EXPECT_EQ(ServiceControlIngressInitialize(&state), ServiceControlIngressStatus::Ok);
+        std::atomic<int> wins{0};
+        std::atomic<int> winner{-1};
+        std::atomic<int> other{0};
+        std::latch start(kInstallRacers);
+        std::vector<std::thread> threads;
+        for (int t = 0; t < kInstallRacers; ++t)
+        {
+            threads.emplace_back(
+                [&, t]
+                {
+                    const ServiceControlIngressPlatformV1 platform = RacePlatform(&g_install_contexts[t]);
+                    start.arrive_and_wait();
+                    const ServiceControlIngressStatus status =
+                        ServiceControlIngressInstallPlatformV1(&state, &platform);
+                    if (status == ServiceControlIngressStatus::Ok)
+                    {
+                        wins.fetch_add(1);
+                        winner.store(t);
+                    }
+                    else if (status != ServiceControlIngressStatus::PlatformAlreadyInstalled)
+                    {
+                        other.fetch_add(1);
+                    }
+                });
+        }
+        for (auto& th : threads)
+            th.join();
+        if (wins.load() != 1 || other.load() != 0)
+            std::fprintf(stderr, "  install round %d: %d wins, %d other\n", round, wins.load(), other.load());
+        EXPECT_EQ(wins.load(), 1);
+        EXPECT_EQ(other.load(), 0);
+        EXPECT_EQ(state.platform_installed, 1u);
+        EXPECT_TRUE(winner.load() >= 0 && state.platform.context == &g_install_contexts[winner.load()]);
+        EXPECT_TRUE(state.platform.stop == RaceStop && state.platform.exit_ack == RaceExitAck);
+    }
+}
+
+// Install lands while 4 threads spin on STOP for the Running row. Every
+// result is NOT_READY (no platform yet) or OK; an Execute that starts after
+// Install returned is OK; the callback ran once per OK result, never from a
+// torn table (a null fn pointer would crash). Each racer stops a fixed
+// number of calls after it first sees the install, so the run is bounded
+// and always has post-install calls whatever the scheduling.
+void TestInstallRacingExecute()
+{
+    ResetModel();
+    ServiceControlIngressState state{};
+    EXPECT_EQ(ServiceControlIngressInitialize(&state), ServiceControlIngressStatus::Ok);
+    g_model.ingress = &state;
+    const ServiceControlIngressCaller supervisor = Caller(ProcessKey{0x51000, 51}, true);
+    duet_service_control_request_v1 stop = Request(DUET_SERVICE_CONTROL_OP_STOP);
+    BindRequestToRow(&stop, 0, ProcessKey{0x10001, 101});
+
+    std::atomic<bool> installed{false};
+    std::atomic<int> ok{0};
+    std::atomic<int> not_ready{0};
+    std::atomic<int> bad{0};
+    std::atomic<int> not_ready_after_install{0};
+    std::atomic<int> total{0};
+    std::latch start(kExecRacers + 1);
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kExecRacers; ++t)
+    {
+        threads.emplace_back(
+            [&]
+            {
+                start.arrive_and_wait();
+                int post_install = 0;
+                while (post_install < kExecPostInstallIters)
+                {
+                    const bool after_install = installed.load(std::memory_order_acquire);
+                    if (after_install)
+                        ++post_install;
+                    total.fetch_add(1);
+                    duet_service_control_result_v1 result{};
+                    if (ServiceControlIngressExecute(&state, &supervisor, &stop, &result) !=
+                        ServiceControlIngressStatus::Ok)
+                    {
+                        bad.fetch_add(1);
+                        continue;
+                    }
+                    if (result.status == DUET_SERVICE_CONTROL_STATUS_OK)
+                        ok.fetch_add(1);
+                    else if (result.status == DUET_SERVICE_CONTROL_STATUS_NOT_READY)
+                    {
+                        not_ready.fetch_add(1);
+                        if (after_install)
+                            not_ready_after_install.fetch_add(1);
+                    }
+                    else
+                        bad.fetch_add(1);
+                }
+            });
+    }
+    threads.emplace_back(
+        [&]
+        {
+            const ServiceControlIngressPlatformV1 platform = RacePlatform(nullptr);
+            start.arrive_and_wait();
+            for (int spin = 0; spin < 64; ++spin)
+                std::this_thread::yield(); // let the racers run against an empty table first
+            if (ServiceControlIngressInstallPlatformV1(&state, &platform) != ServiceControlIngressStatus::Ok)
+                bad.fetch_add(1);
+            installed.store(true, std::memory_order_release);
+        });
+    for (auto& th : threads)
+        th.join();
+
+    EXPECT_EQ(bad.load(), 0);
+    EXPECT_EQ(not_ready_after_install.load(), 0);
+    EXPECT_EQ(ok.load() + not_ready.load(), total.load());
+    EXPECT_TRUE(ok.load() >= kExecRacers * kExecPostInstallIters);
+    std::lock_guard<std::mutex> model_guard(g_model_lock);
+    EXPECT_EQ(g_model.stop_calls, static_cast<u32>(ok.load()));
+    g_model.ingress = nullptr;
+}
+
+// 4 threads drain 256 queued exit events, each dequeue followed by the ack
+// the existing exit test sends (event_sequence + operation_token from the
+// dequeue result). Every event is delivered once and acked exactly once.
+void TestConcurrentExitDequeueAck()
+{
+    ResetModel();
+    ServiceControlIngressState state{};
+    EXPECT_EQ(ServiceControlIngressInitialize(&state), ServiceControlIngressStatus::Ok);
+    {
+        std::lock_guard<std::mutex> exit_guard(g_exit_lock);
+        g_exit_pending.clear();
+        g_exit_delivered.clear();
+        g_exit_acked.clear();
+        for (int i = 0; i < kExitEvents; ++i)
+            g_exit_pending.push_back(0xEE000ULL + static_cast<u64>(i));
+    }
+    ServiceControlIngressPlatformV1 platform = RacePlatform(nullptr);
+    EXPECT_EQ(ServiceControlIngressInstallPlatformV1(&state, &platform), ServiceControlIngressStatus::Ok);
+    const ServiceControlIngressCaller supervisor = Caller(ProcessKey{0x51000, 51}, true);
+
+    std::atomic<int> bad{0};
+    std::latch start(kExecRacers);
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kExecRacers; ++t)
+    {
+        threads.emplace_back(
+            [&]
+            {
+                start.arrive_and_wait();
+                for (int i = 0; i < kExitEvents / kExecRacers; ++i) // fixed quota: never waits on an empty queue
+                {
+                    duet_service_control_request_v1 dequeue = Request(DUET_SERVICE_CONTROL_OP_EXIT_DEQUEUE);
+                    duet_service_control_result_v1 event{};
+                    if (ServiceControlIngressExecute(&state, &supervisor, &dequeue, &event) !=
+                            ServiceControlIngressStatus::Ok ||
+                        event.status != DUET_SERVICE_CONTROL_STATUS_OK || event.event_sequence == 0)
+                    {
+                        bad.fetch_add(1);
+                        continue;
+                    }
+                    duet_service_control_request_v1 ack = Request(DUET_SERVICE_CONTROL_OP_EXIT_ACK);
+                    ack.broker_epoch = event.broker_epoch;
+                    ack.service_identity = event.service_identity;
+                    ack.transition_generation = event.transition_generation;
+                    ack.process_identity = event.process_identity;
+                    ack.pid = event.pid;
+                    ack.operation_token = event.operation_token;
+                    ack.event_sequence = event.event_sequence;
+                    duet_service_control_result_v1 acked{};
+                    if (ServiceControlIngressExecute(&state, &supervisor, &ack, &acked) !=
+                            ServiceControlIngressStatus::Ok ||
+                        acked.status != DUET_SERVICE_CONTROL_STATUS_OK)
+                    {
+                        bad.fetch_add(1);
+                    }
+                }
+            });
+    }
+    for (auto& th : threads)
+        th.join();
+
+    EXPECT_EQ(bad.load(), 0);
+    EXPECT_EQ(g_exit_double_ack.load(), 0);
+    EXPECT_EQ(g_exit_unknown_ack.load(), 0);
+    std::lock_guard<std::mutex> exit_guard(g_exit_lock);
+    EXPECT_TRUE(g_exit_pending.empty());
+    EXPECT_EQ(g_exit_delivered.size(), static_cast<size_t>(kExitEvents));
+    EXPECT_EQ(g_exit_acked.size(), static_cast<size_t>(kExitEvents));
+}
+
 } // namespace
 
 int main()
@@ -657,6 +974,9 @@ int main()
     TestMarkDormantIsSelfServiceAndNeverReady();
     TestPlatformAndExactMutations();
     TestExitDeliveryAndAckReplay();
+    TestConcurrentInstallExactlyOnce();
+    TestInstallRacingExecute();
+    TestConcurrentExitDequeueAck();
     std::puts("service-control ingress: PASS");
     return 0;
 }

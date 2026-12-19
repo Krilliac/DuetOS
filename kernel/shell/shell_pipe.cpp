@@ -15,6 +15,7 @@ namespace duetos::core::shell::internal
 
 static_assert(kDispatchChainSlots <= 100, "PipeFileName formats the chain index as two digits");
 static_assert(kPipeFileNameMax <= duetos::fs::kTmpFsNameMax, "pipe file name must fit a tmpfs name");
+static_assert(kPipeFileNameMax >= sizeof("__pipe00__"), "PipeFileName writes 10 chars + NUL");
 
 void PipeFileName(u32 chain_index, char (&out)[kPipeFileNameMax])
 {

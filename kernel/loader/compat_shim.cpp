@@ -1,11 +1,17 @@
 #include "loader/compat_shim.h"
 
 #include "core/panic.h"
-#include "fs/ramfs.h"
 #include "log/klog.h"
-#include "proc/process.h"
 #include "syscall/syscall.h"
 #include "util/types.h"
+
+// tests/host/test_compat_shim.cpp compiles this TU with DUETOS_HOST_TEST:
+// only the sidecar parser, JoinSuffix and the policy bit packing are built
+// there; the Process / ramfs half is kernel-only.
+#if !defined(DUETOS_HOST_TEST)
+#include "fs/ramfs.h"
+#include "proc/process.h"
+#endif
 
 namespace duetos::core::compat
 {
@@ -71,6 +77,7 @@ bool JoinSuffix(char* out, u64 cap, const char* base, const char* suffix)
     return true;
 }
 
+#if !defined(DUETOS_HOST_TEST)
 // Find a Ramfs file child of `root` whose name equals `name`
 // (case-insensitive). Returns nullptr on miss. Bounded walk; we
 // don't recurse — sidecars live next to the PE.
@@ -90,6 +97,7 @@ const fs::RamfsNode* FindChild(const fs::RamfsNode* root, const char* name)
     }
     return nullptr;
 }
+#endif // !DUETOS_HOST_TEST
 
 bool ParseBool(const char* val_start, u64 val_len, bool* out)
 {
@@ -107,17 +115,26 @@ bool ParseBool(const char* val_start, u64 val_len, bool* out)
     return false;
 }
 
+// What one sidecar line did. Only Unknown counts toward
+// `keys_unknown`: blank, whitespace-only and comment lines (indented
+// or not, LF or CRLF) are Skipped and count as nothing.
+enum class LineResult : u8
+{
+    Applied,   // a recognised key was set
+    Unknown,   // `key=value` with a key this build does not know
+    Skipped,   // blank, whitespace-only or `#` comment
+    Malformed, // no `=`, or a recognised key with a non-bool value
+};
+
 // Walk a single line `[start, end)` and apply it to `policy`.
 // `line_no` is the 1-based source line, used in diagnostics.
-// Returns 1 if a recognised key was applied, 0 if unknown,
-// negative if the line was malformed (no `=`, bad value).
-i32 ApplyLine(CompatPolicy* policy, const u8* start, const u8* end, u32 line_no)
+LineResult ApplyLine(CompatPolicy* policy, const u8* start, const u8* end, u32 line_no)
 {
     // Skip leading whitespace.
     while (start < end && (*start == ' ' || *start == '\t'))
         ++start;
     if (start >= end || *start == '#' || *start == '\n' || *start == '\r')
-        return 0;
+        return LineResult::Skipped;
     // Trim trailing whitespace + CR (LF was the separator).
     while (end > start && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r'))
         --end;
@@ -134,7 +151,7 @@ i32 ApplyLine(CompatPolicy* policy, const u8* start, const u8* end, u32 line_no)
     if (eq == nullptr)
     {
         KLOG_WARN_V("loader/compat", "malformed sidecar line (no '=')", line_no);
-        return -1;
+        return LineResult::Malformed;
     }
     const u8* key_start = start;
     const u8* key_end = eq;
@@ -166,14 +183,14 @@ i32 ApplyLine(CompatPolicy* policy, const u8* start, const u8* end, u32 line_no)
             if (!ParseBool(reinterpret_cast<const char*>(val_start), val_len, &parsed))
             {
                 KLOG_WARN_V("loader/compat", "sidecar value not bool-shaped on line", line_no);
-                return -1;
+                return LineResult::Malformed;
             }
             policy->*e.field = parsed;
-            return 1;
+            return LineResult::Applied;
         }
     }
     KLOG_INFO_V("loader/compat", "sidecar key unknown (ignored) on line", line_no);
-    return 0;
+    return LineResult::Unknown;
 }
 
 } // namespace
@@ -205,10 +222,10 @@ bool ApplyBufferToPolicy(CompatPolicy* policy, const u8* buf, u64 buf_len)
         const u8* line_start = p;
         while (p < end && *p != '\n')
             ++p;
-        const i32 r = ApplyLine(policy, line_start, p, line_no);
-        if (r > 0)
+        const LineResult r = ApplyLine(policy, line_start, p, line_no);
+        if (r == LineResult::Applied)
             ++policy->keys_applied;
-        else if (r == 0 && line_start < p && *line_start != '#')
+        else if (r == LineResult::Unknown)
             ++policy->keys_unknown;
         if (p < end)
             ++p;
@@ -218,6 +235,7 @@ bool ApplyBufferToPolicy(CompatPolicy* policy, const u8* buf, u64 buf_len)
 }
 } // namespace
 
+#if !defined(DUETOS_HOST_TEST)
 bool ApplyBuffer(Process* proc, const u8* buf, u64 buf_len)
 {
     if (proc == nullptr)
@@ -259,6 +277,7 @@ bool ShouldFakeOkStackGuarantee(const Process* proc)
 {
     return proc != nullptr && proc->compat_policy.fake_ok_stack_guarantee;
 }
+#endif // !DUETOS_HOST_TEST
 
 namespace
 {
@@ -281,12 +300,14 @@ u64 PackBits(const CompatPolicy& p)
 }
 } // namespace
 
+#if !defined(DUETOS_HOST_TEST)
 u64 QueryPolicyBits(const Process* proc)
 {
     if (proc == nullptr)
         return 0;
     return PackBits(proc->compat_policy);
 }
+#endif // !DUETOS_HOST_TEST
 
 void SelfTest()
 {
@@ -324,8 +345,10 @@ void SelfTest()
         kCompatBitIgnoreDebugger | kCompatBitIgnoreEtw | kCompatBitFakeOkStackGuarantee | kCompatBitApplied;
     if (bits != want)
         Panic("loader/compat", "self-test: PackBits packed wrong");
+#if !defined(DUETOS_HOST_TEST)
     if (QueryPolicyBits(nullptr) != 0)
         Panic("loader/compat", "self-test: QueryPolicyBits(nullptr) != 0");
+#endif
 
     // A fully-zero CompatPolicy must pack to zero — the
     // "no sidecar, defaults" case.

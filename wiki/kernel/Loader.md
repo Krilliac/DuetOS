@@ -242,6 +242,17 @@ every new PE that needs an entry. Anything that grows to >32 rows is a
 sign the underlying ABI surface needs a real fix rather than another
 sidecar.
 
+The sidecar (`<program>.duetcompat` next to the PE) is one `key=value`
+per line. Keys and boolean values (`1`/`true`/`yes`/`on`,
+`0`/`false`/`no`/`off`) match ASCII case-insensitively and must match a
+whole key; LF and CRLF line endings both work. Blank, whitespace-only
+and `#` comment lines (indented or not) count as nothing; only a
+`key=value` line with an unknown key raises `keys-unknown` in the
+"sidecar applied" log line. A program name whose sidecar name
+(`<program>.duetcompat` + NUL) does not fit 96 bytes gets no sidecar.
+Host: `tests/host/test_compat_shim.cpp` (parser bounds, key matching,
+counting, `JoinSuffix`, `PackBits`, under ASan). Boot: `compat::SelfTest`.
+
 ## PE Exports Helper
 
 `pe_exports.h` is the shared walker over a PE's `IMAGE_DIRECTORY_ENTRY_EXPORT`:

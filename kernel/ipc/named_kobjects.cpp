@@ -7,13 +7,19 @@
 
 #include "ipc/named_kobjects.h"
 
-#include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "sync/spinlock.h"
+
+// The concrete kobject / serial / klog headers are only needed by the boot
+// self-test below. tests/host/test_named_kobjects_threads.cpp links the
+// registry core alone (DUETOS_HOST_TEST), against KObject + SpinLock shims.
+#if !defined(DUETOS_HOST_TEST)
+#include "arch/x86_64/serial.h"
 #include "ipc/kevent.h"
 #include "ipc/kmutex.h"
 #include "ipc/ksemaphore.h"
 #include "log/klog.h"
-#include "sync/spinlock.h"
+#endif
 
 namespace duetos::ipc
 {
@@ -93,6 +99,7 @@ bool NamedKObjectRegister(const NamedKObjectScope& scope, KObjectType type, cons
     return true;
 }
 
+#if !defined(DUETOS_HOST_TEST)
 void NamedKObjectSelfTest()
 {
     // Dedicated selftest scopes using reserved non-domain slots (>= 64)
@@ -169,5 +176,6 @@ void NamedKObjectSelfTest()
     KObjectRelease(obj);
     KLOG_INFO_AV(::duetos::core::LogArea::Memory, "selftest:named-kobj", "ok; ref drift", ref_after - ref_before);
 }
+#endif // !DUETOS_HOST_TEST
 
 } // namespace duetos::ipc

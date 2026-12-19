@@ -1039,6 +1039,22 @@ across all parser targets under `tests/fuzz/` — see
   lower the pin in the same commit. **Acceptance:** `--max-verdict 0` in
   `build.yml` and `check-smoke-line-atomicity.py --gate` exits 0.
 
+### Host coverage for KSemaphore / KMailbox wait paths
+
+`kernel/ipc/ksemaphore.cpp` (`KSemaphoreAcquire` / `KSemaphoreAcquireTimed`
+cancel and timeout legs, `KSemaphoreRelease` / `KSemaphoreTryRelease`
+broadcast and the max-count clamp) and `kernel/ipc/kmailbox.cpp` run only
+in single-threaded boot self-tests. The named-kobject registry got its
+threaded host test (`test_named_kobjects_threads`, 2026-12-19); these did
+not, because they block in the scheduler. Blocked on a host shim for
+`sched::MutexLock/Unlock`, `CondvarWaitCancellable`,
+`CondvarWaitTimeoutCancellable`, `CondvarBroadcast` and `SchedNowTicks` with a
+cancellation injector, plus guarding `KSemaphoreSelfTest` (HandleTable +
+klog) under `DUETOS_HOST_TEST` the way `NamedKObjectSelfTest` now is.
+**Acceptance:** `tests/host/test_ksemaphore_threads.cpp` runs N waiters
+against Release/TryRelease, cancel-vs-release and timeout-vs-release races,
+under TSan.
+
 ---
 
 ## How to graduate an item

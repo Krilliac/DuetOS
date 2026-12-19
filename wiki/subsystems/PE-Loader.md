@@ -263,6 +263,15 @@ them. A contract is added to the table only when we ship a host that
 actually exports its functions; see Design-Decisions, "an api-set
 contract with no host returns NULL, not a fabricated mapping".
 
+Each row is a full contract head that ends in its level tag `-l<N>`
+(for example `api-ms-win-core-com-l1 -> ole32.dll`). The lookup folds
+ASCII case, drops `.dll` and at most two trailing `-<digits>` groups,
+then binary-searches the head, so a bare area head such as the old
+`api-ms-win-core-com` row could never match a real import. Host:
+`tests/host/test_apiset_static.cpp` (table shape, every row reachable
+under `.dll` / upper-case / versioned names, lookups checked against a
+linear oracle). Boot: `ApiSetSelfTest`.
+
 ## Ring-3 Stacks
 
 The main thread's ring-3 stack is a **demand-grown reservation**, laid

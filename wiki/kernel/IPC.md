@@ -124,6 +124,16 @@ same kernel object.
   refuses to let one domain evict another domain's or `Global\` slots.
 - `NamedKObjectFind` returns a fresh reference the caller is
   responsible for (typically handed straight to a `HandleTable`).
+- Host coverage: `test_named_kobj_isolation` pins the pure table policy;
+  `test_named_kobjects_threads` links the real registry
+  (`DUETOS_HOST_TEST` leaves out `NamedKObjectSelfTest`) and pins, under
+  concurrency, that Register takes one reference (none for an existing
+  name), Find takes one under the table lock, eviction releases the
+  registry reference outside the lock, a full table fails closed without
+  taking a reference, and a racing open-or-create converges on one object
+  with refcount = handles + 1. Its shims count any `KObjectAcquire` made
+  without the table lock, any `KObjectRelease` made with it held, and any
+  acquire of a destroyed object; all three must stay 0.
 
 ### Kernel Pipe Pool ([`pipe_pool.h`](../../kernel/ipc/pipe_pool.h))
 

@@ -7856,3 +7856,54 @@ add_test(
 )
 # opus-sec-authz:6: elevation-prompt origin formatter + per-pid prompt cooldown table.
 add_host_test(broker_origin)
+
+# ---- L01b: new host / threaded tests ----
+# win32 loader: static API-set contract table (loader/apiset_static.cpp).
+# The test #includes the production TU so the anonymous-namespace table is
+# reachable; every row must be a level-tagged contract head that a real
+# import reaches, checked against a linear oracle. ApiSetSelfTest also runs
+# here, not only in a QEMU boot.
+add_host_test(apiset_static)
+target_compile_definitions(test_apiset_static PRIVATE DUETOS_HOST_TEST=1)
+# win32 loader: PE app-compat sidecar parser (loader/compat_shim.cpp),
+# #included with DUETOS_HOST_TEST (its Process / ramfs half is guarded out):
+# bounds, key matching, comment / blank / CRLF counting, JoinSuffix's
+# 96-byte sidecar-name bound, PackBits. Runs under ASan.
+add_host_test(compat_shim)
+target_compile_definitions(test_compat_shim PRIVATE DUETOS_HOST_TEST=1)
+# Threaded coverage of the global named-kobject registry
+# (kernel/ipc/named_kobjects.cpp, linked with DUETOS_HOST_TEST so its boot
+# self-test is left out): Find's ref taken under the table lock, idempotent
+# Register, eviction release outside the lock, fail-closed full table, and a
+# creator race shaped like SYS_NAMED_KOBJ_OPEN_OR_CREATE. TSan + ASan.
+add_host_test(named_kobjects_threads)
+target_compile_definitions(test_named_kobjects_threads PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_named_kobjects_threads PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/ipc/named_kobjects.cpp")
+target_link_libraries(test_named_kobjects_threads PRIVATE Threads::Threads)
+# Allocation-failure sweep over the virtio probe unwind ladders: the real
+# driver TUs over a ledger-fake transport (each queue setup / DMA page is a
+# numbered allocation, every position is failed in turn, nothing may stay
+# live afterwards; the unconfirmed-park leg must retain everything). Two
+# targets so a console link or hang problem cannot block scsi/vsock. Not on
+# MSVC: the driver TUs use GNU inline asm (pause) and __atomic builtins.
+# Short TIMEOUT so a TX wait that never completes fails fast.
+if(NOT MSVC)
+    add_host_test(virtio_probe_unwind)
+    target_compile_definitions(test_virtio_probe_unwind PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(
+        test_virtio_probe_unwind
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/virtio/virtio_scsi.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/virtio/virtio_vsock.cpp"
+    )
+    set_tests_properties(virtio_probe_unwind PROPERTIES TIMEOUT 60)
+    # DriverWorkerLease* is header-inline (drivers/net/wireless_watch.h): no
+    # extra TU.
+    add_host_test(virtio_console_probe_unwind)
+    target_compile_definitions(test_virtio_console_probe_unwind PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(
+        test_virtio_console_probe_unwind
+        PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/virtio/virtio_console.cpp"
+    )
+    set_tests_properties(virtio_console_probe_unwind PROPERTIES TIMEOUT 60)
+endif()
