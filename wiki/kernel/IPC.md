@@ -180,7 +180,20 @@ same kernel object.
   O_NONBLOCK caller (triage B26, fixed 2026-12-13).
 - **Splice/tee into a full pipe park on `dst`** (the Try variants return
   -EAGAIN). They used to return 0, which a `splice(2)` caller reads as EOF.
-- Host coverage: `tests/host/test_pipe_pool.cpp`,
+- **A user read commits only after its copy-out succeeds** (triage S14,
+  fixed 2026-12-19). `PipeRead` / `PipeTryRead` peek up to 256 bytes into a
+  kernel stack stage and set the pipe's `read_busy` reservation, copy to the
+  user with `g_pipe_lock` dropped, then consume the bytes on success or
+  leave them at the ring head on -EFAULT, so a fault no longer loses data
+  (Linux likewise consumes only what `copy_page_to_iter` copied). While a
+  reservation is held, other consumers (kernel reads, user reads, splice)
+  treat the ring as unavailable: the blocking forms park on `read_wq`, the
+  Try forms return -EAGAIN even when `PipeReadReady` said ready. Tee does
+  not consume and may copy reserved bytes. Ending a reservation passes the
+  wake on through the cascade, and wakes every reader at EOF.
+- Host coverage: `tests/host/test_pipe_pool.cpp` (including S14: a faulted
+  read keeps its bytes, and two user readers under toggled copy faults get
+  every byte exactly once),
   `tests/host/test_pipe_wake_nonblock.cpp` (cascade, Try semantics, full-dst
   splice, the splice/tee wake hand-off). The O_NONBLOCK call sites are
   compiled verbatim against a fake pool whose readiness probe lets a

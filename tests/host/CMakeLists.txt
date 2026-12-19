@@ -8069,3 +8069,19 @@ add_test(
 
 # LG-net-dns-firewall (B35): e1000 RCTL must carry MPE so solicited-node NS arrives.
 add_host_test(e1000_rctl_mpe)
+
+# LG-sec-ipc-env-zip (S17): neural_policy decision-context publish order and
+# cross-task weight access; decide/reward/reset/snapshot from four threads
+# (race proof under TSan), plus the sequential ring contract.
+add_host_test(neural_policy_concurrency)
+target_sources(test_neural_policy_concurrency PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/env/neural_policy.cpp")
+target_link_libraries(test_neural_policy_concurrency PRIVATE Threads::Threads)
+# LG-sec-ipc-env-zip (S18): ZIP writer stores the real CRC-32 and the reader
+# rejects a corrupt entry with CrcMismatch (includes kernel/util/zip.cpp).
+add_host_test(zip_crc)
+target_sources(
+    test_zip_crc
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/deflate.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+)

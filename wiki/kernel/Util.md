@@ -79,6 +79,7 @@ rule (no `-1` / `nullptr` / `false` sentinels in new code).
 |------|---------|
 | [`deflate.h`](../../kernel/util/deflate.h) + `.cpp` | Raw DEFLATE inflate (RFC 1951). The base of PNG IDAT and gzip. |
 | [`gzip.h`](../../kernel/util/gzip.h) + `.cpp` | gzip + zlib container parsers wrapping DEFLATE. |
+| [`zip.h`](../../kernel/util/zip.h) + `.cpp` | In-memory ZIP reader (stored + deflate entries). `ZipExtractEntry` checks each entry's CRC-32 against the central directory and returns `CrcMismatch` on corruption; the self-test archive writer stores real CRCs (triage S18, 2026-12-19). |
 | [`png.h`](../../kernel/util/png.h) + `.cpp` | PNG decoder — palette + truecolour, 8/16-bit, alpha, interlace. Used by `imageview` + wallpaper loader. |
 | [`jpeg.h`](../../kernel/util/jpeg.h) + `.cpp` | JPEG baseline decoder. |
 | [`bmp.h`](../../kernel/util/bmp.h) + `.cpp` | BMP decoder + encoder (encoder used by `screenshot`). |

@@ -280,7 +280,7 @@ $(BIN)/fuzz_gzip: fuzz_gzip.cpp $(UTIL)/gzip.cpp $(UTIL)/deflate.cpp \
 		$(UTIL)/adler32.cpp $(UTIL)/crc32.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
-$(BIN)/fuzz_zip: fuzz_zip.cpp $(UTIL)/zip.cpp $(UTIL)/deflate.cpp | $(BIN)
+$(BIN)/fuzz_zip: fuzz_zip.cpp $(UTIL)/zip.cpp $(UTIL)/deflate.cpp $(UTIL)/crc32.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
 # --- image decoders ----------------------------------------------

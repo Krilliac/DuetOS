@@ -25,6 +25,12 @@
  *   - Encryption (any flag bit). Rejected.
  *   - Spanned / split archives.
  *
+ * Integrity: every extracted file entry is checked against the CRC-32
+ * its central-directory record carries (APPNOTE 4.4.7, the same
+ * IEEE 802.3 CRC as util/crc32.h); a mismatch returns `CrcMismatch`.
+ * The CRC is an integrity check against corruption, not an
+ * authenticity check: anyone who can edit the archive can recompute it.
+ *
  * Memory model: caller owns the archive bytes. All ZipReader
  * accessors borrow into that buffer; copy out before freeing.
  * Decompression writes into a caller-provided output buffer.
@@ -53,6 +59,7 @@ enum class ZipStatus : u8
     InflateFailed,     // DeflateInflate refused the entry
     DstTooSmall,       // caller's output buffer < entry.uncompressed_size
     BadIndex,          // entry index out of range
+    CrcMismatch,       // extracted bytes do not match the entry's CRC-32
 };
 
 const char* ZipStatusName(ZipStatus s);
@@ -64,7 +71,7 @@ struct ZipEntryInfo
     u32 uncompressed_size;
     u16 method;       // 0 = stored, 8 = deflate, other = unsupported
     u32 local_offset; // offset of local-file-header in archive
-    u32 crc32;        // RFC 1952 CRC; not verified by ZipReader v0
+    u32 crc32;        // CRC-32 of the uncompressed bytes; checked by ZipExtractEntry
     char name[256];   // NUL-terminated, slash-separated; "/" suffix = directory
     u16 name_len;     // length excluding NUL
 };
@@ -95,12 +102,16 @@ ZipStatus ZipReadEntry(const ZipReader& reader, u32 index, ZipEntryInfo* out);
 ///
 /// Stored entries are memcpy'd; deflated entries route through
 /// the kernel inflater. Directories (entry name ending in '/')
-/// produce 0 bytes and OK status.
+/// produce 0 bytes and OK status. The extracted bytes are then
+/// checked against the entry's CRC-32: on `CrcMismatch` the
+/// first `uncompressed_size` bytes of `dst` hold unverified data
+/// and `*out_bytes` stays 0, so callers must not use them.
 ZipStatus ZipExtractEntry(const ZipReader& reader, u32 index, u8* dst, u32 dst_cap, u32* out_bytes);
 
 /// Boot-time self-test: builds a tiny in-memory ZIP (one
-/// stored entry + one deflate entry), parses it back, and
-/// verifies the round-trip. Emits `[zip-st] PASS` / `[zip-st]
+/// stored entry + one deflate entry, real CRC-32 fields), parses
+/// it back, verifies the round-trip, and checks that a flipped
+/// payload byte is rejected with `CrcMismatch`. Emits `[zip-st] PASS` / `[zip-st]
 /// FAIL <step>` on serial. Does not panic on failure.
 void ZipReaderSelfTest();
 

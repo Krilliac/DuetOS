@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -470,6 +471,165 @@ void TestThreadedBlockingWakeupsCancellationAndPinTeardown()
     }
 }
 
+// Triage S14: a user read whose copy-out faults must not consume the bytes.
+// Before the fix PipeRead dequeued into its stack stage first, so the EFAULT
+// read lost all 10 bytes and the retry found an empty ring.
+void TestUserCopyFaultKeepsBytes()
+{
+    PipePoolHostReset();
+
+    const i32 idx = PipeAlloc();
+    EXPECT_TRUE(idx >= 0);
+    const u32 slot = static_cast<u32>(idx);
+
+    const u8 payload[10] = {'s', '1', '4', '-', 'k', 'e', 'e', 'p', '!', '\n'};
+    EXPECT_EQ(PipeWriteKernel(slot, payload, sizeof(payload)), 10);
+
+    u8 rx[32] = {};
+    const u64 rx_addr = static_cast<u64>(reinterpret_cast<uptr>(rx));
+
+    PipePoolHostSetUserCopyFault(/*fail_from_user=*/false, /*fail_to_user=*/true);
+    // Blocking form first: before the fix it consumed the bytes, and the
+    // PipeTry* form below then reported EAGAIN instead of hanging.
+    EXPECT_EQ(PipeRead(slot, rx_addr, sizeof(rx)), kPipeErrFault);
+    EXPECT_EQ(PipeTryRead(slot, rx_addr, sizeof(rx)), kPipeErrFault);
+    PipePoolHostSetUserCopyFault(false, false);
+
+    // The bytes are still queued, in order, for the next read.
+    EXPECT_TRUE(PipeReadReady(slot));
+    EXPECT_EQ(PipeTryRead(slot, rx_addr, sizeof(rx)), 10);
+    EXPECT_EQ(std::memcmp(rx, payload, sizeof(payload)), 0);
+    EXPECT_FALSE(PipeReadReady(slot));
+
+    // A faulted read in the middle of a stream keeps its place: the next read
+    // continues from the same byte, not after it.
+    EXPECT_EQ(PipeWriteKernel(slot, payload, sizeof(payload)), 10);
+    u8 first[4] = {};
+    EXPECT_EQ(PipeTryRead(slot, static_cast<u64>(reinterpret_cast<uptr>(first)), sizeof(first)), 4);
+    EXPECT_EQ(std::memcmp(first, payload, sizeof(first)), 0);
+    PipePoolHostSetUserCopyFault(false, true);
+    EXPECT_EQ(PipeTryRead(slot, rx_addr, 3), kPipeErrFault);
+    PipePoolHostSetUserCopyFault(false, false);
+    std::memset(rx, 0, sizeof(rx));
+    EXPECT_EQ(PipeTryRead(slot, rx_addr, sizeof(rx)), 6);
+    EXPECT_EQ(std::memcmp(rx, payload + 4, 6), 0);
+
+    // A kernel read is not affected by the user-copy fault switch.
+    EXPECT_EQ(PipeWriteKernel(slot, payload, 3), 3);
+    PipePoolHostSetUserCopyFault(false, true);
+    u8 krx[8] = {};
+    EXPECT_EQ(PipeTryReadKernel(slot, krx, sizeof(krx)), 3);
+    PipePoolHostSetUserCopyFault(false, false);
+    EXPECT_EQ(std::memcmp(krx, payload, 3), 0);
+
+    PipeReleaseRead(slot);
+    PipeReleaseWrite(slot);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+}
+
+// Triage S14, concurrent form: two user readers race a kernel writer while a
+// third thread keeps toggling the user-copy fault. Readers retry on EFAULT.
+// Every written byte must reach exactly one reader once: a lost byte (consume
+// before copy-out) or a duplicated one (two readers peeking the same head)
+// breaks the per-value histogram. Ends on EOF, so a reader stranded behind a
+// reservation at EOF would hang the test.
+void TestConcurrentUserReadersExactlyOnceUnderFaults()
+{
+    PipePoolHostReset();
+
+    const i32 idx = PipeAlloc();
+    EXPECT_TRUE(idx >= 0);
+    const u32 slot = static_cast<u32>(idx);
+
+    constexpr u32 kModulus = 251; // prime, so value runs never align with 256-byte stages
+    constexpr u32 kRounds = 200;
+    constexpr u32 kTotal = kModulus * kRounds;
+
+    std::atomic<bool> stop_toggle{false};
+    std::thread toggler(
+        [&]()
+        {
+            while (!stop_toggle.load(std::memory_order_acquire))
+            {
+                PipePoolHostSetUserCopyFault(false, true);
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+                PipePoolHostSetUserCopyFault(false, false);
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            PipePoolHostSetUserCopyFault(false, false);
+        });
+
+    std::vector<u32> hist[2] = {std::vector<u32>(kModulus, 0), std::vector<u32>(kModulus, 0)};
+    u64 got_total[2] = {0, 0};
+    u64 faults[2] = {0, 0};
+    i64 last_rc[2] = {-999, -999};
+    auto reader_body = [&](int r)
+    {
+        u8 rx[256];
+        const u64 rx_addr = static_cast<u64>(reinterpret_cast<uptr>(rx));
+        while (true)
+        {
+            const i64 rc = PipeRead(slot, rx_addr, sizeof(rx));
+            if (rc == kPipeErrFault)
+            {
+                ++faults[r];
+                continue;
+            }
+            if (rc <= 0)
+            {
+                last_rc[r] = rc;
+                return;
+            }
+            for (i64 i = 0; i < rc; ++i)
+            {
+                if (rx[i] < kModulus)
+                    ++hist[r][rx[i]];
+            }
+            got_total[r] += static_cast<u64>(rc);
+        }
+    };
+    std::thread reader0(reader_body, 0);
+    std::thread reader1(reader_body, 1);
+
+    std::vector<u8> stream(kTotal);
+    for (u32 i = 0; i < kTotal; ++i)
+        stream[i] = static_cast<u8>(i % kModulus);
+    u32 sent = 0;
+    while (sent < kTotal)
+    {
+        const u32 chunk = (kTotal - sent) < 97u ? (kTotal - sent) : 97u;
+        const i64 rc = PipeWriteKernel(slot, stream.data() + sent, chunk);
+        EXPECT_TRUE(rc > 0);
+        if (rc <= 0)
+            break;
+        sent += static_cast<u32>(rc);
+    }
+    PipeReleaseWrite(slot);
+
+    reader0.join();
+    reader1.join();
+    stop_toggle.store(true, std::memory_order_release);
+    toggler.join();
+
+    EXPECT_EQ(sent, kTotal);
+    EXPECT_EQ(last_rc[0], 0);
+    EXPECT_EQ(last_rc[1], 0);
+    EXPECT_EQ(got_total[0] + got_total[1], static_cast<u64>(kTotal));
+    u32 bad_values = 0;
+    for (u32 v = 0; v < kModulus; ++v)
+    {
+        if (hist[0][v] + hist[1][v] != kRounds)
+            ++bad_values;
+    }
+    EXPECT_EQ(bad_values, 0u);
+    std::printf("[pipe_pool] S14 stress: %llu+%llu bytes, %llu+%llu EFAULT retries\n",
+                static_cast<unsigned long long>(got_total[0]), static_cast<unsigned long long>(got_total[1]),
+                static_cast<unsigned long long>(faults[0]), static_cast<unsigned long long>(faults[1]));
+
+    PipeReleaseRead(slot);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+}
+
 } // namespace
 
 int main()
@@ -480,6 +640,8 @@ int main()
     TestPoolCapBoundsAndOom();
     TestSpliceAndTeeAcrossWrap();
     TestThreadedBlockingWakeupsCancellationAndPinTeardown();
+    TestUserCopyFaultKeepsBytes();
+    TestConcurrentUserReadersExactlyOnceUnderFaults();
     PipePoolHostReset();
     return duetos_host_test::finish_main("pipe_pool");
 }

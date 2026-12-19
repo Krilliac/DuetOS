@@ -218,7 +218,11 @@ struct Pipe
 {
     bool in_use;
     bool closing;
-    u8 _pad[2];
+    // A user read holds a peeked reservation over the ring head: its bytes
+    // are still counted and stay in the ring until the copy-out succeeds
+    // (triage S14). Every consumer waits while it is set; see PipeReadTake.
+    bool read_busy;
+    u8 _pad[1];
     u32 read_refs;
     u32 write_refs;
     u32 pins;
@@ -275,6 +279,7 @@ u8* TakePipeFreeLocked(Pipe& p)
     u8* b = p.buf;
     p.in_use = false;
     p.closing = false;
+    p.read_busy = false;
     p.buf = nullptr;
     p.head = 0;
     p.tail = 0;
@@ -396,6 +401,7 @@ i32 PipeAlloc(u64 owner_id)
         p.buf = b;
         p.in_use = true;
         p.closing = false;
+        p.read_busy = false;
         p.read_refs = 1;
         p.write_refs = 1;
         p.pins = 0;
@@ -545,25 +551,33 @@ void PipeSignalLocked(Pipe& p)
 // park, so an O_NONBLOCK caller can never be parked by a competitor that
 // drained or filled the ring between a readiness probe and the transfer
 // (triage B26).
-i64 PipeReadKernelImpl(u32 idx, u8* dst, u64 len, bool nonblocking)
+//
+// PipeReadTake copies up to `len` bytes from the ring head of the pinned pipe
+// `p` into `dst`. With `reserve == false` it consumes them under g_pipe_lock
+// (a kernel destination; the copy cannot fault). With `reserve == true` it
+// only peeks: the bytes stay in the ring, `read_busy` is set, and the caller
+// must call PipeReadFinish exactly once after its user copy. Consuming before
+// the copy-out lost the bytes whenever the copy faulted (triage S14); Linux
+// likewise commits a pipe read only after copy_page_to_iter succeeds.
+//
+// While `read_busy` is set, every other consumer (kernel reads, user reads,
+// splice) treats the ring as unavailable: the blocking form parks on
+// read_wq, the PipeTry* form returns kEAGAIN. `read_busy` implies the
+// reserved bytes are still counted, so `count == 0` never coexists with it.
+// Tee does not consume, so it may copy reserved bytes.
+i64 PipeReadTake(Pipe& p, u8* dst, u64 len, bool nonblocking, bool reserve)
 {
-    if (idx >= kPipePoolCap || len == 0 || dst == nullptr)
-        return 0;
-    PipePin pin(idx);
-    if (!pin)
-        return 0;
     while (true)
     {
         auto flags = LockAcquire(g_pipe_lock);
-        Pipe& p = *pin.pipe;
         if (!p.in_use)
         {
             LockRelease(g_pipe_lock, flags);
             return 0;
         }
-        if (p.count == 0)
+        if (p.count == 0 || p.read_busy)
         {
-            if (p.write_refs == 0)
+            if (p.count == 0 && p.write_refs == 0)
             {
                 LockRelease(g_pipe_lock, flags);
                 return 0;
@@ -581,16 +595,61 @@ i64 PipeReadKernelImpl(u32 idx, u8* dst, u64 len, bool nonblocking)
             continue;
         }
         const u64 to_read = (len < p.count) ? len : p.count;
+        u32 cursor = p.tail;
         for (u64 i = 0; i < to_read; ++i)
         {
-            dst[i] = p.buf[p.tail];
-            p.tail = (p.tail + 1) % kPipeBufBytes;
-            --p.count;
+            dst[i] = p.buf[cursor];
+            cursor = (cursor + 1) % kPipeBufBytes;
         }
+        if (reserve)
+        {
+            // No signal: the ring is unchanged and every other reader would
+            // only find read_busy set. PipeReadFinish passes the wake on.
+            p.read_busy = true;
+            LockRelease(g_pipe_lock, flags);
+            return static_cast<i64>(to_read);
+        }
+        p.tail = cursor;
+        p.count -= static_cast<u32>(to_read);
         PipeSignalLocked(p);
         LockRelease(g_pipe_lock, flags);
         return static_cast<i64>(to_read);
     }
+}
+
+// Ends a PipeReadTake(reserve == true) reservation of `n` bytes: consume
+// them when the copy-out succeeded (`commit`), leave them at the ring head
+// for the next read when it faulted. Readers that parked behind the
+// reservation are released by the B6 cascade when bytes remain, and all at
+// once when the ring is now empty with no writer left (EOF): a reader
+// parked on read_busy after the last writer's wake-all would otherwise
+// sleep forever on an empty, writerless pipe.
+void PipeReadFinish(Pipe& p, u64 n, bool commit)
+{
+    auto flags = LockAcquire(g_pipe_lock);
+    p.read_busy = false;
+    if (commit)
+    {
+        p.tail = static_cast<u32>((p.tail + n) % kPipeBufBytes);
+        p.count -= static_cast<u32>(n);
+    }
+    PipeSignalLocked(p);
+    if (p.count == 0 && p.write_refs == 0)
+    {
+        WaitSequencePublishLocked(&p.read_sequence);
+        WaitQueueWakeAll(&p.read_wq);
+    }
+    LockRelease(g_pipe_lock, flags);
+}
+
+i64 PipeReadKernelImpl(u32 idx, u8* dst, u64 len, bool nonblocking)
+{
+    if (idx >= kPipePoolCap || len == 0 || dst == nullptr)
+        return 0;
+    PipePin pin(idx);
+    if (!pin)
+        return 0;
+    return PipeReadTake(*pin.pipe, dst, len, nonblocking, /*reserve=*/false);
 }
 
 i64 PipeWriteKernelImpl(u32 idx, const u8* src, u64 len, bool nonblocking)
@@ -638,19 +697,25 @@ i64 PipeWriteKernelImpl(u32 idx, const u8* src, u64 len, bool nonblocking)
 }
 
 // User-pointer variants stage at most 256 bytes on the kernel stack so the
-// user copy happens with g_pipe_lock dropped (a fault may sleep).
+// user copy happens with g_pipe_lock dropped (a fault may sleep). A read
+// reserves the staged bytes and commits them only after the copy-out
+// succeeds, so an EFAULT leaves them in the ring for the next read (S14).
+// The pin keeps the slot alive across the unlocked copy.
 i64 PipeReadUserImpl(u32 idx, u64 user_dst, u64 len, bool nonblocking)
 {
     if (idx >= kPipePoolCap || len == 0)
         return 0;
+    PipePin pin(idx);
+    if (!pin)
+        return 0;
     u8 stage[256];
     const u64 to_read = (len < sizeof(stage)) ? len : sizeof(stage);
-    const i64 got = PipeReadKernelImpl(idx, stage, to_read, nonblocking);
+    const i64 got = PipeReadTake(*pin.pipe, stage, to_read, nonblocking, /*reserve=*/true);
     if (got <= 0)
         return got;
-    if (!CopyPipeToUser(user_dst, stage, static_cast<u64>(got)))
-        return kEFAULT;
-    return got;
+    const bool copied = CopyPipeToUser(user_dst, stage, static_cast<u64>(got));
+    PipeReadFinish(*pin.pipe, static_cast<u64>(got), copied);
+    return copied ? got : kEFAULT;
 }
 
 i64 PipeWriteUserImpl(u32 idx, u64 user_src, u64 len, bool nonblocking)
@@ -795,6 +860,25 @@ i64 PipeMoveImpl(u32 dst_idx, u32 src_idx, u64 len, bool consume, bool nonblocki
             baton = src_pin.pipe;
             continue;
         }
+        if (consume && src.read_busy)
+        {
+            // A user read holds a reservation over src's head (S14);
+            // consuming now would hand the same bytes to both. Wait for its
+            // PipeReadFinish, exactly like a reader would.
+            if (nonblocking)
+            {
+                LockRelease(g_pipe_lock, flags);
+                return kEAGAIN;
+            }
+            PipePassBatonLocked(baton, &src);
+            WaitQueue* wq = &src.read_wq;
+            const u64 observed_sequence = WaitSequenceSnapshotLocked(&src.read_sequence);
+            LockRelease(g_pipe_lock, flags);
+            if (!PipeWaitCancellable(wq, &src.read_sequence, observed_sequence))
+                return kEINTR;
+            baton = src_pin.pipe;
+            continue;
+        }
         if (dst.count == kPipeBufBytes)
         {
             if (nonblocking)
@@ -878,6 +962,7 @@ void PipePoolHostReset()
             to_free[i] = p.buf;
             p.in_use = false;
             p.closing = false;
+            p.read_busy = false;
             p.read_refs = 0;
             p.write_refs = 0;
             p.pins = 0;

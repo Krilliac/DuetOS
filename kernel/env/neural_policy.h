@@ -31,14 +31,18 @@
  *     writes the ctx ring, reads the weights.
  *   - `kselfthink` runs the delayed reward (feedback::Tick ->
  *     NeuralPolicyReward): writes the weights, reads the ctx ring.
- * No lock is taken — matching the lock-free best-effort contract of the
- * feedback ring this learner is driven by. On x86_64 every shared field
- * is naturally aligned and <=8 bytes, so reads/writes are word-atomic
- * (no torn values, no UB); the only cross-task hazard is a transiently
- * stale weight read for a single decision, which the decay regularizer +
- * repeated rewards absorb by design. A kernel spinlock would break this
- * TU's host-linkability and is unnecessary for a noise-tolerant learner.
- * IRQ context must never call in (it never does — both sites are tasks).
+ * No lock is taken, matching the lock-free best-effort contract of the
+ * feedback ring this learner is driven by. Every field written after boot
+ * (w2/b2, the breaker state, the ring head) is read and written with
+ * word-sized relaxed atomics, and each decision-context slot is a
+ * single-writer seqlock: env-monitor marks it odd, fills tick + hidden
+ * activations, then release-stores the even sequence; the reward copies
+ * the slot and drops the copy if the sequence moved (triage S17). The only
+ * cross-task hazard left is a transiently stale weight read for a single
+ * decision, which the decay regularizer + repeated rewards absorb by
+ * design. A kernel spinlock would break this TU's host-linkability and is
+ * unnecessary for a noise-tolerant learner. IRQ context must never call in
+ * (it never does: both sites are tasks).
  */
 
 namespace duetos::env

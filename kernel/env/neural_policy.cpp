@@ -1,10 +1,74 @@
 #include "env/neural_policy.h"
 
+#if defined(_MSC_VER)
+#include <atomic> // host-only (MSVC / clang-cl host tests); the kernel uses the __atomic builtins
+#endif
+
 namespace duetos::env
 {
 
 namespace
 {
+
+// Cross-task accessors (triage S17). env-monitor (decide) and kselfthink
+// (reward) share the learned output layer, the decision-context ring and the
+// breakers with no lock (see the header's threading note), so every shared
+// field that is written after boot is accessed through these word-sized
+// atomics: plain accesses were a formal C++ data race. Relaxed is enough for
+// independent scalars; the context ring adds a per-slot sequence below.
+template <typename T> T LoadRelaxed(const T& v)
+{
+#if defined(_MSC_VER)
+    return std::atomic_ref<T>(const_cast<T&>(v)).load(std::memory_order_relaxed);
+#else
+    return __atomic_load_n(&v, __ATOMIC_RELAXED);
+#endif
+}
+
+template <typename T> void StoreRelaxed(T& v, T x)
+{
+#if defined(_MSC_VER)
+    std::atomic_ref<T>(v).store(x, std::memory_order_relaxed);
+#else
+    __atomic_store_n(&v, x, __ATOMIC_RELAXED);
+#endif
+}
+
+u64 LoadAcquire(const u64& v)
+{
+#if defined(_MSC_VER)
+    return std::atomic_ref<u64>(const_cast<u64&>(v)).load(std::memory_order_acquire);
+#else
+    return __atomic_load_n(&v, __ATOMIC_ACQUIRE);
+#endif
+}
+
+void StoreRelease(u64& v, u64 x)
+{
+#if defined(_MSC_VER)
+    std::atomic_ref<u64>(v).store(x, std::memory_order_release);
+#else
+    __atomic_store_n(&v, x, __ATOMIC_RELEASE);
+#endif
+}
+
+void FenceAcquire()
+{
+#if defined(_MSC_VER)
+    std::atomic_thread_fence(std::memory_order_acquire);
+#else
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
+}
+
+void FenceRelease()
+{
+#if defined(_MSC_VER)
+    std::atomic_thread_fence(std::memory_order_release);
+#else
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+}
 
 // Q16 encodings of the imitation detectors' rule thresholds, shared by
 // the hand-initialised hidden biases (kImitation.b1) and the boundary
@@ -169,18 +233,29 @@ constexpr NetParams kImitation = {
 };
 
 // The live, learned parameters. Boot-initialised to the imitation prior;
-// only the output layer (w2/b2) is mutated online. Owned by the single
-// env-monitor task — no lock (see the header's threading note).
+// only the output layer (w2/b2) is mutated online (kselfthink's reward and
+// the shell's reset) while env-monitor reads it, so w2/b2 elements go
+// through LoadRelaxed/StoreRelaxed. w1/b1 are never written after constinit
+// and are read plainly. No lock (see the header's threading note).
 constinit NetParams g_net = kImitation;
 
 // Retained decision contexts: the hidden activations of each Live
 // decision, keyed by the tick its delayed feedback reward will arrive
-// under. A small ring suffices — rewards land ~kFeedbackDelayTicks (10)
+// under. A small ring suffices: rewards land ~kFeedbackDelayTicks (10)
 // after the decision and decisions are ~200 ticks (one poll) apart.
+//
+// Each slot is a single-writer seqlock (triage S17). `seq` is 0 for a slot
+// never written, odd while env-monitor rewrites it, and even once `tick`
+// and `hidden` are complete. The old code set `used = true` before filling
+// `hidden`, and a recycled slot already had `used` set, so a reward could
+// pair the new tick with the previous decision's activations. A reader
+// copies the slot and keeps the copy only if `seq` was even and unchanged
+// across the copy; a slot recycled under it has aged out, exactly like a
+// slot that is no longer in the ring.
 struct LearnCtx
 {
+    u64 seq;
     u64 tick;
-    bool used;
     i32 hidden[kNetHidden];
 };
 constinit LearnCtx g_ctx[kLearnCtxRing] = {};
@@ -270,9 +345,9 @@ AutoActionSet ForwardGate(const AutoInputs& in, i32 hidden_out[kNetHidden])
         i64 acc = 0;
         for (int j = 0; j < kNetHidden; ++j)
         {
-            acc += static_cast<i64>(hidden_out[j]) * static_cast<i64>(g_net.w2[j][k]);
+            acc += static_cast<i64>(hidden_out[j]) * static_cast<i64>(LoadRelaxed(g_net.w2[j][k]));
         }
-        const i32 logit = static_cast<i32>(acc >> kQWeight) + g_net.b2[k];
+        const i32 logit = static_cast<i32>(acc >> kQWeight) + LoadRelaxed(g_net.b2[k]);
         if (logit > kGateThreshold)
         {
             Push(s, kNetActionMap[k].rule, kNetActionMap[k].action);
@@ -324,14 +399,22 @@ AutoActionSet NeuralPolicyDecideLive(const AutoInputs& in, u64 tick)
 
     // Retain this decision's hidden activations so the delayed reward can
     // credit-assign the update to exactly the synapses that produced it.
-    LearnCtx& c = g_ctx[g_ctx_head % kLearnCtxRing];
-    ++g_ctx_head;
-    c.tick = tick;
-    c.used = true;
+    // Publish order (S17): mark the slot odd, fill tick + hidden, then
+    // release the even sequence; NeuralPolicyReward validates against it.
+    // env-monitor is the only writer of the ring, so the plain load-store
+    // of g_ctx_head and of the sequence needs no RMW.
+    const u32 head = LoadRelaxed(g_ctx_head);
+    StoreRelaxed(g_ctx_head, head + 1);
+    LearnCtx& c = g_ctx[head % kLearnCtxRing];
+    const u64 odd = LoadRelaxed(c.seq) | 1u;
+    StoreRelaxed(c.seq, odd); // rewrite in progress
+    FenceRelease();           // the odd mark is ordered before every field store
+    StoreRelaxed(c.tick, tick);
     for (int j = 0; j < kNetHidden; ++j)
     {
-        c.hidden[j] = hidden[j];
+        StoreRelaxed(c.hidden[j], hidden[j]);
     }
+    StoreRelease(c.seq, odd + 1u); // even and non-zero: complete
     return s;
 }
 
@@ -347,28 +430,44 @@ void NeuralPolicyReward(u64 decision_tick, AutoAction action, int reward)
     // a hidden context still survives in the ring.
     if (reward < 0)
     {
-        if (++g_consec_worsened[k] >= kBreakerTrip)
+        const u64 run = LoadRelaxed(g_consec_worsened[k]) + 1;
+        StoreRelaxed(g_consec_worsened[k], run);
+        if (run >= kBreakerTrip)
         {
-            g_breaker_until[k] = decision_tick + kBreakerCooldownTicks;
+            StoreRelaxed(g_breaker_until[k], decision_tick + kBreakerCooldownTicks);
         }
     }
     else
     {
-        g_consec_worsened[k] = 0;
+        StoreRelaxed(g_consec_worsened[k], u64{0});
     }
 
-    // Find the decision context for this tick. If it aged out of the ring
-    // we can't credit-assign — the breaker still updated above.
-    const LearnCtx* ctx = nullptr;
-    for (u32 i = 0; i < kLearnCtxRing; ++i)
+    // Find the decision context for this tick and copy it out under the
+    // slot's sequence (S17). If it aged out of the ring, or was recycled
+    // while we copied it, we can't credit-assign; the breaker still
+    // updated above.
+    i32 hidden[kNetHidden] = {};
+    bool found = false;
+    for (u32 i = 0; i < kLearnCtxRing && !found; ++i)
     {
-        if (g_ctx[i].used && g_ctx[i].tick == decision_tick)
+        const LearnCtx& c = g_ctx[i];
+        const u64 seq_before = LoadAcquire(c.seq);
+        if (seq_before == 0 || (seq_before & 1u) != 0)
         {
-            ctx = &g_ctx[i];
-            break;
+            continue; // never written, or being rewritten (its old decision is gone)
         }
+        if (LoadRelaxed(c.tick) != decision_tick)
+        {
+            continue;
+        }
+        for (int j = 0; j < kNetHidden; ++j)
+        {
+            hidden[j] = LoadRelaxed(c.hidden[j]);
+        }
+        FenceAcquire(); // the copies complete before the sequence re-check
+        found = LoadRelaxed(c.seq) == seq_before;
     }
-    if (ctx == nullptr)
+    if (!found)
     {
         return;
     }
@@ -377,16 +476,19 @@ void NeuralPolicyReward(u64 decision_tick, AutoAction action, int reward)
     //   dW2_jk = (reward * h_j) >> kLearnShiftW
     // followed by a decay pull toward the imitation prior — the regularizer
     // that keeps the learned policy from drifting unboundedly off the floor.
+    // kselfthink is the only online writer of w2/b2, so a load-modify-store
+    // needs no RMW atomics. A concurrent shell reset can be overwritten by
+    // one in-flight update, which the decay toward the prior absorbs.
     for (int j = 0; j < kNetHidden; ++j)
     {
-        const i32 hebb = static_cast<i32>((static_cast<i64>(reward) * ctx->hidden[j]) >> kLearnShiftW);
-        i32 w = ClampW2(g_net.w2[j][k] + hebb);
+        const i32 hebb = static_cast<i32>((static_cast<i64>(reward) * hidden[j]) >> kLearnShiftW);
+        i32 w = ClampW2(LoadRelaxed(g_net.w2[j][k]) + hebb);
         w += (static_cast<i32>(kImitation.w2[j][k]) - w) >> kDecayShift;
-        g_net.w2[j][k] = ClampW2(w);
+        StoreRelaxed(g_net.w2[j][k], ClampW2(w));
     }
-    i32 b = ClampB2(g_net.b2[k] + reward * kLearnStepB);
+    i32 b = ClampB2(LoadRelaxed(g_net.b2[k]) + reward * kLearnStepB);
     b += (kImitation.b2[k] - b) >> kDecayShift;
-    g_net.b2[k] = ClampB2(b);
+    StoreRelaxed(g_net.b2[k], ClampB2(b));
 }
 
 void NeuralPolicyExplore(AutoActionSet& set, u32 epsilon_q16, u32 rand_q16)
@@ -416,27 +518,54 @@ bool NeuralPolicyActionBreakerTripped(AutoAction action, u64 now)
     {
         return false;
     }
-    return now < g_breaker_until[k];
+    return now < LoadRelaxed(g_breaker_until[k]);
 }
 
 void NeuralPolicyResetWeights()
 {
-    g_net = kImitation;
-    for (u32 i = 0; i < kLearnCtxRing; ++i)
+    // Only w2/b2 ever leave the prior; w1/b1 are constant. Element-wise
+    // atomic stores replace the old whole-struct copy that raced
+    // env-monitor's reads (S17).
+    for (int j = 0; j < kNetHidden; ++j)
     {
-        g_ctx[i].used = false;
+        for (int k = 0; k < kNetOut; ++k)
+        {
+            StoreRelaxed(g_net.w2[j][k], kImitation.w2[j][k]);
+        }
     }
-    g_ctx_head = 0;
     for (int k = 0; k < kNetOut; ++k)
     {
-        g_consec_worsened[k] = 0;
-        g_breaker_until[k] = 0;
+        StoreRelaxed(g_net.b2[k], kImitation.b2[k]);
+    }
+    for (u32 i = 0; i < kLearnCtxRing; ++i)
+    {
+        StoreRelease(g_ctx[i].seq, u64{0});
+    }
+    StoreRelaxed(g_ctx_head, u32{0});
+    for (int k = 0; k < kNetOut; ++k)
+    {
+        StoreRelaxed(g_consec_worsened[k], u64{0});
+        StoreRelaxed(g_breaker_until[k], u64{0});
     }
 }
 
 NetParams NeuralPolicyWeightsSnapshot()
 {
-    return g_net;
+    // Element-wise: a reward landing mid-copy can mix one old and one new
+    // element, which the shell view and the host assertions tolerate.
+    NetParams out = kImitation; // w1/b1 are never written online
+    for (int j = 0; j < kNetHidden; ++j)
+    {
+        for (int k = 0; k < kNetOut; ++k)
+        {
+            out.w2[j][k] = LoadRelaxed(g_net.w2[j][k]);
+        }
+    }
+    for (int k = 0; k < kNetOut; ++k)
+    {
+        out.b2[k] = LoadRelaxed(g_net.b2[k]);
+    }
+    return out;
 }
 
 u32 NeuralPolicyProposalScan(PolicyProposal* out, u32 cap, bool aggressive)
@@ -457,7 +586,7 @@ u32 NeuralPolicyProposalScan(PolicyProposal* out, u32 cap, bool aggressive)
         for (int j = 0; j < kNetHidden && n < cap; ++j)
         {
             const i32 prior = kImitation.w2[j][k];
-            const i32 learned = g_net.w2[j][k];
+            const i32 learned = LoadRelaxed(g_net.w2[j][k]);
             const i32 limit = aggressive ? prior : 1; // strict: learned <= 0
             if (prior > 0 && learned < limit)
             {
