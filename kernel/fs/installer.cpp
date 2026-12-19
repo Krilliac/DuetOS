@@ -701,8 +701,8 @@ bool RecoverBootSlotFiles(const fat32::Volume* esp)
             core::LogWithString(core::LogLevel::Warn, "fs/installer", "boot-slot file promoted from staging copy",
                                 "path", final_path);
         else
-            core::LogWithString(core::LogLevel::Warn, "fs/installer", "boot-slot file staging promotion failed",
-                                "path", final_path);
+            core::LogWithString(core::LogLevel::Warn, "fs/installer", "boot-slot file staging promotion failed", "path",
+                                final_path);
     };
     // Record first: it is the authority the other two derive from.
     promote(bs::kSlotStateFilePath, 256, +record_valid);

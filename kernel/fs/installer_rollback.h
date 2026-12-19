@@ -36,7 +36,7 @@ namespace duetos::fs::installer
 
 struct InstallPartitionRollback
 {
-    u32 handles[3]; // ESP, system, crash-dump partition devices
+    u32 handles[3];    // ESP, system, crash-dump partition devices
     MountId mounts[2]; // /esp, /system
     bool active;
 

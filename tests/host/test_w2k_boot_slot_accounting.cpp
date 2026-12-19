@@ -1233,7 +1233,8 @@ void CheckHeadroomShape(const char* label, const u8* buf, u64 len, u64 cap)
         }
     }
     if (!shape_ok || defs != 1 || mb2 != 3 || def_at >= first_entry || !video || !keep)
-        std::fprintf(stderr, "FAIL heap-headroom [%s]: shape_ok=%d defs=%d mb2=%d def_at=%zu first=%zu video=%d keep=%d\n",
+        std::fprintf(stderr,
+                     "FAIL heap-headroom [%s]: shape_ok=%d defs=%d mb2=%d def_at=%zu first=%zu video=%d keep=%d\n",
                      label, shape_ok ? 1 : 0, defs, mb2, def_at, first_entry, video ? 1 : 0, keep ? 1 : 0);
     EXPECT_TRUE(shape_ok);
     EXPECT_EQ(defs, 1);

@@ -65,9 +65,9 @@ bool Fat32ForgetVolume(u32 block_handle)
 
 namespace
 {
-using duetos::fs::installer::InstallPartitionRollback;
 using duetos::drivers::storage::kBlockHandleInvalid;
 using duetos::fs::kInvalidMountId;
+using duetos::fs::installer::InstallPartitionRollback;
 
 void TestThirdCreateFailedRollsBackTheFirstTwo()
 {
@@ -87,7 +87,7 @@ void TestFullRollbackOrder()
         guard.mounts[0] = 5;
         guard.mounts[1] = 6;
     }
-    const std::vector<std::string> want = {"umount:6",     "umount:5",      "forget:10",     "forget:11",
+    const std::vector<std::string> want = {"umount:6",      "umount:5",      "forget:10",    "forget:11",
                                            "unregister:12", "unregister:11", "unregister:10"};
     EXPECT_TRUE(g_calls == want);
 }
@@ -141,8 +141,8 @@ void TestInstallWiresTheGuard()
     const std::size_t commit = Find(src, "part_guard.Commit();", install);
     const std::size_t owned_commit = Find(src, "owned_guard.Commit();", install);
     EXPECT_TRUE(third_create != std::string::npos && guard != std::string::npos);
-    EXPECT_TRUE(third_create < guard);  // armed after the creates ...
-    EXPECT_TRUE(guard < first_fail);    // ... and before the first failure branch
+    EXPECT_TRUE(third_create < guard); // armed after the creates ...
+    EXPECT_TRUE(guard < first_fail);   // ... and before the first failure branch
     EXPECT_TRUE(esp_mount != std::string::npos && esp_mount < sys_mount);
     EXPECT_TRUE(commit != std::string::npos && commit < owned_commit);
     // The guard is destroyed before the owned-region guard rolls back.

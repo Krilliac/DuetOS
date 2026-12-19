@@ -974,9 +974,9 @@ void TestLostRecordRefusesApply()
         }
         const u32 writes_before = g_esp.write_ops;
         UpdateApplyResult res{};
-        EXPECT_EQ(UpdaterApplyBundle(&g_esp.vol, kBundleEpoch2KernelOnly, sizeof(kBundleEpoch2KernelOnly), kKey1Pub, 0,
-                                     &res),
-                  UpdateStatus::InvalidSlotState);
+        EXPECT_EQ(
+            UpdaterApplyBundle(&g_esp.vol, kBundleEpoch2KernelOnly, sizeof(kBundleEpoch2KernelOnly), kKey1Pub, 0, &res),
+            UpdateStatus::InvalidSlotState);
         EXPECT_EQ(res.status, UpdateStatus::InvalidSlotState);
         EXPECT_EQ(g_esp.write_ops, writes_before);
         EXPECT_TRUE(g_esp.files.find("/boot/duetos-kernel-b.elf") == g_esp.files.end());

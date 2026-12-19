@@ -965,7 +965,8 @@ void TestBootSlotCrashPointRecovery()
     }
     // The window is real: without recovery some cut points have no record.
     EXPECT_TRUE(record_missing_before > 0u);
-    std::fprintf(stderr, "crash points: %zu writes, record missing/odd before recovery at %zu, grub.cfg missing at %zu\n",
+    std::fprintf(stderr,
+                 "crash points: %zu writes, record missing/odd before recovery at %zu, grub.cfg missing at %zu\n",
                  log.size(), record_missing_before, cfg_missing_before);
 }
 
@@ -988,7 +989,7 @@ void TestOrphanKernelStagingRecovery()
     EXPECT_TRUE(inst::RecoverBootSlotFiles(v));
     EXPECT_FALSE(Exists(v, bs::SlotKernelPath(bs::Slot::kA))); // never promoted
     EXPECT_FALSE(Exists(v, bs::SlotKernelPath(bs::Slot::kB)));
-    EXPECT_TRUE(Exists(v, kStageA)); // active slot: kept for the operator
+    EXPECT_TRUE(Exists(v, kStageA));  // active slot: kept for the operator
     EXPECT_FALSE(Exists(v, kStageB)); // unused slot: dropped
 }
 

@@ -501,10 +501,9 @@ constexpr const char kGrubHeapHeadroomFn[] =
 // every line to appear there): load every video driver, request the mode the
 // kernel's multiboot2 framebuffer tag asks for, and keep it across the
 // hand-off so the kernel gets a framebuffer (otherwise the desktop is blank).
-constexpr const char kGrubVideoSetup[] =
-    "insmod all_video\n"
-    "set gfxmode=1024x768x32\n"
-    "set gfxpayload=keep\n";
+constexpr const char kGrubVideoSetup[] = "insmod all_video\n"
+                                         "set gfxmode=1024x768x32\n"
+                                         "set gfxpayload=keep\n";
 
 // Every generated menuentry ends with this tail: reserve the heap headroom
 // after `multiboot2`, then boot. The contract test requires that no other
