@@ -473,6 +473,10 @@ struct GrubSim
     char default_entry = '?';
     std::string booted_cmdline;
     bool error = false;
+    // GRUB functions defined at top level, and whether the running entry has
+    // called the heap-headroom function since its last `multiboot2`.
+    std::set<std::string> functions;
+    bool headroom = false;
 
     std::string Var(const std::string& name) const
     {
@@ -629,6 +633,24 @@ struct GrubSim
         else if (cmd.rfind("multiboot2 ", 0) == 0)
         {
             booted_cmdline = cmd.substr(11);
+            headroom = false;
+        }
+        else if (cmd.rfind("insmod ", 0) == 0 || cmd.rfind("unset ", 0) == 0)
+        {
+            // Module loads and variable unsets do not affect slot selection.
+        }
+        else if (cmd == "duetos_heap_headroom")
+        {
+            // A call must name a function the cfg defined earlier.
+            if (functions.count(cmd) == 0)
+                error = true;
+            headroom = true;
+        }
+        else if (cmd == "boot")
+        {
+            // Every entry must reserve GRUB heap headroom after multiboot2.
+            if (!headroom)
+                error = true;
         }
     }
 
@@ -669,11 +691,25 @@ std::string GrubBoot()
     std::vector<std::vector<std::string>> entries;
     std::vector<bool> skip; // multi-line if stack: true = skipping
     bool in_entry = false;
+    bool in_function = false;
     while (std::getline(in, raw))
     {
         const std::string line = Trim(raw);
         if (line.empty() || line[0] == '#')
             continue;
+        if (in_function)
+        {
+            // Function bodies only matter to real GRUB (heap headroom); skip
+            // to the closing brace.
+            in_function = (line != "}");
+            continue;
+        }
+        if (!in_entry && line.rfind("function ", 0) == 0 && line.back() == '{')
+        {
+            sim.functions.insert(Trim(line.substr(9, line.size() - 10)));
+            in_function = true;
+            continue;
+        }
         if (in_entry)
         {
             if (line == "}")
@@ -1063,6 +1099,100 @@ void TestUnselectedEspIsNotCharged()
     g_esp.read_only = false;
 }
 
+// Installed-disk GRUB 2.12 EFI heap headroom: the kernel-generated grub.cfg
+// must carry the same pad function as boot/grub/grub.cfg and call it between
+// `multiboot2` and `boot` in every entry (OVMF #UD at RIP ~0x2129 otherwise).
+const char kExpectedPadLine[] =
+    "    set duetos_heap_pad=\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"; "
+    "for duetos_heap_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; "
+    "do set duetos_heap_pad=\"${duetos_heap_pad}${duetos_heap_pad}\"; done; "
+    "unset duetos_heap_pad; unset duetos_heap_i";
+
+void CheckHeadroomShape(const char* label, const u8* buf, u64 len, u64 cap)
+{
+    if (len == 0)
+    {
+        std::fprintf(stderr, "FAIL heap-headroom [%s]: generator returned 0\n", label);
+        EXPECT_TRUE(len != 0);
+        return;
+    }
+    EXPECT_TRUE(len < cap);
+    std::vector<std::string> lines;
+    std::istringstream ss(std::string(reinterpret_cast<const char*>(buf), static_cast<size_t>(len)));
+    for (std::string l; std::getline(ss, l);)
+        lines.push_back(l);
+    size_t first_entry = lines.size();
+    size_t def_at = lines.size();
+    int defs = 0;
+    int mb2 = 0;
+    bool video = false;
+    bool keep = false;
+    bool shape_ok = true;
+    for (size_t i = 0; i < lines.size(); ++i)
+    {
+        const std::string t = Trim(lines[i]);
+        if (t.rfind("menuentry ", 0) == 0 && first_entry == lines.size())
+            first_entry = i;
+        if (lines[i] == "function duetos_heap_headroom {")
+        {
+            ++defs;
+            def_at = i;
+            shape_ok = shape_ok && i + 2 < lines.size() && lines[i + 1] == kExpectedPadLine && lines[i + 2] == "}";
+        }
+        if (i < first_entry && t == "insmod all_video")
+            video = true;
+        if (i < first_entry && t == "set gfxpayload=keep")
+            keep = true;
+        if (t.rfind("multiboot2 ", 0) == 0)
+        {
+            ++mb2;
+            shape_ok = shape_ok && i + 2 < lines.size() && Trim(lines[i + 1]) == "duetos_heap_headroom" &&
+                       Trim(lines[i + 2]) == "boot";
+        }
+    }
+    if (!shape_ok || defs != 1 || mb2 != 3 || def_at >= first_entry || !video || !keep)
+        std::fprintf(stderr, "FAIL heap-headroom [%s]: shape_ok=%d defs=%d mb2=%d def_at=%zu first=%zu video=%d keep=%d\n",
+                     label, shape_ok ? 1 : 0, defs, mb2, def_at, first_entry, video ? 1 : 0, keep ? 1 : 0);
+    EXPECT_TRUE(shape_ok);
+    EXPECT_EQ(defs, 1);
+    EXPECT_EQ(mb2, 3);
+    EXPECT_TRUE(def_at < first_entry);
+    EXPECT_TRUE(video && keep);
+}
+
+void TestGeneratedCfgReservesHeapHeadroom()
+{
+    bs::State states[4] = {bs::Default(), bs::Default(), bs::BeginInstall(bs::Default(), bs::Slot::kB),
+                           bs::BeginInstall(bs::Default(), bs::Slot::kA)};
+    states[1].active = bs::Slot::kB;
+    states[1].last_healthy = bs::Slot::kB;
+    states[3].tries_remaining = 0;
+    bs::GrubRootConfig root{"(hd1,gpt1)", "(hd1,gpt2)", "CAFE-BABE", "DEAD-BEEF", true};
+    for (const bs::State& st : states)
+    {
+        std::vector<u8> plain(bs::kGrubCfgCapacity);
+        CheckHeadroomShape("plain", plain.data(), bs::GrubCfgGenerate(st, plain.data(), plain.size()), plain.size());
+        std::vector<u8> rooted(bs::kGrubCfgWithRootCapacity);
+        CheckHeadroomShape("with-root", rooted.data(),
+                           bs::GrubCfgGenerateWithRoot(st, &root, rooted.data(), rooted.size()), rooted.size());
+    }
+}
+
+// Migration: an install whose grub.cfg predates the headroom function is
+// rewritten by the next boot-attempt accounting.
+void TestOldGrubCfgIsRewrittenWithHeadroom()
+{
+    SeedRecord(bs::Default());
+    const std::string old_cfg =
+        "menuentry \"DuetOS (slot A)\" {\n    multiboot2 /boot/duetos-kernel-a.elf slot=a\n    boot\n}\n";
+    g_files[bs::kGrubCfgPath].assign(old_cfg.begin(), old_cfg.end());
+    BootKernel(bs::Slot::kA);
+    EXPECT_EQ(upd::UpdaterBeginBootAttempt(&g_esp, bs::Slot::kA), upd::UpdateStatus::Ok);
+    const std::string cfg = FileText(bs::kGrubCfgPath);
+    EXPECT_TRUE(cfg.find("\n    duetos_heap_headroom\n    boot\n") != std::string::npos);
+    EXPECT_TRUE(cfg.find("function duetos_heap_headroom {") != std::string::npos);
+}
+
 // w3u-bf: g_current had no lock, so a reader racing two SetCurrentState
 // writers could copy a State mixed from both (or race under TSan). Every
 // snapshot must equal one whole written State.
@@ -1189,6 +1319,8 @@ int main()
     TestClearCrashWindows();
     TestUnselectedEspIsNotCharged();
     TestGrubFallbackNeverBootsPendingUncharged();
+    TestGeneratedCfgReservesHeapHeadroom();
+    TestOldGrubCfgIsRewrittenWithHeadroom();
     TestCurrentStateNeverTorn();
     return duetos_host_test::finish_main("w2k_boot_slot_accounting");
 }
