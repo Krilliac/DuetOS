@@ -737,6 +737,38 @@ u64 GrubCfgGenerate(const State& state, u8* buf, u64 buf_cap)
     return GrubCfgGenerateWithRoot(state, nullptr, buf, buf_cap);
 }
 
+bool GrubCfgLooksComplete(const u8* buf, u64 len)
+{
+    constexpr char kHeader[] = "# DuetOS GRUB configuration";
+    constexpr u64 kHeaderLen = sizeof(kHeader) - 1;
+    constexpr u64 kTailLen = sizeof(kGrubEntryTail) - 1;
+    if (buf == nullptr || len < kHeaderLen + kTailLen || len > kGrubCfgWithRootCapacity)
+        return false;
+    for (u64 i = 0; i < kHeaderLen; ++i)
+    {
+        if (buf[i] != static_cast<u8>(kHeader[i]))
+            return false;
+    }
+    // Every generated config ends with the last entry's tail, and a cut-off
+    // copy that happens to stop at an earlier entry's tail has too few entries.
+    for (u64 i = 0; i < kTailLen; ++i)
+    {
+        if (buf[len - kTailLen + i] != static_cast<u8>(kGrubEntryTail[i]))
+            return false;
+    }
+    constexpr char kEntry[] = "\nmenuentry ";
+    constexpr u64 kEntryLen = sizeof(kEntry) - 1;
+    u32 entries = 0;
+    for (u64 i = 0; i + kEntryLen <= len; ++i)
+    {
+        u64 k = 0;
+        while (k < kEntryLen && buf[i + k] == static_cast<u8>(kEntry[k]))
+            ++k;
+        entries += (k == kEntryLen) ? 1u : 0u;
+    }
+    return entries == 3;
+}
+
 namespace
 {
 // GRUB's environment-block signature (grub-core/lib/envblk.c,

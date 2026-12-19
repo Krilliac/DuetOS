@@ -201,11 +201,50 @@ UpdateStatus VerifySignatureAndPayload(const u8* bundle, const DuetUpdateHeader&
     return UpdateStatus::Ok;
 }
 
-boot_slot::State ResolveCurrentStateForEsp(const fat32::Volume* esp_vol)
+// True when the volume shows a boot-slot record existed (or was being
+// replaced) and has since been lost or damaged: the record file, its staging
+// copy, or a slot kernel image is on the ESP although no record loads. A
+// record rebuilt from Default() would reset installed_epoch (the anti-rollback
+// floor) and drop a pending install, so callers must refuse to write over it.
+// A volume with none of those is a fresh ESP / dev scratch volume.
+bool SlotRecordLost(const fat32::Volume* esp_vol)
 {
+    fat32::DirEntry e{};
+    if (fat32::Fat32LookupPath(esp_vol, boot_slot::kSlotStateFilePath, &e))
+        return true;
+    char staging[260];
+    if (installer::MakeStagingPath(boot_slot::kSlotStateFilePath, staging, sizeof(staging)) &&
+        fat32::Fat32LookupPath(esp_vol, staging, &e))
+        return true;
+    return fat32::Fat32LookupPath(esp_vol, boot_slot::SlotKernelPath(boot_slot::Slot::kA), &e) ||
+           fat32::Fat32LookupPath(esp_vol, boot_slot::SlotKernelPath(boot_slot::Slot::kB), &e);
+}
+
+// The record the updater transitions from. Repairs a half-promoted record /
+// grub.cfg / grubenv first (installer::RecoverBootSlotFiles), then loads the
+// ESP record. `*record_lost` is set when no record loads although the ESP
+// shows one existed (SlotRecordLost); the returned state is then
+// Default() with valid=false and must not be persisted or applied over.
+boot_slot::State ResolveCurrentStateForEsp(const fat32::Volume* esp_vol, bool* record_lost = nullptr)
+{
+    if (record_lost != nullptr)
+        *record_lost = false;
+    if (esp_vol != nullptr)
+        (void)installer::RecoverBootSlotFiles(esp_vol);
     boot_slot::State st{};
     if (UpdaterLoadEspState(esp_vol, &st) && st.valid)
         return st;
+    if (esp_vol != nullptr && SlotRecordLost(esp_vol))
+    {
+        if (record_lost != nullptr)
+            *record_lost = true;
+        static constinit bool s_warned = false;
+        if (!__atomic_exchange_n(&s_warned, true, __ATOMIC_RELAXED))
+            KLOG_WARN("fs/updater", "boot-slot record lost; slot updates refused this boot");
+        st = boot_slot::Default();
+        st.valid = false;
+        return st;
+    }
     st = boot_slot::CurrentState();
     if (st.valid && (st.active == boot_slot::Slot::kA || st.active == boot_slot::Slot::kB))
         return st;
@@ -498,13 +537,13 @@ bool UpdaterLoadEspState(const fat32::Volume* esp_vol, boot_slot::State* out_sta
     return boot_slot::LoadVia(load_fn, &ctx, out_state);
 }
 
-// RED scaffold: HEAD behaviour (a lost record is never reported).
 bool UpdaterResolveEspRecord(const fat32::Volume* esp_vol, boot_slot::State* out_state)
 {
-    const boot_slot::State st = ResolveCurrentStateForEsp(esp_vol);
+    bool record_lost = false;
+    const boot_slot::State st = ResolveCurrentStateForEsp(esp_vol, &record_lost);
     if (out_state != nullptr)
         *out_state = st;
-    return true;
+    return !record_lost;
 }
 
 UpdateStatus UpdaterApplyBundle(const fat32::Volume* esp_vol, const u8* bundle, u64 bundle_len,
@@ -526,7 +565,15 @@ UpdateStatus UpdaterApplyBundle(const fat32::Volume* esp_vol, const u8* bundle, 
         return UpdateStatus::EspReadOnly;
     }
 
-    const boot_slot::State cur_state = ResolveCurrentStateForEsp(esp_vol);
+    bool record_lost = false;
+    const boot_slot::State cur_state = ResolveCurrentStateForEsp(esp_vol, &record_lost);
+    if (record_lost)
+    {
+        // installed_epoch (the anti-rollback floor) is unknown; never apply over it.
+        if (out_res != nullptr)
+            out_res->status = UpdateStatus::InvalidSlotState;
+        return UpdateStatus::InvalidSlotState;
+    }
     const u64 effective_floor = (cur_state.installed_epoch > min_epoch) ? cur_state.installed_epoch : min_epoch;
 
     DuetUpdateBundle parsed{};
@@ -563,7 +610,15 @@ UpdateStatus UpdaterApplyBundleWithKeyTable(const fat32::Volume* esp_vol, const 
         return UpdateStatus::EspReadOnly;
     }
 
-    const boot_slot::State cur_state = ResolveCurrentStateForEsp(esp_vol);
+    bool record_lost = false;
+    const boot_slot::State cur_state = ResolveCurrentStateForEsp(esp_vol, &record_lost);
+    if (record_lost)
+    {
+        // installed_epoch (the anti-rollback floor) is unknown; never apply over it.
+        if (out_res != nullptr)
+            out_res->status = UpdateStatus::InvalidSlotState;
+        return UpdateStatus::InvalidSlotState;
+    }
     const u64 effective_floor = (cur_state.installed_epoch > min_epoch) ? cur_state.installed_epoch : min_epoch;
 
     DuetUpdateBundle parsed{};
@@ -588,7 +643,15 @@ UpdateStatus UpdaterRollback(const fat32::Volume* esp_vol, boot_slot::State* out
     if (fat32::Fat32VolumeIsReadOnly(esp_vol))
         return UpdateStatus::EspReadOnly;
 
-    const boot_slot::State cur = ResolveCurrentStateForEsp(esp_vol);
+    bool record_lost = false;
+    boot_slot::State cur = ResolveCurrentStateForEsp(esp_vol, &record_lost);
+    if (record_lost)
+    {
+        // The explicit operator re-seed: the only path that may write over a
+        // lost record. The anti-rollback epoch restarts from Default().
+        KLOG_WARN("fs/updater", "rollback re-seeds a lost boot-slot record (anti-rollback epoch restarts)");
+        cur = boot_slot::Default();
+    }
     const boot_slot::State next = boot_slot::Rollback(cur);
     if (next.active != boot_slot::Slot::kA && next.active != boot_slot::Slot::kB)
         return UpdateStatus::InvalidSlotState;
@@ -675,7 +738,10 @@ UpdateStatus UpdaterConfirmHealthy(const fat32::Volume* esp_vol, boot_slot::Slot
     if (fat32::Fat32VolumeIsReadOnly(esp_vol))
         return UpdateStatus::EspReadOnly;
 
-    const boot_slot::State cur = ResolveCurrentStateForEsp(esp_vol);
+    bool record_lost = false;
+    const boot_slot::State cur = ResolveCurrentStateForEsp(esp_vol, &record_lost);
+    if (record_lost)
+        return UpdateStatus::InvalidSlotState;
     if (cur.active != boot_slot::Slot::kA && cur.active != boot_slot::Slot::kB)
         return UpdateStatus::InvalidSlotState;
     // B41: the commit promotes only the slot this kernel actually booted.
@@ -705,7 +771,17 @@ UpdateStatus UpdaterBeginBootAttempt(const fat32::Volume* esp_vol, boot_slot::Sl
     // The persisted record is the source of truth (B13): the in-RAM state is
     // Default() plus the cmdline slot at this point, and saving that would
     // reset installed_epoch (the anti-rollback floor) and drop `pending`.
-    const boot_slot::State cur = ResolveCurrentStateForEsp(esp_vol);
+    bool record_lost = false;
+    const boot_slot::State cur = ResolveCurrentStateForEsp(esp_vol, &record_lost);
+    if (record_lost)
+    {
+        // Never seed Default() (installed_epoch 0, pending dropped) over a
+        // record that existed but no longer loads. Nothing is written and the
+        // in-RAM state is left as the boot hand-off set it.
+        if (out_state != nullptr)
+            *out_state = cur;
+        return UpdateStatus::InvalidSlotState;
+    }
     const boot_slot::Slot running = ResolveRunningSlot(cur, cmdline_slot);
     // GRUB already spent a try from its grubenv mirror if it booted the
     // pending entry (and for every earlier attempt that died before storage
@@ -730,7 +806,14 @@ UpdateStatus UpdaterPersistBootSlotState(const fat32::Volume* esp_vol, const boo
 UpdateStatus UpdaterConfirmBootHealthy(const fat32::Volume* esp_vol, boot_slot::Slot cmdline_slot,
                                        boot_slot::State* out_state)
 {
-    const boot_slot::State cur = ResolveCurrentStateForEsp(esp_vol);
+    bool record_lost = false;
+    const boot_slot::State cur = ResolveCurrentStateForEsp(esp_vol, &record_lost);
+    if (record_lost)
+    {
+        if (out_state != nullptr)
+            *out_state = cur;
+        return UpdateStatus::InvalidSlotState;
+    }
     const boot_slot::Slot running = ResolveRunningSlot(cur, cmdline_slot);
     if (running == boot_slot::Slot::kInvalid)
     {

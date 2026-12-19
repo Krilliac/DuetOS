@@ -257,6 +257,12 @@ u64 GrubCfgGenerate(const State& state, u8* buf, u64 buf_cap);
 /// produces the exact same output as `GrubCfgGenerate`.
 u64 GrubCfgGenerateWithRoot(const State& state, const GrubRootConfig* root_cfg, u8* buf, u64 buf_cap);
 
+/// True when `buf[0..len)` is a whole generated grub.cfg: the generator's
+/// header, all three menuentries and the last entry's tail. Used to tell a
+/// torn / cut-off copy from a complete one when recovering a half-promoted
+/// boot file (`installer::RecoverBootSlotFiles`).
+bool GrubCfgLooksComplete(const u8* buf, u64 len);
+
 /// Generate /boot/grub/grubenv for `state`: exactly `kGrubEnvBytes` bytes
 /// in GRUB's environment-block format (the "# GRUB Environment Block"
 /// header line, `name=value` lines, '#' padding). While an install is
