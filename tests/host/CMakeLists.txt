@@ -7832,3 +7832,20 @@ target_compile_definitions(test_pci_msix_table_reuse PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function_optional(pci_msix_table_reuse drivers/pci/pci.cpp "::duetos::core::Result<MsixTableMap> MapMsixTable" pmtr_map_msix_table)
 host_kernel_function(pci_msix_table_reuse drivers/pci/pci.cpp "::duetos::core::Result<MsixRoute> PciMsixRouteSimple" pmtr_route_simple)
 add_host_test(mmio_map_cache)
+# L18 (drivers-misc:iommu-bridge-alias): the pure requester-id alias resolver,
+# and DmaOpsAttach giving a bridge alias id a mirrored domain while refusing
+# every shared-requester-id attach (real iommu.cpp, #included, over the host
+# VT-d backend and the real SLPT walker).
+add_host_test(pci_dma_alias)
+add_host_test(iommu_bridge_alias)
+target_compile_definitions(test_iommu_bridge_alias PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_iommu_bridge_alias
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd_paging.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/amdvi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/dmar.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/ivrs.cpp"
+)
+target_link_libraries(test_iommu_bridge_alias PRIVATE Threads::Threads)

@@ -1,0 +1,313 @@
+// Hosted test for drivers-misc:iommu-bridge-alias (lane L18). A conventional
+// PCI function behind a PCIe-to-PCI bridge reaches the IOMMU with the bridge's
+// alias requester id (secondary, 00.0). DmaOpsAttach must give that alias id a
+// domain that translates exactly the driver's buffers (mirrored map / unmap),
+// and must refuse, fail closed, any attach that would let two functions share
+// a requester id: a sibling behind the same bridge, the function that really
+// sits at the alias id (either attach order), or an id the legacy-identity
+// walk already gave identity.
+//
+// iommu.cpp is #included (the alias link table and DmaOps* are file-local)
+// over the real VT-d host backend; translation is checked with the real
+// software walker (VtdWalkWithOps: root -> context -> SLPT).
+//
+// Linked production TUs (DUETOS_HOST_TEST=1): vtd.cpp, vtd_paging.cpp,
+// amdvi.cpp, dmar.cpp, ivrs.cpp (+ iommu.cpp via include).
+
+#include "host_test_helper.h"
+
+#undef ASSERT_TRUE
+#define ASSERT_TRUE(cond)                                                                                              \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(cond))                                                                                                   \
+        {                                                                                                              \
+            std::fprintf(stderr, "%s:%d: FATAL: ASSERT_TRUE(%s)\n", __FILE__, __LINE__, #cond);                        \
+            ++::duetos_host_test::failure_count();                                                                     \
+            return;                                                                                                    \
+        }                                                                                                              \
+    } while (0)
+
+#include "core/panic.h"
+#include "drivers/iommu/amdvi.h"
+#include "drivers/iommu/dmar.h"
+#include "drivers/iommu/iommu.h"
+#include "drivers/iommu/ivrs.h"
+#include "drivers/iommu/vtd.h"
+#include "drivers/iommu/vtd_paging.h"
+#include "drivers/iommu/vtd_regs.h"
+
+#include <array>
+#include <cstdlib>
+#include <cstring>
+
+namespace duetos::core
+{
+void Panic(const char*, const char*)
+{
+    std::abort();
+}
+void PanicWithValue(const char*, const char*, u64)
+{
+    std::abort();
+}
+} // namespace duetos::core
+
+#include "drivers/iommu/iommu.cpp"
+
+namespace
+{
+
+using namespace duetos;
+using namespace duetos::drivers::iommu;
+
+constexpr u32 kFrames = 512u;
+constexpr u64 kBasePhys = 0x0000000010000000ULL;
+
+struct Pool
+{
+    alignas(4096) std::array<std::array<u8, 4096>, kFrames> frames{};
+    std::array<bool, kFrames> in_use{};
+};
+
+Pool g_pool;
+
+u64 PoolAlloc(void*)
+{
+    for (u32 i = 0u; i < kFrames; ++i)
+    {
+        if (!g_pool.in_use[i])
+        {
+            g_pool.in_use[i] = true;
+            g_pool.frames[i].fill(0u);
+            return kBasePhys + static_cast<u64>(i) * 4096ULL;
+        }
+    }
+    return 0ULL;
+}
+
+void PoolFree(void*, u64 phys)
+{
+    const u64 idx = (phys - kBasePhys) / 4096ULL;
+    if (idx >= kFrames)
+        std::abort();
+    g_pool.in_use[idx] = false;
+}
+
+void* PoolPhysToVirt(void*, u64 phys)
+{
+    const u64 idx = (phys - kBasePhys) / 4096ULL;
+    if (idx >= kFrames)
+        std::abort();
+    return g_pool.frames[idx].data() + (phys & 0xFFFULL);
+}
+
+void WriteU32(u8* buf, u32 off, u32 v)
+{
+    std::memcpy(buf + off, &v, sizeof(v));
+}
+
+PageTableMemOps g_ops{};
+vtd_paging::VtdPagingState g_st{};
+
+constexpr u64 kBufA = 0x40000000ULL; // driver A's DMA buffer
+constexpr u64 kBufOther = 0x40200000ULL;
+
+// Fresh Strict host VT-d backend, no aliases.
+bool SetUp()
+{
+    using namespace duetos::drivers::iommu::vtd;
+    using namespace duetos::drivers::iommu::vtd_paging;
+    IommuResetForHostTest();
+    VtdResetForHostTest();
+    AmdViResetForHostTest();
+    DmarResetForHostTest();
+    IvrsResetForHostTest();
+    for (u32 i = 0u; i < kFrames; ++i)
+        g_pool.in_use[i] = false;
+
+    g_ops = PageTableMemOps{};
+    g_ops.alloc_frame = &PoolAlloc;
+    g_ops.free_frame = &PoolFree;
+    g_ops.phys_to_virt = &PoolPhysToVirt;
+
+    VtdPagingBuildConfig bcfg{};
+    bcfg.policy = IommuPolicyMode::Strict;
+    bcfg.hw_supports_pt = true;
+    bcfg.hw_supports_39bit = true;
+    bcfg.hw_supports_48bit = true;
+    bcfg.strict_unity_only = true;
+    auto st_r = VtdPagingBuildWithOps(g_ops, bcfg);
+    if (!st_r.has_value())
+        return false;
+    g_st = st_r.value();
+
+    alignas(8) static std::array<u8, 0x1000> fake_mmio{};
+    WriteU32(fake_mmio.data(), kRegGsts, kGstsTes | kGstsRtps);
+    VtdIommuInfo vinfo{};
+    vinfo.register_base_phys = 0xFED90000ULL;
+    vinfo.register_mmio = fake_mmio.data();
+    vinfo.cap_raw = kCapDrd | kCapDwd;
+    vinfo.iotlb_register_offset = 0x800u;
+    if (!VtdRegisterFakeIommuForHostTest(vinfo))
+        return false;
+    IommuAttachVtdHostBackend(g_ops, &g_st);
+    IommuSetPolicyMode(IommuPolicyMode::Strict);
+    return true;
+}
+
+bool Translates(u8 bus, u8 dev, u8 func, u64 iova)
+{
+    auto r = vtd_paging::VtdWalkWithOps(g_ops, g_st, bus, dev, func, iova, /*require_write=*/true);
+    return r.has_value() && r.value() == iova;
+}
+
+u32 SlotsInUse()
+{
+    u32 n = 0u;
+    for (u32 i = 0u; i < kIommuMaxDeviceDomains; ++i)
+    {
+        const UnifiedDomainSlot& s = g_unified_domains[i];
+        if (s.active || s.destroying || s.creating)
+            ++n;
+    }
+    return n;
+}
+
+// 06:01.0 behind a bridge reaches the IOMMU as 05:00.0.
+void TestAliasDomainMirrorsDriverBuffers()
+{
+    ASSERT_TRUE(SetUp());
+    IommuSetDmaAliasForHostTest(0x0608u, 0x0500u);
+
+    auto h = DmaOpsAttach(0u, 0x06u, 0x01u, 0u, "test-a");
+    ASSERT_TRUE(h.has_value());
+    const u16 handle = h.value();
+    EXPECT_NE(u32{IommuDmaAliasDomainForHostTest(handle)}, 0u);
+    EXPECT_EQ(SlotsInUse(), 2u); // own id + alias id
+
+    ASSERT_TRUE(DmaOpsMap(handle, kBufA, 0x1000u, true).has_value());
+    EXPECT_TRUE(Translates(0x06u, 0x01u, 0u, kBufA)); // own id
+    EXPECT_TRUE(Translates(0x05u, 0x00u, 0u, kBufA)); // alias id: pre-fix this faulted
+    EXPECT_FALSE(Translates(0x05u, 0x00u, 0u, kBufOther)); // and nothing else
+    EXPECT_FALSE(Translates(0x06u, 0x01u, 0u, kBufOther));
+
+    // A fault on the alias id is reported under the device that owns it.
+    EXPECT_EQ(u32{AliasOwnerSid(0u, 0x0500u)}, 0x0608u);
+    EXPECT_EQ(u32{AliasOwnerSid(0u, 0x0700u)}, 0x0700u);
+
+    ASSERT_TRUE(DmaOpsUnmap(handle, kBufA, 0x1000u).has_value());
+    EXPECT_FALSE(Translates(0x05u, 0x00u, 0u, kBufA));
+    EXPECT_FALSE(Translates(0x06u, 0x01u, 0u, kBufA));
+
+    ASSERT_TRUE(DmaOpsDetach(handle).has_value());
+    EXPECT_EQ(SlotsInUse(), 0u);
+    EXPECT_EQ(u32{IommuDmaAliasDomainForHostTest(handle)}, 0u);
+    EXPECT_EQ(u32{AliasOwnerSid(0u, 0x0500u)}, 0x0500u);
+}
+
+// Two functions behind one PCIe-to-PCI bridge share its alias id: the second
+// attach is refused and leaves no domain behind.
+void TestSiblingSharingAliasRefused()
+{
+    ASSERT_TRUE(SetUp());
+    IommuSetDmaAliasForHostTest(0x0508u, 0x0500u); // 05:01.0
+    IommuSetDmaAliasForHostTest(0x0510u, 0x0500u); // 05:02.0
+    auto a = DmaOpsAttach(0u, 0x05u, 0x01u, 0u, "test-a");
+    ASSERT_TRUE(a.has_value());
+    ASSERT_TRUE(DmaOpsMap(a.value(), kBufA, 0x1000u, true).has_value());
+    const u32 before = SlotsInUse();
+
+    auto b = DmaOpsAttach(0u, 0x05u, 0x02u, 0u, "test-b");
+    EXPECT_FALSE(b.has_value());
+    if (!b.has_value())
+        EXPECT_TRUE(b.error() == core::ErrorCode::BadState);
+    EXPECT_EQ(SlotsInUse(), before);
+    EXPECT_FALSE(Translates(0x05u, 0x02u, 0u, kBufA)); // B never reaches A's buffer
+    EXPECT_TRUE(Translates(0x05u, 0x00u, 0u, kBufA));  // A's alias untouched
+}
+
+// The function really at 05:00.0 attaches after a sibling claimed 05:00.0 as
+// its alias: refused (pre-fix it would have been handed the same domain).
+void TestOwnIdEqualsLiveAliasRefused()
+{
+    ASSERT_TRUE(SetUp());
+    IommuSetDmaAliasForHostTest(0x0508u, 0x0500u);
+    auto a = DmaOpsAttach(0u, 0x05u, 0x01u, 0u, "test-a");
+    ASSERT_TRUE(a.has_value());
+    ASSERT_TRUE(DmaOpsMap(a.value(), kBufA, 0x1000u, true).has_value());
+
+    auto x = DmaOpsAttach(0u, 0x05u, 0x00u, 0u, "test-x");
+    EXPECT_FALSE(x.has_value());
+    if (!x.has_value())
+        EXPECT_TRUE(x.error() == core::ErrorCode::BadState);
+    EXPECT_TRUE(Translates(0x05u, 0x00u, 0u, kBufA)); // still A's alias domain
+    EXPECT_EQ(SlotsInUse(), 2u);
+}
+
+// Reverse order: 05:00.0 attaches first with its own domain, then the sibling
+// whose alias is 05:00.0 must be refused instead of sharing that domain.
+void TestAliasEqualsLiveOwnIdRefused()
+{
+    ASSERT_TRUE(SetUp());
+    IommuSetDmaAliasForHostTest(0x0508u, 0x0500u);
+    auto x = DmaOpsAttach(0u, 0x05u, 0x00u, 0u, "test-x");
+    ASSERT_TRUE(x.has_value());
+    ASSERT_TRUE(DmaOpsMap(x.value(), kBufOther, 0x1000u, true).has_value());
+
+    auto a = DmaOpsAttach(0u, 0x05u, 0x01u, 0u, "test-a");
+    EXPECT_FALSE(a.has_value());
+    if (!a.has_value())
+        EXPECT_TRUE(a.error() == core::ErrorCode::BadState);
+    EXPECT_EQ(SlotsInUse(), 1u); // A's own domain was released fail-closed
+    EXPECT_TRUE(Translates(0x05u, 0x00u, 0u, kBufOther));
+    EXPECT_FALSE(Translates(0x05u, 0x01u, 0u, kBufOther));
+}
+
+// An id the legacy-identity walk gave identity (an unconverted function's
+// alias) is never claimed by a converted attach, as alias or as own id.
+void TestLegacyAliasRefused()
+{
+    ASSERT_TRUE(SetUp());
+    EXPECT_TRUE(RecordLegacyAlias(0x0700u));
+    EXPECT_FALSE(RecordLegacyAlias(0x0700u)); // recorded once
+    IommuSetDmaAliasForHostTest(0x0708u, 0x0700u);
+    auto a = DmaOpsAttach(0u, 0x07u, 0x01u, 0u, "test-a");
+    EXPECT_FALSE(a.has_value());
+    auto x = DmaOpsAttach(0u, 0x07u, 0x00u, 0u, "test-x");
+    EXPECT_FALSE(x.has_value());
+    EXPECT_EQ(SlotsInUse(), 0u);
+    // Another segment's 07:00.0 is a different requester.
+    auto other_seg = DmaOpsAttach(1u, 0x07u, 0x00u, 0u, "test-y");
+    EXPECT_TRUE(other_seg.has_value());
+}
+
+// The alias half of a map fails (its domain is gone): the primary half is
+// rolled back, so the frame is reachable through neither id.
+void TestAliasMapFailureRollsBack()
+{
+    ASSERT_TRUE(SetUp());
+    IommuSetDmaAliasForHostTest(0x0608u, 0x0500u);
+    auto h = DmaOpsAttach(0u, 0x06u, 0x01u, 0u, "test-a");
+    ASSERT_TRUE(h.has_value());
+    const u16 alias_domain = IommuDmaAliasDomainForHostTest(h.value());
+    ASSERT_TRUE(alias_domain != 0u);
+    ASSERT_TRUE(IommuDestroyDeviceDomain(alias_domain, IommuDetachMode::FailClosed).has_value());
+
+    EXPECT_FALSE(DmaOpsMap(h.value(), kBufA, 0x1000u, true).has_value());
+    EXPECT_FALSE(Translates(0x06u, 0x01u, 0u, kBufA));
+    EXPECT_FALSE(Translates(0x05u, 0x00u, 0u, kBufA));
+}
+
+} // namespace
+
+int main()
+{
+    TestAliasDomainMirrorsDriverBuffers();
+    TestSiblingSharingAliasRefused();
+    TestOwnIdEqualsLiveAliasRefused();
+    TestAliasEqualsLiveOwnIdRefused();
+    TestLegacyAliasRefused();
+    TestAliasMapFailureRollsBack();
+    return ::duetos_host_test::finish_main("test_iommu_bridge_alias");
+}

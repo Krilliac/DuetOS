@@ -63,6 +63,12 @@
 #   IOMMU_VIRTIO_PLATFORM — "1" (default) or "0": drop iommu_platform=on from
 #                     the virtio devices (negative control: the kernel must log
 #                     that ACCESS_PLATFORM was not offered).
+#   IOMMU_BRIDGE_ALIAS — "1" (with IOMMU_STRICT=1): put virtio-rng on the
+#                     conventional bus of a pcie-pci-bridge, so its DMA reaches
+#                     the IOMMU with the bridge's alias requester id (secondary
+#                     bus, 00.0). Requires `[iommu] alias bdf=.. for bdf=..
+#                     driver=virtio-rng`, no alias refusal, and (as always in
+#                     strict mode) no DMA fault but the probe's.
 #
 # What this script proves:
 #   - DmarInit() actually decodes a real DMAR ACPI table (not just
@@ -100,6 +106,7 @@ STRICT="${IOMMU_STRICT:-0}"
 FAULT_PROBE="${IOMMU_FAULT_PROBE:-0}"
 MODE="${IOMMU_MODE:-strict}"
 VIRTIO_PLATFORM="${IOMMU_VIRTIO_PLATFORM:-1}"
+BRIDGE_ALIAS="${IOMMU_BRIDGE_ALIAS:-0}"
 EXPECT_DRIVERS="${IOMMU_EXPECT_DRIVERS:-virtio-blk virtio-net virtio-rng virtio-balloon}"
 
 if [[ "${VENDOR}" == "intel-intremap" ]]; then
@@ -280,12 +287,19 @@ if [[ "${STRICT}" == "1" ]]; then
         -drive "file=${DISK_DIR}/vblk.img,if=none,id=vblkdisk,format=raw"
         -device "virtio-blk-pci,drive=vblkdisk${VPLAT}"
         -netdev "user,id=net1" -device "virtio-net-pci,netdev=net1${VPLAT}"
-        -device "virtio-rng-pci${VPLAT}"
         -device "virtio-balloon-pci${VPLAT}"
         # An unconverted class (xHCI 0C/03/30): exercises the legacy-identity
         # row + summary gate below with at least one real device.
         -device "qemu-xhci"
     )
+    if [[ "${BRIDGE_ALIAS}" == "1" ]]; then
+        QEMU_DMA_ARGS+=(
+            -device "pcie-pci-bridge,id=aliasbr,bus=pcie.0,addr=0x1e"
+            -device "virtio-rng-pci,bus=aliasbr,addr=0x1${VPLAT}"
+        )
+    else
+        QEMU_DMA_ARGS+=(-device "virtio-rng-pci${VPLAT}")
+    fi
 fi
 # The exit status is captured, not discarded: with -no-shutdown the guest
 # never powers off, so `timeout` ending QEMU (124) is the expected outcome;
@@ -389,6 +403,13 @@ elif [[ "${STRICT}" == "1" ]]; then
     LEGACY_ROWS="$(grep -cE "^\[iommu\] legacy-identity bdf=" "${LOG}" || true)"
     [[ "${LEGACY_COUNT}" == "${LEGACY_ROWS}" ]] ||
         fail_dp20 "legacy-identity devices=${LEGACY_COUNT} but ${LEGACY_ROWS} line-anchored device rows"
+    if [[ "${BRIDGE_ALIAS}" == "1" ]]; then
+        grep -qE "^\[iommu\] alias bdf=[0-9a-fA-F:.x]+ for bdf=[0-9a-fA-F:.x]+ driver=virtio-rng( |$)" "${LOG}" ||
+            fail_dp20 "no '[iommu] alias bdf=.. for bdf=.. driver=virtio-rng' line (device behind the pcie-pci-bridge)"
+        if grep -qE "^\[iommu\] (alias REFUSED|alias domain create FAILED|domain REFUSED)" "${LOG}"; then
+            fail_dp20 "a bridge alias attach was refused or failed"
+        fi
+    fi
     if [[ "${VIRTIO_PLATFORM}" == "0" ]]; then
         grep -qE "ACCESS_PLATFORM" "${LOG}" ||
             fail_dp20 "virtio without iommu_platform: kernel did not log the missing ACCESS_PLATFORM"
