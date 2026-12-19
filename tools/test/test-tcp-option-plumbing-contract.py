@@ -126,6 +126,12 @@ class TcpOptionPlumbingContract(unittest.TestCase):
         self.assertNotIn("GAP: no Nagle coalescing", seg)
         self.assertNotIn("GAP: no sender-side silly-window avoidance", seg)
 
+    def test_linux_write_on_ip_datagram_socket_is_atomic(self) -> None:
+        write = body(read("kernel/subsystems/linux/syscall_socket.cpp"), "SocketFdWrite")
+        self.assertIn("DgramStage", write)
+        self.assertIn("-90", write)  # -EMSGSIZE, never a truncated datagram
+        self.assertNotIn("kStageCap", write)
+
 
 class Ipv6NdpResolveContract(unittest.TestCase):
     def test_next_hop_solicits_on_cache_miss(self) -> None:

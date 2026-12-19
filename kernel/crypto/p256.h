@@ -8,6 +8,8 @@
 // __int128), masked selects. Peer points are fully validated (uncompressed, coordinates < p, on the curve). This is
 // deliberately separate from net/ec.cpp, whose variable-time BigInt arithmetic is acceptable only for verification
 // over public data.
+// GAP: the constant-time property is by construction (no secret-dependent branch or index), not measured - there is
+// no timing-distribution test of P256Ecdh yet.
 //
 // Wire formats: private scalar = 32-byte big-endian in [1, n-1]; public point = 0x04 || X(32) || Y(32), big-endian;
 // shared secret = the 32-byte big-endian X coordinate (RFC 8422 5.10, RFC 8446 7.4.2).

@@ -65,8 +65,8 @@ inline constexpr u32 kP256PointBytes = 65;
 inline constexpr u32 kP256ScalarBytes = 32;
 
 // supported_groups the client offers, in preference order. Every ClientHello builder (TLS 1.2-only in tls.cpp, the
-// TLS 1.3-capable ones in tls13.cpp) writes this one list so they cannot diverge. secp384r1 is a GAP: no
-// constant-time P-384 ECDH exists, so it is never advertised.
+// TLS 1.3-capable ones in tls13.cpp) writes this one list so they cannot diverge.
+// GAP: secp384r1 is not offered - no constant-time P-384 ECDH exists, so it is never advertised.
 inline constexpr u16 kClientSupportedGroups[] = {kNamedGroupX25519, kNamedGroupSecp256r1};
 
 inline constexpr bool IsEcdheCipher(u16 cipher)

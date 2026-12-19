@@ -7,6 +7,7 @@ namespace duetos::crypto
 
 namespace
 {
+// GAP: constant-time by construction only; no timing-distribution test of the scalar multiplication exists yet.
 
 // Field element: 8 little-endian 32-bit limbs, kept fully reduced (< p). Inside the group arithmetic they hold the
 // Montgomery form a*R mod p with R = 2^256.

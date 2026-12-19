@@ -1406,10 +1406,18 @@ i64 SocketFdWrite(u32 idx, u64 user_src, u64 len, bool nonblocking)
     const u16 family = ::duetos::net::SocketFamilyOf(idx);
     if (socket_type == 0)
         return kEBADF;
-    constexpr u64 kStageCap = 1500;
-    if (len > kStageCap)
-        len = kStageCap;
-    u8 stage[kStageCap];
+    // A write() on a connected IP datagram socket is one datagram: it is staged whole (the stack fragments it) or
+    // refused with EMSGSIZE, never truncated. Streams and AF_UNIX keep the 1500-byte staging clamp.
+    const bool ip_dgram = socket_type == ::duetos::net::kSocketTypeDgram && family != kAfUnix;
+    if (ip_dgram && len > ::duetos::net::kIpv6UdpMaxPayload)
+        return -90; // -EMSGSIZE
+    ::duetos::net::DgramStage staging;
+    const u64 stage_cap = ip_dgram ? ::duetos::net::kIpv6UdpMaxPayload : ::duetos::net::kDgramStageInline;
+    if (len > stage_cap)
+        len = stage_cap;
+    u8* stage = staging.Acquire(len);
+    if (stage == nullptr)
+        return kENOMEM;
     if (len > 0 && !mm::CopyFromUser(stage, reinterpret_cast<const void*>(user_src), len))
         return kEFAULT;
     if (family == kAfUnix && socket_type == ::duetos::net::kSocketTypeDgram)

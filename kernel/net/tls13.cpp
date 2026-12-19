@@ -1799,6 +1799,8 @@ Tls13Result HandleServerHello(Tls13Client* c, const RecordView& rv, u8* out, u32
 
     // The selected group must be the one our (only) key_share was generated for: x25519 normally, secp256r1 only
     // after an HRR that selected it. An unsolicited secp256r1 share (never sent) is rejected.
+    // GAP: the first-flight ClientHello carries only an x25519 key_share, so a server that prefers secp256r1 costs
+    // one extra round trip (HRR) - a second first-flight share is not offered.
     const u16 expected_group = (c->hrr_seen && c->hrr_group == kGroupSecp256r1) ? kGroupSecp256r1 : kGroupX25519;
     if (!sh.has_key_share || sh.key_share_group != expected_group)
         return Fail(c, "server did not select the offered key share group");
