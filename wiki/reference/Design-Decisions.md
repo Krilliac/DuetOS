@@ -17016,3 +17016,78 @@ Rejected:
 - Advertising secp256r1 while refusing an HRR that selects it: a server that ranks P-256 above x25519 would abort a connection that works today.
 - Dropping 0xC02B from the offer instead: loses lenient servers and gives no forward secrecy on TLS 1.2-only servers without x25519.
 - Reusing `net/ec.cpp`: its BigInt arithmetic is variable-time and verify-only, not safe for a secret ECDH scalar.
+### Notes opens foreign files read-only and asks before discarding edits (2026-12-19, L05)
+Notes had no notion of which document its buffer held: a `.TXT` opened from Files or dropped on Notes was saved into the user's own `NOTES/<8 hex>.TXT`, a load silently discarded unsaved edits, and a file over 4 KiB or with TAB / CR / non-ASCII bytes loaded damaged and could be saved. Notes now carries a document identity (`notes_doc.h`): `UserNotes` or `External`, plus a `lossy` flag. `NotesSave` refuses External and lossy documents before any session or FAT32 work, so text is never written to a document it did not come from. A UI load over unsaved edits asks (Discard / Cancel `MessageBox`, the staged copy waits in one session-bound slot), and every load pushes a forced undo frame carrying identity and dirty bit, so the replaced buffer is one Ctrl+Z away and comes back as unsaved.
+
+Rejected:
+- Saving back to the opened path through Files' admin FAT gate (`FatMutationAllowed`). It needs that gate as a shared kernel helper and a save path for arbitrary directories; kept as a `GAP:` in `NotesSave`. Read-only is the fail-closed default and is reversible.
+- Saving an opened file into the user's own notes behind a prompt. That is the original wrong-file bug with a dialog in front of it.
+- An undo frame alone, with no prompt. The earlier plan assumed the WM had no yes/no dialog; `MessageBoxOpen` exists and the Alt+F4 dirty-close path already uses it.
+- A two-press "open again within 3 s to discard" guard. A user reads the first press as a failure.
+
+### Files opens by content, and the trash engine does copy / move / origin restore (2026-12-19, L05)
+Only the FAT32 view could open anything, and only by extension; RAM, `/scratch`, DuetFS, extension-less FAT32 files and Trash OPEN wrote a serial line. Every view now opens a non-launchable file by content (`ClassifyQuickLookBytes` -> `PickMemOpenTarget`): printable text read-only in Notes, anything else in HexView, an empty stage nowhere (it would replace the Notes document with nothing). FAT32 and Trash opens look the file up by exact path, check the listed slot identity and read under one 200 ms volume hold. The verified copy / move engine stays in `trash.cpp` and is generalised (`FileCopy`, `FileMove`, `DirRemoveIfEmpty`); Files COPY / CUT / PASTE and folder delete run on the existing single job slot (a second request is refused, not queued). Each trashed item's original path lives in its own record, `TRASH/META/<FNV-1a32(upper leaf)>.ORG`, so a move or restore touches only its own record and a lost record degrades only that item to a root restore.
+
+Rejected:
+- Per-view extension tables. They diverged across RAM / DuetFS / FAT32 and left extension-less text (man pages, `/etc`) unopenable.
+- One trash index file. Every move would rewrite it under the volume hold, and one bad write would lose every item's origin.
+- A new `file_ops.cpp` for the copy engine. The move would be mechanical churn in a file other tests compile whole; `trash.cpp` remains one unit (the verified FAT32 move / copy engine and the trash policy on top of it).
+- Trashing folders, or deleting a folder with entries. `/TRASH` holds regular files only; an empty folder is removed outright (nothing is lost) and one with entries is refused. Folder rename / copy / move need an in-place FAT32 directory-entry move in `fs/fat32` (Roadmap).
+- A third action id for PASTE (widening the Files band into another dispatcher's range). Id 48 is COPY on a row and PASTE on empty space (`ctx == kFilesNoRow`); the two never apply to the same click.
+- A multi-entry clipboard and queued jobs.
+
+### Files folder verbs walk the tree in the trash engine (2026-12-19, L05)
+Folder rename, copy, move and delete of a folder with entries were refused pending an in-place FAT32 directory-entry move. They now run in `trash.cpp` on the existing primitives (`DirCopy`, `DirMove`, `DirRemoveTree`): one pass checks the whole tree before anything changes (the caller's per-entry screen, depth, entries per folder, whole names), then every file goes through the verified stream copy. A move is that copy followed by an entry-by-entry removal of the source, each entry only after its counterpart is found at the destination. Files passes its canary / persistence-deny rule as the screen, so one protected file anywhere inside refuses the whole verb. This supersedes the "Trashing folders, or deleting a folder with entries" rejection in the entry above for delete, rename, copy and move; folders still never go to `/TRASH`.
+
+Rejected:
+- Waiting for an in-place directory-entry move in `fs/fat32`. That file set belongs to another lane in the same wave, and copy-then-remove is correct today; the cost (time and space in proportion to the folder) is recorded as a `GAP:` and a Roadmap row.
+- Moving entry by entry with the 64 KiB rename fast path (no second copy). A failure part-way would leave one folder split across two places; copy-then-remove leaves either the source alone or both trees whole.
+- Removing the source tree by name after the copy. `Fat32ListDirByCluster` reports an I/O error as a shorter listing, so a short copy followed by a blanket delete would lose the unread entries; each source entry is deleted only once its copy is found, and `Fat32RmdirAtPath` refuses a folder it cannot read.
+- A name-prefix test for "destination inside source". A short-name alias of the source folder would pass it; the test compares directory-slot identity of every destination ancestor.
+- Sending a deleted folder to `/TRASH`. The trash holds regular files with one origin record each; a folder delete stays permanent and the confirm prompt says so (`PERM-DELETE FOLDER+CONTENTS`).
+- Recursion. Kernel task stacks are small; the walk keeps a 16-level index stack and one heap listing buffer, and the remover needs neither.
+
+### Notes saves an opened file back to its own path, after asking (2026-12-19, L05, owner decision 1)
+Supersedes the read-only half of "Notes opens foreign files read-only and asks before discarding edits" above; the ask-before-discard half stands. The owner decision: save back to the file's own path, track where the open document came from, ask before overwriting a foreign file or a lossy load. `DocState` now carries `writable` and the file's directory-slot identity (`SetDocFile`); `SaveNeedsAsk` maps the document to save-at-once (own notes), ask-then-overwrite (an opened file; the user's notes loaded truncated) or read-only (bytes, or a path that did not fit). `NotesSaveAndAnnounce` opens an Overwrite / Cancel `MessageBox`; the confirm saves only if the auth session and the document are still the ones asked about (`DocSame`), then `SaveConfirmed` stages the text in the user's own `NOTES/<8 hex>.TMP` and renames it over the file with `Fat32RenameAtPathOverwriteIf`, whose veto refuses a destination that is no longer the incarnation that was opened. Writing an opened file follows Files' admin and protected-path rules, checked when the dialog opens and again at the write.
+
+Rejected:
+- Keeping opened files read-only. That was the stand-in default before the owner decided; it made Files' `.TXT` open a viewer.
+- Writing back without asking. The file is not the user's own notes; an unintended Ctrl+S would replace it, and a lossy load would silently shorten it.
+- A sibling `X.TMP` next to the opened file. The stale-temp cleanup would delete a user's own `X.TMP`; the temp lives in the user's `NOTES` directory.
+- `SaveAtomic` (lookup, delete, rename as three calls). Another writer could take the name in between and be overwritten; the guarded rename checks identity and replaces under one hold.
+- Making content-opened FAT32 files (no `.TXT`) and Trash previews writable. They arrive as a staged prefix of at most 64 KiB with no path contract; they stay read-only previews.
+- A separate admin rule for Notes. One rule for "write a path the user picked" (`FatMutationAllowed`), exported by Files, cannot drift.
+
+### A folder remove that stops part-way is its own result; Notes save-back fails closed (2026-12-19, L05 fix cycle 1)
+Review of the two entries above found three fail-open edges. (1) `DirMove` / `DirRemoveTree` reported a stop inside the remove pass as `Failed`, the same as a refusal that touched nothing, so Files kept a stale listing and frames that could point at a freed subfolder cluster, and said `rename failed` while the whole copy existed. They now return `MoveResult::Partial`; the Files worker lists again, drops the frames (`ForgetRemovedFat32Tree`) and names what is left. (2) The delete check pass lists with `Fat32ListDirByCluster`, which is short on a read error, and a delete has no copy to compare against; `DirRemoveTree` now asks the screen again for each entry at the moment it is removed. (3) `AllowOverwrite` let a document with an unknown identity (`slot_pos == 0`, the lookup after an earlier save failed) replace whatever had the name; it now replaces nothing that exists (`ChangedOnDisk`). The Notes save-back gate (local-console admin + protected path, at the ask and at the write, same session, same document) is pinned by a host test that drives `NotesSaveAndAnnounce` and the dialog callback.
+
+Rejected:
+- Listing again on every failed folder job. A refusal before the first change (`Blocked`, `TooBig`, identity mismatch) would throw the user out of the folder they are browsing and clear the history for nothing; only `Partial` means the disk changed.
+- Rolling a partial move back (removing the copy). The source may already have lost entries, so the copy can be the only whole tree; both stay and the user is told.
+- Moving the admin / protected-path check into `SaveConfirmed` with a bypass flag for the boot self-test. A bypass parameter on the write is a second way in; the check stays in the two UI entry points and the test fails if either call is removed.
+- Re-reading the identity when it is unknown. That would trust whatever has the name now, which is the case the identity check exists to refuse.
+
+### A folder delete that removed nothing is not "part-way"; the load ask and the clip rules are pinned (2026-12-19, L05 fix cycle 2)
+`DirRemoveTree` mapped every stop of its remove pass to `MoveResult::Partial`, including a stop before the first entry went (the first entry refused by the screen at removal, or its name unusable). Files then said `part of the folder is left` and dropped the user to the volume root although the tree was whole. The remove pass now counts the removals it starts; while that count is 0 the stop keeps its own reason (`Blocked`, `Failed`) and Files leaves the view alone. No behaviour change in Notes or in cut / paste: the host test `w3s_e3_desktop_authz` now compiles the real `ReplaceOrAsk` / `OnReplaceConfirm` / `DropPendingLoad` (reached through `NotesLoadFile`, `NotesOnDrop`, `NotesLoad`, `NotesLoadBytes`) and the real `ClipFat32Raw` / `PasteFat32`, so removing the dirty check, the Ok / session check of the confirm, or the canary / persistence / session / into-itself checks of cut and paste fails it.
+
+Rejected:
+- Counting completed removals instead of started ones. A removal that fails half-way through the driver may already have changed the directory; only "none was started" proves the tree is whole.
+- The same rule for `DirMove`. Its copy is complete by then, so the disk changed even when no source entry went; it stays `Partial` and Files lists again.
+- Reporting a failed rollback of a folder copy as `Partial`. Files' `Partial` text for a move says the copy is complete, which would be false here; it needs its own result and is recorded as a `GAP:` in `TreeCopyHeld`.
+
+### Restore screens the place its record names; Files' screen wiring is pinned (2026-12-19, L05 fix cycle 3)
+The folder verbs' canary / persistence rule lives in two Files predicates (`TreeScreenNewPath`, `TreeScreenBothPaths`) handed to the trash engine. The host fakes discarded that argument, so passing `nullptr` for a folder delete left every test green. The fakes now keep the function and `tests/host/test_w3s_e3_desktop_authz.cpp` calls it with a canary source and a protected destination for delete, move, copy and restore. Restore's target comes from the `TRASH/META` origin record, so it was the one FAT32 target Files never offered to `FatTargetProtected`; `TrashRestoreScreened` asks the caller's screen under the hold that then moves the item, and a refusal keeps the item and its record. A Notes document that is the save's own staging temp is refused (`SaveOutcome::OwnTemp`): staging deletes a stale temp first, which removed the opened file before the identity-checked replace. The Files clip is scrubbed with the Notes state at a desktop handover (`FilesResetForLogout`, one call in `login.cpp` `ScrubDesktopState`).
+
+Rejected:
+- Screening the restore target in Files before queueing the job. Files does not know the target (the record does), and a check outside the volume hold could be raced by a record rewrite.
+- Changing `TrashRestore` to return `MoveResult`. The bool verb keeps its callers; the screened variant carries the reason Files needs for its toast.
+- Dropping `OnSaveConfirm`'s same-session term as redundant with `SaveConfirmed`'s session check. Without it the new session's user is shown a refusal toast for a save they never asked for; the host test now pins the silence.
+- Renaming a folder by letter case through a temporary name (two tree moves). Two full copies for a cosmetic change, and a stop between them leaves the folder under the temporary name; it stays refused with its own message until `fs/fat32` has an in-place directory-entry rename.
+
+### One spelling of a volume path for the Files canary / persistence rule (2026-12-19, L05 fix cycle 4)
+The canary and persistence registries name folders from the volume root (`/canary/`, `/etc/init.d/`, `/init.cfg`) and the matchers compare text. Files hands `FatTargetProtected` both spellings of a volume path: `/SUB/A.TXT` from a listing, and the bare `SUB/A.TXT` from a trash origin record, the restore-to-root fallback and a root file opened in Notes. A bare path matched no anchored entry, so the restore screen added in fix cycle 3 let an item go back into `/etc/init.d/` or `/canary/` while a paste to the same place was refused. `FatTargetProtected` now judges every path in the `/`-led spelling, and refuses a path too long for the matchers to judge whole (1023 bytes). `tests/host/test_trash_w2m.cpp` links the real `kernel/security/canary.cpp` and the real Files predicates and restores through a subfolder record and through the root fallback. The Files worker also asks the rule once more for a single-file copy / move, as the folder verbs do.
+
+Rejected:
+- Giving the trash engine a `/`-led restore target. `trash_origin.h` documents and tests the slash-less form, and the Notes save-back path has the same bare root spelling; one fix in the predicate covers both and any later caller.
+- Adding a leading `/` inside `security/canary.cpp` `NormalizeMatchPath`. That file serves the syscall hooks and the registry overlay as well (other lanes own it), where a relative path is not a volume path.
+- Passing long paths through unjudged. The matchers cut their copy at 1023 bytes, which loses the leaf the canary names are matched on.

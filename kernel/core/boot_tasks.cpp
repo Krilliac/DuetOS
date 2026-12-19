@@ -2047,6 +2047,37 @@ void KbdReaderTask(void*)
             continue;
         }
 
+        // Ctrl+C / Ctrl+X / Ctrl+V in the Files disk view - copy / cut /
+        // paste the selected file. Active-window gated and only consumed
+        // when Files handles it (disk view), so every other window keeps
+        // its own meaning for these keys. The paste itself runs on the
+        // Files worker, not here.
+        if (ctrl && !alt && !shift &&
+            (ev.code == 'c' || ev.code == 'C' || ev.code == 'x' || ev.code == 'X' || ev.code == 'v' || ev.code == 'V'))
+        {
+            duetos::drivers::video::CompositorLock();
+            const auto active = duetos::drivers::video::WindowActive();
+            bool handled = false;
+            const bool paste = ev.code == 'v' || ev.code == 'V';
+            if (active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::files::FilesWindow())
+            {
+                handled = paste ? duetos::apps::files::FilesPaste()
+                                : duetos::apps::files::FilesCopySelection(ev.code == 'x' || ev.code == 'X');
+            }
+            if (handled)
+            {
+                duetos::drivers::video::CursorHide();
+                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                duetos::drivers::video::CursorShow();
+            }
+            duetos::drivers::video::CompositorUnlock();
+            if (handled)
+            {
+                SerialWrite(paste ? "[ui] ^V files paste\n" : "[ui] ^C/^X files clip\n");
+                continue;
+            }
+        }
+
         // Ctrl+C latches the shell interrupt flag. No
         // DesktopCompose here — the long-running command
         // holding the shell will notice next time it polls.
@@ -2181,20 +2212,19 @@ void KbdReaderTask(void*)
         }
 
         // Ctrl+S — persist Notes / Calendar to the FAT32 root.
-        // Active-window-gated: Notes -> NOTES.TXT, Calendar ->
-        // CALENDAR.TXT. Anywhere else this chord is unbound.
+        // Active-window-gated: Notes -> the user's own
+        // NOTES/<8 hex>.TXT, Calendar -> CALENDAR.TXT. Anywhere else this chord is unbound.
         if (ctrl && !alt && (ev.code == 's' || ev.code == 'S'))
         {
             duetos::drivers::video::CompositorLock();
             const auto active = duetos::drivers::video::WindowActive();
             if (active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::notes::NotesWindow())
             {
-                const bool ok = duetos::apps::notes::NotesSave();
+                // Toasts saved / read-only / failed, or opens the Overwrite
+                // dialog for an opened file or a lossy load (then false here).
+                const bool ok = duetos::apps::notes::NotesSaveAndAnnounce();
                 duetos::drivers::video::CompositorUnlock();
-                duetos::drivers::video::NotifyShowKind(ok ? "saved to NOTES.TXT" : "save failed",
-                                                       ok ? duetos::drivers::video::NotifyKind::Success
-                                                          : duetos::drivers::video::NotifyKind::Error);
-                SerialWrite(ok ? "[ui] ^S notes saved\n" : "[ui] ^S notes save FAILED\n");
+                SerialWrite(ok ? "[ui] ^S notes saved\n" : "[ui] ^S notes not saved (asked, refused or failed)\n");
                 continue;
             }
             if (active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::calendar::CalendarWindow())
@@ -2552,12 +2582,10 @@ void KbdReaderTask(void*)
             duetos::drivers::video::CompositorUnlock();
         }
 
-        // Ctrl+O — replace the Notes buffer with the contents
-        // of NOTES.TXT from the FAT32 root. Active-window-gated.
-        // The pre-load buffer is overwritten without
-        // confirmation; matches the unsaved-by-default
-        // discipline of Notes — there is no "are you sure"
-        // dialog primitive in the WM yet.
+        // Ctrl+O - replace the Notes buffer with the desktop user's own
+        // document (NOTES/<8 hex>.TXT). Active-window-gated. Notes asks
+        // (Discard / Cancel) before replacing unsaved edits, pushes the
+        // replaced buffer onto its undo ring and toasts the outcome.
         if (ctrl && !alt && (ev.code == 'o' || ev.code == 'O'))
         {
             duetos::drivers::video::CompositorLock();
@@ -2565,11 +2593,11 @@ void KbdReaderTask(void*)
             if (active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::notes::NotesWindow())
             {
                 const bool ok = duetos::apps::notes::NotesLoad();
+                duetos::drivers::video::CursorHide();
+                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                duetos::drivers::video::CursorShow();
                 duetos::drivers::video::CompositorUnlock();
-                duetos::drivers::video::NotifyShowKind(ok ? "loaded NOTES.TXT" : "load failed (no NOTES.TXT?)",
-                                                       ok ? duetos::drivers::video::NotifyKind::Success
-                                                          : duetos::drivers::video::NotifyKind::Error);
-                SerialWrite(ok ? "[ui] ^O notes loaded\n" : "[ui] ^O notes load FAILED\n");
+                SerialWrite(ok ? "[ui] ^O notes loaded\n" : "[ui] ^O notes not loaded (failed or asking)\n");
                 continue;
             }
             if (active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::calendar::CalendarWindow())
@@ -3203,7 +3231,7 @@ void KbdReaderTask(void*)
                     s_close_target = active;
                     duetos::drivers::video::MessageBoxOpen(
                         "UNSAVED CHANGES",
-                        "NOTES.TXT has unsaved changes.\n"
+                        "Notes has unsaved changes.\n"
                         "Discard closes without saving.",
                         [](duetos::drivers::video::DialogResult r, const char* /*text*/, void* /*user*/)
                         {

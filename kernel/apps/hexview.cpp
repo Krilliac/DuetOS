@@ -36,7 +36,9 @@ constexpr u32 kRowH = 10;
 constexpr u32 kPad = 4;
 constexpr u32 kBytesPerRow = 16;
 constexpr u32 kMaxFiles = 64;
-constexpr u32 kNameCap = 16;
+// Full FAT name (8.3 or LFN): a truncated name can never be looked up again.
+constexpr u32 kNameCap = sizeof(fs::fat32::DirEntry::name);
+static_assert(kNameCap >= 64, "HexView must keep whole FAT names");
 constexpr u32 kStatusCap = 96;
 
 struct State
@@ -1121,6 +1123,94 @@ bool HexViewSelectByName(const char* name)
     return false;
 }
 
+bool HexViewLoadBytes(const char* label, const duetos::u8* bytes, duetos::u32 len, duetos::u64 total_size)
+{
+    if (label == nullptr || label[0] == '\0')
+    {
+        label = "(memory)";
+    }
+    if (bytes == nullptr || len == 0)
+    {
+        return false; // Files refuses empty stages before calling
+    }
+    const u32 want = (len < kHexViewMaxFileBytes) ? len : static_cast<u32>(kHexViewMaxFileBytes);
+    auto* copy = static_cast<u8*>(mm::KMalloc(want));
+    if (copy == nullptr)
+    {
+        StatusSet("out of kheap memory");
+        return false;
+    }
+    for (u32 i = 0; i < want; ++i)
+    {
+        copy[i] = bytes[i];
+    }
+    FreeBytes();
+    // file_size is u32 (FAT32 sizes); a larger source only needs "truncated".
+    const u64 clamped_total = (total_size > 0xFFFFFFFFull) ? 0xFFFFFFFFull : total_size;
+    const u32 shown_size = (clamped_total > want) ? static_cast<u32>(clamped_total) : want;
+    g_state.bytes = copy;
+    g_state.bytes_len = want;
+    g_state.file_size = shown_size;
+    g_state.row_offset = 0;
+    g_state.needs_load = false; // the next paint must not reload the FAT root over it
+    StatusSet(label);
+    StatusAppendStr("  ");
+    StatusAppendDec(shown_size);
+    StatusAppendStr(" B");
+    if (shown_size > want)
+    {
+        StatusAppendStr(" (truncated)");
+    }
+    if (g_state.handle != kWindowInvalid)
+    {
+        duetos::drivers::video::WindowInvalidate(g_state.handle);
+    }
+    return true;
+}
+
+namespace
+{
+
+// HexViewLoadBytes keeps its own copy (never the caller's pointer), heads
+// the status line with the label and flags a source it only holds part of.
+bool LoadBytesRoundTrip()
+{
+    static const u8 kProbe[] = {0x7F, 'E', 'L', 'F', 0x00, 0x01};
+    u8* const saved_bytes = g_state.bytes;
+    const u32 saved_len = g_state.bytes_len;
+    const u32 saved_size = g_state.file_size;
+    const u32 saved_row = g_state.row_offset;
+    const bool saved_needs_load = g_state.needs_load;
+    char saved_status[kStatusCap];
+    for (u32 i = 0; i < kStatusCap; ++i)
+        saved_status[i] = g_state.status[i];
+    g_state.bytes = nullptr; // keep the live buffer out of FreeBytes' reach
+    g_state.needs_load = true;
+
+    const bool loaded = HexViewLoadBytes("hv-selftest", kProbe, sizeof(kProbe), 4096);
+    bool ok = loaded && g_state.bytes != nullptr && g_state.bytes != kProbe && g_state.bytes_len == sizeof(kProbe) &&
+              g_state.file_size == 4096 && !g_state.needs_load;
+    for (u32 i = 0; ok && i < sizeof(kProbe); ++i)
+    {
+        ok = g_state.bytes[i] == kProbe[i];
+    }
+    ok = ok && duetos::apps::ux::ContainsCi(g_state.status, "hv-selftest  4096 B (truncated)");
+    // An empty stage is refused and leaves the loaded bytes alone.
+    ok = ok && !HexViewLoadBytes("hv-empty", kProbe, 0, 0) && g_state.bytes_len == sizeof(kProbe);
+
+    FreeBytes();
+    g_state.bytes = saved_bytes;
+    g_state.bytes_len = saved_len;
+    g_state.file_size = saved_size;
+    g_state.row_offset = saved_row;
+    g_state.needs_load = saved_needs_load;
+    for (u32 i = 0; i < kStatusCap; ++i)
+        g_state.status[i] = saved_status[i];
+    return ok;
+}
+
+} // namespace
+
 void HexViewSelfTest()
 {
     using arch::SerialWrite;
@@ -1197,10 +1287,16 @@ void HexViewSelfTest()
     g_state.index = saved_index;
     g_state.needs_load = saved_needs_load;
 
+    if (!LoadBytesRoundTrip())
+    {
+        SerialWrite("[hexview] self-test FAILED (load-bytes round-trip)\n");
+        ok = false;
+    }
+
     g_hexview_self_test_passed = ok;
     if (ok)
     {
-        SerialWrite("[hexview] self-test OK (format helpers + widget-click)\n");
+        SerialWrite("[hexview] self-test OK (format helpers + widget-click + load-bytes)\n");
         SerialWrite("[hexview-selftest] PASS\n");
     }
     else

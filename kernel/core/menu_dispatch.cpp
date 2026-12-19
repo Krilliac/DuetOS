@@ -512,6 +512,8 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
     case 45:
     case 46:
     case 47:
+    case 48: // Files COPY (row) / PASTE (empty space)
+    case 49: // Files CUT
         duetos::apps::files::FilesDispatchContextAction(action, ctx);
         break;
     // Power / session band (40..49). 40/41 don't return when authorized.

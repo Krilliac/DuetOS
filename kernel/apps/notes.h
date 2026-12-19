@@ -90,6 +90,11 @@ bool NotesUndo();
 /// Alt+F4 press needs a confirmation toast.
 bool NotesIsDirty();
 
+/// True iff the live document cannot be saved at all: bytes opened from
+/// RAM / DuetFS / Trash, or a file whose path did not fit (nowhere to
+/// write back to). Caller holds the compositor lock.
+bool NotesIsReadOnly();
+
 /// Mouse-wheel handler. `dz` is the clamped wheel-tick delta
 /// (positive = scroll up). v1 maps wheel motion to cursor
 /// stepping (one logical line per tick) — keeps the buffer
@@ -126,17 +131,46 @@ duetos::u32 NotesPasteFromClipboard();
 /// Returns false and leaves on-disk state alone if no FAT32 volume
 /// is mounted or no session was opened at the local console.
 ///
+/// This unasked save writes no other path. It refuses (silently) when the
+/// buffer holds a file opened from Files / a drop / bytes, or a load that
+/// was truncated / filtered (NotesSaveRefusal() != nullptr), so one file's
+/// text is never written into another document and nothing is overwritten
+/// without the user's say. Those documents are saved by
+/// NotesSaveAndAnnounce, after its Overwrite / Cancel dialog.
+///
 /// Caller MUST hold the compositor lock — the buffer is read
 /// directly without a copy.
 bool NotesSave();
 
+/// Why the unasked NotesSave would refuse the live document (opened from
+/// Files / a drop / bytes, or loaded truncated / filtered), or nullptr if
+/// it may save. Caller holds the compositor lock.
+const char* NotesSaveRefusal();
+
+/// Ctrl+S and the toolbar SAVE. The user's own notes save at once (one
+/// toast: saved / failed). A file opened from Files / a drop is written
+/// back to its own path, and a truncated / filtered load of the user's
+/// notes over the saved copy, only after an "OVERWRITE FILE?" dialog
+/// (Overwrite / Cancel); writing an opened file also needs a local-console
+/// admin session and a path that is not canary / persistence protected
+/// (Files' rules), and is refused when the path now names a different file
+/// than the one opened. A read-only document (bytes) toasts why. Returns
+/// true iff the document was saved now (false when it asked). Caller
+/// holds the lock.
+bool NotesSaveAndAnnounce();
+
 /// Replace the current buffer with the desktop session user's own
 /// document (see NotesSave). Bytes outside printable ASCII
 /// + newline are dropped (mirrors NotesPasteFromClipboard).
-/// Cursor lands at end-of-buffer. Returns true on success;
-/// false if there's no FAT32 volume, no local-console session,
-/// no saved document, or read I/O fails. The live buffer is
-/// untouched on failure.
+/// Cursor lands at end-of-buffer. Returns true iff the buffer was
+/// replaced now; false if there's no FAT32 volume, no local-console
+/// session, no saved document, read I/O fails, or the buffer has unsaved
+/// edits - then a Discard / Cancel dialog opens and the load happens only
+/// on Discard. The live buffer is untouched on failure and on Cancel.
+/// The replaced buffer is pushed onto the undo ring first, so Ctrl+Z
+/// restores it (as unsaved). Notes toasts the outcome itself. A document
+/// over 4 KiB, or one with TAB / CR / non-ASCII bytes, loads tagged
+/// [truncated]; Save then asks before replacing the copy on disk.
 ///
 /// Caller MUST hold the compositor lock.
 bool NotesLoad();
@@ -160,7 +194,27 @@ void NotesResetForLogout();
 /// is tolerated and the format is the 8.3-component form. On
 /// success, the live buffer is replaced with the file's
 /// printable bytes; on failure, the live buffer is untouched.
+/// Notes remembers the path and the file's identity: Save writes the text
+/// back to that file (never into the user's own notes) after asking; see
+/// NotesSaveAndAnnounce. A path of 96 bytes or more opens read-only.
+/// Asking, undo, toasts and the [truncated] rule are as for NotesLoad.
+/// Caller holds the compositor lock.
 bool NotesLoadFile(const char* path);
+
+/// Replace the live buffer with bytes[0..len) already in memory (Files RAM /
+/// DuetFS / Trash views, FAT32 files with no extension handler), opened
+/// READ-ONLY under `label`. `total_size` is the source size (>= len when only
+/// a prefix was staged); anything lost is flagged [truncated]. Pushes an
+/// undo frame like every load. Returns true iff the buffer was replaced
+/// now; false (buffer untouched) when len == 0, or when unsaved edits made
+/// it ask first. `interactive` false (boot self-tests): no dialog, no toast.
+/// Caller holds the compositor lock.
+bool NotesLoadBytes(const char* label, const duetos::u8* bytes, duetos::u32 len, duetos::u64 total_size,
+                    bool interactive);
+
+/// Copy up to `cap` bytes of the live document into `out` (no NUL).
+/// Returns the count copied. Caller holds the compositor lock.
+duetos::u32 NotesCopyDocument(char* out, duetos::u32 cap);
 
 /// One-shot self-test: exercises insert / backspace / delete
 /// and every navigation binding on a scratch state, asserts

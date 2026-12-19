@@ -18,10 +18,16 @@
  * browser keeps a small path stack so Backspace pops reliably.
  *
  * Scope limits (v0):
- *   - Read-only. No create / delete / rename — the ramfs is
- *     itself read-only, so there's no backend for mutation.
- *   - No file preview. Enter on a file prints its size + name
- *     to the serial log; a content-viewer is a future app.
+ *   - Mutation (rename / delete-to-trash / copy / move / new file / new
+ *     folder) only on FAT32; delete only on the writable /scratch ramfs
+ *     dir. Folders are renamed, copied, moved and deleted as whole trees
+ *     (trash.h DirCopy / DirMove / DirRemoveTree); a folder rename or move
+ *     copies the tree and then removes the source.
+ *   - Enter on a file: .exe / .elf launch sandboxed; FAT32 .TXT opens in
+ *     Notes (Save there asks, then writes the file back to its own path),
+ *     FAT32 .BMP in ImageView; any other file opens by
+ *     content (ClassifyQuickLookBytes) in every view (RAM, /scratch, DuetFS,
+ *     FAT32, Trash): text in Notes (read-only), other bytes in HexView.
  *   - Fixed depth cap (kMaxDepth). Deeply nested trees overflow
  *     and refuse further descent.
  *
@@ -142,13 +148,16 @@ duetos::i32 FilesRowAt(duetos::u32 cx, duetos::u32 cy);
 
 /// Right-click handler. Each Files mode opens a menu tuned to its
 /// backing store:
-///   FAT32  — rich per-row menu (Open / Rename / Delete /
-///            Properties / Refresh / New File / New Folder).
+///   FAT32  - per-row menu (Open / Rename / Delete / Copy / Cut /
+///            Properties / New File / New Folder / Refresh); on empty
+///            space: Paste / New File / New Folder / Refresh. Delete on
+///            a folder deletes it and everything in it for good (the
+///            Y-confirm prompt says so); folders are never trashed.
 ///   DuetFS — shared generic browse menu (Open / Properties /
 ///            Refresh).
 ///   Trash  — Open / Restore / Delete Forever / Properties /
-///            Refresh. Open notifies "restore to open" (GAP: the
-///            openers look up by name in root); Delete Forever
+///            Refresh. Open previews TRASH/<name> read-only (text in
+///            Notes, other bytes in HexView); Delete Forever
 ///            shares the X-keybind Y-confirm prompt.
 ///   Ramfs  — Open / Delete (disabled) / Properties / Refresh.
 ///            Delete is shown disabled because the trusted ramfs
@@ -167,7 +176,10 @@ void FilesOnWheel(duetos::i32 dz, duetos::u8 modifiers);
 
 /// Mouse double-click handler. If `cx`/`cy` resolves to a row,
 /// opens that row: directories descend (when supported),
-/// `.TXT` opens in Notes, `.BMP/.PNG/.TGA` opens in ImageView.
+/// .exe / .elf launch, FAT32 `.TXT` opens in Notes (saved back to its
+/// own path after an Overwrite prompt) and `.BMP` in ImageView, any other
+/// file by content in every view
+/// (text -> Notes read-only, else HexView).
 /// Returns true iff the click was consumed.
 bool FilesOnDoubleClick(duetos::u32 cx, duetos::u32 cy);
 
@@ -177,11 +189,45 @@ bool FilesOnDoubleClick(duetos::u32 cx, duetos::u32 cy);
 /// FAT32 mode / a drag is already live.
 bool FilesBeginDragSelection();
 
+/// Files' authority rule for a FAT32 mutation of an arbitrary path (a
+/// local-console admin session), for other kernel apps that write a path
+/// the user picked (Notes saving an opened file). Toasts the refusal.
+/// `locked`: the caller already holds the compositor lock.
+bool FilesFatMutationAllowed(bool locked);
+
+/// True when `path` must not be written or moved away: a canary file, a
+/// canary-suspicious extension, or a persistence path in Deny mode (the
+/// rule Files rename / cut / paste apply). `path` is a volume path with or
+/// without its leading '/': both spellings get the same answer. A path of
+/// 1023 bytes or more is refused. Pure; any context.
+bool FilesFatTargetProtected(const char* path);
+
+/// Remember the selected disk-view file or folder for a later FilesPaste
+/// (Ctrl+C / Ctrl+X, menu COPY / CUT). Returns
+/// true iff Files handled the request (false outside the disk view, so
+/// the key falls through to its other meaning). Caller holds the
+/// compositor lock.
+bool FilesCopySelection(bool cut);
+
+/// Paste the remembered file or folder (with everything in it) into the
+/// folder being browsed: a verified copy, or a move for a cut, on the
+/// Files worker; never overwrites, and a folder never goes inside itself.
+/// Needs the admin FAT-mutation rule. Returns true iff handled (false
+/// outside the disk view). Caller holds the compositor lock.
+bool FilesPaste();
+
+/// Drop the copy / cut selection (FilesCopySelection) when the desktop
+/// passes to another session: the remembered path is scrubbed. Called by
+/// the login handover with the Notes scrub. Caller holds the compositor
+/// lock.
+void FilesResetForLogout();
+
 /// Dispatch a Files-app context-menu action. Called from the
 /// shared menu dispatcher in main.cpp once the menu fires. The
 /// action ids span 30..39 (FAT32 + generic non-FAT verbs) and
-/// 44..47 (Trash extended + ramfs delete); ctx is the row index
-/// captured at MenuOpen time. See files.cpp for the per-id table.
+/// 44..49 (Trash extended, ramfs delete, 48 COPY / PASTE-on-empty-space,
+/// 49 CUT); ctx is the row index captured at MenuOpen time
+/// (kFilesNoRow on empty space). See files.cpp for the per-id table.
 void FilesDispatchContextAction(duetos::u32 action, duetos::u32 ctx);
 
 // ---------------------------------------------------------------------------
@@ -290,6 +336,27 @@ enum class QuickLookKind : duetos::u8
         return QuickLookKind::Text;
     }
     return QuickLookKind::Binary;
+}
+
+/// Viewer a non-launchable file opens in when Files holds its bytes.
+enum class MemOpenTarget : duetos::u8
+{
+    Notes = 0,   // printable text (read-only)
+    HexView = 1, // everything else (binaries, images, NUL-bearing data)
+    Refuse = 2,  // nothing staged: an empty file or a failed copy
+};
+
+/// Dispatch by content, not extension, so extension-less text (man pages,
+/// /etc files) reaches Notes. An empty stage opens nothing: it must never
+/// replace the Notes document.
+[[nodiscard]] constexpr MemOpenTarget PickMemOpenTarget(const duetos::u8* data, duetos::u32 len) noexcept
+{
+    if (data == nullptr || len == 0)
+    {
+        return MemOpenTarget::Refuse;
+    }
+    return ClassifyQuickLookBytes(data, len, false) == QuickLookKind::Text ? MemOpenTarget::Notes
+                                                                           : MemOpenTarget::HexView;
 }
 
 /// Format a bounded ASCII (for Text) or compact 8-byte-per-row hex+ASCII (for

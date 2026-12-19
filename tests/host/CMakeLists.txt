@@ -5854,6 +5854,16 @@ target_link_libraries(test_console_capture_w2m PRIVATE Threads::Threads)
 add_host_test(files_job_w2m)
 target_link_libraries(test_files_job_w2m PRIVATE Threads::Threads)
 
+# L05: Notes document identity + lossy-load filter (kernel/apps/notes_doc.h);
+# an opened file is never saved into the user's own notes.
+add_host_test(notes_doc)
+# L05: Files opens non-launchable files by content in every view; an empty
+# stage is refused (kernel/apps/files.h PickMemOpenTarget).
+add_host_test(files_mem_open)
+# L05: trash original-path record codec (kernel/apps/trash_origin.h); decode
+# fails closed so a bad record only degrades a restore to the volume root.
+add_host_test(trash_origin)
+
 # w2h2: RamVol page-cache identity is a never-reused node id; the race
 # windows of the old deferred "gone" note are driven deterministically and a
 # two-thread unlink/recreate/mmap stress runs on real locks (TSan).
@@ -7044,6 +7054,50 @@ host_kernel_function(w3s_e3_desktop_authz apps/settings_datetime.cpp "void OnRtc
 host_kernel_function(w3s_e3_desktop_authz apps/settings_datetime.cpp "bool Key" w3s_e3_dt_key)
 host_kernel_function_optional(w3s_e3_desktop_authz apps/files.cpp "bool FatMutationAllowed" w3s_e3_files_fat_allowed)
 host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "bool KickTrashJob" w3s_e3_files_kick_trash)
+# L05 fix cycle 1: the Notes opened-file save-back gate (admin + protected path, at the ask and at the write) and the Files worker's re-list after a partial folder remove. "bool FatTargetProtected(" first matches a forward declaration, so that body is cut by span.
+fuvm_extract_span(w3s_e3_desktop_authz apps/files.cpp "bool FatTargetProtected(const char* path)\n{" "\n}" w3s_e3_files_fat_protected)
+host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "bool FilesFatMutationAllowed" w3s_e3_files_pub_fat_allowed)
+host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "bool FilesFatTargetProtected" w3s_e3_files_pub_fat_protected)
+host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "bool ForgetRemovedFat32Dir" w3s_e3_files_forget_dir)
+host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "bool ForgetRemovedFat32Tree" w3s_e3_files_forget_tree)
+host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "bool TreeScreenNewPath" w3s_e3_files_screen_new)
+host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "bool TreeScreenBothPaths" w3s_e3_files_screen_both)
+host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "bool SameParentPath" w3s_e3_files_same_parent)
+host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "void TrashJobWorker" w3s_e3_files_trash_worker)
+fuvm_extract_span(w3s_e3_desktop_authz apps/files.cpp "struct FilesClip\n{" "constinit FilesClip g_clip = {};" w3s_e3_files_clip)
+host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "bool ClipFat32Raw" w3s_e3_files_clip_raw)
+host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "bool PasteFat32" w3s_e3_files_paste)
+host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "bool FilesCopySelection" w3s_e3_files_copy_selection)
+host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "bool FilesPaste" w3s_e3_files_pub_paste)
+# L05 fix cycle 3: the worker's screen predicates are called through the recording fakes; the logout scrub of the Files clip, Notes undo-past-an-open and the own-temp save refusal run on the real functions.
+host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "void FilesResetForLogout" w3s_e3_files_reset_logout)
+host_kernel_function(w3s_e3_desktop_authz apps/notes.cpp "bool NotesUndo" w3s_e3_notes_undo)
+host_kernel_function(w3s_e3_desktop_authz apps/notes_persist.cpp "bool SameVolumePath" w3s_e3_notes_same_volume_path)
+host_kernel_function(w3s_e3_desktop_authz apps/notes.cpp "void PushUndo" w3s_e3_notes_push_undo)
+host_kernel_function(w3s_e3_desktop_authz apps/notes.cpp "void PushUndoSnapshot" w3s_e3_notes_push_undo_snapshot)
+host_kernel_function(w3s_e3_desktop_authz apps/notes.cpp "bool NotesOnDrop" w3s_e3_notes_on_drop)
+fuvm_extract_span(w3s_e3_desktop_authz apps/notes_persist.cpp "struct PendingLoad\n{" "constinit PendingLoad g_pending_load = {};" w3s_e3_notes_pending_load)
+host_kernel_function(w3s_e3_desktop_authz apps/notes_persist.cpp "bool LoadFromPath" w3s_e3_notes_load_from_path)
+host_kernel_function(w3s_e3_desktop_authz apps/notes_persist.cpp "void OnReplaceConfirm" w3s_e3_notes_on_replace_confirm)
+host_kernel_function(w3s_e3_desktop_authz apps/notes_persist.cpp "bool StageLoadFromPath" w3s_e3_notes_stage_load)
+host_kernel_function(w3s_e3_desktop_authz apps/notes_persist.cpp "bool ApplyStagedDocument" w3s_e3_notes_apply_staged)
+host_kernel_function(w3s_e3_desktop_authz apps/notes_persist.cpp "void DropPendingLoad" w3s_e3_notes_drop_pending_load)
+host_kernel_function(w3s_e3_desktop_authz apps/notes_persist.cpp "ReplaceResult ReplaceOrAsk" w3s_e3_notes_replace_or_ask)
+host_kernel_function(w3s_e3_desktop_authz apps/notes_persist.cpp "void AnnounceLoad" w3s_e3_notes_announce_load)
+host_kernel_function(w3s_e3_desktop_authz apps/notes_persist.cpp "bool NotesLoadFile" w3s_e3_notes_load_file)
+host_kernel_function(w3s_e3_desktop_authz apps/notes_persist.cpp "bool NotesLoadBytes" w3s_e3_notes_load_bytes)
+fuvm_extract_span(w3s_e3_desktop_authz apps/notes_persist.cpp "struct PendingSave\n{" "constinit char g_save_prompt[224] = {};" w3s_e3_notes_pending_save)
+fuvm_extract_span(w3s_e3_desktop_authz apps/notes_persist.cpp "struct OverwriteCtx\n{" "\n};" w3s_e3_notes_overwrite_ctx)
+host_kernel_function(w3s_e3_desktop_authz apps/notes_persist.cpp "void DropPendingSave" w3s_e3_notes_drop_pending_save)
+host_kernel_function(w3s_e3_desktop_authz apps/notes.cpp "void RebindUndoFrames" w3s_e3_notes_rebind_undo)
+host_kernel_function(w3s_e3_desktop_authz apps/notes_persist.cpp "bool OpenedFileWriteAllowed" w3s_e3_notes_write_allowed)
+host_kernel_function(w3s_e3_desktop_authz apps/notes_persist.cpp "void AnnounceSave" w3s_e3_notes_announce_save)
+host_kernel_function(w3s_e3_desktop_authz apps/notes_persist.cpp "void OnSaveConfirm" w3s_e3_notes_on_save_confirm)
+host_kernel_function(w3s_e3_desktop_authz apps/notes_persist.cpp "void PromptAppend" w3s_e3_notes_prompt_append)
+host_kernel_function(w3s_e3_desktop_authz apps/notes_persist.cpp "bool AskThenSave" w3s_e3_notes_ask_then_save)
+host_kernel_function(w3s_e3_desktop_authz apps/notes_persist.cpp "bool AllowOverwrite" w3s_e3_notes_allow_overwrite)
+host_kernel_function(w3s_e3_desktop_authz apps/notes_persist.cpp "SaveOutcome SaveConfirmed" w3s_e3_notes_save_confirmed)
+host_kernel_function(w3s_e3_desktop_authz apps/notes_persist.cpp "bool NotesSaveAndAnnounce" w3s_e3_notes_save_and_announce)
 host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "void EmptyTrashAll" w3s_e3_files_empty_trash)
 host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "bool PermDeleteSelectedTrash" w3s_e3_files_perm_delete)
 host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "void CreateFat32EntryFromDialog" w3s_e3_files_create_entry)
@@ -7525,3 +7579,7 @@ target_sources(
 # L12: constant-time NIST P-256 ECDH (RFC 5903 KATs, peer validation, scalar range).
 add_host_test(p256_ecdh)
 target_sources(test_p256_ecdh PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/crypto/p256.cpp")
+# L05 fix cycle 4: trash_w2m runs the restore-target screen with the real canary / persistence matchers through the real Files predicates ("bool FatTargetProtected(" first matches a forward declaration, so that body is cut by span).
+target_sources(test_trash_w2m PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/security/canary.cpp")
+host_kernel_function(trash_w2m apps/files.cpp "bool TreeScreenNewPath" l05_fc4_files_screen_new)
+fuvm_extract_span(trash_w2m apps/files.cpp "bool FatTargetProtected(const char* path)\n{" "\n}" l05_fc4_files_fat_protected)

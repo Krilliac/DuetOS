@@ -25,6 +25,7 @@
 #include "security/login.h"
 
 #include "apps/browser.h"
+#include "apps/files.h"
 #include "apps/notes.h"
 #include "arch/x86_64/rtc.h"
 #include "arch/x86_64/serial.h"
@@ -319,6 +320,7 @@ void ScrubDesktopState()
         KLOG_WARN("login", "desktop handover: cookie jar file not rewritten; the previous jar may remain on disk");
     duetos::apps::browser::BrowserPurgeHttpState(AuthCurrentSession().generation);
     duetos::apps::notes::NotesResetForLogout();
+    duetos::apps::files::FilesResetForLogout();
 }
 
 void BindDesktopToSession(u64 generation, const char* user)

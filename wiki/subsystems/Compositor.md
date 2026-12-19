@@ -1035,6 +1035,7 @@ Action-id allocation:
 | 30–39 | Files app FAT32 + non-FAT generic menus (30–33 OPEN / RENAME / DELETE / PROPERTIES, 34 REFRESH, 35–36 NEW FILE / FOLDER, 37–39 generic OPEN / PROPERTIES / REFRESH reused by DuetFS + ramfs) |
 | 40–43 | Power / session (40 REBOOT / 41 SHUTDOWN require local admin via `AuthLocalConsoleIsAdmin`; 42 LOCK / 43 LOGOUT) |
 | 44–47 | Files app Trash + ramfs row menus (44 OPEN trash / 45 RESTORE / 46 DELETE FOREVER / 47 ramfs DELETE — disabled placeholder) |
+| 48–49 | Files app disk view: 48 COPY (row) / PASTE (empty space, ctx = `kFilesNoRow`), 49 CUT. These exhaust the Files band. |
 | 50–59 | System shortcuts (50 SCREENSHOT, …) |
 | 60–69 | Bespoke viewer windows (Net Status / Device Manager / Firewall) |
 | 100–199 | ThemeRole launchers (Calculator, Notes, …) |
@@ -1257,10 +1258,9 @@ the caller owns. In-kernel native apps are trusted code and call the compositor 
   Delete / Properties / Refresh / New File / New Folder). DuetFS
   (read-only browse mount) shows Open / Properties / Refresh
   (action ids 37/38/39). Trash shows Open / Restore / Delete
-  Forever / Properties / Refresh (Open is action 44 and notifies
-  "restore to open" — the FAT32 openers look up by name in root,
-  so opening a binned file in-place is a GAP pending an opener
-  refactor; Delete Forever shares the same Y-confirm prompt the
+  Forever / Properties / Refresh (Open is action 44 and previews
+  `TRASH/<name>` read-only: text in Notes, other bytes in HexView;
+  Delete Forever shares the same Y-confirm prompt the
   X keybind triggers). Ramfs shows Open / Delete / Properties /
   Refresh, with Delete flagged disabled because the trusted
   ramfs is constinit `.rodata` and there is no unlink primitive

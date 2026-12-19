@@ -20,10 +20,11 @@
  *     trash item — the user must restore or empty first. Real
  *     filesystems would suffix a timestamp; v0 is intentionally
  *     simple so collisions are visible rather than silent.
- *   - No sidecar metadata, no original-path table. Items may be
- *     trashed from any directory (TrashMove takes the full
- *     volume-relative path; the trash name is its leaf), but a
- *     restore lands in the volume root.
+ *   - Items may be trashed from any directory (TrashMove takes the
+ *     full volume-relative path; the trash name is its leaf). The
+ *     original path is recorded in TRASH/META/<8 hex>.ORG
+ *     (trash_origin.h); TrashRestore returns the item there while the
+ *     record is valid and its folder still exists, else to the root.
  *
  * Why streaming, not Fat32RenameAtPath:
  *   `Fat32RenameAtPath` caps at 64 KiB (kRenameBounceMax) — a
@@ -47,9 +48,15 @@
  *   - Empty walks every regular file in /TRASH and tries each
  *     delete; one failure does not stop the rest.
  *
- * Context: kernel. Caller MUST hold the compositor lock when
- * the move runs against the live UI thread (the Files X-then-Y
- * path holds it; same discipline as Notes save).
+ * Folders:
+ *   Folders never go to /TRASH. DirCopy / DirMove / DirRemoveTree walk
+ *   a folder tree with the same verified file copy (see their comments
+ *   for the bounds and what a failure leaves behind).
+ *
+ * Context: kernel, any task. TrashMove / TrashRestore / FileCopy /
+ * FileMove / DirRemoveIfEmpty / DirCopy / DirMove / DirRemoveTree take
+ * the FAT32 volume guard themselves (bounded, 10 s); Files calls them
+ * from its worker task with no compositor lock held.
  */
 
 namespace duetos::apps::trash
@@ -83,15 +90,46 @@ enum class MoveResult : u8
     Ok = 0,
     Collision = 1,
     Failed = 2,
+    NotEmpty = 3,   // DirRemoveIfEmpty only: the folder has entries
+    Blocked = 4,    // folder verbs: the screen callback refused an entry, or the folder is /TRASH
+    TooBig = 5,     // folder verbs: deeper than kTreeMaxDepth or a folder with kTreeListCap+ entries
+    IntoItself = 6, // DirCopy / DirMove: the destination is the source folder or inside it
+    // DirMove / DirRemoveTree stopped while removing the source: some of its
+    // entries may be gone (a move's copy is complete at the destination).
+    // The only folder-verb failure that changed the disk: list again.
+    Partial = 7,
 };
 MoveResult TrashMove(const fs::fat32::Volume* v, const char* src_path, const fs::fat32::DirEntry* expect = nullptr);
 
-/// Restore `<root>/TRASH/<name>` back to `<root>/<name>`. Same
-/// streaming pattern as TrashMove. Refuses if a file with the
-/// same name already exists in the root (no implicit overwrite).
-/// Returns true on success; false on collision / I/O / missing
-/// source.
+/// Restore `TRASH/<name>` to the path it was trashed from (its origin
+/// record), or to `<root>/<name>` when it has no usable record or that
+/// folder is gone. Same streaming pattern as TrashMove. Refuses if a
+/// file already exists at the target (no implicit overwrite; the item
+/// and its record stay). Returns true on success; false on collision /
+/// I/O / missing source.
 bool TrashRestore(const fs::fat32::Volume* v, const char* name);
+
+/// Per-entry veto for the folder verbs (and for a restore's target, see
+/// TrashRestoreScreened). Called once for the folder itself
+/// and once for every file / folder inside it, BEFORE anything is changed,
+/// with the entry's volume path and the path it would get (`dst_path` is
+/// nullptr for DirRemoveTree). Return true to refuse the whole operation
+/// (MoveResult::Blocked). DirRemoveTree asks once more for each entry right
+/// before removing it (the check pass can miss an entry on a read error);
+/// a refusal then stops the delete with MoveResult::Partial (Blocked when
+/// nothing had been removed yet). Runs under the
+/// FAT32 volume hold: it must not log or call into FAT32.
+using TreeScreenFn = bool (*)(const char* src_path, const char* dst_path, void* ctx);
+
+/// TrashRestore with a veto on where the item would land. The target comes
+/// from the item's origin record, not from the caller, so `screen` is asked
+/// with (`TRASH/<name>`, target) under the same hold that then moves the
+/// item. Both paths are volume-relative with no leading '/' ("SUB/A.TXT",
+/// or the bare name for the root fallback), so `screen` must not rely on
+/// one; a refusal is MoveResult::Blocked and the item and its record stay
+/// in the trash. Other outcomes as TrashRestore (Ok / Collision / Failed).
+MoveResult TrashRestoreScreened(const fs::fat32::Volume* v, const char* name, TreeScreenFn screen,
+                                void* screen_ctx = nullptr);
 
 /// Permanently delete one item from the trash (no streaming —
 /// the file simply goes away). Returns true on success; false
@@ -109,6 +147,56 @@ u32 TrashEmpty(const fs::fat32::Volume* v);
 /// files (directory / volume-label entries excluded) written
 /// into `out[0..cap-1]`.
 u32 TrashList(const fs::fat32::Volume* v, fs::fat32::DirEntry* out, u32 cap);
+
+/// Copy the regular file `src_path` to `dst_path` (which must not exist)
+/// with the trash's verified stream copy. `expect` as for TrashMove. The
+/// source is never touched. Used by Files paste of a copied file.
+MoveResult FileCopy(const fs::fat32::Volume* v, const char* src_path, const fs::fat32::DirEntry* expect,
+                    const char* dst_path);
+
+/// Move the regular file `src_path` to `dst_path` (must not exist): rename
+/// up to 64 KiB, else verified copy then identity-checked source delete.
+/// Used by Files paste of a cut file.
+MoveResult FileMove(const fs::fat32::Volume* v, const char* src_path, const fs::fat32::DirEntry* expect,
+                    const char* dst_path);
+
+/// Remove folder `path` iff it holds no entries (NotEmpty otherwise).
+/// `expect` as for TrashMove. Folders never go to the trash. Files uses
+/// DirRemoveTree; this stays for callers that must not delete contents.
+MoveResult DirRemoveIfEmpty(const fs::fat32::Volume* v, const char* path, const fs::fat32::DirEntry* expect);
+
+/// Deepest folder nesting DirCopy / DirMove / DirRemoveTree walk (the
+/// folder itself is level 1), and the most entries one folder may hold
+/// (a listing that fills the buffer may be cut, so it is refused).
+inline constexpr u32 kTreeMaxDepth = 16;
+inline constexpr u32 kTreeListCap = 128;
+
+/// Copy folder `src_path` and everything in it to `dst_path` (which must
+/// not exist; its parent must). Every file goes through the verified
+/// stream copy. The whole tree is checked first (screen, depth, entry
+/// count, path length), so a refusal changes nothing; a failure part-way
+/// removes the partial copy. The source is never touched. Timestamps and
+/// attribute bits are not carried over (same as FileCopy).
+MoveResult DirCopy(const fs::fat32::Volume* v, const char* src_path, const fs::fat32::DirEntry* expect,
+                   const char* dst_path, TreeScreenFn screen = nullptr, void* screen_ctx = nullptr);
+
+/// Move (or, within one parent, rename) folder `src_path` to `dst_path`:
+/// DirCopy, then the source tree is removed entry by entry, each one only
+/// after its copy was found at the destination. A failure while copying
+/// leaves the source as it was and no copy; a failure while removing
+/// (MoveResult::Partial) leaves the whole copy and whatever of the source
+/// was not yet removed (never neither). /TRASH itself is refused.
+MoveResult DirMove(const fs::fat32::Volume* v, const char* src_path, const fs::fat32::DirEntry* expect,
+                   const char* dst_path, TreeScreenFn screen = nullptr, void* screen_ctx = nullptr);
+
+/// Delete folder `path` and everything in it, for good (folders never go
+/// to the trash). Checked first like DirCopy; a failure part-way
+/// (MoveResult::Partial) leaves whatever was not yet removed. A stop
+/// before the first removal was started changed nothing and is reported
+/// with its own reason (Blocked, Failed), never Partial. /TRASH itself is
+/// refused (Blocked).
+MoveResult DirRemoveTree(const fs::fat32::Volume* v, const char* path, const fs::fat32::DirEntry* expect,
+                         TreeScreenFn screen = nullptr, void* screen_ctx = nullptr);
 
 /// Boot self-test. Plants a synthetic file in the FAT32 root,
 /// trashes it, verifies it's gone from the root and present in
