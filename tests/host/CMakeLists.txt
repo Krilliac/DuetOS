@@ -7508,3 +7508,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6_wire.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
 )
+
+# L12: constant-time NIST P-256 ECDH (RFC 5903 KATs, peer validation, scalar range).
+add_host_test(p256_ecdh)
+target_sources(test_p256_ecdh PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/crypto/p256.cpp")

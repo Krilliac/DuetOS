@@ -2,11 +2,18 @@
 // top of kernel/net/ipv6_wire.cpp's NdpCache (an NA is only admitted for an Incomplete entry armed by BeginResolve).
 
 #include "host_test_helper.h"
+#include "debug/probes.h"
 #include "net/ipv6_wire.h"
 #include "net/ndp_resolve.h"
 
 #include <cstring>
 #include <vector>
+
+// ipv6_wire.cpp's boot self-test reporter fires a probe; the hosted test has no probe ring.
+namespace duetos::debug
+{
+void ProbeFire(ProbeId, u64, u64) {}
+} // namespace duetos::debug
 
 namespace
 {
