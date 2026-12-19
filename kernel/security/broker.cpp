@@ -566,6 +566,29 @@ bool SelfTestPromptBad(const char* /*reason*/, char* out_pw, u32 cap)
     return true;
 }
 
+constinit bool g_switch_hook_relogged = false;
+constinit bool g_switch_hook_done = false;
+
+// Simulates another console ending the session and opening a new one while
+// the prompt is up (the typed text is then the new session's, not the
+// original account's). Swaps once; later prompts just type a wrong password.
+bool SelfTestPromptSwitchSession(const char* reason, char* out_pw, u32 cap)
+{
+    if (!g_switch_hook_done)
+    {
+        g_switch_hook_done = true;
+        char admin_pw[32] = {};
+        if (duetos::core::AuthSelfTestAdminPassword(admin_pw, sizeof(admin_pw)))
+        {
+            duetos::core::AuthLogout();
+            g_switch_hook_relogged = duetos::core::AuthLogin("admin", admin_pw);
+        }
+        for (u32 i = 0; i < sizeof(admin_pw); ++i)
+            static_cast<volatile char*>(admin_pw)[i] = '\0';
+    }
+    return SelfTestPromptBad(reason, out_pw, cap);
+}
+
 } // namespace
 
 void BrokerSelfTest()
@@ -653,6 +676,28 @@ void BrokerSelfTest()
             Panic("broker", "self-test: bad-password did not BadPassword");
         if (ProcessHasCap(&synth, duetos::core::kCapFsWrite))
             Panic("broker", "self-test: bad password granted a cap");
+
+        // A session switch while the prompt is up must be refused before the
+        // typed text is checked: it is not the original account's password,
+        // so it must not count as a failed attempt against that account.
+        if (!had_session)
+        {
+            GraceCacheExpirePid(synth.pid);
+            ProcessCapsDisableMask(&synth, 1ULL << static_cast<u32>(duetos::core::kCapFsWrite));
+            BrokerSetPromptHook(SelfTestPromptSwitchSession);
+            req.reason = "FILE WRITE (session-switch selftest)";
+            g_switch_hook_relogged = false;
+            g_switch_hook_done = false;
+            const BrokerOutcome o4 = BrokerRequestElevation(req);
+            if (!g_switch_hook_relogged)
+                Panic("broker", "self-test: session-switch hook could not re-login admin");
+            if (o4 != BrokerOutcome::NoSession || ProcessHasCap(&synth, duetos::core::kCapFsWrite))
+                Panic("broker", "self-test: elevation not refused across a session change");
+        }
+        else
+        {
+            arch::SerialWrite("[broker] self-test: session-switch case SKIP (session not owned by the self-test)\n");
+        }
     }
 
     BrokerSetPromptHook(SelfTestPromptOk);
