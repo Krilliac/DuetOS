@@ -6014,6 +6014,7 @@ host_kernel_function(system_reserved_w2r fs/installer.cpp "bool HasBootLayout" w
 host_kernel_function(system_reserved_w2r fs/installer.cpp "u64 GenerateGrubCfg" w2r_inst_generate_grub_cfg)
 host_kernel_function(system_reserved_w2r fs/installer.cpp "bool PersistSlotStateWithRoot" w2r_inst_persist_slot_state_with_root)
 host_kernel_function(system_reserved_w2r fs/installer.cpp "bool StageBootArtifacts" w2r_inst_stage_boot_artifacts)
+host_kernel_function(system_reserved_w2r fs/installer.cpp "bool RecoverBootSlotFiles" w2r_inst_recover_boot_slot_files)
 # w2r slice 2: system-volume selection from the install record (SYSVOL.DAT,
 # fs/system_volume.cpp) on five RAM disks (three GPT partitions, two
 # whole-device), GPT registry and partition mapping stubbed; and the gate

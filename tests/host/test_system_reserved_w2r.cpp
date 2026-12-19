@@ -61,6 +61,16 @@ constexpr duetos::u32 kDisks = 2u;
 
 std::vector<duetos::u8> g_disk[kDisks];
 
+// Crash-point log: when non-null, every BlockDeviceWrite to disk 0 is
+// appended (handle, lba, bytes) so a test can rebuild the disk as it stood
+// after the first N writes (a power cut at that point).
+struct LoggedWrite
+{
+    duetos::u64 lba;
+    std::vector<duetos::u8> bytes;
+};
+std::vector<LoggedWrite>* g_write_log = nullptr;
+
 } // namespace
 
 namespace duetos::drivers::storage
@@ -113,6 +123,11 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
     if (handle >= kDisks || buf == nullptr || lba > sectors || count > sectors - lba)
         return -1;
     std::memcpy(&g_disk[handle][static_cast<std::size_t>(lba) * kSectorBytes], buf, std::size_t(count) * kSectorBytes);
+    if (g_write_log != nullptr && handle == 0u)
+    {
+        const auto* src = static_cast<const duetos::u8*>(buf);
+        g_write_log->push_back({lba, std::vector<duetos::u8>(src, src + std::size_t(count) * kSectorBytes)});
+    }
     return 0;
 }
 
@@ -253,6 +268,7 @@ namespace duetos::fs::installer
 #include "w2r_inst_generate_grub_cfg.inc"
 #include "w2r_inst_persist_slot_state_with_root.inc"
 #include "w2r_inst_stage_boot_artifacts.inc"
+#include "w2r_inst_recover_boot_slot_files.inc"
 } // namespace duetos::fs::installer
 
 namespace w2r_tpm
@@ -846,6 +862,153 @@ void TestInstallerAndSlotPersistUnderTheGate()
     EXPECT_EQ(kern.size_bytes, static_cast<u32>(sizeof(kKernelA)));
 }
 
+
+// Rebuild the in-memory disk 0 as it stood after the first `k` logged writes
+// on top of `base`, then remount it as the selected system volume (the state a
+// reboot after a power cut at that point sees).
+const Volume* RemountAfterWrites(const std::vector<duetos::u8>& base, const std::vector<LoggedWrite>& log,
+                                 std::size_t k)
+{
+    (void)Fat32Shutdown();
+    g_disk[0] = base;
+    for (std::size_t i = 0; i < k; ++i)
+        std::memcpy(&g_disk[0][static_cast<std::size_t>(log[i].lba) * kSectorBytes], log[i].bytes.data(),
+                    log[i].bytes.size());
+    u32 idx = 99u;
+    EXPECT_TRUE(Fat32Probe(0u, &idx));
+    const Volume* v = Fat32Volume(idx);
+    EXPECT_TRUE(v != nullptr);
+    duetos::fs::fat32::internal::Fat32SetSelectedVolumes(v, v,
+                                                         duetos::fs::fat32::internal::Fat32SelectionState::Selected);
+    return v;
+}
+
+std::vector<duetos::u8> SerialiseRecord(const duetos::fs::boot_slot::State& st)
+{
+    duetos::u8 buf[256];
+    const u64 n = duetos::fs::boot_slot::Serialise(st, buf, sizeof(buf));
+    return std::vector<duetos::u8>(buf, buf + n);
+}
+
+std::vector<duetos::u8> FileBytes(const Volume* v, const char* path, bool* found)
+{
+    const std::string s = ReadAll(v, path, found);
+    return std::vector<duetos::u8>(s.begin(), s.end());
+}
+
+// Item 2 (slot-state-replace-not-atomic): the record, grub.cfg and grubenv are
+// replaced delete-then-create, so a power cut between the two leaves the final
+// name absent beside a verified `<name>.tmp`. Cut the power after every write
+// of a persist of the new record N over the old record O and boot again: the
+// boot-time recovery must leave a whole record equal to O or N (never missing,
+// never Default()), a whole grub.cfg equal to the one generated for O or N, a
+// full-size grubenv, and the next persist must succeed (a leftover staging
+// copy must not block it).
+void TestBootSlotCrashPointRecovery()
+{
+    namespace bs = duetos::fs::boot_slot;
+    namespace inst = duetos::fs::installer;
+    const Volume* v = FreshSystemVolume();
+    bs::State old_rec = bs::BeginInstallWithEpoch(bs::Default(), bs::Slot::kB, 8);
+    old_rec.installed_epoch = 7;
+    const bs::State new_rec = bs::MarkHealthy(old_rec, bs::Slot::kB);
+    EXPECT_TRUE(new_rec.installed_epoch == 8 && new_rec.active == bs::Slot::kB);
+    EXPECT_TRUE(inst::PersistSlotStateWithRoot(v, old_rec, nullptr));
+    const std::vector<duetos::u8> base = g_disk[0];
+
+    std::vector<LoggedWrite> log;
+    g_write_log = &log;
+    EXPECT_TRUE(inst::PersistSlotStateWithRoot(v, new_rec, nullptr));
+    g_write_log = nullptr;
+    EXPECT_TRUE(log.size() > 10u);
+
+    const std::vector<duetos::u8> rec_o = SerialiseRecord(old_rec);
+    const std::vector<duetos::u8> rec_n = SerialiseRecord(new_rec);
+    duetos::u8 cfg_buf[bs::kGrubCfgWithRootCapacity];
+    const u64 cfg_o_len = inst::GenerateGrubCfg(old_rec, nullptr, cfg_buf, sizeof(cfg_buf));
+    const std::vector<duetos::u8> cfg_o(cfg_buf, cfg_buf + cfg_o_len);
+    const u64 cfg_n_len = inst::GenerateGrubCfg(new_rec, nullptr, cfg_buf, sizeof(cfg_buf));
+    const std::vector<duetos::u8> cfg_n(cfg_buf, cfg_buf + cfg_n_len);
+
+    std::size_t record_missing_before = 0;
+    std::size_t cfg_missing_before = 0;
+    for (std::size_t k = 0; k <= log.size(); ++k)
+    {
+        const Volume* cut = RemountAfterWrites(base, log, k);
+        bool found = false;
+        const std::vector<duetos::u8> before = FileBytes(cut, bs::kSlotStateFilePath, &found);
+        if (!found || (before != rec_o && before != rec_n))
+            ++record_missing_before;
+        (void)FileBytes(cut, bs::kGrubCfgPath, &found);
+        if (!found)
+            ++cfg_missing_before;
+
+        EXPECT_TRUE(inst::RecoverBootSlotFiles(cut));
+        const std::vector<duetos::u8> rec = FileBytes(cut, bs::kSlotStateFilePath, &found);
+        EXPECT_TRUE(found);
+        EXPECT_TRUE(rec == rec_o || rec == rec_n);
+        const std::vector<duetos::u8> cfg = FileBytes(cut, bs::kGrubCfgPath, &found);
+        EXPECT_TRUE(found);
+        EXPECT_TRUE(cfg == cfg_o || cfg == cfg_n);
+        const std::vector<duetos::u8> env = FileBytes(cut, bs::kGrubEnvPath, &found);
+        EXPECT_TRUE(found);
+        EXPECT_EQ(env.size(), static_cast<std::size_t>(bs::kGrubEnvBytes));
+        if (::duetos_host_test::failure_count() != 0)
+        {
+            std::fprintf(stderr, "crash point k=%zu of %zu failed\n", k, log.size());
+            return;
+        }
+        // The next persist must not be blocked by a leftover staging copy.
+        EXPECT_TRUE(inst::PersistSlotStateWithRoot(cut, new_rec, nullptr));
+        EXPECT_TRUE(FileBytes(cut, bs::kSlotStateFilePath, &found) == rec_n);
+        EXPECT_TRUE(FileBytes(cut, bs::kGrubCfgPath, &found) == cfg_n);
+    }
+    // The window is real: without recovery some cut points have no record.
+    EXPECT_TRUE(record_missing_before > 0u);
+    std::fprintf(stderr, "crash points: %zu writes, record missing/odd before recovery at %zu, grub.cfg missing at %zu\n",
+                 log.size(), record_missing_before, cfg_missing_before);
+}
+
+// An orphan slot-kernel staging copy for a slot the record does not use is
+// dropped (it would make the next stage of that slot fail), one for the
+// active slot is kept, and no kernel staging copy is ever promoted.
+void TestOrphanKernelStagingRecovery()
+{
+    namespace bs = duetos::fs::boot_slot;
+    namespace inst = duetos::fs::installer;
+    const Volume* v = FreshSystemVolume();
+    EXPECT_TRUE(inst::PersistSlotStateWithRoot(v, bs::Default(), nullptr)); // active A, no pending
+    static const char kStageA[] = "/boot/duetos-kernel-a.elf.tmp";
+    static const char kStageB[] = "/boot/duetos-kernel-b.elf.tmp";
+    {
+        SystemFileWriteScope scope(v);
+        EXPECT_EQ(Fat32CreateAtPath(v, kStageA, "partial-a", 9), 9);
+        EXPECT_EQ(Fat32CreateAtPath(v, kStageB, "partial-b", 9), 9);
+    }
+    EXPECT_TRUE(inst::RecoverBootSlotFiles(v));
+    EXPECT_FALSE(Exists(v, bs::SlotKernelPath(bs::Slot::kA))); // never promoted
+    EXPECT_FALSE(Exists(v, bs::SlotKernelPath(bs::Slot::kB)));
+    EXPECT_TRUE(Exists(v, kStageA)); // active slot: kept for the operator
+    EXPECT_FALSE(Exists(v, kStageB)); // unused slot: dropped
+}
+
+// A record staging copy that is not a whole record, with the final absent,
+// holds nothing recoverable; it must be dropped so the re-seed can persist.
+void TestUnrecoverableRecordStagingIsDropped()
+{
+    namespace bs = duetos::fs::boot_slot;
+    namespace inst = duetos::fs::installer;
+    const Volume* v = FreshSystemVolume();
+    static const char kStage[] = "/boot/duetos-slot.cfg.tmp";
+    {
+        SystemFileWriteScope scope(v);
+        EXPECT_EQ(Fat32CreateAtPath(v, kStage, "active=", 7), 7);
+    }
+    EXPECT_FALSE(inst::RecoverBootSlotFiles(v)); // layout present, no usable record
+    EXPECT_FALSE(Exists(v, kStage));
+    EXPECT_TRUE(inst::PersistSlotStateWithRoot(v, bs::Default(), nullptr));
+    EXPECT_TRUE(Exists(v, bs::kSlotStateFilePath));
+}
 } // namespace
 
 namespace
@@ -926,6 +1089,9 @@ int main()
     TestEveryWritableVolumeGated();
     TestVerdictCacheInvalidation();
     TestInstallerAndSlotPersistUnderTheGate();
+    TestBootSlotCrashPointRecovery();
+    TestOrphanKernelStagingRecovery();
+    TestUnrecoverableRecordStagingIsDropped();
     TestUntrustedTusNeverTakeTheScope();
     return duetos_host_test::finish_main("system_reserved_w2r");
 }

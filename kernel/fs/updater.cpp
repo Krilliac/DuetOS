@@ -498,6 +498,15 @@ bool UpdaterLoadEspState(const fat32::Volume* esp_vol, boot_slot::State* out_sta
     return boot_slot::LoadVia(load_fn, &ctx, out_state);
 }
 
+// RED scaffold: HEAD behaviour (a lost record is never reported).
+bool UpdaterResolveEspRecord(const fat32::Volume* esp_vol, boot_slot::State* out_state)
+{
+    const boot_slot::State st = ResolveCurrentStateForEsp(esp_vol);
+    if (out_state != nullptr)
+        *out_state = st;
+    return true;
+}
+
 UpdateStatus UpdaterApplyBundle(const fat32::Volume* esp_vol, const u8* bundle, u64 bundle_len,
                                 const u8 trusted_pubkey[crypto::kEd25519PublicKeyBytes], u64 min_epoch,
                                 UpdateApplyResult* out_res)

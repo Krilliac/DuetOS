@@ -617,6 +617,12 @@ bool PersistSlotState(const fat32::Volume* vol, const boot_slot::State& state)
     return PersistSlotStateWithRoot(vol, state, nullptr);
 }
 
+// RED scaffold: no recovery yet.
+bool RecoverBootSlotFiles(const fat32::Volume*)
+{
+    return true;
+}
+
 const char* StatusName(Status s)
 {
     switch (s)

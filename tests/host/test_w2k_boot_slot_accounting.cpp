@@ -197,6 +197,12 @@ bool PersistSlotState(const fat32::Volume* vol, const boot_slot::State& state)
     return boot_slot::GrubEnvGenerate(state, env, sizeof(env)) == boot_slot::kGrubEnvBytes &&
            StageFileVerified(vol, boot_slot::kGrubEnvPath, env, sizeof(env));
 }
+// The boot-time staging repair is exercised against the real FAT32 driver in
+// test_system_reserved_w2r; this in-memory ESP never holds a half-promoted file.
+bool RecoverBootSlotFiles(const fat32::Volume*)
+{
+    return true;
+}
 // Same contract as the kernel helper: grub.cfg (and grubenv, with no live
 // loader counter) equal what PersistSlotState would write, or none is managed.
 bool BootSlotGrubCfgCurrent(const fat32::Volume*, const boot_slot::State& state)
@@ -1099,6 +1105,82 @@ void TestUnselectedEspIsNotCharged()
     g_esp.read_only = false;
 }
 
+// Item 2: a slot record that existed but no longer loads (damaged final file,
+// a staging copy only, or slot kernels with no record at all) must never be
+// rebuilt from Default(): that resets installed_epoch (the anti-rollback
+// floor) and drops a pending install. Every automatic writer and every
+// update path refuses with InvalidSlotState and writes nothing; only
+// UpdaterRollback re-seeds, explicitly.
+void SeedLostRecordFixture(const char* flavour)
+{
+    g_files.clear();
+    g_esp.read_only = false;
+    const std::vector<u8> elf = {0x7f, 'E', 'L', 'F'};
+    g_files["/boot/duetos-kernel-a.elf"] = elf;
+    g_files["/boot/duetos-kernel-b.elf"] = elf;
+    const std::string kind(flavour);
+    if (kind == "junk-record")
+    {
+        const std::string junk = "\x01\x02 not a slot record";
+        // The fixture must really be unparsable, or the test proves nothing.
+        bs::State probe{};
+        EXPECT_FALSE(bs::Parse(reinterpret_cast<const u8*>(junk.data()), junk.size(), &probe));
+        g_files[bs::kSlotStateFilePath].assign(junk.begin(), junk.end());
+    }
+    // "no-record": kernels only.
+    // RAM carries the real anti-rollback floor; a write of Default() would drop it.
+    bs::State ram = bs::BeginInstallWithEpoch(bs::Default(), bs::Slot::kB, 9);
+    ram.installed_epoch = 8;
+    bs::SetCurrentState(ram);
+}
+
+void CheckLostRecordRefusals(const char* flavour)
+{
+    SeedLostRecordFixture(flavour);
+    const auto files_before = g_files;
+    bs::State out{};
+    EXPECT_EQ(upd::UpdaterBeginBootAttempt(&g_esp, bs::Slot::kA, &out), upd::UpdateStatus::InvalidSlotState);
+    EXPECT_EQ(upd::UpdaterConfirmBootHealthy(&g_esp, bs::Slot::kA, &out), upd::UpdateStatus::InvalidSlotState);
+    EXPECT_EQ(upd::UpdaterConfirmHealthy(&g_esp, bs::Slot::kA, &out), upd::UpdateStatus::InvalidSlotState);
+    EXPECT_TRUE(g_files == files_before); // no record, grub.cfg or grubenv written
+    EXPECT_EQ(bs::CurrentState().installed_epoch, 8u);
+    EXPECT_TRUE(bs::CurrentState().pending == bs::Slot::kB);
+
+    // The heartbeat treats the refusal as terminal for the boot: no retry.
+    bool retry_pending = false;
+    bs::State retry_state{};
+    bs::State st{};
+    EXPECT_EQ(duetos::core::BootSlotTransition(&g_esp, bs::Slot::kA, false, &retry_pending, &retry_state, &st),
+              upd::UpdateStatus::InvalidSlotState);
+    EXPECT_FALSE(retry_pending);
+    EXPECT_TRUE(g_files == files_before);
+
+    // The shell's record loader reports the loss too.
+    bs::State rec{};
+    EXPECT_FALSE(upd::UpdaterResolveEspRecord(&g_esp, &rec));
+    EXPECT_FALSE(rec.valid);
+}
+
+void TestLostRecordNeverReseeded()
+{
+    CheckLostRecordRefusals("junk-record");
+    CheckLostRecordRefusals("no-record");
+
+    // The explicit operator re-seed still works and writes a whole record.
+    SeedLostRecordFixture("junk-record");
+    bs::State out{};
+    EXPECT_EQ(upd::UpdaterRollback(&g_esp, &out), upd::UpdateStatus::Ok);
+    bs::State d{};
+    EXPECT_TRUE(upd::UpdaterLoadEspState(&g_esp, &d) && d.valid);
+    EXPECT_TRUE(upd::UpdaterResolveEspRecord(&g_esp, &d));
+
+    // A fresh ESP (no record, no kernels) is not a lost record.
+    g_files.clear();
+    bs::State fresh{};
+    EXPECT_TRUE(upd::UpdaterResolveEspRecord(&g_esp, &fresh));
+    EXPECT_TRUE(fresh.valid);
+}
+
 // Installed-disk GRUB 2.12 EFI heap headroom: the kernel-generated grub.cfg
 // must carry the same pad function as boot/grub/grub.cfg and call it between
 // `multiboot2` and `boot` in every entry (OVMF #UD at RIP ~0x2129 otherwise).
@@ -1321,6 +1403,7 @@ int main()
     TestGrubFallbackNeverBootsPendingUncharged();
     TestGeneratedCfgReservesHeapHeadroom();
     TestOldGrubCfgIsRewrittenWithHeadroom();
+    TestLostRecordNeverReseeded();
     TestCurrentStateNeverTorn();
     return duetos_host_test::finish_main("w2k_boot_slot_accounting");
 }
