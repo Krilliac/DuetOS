@@ -1063,6 +1063,13 @@ struct Srv13Opts
     // Server side of secp256r1 key exchange: the ServerHello carries a 65-byte point and the shared secret is the
     // X coordinate of server_p256_priv * the client share.
     bool p256_server = false;
+    // With hrr_group = secp256r1: answer ClientHello2 (one P-256 share) with an x25519 ServerHello whose secret is
+    // computed from ClientHello1's x25519 share. A client that does not bind the ServerHello group to the HRR
+    // selection would carry on with it.
+    bool answer_p256_hrr_with_x25519 = false;
+    // With p256_server and a first-flight ClientHello that has no P-256 share: send the whole server flight anyway
+    // (secret derived from the client's x25519 share) so only the client's group check can stop the handshake.
+    bool unsolicited_full_flight = false;
     bool wrong_session_echo = false;
     bool coalesce = true;
     bool fragment_cert = false;
@@ -1165,7 +1172,8 @@ struct Tls13TestServer : LoopServer
     void HandleClientHello(const u8* buf, u32 len)
     {
         ch = ParseClientHello(buf, len);
-        if (!ch.ok || (!ch.has_x25519_share && !(o.p256_server && ch.has_p256_share)))
+        if (!ch.ok || (!ch.has_x25519_share &&
+                       !((o.p256_server || o.answer_p256_hrr_with_x25519) && ch.has_p256_share)))
         {
             Fail("bad ClientHello");
             return;
@@ -1338,14 +1346,14 @@ struct Tls13TestServer : LoopServer
             out = Rec(22, sh_msg);
         }
         consumed = 0;
-        if (o.truncate_after_sh || (o.p256_server && !ch.has_p256_share))
+        if (o.truncate_after_sh || (o.p256_server && !ch.has_p256_share && !o.unsolicited_full_flight))
             return;
 
         TranscriptUpdate(&tr, sh_msg.data(), Len(sh_msg));
         u8 hello_hash[32];
         TranscriptSnapshot(&tr, hello_hash);
         u8 shared[32];
-        if (o.p256_server)
+        if (o.p256_server && ch.has_p256_share)
         {
             // After an HRR selecting secp256r1 the second ClientHello carries exactly one share: 65 bytes, 0x04-led.
             if (!ch.has_p256_share || ch.has_x25519_share || ch.key_share_entries != 1 || ch.p256_share[0] != 0x04 ||
@@ -1357,7 +1365,7 @@ struct Tls13TestServer : LoopServer
         }
         else
         {
-            crypto::X25519(shared, server_priv, ch.x25519_share);
+            crypto::X25519(shared, server_priv, o.answer_p256_hrr_with_x25519 ? ch1.x25519_share : ch.x25519_share);
         }
         if (!Tls13DeriveHandshakeSecretsEx(&ks, psk_accepted_by_server ? o.expected_psk : nullptr, shared, hello_hash))
         {
@@ -3242,7 +3250,6 @@ void TestLoopbackNegative()
             o.hrr = true;
             o.hrr_wrong_cipher = true;
         });
-    add("serverhello-unsolicited-secp256r1-share", [](Srv13Opts& o) { o.p256_server = true; });
     add("serverhello-unexpected-psk", [](Srv13Opts& o) { o.force_sh_psk = true; });
     add("session-id-echo-mismatch", [](Srv13Opts& o) { o.wrong_session_echo = true; });
     add("certificate-request-unsupported", [](Srv13Opts& o) { o.send_cert_request = true; });
@@ -3924,11 +3931,35 @@ void TestHrrSecp256r1()
         o.use_ec = true;
         o.hrr = true;
         o.hrr_group = 0x0017;
-        Tls13TestServer srv(o); // p256_server stays false: SH carries x25519
+        o.answer_p256_hrr_with_x25519 = true; // CH2 gets an x25519 ServerHello computed from CH1's share
+        Tls13TestServer srv(o);
         auto sock = NewSock();
         const bool ok = HandshakeP256(srv, *sock);
         EXPECT_FALSE(ok);
         EXPECT_FALSE(sock->t13.active);
+        EXPECT_EQ(srv.hrr_count, 1u);
+        EXPECT_TRUE(srv.ch2.has_p256_share); // the client really sent CH2, so the ServerHello was answered
+        EXPECT_FALSE(srv.failed);
+        EXPECT_TRUE(sock->t13.err != nullptr &&
+                    std::strcmp(sock->t13.err, "server did not select the offered key share group") == 0);
+    }
+
+    // 4. No HRR: the client offered only x25519, the server answers with a secp256r1 share and a full flight.
+    {
+        VerifierScope vs;
+        Srv13Opts o;
+        o.use_ec = true;
+        o.p256_server = true;
+        o.unsolicited_full_flight = true;
+        Tls13TestServer srv(o);
+        auto sock = NewSock();
+        const bool ok = HandshakeP256(srv, *sock);
+        EXPECT_FALSE(ok);
+        EXPECT_FALSE(sock->t13.active);
+        EXPECT_FALSE(srv.ch1.has_p256_share);
+        EXPECT_FALSE(srv.failed);
+        EXPECT_TRUE(sock->t13.err != nullptr &&
+                    std::strcmp(sock->t13.err, "server did not select the offered key share group") == 0);
     }
 }
 
