@@ -707,13 +707,18 @@ void SealBootAttach()
     store.load = StoreLoad;
     store.save = StoreSave;
     store.ctx = nullptr;
+    // Orphan RBAC rows are pruned only against an account table that came from
+    // the durable auth store; seeded defaults would make real rows look orphaned.
+    bool auth_table_durable = false;
     switch (AuthAttachSealedStore(store))
     {
     case AuthSealedAttach::Restored:
         arch::SerialWrite("[seal] auth store unlocked and restored\n");
+        auth_table_durable = true;
         break;
     case AuthSealedAttach::Migrated:
         arch::SerialWrite("[seal] auth store created from the current accounts\n");
+        auth_table_durable = true;
         break;
     case AuthSealedAttach::Blocked:
         arch::SerialWrite("[seal] auth store present but unusable: accounts RAM-only, store kept\n");
@@ -731,6 +736,8 @@ void SealBootAttach()
     {
     case RbacSealedAttach::Restored:
         arch::SerialWrite("[seal] rbac store unlocked and restored\n");
+        if (auth_table_durable && RbacPruneOrphanMemberships() != 0)
+            arch::SerialWrite("[seal] rbac: dropped memberships of accounts that no longer exist\n");
         break;
     case RbacSealedAttach::Migrated:
         arch::SerialWrite("[seal] rbac store created from the current roles\n");

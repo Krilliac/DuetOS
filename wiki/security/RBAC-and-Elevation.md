@@ -57,7 +57,8 @@ This slice adds:
    retrofitting uid/role fields later.*
 2. **Grace leases:** per-process, 5 min default, **per-cap override**
    in role policy. The Process deadline is authoritative; the fixed
-   grace table stores prompt-suppression metadata only. A zero duration
+   grace table stores prompt-suppression metadata bound to the session
+   generation, the account and the Process that was approved. A zero duration
    cannot back ambient authority and fails closed with `NoLease`;
    `kCapFsWrite = 30 min` is the canonical long-grace example.
 3. **CLI trusted path:** reuse `LoginFeedKey`. Add `LoginMode::Elevate`
@@ -85,9 +86,11 @@ This slice adds:
 shell `elevate FsWrite` or mapped Win32 token enable
   → BrokerRequestElevation(proc, kCapFsWrite)
      ├─ ceiling missing bit → CeilingDenied
+     ├─ no session → NoSession (one session + user snapshot for the request)
+     ├─ role policy denies → Denied (always first: no lease or row stands in)
      ├─ effective Process snapshot already has bit → Granted
-     ├─ live cache row → re-publish its original Process lease
-     ├─ role policy denies → Denied
+     ├─ live cache row for this Process, session generation and user
+     │    → re-publish its original Process lease
      ├─ zero grace / no monotonic clock → NoLease
      ├─ trusted password prompt fails → Cancelled / BadPassword
      └─ prompt succeeds
@@ -96,6 +99,21 @@ shell `elevate FsWrite` or mapped Win32 token enable
           └─ Granted
   → next privileged syscall consumes ProcessCapsSnapshot
 ```
+
+Requests snapshot one session (generation + user). A grace row re-publishes a
+lease only for the same Process, session generation and user. Every session
+write (login, logout, role change of the session user, user delete, serial
+mark, self-test window close) fires `AuthSetSessionChangeHook` ->
+`GraceCacheRevokeSession`, which revokes every lease granted under an earlier
+generation and raises a floor below which no lease installs. Removing a role
+membership revokes that user's leases (`GraceCacheRevokeUser`) and replacing
+the role table revokes all (`GraceCacheRevokeAll`). Rows that leave the cache
+for any reason except a passed deadline (eviction, init, expiry) revoke their
+lease, so no broker lease outlives its row; cache capacity (64) therefore
+bounds the number of concurrently live broker leases, and evicting the
+earliest-deadline row revokes its lease. Process teardown calls
+`GraceCacheForgetProcess`. Boot self-test `[broker-bind-selftest]` proves it.
+The role gate is re-checked after the password prompt, immediately before the lease is published, so a role removed while the prompt was open cannot gain a lease; the re-check also re-resolves the grace (a swap to a zero grace yields NoLease), and a revoke epoch (`GraceCacheRevokeEpoch`, bumped by every user/all revoke, snapshotted before the first gate) makes `GraceCacheGrantLease` refuse a grant that raced a revoke which found no row yet. `[broker-bind-selftest]` (and a second `[grace]` pass) run after the scheduler starts, not in the early security block: lease grants need a non-zero `MonotonicNs()`, and HPET/timekeeper come up after that block. A same-generation re-publish of a cached row (`GraceCacheTryGrant` after a disable) is refused by the strict lease replay watermark, by design.
 
 An ordinary syscall denial does not open an ambient prompt. The caller
 must use an explicit trusted elevation surface first.
@@ -341,6 +359,19 @@ struct PasswordHashRecordV2 {
   password-derivation envelope the existing decoy path already
   smooths.
 
+## Win32 token prompts: attribution and cooldown (opus-sec-authz:6)
+
+The Win32 `SYS_TOKEN_ADJUST` enable path builds its `BrokerRequest` with
+`BuildElevationRequest` (`kernel/subsystems/win32/token_syscall.cpp`): the
+prompt's FROM line reads `pid <N>: <image name>` (`security/broker_origin.h`,
+control bytes shown as `?`), and the request sets `rate_limit`. After a
+Cancelled or BadPassword outcome the same pid gets `RateLimited` (no prompt)
+for 10 s (`security/broker_cooldown.h`, 8 slots, own spinlock). The shell's
+`elevate` is exempt. A fixed cooldown still lets one pid prompt once per 10 s
+indefinitely; that residual rate is accepted. Refusing requests from processes
+without a foreground window was rejected: background services elevate
+legitimately and "foreground" would couple `security/` to the compositor.
+
 ## Known Limits / GAPs
 
 - **RBAC persistence backend & SMP locking:** on an installed system volume,
@@ -365,6 +396,65 @@ struct PasswordHashRecordV2 {
   operations are serialized under `g_rbac_lock` (and persistence I/O under
   `g_rbac_persist_mutex` outside `g_rbac_lock`). See [Sealing](Sealing.md) and
   `tests/host/test_rbac_sealed_w4.cpp`.
+
+## Memberships follow accounts
+
+Memberships are keyed by account name, but the account table owns the name.
+`RbacAddMembership` refuses a name with no account (`AuthAccountExists`, checked
+again after the add so a racing `userdel` cannot leave an orphan row).
+`AuthDeleteUser` and `AuthAddUser` both drop every membership row for the name
+after releasing `g_auth_lock` (lock order: never auth -> rbac), so a new account
+always starts with no roles whatever an older sealed `RBAC.DUE`, a crash or the
+attach order left behind. The purge fails closed: `RbacRemoveAllMemberships`
+reports `PersistFailed` when the sealed store could not be rewritten, the name
+is then marked purge-pending (retried on the next call for it and on any later
+successful save), `AuthAddUser` rolls the new account back and refuses it while
+the old row may still be in the store, and `AuthDeleteUser` logs a warning (the
+account is deleted either way). `RbacPruneOrphanMemberships` drops every row
+whose name has no account and persists the result; it runs in `RbacInit` after a
+restore, and after `SealBootAttach` restores `RBAC.DUE` only when the account
+table itself came from the durable auth store (a prune against auth's seeded
+defaults would delete real rows; `tests/host/test_seal_boot_s4.cpp`
+`TestOrphanPruneOnlyAfterDurableRestores` pins all 16 auth x RBAC attach
+outcomes). If a rollback finds a session already opened on the new account, it
+ends it and fires the session-change hook.
+
+While `RBAC.DUE` is attached but blocked for the boot (it does not
+authenticate, is rolled back, or the counter / volume errors), the live table
+holds only the seeded rows and the store's rows were never loaded. An empty live
+row then proves nothing, so `RbacRemoveAllMemberships` returns `PersistFailed`
+for every name and `AuthAddUser` refuses every new account until a boot can use
+the store; `AuthDeleteUser` still deletes (with a warning) and leaves the name
+purge-pending. The unavailable mode (`RbacSealedStoreUnavailable`: the key file
+could not be unlocked, so auth is RAM-only too) does not block creation, since
+nothing durable is written that boot.
+
+`roledel` (`RbacRemoveMembership`) returns `RbacRemoveResult`: `NotMember`,
+`Removed`, or `PersistFailed` when the store could not be rewritten. The role is
+gone from the live table either way; on `PersistFailed` the name is marked
+purge-pending (so the next change rewrites the store) and the shell prints
+`ROLEDEL: FAILED TO SAVE ...` instead of reporting success, because the store
+would hand the role back at the next boot. `RbacPurgePending(name)` reports the
+mark.
+
+The boot self-test's account leg (`RbacSelfTest`) needs the purge of a planted
+stale row to be saved. With no hardware entropy yet (no RDRAND/RDSEED, TPM and
+virtio-rng credit come later in boot) the RAM-only store has no seal key, so the
+self-test then expects `AuthAddUser` to fail closed (no account, purge pending)
+and skips the remaining account legs instead of panicking.
+
+The old `user` -> `developer` seed is gone; only `admin` -> `root` and
+`guest` -> `sandbox` are seeded. Existing installs where an admin created an
+account literally named `user` keep the row (it cannot be told from an
+intentional grant): review with `roles` and `roledel`.
+
+`guard on|advisory|enforce|off` and `guard except add|del` need an admin line
+(`RequireAdmin`), not `kCapDebug`, because the `developer` role holds
+`kCapDebug`. Tests: `tests/host/test_auth_persist_wave22.cpp`
+(`TestRbacMembershipsFollowAccounts`, `TestRbacBlockedStoreRefusesNewAccounts`,
+`TestRbacRoleRemovalThatCannotPersistIsReported`,
+`TestAuthAddUserRollbackEndsSessionOnTheAccount`),
+`tools/test/check-shell-authz-lines.sh`.
 
 ## Related pages
 

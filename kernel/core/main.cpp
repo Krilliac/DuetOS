@@ -668,12 +668,17 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
             // closes, prints "extended\n" to stdout. Slot 12's
             // untested-at-the-time extend path gets a boot-time check.
             duetos::subsystems::linux::SpawnRing3LinuxExtendSmoke();
-            // Real-binary path: read /fat/LINUX.ELF off the mounted
-            // FAT32 volume and spawn it via SpawnElfLinux. Exercises
-            // the AHCI -> GPT -> partition-block -> FAT32 -> ElfLoad
-            // -> Linux-ABI chain end-to-end. Silent no-op when no FAT32
-            // volume is probed (e.g. when the self-test harness forgets
-            // to ship an image).
+        }
+        // Real-binary path: /fat/LINUX.ELF comes off whatever FAT32 volume
+        // enumerated first (possibly removable media), so it is
+        // unauthenticated. It runs only on an explicit smoke=linux boot
+        // under an emulator, never on a default or bare-metal boot
+        // (opus-sec-authz:2; same rule as PE-compat disk rows,
+        // proc/pe_compat_gate.h). Exercises the AHCI -> GPT ->
+        // partition-block -> FAT32 -> ElfLoad -> Linux-ABI chain
+        // end-to-end. Silent no-op when no FAT32 volume is probed.
+        if (duetos::test::SmokeProfileGet() == duetos::test::SmokeProfile::Linux && duetos::arch::IsEmulator())
+        {
             const auto* fat_vol = duetos::fs::fat32::Fat32Volume(0);
             if (fat_vol != nullptr)
             {

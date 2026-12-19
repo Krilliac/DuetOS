@@ -80,10 +80,17 @@ the dispatcher (`RequireAdmin`).
 - Commands that re-dispatch (`time`, `repeat`, `watch`, `assert`, aliases
   of them) nest at most `kMaxDispatchNesting` (16) Dispatch frames per
   chain; `alias t=time t` stops with `SHELL: COMMAND NESTING TOO DEEP`.
-- `$VAR` substitutes a whole token from the env table. The env and alias
-  tables and `$?` are one shell-wide state shared by every session (`$?`
-  is the most recent command on any task; see the GAP notes in
-  `kernel/shell/shell_state.cpp`).
+- `$VAR` substitutes a whole token from the env table. Env and alias slots
+  are owned (`kernel/shell/shell_line_owner.h`): boot seeds (`/etc/profile`,
+  written inside the one-shot boot window sealed in `BootBringupDesktop`) are
+  global, every other slot is visible only to the console and session
+  generation that wrote it, and only the line that owns the session may
+  `set` / `unset` / `alias` / `unalias` (others get `DENIED`). Session slots
+  are zeroed on logout / session switch. `$?` is still the most recent
+  command on any task; see the GAP notes in `kernel/shell/shell_state.cpp`.
+- `users` / `who` are admin-line-only; `passwd <old> <new>` and `roles me`
+  require the line to own the session (`opus-sec-authz:5`). COM1 stays a
+  privileged observer through the serial mirror and klog.
 - `!N` recalls history entry N; `!!` repeats the last command.
 - `alias name = expansion` registers a one-level alias (no recursion).
 
@@ -382,14 +389,14 @@ All write-side FAT operations are admin-gated.
 | `logout` | End session + reopen login gate | Shell `logout`, desktop/switch-user logout (`LoginDesktopLogout`), and `Ctrl+Alt+K` all call `ShellHistorySecureWipe`, zeroing the live history ring, live edit buffer (`g_input`), every open console session's saved history ring and saved `edit_buf`, and serial-origin marks (plus bumping `g_history_wipe_gen` so in-flight arrow recalls and `ShellSubmit` pushes cannot reinstate a pre-wipe line, and an in-flight `ShellSubmit` drops its pre-wipe line instead of dispatching it) |
 | `unlock <user>` / `unlock --auth-store <password>` | Clear failed-login lockout on an account (admin); `--auth-store` replaces an unreadable durable auth store after re-entering the caller's password on the console the session logged in on | The `--auth-store` password is masked in echo and kept out of history; wrong passwords count toward lockout |
 | `idlelock [secs\|off]` | Configure or inspect idle session auto-lock timeout | |
-| `roles`, `roleadd`, `roledel` | Inspect or modify RBAC role definitions (admin for mutations) | |
+| `roles`, `roleadd`, `roledel` | Inspect or modify RBAC role definitions (admin for mutations). `roledel` prints `FAILED TO SAVE` when the role is gone for this boot but the RBAC store could not be rewritten | |
 | `elevate <cap>` | Request temporary capability elevation through the elevation broker | |
 | `elevations` | List active temporary capability elevations | |
 | `id` | Current user + role | POSIX-flavour |
 | `groups` | Active role | |
 | `attacksim`, `redteam` | Run red-team attack suite (admin) | |
 | `guard [sub]` | Security guard: status / on / enforce / off / test | |
-| `guard except [list\|add <sha256>\|del <idx>]` | Image-load exceptions, keyed on SHA-256. List is unprivileged; add/del need `kCapDebug`. See [Security Exceptions](../security/Security-Exceptions.md) | |
+| `guard except [list\|add <sha256>\|del <idx>]` | Image-load exceptions, keyed on SHA-256. List is unprivileged; add/del and the mode changes need an admin line. See [Security Exceptions](../security/Security-Exceptions.md) | |
 | `secevents`, `events <args>` | Security event ring | |
 | `policy <args>` | Security policy view / edit | |
 | `purple`, `purpleteam` | Purple-team scenario runner | |

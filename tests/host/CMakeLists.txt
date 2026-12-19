@@ -7838,3 +7838,21 @@ add_test(
     COMMAND Python3::Interpreter
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-netfs-mount-wiring-contract.py"
 )
+# opus-sec-authz:2: PE-compat battery row gating (disk-sourced rows need smoke=ring3 + emulator) + source contract.
+add_host_test(pe_compat_gate)
+add_test(
+    NAME pe_compat_disk_row_contract
+    COMMAND bash "${CMAKE_SOURCE_DIR}/../../tools/test/check-pe-compat-disk-row.sh" "${CMAKE_SOURCE_DIR}/../.."
+)
+# peexec= / elfexec= boot runners: emulator + no smoke= profile only (core/boot_exec_gate.h); the
+# least-privilege spawn is pinned by pe_compat_disk_row_contract above.
+add_host_test(boot_exec_gate)
+# opus-sec-authz:1: shell env/alias slots are owned by the console+session that wrote them (owner-filtered table ops).
+add_host_test(shell_line_owner)
+# opus-sec-authz:5: users/passwd/roles-me line-ownership source contract.
+add_test(
+    NAME shell_authz_lines_contract
+    COMMAND bash "${CMAKE_SOURCE_DIR}/../../tools/test/check-shell-authz-lines.sh" "${CMAKE_SOURCE_DIR}/../.."
+)
+# opus-sec-authz:6: elevation-prompt origin formatter + per-pid prompt cooldown table.
+add_host_test(broker_origin)

@@ -484,6 +484,11 @@ void shell::internal::ShellEchoInputMasked()
     }
 }
 
+void ShellConfigSealBootSeeds()
+{
+    ShellConfigSealSeedWindow();
+}
+
 u32 ShellHistoryCount()
 {
     duetos::sync::SpinLockGuard guard(g_history_lock);
@@ -496,6 +501,9 @@ void ShellHistorySecureWipe()
     DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::WipeHoldStart);
     ++g_history_wipe_gen;
     DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::WipeGenBumped);
+    // Session-scoped env / alias text may hold secrets and must not survive
+    // into the next session (opus-sec-authz:1). Pure memory writes: no lock.
+    ShellConfigWipeSessionScoped();
     // Marks first, line and edit buffers last: COM1 edits never take
     // g_history_lock, so an edit landing after the mark clear either has its
     // text zeroed below (its End then over-marks an empty line, which fails

@@ -387,6 +387,7 @@
 #include "power/suspend.h"
 #include "security/login.h"
 #include "core/boot_cmdline.h"
+#include "core/boot_exec_gate.h"
 #include "core/boot_safety_policy.h"
 #include "core/init.h"
 #include "core/livepatch.h"
@@ -2105,6 +2106,18 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     duetos::time::CyclicInstall();
     duetos::time::CyclicSelfTest();
 
+    // Security self-tests that need a live lease clock and a scheduled boot
+    // task. The security block in BootBringupDesktop runs before HPET/timekeeper
+    // exist (MonotonicNs() == 0 there), so its lease legs fail closed instead of
+    // running; and AuthAddUser's mutex needs the scheduler (MutexLock panics
+    // before task installation). Re-run the grace cache test and the
+    // session-binding test here. The login gate is already armed by now (the
+    // input feeders that could drive it start later), so the binding test uses
+    // its own account with a random password and logs in and out itself.
+    // The binding test uses its own account, so it needs no admin credential.
+    DUETOS_BOOT_SELFTEST(duetos::security::GraceCacheSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::security::BrokerSessionBindingSelfTest());
+
     // Pre-stage the boot-time stress driver mode (no task spawn yet
     // — that happens later from kernel_main once the shell + ring3
     // smokes are queued). Sets the `StressDriverArmed()` flag so the
@@ -3642,7 +3655,11 @@ void PeexecDeferredTask(void*)
     SerialWrite("\n");
     // Pass the on-disk origin so DLLs shipped beside the .exe resolve.
     const char* opt_cmdline = (g_peexec_cmdline[0] != '\0') ? g_peexec_cmdline : nullptr;
-    duetos::core::CapSet spawn_caps = duetos::core::CapSetTrusted();
+    // Unauthenticated volume content: the user-launch profile (caps AND grant
+    // ceiling) in the sandbox namespace, as the PEEXEC shell command and the
+    // Start menu launch it. NEVER CapSetTrusted() / RamfsTrustedRoot() here
+    // (tools/test/check-pe-compat-disk-row.sh). jit=1 adds only kCapJitCode.
+    duetos::core::CapSet spawn_caps = duetos::core::CapSetUserLaunch();
     duetos::core::SpawnPrepareCallback prepare_cb = nullptr;
     if (g_jit_enabled)
     {
@@ -3655,7 +3672,7 @@ void PeexecDeferredTask(void*)
     }
     const auto pid =
         duetos::core::SpawnPeFromFat32(g_peexec_path, peexec_volume, g_peexec_path, spawn_caps,
-                                       duetos::fs::RamfsTrustedRoot(), duetos::mm::kFrameBudgetTrusted,
+                                       duetos::fs::RamfsSandboxRoot(), duetos::mm::kFrameBudgetTrusted,
                                        duetos::core::kTickBudgetTrusted, spawn_caps, prepare_cb, nullptr, opt_cmdline);
     SerialWrite("[peexec] spawn pid=");
     SerialWriteHex(pid);
@@ -3780,7 +3797,8 @@ void ElfexecDeferredTask(void*)
         }
         if (rn <= 0)
         {
-            // Fall back to embedded ramfs if present (e.g. /bin/...).
+            // Fall back to embedded ramfs if present (e.g. /bin/...). This only
+            // reads compiled-in bytes; the spawn below stays least-privilege.
             const auto* rn_node =
                 duetos::fs::VfsLookup(duetos::fs::RamfsTrustedRoot(), g_elfexec_path, sizeof(g_elfexec_path));
             if (rn_node != nullptr && !duetos::fs::RamfsIsDir(rn_node))
@@ -3841,7 +3859,23 @@ void ElfexecDeferredTask(void*)
     const char* argv_ptrs[32]{};
     const duetos::u32 argc = SplitElfexecArgs(args_copy, exec_path, argv_ptrs, 32);
 
-    duetos::core::CapSet spawn_caps = duetos::core::CapSetTrusted();
+    // Unauthenticated volume content: the user-launch profile (caps AND grant
+    // ceiling), never CapSetTrusted() (tools/test/check-pe-compat-disk-row.sh).
+    // jit=1 adds only kCapJitCode.
+    // GAP: the namespace stays the boot one (RamfsTrustedRoot below), a
+    // deliberate trade-off. A dynamic ELF's PT_INTERP loader, its libraries and
+    // dlopen() plugins live on the staged /disk/0 tree, which the sandbox root
+    // does not graft (VfsMountVisibleFromRoot), and SpawnElfLinux reads
+    // PT_INTERP through the RamfsNode* root before the Process exists, so with
+    // RamfsSandboxRoot() every dynamic ELF fails to spawn ("PT_INTERP not
+    // found"; tools/test/linux-dyn-smoke.sh). Without kCapFsWrite the image can
+    // read that namespace but not change it, and the runner only runs under an
+    // emulator (core/boot_exec_gate.h). Roadmap: "elfexec= boot runner -
+    // confined namespace for dynamic ELFs" (read-only loader/library graft or
+    // a per-runner namespace).
+    // Frame budget: kFrameBudgetTrusted, as the LINUXEXEC shell twin uses for
+    // dynamic ELFs; it is a resource limit, not authority.
+    duetos::core::CapSet spawn_caps = duetos::core::CapSetUserLaunch();
     duetos::core::SpawnPrepareCallback prepare_cb = nullptr;
     if (g_jit_enabled)
     {
@@ -4918,6 +4952,9 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     DUETOS_BOOT_SELFTEST(duetos::security::RbacSnapshotSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::security::GraceCacheSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::security::BrokerSelfTest());
+    // Per-pid prompt cooldown (Win32 token path). Needs the self-test
+    // credential window, so it must stay above AuthEndBootSelfTestWindow.
+    DUETOS_BOOT_SELFTEST(duetos::security::BrokerRateLimitSelfTest());
     // BrokerSelfTest is the last user of the boot self-test credential.
     // Close the window here (debug builds rotate admin to a fresh one-time
     // password; release builds just latch it closed), before the autologin
@@ -4943,6 +4980,9 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     DUETOS_BOOT_SELFTEST(duetos::drivers::tty::DevPtsSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::subsystems::linux::DevPtsLinuxSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::core::ShellSelfTest());
+    // After /etc/profile and the shell self-test: from here on only a line
+    // that owns the session may change shell env / aliases (opus-sec-authz:1).
+    duetos::core::ShellConfigSealBootSeeds();
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::OskSelfTest());
     // Every boot desktop window must be visible to the screen reader: a
     // live window without an a11y root (or with a stale name) fails here.
@@ -5148,7 +5188,18 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
             }
             return nullptr;
         };
+        // Both runners spawn an image read off a volume (possibly removable
+        // media) before login: only under an emulator, on the harnesses'
+        // desktop boot (no smoke=), never on bare metal (core/boot_exec_gate.h).
+        const bool boot_exec_allowed = duetos::core::BootExecRunnerEnabled(
+            {duetos::arch::IsEmulator(), duetos::test::SmokeProfileGet() == duetos::test::SmokeProfile::None});
         const char* hit = find_param("peexec=");
+        if (hit != nullptr && !boot_exec_allowed)
+        {
+            SerialWrite("[peexec] refused: boot runners run only under an emulator with no smoke= profile "
+                        "(the image is unauthenticated volume content)\n");
+            hit = nullptr;
+        }
         if (hit != nullptr)
         {
             duetos::u32 n = 0;
@@ -5236,6 +5287,12 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
         // elfexec=<PATH> (+ optional elfexec_args=<ARGS>): deferred Linux ELF
         // boot runner used by tools/test/run-elf.sh. Mirrors peexec= above.
         const char* ehit = find_param("elfexec=");
+        if (ehit != nullptr && !boot_exec_allowed)
+        {
+            SerialWrite("[elfexec] refused: boot runners run only under an emulator with no smoke= profile "
+                        "(the image is unauthenticated volume content)\n");
+            ehit = nullptr;
+        }
         if (ehit != nullptr)
         {
             duetos::u32 n = 0;

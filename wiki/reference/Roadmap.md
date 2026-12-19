@@ -954,6 +954,28 @@ not done.
 - **Depends on:** Linux dynamic runtime + CPython; IOMMU; the Intel/AMD driver
   entries.
 
+### `elfexec=` boot runner — confined namespace for dynamic ELFs
+
+- **Today (GAP, deliberate):** `ElfexecDeferredTask`
+  (`kernel/core/boot_bringup.cpp`) spawns the volume image with
+  `CapSetUserLaunch()` but in `RamfsTrustedRoot()`, so the image can read the
+  whole boot namespace (no `kCapFsWrite`; emulator-only gate in
+  `kernel/core/boot_exec_gate.h`). With `RamfsSandboxRoot()` every dynamic ELF
+  fails to spawn: `SpawnElfLinux` loads `PT_INTERP` through the `RamfsNode*`
+  root before the Process exists, and the sandbox root does not graft
+  `/disk/0` (`tools/test/linux-dyn-smoke.sh`:
+  `linux ELF PT_INTERP not found interp=/lib/ld-musl-x86_64.so.1`).
+- **Work:** either a read-only graft of only the loader and library
+  directories of `/disk/0` (`/lib`, `/lib64`, `/usr/lib`, `/etc/ld-musl-*`)
+  into a sandbox namespace, or a per-runner namespace: `SpawnElfLinux` taking
+  a `fs::VfsNode` root so the interpreter is read inside a subtree jail
+  (`ProcessSetVfsRoot` already confines a live process to a subtree, but the
+  spawn path cannot use it for `PT_INTERP` today).
+- **Acceptance:** `ElfexecDeferredTask` no longer passes `RamfsTrustedRoot()`
+  (tighten `tools/test/check-pe-compat-disk-row.sh` item 5),
+  `linux-dyn-smoke.sh` prints `[linux-dyn] RESULT PASS`, and a probe ELF
+  cannot open a file outside the grafted directories.
+
 ---
 
 ## Rust subsystems

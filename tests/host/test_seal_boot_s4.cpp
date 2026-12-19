@@ -31,6 +31,9 @@
 //      salt / wrap nonce or an AUTH.DUE nonce: nothing is written, the TPM
 //      counter is not defined, a confirmed re-provision deletes nothing, and
 //      the first seeded boot provisions / saves normally.
+//   6. The orphan RBAC prune runs once, only when AUTH.DUE was Restored or
+//      Migrated AND RBAC.DUE was Restored; never for any Blocked or
+//      MigrationFailed outcome (all 16 auth x rbac pairs).
 
 #include "crypto_host_shims.h"
 #include "host_test_helper.h"
@@ -92,6 +95,13 @@ duetos::u32 g_unavailable_calls = 0;
 duetos::u32 g_attach_calls = 0;
 duetos::u32 g_rbac_unavailable_calls = 0;
 duetos::u32 g_rbac_attach_calls = 0;
+duetos::u32 g_rbac_prune_calls = 0;
+// What the RBAC attach fake reports (the real one decides from RBAC.DUE).
+duetos::security::RbacSealedAttach g_rbac_attach_result = duetos::security::RbacSealedAttach::Restored;
+// When set, the auth attach fake reports g_forced_auth_result instead of
+// deciding from AUTH.DUE (covers outcomes the fake volume cannot produce).
+bool g_force_auth_result = false;
+duetos::core::AuthSealedAttach g_forced_auth_result = duetos::core::AuthSealedAttach::Restored;
 duetos::core::AuthSealedAttach g_attach_result = duetos::core::AuthSealedAttach::Blocked;
 duetos::core::AuthSealedStore g_attached_store{};
 bool g_has_attached_store = false;
@@ -177,6 +187,11 @@ AuthSealedAttach AuthAttachSealedStore(const AuthSealedStore& store)
     ++g_attach_calls;
     g_attached_store = store;
     g_has_attached_store = true;
+    if (g_force_auth_result)
+    {
+        g_attach_result = g_forced_auth_result;
+        return g_attach_result;
+    }
     u8 plain[256] = {};
     u32 len = 0;
     switch (store.load(store.ctx, plain, sizeof(plain), &len))
@@ -205,11 +220,17 @@ void RbacSealedStoreUnavailable()
 {
     ++g_rbac_unavailable_calls;
 }
+u32 RbacPruneOrphanMemberships()
+{
+    // Counts the calls; reports one dropped name so the serial line shows too.
+    ++g_rbac_prune_calls;
+    return 1;
+}
 RbacSealedAttach RbacAttachSealedStore(const RbacSealedStore& store)
 {
     ++g_rbac_attach_calls;
     (void)store;
-    return RbacSealedAttach::Restored;
+    return g_rbac_attach_result;
 }
 } // namespace duetos::security
 
@@ -479,6 +500,8 @@ void Reset()
     g_unlock_answer.clear();
     g_new_passphrase.clear();
     g_seeded_checks_left = -1;
+    g_rbac_attach_result = duetos::security::RbacSealedAttach::Restored;
+    g_force_auth_result = false;
     duetos::core::detail::g_boot_safety_policy = {};
 }
 
@@ -495,6 +518,7 @@ void Boot()
     g_attach_calls = 0;
     g_rbac_unavailable_calls = 0;
     g_rbac_attach_calls = 0;
+    g_rbac_prune_calls = 0;
     g_attach_result = AuthSealedAttach::Blocked;
     g_attached_store = {};
     g_has_attached_store = false;
@@ -1029,6 +1053,50 @@ void TestReprovisionAbortsBeforeDeleteIfRbacNvRefused()
     EXPECT_EQ(g_fake->rbac_counter, rbac_cnt_before);
 }
 
+// 6. Orphan RBAC rows are pruned only against an account table that came from
+//    the durable auth store (Restored / Migrated) and only after RBAC.DUE was
+//    restored. Against seeded defaults (auth Blocked / MigrationFailed) the
+//    prune would delete real rows; with RBAC not restored there is nothing
+//    durable to prune.
+void TestOrphanPruneOnlyAfterDurableRestores()
+{
+    using duetos::security::RbacSealedAttach;
+    const AuthSealedAttach auth_outcomes[] = {AuthSealedAttach::Restored, AuthSealedAttach::Migrated,
+                                              AuthSealedAttach::Blocked, AuthSealedAttach::MigrationFailed};
+    const RbacSealedAttach rbac_outcomes[] = {RbacSealedAttach::Restored, RbacSealedAttach::Migrated,
+                                              RbacSealedAttach::Blocked, RbacSealedAttach::MigrationFailed};
+    for (const AuthSealedAttach auth : auth_outcomes)
+    {
+        for (const RbacSealedAttach rbac : rbac_outcomes)
+        {
+            std::fprintf(stderr, "  case: auth=%u rbac=%u\n", static_cast<unsigned>(auth), static_cast<unsigned>(rbac));
+            ProvisionedInstall();
+            g_force_auth_result = true;
+            g_forced_auth_result = auth;
+            g_rbac_attach_result = rbac;
+            Boot();
+            EXPECT_EQ(g_attach_calls, 1u);
+            EXPECT_EQ(g_rbac_attach_calls, 1u);
+            EXPECT_EQ(g_unavailable_calls, 0u);
+            const bool auth_durable = auth == AuthSealedAttach::Restored || auth == AuthSealedAttach::Migrated;
+            const bool want = auth_durable && rbac == RbacSealedAttach::Restored;
+            EXPECT_EQ(g_rbac_prune_calls, want ? 1u : 0u);
+            EXPECT_TRUE((g_crypto_serial.find("rbac: dropped memberships") != std::string::npos) == want);
+        }
+    }
+
+    // The same through the fake volume, unforced: the first boot migrates
+    // AUTH.DUE, the second restores it.
+    ProvisionedInstall(); // auth Migrated, RBAC Restored
+    EXPECT_EQ(g_rbac_prune_calls, 1u);
+    Boot(); // auth Restored
+    EXPECT_TRUE(g_attach_result == AuthSealedAttach::Restored);
+    EXPECT_EQ(g_rbac_prune_calls, 1u);
+    g_rbac_attach_result = RbacSealedAttach::Blocked;
+    Boot();
+    EXPECT_EQ(g_rbac_prune_calls, 0u);
+}
+
 } // namespace
 
 int main()
@@ -1042,5 +1110,6 @@ int main()
     TestUnseededPoolNeverMakesKeyMaterial();
     TestDeferredSealFlushAfterNoEntropy();
     TestReprovisionAbortsBeforeDeleteIfRbacNvRefused();
+    TestOrphanPruneOnlyAfterDurableRestores();
     return finish_main("seal_boot_s4");
 }

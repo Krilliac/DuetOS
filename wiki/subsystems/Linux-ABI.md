@@ -347,7 +347,12 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   than stalling. The wait is bounded at about 180 s, which covers a debug TCG
   boot, and running out also logs a WARN naming the missing condition, then
   goes ahead. With the disk already probed, the spawn follows the mount loop
-  within one 100 ms poll. Licence and version notes for the staged musl:
+  within one 100 ms poll. Both runners arm only under an emulator on a boot
+  with no `smoke=` profile (`kernel/core/boot_exec_gate.h`, else
+  `[elfexec] refused`), and spawn with `CapSetUserLaunch()` as caps and grant
+  ceiling, never `CapSetTrusted()`. `elfexec` keeps the boot namespace, since
+  the interpreter and libraries are read from `/disk/0`, which the sandbox
+  root does not graft. Licence and version notes for the staged musl:
   `third_party/musl/README.md`. glibc closures still load through
   `tools/test/run-elf.sh`. A missing interpreter fails the spawn. GAP: the
   tree is staged on the FAT32 root and found through the `/disk/0` fallback in

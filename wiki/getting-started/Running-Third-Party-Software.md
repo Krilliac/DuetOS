@@ -32,7 +32,11 @@ Read this before porting a program or when asking "will X run?".
 - Per-export status (REAL / STUB / MISSING) is in
   [Win32 Surface Status](../reference/Win32-Surface-Status.md).
 - Test hook: the `peexec=<FATPATH>` kernel command-line option runs a PE from
-  the FAT volume at boot (`kernel/core/boot_bringup.cpp`).
+  the FAT volume at boot (`kernel/core/boot_bringup.cpp`). It runs only under
+  an emulator on a boot with no `smoke=` profile (`kernel/core/boot_exec_gate.h`;
+  bare metal prints `[peexec] refused`), and the image gets the user-launch
+  capability set in the sandbox namespace, like the `PEEXEC` shell command: no
+  file writes, no network, no debug caps.
 
 What PE programs need beyond today:
 
@@ -57,7 +61,10 @@ What PE programs need beyond today:
   interpreter fails the spawn.
 - To try any ELF (static or dynamic), use `tools/test/run-elf.sh <host-elf>`:
   it stages the binary, the interpreter and the `ldd` closure onto the FAT32
-  image at their exact guest paths and boots QEMU with `elfexec=`.
+  image at their exact guest paths and boots QEMU with `elfexec=`. Like
+  `peexec=`, `elfexec=` runs only under an emulator with no `smoke=` profile
+  and spawns with the user-launch capability set (no `kCapFsWrite`); it keeps
+  the boot namespace so the loader and libraries on `/disk/0` resolve.
 - File routing: opens are process-root aware and dispatch across the visible
   mounts via `fs::VfsMapPathForProcess` (`kernel/subsystems/linux/syscall_file.cpp`);
   FAT32 volume 0 is only the last fallback. What is missing is an image-built

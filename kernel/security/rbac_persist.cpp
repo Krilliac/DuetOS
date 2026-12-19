@@ -438,6 +438,15 @@ bool RbacPersistenceBlocked()
     return g_persist_blocked;
 }
 
+namespace rbac_internal
+{
+bool DurableStoreBlocked()
+{
+    sync::SpinLockGuard guard(g_persist_lock);
+    return g_sealed_mode == SealedMode::Attached && g_persist_blocked;
+}
+} // namespace rbac_internal
+
 RbacSealedAttach RbacAttachSealedStore(const RbacSealedStore& store)
 {
     RbacSealedAttach result = RbacSealedAttach::Blocked;

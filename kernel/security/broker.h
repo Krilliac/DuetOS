@@ -48,7 +48,12 @@ enum class BrokerOutcome : u8
     InvalidCap,     ///< Bad cap argument (kCapNone, out of range).
     NoLease,        ///< Zero-grace policy cannot back an ambient grant.
     CeilingDenied,  ///< Process permanently removed this capability.
+    RateLimited,    ///< Same pid cancelled / failed a prompt recently; no prompt shown.
 };
+
+/// Bytes the broker keeps of BrokerRequest::origin (including NUL) when a
+/// prompt is deferred to the kbd reader. Callers sizing an origin buffer use this.
+constexpr u32 kBrokerOriginMax = 32;
 
 struct BrokerRequest
 {
@@ -59,6 +64,11 @@ struct BrokerRequest
     /// local keyboard knows which console the lease is for ("COM1 SERIAL
     /// CONSOLE"). nullptr: no origin line (the caller is a local process).
     const char* origin;
+    /// Guest-originated requests (Win32 token path) set this: after a
+    /// Cancelled or BadPassword outcome the same pid cannot raise another
+    /// prompt for kBrokerPromptCooldownNs (security/broker_cooldown.h). The
+    /// kernel shell leaves it false: operator typos are not penalised.
+    bool rate_limit = false;
 };
 
 /// Durable authority and live cached leases return immediately.
@@ -78,6 +88,15 @@ constexpr u32 kBrokerMaxAttempts = 3;
 /// path). Verifies that the cache + role gate behave correctly when
 /// the prompt is short-circuited. Panics on regression.
 void BrokerSelfTest();
+
+/// Boot self-test: a second rate-limited request from the same pid within
+/// the cooldown is refused with RateLimited and never reaches the prompt.
+void BrokerRateLimitSelfTest();
+
+/// Boot self-test: a broker lease dies with the session that granted it, and a
+/// grace row never bypasses the role gate. Needs the boot self-test credential
+/// window; prints SKIP outside it. Ends with no test account, row or lease.
+void BrokerSessionBindingSelfTest();
 
 /// Test hook: install a function the prompt path calls instead of
 /// reading from the keyboard. Used by `BrokerSelfTest`. nullptr

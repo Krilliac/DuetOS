@@ -12,6 +12,9 @@
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "security/persistence.h"
+#if !defined(DUETOS_HOST_TEST)
+#include "security/grace.h"
+#endif
 #include "security/rbac_internal.h"
 #include "sync/lockdep.h"
 #include "sync/spinlock.h"
@@ -158,6 +161,67 @@ bool AddMembershipLocked(const char* username, RoleId role, bool* out_should_per
     return true;
 }
 
+bool RemoveAllMembershipsLocked(const char* username, bool* out_should_persist)
+{
+    if (out_should_persist != nullptr)
+        *out_should_persist = false;
+    const u32 idx = FindMembershipLocked(username);
+    if (idx == ~0u)
+        return false;
+    g_memberships[idx] = AccountMembership{};
+    if (out_should_persist != nullptr)
+        *out_should_persist = g_initialized && !g_persist_suspended;
+    return true;
+}
+
+// Names whose membership purge could not be written to the store. The live
+// table is already purged, so any later successful save repairs the store;
+// until one succeeds, an account of that name must not be created (it would
+// inherit the old row after a reboot). A full list sets the overflow flag,
+// which treats every name as pending. Guarded by g_rbac_lock.
+char g_purge_pending[kRbacMaxMemberships][duetos::core::kAuthNameMax];
+u32 g_purge_pending_count = 0;
+bool g_purge_pending_overflow = false;
+
+bool PurgePendingLocked(const char* username)
+{
+    if (g_purge_pending_overflow)
+        return true;
+    for (u32 i = 0; i < g_purge_pending_count; ++i)
+    {
+        if (StrEqual(g_purge_pending[i], username))
+            return true;
+    }
+    return false;
+}
+
+void PurgePendingAddLocked(const char* username)
+{
+    if (PurgePendingLocked(username))
+        return;
+    if (g_purge_pending_count >= kRbacMaxMemberships)
+    {
+        g_purge_pending_overflow = true;
+        return;
+    }
+    StrCopy(g_purge_pending[g_purge_pending_count], username, duetos::core::kAuthNameMax);
+    ++g_purge_pending_count;
+}
+
+// RbacSavePersisted that retires the pending purges on success: the store was
+// just rewritten from the live table, which no longer holds those rows.
+bool SaveTracked()
+{
+    const bool ok = RbacSavePersisted();
+    if (ok)
+    {
+        sync::SpinLockGuard guard(g_rbac_lock);
+        g_purge_pending_count = 0;
+        g_purge_pending_overflow = false;
+    }
+    return ok;
+}
+
 RoleId SeedRootLocked()
 {
     RolePolicy p{};
@@ -249,7 +313,7 @@ RoleId RbacRegisterRole(const char* name, const RolePolicy& policy)
         slot = RegisterRoleLocked(name, policy, &should_persist);
     }
     if (slot != kRbacRoleInvalid && should_persist)
-        (void)RbacSavePersisted();
+        (void)SaveTracked();
     return slot;
 }
 
@@ -267,6 +331,10 @@ bool RbacAddMembership(const char* username, RoleId role)
     // Shift-bound invariant checked before acquiring g_rbac_lock so KASSERT
     // never fires under the spinlock.
     KASSERT_WITH_VALUE(role < 32, "security/rbac", "role shift width overflow", static_cast<u64>(role));
+    // Roles are granted to accounts, not to names: a row for a name with no
+    // account would pass to whoever later creates it.
+    if (!duetos::core::AuthAccountExists(username))
+        return false;
 
     bool ok = false;
     bool should_persist = false;
@@ -274,17 +342,142 @@ bool RbacAddMembership(const char* username, RoleId role)
         sync::SpinLockGuard guard(g_rbac_lock);
         ok = AddMembershipLocked(username, role, &should_persist);
     }
-    if (ok && should_persist)
-        (void)RbacSavePersisted();
-    return ok;
+    if (!ok)
+        return false;
+    // AuthDeleteUser purges after its commit; if it ran between the check
+    // above and the add, the account is gone now and the row is ours to undo.
+    if (!duetos::core::AuthAccountExists(username))
+    {
+        (void)RbacRemoveAllMemberships(username);
+        return false;
+    }
+    if (should_persist)
+        (void)SaveTracked();
+    return true;
 }
 
-bool RbacRemoveMembership(const char* username, RoleId role)
+#if defined(DUETOS_HOST_TEST)
+bool RbacInjectStaleMembershipForTest(const char* username, RoleId role)
+{
+    sync::SpinLockGuard guard(g_rbac_lock);
+    return AddMembershipLocked(username, role, nullptr);
+}
+#endif
+
+RbacPurgeResult RbacRemoveAllMemberships(const char* username)
+{
+    if (username == nullptr || username[0] == '\0')
+        return RbacPurgeResult::NoRows;
+    bool removed = false;
+    bool should_persist = false;
+    bool pending = false;
+    {
+        sync::SpinLockGuard guard(g_rbac_lock);
+        removed = RemoveAllMembershipsLocked(username, &should_persist);
+        pending = PurgePendingLocked(username);
+    }
+#if !defined(DUETOS_HOST_TEST)
+    // Revoke before the slow sealed-store write so a live lease does not
+    // outlive the role for the duration of the persist.
+    if (removed)
+        GraceCacheRevokeUser(username);
+#endif
+    // RBAC.DUE attached but unusable this boot: the live table never held its
+    // rows, so an empty live row proves nothing about the store, and no save can
+    // rewrite it. Report the purge as not persisted even when nothing was
+    // removed, or a recreated account would get the stored row at the next boot
+    // that reads RBAC.DUE again.
+    const bool store_blocked = rbac_internal::DurableStoreBlocked();
+    // A purge that failed to persist earlier is retried here even when this
+    // call removed nothing: the live table is clean but the store is not.
+    if (store_blocked || (removed && should_persist) || pending)
+    {
+        if (store_blocked || !SaveTracked())
+        {
+            {
+                sync::SpinLockGuard guard(g_rbac_lock);
+                PurgePendingAddLocked(username);
+            }
+            return RbacPurgeResult::PersistFailed;
+        }
+    }
+    return removed ? RbacPurgeResult::Purged : RbacPurgeResult::NoRows;
+}
+
+u32 RbacPruneOrphanMemberships()
+{
+    char names[kRbacMaxMemberships][duetos::core::kAuthNameMax] = {};
+    u32 count = 0;
+    {
+        sync::SpinLockGuard guard(g_rbac_lock);
+        for (u32 i = 0; i < kRbacMaxMemberships; ++i)
+        {
+            if (g_memberships[i].in_use)
+                StrCopy(names[count++], g_memberships[i].username, duetos::core::kAuthNameMax);
+        }
+    }
+    // Account lookups take the auth lock: never nested inside g_rbac_lock.
+    u32 pruned = 0;
+    for (u32 i = 0; i < count; ++i)
+    {
+        if (duetos::core::AuthAccountExists(names[i]))
+        {
+            names[i][0] = '\0';
+            continue;
+        }
+        bool removed = false;
+        {
+            sync::SpinLockGuard guard(g_rbac_lock);
+            removed = RemoveAllMembershipsLocked(names[i], nullptr);
+        }
+#if !defined(DUETOS_HOST_TEST)
+        if (removed)
+            GraceCacheRevokeUser(names[i]);
+#endif
+        if (removed)
+            ++pruned;
+        else
+            names[i][0] = '\0';
+    }
+    if (pruned != 0)
+    {
+        bool initialized = false;
+        {
+            sync::SpinLockGuard guard(g_rbac_lock);
+            initialized = g_initialized && !g_persist_suspended;
+        }
+        if (initialized && !SaveTracked())
+        {
+            // The store still holds these rows: an account created under one of
+            // the names before the next boot must not inherit them.
+            {
+                sync::SpinLockGuard guard(g_rbac_lock);
+                for (u32 i = 0; i < count; ++i)
+                {
+                    if (names[i][0] != '\0')
+                        PurgePendingAddLocked(names[i]);
+                }
+            }
+            KLOG_WARN("security", "rbac: pruned orphan memberships but the store could not be rewritten");
+        }
+    }
+    return pruned;
+}
+
+bool RbacPurgePending(const char* username)
 {
     if (username == nullptr || username[0] == '\0')
         return false;
+    sync::SpinLockGuard guard(g_rbac_lock);
+    return PurgePendingLocked(username);
+}
+
+RbacRemoveResult RbacRemoveMembership(const char* username, RoleId role)
+{
+    if (username == nullptr || username[0] == '\0')
+        return RbacRemoveResult::NotMember;
     if (role >= kRbacMaxRoles)
-        return false;
+        return RbacRemoveResult::NotMember;
     KASSERT_WITH_VALUE(role < 32, "security/rbac", "role shift width overflow", static_cast<u64>(role));
 
     bool changed = false;
@@ -293,7 +486,7 @@ bool RbacRemoveMembership(const char* username, RoleId role)
         sync::SpinLockGuard guard(g_rbac_lock);
         const u32 idx = FindMembershipLocked(username);
         if (idx == ~0u)
-            return false;
+            return RbacRemoveResult::NotMember;
         const u32 before = g_memberships[idx].role_mask;
         g_memberships[idx].role_mask &= ~(1u << role);
         if (g_memberships[idx].role_mask == 0)
@@ -305,9 +498,45 @@ bool RbacRemoveMembership(const char* username, RoleId role)
         changed = (before != g_memberships[idx].role_mask);
         should_persist = changed && g_initialized && !g_persist_suspended;
     }
-    if (should_persist)
-        (void)RbacSavePersisted();
-    return changed;
+#if !defined(DUETOS_HOST_TEST)
+    // A lease must not outlive the role that approved it. After g_rbac_lock is
+    // dropped (order: never g_rbac_lock -> g_grace_lock) and before the slow
+    // sealed-store write. Over-revokes when another role still grants the cap:
+    // the user is simply prompted again.
+    if (changed)
+        GraceCacheRevokeUser(username);
+#endif
+    if (!changed)
+        return RbacRemoveResult::NotMember;
+    // The role stays gone from the live table either way (fail toward less
+    // authority). A store that still holds it would hand it back at the next
+    // boot: mark the name like a failed purge so the next change for it, or any
+    // later successful save, rewrites the store.
+    if (should_persist && !SaveTracked())
+    {
+        {
+            sync::SpinLockGuard guard(g_rbac_lock);
+            PurgePendingAddLocked(username);
+        }
+        KLOG_WARN("security", "rbac: role removed for this boot but the store could not be rewritten");
+        return RbacRemoveResult::PersistFailed;
+    }
+    return RbacRemoveResult::Removed;
+}
+
+bool RbacSelfTestDropRoleNoRevoke(const char* username, RoleId role)
+{
+    if (username == nullptr || username[0] == '\0' || role >= kRbacMaxRoles)
+        return false;
+    sync::SpinLockGuard guard(g_rbac_lock);
+    const u32 idx = FindMembershipLocked(username);
+    if (idx == ~0u)
+        return false;
+    const u32 before = g_memberships[idx].role_mask;
+    g_memberships[idx].role_mask &= ~(1u << role);
+    if (g_memberships[idx].role_mask == 0)
+        g_memberships[idx].in_use = false;
+    return before != g_memberships[idx].role_mask;
 }
 
 bool RbacIsMember(const char* username, RoleId role)
@@ -636,6 +865,11 @@ bool ImportPlainPayload(const u8* payload, u32 payload_len)
         for (u32 i = 0; i < kRbacMaxMemberships; ++i)
             g_memberships[i] = scratch_memberships[i];
     }
+#if !defined(DUETOS_HOST_TEST)
+    // The role table was replaced wholesale: every lease granted under the old
+    // one is suspect. No-op at boot (no rows yet).
+    GraceCacheRevokeAll();
+#endif
     return true;
 }
 
@@ -675,6 +909,10 @@ void RbacInit()
             g_initialized = true;
         }
         KLOG_INFO("security", "rbac: restored persisted sealed role + membership snapshot");
+        // A restored store can hold rows for accounts that no longer exist (a purge
+        // that was never persisted, an older store). AuthInit has already run.
+        if (RbacPruneOrphanMemberships() != 0)
+            KLOG_WARN("security", "rbac: dropped memberships of accounts that no longer exist");
         return;
     }
 
@@ -696,15 +934,12 @@ void RbacInit()
 
         if (root_id != kRbacRoleInvalid && sandbox_id != kRbacRoleInvalid)
         {
-            // Default memberships. The built-in admin account joins root;
-            // the guest account joins sandbox; if a non-admin "user" account
-            // exists (it doesn't in the v0 seed but might in test fixtures),
-            // bind it to developer.
+            // Default memberships bind only the two built-in accounts AuthInit
+            // seeds: admin joins root, guest joins sandbox. No row is seeded
+            // for a name that is not an account; a new account always starts
+            // with no roles (AuthAddUser purges its name).
             (void)AddMembershipLocked("admin", root_id, nullptr);
             (void)AddMembershipLocked("guest", sandbox_id, nullptr);
-            const RoleId dev_id = FindRoleLocked("developer");
-            if (dev_id != kRbacRoleInvalid)
-                (void)AddMembershipLocked("user", dev_id, nullptr);
             g_initialized = true;
         }
         g_persist_suspended = false;
@@ -715,7 +950,7 @@ void RbacInit()
         Panic("rbac", "built-in role registration failed");
     }
 
-    (void)RbacSavePersisted();
+    (void)SaveTracked();
 }
 
 void RbacSelfTest()
@@ -758,6 +993,65 @@ void RbacSelfTest()
     // Unknown user has no role mask.
     if (RbacAccountRoleMask("nobody") != 0)
         Panic("rbac", "self-test: unknown user reported non-zero role mask");
+
+#if !defined(DUETOS_HOST_TEST)
+    // Memberships follow accounts, not names (opus-sec-authz:4).
+    if (!duetos::core::AuthAccountExists("user") && RbacAccountRoleMask("user") != 0)
+        Panic("rbac", "self-test: membership held by a name with no account");
+    const RoleId sandbox_id = RbacFindRole("sandbox");
+    if (RbacAddMembership("rbac-st-ghost", sandbox_id))
+        Panic("rbac", "self-test: membership granted to a name with no account");
+    {
+        // A stale row, as an older sealed store or a lost purge would leave it.
+        {
+            sync::SpinLockGuard guard(g_rbac_lock);
+            (void)AddMembershipLocked("rbac-st-tmp", sandbox_id, nullptr);
+        }
+        u8 raw[12] = {};
+        duetos::core::RandomFillBytes(raw, sizeof(raw));
+        char pw[2 * sizeof(raw) + 1] = {};
+        constexpr char kHex[] = "0123456789abcdef";
+        for (u32 i = 0; i < sizeof(raw); ++i)
+        {
+            pw[2 * i] = kHex[raw[i] >> 4];
+            pw[2 * i + 1] = kHex[raw[i] & 0xF];
+        }
+        // Purging the stale row has to be saved. The RAM-only store is sealed
+        // under a per-boot random key, which cannot be made before hardware
+        // entropy seeds the pool (qemu64 has no RDRAND; TPM / virtio-rng credit
+        // comes later in boot). Seeded is monotonic, so a seeded pool here means
+        // the save can succeed; an unseeded one means AuthAddUser must fail
+        // closed instead.
+        const bool can_seal = duetos::core::RandomIsSeeded();
+        const bool added = duetos::core::AuthAddUser("rbac-st-tmp", pw, duetos::core::AuthRole::Guest);
+        duetos::crypto::VolatileZero(pw, sizeof(pw));
+        duetos::crypto::VolatileZero(raw, sizeof(raw));
+        if (!added)
+        {
+            if (can_seal)
+                Panic("rbac", "self-test: temp account create failed");
+            if (duetos::core::AuthAccountExists("rbac-st-tmp"))
+                Panic("rbac", "self-test: account kept although its stale membership purge was not saved");
+            if (RbacAccountRoleMask("rbac-st-tmp") != 0)
+                Panic("rbac", "self-test: stale membership left in the live table");
+            if (!RbacPurgePending("rbac-st-tmp"))
+                Panic("rbac", "self-test: unsaved purge not marked pending");
+            arch::SerialWrite("[rbac] self-test: account-create leg failed closed (entropy pool not seeded, "
+                              "RBAC store cannot be sealed); remaining account legs skipped\n");
+        }
+        else
+        {
+            if (RbacAccountRoleMask("rbac-st-tmp") != 0)
+                Panic("rbac", "self-test: new account inherited a stale membership");
+            if (!RbacAddMembership("rbac-st-tmp", sandbox_id))
+                Panic("rbac", "self-test: membership refused for a live account");
+            if (!duetos::core::AuthDeleteUser("rbac-st-tmp"))
+                Panic("rbac", "self-test: temp account delete failed");
+            if (RbacAccountRoleMask("rbac-st-tmp") != 0)
+                Panic("rbac", "self-test: membership survived account deletion");
+        }
+    }
+#endif
 
     arch::SerialWrite("[rbac] self-test: PASS\n");
 }
@@ -892,7 +1186,8 @@ void RbacSnapshotSelfTest()
     KASSERT(written > 0 && written <= kEnvelopeBytes, "rbac/snapshot", "self-test: export wrote bogus length");
 
     // Mutate live tables: remove the probe membership.
-    KASSERT(RbacRemoveMembership("guest", dev), "rbac/snapshot", "self-test: remove probe membership failed");
+    KASSERT(RbacRemoveMembership("guest", dev) != RbacRemoveResult::NotMember, "rbac/snapshot",
+            "self-test: remove probe membership failed");
     KASSERT(!RbacIsMember("guest", dev), "rbac/snapshot", "self-test: probe membership should be gone pre-import");
 
     // Import — restores the pre-mutation state.
@@ -940,7 +1235,8 @@ void RbacSnapshotSelfTest()
     // tear it down post-test so the canonical seeded state (and persisted
     // snapshot) is unchanged after the self-test runs.
     if (!was_member)
-        KASSERT(RbacRemoveMembership("guest", dev), "rbac/snapshot", "self-test: cleanup remove failed");
+        KASSERT(RbacRemoveMembership("guest", dev) != RbacRemoveResult::NotMember, "rbac/snapshot",
+                "self-test: cleanup remove failed");
 
     duetos::mm::KFree(envelope);
     arch::SerialWrite("[rbac-snapshot] self-test: PASS\n");
