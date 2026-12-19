@@ -5497,6 +5497,7 @@ target_sources(
     test_virtio_balloon_inflight
     PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/virtio/virtio_balloon.cpp"
 )
+target_link_libraries(test_virtio_balloon_inflight PRIVATE Threads::Threads)
 
 # w2a (E-S10, E-S11, E-S12, E-S9/S15/S16): freestanding Win32 DLL sources
 # (advapi32/ntdll RNG, crypt32, bcrypt, winhttp, wininet, and the
@@ -7824,3 +7825,9 @@ target_sources(
         ${_w2e_smb2_sign_srcs}
 )
 target_link_libraries(test_smb2_tcp_lg PRIVATE Threads::Threads)
+# LG-virtio-hardening (S13): VirtioQueueTryPop is compiled verbatim and fed a
+# hostile used ring (forged idx, forged id, runaway idx); it must fault the
+# queue and hand back nothing.
+add_host_test(virtio_queue_hardening)
+target_compile_definitions(test_virtio_queue_hardening PRIVATE DUETOS_HOST_TEST=1 DUETOS_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../kernel")
+host_kernel_function(virtio_queue_hardening drivers/virtio/virtio_queue.cpp "bool VirtioQueueTryPop" vqh_try_pop)

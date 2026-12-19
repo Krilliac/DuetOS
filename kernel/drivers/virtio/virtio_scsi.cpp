@@ -67,8 +67,14 @@ void DrainEventsLocked()
 {
     u32 head = 0u;
     u32 used_len = 0u;
-    while (VirtioQueueTryPop(&g_scsi.eventq, &head, &used_len))
+    // Each pop is reposted, which restores the outstanding count TryPop bounds
+    // the used index by: a device completing every repost on the notify write
+    // would spin this IRQ-context loop forever. Cap one drain at a ring's worth;
+    // the next interrupt or poll continues.
+    u32 budget = g_scsi.eventq.queue_size;
+    while (budget != 0u && VirtioQueueTryPop(&g_scsi.eventq, &head, &used_len))
     {
+        --budget;
         ++g_scsi.events_seen;
         if (head < kEventSlots)
             PostEventSlotLocked(static_cast<u16>(head));

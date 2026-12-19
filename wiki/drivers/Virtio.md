@@ -70,6 +70,15 @@ The split ring layout (`virtio_queue.cpp`) lays out descriptor / avail /
 used rings, computes notify offsets, and exposes `QueueSubmit()` /
 `QueueDrain()` helpers each device class reuses.
 
+`VirtioQueueTryPop` treats the used ring as untrusted (S13): it faults the
+queue (`VirtioQueue::faulted`, cleared by `VirtioQueueReprogram`) when
+`used->idx` runs ahead of the buffers the driver published or an id is
+outside the ring, and pops nothing afterwards. virtio-blk also only retires
+in-flight slot heads and fails waiters fast on a faulted queue. The fault is
+logged once; drains that repost every popped buffer (scsi events, console ctrl
+RX, vsock events) also cap one call at `queue_size` pops. See
+Design-Decisions "virtio: hostile used rings fault the queue".
+
 **DMA isolation (DP-20).** `VirtioPciProbe` gives every virtio function
 except virtio-gpu (still on the legacy display identity) its own IOMMU DMA
 identity (`mm::DmaDeviceAttach`, tagged with the class) before Bus Master
@@ -290,6 +299,11 @@ PCI class 5 (Balloon).
   `inflateq` / `deflateq`, automatically self-deflates if free frames
   drop below the reserve floor, and writes `actual` back to
   `device_cfg + 4`.
+- **Following the host (S27)**: probe starts one `virtio-balloon` worker
+  per attach that re-runs `VirtioBalloonReconcile` every 1 s, so a target
+  the host changes after boot is honoured. `VirtioBalloonQuiesce` waits
+  for an in-progress pass before freeing. A balloon stopped by an
+  unacknowledged batch stays stopped until reset.
 
 ### virtio-rng — Entropy
 

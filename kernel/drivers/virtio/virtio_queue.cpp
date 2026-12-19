@@ -170,6 +170,7 @@ bool VirtioQueueSetup(VirtioPciLayout* L, VirtioQueue* q, u16 queue_index, u16 w
     q->queue_size = size;
     q->last_used_idx = 0;
     q->next_avail = 0;
+    q->faulted = false;
     q->desc = static_cast<volatile VirtqDesc*>(desc_v);
     q->avail_hdr = static_cast<volatile VirtqAvailHdr*>(avail_v);
     q->avail_ring = reinterpret_cast<volatile u16*>(static_cast<u8*>(avail_v) + sizeof(VirtqAvailHdr));
@@ -360,6 +361,7 @@ bool VirtioQueueReprogram(VirtioPciLayout* L, VirtioQueue* q)
     zero_page(q->used_phys);
     q->last_used_idx = 0;
     q->next_avail = 0;
+    q->faulted = false;
 
     Write16(L->common_cfg, kCcQueueSize, q->queue_size);
     Write64(L->common_cfg, kCcQueueDesc, q->desc_phys);
@@ -404,17 +406,43 @@ void VirtioQueuePublish(VirtioPciLayout* L, VirtioQueue* q, u16 desc_head)
 
 bool VirtioQueueTryPop(VirtioQueue* q, u32* out_desc_head, u32* out_used_len)
 {
-    if (q == nullptr || !q->up)
+    if (q == nullptr || !q->up || q->faulted)
         return false;
-    const u16 dev_idx = q->used_hdr->idx;
+    // Acquire: the next_avail load below cannot be hoisted above this one, so a
+    // publisher on another CPU that bumped next_avail before the device
+    // completed the buffer is never seen stale (a sticky false fault).
+    const u16 dev_idx = __atomic_load_n(&q->used_hdr->idx, __ATOMIC_ACQUIRE);
     if (dev_idx == q->last_used_idx)
         return false;
+    // The device may complete only buffers the driver published: the used
+    // index can lead last_used_idx by at most the outstanding count
+    // (next_avail - last_used_idx, u16 wrap-safe), which itself never exceeds
+    // queue_size. A larger lead is a forged index: fault the queue instead of
+    // replaying up to 65,535 ring entries inside the vq_lock/IRQ drain, and
+    // bound a device that keeps bumping idx to the published buffers.
+    const u16 pending = static_cast<u16>(dev_idx - q->last_used_idx);
+    const u16 outstanding = static_cast<u16>(__atomic_load_n(&q->next_avail, __ATOMIC_ACQUIRE) - q->last_used_idx);
+    if (pending > outstanding || pending > q->queue_size)
+    {
+        q->faulted = true;
+        KLOG_WARN_V("drivers/virtio/queue", "used ring index ahead of published buffers; queue faulted",
+                    static_cast<u64>(q->queue_index));
+        return false;
+    }
     // VirtIO 1.0 §2.6.14: enforce read ordering so used_ring[slot] is never
     // speculatively loaded before observing the updated used_hdr->idx.
     asm volatile("lfence" ::: "memory");
     const u16 slot = q->last_used_idx % q->queue_size;
     const u32 id = q->used_ring[slot].id;
     const u32 len = q->used_ring[slot].len;
+    // The id is a descriptor index: anything outside the ring is forged.
+    if (id >= q->queue_size)
+    {
+        q->faulted = true;
+        KLOG_WARN_V("drivers/virtio/queue", "used ring id outside the ring; queue faulted",
+                    static_cast<u64>(q->queue_index));
+        return false;
+    }
     q->last_used_idx = static_cast<u16>(q->last_used_idx + 1);
     if (out_desc_head != nullptr)
         *out_desc_head = id;

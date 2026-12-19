@@ -155,8 +155,13 @@ void DrainCtrlRxLocked()
         return;
     u32 head = 0u;
     u32 used_len = 0u;
-    while (VirtioQueueTryPop(&g_console.ctrl_rxq, &head, &used_len))
+    // Every pop is reposted (restoring the outstanding count TryPop bounds the
+    // used index by), so cap one drain at a ring's worth: a device that
+    // completes each repost synchronously cannot hold the vq_lock/IRQ context.
+    u32 budget = g_console.ctrl_rxq.queue_size;
+    while (budget != 0u && VirtioQueueTryPop(&g_console.ctrl_rxq, &head, &used_len))
     {
+        --budget;
         if (head < kCtrlRxSlots && used_len >= sizeof(contract::ControlMessage))
         {
             const u8* const slot_bytes = g_console.rx_buf_virt + kCtrlRxBaseOffset + head * kCtrlRxSlotStride;

@@ -80,6 +80,7 @@ bool WaitQueueBlockTimeout(WaitQueue*, u64)
         g_block_hook();
     return false;
 }
+void SchedYield() {}
 } // namespace duetos::sched
 
 namespace
@@ -294,6 +295,8 @@ struct BalloonState
     u32 held_count;
     u32 acked_count;
     bool reset_leak_warned;
+    u32 attach_gen;
+    volatile u32 reconcile_busy;
     mm::PhysAddr held_frames[kBalloonHeldFrames];
 };
 BalloonState g_balloon = {};

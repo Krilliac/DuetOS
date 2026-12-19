@@ -284,6 +284,13 @@ inline constexpr u16 kVirtioMsiNoVector = 0xFFFF;
 struct VirtioQueue
 {
     bool up;
+    // Set by VirtioQueueTryPop when the device's used ring broke the split
+    // virtqueue contract (more completions than buffers published, or an id
+    // outside the ring). A faulted queue pops nothing until
+    // VirtioQueueReprogram or a fresh VirtioQueueSetup clears it; the driver
+    // owning the queue decides how to recover (virtio-blk fails waiters fast
+    // and quiesces).
+    bool faulted;
     u16 queue_index;   // queue_select value used during setup.
     u16 queue_size;    // capped at the device's advertised max.
     u16 last_used_idx; // last `used->idx` the driver consumed.

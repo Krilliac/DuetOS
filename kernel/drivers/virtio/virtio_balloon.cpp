@@ -5,6 +5,7 @@
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
+#include "sched/sched.h"
 #include "sync/spinlock.h"
 
 /*
@@ -68,6 +69,12 @@ struct BalloonState
     // held_count additionally includes an inflate batch still in flight.
     u32 acked_count;
     bool reset_leak_warned; // one WARN per boot for an unacknowledged reset
+    // Reconcile worker (S27). `attach_gen` identifies one attach so a worker
+    // from an earlier attach exits instead of touching the next; `reconcile_busy`
+    // is the try-lock a worker pass holds while it uses the queues and frames,
+    // which VirtioBalloonQuiesce waits on before it frees them.
+    u32 attach_gen;
+    volatile u32 reconcile_busy;
     u64 irq_notifications;
     mm::PhysAddr held_frames[virtio_irq_contract::kBalloonMaxInflatedFrames];
 };
@@ -162,6 +169,50 @@ void WriteActualPages(u32 actual)
 {
     if (g_balloon.layout.device_cfg != nullptr && VirtioDeviceCfgCovers(g_balloon.layout.device_cfg_length, 4u, 4u))
         *reinterpret_cast<volatile u32*>(g_balloon.layout.device_cfg + 4) = actual;
+}
+
+// Host target poll period for the reconcile worker (S27): 1 s at the 100 Hz
+// scheduler tick. The host changes `num_pages` at any time, but reacting
+// within a second is ample for a memory-pressure hint, and one wakeup per
+// second is free.
+inline constexpr u64 kBalloonWorkerPollTicks = 100;
+
+bool WorkerAttachCurrent(u32 gen)
+{
+    return __atomic_load_n(&g_balloon.attached, __ATOMIC_SEQ_CST) &&
+           __atomic_load_n(&g_balloon.attach_gen, __ATOMIC_ACQUIRE) == gen;
+}
+
+// One worker pass. The busy try-lock is taken BEFORE the attach check: a
+// concurrent VirtioBalloonQuiesce clears `attached`, then waits for the lock
+// to clear, so a pass either sees the detach and does nothing or finishes
+// before the frames and queues are freed. This is a store-then-load (Dekker)
+// handshake: each side stores its flag and then loads the other's, and
+// release/acquire alone would let both read stale values. Hence seq_cst on
+// all four accesses (the worker's busy exchange and attached load, Quiesce's
+// attached store and busy load).
+void WorkerReconcileOnce(u32 gen)
+{
+    if (__atomic_exchange_n(&g_balloon.reconcile_busy, 1u, __ATOMIC_SEQ_CST) != 0u)
+        return;
+    if (WorkerAttachCurrent(gen) && g_balloon.up)
+        (void)VirtioBalloonReconcile();
+    __atomic_store_n(&g_balloon.reconcile_busy, 0u, __ATOMIC_RELEASE);
+}
+
+// Task context. Reconciles the host's target outside IRQ context for as long
+// as the attach it was spawned for lives. A balloon stopped by an
+// unacknowledged batch (`up` false) is left alone until detach.
+void VirtioBalloonWorker(void* arg)
+{
+    const u32 gen = static_cast<u32>(reinterpret_cast<u64>(arg));
+    while (WorkerAttachCurrent(gen))
+    {
+        duetos::sched::SchedSleepTicks(kBalloonWorkerPollTicks);
+        if (!WorkerAttachCurrent(gen))
+            break;
+        WorkerReconcileOnce(gen);
+    }
 }
 } // namespace
 
@@ -327,12 +378,21 @@ bool VirtioBalloonProbe(const VirtioPciLayout& L)
     g_balloon.layout = layout;
     g_balloon.held_count = 0;
     g_balloon.acked_count = 0;
-    g_balloon.attached = true;
+    __atomic_store_n(&g_balloon.attach_gen, g_balloon.attach_gen + 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_balloon.attached, true, __ATOMIC_RELEASE);
     g_balloon.up = true;
 
     const u32 reconciled_actual = VirtioBalloonReconcile();
     KLOG_INFO_2V("drivers/virtio/balloon", "attached", "num-pages-target", static_cast<u64>(num_pages), "actual",
                  static_cast<u64>(reconciled_actual != 0 ? reconciled_actual : actual));
+    // S27: keep following the host's target after boot. A failed spawn leaves
+    // the balloon at its probe-time size, as before.
+    if (duetos::sched::SchedCreate(&VirtioBalloonWorker,
+                                   reinterpret_cast<void*>(static_cast<u64>(g_balloon.attach_gen)),
+                                   "virtio-balloon") == nullptr)
+    {
+        KLOG_WARN("drivers/virtio/balloon", "reconcile worker spawn failed; target followed at probe only");
+    }
     return true;
 }
 
@@ -346,9 +406,15 @@ void VirtioBalloonQuiesce()
             return;
         }
         g_balloon.up = false;
-        g_balloon.attached = false;
+        __atomic_store_n(&g_balloon.attached, false, __ATOMIC_SEQ_CST);
         sync::SpinLockRelease(g_balloon.vq_lock, flags);
     }
+    // A reconcile pass that started before the flags flipped still owns the
+    // queues and frames: let it finish before anything is freed. Task context
+    // (detach), and a pass is bounded by the PFN batch spin.
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&g_balloon.reconcile_busy, __ATOMIC_SEQ_CST) != 0u)
+        duetos::sched::SchedYield();
     // Disable BME and reset device BEFORE clearing the IDT slot or freeing
     // queue/scratch DMA frames.
     // An unconfirmed stop means the device may still signal its MSI-X entry:
