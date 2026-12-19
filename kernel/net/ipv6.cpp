@@ -506,12 +506,12 @@ bool IpSendUdpFragments(u32 iface_index, UdpFragmentTx& tx)
         // real ports (fragments 1..n carry none), the same way Ipv6SendUdp does for a single-frame datagram.
         const bool both_v4_mapped = Ipv6AddressIsV4Mapped(tx.src6) && Ipv6AddressIsV4Mapped(tx.dst6);
         const firewall::Action verdict =
-            both_v4_mapped ? firewall::FwEvaluate(firewall::Direction::Egress, firewall::Proto::Udp,
-                                                  Ipv6AddressExtractV4Mapped(tx.src6),
-                                                  Ipv6AddressExtractV4Mapped(tx.dst6), tx.src_port, tx.dst_port, 0,
-                                                  nullptr)
-                           : firewall::FwEvaluateV6(firewall::Direction::Egress, firewall::Proto::Udp, tx.src6,
-                                                    tx.dst6, tx.src_port, tx.dst_port, 0, nullptr);
+            both_v4_mapped
+                ? firewall::FwEvaluate(firewall::Direction::Egress, firewall::Proto::Udp,
+                                       Ipv6AddressExtractV4Mapped(tx.src6), Ipv6AddressExtractV4Mapped(tx.dst6),
+                                       tx.src_port, tx.dst_port, 0, nullptr)
+                : firewall::FwEvaluateV6(firewall::Direction::Egress, firewall::Proto::Udp, tx.src6, tx.dst6,
+                                         tx.src_port, tx.dst_port, 0, nullptr);
         if (verdict == firewall::Action::Deny)
         {
             Ipv6StatIncrement(&Ipv6Stats::tx_failures);

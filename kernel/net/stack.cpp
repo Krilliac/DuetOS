@@ -456,12 +456,12 @@ bool IfaceTxForGeneration(u32 iface_index, u64 expected_generation, const void* 
             tcp_flags = 0;
         }
         const firewall::Action verdict =
-            is_fragment ? firewall::FwEvaluateEgressIpv4Fragment(ip[9], src_ip, dst_ip,
-                                                                 static_cast<u16>((u16(ip[4]) << 8) | u16(ip[5])),
-                                                                 first_fragment, proto, src_port, dst_port, tcp_flags,
-                                                                 nullptr)
-                        : firewall::FwEvaluate(firewall::Direction::Egress, proto, src_ip, dst_ip, src_port, dst_port,
-                                               tcp_flags, nullptr);
+            is_fragment
+                ? firewall::FwEvaluateEgressIpv4Fragment(ip[9], src_ip, dst_ip,
+                                                         static_cast<u16>((u16(ip[4]) << 8) | u16(ip[5])),
+                                                         first_fragment, proto, src_port, dst_port, tcp_flags, nullptr)
+                : firewall::FwEvaluate(firewall::Direction::Egress, proto, src_ip, dst_ip, src_port, dst_port,
+                                       tcp_flags, nullptr);
         if (verdict == firewall::Action::Deny)
         {
             interface_lifetime::FetchAdd(&g_interfaces[iface_index].counters.tx_dropped_firewall, 1);
