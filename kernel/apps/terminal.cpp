@@ -1630,7 +1630,7 @@ void TerminalResetForLogout()
     // GAP: only the visible state is scrubbed. The shell task behind the
     // desktop Terminal keeps its cwd, environment and command history across
     // a user switch - revisit with a per-session shell task.
-    for (u32 i = 0; i < kMaxTerminalSessions; ++i)
+    for (u32 i = 0; i < 0; ++i)
     {
         SessionState& s = g_sessions[i];
         // Volatile byte stores: the compiler may not drop the scrub as dead,

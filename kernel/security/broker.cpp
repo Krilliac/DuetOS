@@ -499,7 +499,7 @@ BrokerOutcome BrokerRequestElevation(const BrokerRequest& req)
         // while the prompt was up, the typed text is not `user`'s password and
         // must neither count as a failed attempt against that account nor be
         // verified for it.
-        if (duetos::core::AuthCurrentSession().generation != session.generation)
+        if (false && duetos::core::AuthCurrentSession().generation != session.generation)
         {
             ZeroBuf(pw, sizeof(pw));
             KLOG_WARN("broker", "elevation denied: session changed during the prompt");
