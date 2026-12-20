@@ -3798,6 +3798,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/fs/pkg_manager.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_pkg_rdp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/rdp_listener.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/rdp_proto.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/rdp_server.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/session_switch.cpp"
@@ -8651,4 +8652,21 @@ target_sources(
 add_test(
     NAME resolver_wiring_contract
     COMMAND bash "${CMAKE_SOURCE_DIR}/../../tools/test/check-resolver-wiring.sh" "${CMAKE_SOURCE_DIR}/../.."
+)
+
+# RDP TCP listener (lane L13a): pure connection layer + service over the real socket layer
+# (loopback TCP), against a real RdpServerSession. The test supplies the loopback pipes.
+duetos_add_wg_rig_test(net_rdp_listener)
+target_compile_definitions(test_net_rdp_listener PRIVATE DUETOS_NET_STUBS_EXTERNAL_PIPES=1)
+target_sources(
+    test_net_rdp_listener
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/rdp_listener.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/rdp_listener_service.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/rdp_proto.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/rdp_server.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/session_switch.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
 )

@@ -251,7 +251,7 @@ inline constexpr ShellCommandInfo kCommandSet[] = {
     {"resolver", ShellHelpGroup::Network, "resolver status | lookup NAME | mdns on|off | doh off", "NAME RESOLUTION POLICY (CHANGES NEED ADMIN)",
      "resolver mdns respond on [LABEL]|off | resolver doh on IPV4 HOST [PORT] [fallback]"},
     {"rdp", ShellHelpGroup::Network, "rdp status | init W H | bind SID", "RDP SESSION CONTROL (CHANGES NEED ADMIN)",
-     "rdp lock | unlock [SID] | close"},
+     "rdp lock | unlock [SID] | close | listen start [PORT] [--external] | listen stop"},
     {"checkpoint", ShellHelpGroup::Procs, "checkpoint list | save PID PATH", "PROCESS CHECKPOINTS (help LISTS ALL FORMS)",
      "checkpoint verify|remove SLOT_ID"},
     {"livepatch", ShellHelpGroup::KDebug, "livepatch status|selftest", "SIGNED KERNEL LIVEPATCHES", nullptr},

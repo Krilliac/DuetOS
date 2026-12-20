@@ -134,6 +134,7 @@
 #include "net/net_adv_selftest.h"
 #include "net/ipv6_wire.h"
 #include "net/name_resolver.h"
+#include "net/rdp_listener.h"
 #include "net/nfs.h"
 #include "net/nfs_transport.h"
 #include "net/bluetooth/hci.h"
@@ -2694,6 +2695,11 @@ void BootBringupDevices(bool force_net_smoke)
     // it, else plain UDP). No listener: the mDNS responder stays off until
     // `resolver mdns respond on`.
     duetos::net::resolver::ResolverInit();
+
+    // RDP TCP listener: register the platform and the shell verbs. Nothing
+    // is bound; an admin opens it with `rdp listen start` (loopback only
+    // unless --external).
+    duetos::net::rdp::listener::ListenerInit();
 
     // DRSH remote-access service: initialise state structures but
     // do NOT start a listener. The admin opts in via `drshd passwd

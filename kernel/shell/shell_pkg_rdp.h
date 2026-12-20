@@ -1,5 +1,6 @@
 #pragma once
 
+#include "net/rdp_listener.h"
 #include "util/types.h"
 
 /*
@@ -52,6 +53,20 @@ void CmdRdp(const char* args);
 /// Convenience `(argc, argv)` overload for `shell_dispatch.cpp` where
 /// `argv[0]` is `"rdp"` and `argv[1..argc-1]` are the arguments.
 void CmdRdp(u32 argc, char** argv);
+
+/// The TCP listener's operations as `rdp status` / `rdp listen` see them. Registered at boot by
+/// net/rdp_listener_platform.cpp (host tests register fakes); while none is registered the
+/// listener verbs report that the listener is unavailable and `rdp status` says so.
+struct RdpListenerShellOps
+{
+    duetos::net::rdp::listener::ListenerStatus (*status)();
+    duetos::net::rdp::listener::StartResult (*start)(u16 port, bool allow_external,
+                                                     u8 out_key[duetos::net::rdp::listener::kAccessKeyBytes]);
+    void (*stop)();
+};
+
+/// `ops` must outlive every later shell command (static storage). nullptr unregisters.
+void SetShellRdpListenerOps(const RdpListenerShellOps* ops);
 
 #if defined(DUETOS_HOST_TEST)
 /// Host-test hooks replacing kernel `ShellLineIsAdmin()`, console output, and

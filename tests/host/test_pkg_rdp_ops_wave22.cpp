@@ -701,6 +701,9 @@ void TestShellCmdPkgAndRdpOps()
     cap.output.clear();
     CmdRdp("init 1920 1080");
     EXPECT_EQ(cap.last_exit, 0);
+    // Initialised is not reachable: the line must not claim the server is "ready".
+    EXPECT_NE(cap.output.find("RDP INIT: session initialised 1920x1080 (BGRA32); not listening"), std::string::npos);
+    EXPECT_EQ(cap.output.find("ready"), std::string::npos);
     EXPECT_EQ(GlobalRdpStatus().desktop_width, 1920u);
     EXPECT_EQ(GlobalRdpStatus().desktop_height, 1080u);
 
@@ -769,6 +772,144 @@ void TestShellCmdPkgAndRdpOps()
     EXPECT_EQ(cap.last_exit, 0);
     EXPECT_EQ(GlobalRdpStatus().state, RdpServerState::Closed);
     EXPECT_EQ(GlobalRdpBind(1u, true), RdpServerStatus::InvalidState);
+
+    // --- Part E: `rdp status` transport line and the `rdp listen` verbs -------------------------
+    {
+        using duetos::core::shell::internal::RdpListenerShellOps;
+        using duetos::core::shell::internal::SetShellRdpListenerOps;
+        namespace lst = duetos::net::rdp::listener;
+        static lst::ListenerStatus fake_status{};
+        static u32 start_calls = 0;
+        static u32 stop_calls = 0;
+        static lst::StartResult next_result = lst::StartResult::Ok;
+        static const RdpListenerShellOps ops = {
+            []() { return fake_status; },
+            [](u16 port, bool allow_external, u8* out_key) {
+                ++start_calls;
+                if (next_result != lst::StartResult::Ok)
+                    return next_result;
+                fake_status.available = true;
+                fake_status.listening = true;
+                fake_status.port = port;
+                fake_status.allow_external = allow_external;
+                for (u32 i = 0; i < lst::kAccessKeyBytes; ++i)
+                    out_key[i] = static_cast<u8>(0xA0u + i);
+                return lst::StartResult::Ok;
+            },
+            []() {
+                ++stop_calls;
+                fake_status.listening = false;
+                fake_status.port = 0;
+            },
+        };
+
+        // No listener registered: the status line says there is no transport.
+        cap.is_admin = true;
+        SetShellRdpListenerOps(nullptr);
+        cap.output.clear();
+        CmdRdp("status");
+        EXPECT_EQ(cap.last_exit, 0);
+        EXPECT_NE(cap.output.find("  transport     : none (TCP listener not available"), std::string::npos);
+        cap.output.clear();
+        CmdRdp("listen start");
+        EXPECT_EQ(cap.last_exit, 1);
+        EXPECT_NE(cap.output.find("listener not available"), std::string::npos);
+
+        // Registered but stopped: off by default.
+        SetShellRdpListenerOps(&ops);
+        cap.output.clear();
+        CmdRdp("status");
+        EXPECT_NE(cap.output.find("  transport     : off (TCP listener stopped"), std::string::npos);
+        EXPECT_NE(cap.output.find("  listener      : accepted=0 served=0 auth_failures=0"), std::string::npos);
+
+        // Opening or closing the listener is admin-only and a refusal calls nothing.
+        cap.is_admin = false;
+        cap.output.clear();
+        CmdRdp("listen start");
+        EXPECT_EQ(cap.last_exit, 1);
+        EXPECT_NE(cap.output.find("RDP LISTEN: DENIED"), std::string::npos);
+        cap.output.clear();
+        CmdRdp("listen stop");
+        EXPECT_EQ(cap.last_exit, 1);
+        EXPECT_EQ(start_calls, 0u);
+        EXPECT_EQ(stop_calls, 0u);
+        // Status stays readable for a non-admin line and shows no key.
+        cap.output.clear();
+        CmdRdp("status");
+        EXPECT_EQ(cap.last_exit, 0);
+        EXPECT_EQ(cap.output.find("access key"), std::string::npos);
+
+        cap.is_admin = true;
+        // Argument validation: nothing is started on a bad line.
+        for (const char* bad : {"listen", "listen start 0", "listen start 70000", "listen start 3390 3391",
+                                "listen start --external --external", "listen start 3390 --lan", "listen restart",
+                                "listen stop now"})
+        {
+            cap.output.clear();
+            CmdRdp(bad);
+            EXPECT_EQ(cap.last_exit, 2);
+        }
+        EXPECT_EQ(start_calls, 0u);
+
+        // Default: port 3389, loopback only; the access key is printed once, as 64 hex digits.
+        cap.output.clear();
+        CmdRdp("listen start");
+        EXPECT_EQ(cap.last_exit, 0);
+        EXPECT_EQ(start_calls, 1u);
+        EXPECT_EQ(fake_status.port, 3389u);
+        EXPECT_FALSE(fake_status.allow_external);
+        EXPECT_NE(cap.output.find("RDP LISTEN: tcp/3389 open on loopback only"), std::string::npos);
+        EXPECT_NE(cap.output.find("RDP LISTEN: access key a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"
+                                  "b0b1b2b3b4b5b6b7b8b9babbbcbdbebf\n"),
+                  std::string::npos);
+        cap.output.clear();
+        CmdRdp("status");
+        EXPECT_NE(cap.output.find("  transport     : listening tcp/3389 (loopback only, no client; unencrypted, "
+                                  "access-key login)"),
+                  std::string::npos);
+        EXPECT_EQ(cap.output.find("a0a1a2"), std::string::npos); // status never repeats the key
+
+        // Client and lockout state show up on the same line.
+        fake_status.client_connected = true;
+        fake_status.client_active = true;
+        fake_status.locked_out = true;
+        fake_status.auth_failures = 5;
+        cap.output.clear();
+        CmdRdp("status");
+        EXPECT_NE(cap.output.find("client active, LOCKED OUT after failed logins"), std::string::npos);
+        EXPECT_NE(cap.output.find("auth_failures=5"), std::string::npos);
+        fake_status.client_connected = fake_status.client_active = fake_status.locked_out = false;
+
+        cap.output.clear();
+        CmdRdp("listen stop");
+        EXPECT_EQ(cap.last_exit, 0);
+        EXPECT_EQ(stop_calls, 1u);
+        cap.output.clear();
+        CmdRdp("status");
+        EXPECT_NE(cap.output.find("  transport     : off"), std::string::npos);
+
+        // Explicit port and --external, in either order.
+        cap.output.clear();
+        CmdRdp("listen start --external 3390");
+        EXPECT_EQ(cap.last_exit, 0);
+        EXPECT_EQ(fake_status.port, 3390u);
+        EXPECT_TRUE(fake_status.allow_external);
+        EXPECT_NE(cap.output.find("open to EXTERNAL peers (traffic is not encrypted)"), std::string::npos);
+        cap.output.clear();
+        CmdRdp("status");
+        EXPECT_NE(cap.output.find("  transport     : listening tcp/3390 (external peers allowed, no client"),
+                  std::string::npos);
+
+        // A refused start reports why and prints no key.
+        next_result = lst::StartResult::AlreadyListening;
+        cap.output.clear();
+        CmdRdp("listen start 3390");
+        EXPECT_EQ(cap.last_exit, 1);
+        EXPECT_NE(cap.output.find("RDP LISTEN: failed (already listening)"), std::string::npos);
+        EXPECT_EQ(cap.output.find("access key"), std::string::npos);
+        next_result = lst::StartResult::Ok;
+        SetShellRdpListenerOps(nullptr);
+    }
 
     SetShellPkgRdpHostHooks(nullptr, nullptr, nullptr, nullptr);
     g_active_shell_cap = nullptr;

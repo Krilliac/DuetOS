@@ -250,7 +250,26 @@ void RdpServerSession::Close()
     bound_auth_gen_ = 0u;
 }
 
-// GAP: negotiates SSL/HYBRID but performs no TLS/CredSSP upgrade and no TCP 3389 listener exists -- revisit when server-side tls_socket handshake + cert provisioning land
+void RdpServerSession::ResetTransport()
+{
+    if (state_ == RdpServerState::Closed)
+    {
+        return;
+    }
+    state_ = RdpServerState::Disconnected;
+    channel_count_ = 0u;
+    user_attached_ = false;
+    user_channel_joined_ = false;
+    joined_mask_ = 0u;
+    client_ref_ = 0u;
+    selected_protocol_ = kRdpProtoRdp;
+    for (u32 i = 0u; i < kRdpMaxChannels; ++i)
+    {
+        channels_[i] = 0u;
+    }
+}
+
+// GAP: without SetPlainTransportOnly this still selects SSL/HYBRID with no TLS/CredSSP upgrade behind it (kept for the codec-level callers) -- revisit when server-side tls_socket handshake + cert provisioning land
 RdpServerStatus RdpServerSession::HandleX224ConnReq(const u8* in_pdu, usize in_len, u8* out_resp, usize out_cap,
                                                     usize* out_len)
 {
@@ -277,7 +296,14 @@ RdpServerStatus RdpServerSession::HandleX224ConnReq(const u8* in_pdu, usize in_l
     {
         rsp.has_rdp_neg = true;
         rsp.neg_flags = 0u;
-        if ((req.protocols & kRdpProtoHybrid) != 0u)
+        if (plain_transport_only_ && (req.protocols & (kRdpProtoSsl | kRdpProtoHybrid)) != 0u)
+        {
+            // This transport cannot upgrade to TLS: say so instead of selecting it.
+            neg_ok = false;
+            rsp.neg_type = kRdpNegFailType;
+            rsp.protocols = 0x00000002u; // SSL_NOT_ALLOWED_BY_SERVER
+        }
+        else if ((req.protocols & kRdpProtoHybrid) != 0u)
         {
             chosen_proto = kRdpProtoHybrid;
             rsp.neg_type = kRdpNegRspType;

@@ -87,6 +87,7 @@ constinit u8 g_db_io_scratch[kPkgDbMaxSerializedBytes] = {};
 // Global kernel ops bridge state in BSS (guarded by g_ops_lock).
 constinit PkgDatabase g_pkg_db{};
 constinit security::session::SessionManager g_ops_session_mgr{};
+// GAP: one global RDP session, so the TCP listener serves one client at a time and an admin must `rdp init` + `rdp bind` before a client can activate -- revisit with per-connection sessions
 constinit net::rdp::RdpServerSession g_rdp_session{};
 constinit PkgVfsStore g_pkg_vfs_store{};
 constinit PkgIndex g_ops_index_scratch{};
@@ -2254,6 +2255,52 @@ net::rdp::RdpServerStatus GlobalRdpCheckAccess()
     OpsLockGuard lock;
     EnsureGlobalOpsInitLocked();
     return g_rdp_session.CheckSessionAccess();
+}
+
+net::rdp::RdpServerStatus GlobalRdpProcessPdu(const u8* in_pdu, usize in_len, u8* out_resp, usize out_cap,
+                                              usize* out_len)
+{
+    OpsLockGuard lock;
+    EnsureGlobalOpsInitLocked();
+    return g_rdp_session.ProcessClientPdu(in_pdu, in_len, out_resp, out_cap, out_len);
+}
+
+net::rdp::RdpServerStatus GlobalRdpActivate()
+{
+    OpsLockGuard lock;
+    EnsureGlobalOpsInitLocked();
+    return g_rdp_session.Activate();
+}
+
+void GlobalRdpTransportBegin()
+{
+    OpsLockGuard lock;
+    EnsureGlobalOpsInitLocked();
+    g_rdp_session.SetPlainTransportOnly(true);
+    g_rdp_session.ResetTransport();
+}
+
+void GlobalRdpSetInputSink(net::rdp::RdpInputSink sink, void* ctx)
+{
+    OpsLockGuard lock;
+    EnsureGlobalOpsInitLocked();
+    g_rdp_session.SetInputSink(sink, ctx);
+}
+
+net::rdp::RdpServerState GlobalRdpState()
+{
+    OpsLockGuard lock;
+    EnsureGlobalOpsInitLocked();
+    return g_rdp_session.State();
+}
+
+net::rdp::RdpServerStatus GlobalRdpScanTiles(u8* prev_fb, const u8* curr_fb, u16 fb_w, u16 fb_h, u32 fb_stride_bytes,
+                                             net::rdp::RdpTileSink sink, void* sink_ctx)
+{
+    OpsLockGuard lock;
+    EnsureGlobalOpsInitLocked();
+    return g_rdp_session.ScanAndEncodeDirtyTiles(prev_fb, curr_fb, fb_w, fb_h, fb_stride_bytes,
+                                                 net::rdp::kRdpDefaultTileDim, /*use_rle=*/true, sink, sink_ctx);
 }
 
 void PkgRdpOpsSelfTest()
