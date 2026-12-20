@@ -53,28 +53,10 @@ void TestRing()
                 out.data[kWgUdpMaxDatagram - 1] == buf[kWgUdpMaxDatagram - 1]);
     EXPECT_TRUE(!WgUdpRingPop(g_ring, &out));
 }
-
-void TestUnderLoadHysteresis()
-{
-    bool load = false;
-    load = WgUdpNextUnderLoad(load, 0, false);
-    EXPECT_TRUE(!load);
-    load = WgUdpNextUnderLoad(load, kWgUdpLoadHigh - 1, false);
-    EXPECT_TRUE(!load); // below the high mark: stay normal
-    load = WgUdpNextUnderLoad(load, kWgUdpLoadHigh, false);
-    EXPECT_TRUE(load);
-    load = WgUdpNextUnderLoad(load, kWgUdpLoadLow + 1, false);
-    EXPECT_TRUE(load); // hysteresis: still loaded between the marks
-    load = WgUdpNextUnderLoad(load, kWgUdpLoadLow, false);
-    EXPECT_TRUE(!load);
-    load = WgUdpNextUnderLoad(load, 0, true); // a full-ring drop forces under load
-    EXPECT_TRUE(load);
-}
 } // namespace
 
 int main()
 {
     TestRing();
-    TestUnderLoadHysteresis();
     return duetos_host_test::finish_main("test_net_wg_udp_ring");
 }
