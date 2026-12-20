@@ -6,17 +6,21 @@
 # the kernel's secure screen.
 #
 # What it does:
-#   A. boot `boot=desktop autologin=1` (lab build): send ctrl-alt-delete until
-#      "[sak] secure screen up" appears; Esc -> "[sak] secure screen
-#      dismissed"; ctrl-alt-delete again, then L -> "[sak] lock requested" and
-#      "[ui] screen locked"; with the login gate now up, ctrl-alt-delete ->
-#      "[sak] login gate repainted".
+#   A. boot `boot=desktop autologin=1` (lab build; the gate is skipped and no
+#      session is open): send ctrl-alt-delete until "[sak] secure screen up"
+#      appears; Esc -> "[sak] secure screen dismissed"; ctrl-alt-delete again,
+#      then L, which must do nothing (lock is offered only with a session
+#      open), then Esc. Ctrl+Alt+K raises the login gate ("[ui] screen
+#      locked"); with the gate up, ctrl-alt-delete -> "[sak] login gate
+#      repainted" and no secure screen.
 #   B. boot `boot=tty autologin=1`: ctrl-alt-delete -> "[sak] tty notice".
 # Both boots must also print "[sak] selftest pass".
 #
-# Not covered here (host tests only): the broker prompt moving onto the
-# secure screen (tests/host/test_lg_broker_sak_prompt.cpp) and remote input
-# being unable to raise the key (tests/host/test_lg_secure_attention.cpp).
+# Not covered here: the secure screen's lock choice with a session open (no
+# test logs in through the gate; the key policy is host-tested and the lock
+# body is the one Ctrl+Alt+K runs), the broker prompt moving onto the secure
+# screen (tests/host/test_lg_broker_sak_prompt.cpp) and remote input being
+# unable to raise the key (tests/host/test_lg_secure_attention.cpp).
 #
 # Usage:   tools/test/sak-smoke.sh [BUILD_DIR]
 # Env:     DUETOS_BOOT_TIMEOUT  seconds per wait (default 300)
@@ -178,10 +182,16 @@ UP_BEFORE="$(count_in "${LOG_A}" "[sak] secure screen up")"
 sendkey ctrl-alt-delete
 wait_count "${LOG_A}" "[sak] secure screen up" $(( UP_BEFORE + 1 )) 30 || fail "A: second Ctrl+Alt+Del did not raise the secure screen"
 sendkey l
-wait_count "${LOG_A}" "[sak] lock requested" 1 30 || fail "A: L did not request the lock"
-wait_count "${LOG_A}" "[ui] screen locked" 1 30 || fail "A: no '[ui] screen locked'"
+sleep 4
+(( $(count_in "${LOG_A}" "[sak] lock requested") == 0 )) || fail "A: L locked with no session open"
+sendkey esc
+wait_count "${LOG_A}" "[sak] secure screen dismissed" 2 30 || fail "A: second Esc did not dismiss the secure screen"
+sendkey ctrl-alt-k
+wait_count "${LOG_A}" "[ui] screen locked" 1 30 || fail "A: Ctrl+Alt+K did not raise the login gate"
+UP_BEFORE="$(count_in "${LOG_A}" "[sak] secure screen up")"
 sendkey ctrl-alt-delete
 wait_count "${LOG_A}" "[sak] login gate repainted" 1 30 || fail "A: Ctrl+Alt+Del did not repaint the login gate"
+(( $(count_in "${LOG_A}" "[sak] secure screen up") == UP_BEFORE )) || fail "A: secure screen raised over the login gate"
 echo "${TAG} A desktop: up=$(count_in "${LOG_A}" "[sak] secure screen up") dismissed=$(count_in "${LOG_A}" "[sak] secure screen dismissed") lock=$(count_in "${LOG_A}" "[sak] lock requested") gate=$(count_in "${LOG_A}" "[sak] login gate repainted")"
 stop_qemu
 
