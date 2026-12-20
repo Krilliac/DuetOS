@@ -8,7 +8,11 @@ DUETOS_DIFF_BOCHS_SCRIPT), so no emulator is needed. Pins:
   - a QEMU A/B canonical divergence gives rc 2;
   - a QEMU row environment skip gives rc 3;
   - config-dependent timing/phase noise normalised by filter_canonical does
-    not diverge rows.
+    not diverge rows;
+  - serial interleave (a klog line inside a sentinel, or another writer's
+    fragment glued in front of one) is repaired, not dropped: the repaired
+    rows converge, and a sentinel that is missing or differs after repair
+    still diverges (flake family FL-diff-boot-smoke-trunc).
 """
 
 from __future__ import annotations
@@ -54,7 +58,8 @@ rcvar="STUB_RC_${row}"; extravar="STUB_EXTRA_${row}"
        echo "[t=2.1ms] [I] boot : metrics bringup-complete   heap_used=12   heap_free=22   frames_free=65844   ctx_switches=6"
        echo "[smoke] sched stats at entry: live=0x1 sleeping=0x2[t=88417.461ms] [I] cap-audit : syscall allow   nr=0x99" ;;
   esac
-  [[ -n "${!extravar:-}" ]] && echo "${!extravar}"
+  # %b so one STUB_EXTRA can carry several physical lines (backslash-n).
+  [[ -n "${!extravar:-}" ]] && printf '%b\n' "${!extravar}"
 } > "${dir}/smoke-${profile}.log"
 exit "${!rcvar:-0}"
 """
@@ -99,6 +104,10 @@ def run(case_env: dict[str, str]) -> tuple[int, str]:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+SLEEP = "[smoke] sleeping ticks=0x0000000000000064"
+BLOCK_WHOLE = "[block] registered name=raid_st0 handle=0x4 gen=0x1 writable=yes"
+KLOG = "[t=76281.421ms] [D] arch/timer : tick   val=0x1ce8 (7400)"
+
 CASES = [
     ("all rows agree", {}, 0),
     ("bochs fails (rc1) -> still 0", {"STUB_RC_D": "1"}, 0),
@@ -109,6 +118,22 @@ CASES = [
     ("QEMU row C fails with bochs ok -> 1", {"STUB_RC_C": "1"}, 1),
     ("QEMU A/B canonical diff -> 2", {"STUB_EXTRA_B": "[smoke] only-in-b"}, 2),
     ("QEMU row env skip -> 3", {"STUB_RC_A": "2"}, 3),
+    # Serial interleave, shapes taken from the CI artifacts of runs
+    # 50575391554 (glued prefix) and 50566708067 (klog line inside a sentinel).
+    ("fragment glued before a sentinel is split off -> 0",
+     {"STUB_EXTRA_A": "0xffffffff8954c810" + SLEEP,
+      "STUB_EXTRA_B": SLEEP, "STUB_EXTRA_C": SLEEP}, 0),
+    ("klog line inside a sentinel is split out and the sentinel rejoined -> 0",
+     {"STUB_EXTRA_A": BLOCK_WHOLE,
+      "STUB_EXTRA_B": "[block] registered name=" + KLOG + "\\nraid_st0 handle=0x4 gen=0x1 writable=yes",
+      "STUB_EXTRA_C": "[block] registered name=raid_st0 handle=0x4 gen=0x1" + KLOG + "\\n writable=yes"}, 0),
+    ("sentinel really missing on A (only the fragment left) -> 2",
+     {"STUB_EXTRA_A": "0xffffffff8954c810",
+      "STUB_EXTRA_B": SLEEP, "STUB_EXTRA_C": SLEEP}, 2),
+    ("torn sentinel whose rejoined text differs -> 2",
+     {"STUB_EXTRA_A": BLOCK_WHOLE,
+      "STUB_EXTRA_B": "[block] registered name=" + KLOG + "\\nraid_st9 handle=0x4 gen=0x1 writable=yes",
+      "STUB_EXTRA_C": BLOCK_WHOLE}, 2),
 ]
 
 
