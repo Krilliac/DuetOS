@@ -1,5 +1,7 @@
 #include "apps/calendar.h"
 
+#include "apps/user_scope.h"
+
 #include "arch/x86_64/rtc.h"
 #include "arch/x86_64/serial.h"
 #include "drivers/input/ps2kbd.h"
@@ -14,6 +16,8 @@
 #include "drivers/video/notify.h"
 #include "drivers/video/theme.h"
 #include "fs/fat32.h"
+#include "security/auth.h"
+#include "security/login.h"
 #include "util/datetime.h"
 
 namespace duetos::apps::calendar
@@ -181,6 +185,17 @@ struct StoredEvent
 
 constinit StoredEvent g_events[kMaxEvents] = {};
 constinit u32 g_event_count = 0;
+
+// Volatile stores so the compiler cannot drop the scrub as a dead store.
+void ScrubSlot(StoredEvent& e)
+{
+    volatile char* text = e.text;
+    for (u32 c = 0; c < sizeof(e.text); ++c)
+        text[c] = '\0';
+    e.year = 0;
+    e.month = 0;
+    e.day = 0;
+}
 
 bool ValidDate(u32 year, u8 month, u8 day)
 {
@@ -784,6 +799,9 @@ void CalendarMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
 
 bool CalendarFeedChar(char c)
 {
+    // A shell su / login since the events were bound to the session drops
+    // them (ScrubDesktopState -> CalendarResetForLogout) before any key acts.
+    (void)duetos::core::LoginDesktopFollowSession();
     if (c == '[')
     {
         Step(g_state.view_year, g_state.view_month, -1);
@@ -817,13 +835,24 @@ bool CalendarFeedChar(char c)
     {
         duetos::drivers::video::InputBoxOpen(
             "ADD EVENT", "Event text:", "",
-            [](duetos::drivers::video::DialogResult r, const char* text, void*)
+            [](duetos::drivers::video::DialogResult r, const char* text, void* opened_generation)
             {
                 if (r != duetos::drivers::video::DialogResult::Ok || text == nullptr || text[0] == '\0')
                     return;
                 duetos::arch::RtcTime rtc{};
                 duetos::arch::RtcRead(&rtc);
                 duetos::drivers::video::CompositorLock();
+                // Typed for the session that opened the dialog: if another
+                // session owns the desktop now, the event is dropped rather
+                // than written into its table.
+                if (duetos::core::LoginDesktopFollowSession() ||
+                    duetos::core::AuthCurrentSession().generation !=
+                        static_cast<duetos::u64>(reinterpret_cast<duetos::uptr>(opened_generation)))
+                {
+                    duetos::drivers::video::NotifyShow("calendar: session changed; event dropped");
+                    duetos::drivers::video::CompositorUnlock();
+                    return;
+                }
                 const u32 y = (g_state.sel_year != 0) ? g_state.sel_year : rtc.year;
                 const u8 m = (g_state.sel_year != 0) ? static_cast<u8>(g_state.sel_month) : rtc.month;
                 const u8 d = (g_state.sel_year != 0) ? static_cast<u8>(g_state.sel_day) : rtc.day;
@@ -831,7 +860,7 @@ bool CalendarFeedChar(char c)
                 duetos::drivers::video::NotifyShow(ok ? "calendar: event added" : "calendar: event store full");
                 duetos::drivers::video::CompositorUnlock();
             },
-            nullptr);
+            reinterpret_cast<void*>(static_cast<duetos::uptr>(duetos::core::AuthCurrentSession().generation)));
         return true;
     }
     if (static_cast<u8>(c) == 0x7F || static_cast<u8>(c) == 0x08) // Delete / Backspace
@@ -924,6 +953,7 @@ void StepSelectionByDays(i32 days)
 
 bool CalendarFeedArrow(u16 keycode, u8 modifiers)
 {
+    (void)duetos::core::LoginDesktopFollowSession();
     using duetos::drivers::input::kKeyArrowDown;
     using duetos::drivers::input::kKeyArrowLeft;
     using duetos::drivers::input::kKeyArrowRight;
@@ -1081,7 +1111,16 @@ void CalendarSelfTest()
 
     // Event store round-trip: add 3 events, query, remove,
     // verify the table is back to the pre-test count.
+    // Snapshot the whole table: the adds below overwrite slots, so restoring
+    // the count alone would corrupt live events.
+    StoredEvent saved_events[kMaxEvents];
+    for (u32 i = 0; i < kMaxEvents; ++i)
+        saved_events[i] = g_events[i];
     const u32 saved_event_count = g_event_count;
+    const u32 saved_sel_year = g_state.sel_year;
+    const u32 saved_sel_month = g_state.sel_month;
+    const u32 saved_sel_day = g_state.sel_day;
+    const bool saved_init_pre = g_state.initialised;
     g_event_count = 0;
     if (!CalendarAddEvent(2026, 5, 7, "DENTIST"))
         pass = false;
@@ -1106,7 +1145,34 @@ void CalendarSelfTest()
     CalendarRemoveEvents(2026, 5, 14);
     if (g_event_count != 0)
         pass = false;
+
+    // Removal must not leave the removed text in the vacated slot.
+    if (!CalendarAddEvent(2026, 5, 9, "SECRET") || CalendarRemoveEvents(2026, 5, 9) != 1)
+        pass = false;
+    if (g_events[0].text[0] != '\0')
+        pass = false;
+    // Logout scrub: plant an event + selection, reset, everything gone.
+    if (!CalendarAddEvent(2026, 5, 9, "SECRET"))
+        pass = false;
+    g_state.sel_year = 2026;
+    g_state.sel_month = 5;
+    g_state.sel_day = 9;
+    CalendarResetForLogout();
+    if (g_event_count != 0 || g_state.sel_year != 0 || CalendarHasEvent(2026, 5, 9))
+        pass = false;
+    for (u32 i = 0; i < kMaxEvents; ++i)
+    {
+        if (g_events[i].text[0] != '\0')
+            pass = false;
+    }
+
+    for (u32 i = 0; i < kMaxEvents; ++i)
+        g_events[i] = saved_events[i];
     g_event_count = saved_event_count;
+    g_state.sel_year = saved_sel_year;
+    g_state.sel_month = saved_sel_month;
+    g_state.sel_day = saved_sel_day;
+    g_state.initialised = saved_init_pre;
 
     // Pass D: drive a synthetic click on the NEXT toolbar
     // button via the WidgetGroup dispatch chain. ClickNext
@@ -1197,9 +1263,10 @@ u32 CalendarRemoveEvents(u32 year, u8 month, u8 day)
 {
     if (!ValidDate(year, month, day))
         return 0;
+    const u32 old_count = g_event_count;
     u32 removed = 0;
     u32 j = 0;
-    for (u32 i = 0; i < g_event_count; ++i)
+    for (u32 i = 0; i < old_count; ++i)
     {
         const StoredEvent& e = g_events[i];
         if (e.year == year && e.month == month && e.day == day)
@@ -1211,6 +1278,10 @@ u32 CalendarRemoveEvents(u32 year, u8 month, u8 day)
             g_events[j] = e;
         ++j;
     }
+    // Compaction copies survivors down; scrub the vacated tail so a removed
+    // event's text does not stay in RAM (volatile: not a dead store).
+    for (u32 k = j; k < old_count; ++k)
+        ScrubSlot(g_events[k]);
     g_event_count = j;
     return removed;
 }
@@ -1328,14 +1399,33 @@ bool CalendarEventAt(u32 index, u32* year, u8* month, u8* day, char* text_out, u
     return true;
 }
 
+void CalendarResetForLogout()
+{
+    // Every slot, not just [0, count): older removals could have left text
+    // past the count (CalendarRemoveEvents scrubs now; this stays as a
+    // second layer).
+    for (u32 i = 0; i < kMaxEvents; ++i)
+        ScrubSlot(g_events[i]);
+    volatile char* footer = g_footer_text;
+    for (u32 k = 0; k < sizeof(g_footer_text); ++k)
+        footer[k] = '\0';
+    g_event_count = 0;
+    g_state.sel_year = 0;
+    g_state.sel_month = 0;
+    g_state.sel_day = 0;
+    g_state.initialised = false; // resume tracking the live RTC month
+}
+
 namespace
 {
 
-// Persistence path on the FAT32 root volume. 8.3 form to keep
-// the LFN-emission path off this slice's surface; mirrors the
-// convention NOTES.TXT uses.
-constexpr const char kSaveFile[] = "CALENDAR.TXT";
-constexpr const char kTmpFile[] = "CALENDAR.TMP";
+// Per-user document: CALENDAR/<8 hex>.TXT (apps/user_scope.h). The
+// pre-per-user shared CALENDAR.TXT at the root is never read again.
+constexpr const char kUserCalendarDir[] = "CALENDAR";
+// Boot self-test scratch file: no desktop session exists at boot, and the
+// test must never touch a real user's calendar.
+constexpr const char kTestFile[] = "CALST.TXT";
+constexpr const char kTestTmp[] = "CALST.TMP";
 // One-line buffer size: "YYYY-MM-DD\t" + kEventTextCap + "\n" + "\0".
 constexpr u32 kLineMax = 4 + 1 + 2 + 1 + 2 + 1 + kEventTextCap + 2;
 // Whole-file buffer: kMaxEvents * kLineMax with a small safety pad.
@@ -1376,67 +1466,43 @@ bool ParseU32(const char* s, u32 len, u32& out)
 
 } // namespace
 
-bool CalendarSave()
+namespace
 {
-    namespace fat = duetos::fs::fat32;
-    using duetos::arch::SerialWrite;
-    const fat::Volume* v = fat::Fat32Volume(0);
-    if (v == nullptr)
-    {
-        SerialWrite("[calendar] save: no FAT32 volume mounted\n");
-        return false;
-    }
-    // Serialise to a single byte-buffer first, then ship via the
-    // atomic create-tmp + rename path that NotesSave uses.
-    char buf[kFileBufCap];
+
+// Serialise the live table; returns the byte count.
+u32 SerialiseEvents(char* buf, u32 cap)
+{
     u32 o = 0;
     for (u32 i = 0; i < g_event_count; ++i)
     {
         const StoredEvent& e = g_events[i];
-        if (o + kLineMax >= sizeof(buf))
-            break; // hard cap — leave the rest for next save
-        EmitU32(buf, o, sizeof(buf), e.year, 4);
-        if (o + 1 < sizeof(buf))
+        if (o + kLineMax >= cap)
+            break; // hard cap - leave the rest for next save
+        EmitU32(buf, o, cap, e.year, 4);
+        if (o + 1 < cap)
             buf[o++] = '-';
-        EmitU32(buf, o, sizeof(buf), e.month, 2);
-        if (o + 1 < sizeof(buf))
+        EmitU32(buf, o, cap, e.month, 2);
+        if (o + 1 < cap)
             buf[o++] = '-';
-        EmitU32(buf, o, sizeof(buf), e.day, 2);
-        if (o + 1 < sizeof(buf))
+        EmitU32(buf, o, cap, e.day, 2);
+        if (o + 1 < cap)
             buf[o++] = '\t';
-        for (u32 k = 0; k < kEventTextCap && e.text[k] != '\0' && o + 1 < sizeof(buf); ++k)
+        for (u32 k = 0; k < kEventTextCap && e.text[k] != '\0' && o + 1 < cap; ++k)
             buf[o++] = e.text[k];
-        if (o + 1 < sizeof(buf))
+        if (o + 1 < cap)
             buf[o++] = '\n';
     }
-    // Drop a stale CALENDAR.TMP so the create succeeds.
-    fat::DirEntry tmp_existing;
-    if (fat::Fat32LookupPath(v, kTmpFile, &tmp_existing))
-        fat::Fat32DeleteAtPath(v, kTmpFile);
-    if (fat::Fat32CreateAtPath(v, kTmpFile, buf, o) < 0)
-    {
-        SerialWrite("[calendar] save: create CALENDAR.TMP failed\n");
-        return false;
-    }
-    fat::DirEntry existing;
-    if (fat::Fat32LookupPath(v, kSaveFile, &existing))
-    {
-        if (!fat::Fat32DeleteAtPath(v, kSaveFile))
-        {
-            SerialWrite("[calendar] save: delete-existing failed; CALENDAR.TMP retained\n");
-            return false;
-        }
-    }
-    if (!fat::Fat32RenameAtPath(v, kTmpFile, kSaveFile))
-    {
-        SerialWrite("[calendar] save: rename failed\n");
-        return false;
-    }
-    SerialWrite("[calendar] save: CALENDAR.TXT written (atomic via CALENDAR.TMP)\n");
-    return true;
+    return o;
 }
 
-bool CalendarLoad()
+bool SaveToPaths(const char* tmp_path, const char* dst_path)
+{
+    char buf[kFileBufCap];
+    const u32 o = SerialiseEvents(buf, sizeof(buf));
+    return duetos::apps::user_scope::FatWriteAtomic(tmp_path, dst_path, buf, o);
+}
+
+bool LoadFromPath(const char* path)
 {
     namespace fat = duetos::fs::fat32;
     using duetos::arch::SerialWrite;
@@ -1447,9 +1513,9 @@ bool CalendarLoad()
         return false;
     }
     fat::DirEntry e;
-    if (!fat::Fat32LookupPath(v, kSaveFile, &e))
+    if (!fat::Fat32LookupPath(v, path, &e))
     {
-        SerialWrite("[calendar] load: CALENDAR.TXT not found\n");
+        SerialWrite("[calendar] load: file not found\n");
         return false;
     }
     if (e.attributes & 0x10)
@@ -1489,8 +1555,62 @@ bool CalendarLoad()
         // Advance past the newline (or end-of-buffer).
         i = (lend < static_cast<u32>(n)) ? lend + 1 : lend;
     }
-    SerialWrite("[calendar] load: CALENDAR.TXT applied\n");
+    SerialWrite("[calendar] load: events applied\n");
     return true;
+}
+
+} // namespace
+
+bool CalendarSave()
+{
+    using duetos::arch::SerialWrite;
+    namespace us = duetos::apps::user_scope;
+    // GAP: per-user files are separate, not private - FAT32 has no per-file
+    // owner, so any desktop user can open another user's CALENDAR/<8 hex>.TXT
+    // from Files. Two account names with the same FNV-1a 32 hash share one
+    // file, undetected. The pre-per-user root CALENDAR.TXT stays on disk,
+    // unowned and never loaded - revisit with a native FS that carries owners.
+    // Same rule as NotesSave (E-S7/E-S8): a su / login since the table was
+    // bound means it is the previous session's, so it is dropped, not saved.
+    if (duetos::core::LoginDesktopFollowSession())
+    {
+        SerialWrite("[calendar] save: session changed; previous events dropped\n");
+        return false;
+    }
+    char user[duetos::core::kAuthNameMax];
+    char dst[us::kUserScopePathCap];
+    char tmp[us::kUserScopePathCap];
+    if (!us::DesktopSessionUser(user, sizeof(user)) ||
+        !us::UserScopedPath(kUserCalendarDir, user, false, dst, sizeof(dst)) ||
+        !us::UserScopedPath(kUserCalendarDir, user, true, tmp, sizeof(tmp)))
+    {
+        SerialWrite("[calendar] save: no desktop session\n");
+        return false;
+    }
+    if (!us::EnsureFatDir(kUserCalendarDir))
+    {
+        SerialWrite("[calendar] save: cannot create CALENDAR directory\n");
+        return false;
+    }
+    if (!SaveToPaths(tmp, dst))
+        return false;
+    SerialWrite("[calendar] save: user calendar written (atomic via temp)\n");
+    return true;
+}
+
+bool CalendarLoad()
+{
+    namespace us = duetos::apps::user_scope;
+    (void)duetos::core::LoginDesktopFollowSession();
+    char user[duetos::core::kAuthNameMax];
+    char path[us::kUserScopePathCap];
+    if (!us::DesktopSessionUser(user, sizeof(user)) ||
+        !us::UserScopedPath(kUserCalendarDir, user, false, path, sizeof(path)))
+    {
+        duetos::arch::SerialWrite("[calendar] load: no desktop session\n");
+        return false;
+    }
+    return LoadFromPath(path);
 }
 
 void CalendarPersistSelfTest()
@@ -1504,9 +1624,9 @@ void CalendarPersistSelfTest()
         return;
     }
     fat::DirEntry existing;
-    if (fat::Fat32LookupPath(v, kSaveFile, &existing))
+    if (fat::Fat32LookupPath(v, kTestFile, &existing))
     {
-        SerialWrite("[calendar] persist self-test SKIP (CALENDAR.TXT exists)\n");
+        SerialWrite("[calendar] persist self-test SKIP (CALST.TXT exists)\n");
         return;
     }
     // Snapshot live state so the test never destroys it.
@@ -1519,10 +1639,10 @@ void CalendarPersistSelfTest()
     bool pass = true;
     if (!CalendarAddEvent(2026, 5, 7, "PERSIST_TEST"))
         pass = false;
-    if (!CalendarSave())
+    if (!SaveToPaths(kTestTmp, kTestFile))
         pass = false;
     g_event_count = 0;
-    if (pass && !CalendarLoad())
+    if (pass && !LoadFromPath(kTestFile))
         pass = false;
     if (pass && (g_event_count != 1 || !CalendarHasEvent(2026, 5, 7)))
         pass = false;
@@ -1532,8 +1652,26 @@ void CalendarPersistSelfTest()
     if (pass && (tbuf[0] != 'P' || tbuf[1] != 'E' || tbuf[2] != 'R'))
         pass = false;
 
+    // Two synthetic users' paths: one user's calendar is not another's.
+    char alice[duetos::apps::user_scope::kUserScopePathCap];
+    char bob[duetos::apps::user_scope::kUserScopePathCap];
+    if (!duetos::apps::user_scope::UserScopedPath(kUserCalendarDir, "alice", false, alice, sizeof(alice)) ||
+        !duetos::apps::user_scope::UserScopedPath(kUserCalendarDir, "bob", false, bob, sizeof(bob)))
+        pass = false;
+    bool same = true;
+    for (u32 i = 0; alice[i] != '\0' || bob[i] != '\0'; ++i)
+    {
+        if (alice[i] != bob[i])
+        {
+            same = false;
+            break;
+        }
+    }
+    if (same)
+        pass = false;
+
     // Cleanup: drop the test file + restore the live table.
-    fat::Fat32DeleteAtPath(v, kSaveFile);
+    fat::Fat32DeleteAtPath(v, kTestFile);
     g_event_count = saved_count;
     for (u32 i = 0; i < saved_count; ++i)
         g_events[i] = saved[i];

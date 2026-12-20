@@ -3213,10 +3213,9 @@ void BootBringupDevices(bool force_net_smoke)
     // still toggle back with M (memory).
     duetos::apps::files::FilesPromoteToDisk();
 
-    // Restore the saved Calendar event table from CALENDAR.TXT if
-    // one exists. Silent no-op if the file isn't there — first-
-    // boot Calendar simply starts with an empty event store.
-    duetos::apps::calendar::CalendarLoad();
+    // The Calendar table is per user (CALENDAR/<8 hex>.TXT): there is no
+    // desktop session yet, so it is loaded when the login gate hands the
+    // desktop to a session (login.cpp HandDesktopTo), not here.
 
     if (!duetos::core::BootNoDiskWrite())
     {

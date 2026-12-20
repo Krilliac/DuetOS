@@ -25,6 +25,7 @@
 #include "security/login.h"
 
 #include "apps/browser.h"
+#include "apps/calendar.h"
 #include "apps/files.h"
 #include "apps/notes.h"
 #include "arch/x86_64/rtc.h"
@@ -306,21 +307,46 @@ void CopyName(char* dst, const char* src, u32 cap)
 // screen lock on the very session that owns it, and the same account
 // unlocks. A logout and a login, even by the same account, starts empty.
 // GAP: the browser's tabs, history, bookmarks (FAT root) and live page,
-// and the desktop clipboard, still pass to the next user; the cookie jar
+// and the desktop clipboard, still pass to the next user; a pre-per-user
+// CALENDAR.TXT at the FAT root stays on disk, unowned and never loaded; the cookie jar
 // file is one shared file, so clearing it also ends cookie persistence
 // across boots and across logout - revisit with per-user browser profiles
 // and a per-user cookie jar path in net/cookies.cpp. Saving the
 // cleared (empty) jar removes COOKIES.TXT and COOKIES.TMP without any
 // write or allocation; only a failed FAT delete (WARNed by cookies.cpp)
 // can leave the previous jar on disk.
+//
+// Every desktop app that keeps session-scoped state in RAM has one row in
+// kDesktopScrubHooks; LoginDesktopScrubSelfTest pins the row names so a
+// dropped hook fails the boot self-test.
+struct DesktopScrubHook
+{
+    const char* name;
+    void (*reset)();
+};
+
+constexpr DesktopScrubHook kDesktopScrubHooks[] = {
+    {"notes", &duetos::apps::notes::NotesResetForLogout},
+    {"files", &duetos::apps::files::FilesResetForLogout},
+    {"calendar", &duetos::apps::calendar::CalendarResetForLogout},
+};
+
+// In-RAM desktop app state of one session. No I/O.
+void ScrubDesktopAppState()
+{
+    for (const DesktopScrubHook& hook : kDesktopScrubHooks)
+    {
+        hook.reset();
+    }
+}
+
 void ScrubDesktopState()
 {
     duetos::net::CookieJarClear();
     if (!duetos::net::CookieJarSave())
         KLOG_WARN("login", "desktop handover: cookie jar file not rewritten; the previous jar may remain on disk");
     duetos::apps::browser::BrowserPurgeHttpState(AuthCurrentSession().generation);
-    duetos::apps::notes::NotesResetForLogout();
-    duetos::apps::files::FilesResetForLogout();
+    ScrubDesktopAppState();
 }
 
 void BindDesktopToSession(u64 generation, const char* user)
@@ -345,6 +371,11 @@ void HandDesktopTo(const char* user)
         KLOG_INFO("login", "desktop handed to a new session: cookie jar cleared, notes buffer empty");
     }
     BindDesktopToSession(session.generation, user);
+    if (!unlocked_same_session)
+    {
+        // The new user's own calendar (silent when they have none).
+        (void)duetos::apps::calendar::CalendarLoad();
+    }
 }
 
 // The gate's submit: credentials (or the forced change), then, once a
@@ -1119,6 +1150,12 @@ bool LoginDesktopFollowSession()
         }
     }
     BindDesktopToSession(session.generation, user);
+    if (user[0] != '\0')
+    {
+        // The session user's own calendar (silent when they have none). Bound
+        // above, so the load's own follow-session check returns at once.
+        (void)duetos::apps::calendar::CalendarLoad();
+    }
     if (drop)
     {
         KLOG_INFO("login", "desktop session changed outside the gate: cookie jar cleared, notes buffer empty");
