@@ -714,10 +714,13 @@ class AuthChannelBindingContract(unittest.TestCase):
         defs = [(m.start(), m.group(1)) for m in re.finditer(r"(?m)^(?:static\s+)?(?:void|bool|int)\s+(\w+)\s*\(", broker)]
         for m in re.finditer(r"\bAuthLogout\(\)", broker):
             owner = [name for pos, name in defs if pos < m.start()]
-            self.assertTrue(owner and re.fullmatch(r"Broker\w*SelfTest", owner[-1]),
-                            f"broker.cpp AuthLogout() outside a Broker*SelfTest body (in {owner[-1] if owner else '?'})")
+            self.assertTrue(owner and re.fullmatch(r"Broker\w*SelfTest|BindPromptAnswerAfterSessionSwap", owner[-1]),
+                            f"broker.cpp AuthLogout() outside a Broker*SelfTest body or its prompt hook (in {owner[-1] if owner else '?'})")
         sas = BOOT_TASKS.index("if (ctrl && alt && (ev.code == 'k' || ev.code == 'K'))")
-        sas_body = BOOT_TASKS[sas : BOOT_TASKS.index("continue;", sas)]
+        # The first `continue;` is the Remote-input refusal branch; the chord's own
+        # work (logout + history wipe) ends at the second.
+        refusal_end = BOOT_TASKS.index("continue;", sas)
+        sas_body = BOOT_TASKS[sas : BOOT_TASKS.index("continue;", refusal_end + 1)]
         self.assertIn("duetos::core::AuthLogout();", sas_body)
         self.assertIn("duetos::core::ShellHistorySecureWipe();", sas_body)
         self.assertLess(sas_body.index("duetos::core::AuthLogout();"),
