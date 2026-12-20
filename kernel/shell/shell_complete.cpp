@@ -362,17 +362,16 @@ void ShellTabComplete()
     const char saved = line[first_ws];
     line[first_ws] = '\0';
     const bool path_cmd =
-        StrEq(line, "ls") || StrEq(line, "cat") || StrEq(line, "touch") || StrEq(line, "rm") ||
-        StrEq(line, "cp") || StrEq(line, "mv") || StrEq(line, "wc") || StrEq(line, "head") ||
-        StrEq(line, "tail") || StrEq(line, "source") || StrEq(line, ".") || StrEq(line, "grep") ||
-        StrEq(line, "sort") || StrEq(line, "uniq") || StrEq(line, "readelf") || StrEq(line, "hexdump") ||
-        StrEq(line, "stat") || StrEq(line, "tac") || StrEq(line, "nl") || StrEq(line, "rev") ||
-        StrEq(line, "checksum") || StrEq(line, "basename") || StrEq(line, "dirname") || StrEq(line, "du") ||
-        StrEq(line, "mkdir") || StrEq(line, "rmdir") || StrEq(line, "truncate") ||
-        StrEq(line, "realpath") || StrEq(line, "exec") || StrEq(line, "linuxexec") ||
-        StrEq(line, "peexec") || StrEq(line, "unzip") || StrEq(line, "sha256sum") ||
-        StrEq(line, "shasum") || StrEq(line, "base64") || StrEq(line, "xxd") || StrEq(line, "crc32") ||
-        StrEq(line, "cmp") || StrEq(line, "tee") || StrEq(line, "script");
+        StrEq(line, "ls") || StrEq(line, "cat") || StrEq(line, "touch") || StrEq(line, "rm") || StrEq(line, "cp") ||
+        StrEq(line, "mv") || StrEq(line, "wc") || StrEq(line, "head") || StrEq(line, "tail") || StrEq(line, "source") ||
+        StrEq(line, ".") || StrEq(line, "grep") || StrEq(line, "sort") || StrEq(line, "uniq") ||
+        StrEq(line, "readelf") || StrEq(line, "hexdump") || StrEq(line, "stat") || StrEq(line, "tac") ||
+        StrEq(line, "nl") || StrEq(line, "rev") || StrEq(line, "checksum") || StrEq(line, "basename") ||
+        StrEq(line, "dirname") || StrEq(line, "du") || StrEq(line, "mkdir") || StrEq(line, "rmdir") ||
+        StrEq(line, "truncate") || StrEq(line, "realpath") || StrEq(line, "exec") || StrEq(line, "linuxexec") ||
+        StrEq(line, "peexec") || StrEq(line, "unzip") || StrEq(line, "sha256sum") || StrEq(line, "shasum") ||
+        StrEq(line, "base64") || StrEq(line, "xxd") || StrEq(line, "crc32") || StrEq(line, "cmp") ||
+        StrEq(line, "tee") || StrEq(line, "script");
     line[first_ws] = saved;
 
     if (path_cmd)

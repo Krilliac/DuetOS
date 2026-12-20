@@ -197,10 +197,12 @@ bool SecondFinishedWhileFirstParked(ShellHoldPoint point, First first, Second se
     const bool parked = WaitParked();
     EXPECT_TRUE(parked);
     std::atomic<bool> b_done{false};
-    std::thread b([&] {
-        second();
-        b_done.store(true);
-    });
+    std::thread b(
+        [&]
+        {
+            second();
+            b_done.store(true);
+        });
     // Long enough for B to finish when nothing stops it (it is a few
     // instructions); a blocked B is still blocked after it.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
@@ -272,7 +274,8 @@ void TestConcurrentEditorsKeepTheLineConsistent()
         return; // unfixed code: already failed above
     SetLine("");
     std::atomic<bool> go{false};
-    auto editor = [&](u32 seed) {
+    auto editor = [&](u32 seed)
+    {
         while (!go.load())
             std::this_thread::yield();
         u32 x = seed;
@@ -287,15 +290,17 @@ void TestConcurrentEditorsKeepTheLineConsistent()
     };
     std::thread t1(editor, 1u);
     std::thread t2(editor, 2u);
-    std::thread t3([&] {
-        while (!go.load())
-            std::this_thread::yield();
-        for (u32 i = 0; i < 400u; ++i)
+    std::thread t3(
+        [&]
         {
-            duetos::core::ShellInterruptLine();
-            std::this_thread::yield();
-        }
-    });
+            while (!go.load())
+                std::this_thread::yield();
+            for (u32 i = 0; i < 400u; ++i)
+            {
+                duetos::core::ShellInterruptLine();
+                std::this_thread::yield();
+            }
+        });
     go.store(true);
     t1.join();
     t2.join();
