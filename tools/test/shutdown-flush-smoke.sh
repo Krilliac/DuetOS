@@ -44,10 +44,18 @@ LOG="${SF_LOG:-$(mktemp "${TMPDIR:-/tmp}/shutdown-flush-XXXX.log")}"
 GUEST_PGID=""
 cleanup()
 {
-    if [[ -n "${GUEST_PGID}" ]]; then
+    local self_pgid
+    self_pgid="$(ps -o pgid= $$ 2>/dev/null | tr -d ' ')"
+    if [[ -n "${GUEST_PGID}" && "${GUEST_PGID}" != "${self_pgid}" ]]; then
         kill -TERM "-${GUEST_PGID}" 2>/dev/null || true
         sleep 1
         kill -KILL "-${GUEST_PGID}" 2>/dev/null || true
+    elif [[ -n "${GUEST_PID:-}" ]]; then
+        # Never signal our own process group (it would kill this script and
+        # the CI step shell); fall back to the guest pid alone.
+        kill -TERM "${GUEST_PID}" 2>/dev/null || true
+        sleep 1
+        kill -KILL "${GUEST_PID}" 2>/dev/null || true
     fi
 }
 trap cleanup EXIT
@@ -74,8 +82,14 @@ setsid env DUETOS_PRESET="${PRESET}" DUETOS_QMP=1 \
     DUETOS_TIMEOUT="$((BOOT_TIMEOUT + PRESS_SECS + SHUTDOWN_TIMEOUT + 30))" \
     "${REPO_ROOT}/tools/qemu/run.sh" >"${LOG}" 2>&1 &
 GUEST_PID=$!
-GUEST_PGID="$(ps -o pgid= "${GUEST_PID}" 2>/dev/null | tr -d ' ')"
-[[ -n "${GUEST_PGID}" ]] || fail "could not determine the guest process group"
+# setsid may not have called setsid() yet: wait (up to ~5 s) until the guest is
+# its own group leader, otherwise ps reports OUR pgid and cleanup would kill us.
+for _ in $(seq 1 50); do
+    pgid_now="$(ps -o pgid= "${GUEST_PID}" 2>/dev/null | tr -d ' ')"
+    [[ "${pgid_now}" == "${GUEST_PID}" ]] && { GUEST_PGID="${pgid_now}"; break; }
+    sleep 0.1
+done
+[[ -n "${GUEST_PGID}" ]] || fail "guest did not become its own process group leader within 5s"
 
 qmp() { DUETOS_PRESET="${PRESET}" "${REPO_ROOT}/tools/qemu/qmp.sh" "$@" 2>/dev/null; }
 has() { grep -qF -- "$1" "${LOG}" 2>/dev/null; }
