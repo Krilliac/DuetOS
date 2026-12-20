@@ -208,6 +208,7 @@
 #include "drivers/storage/block.h"
 #include "drivers/storage/nvme.h"
 #include "drivers/storage/raid.h"
+#include "drivers/storage/sdhci_pci.h"
 #include "fs/boot_slot.h"
 #include "fs/duetfs.h"
 #include "fs/exfat.h"
@@ -2908,6 +2909,27 @@ void BootBringupDevices(bool force_net_smoke)
     SerialWrite("[boot] Bringing up AHCI controller(s).\n");
     duetos::drivers::storage::AhciInit();
     DUETOS_BOOT_SELFTEST(duetos::drivers::storage::AhciSelfTest());
+
+    // SD host controllers (PCI 08h/05h). Before the GPT probe below so an SD
+    // card's partitions are probed and mounted like any other disk. The
+    // "sdhci" fault domain re-runs the bind after a teardown that resets
+    // each slot and frees its DMA window only once DMA is proven stopped.
+    // GAP: no S3 quiesce/resume for SD hosts (PowerSuspendRegister) -- revisit
+    // when S3 runs on a laptop with a card reader.
+    SerialWrite("[boot] Bringing up SD host controller(s).\n");
+    duetos::drivers::storage::sdhci::SdhciPciInit();
+    duetos::security::RegisterDriverDomain(
+        "sdhci",
+        []() -> ::duetos::core::Result<void>
+        {
+            duetos::drivers::storage::sdhci::SdhciPciInit();
+            return {};
+        },
+        []() -> ::duetos::core::Result<void>
+        {
+            duetos::drivers::storage::sdhci::SdhciPciTeardown();
+            return {};
+        });
 
     // Register S3 quiesce/resume callbacks for NVMe, AHCI, and NIC
     // backends. Each prepare hook refuses cleanly if I/O or a NIC
