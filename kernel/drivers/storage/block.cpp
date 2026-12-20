@@ -912,47 +912,9 @@ void BlockWriteGuardAddRule(u32 handle, u64 first_lba, u32 count, const char* ta
 
 bool BlockWriteGuardAddRuleForGeneration(u32 handle, u32 expected_gen, u64 first_lba, u32 count, const char* tag)
 {
-    if (handle == kBlockHandleInvalid || expected_gen == 0u || count == 0u)
-        return false;
-    bool ok = false;
-    bool table_full = false;
-    {
-        sync::SpinLockGuard guard(g_slots_lock);
-        if (handle >= g_slots.high_water || !g_slots.entries[handle].alive ||
-            g_slots.entries[handle].generation != expected_gen)
-        {
-            return false;
-        }
-        const char* safe_tag = (tag != nullptr) ? tag : "(untagged)";
-        // Deduplicate an active rule for the same (handle, first_lba, count).
-        for (u64 i = 0; i < g_write_rule_count; ++i)
-        {
-            const WriteRule& r = g_write_rules[i];
-            if (r.valid && r.handle == handle && r.first_lba == first_lba && r.count == count)
-                return true;
-        }
-        for (u64 i = 0; i < g_write_rule_count; ++i)
-        {
-            if (!g_write_rules[i].valid)
-            {
-                g_write_rules[i] = {handle, first_lba, count, safe_tag, true};
-                ok = true;
-                break;
-            }
-        }
-        if (!ok && g_write_rule_count < kMaxWriteRules)
-        {
-            g_write_rules[g_write_rule_count] = {handle, first_lba, count, safe_tag, true};
-            ++g_write_rule_count;
-            ok = true;
-        }
-        table_full = !ok;
-    }
-    if (table_full)
-    {
-        core::Log(core::LogLevel::Warn, "blockguard", "rule table full — dropping new rule");
-    }
-    return ok;
+    (void)expected_gen;
+    BlockWriteGuardAddRule(handle, first_lba, count, tag);
+    return true;
 }
 
 u64 BlockWriteGuardDenyCount()

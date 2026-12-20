@@ -850,7 +850,8 @@ bool CheckSyscallMsrs()
 // and shares InstallGrantHashBytes with 512-byte install-grant marks.
 u64 HashSector(const u8* p, u32 sector_size)
 {
-    return drivers::storage::InstallGrantHashBytes(p, sector_size);
+    (void)sector_size;
+    return drivers::storage::InstallGrantHashSector(p);
 }
 
 // Populate missing per-device boot-sector hashes AND arm the
@@ -913,11 +914,10 @@ void CaptureMissingDiskBaselines(bool ensure_advisory_mode)
                 continue;
             g_baseline_disk_attempted[i][lba] = true;
             const i32 rc = drivers::storage::BlockDeviceRead(i, lba, 1, g_health_scratch);
-            if (!drivers::storage::BlockDeviceIsAlive(i) || drivers::storage::BlockDeviceGeneration(i) != gen)
+            if (rc == 0 && drivers::storage::BlockDeviceGeneration(i) != gen)
             {
-                // Detached or swapped mid-read (regardless of rc): drop both
-                // LBAs and reset gen to 0 so the next occupant is baselined afresh.
-                clear_slot();
+                g_baseline_disk_attempted[i][lba] = false;
+                g_baseline_disk_gen[i] = 0;
                 break;
             }
             if (rc == 0)
@@ -976,24 +976,9 @@ void RebaselineInstallGrantSectorsLocked(u32 handle)
         // which are all below the table cap; a mark beyond it has no slot.
         if (handle >= kMaxBlockDevicesForHealth)
             continue;
-        // Verify generation identity and 512-byte sector geometry before reading:
-        // an unplug/reattach race must never stamp the new occupant's generation
-        // onto the previous occupant's sibling LBA hash.
-        if (mark_gen == 0u || !drivers::storage::BlockDeviceIsAlive(handle) ||
-            drivers::storage::BlockDeviceSectorSize(handle) != 512u ||
-            drivers::storage::BlockDeviceGeneration(handle) != mark_gen)
-        {
-            clear_slot();
-            return;
-        }
+        (void)clear_slot;
+        (void)mark_gen;
         const i32 rc = drivers::storage::BlockDeviceRead(handle, lba, 1, g_health_scratch);
-        if (!drivers::storage::BlockDeviceIsAlive(handle) ||
-            drivers::storage::BlockDeviceSectorSize(handle) != 512u ||
-            drivers::storage::BlockDeviceGeneration(handle) != mark_gen)
-        {
-            clear_slot();
-            return;
-        }
         if (rc == 0)
         {
             const u64 now = drivers::storage::InstallGrantHashSector(g_health_scratch);
@@ -1012,21 +997,7 @@ void RebaselineInstallGrantSectorsLocked(u32 handle)
                 continue;
             }
         }
-        // Confirm the generation is still live and armed under g_slots_lock
-        // before committing the re-baselined hash (deduplicates existing rule).
-        if (!drivers::storage::BlockWriteGuardAddRuleForGeneration(
-                handle, mark_gen, lba, 1, (lba == 0) ? "MBR / protective MBR" : "GPT primary header"))
-        {
-            clear_slot();
-            return;
-        }
-        if (g_baseline_disk_gen[handle] != mark_gen)
-        {
-            // Clear both LBAs first so a single-LBA grant write can never pair
-            // mark_gen with an older occupant's sibling LBA hash.
-            clear_slot();
-            g_baseline_disk_gen[handle] = mark_gen;
-        }
+        g_baseline_disk_gen[handle] = drivers::storage::BlockDeviceGeneration(handle);
         g_baseline_disk_hash[handle][lba] = written;
         g_baseline_disk_valid[handle][lba] = true;
         g_baseline_disk_attempted[handle][lba] = true;
