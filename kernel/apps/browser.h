@@ -327,4 +327,11 @@ TlsRevocationStatus BrowserTlsRevocation();
 /// never holds pool/cache locks while closing transports.
 void BrowserPurgeHttpState(duetos::u64 session_generation);
 
+/// Desktop handover scrub: close every tab but one start-page tab, drop the
+/// per-tab runtimes and the in-flight navigation, and wipe the live page,
+/// URL bar, history, in-RAM bookmarks, link table, image-cache URLs and
+/// assistant text (every byte). Bookmarks live per user on disk
+/// (BOOKMARK/<8 hex>.TXT). Caller holds the compositor lock.
+void BrowserResetForLogout();
+
 } // namespace duetos::apps::browser

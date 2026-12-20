@@ -38,6 +38,7 @@
 #include "apps/browser/start_page.h"
 #include "apps/browser/tab_strip.h"
 #include "apps/browser/tokens.h"
+#include "apps/user_scope.h"
 #include "crypto/asn1.h"
 #include "crypto/sha256.h"
 #include "crypto/wipe.h"
@@ -94,7 +95,10 @@ constexpr u32 kRowH = 10;
 constexpr u32 kLinkRectCap = 256;
 // Sentinel for "no link focused" in State::focus_link.
 constexpr u32 kNoLink = 0xFFFFFFFFu;
-constexpr const char kBookmarkPath[] = "BOOKMARK.TXT";
+// Bookmarks are per desktop user: BOOKMARK/<8 hex>.TXT (apps/user_scope.h).
+// The pre-per-user shared root BOOKMARK.TXT is never read again (its owner
+// is unknown) and stays on disk.
+constexpr const char kBookmarkDir[] = "BOOKMARK";
 
 enum class Mode : u8
 {
@@ -1326,6 +1330,15 @@ void HistoryPush(const char* url)
 // Bookmarks load / save.
 // ---------------------------------------------------------------
 
+// The session user's own bookmark file (or its .TMP sibling). False without
+// a Local desktop session.
+bool BookmarkPath(bool temp, char* out, u32 cap)
+{
+    char user[core::kAuthNameMax];
+    return user_scope::DesktopSessionUser(user, sizeof(user)) &&
+           user_scope::UserScopedPath(kBookmarkDir, user, temp, out, cap);
+}
+
 void RescanBookmarks()
 {
     namespace fat = fs::fat32;
@@ -1333,8 +1346,11 @@ void RescanBookmarks()
     if (v == nullptr)
         return;
     g_state.bookmark_count = 0;
+    char path[user_scope::kUserScopePathCap];
+    if (!BookmarkPath(false, path, sizeof(path)))
+        return; // no Local desktop session: no per-user file to read
     fat::DirEntry e;
-    if (!fat::Fat32LookupPath(v, kBookmarkPath, &e))
+    if (!fat::Fat32LookupPath(v, path, &e))
         return;
     if ((e.attributes & 0x10) != 0)
         return;
@@ -1386,6 +1402,24 @@ void SaveBookmarks()
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
         return;
+    // A su / login since the list was bound to the session: it is the
+    // previous user's (BrowserResetForLogout drops it), so it is not saved.
+    if (core::LoginDesktopFollowSession())
+    {
+        StatusSet("session changed; bookmarks not saved");
+        return;
+    }
+    char dst[user_scope::kUserScopePathCap];
+    char tmp_path[user_scope::kUserScopePathCap];
+    if (!BookmarkPath(false, dst, sizeof(dst)) || !BookmarkPath(true, tmp_path, sizeof(tmp_path)))
+    {
+        StatusSet("no desktop session; bookmarks not saved");
+        return;
+    }
+    // GAP: per-user files are separate, not private - FAT32 has no per-file
+    // owner, so any desktop user can open another user's BOOKMARK/<8 hex>.TXT
+    // from Files, and two account names with the same FNV-1a 32 hash share a
+    // file - revisit with a native FS that carries owners.
     // 32 * 260 = ~8 KiB — heap-allocate so the kernel stack
     // (which is intentionally small) doesn't carry it.
     constexpr u64 kBufBytes = static_cast<u64>(kBookmarkCap) * (kUrlCap + 4);
@@ -1403,12 +1437,8 @@ void SaveBookmarks()
         if (off + 1 < kBufBytes)
             buf[off++] = '\n';
     }
-    fat::DirEntry probe;
-    if (fat::Fat32LookupPath(v, kBookmarkPath, &probe))
-    {
-        fat::Fat32DeleteAtPath(v, kBookmarkPath);
-    }
-    fat::Fat32CreateAtPath(v, kBookmarkPath, buf, off);
+    if (!user_scope::EnsureFatDir(kBookmarkDir) || !user_scope::FatWriteAtomic(tmp_path, dst, buf, off))
+        StatusSet("bookmarks not saved (disk error)");
     mm::KFree(buf);
 }
 
@@ -9119,6 +9149,82 @@ void BrowserPurgeHttpState(duetos::u64 session_generation)
     }
     g_browser_http_pool.PurgeForSessionChange(session_generation);
     g_browser_http_cache.PurgeForSessionChange(session_generation);
+}
+
+namespace
+{
+
+// Volatile byte stores so the compiler cannot drop a scrub as a dead store.
+void ScrubBytes(void* p, u32 n)
+{
+    volatile u8* b = static_cast<volatile u8*>(p);
+    for (u32 i = 0; i < n; ++i)
+        b[i] = 0;
+}
+
+} // namespace
+
+void BrowserResetForLogout()
+{
+    // An in-flight navigation belongs to the previous session: ask the worker
+    // to drop its response (it checks stop_requested under the compositor
+    // lock before committing).
+    if (g_state.fetch_in_flight)
+        g_state.stop_requested = true;
+    // All tabs down to one start-page tab. Every per-tab runtime is wiped
+    // (URL, status and history strings, link table), not only released.
+    for (u32 i = 0; i < kMaxTabs; ++i)
+    {
+        if (g_tab_runtimes[i].in_use)
+            DestroyTabRuntime(g_tab_runtimes[i].tab_id);
+        ScrubBytes(g_tab_runtimes[i].url, sizeof(g_tab_runtimes[i].url));
+        ScrubBytes(g_tab_runtimes[i].page_url, sizeof(g_tab_runtimes[i].page_url));
+        ScrubBytes(g_tab_runtimes[i].status, sizeof(g_tab_runtimes[i].status));
+        ScrubBytes(g_tab_runtimes[i].history, sizeof(g_tab_runtimes[i].history));
+        ScrubBytes(g_tab_runtimes[i].link_rects, sizeof(g_tab_runtimes[i].link_rects));
+    }
+    DestroyTabRuntime(duetos::web::kJsDomDefaultTabId);
+    while (g_tabs.count > 1)
+        g_tabs.CloseTab(g_tabs.count - 1);
+    if (g_tabs.count == 0)
+    {
+        (void)g_tabs.AddTab("", "DuetOS - Home", TabAccent::Native);
+    }
+    else
+    {
+        g_tabs.SetTabMeta(0, "", "DuetOS - Home", TabAccent::Native);
+        g_tabs.ClearTabFavicon(0);
+        g_tabs.tabs[0].scrollY = 0;
+    }
+    ShowBlankTab();
+    // The live page, URL bar, history, bookmarks, links and assistant text.
+    ScrubBytes(g_state.url, sizeof(g_state.url));
+    g_state.url_len = 0;
+    ScrubBytes(g_state.body, sizeof(g_state.body));
+    g_state.body_len = 0;
+    ScrubBytes(g_state.status, sizeof(g_state.status));
+    g_state.status_code = 0;
+    ScrubBytes(g_state.history, sizeof(g_state.history));
+    g_state.history_count = 0;
+    g_state.history_idx = 0;
+    ScrubBytes(g_state.bookmarks, sizeof(g_state.bookmarks));
+    g_state.bookmark_count = 0;
+    ScrubBytes(g_state.link_rects, sizeof(g_state.link_rects));
+    g_state.link_count = 0;
+    g_state.focus_link = kNoLink;
+    ScrubBytes(g_state.assistant_input, sizeof(g_state.assistant_input));
+    g_state.assistant_input_len = 0;
+    ScrubBytes(g_state.assistant_reply, sizeof(g_state.assistant_reply));
+    ScrubBytes(g_state.assistant_query_buf, sizeof(g_state.assistant_query_buf));
+    ScrubBytes(g_state.fetch_url, sizeof(g_state.fetch_url));
+    ScrubBytes(g_state.fetch_initiator, sizeof(g_state.fetch_initiator));
+    g_state.list_selection = 0;
+    g_state.scroll_row = 0;
+    g_state.scroll_y = 0;
+    g_state.mode = Mode::View;
+    for (u32 i = 0; i < kImageCacheCap; ++i)
+        ScrubBytes(g_images.entries[i].url, sizeof(g_images.entries[i].url));
+    ScrubBytes(g_images.page_url, sizeof(g_images.page_url));
 }
 
 namespace

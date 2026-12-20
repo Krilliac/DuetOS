@@ -309,13 +309,13 @@ void CopyName(char* dst, const char* src, u32 cap)
 // Only one case keeps the state across the gate: it was raised by the
 // screen lock on the very session that owns it, and the same account
 // unlocks. A logout and a login, even by the same account, starts empty.
-// GAP: the browser's tabs, history, bookmarks (FAT root) and live page,
-// still pass to the next user; the desktop Terminal's shell task keeps its
-// cwd/env/history; a pre-per-user
-// CALENDAR.TXT at the FAT root stays on disk, unowned and never loaded; the cookie jar
-// file is one shared file, so clearing it also ends cookie persistence
-// across boots and across logout - revisit with per-user browser profiles
-// and a per-user cookie jar path in net/cookies.cpp. Saving the
+// GAP: the cookie jar file is one shared file, so clearing it also ends
+// cookie persistence across boots and across logout - revisit with per-user
+// browser profiles and a per-user cookie jar path in net/cookies.cpp. The
+// desktop Terminal's shell task keeps its cwd/env/history across a user
+// switch (only its visible scrollback is scrubbed). The pre-per-user shared
+// CALENDAR.TXT and BOOKMARK.TXT at the FAT root stay on disk, unowned and
+// never loaded. Saving the
 // cleared (empty) jar removes COOKIES.TXT and COOKIES.TMP without any
 // write or allocation; only a failed FAT delete (WARNed by cookies.cpp)
 // can leave the previous jar on disk.
@@ -333,6 +333,7 @@ constexpr DesktopScrubHook kDesktopScrubHooks[] = {
     {"notes", &duetos::apps::notes::NotesResetForLogout},
     {"files", &duetos::apps::files::FilesResetForLogout},
     {"calendar", &duetos::apps::calendar::CalendarResetForLogout},
+    {"browser", &duetos::apps::browser::BrowserResetForLogout},
     {"terminal", &duetos::apps::terminal::TerminalResetForLogout},
     {"calculator", &duetos::apps::calculator::CalculatorResetForLogout},
     {"notify", &duetos::apps::notify_center::NotifyCenterResetForLogout},
@@ -1093,8 +1094,8 @@ void LoginDesktopScrubSelfTest()
     // Non-destructive: it only checks that the handover scrub table still
     // carries a hook for every desktop app that keeps session state. Each
     // hook's behaviour is covered by its own app test.
-    constexpr const char* kRequired[] = {"notes",      "files",  "calendar", "terminal",
-                                         "calculator", "notify", "clipboard"};
+    constexpr const char* kRequired[] = {"notes",    "files",  "calendar", "browser",
+                                         "terminal", "calculator", "notify", "clipboard"};
     u32 fail = 0;
     u32 bit = 1;
     for (const char* name : kRequired)
