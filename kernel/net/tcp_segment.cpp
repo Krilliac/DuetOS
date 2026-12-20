@@ -641,7 +641,7 @@ bool SendSegment(Tcb& t, u8 flags, u32 seq, u32 ack, const u8* payload, u32 payl
     tcp[17] = u8(ck & 0xFF);
 
     const bool ok =
-        NetStackTransmit(t.interface_binding, frame, frame_len);
+        NetStackIpv4EgressClaim(ip, u64(ip_total)) || NetStackTransmit(t.interface_binding, frame, frame_len);
     if (ok)
     {
         ++g_stats.segs_tx;

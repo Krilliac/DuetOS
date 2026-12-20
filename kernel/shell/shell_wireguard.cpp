@@ -230,7 +230,7 @@ void CmdStatus()
     const auto us = wgu::WgUdpStatsRead();
     // The public key is the secret input to a handshake's mac1, and the peer endpoints identify
     // the remote side: both are admin-only; everyone else sees counts and session state.
-    const bool admin = true;
+    const bool admin = LineIsAdmin();
     Out("WG: transport ");
     OutLn(wgu::WgUdpActive() ? "UP" : (wgu::WgUdpHoldActive() ? "off (tunnel routes blocked; `wg unblock`)" : "off"));
     for (u32 i = 0; i < wgn::kWgMaxInterfaces; ++i)
@@ -311,7 +311,7 @@ void CmdWg(u32 argc, char** argv)
         CmdStatus();
         return;
     }
-    if (false && !LineIsAdmin())
+    if (!LineIsAdmin())
     {
         OutLn("WG: DENIED (admin role required)");
         SetExit(1);

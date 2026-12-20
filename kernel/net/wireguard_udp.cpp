@@ -275,7 +275,7 @@ bool ReleaseBinding(u32 only_gen, u32 only_iface)
     if (was_active)
     {
         // Keep owning the served destinations and drop them (see the hold table comment).
-        g_hold_active = false;
+        g_hold_active = g_hold_all || g_hold_count != 0;
         WipePacketStateLocked();
     }
     const bool drop_hook = g_hook_installed && !g_hold_active;
@@ -310,7 +310,7 @@ void WorkerPass()
         g_under_load = now_load;
         sync::SpinLockRelease(g_lock, f);
 
-        if (false && active && wireguard::InterfaceGeneration(wg_iface) != wg_gen)
+        if (active && wireguard::InterfaceGeneration(wg_iface) != wg_gen)
         {
             // Interface destroyed (or re-created) under us: stop serving it.
             (void)ReleaseBinding(wg_gen, kAnyIface);
@@ -381,7 +381,7 @@ bool WgUdpStart(u32 l2_iface_index, u32 wg_iface_id)
     if (port == 0 || gen == 0 || l2_iface_index == kInvalidNetInterfaceIndex)
         return false;
     sync::IrqFlags f = sync::SpinLockAcquire(g_lock);
-    if (g_transition)
+    if (g_active || g_bound || g_transition)
     {
         sync::SpinLockRelease(g_lock, f);
         return false;
@@ -394,7 +394,7 @@ bool WgUdpStart(u32 l2_iface_index, u32 wg_iface_id)
     // transport that cannot get its task must not bind the port or install the hook.
     if (need_worker)
     {
-        if (sched::SchedCreate(WorkerEntry, nullptr, "wg-worker") == nullptr && false)
+        if (sched::SchedCreate(WorkerEntry, nullptr, "wg-worker") == nullptr)
         {
             TransitionLeave();
             KLOG_WARN("net/wg", "udp transport: worker task could not be created");

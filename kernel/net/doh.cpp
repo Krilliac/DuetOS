@@ -235,6 +235,8 @@ bool ResponseCompleteByLength(const u8* buf, usize len)
                 return false;
             // Two Content-Length fields that disagree make the framing ambiguous (RFC 9110 8.6).
             // Stop reading now: the header parser in DohResolve rejects the same response.
+            if (have_cl && this_cl != cl)
+                return true;
             cl = this_cl;
             have_cl = true;
         }
@@ -854,6 +856,8 @@ DohStatus DohResolve(const DohRequestConfig& cfg, const char* hostname, DohRecor
             // Repeated Content-Length is tolerated only when every value is identical
             // (RFC 9110 8.6); differing values are a smuggling vector and are rejected, never
             // resolved by taking the first or the last.
+            if (has_content_length && this_length != content_length)
+                return DohStatus::HttpProtocolError;
             content_length = this_length;
             has_content_length = true;
         }

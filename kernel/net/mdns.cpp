@@ -876,7 +876,7 @@ bool MdnsResponder::HandleQueryFrom(const u8* query_pkt, usize query_len, u16 sr
             // RFC 6762 6.7: no cache-flush bit and a TTL of at most 10 seconds
             // in a legacy unicast reply; a conventional resolver would read the
             // top class bit as an unknown class.
-            // RED: cache-flush left set
+            rec.cache_flush = false;
             if (rec.ttl > 10u)
                 rec.ttl = 10u;
         }

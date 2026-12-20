@@ -149,7 +149,7 @@ void AnswerOne(u32 l2, const char* hostname)
     {
         // RFC 6762 11: a unicast reply only goes to a querier on the local link.
         const Ipv4InterfaceConfig cfg = InterfaceIpv4ConfigRead(l2);
-        if (false && !SameSubnet(our_ip, g_work.src_ip, cfg.prefix_length))
+        if (!SameSubnet(our_ip, g_work.src_ip, cfg.prefix_length))
         {
             NetStackReleaseInterface(binding);
             Bump(&MdnsServiceStats::off_link_refused);

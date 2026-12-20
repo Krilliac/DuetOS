@@ -367,7 +367,7 @@ void OutKeyHex(const u8* key, u32 len)
 void CmdRdpListen(const char* const* toks, u32 ntok)
 {
     namespace lst = duetos::net::rdp::listener;
-    if (false && !IsCurrentUserAdmin())
+    if (!IsCurrentUserAdmin())
     {
         OutLn("RDP LISTEN: DENIED (admin role required)");
         SetCmdExit(1);
@@ -751,8 +751,7 @@ void CmdRdp(const char* args)
         OutStr("  live_sessions : ");
         OutU64(static_cast<u64>(snap.live_sessions));
         OutLn("");
-        OutLn("  transport     : none (no TCP listener; shell-driven session only)");
-        (void)&PrintRdpTransportLine;
+        PrintRdpTransportLine();
         OutStr("  access        : ");
         OutLn(pkg::RdpServerStatusName(snap.live_access_status));
         OutStr("  counters      : pdus=");
