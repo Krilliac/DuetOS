@@ -21,7 +21,7 @@ directly.
 |-------|------|-----------------|
 | PCI bus | `kernel/drivers/pci/` | PCIe enumeration |
 | VirtIO | `kernel/drivers/virtio/` | Shared transport + virtio-rng, virtio-blk, virtio-net (virtqueues + I/O) |
-| Storage | `kernel/drivers/storage/` | NVMe, AHCI, RAID, SDHCI (`sdhci_blk`) |
+| Storage | `kernel/drivers/storage/` | NVMe, AHCI, RAID, SDHCI (`sdhci_blk`; PCI 08h/05h binding in `sdhci_pci`) |
 | USB | `kernel/drivers/usb/` | xHCI host + HID/MSC/CDC-ECM/RNDIS/UAC/UVC/Printer/BTUSB + USB4 Connection Manager (`usb4_pci` NHI) |
 | Network | `kernel/drivers/net/` | AMD PCnet and exact-identity RTL8125 (wired); mt76 / iwlwifi / rtl88xx / bcm43xx / ath9k_htc (wireless shells) |
 | GPU | `kernel/drivers/gpu/` | virtio-gpu; Intel/AMD discovery + bring-up; NVIDIA discovery-only (GSP staging, no GPU register writes) |

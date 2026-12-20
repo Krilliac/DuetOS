@@ -18,17 +18,19 @@
  *   pre-PCIe systems. Both paths funnel through `PciCfgRead*`
  *   so callers never branch.
  *
- *   Class-code dispatch lives here too: GPUs (class 0x03) get
- *   forwarded to the GPU-driver probe chain, NVMe (0x01/0x08)
- *   to nvme.cpp, AHCI (0x01/0x06) to ahci.cpp, etc. The probe
- *   chain is per-class, not per-vendor — first matching
- *   driver wins, then enumeration moves on.
+ *   There is no class-code dispatch here: each driver walks the
+ *   cached table itself (PciDeviceCount + PciDeviceSnapshot) from
+ *   its own Init and claims the class it drives -- NVMe
+ *   (0x01/0x08) in nvme.cpp, AHCI (0x01/0x06) in ahci.cpp, SD hosts
+ *   (0x08/0x05) in sdhci_pci.cpp, GPUs (0x03) in drivers/gpu, etc.
  *
  * WHY THIS FILE IS LARGE
- *   Every probe path lives here (one per class we drive). Each
- *   is short but the count adds up. The shell `pci` command's
- *   pretty-printer also lives here so it can read the same
- *   class-code lookup tables without exporting them.
+ *   Both config-access paths (ECAM and 0xCF8/0xCFC), the MCFG
+ *   ECAM window mapping, the bus walk and the device-table cycle
+ *   lock, capability / extended-capability walks, BAR sizing,
+ *   MSI-X table mapping and routing, and the shell `pci`
+ *   command's pretty-printer (which reads the same class-code
+ *   lookup tables without exporting them).
  */
 
 #include "drivers/pci/pci.h"

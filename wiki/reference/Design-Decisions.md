@@ -17350,3 +17350,13 @@ Rejected:
 - Pop-then-send. A failed TX (including "multiport port not routable yet") would lose the chunk and trip the kill switch during the PORT_ADD handshake.
 - Opt-in (`virtcon=klog`). It leaves the device input-only by default for no safety gain over COM1.
 - Routing a ConsoleMux session instead. That needs a mux output policy and input/output pairing; it can follow on top of this mirror.
+
+### SDHCI PCI binding: a bounce-only DMA window with a shadow ADMA2 table (2026-12-20, claude/fl-l18-pci-iommu-virtio)
+`sdhci_pci` binds class 08h/05h SD hosts. sdhci_blk moves data only by ADMA2 and builds its descriptor table inside `SdhciBlockDevice`, asking `SdhciDmaOps::virt_to_phys` for the address of both the data buffer and the table. Each slot gets one DMA-coherent window below 4 GiB in its device's domain (32 KiB bounce + one shadow-table page). `virt_to_phys` translates only bounce addresses; for the embedded table it copies the just-built table into the shadow page and returns that address (sdhci_blk builds the table before asking and programs the address only after). Everything else is refused, so the device can reach nothing but its window. Slots without ADMA2 are refused.
+
+Rejected:
+- The brief's SDMA plan (a bounce page as the only device-visible memory). sdhci_blk has no SDMA path; ADMA2 needs a descriptor table the device reads.
+- Allocating the whole `SdhciBlockDevice` in DMA-coherent memory so the embedded tables are device-visible. The struct holds `ctrl.ops` and `dma_ops` pointers to function tables; a device that can write them (its own domain) could redirect kernel calls.
+- Moving the ADMA2 tables out of `SdhciBlockDevice` (an external table pointer). It grows two already-oversized TUs and every synthetic-card user for the same effect the shadow copy gets in the glue.
+- Translating caller buffers directly (`VirtToPhys` plus a per-I/O `DmaMapRange`). It costs an IOMMU map and IOTLB flush per transfer and exposes whole caller pages; the 32 KiB copy is cheaper for SD speeds.
+- Accepting a CMD6 switch on its R1 alone. The status block has to be clocked out anyway (QEMU's card otherwise stays in sending-data and rejects the next read), and only its function-group-1 result says whether the switch took.

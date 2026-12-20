@@ -20,7 +20,7 @@ DuetOS storage stack today:
         |
 [ Block layer (light) ]                kernel/fs/block.{h,cpp}
         |
-[ Storage driver ]                     kernel/drivers/storage/{nvme,ahci}.cpp
+[ Storage driver ]                     kernel/drivers/storage/{nvme,ahci,sdhci_pci}.cpp
         |
 [ PCIe device ]
 ```
@@ -138,6 +138,52 @@ correctness.
   sleeping mutex) when MSI-X is unavailable. Boot self-test
   drives 3 concurrent patterned read/write lanes against `vblk0`
   and asserts the completions flowed through the ISR.
+
+## SDHCI (PCI SD host controllers)
+
+`kernel/drivers/storage/sdhci_pci.{h,cpp}` binds standard SD host
+controllers (PCI class 08h / subclass 05h, prog-if 00h or 01h) to the
+block layer; the controller and card state machine is the freestanding
+core in `sdhci.cpp` / `sdhci_blk.cpp`.
+
+- **Bring-up:** `SdhciPciInit` runs right after `AhciInit` and before the
+  GPT probe, so an SD card's partitions are probed and mounted like any
+  other disk. It decodes the Slot Information register (config 0x40),
+  maps each slot's 256-byte window (`MapMmioShared`), refuses a slot whose
+  Capabilities register lacks ADMA2 (sdhci_blk has no SDMA or PIO data
+  path), claims the function's DMA identity (`mm::DmaDeviceAttach`, tag
+  `sdhci`) before bus mastering, mounts the card and registers `sd0`,
+  `sd1`, ... One `[sdhci-pci] PASS|FAIL name=sdN lba0-read head=<hex>`
+  line per slot reads LBA 0 through the block layer into a buffer
+  poisoned with 0xA5.
+- **DMA model:** each slot owns one DMA-coherent window below 4 GiB in its
+  device's domain: a 32 KiB bounce buffer plus a shadow ADMA2 descriptor
+  page. `SdhciPciVirtToPhys` translates only bounce addresses; for the
+  device's embedded ADMA2 table it copies the freshly built table into the
+  shadow page and returns that address. Any other address (a caller
+  buffer, the `SdhciBlockDevice` struct, which holds kernel pointers) is
+  refused, so a misbehaving controller can only ever reach its window.
+  Caller data is copied through the bounce buffer in 64-sector chunks;
+  a per-slot sleeping mutex keeps one command in flight.
+- **CMD6:** the high-speed / UHS switch is a 64-byte PIO data command
+  (Buffer Data Port); the timing changes only when the switch status
+  reports that function group 1 took the requested function. (Sending
+  CMD6 without Data Present left QEMU's card in its sending-data state
+  and every later read failed.)
+- **Teardown** (`sdhci` fault domain): unregister, SRST_ALL each slot,
+  clear BME with readback, and free a window only once the reset
+  completed or BME reads clear; otherwise the window is kept on purpose
+  and the domain is destroyed fail-closed.
+- **IOMMU:** class 08h/05h is not on the legacy-identity allow-list, so
+  under `iommu=strict` the controller gets its own isolated domain.
+- **Proof:** `tests/host/test_sdhci_pci.cpp` (gates, translation, bounce
+  I/O over the synthetic controller with a fake ADMA2 engine) and
+  `tools/test/sdhci-pci-smoke.sh` (QEMU `sdhci-pci` + `sd-card`, stamped
+  LBA 0, plain and `iommu=strict`).
+- `// GAP:` polling completion only, with sdhci_blk's bounded register
+  polls (sized for QEMU, not for real cards at 400 kHz); no MSI, no
+  card-detect hot-plug sweep, no S3 quiesce/resume. Only QEMU's model has
+  run; vendor quirks (Ricoh, O2Micro, Realtek rtsx) are unverified.
 
 ## GPT v0
 
