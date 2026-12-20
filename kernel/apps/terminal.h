@@ -125,7 +125,9 @@ void TerminalReset();
 
 /// Desktop handover scrub: wipe every session's cell grid and scrollback
 /// ring (every byte), reset cursor, attributes and the VT parser. The shell
-/// task behind the Terminal keeps its cwd/env/history (GAP in terminal.cpp).
+/// history, edit line and session env are wiped by login.cpp
+/// (ShellHistorySecureWipe), not here. The shell task keeps its cwd, and a
+/// PTY / usershell bound to a session stays attached (GAPs in terminal.cpp).
 /// Caller holds the compositor lock.
 void TerminalResetForLogout();
 

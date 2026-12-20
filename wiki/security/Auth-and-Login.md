@@ -433,6 +433,59 @@ the console's session (nor a Remote one a drsh shell opened). The elevation
 prompts ignore Remote keys. Coalescing of mouse packets never folds a Remote
 packet into a Local one.
 
+The gate refuses every Remote entry, not only keys: `LoginFeedKey` (keys and
+the sign-in click), `LoginFocusUsername` / `LoginFocusPassword` (a click that
+moved the focus to the clear-text username field would expose the rest of a
+password the local user is typing), `LoginSwitchUser` and `LoginLock` all
+return early unless `DesktopInputChannel()` is Local.
+
+**Button state is per line** (`drivers/input/pointer_line_guard.h`). The
+release half of a click runs the action (`AppButton` fires on MouseUp), and
+the pointer is shared, so one shared "button was down" bit let a Remote press
+be completed by the next Local packet with no buttons, on the Local line. The
+mouse reader now takes every packet through `AcquireArbitratedPacket`:
+
+- a press is released only on the line that made it. When the other line's
+  packet arrives while a press is held, a zero-button packet is dispatched on
+  the Remote line first (the lower authority), then the new packet;
+- the local console has priority: while it really holds a button, Remote
+  packets are dropped. After a Local packet ended a Remote press, the client's
+  still-held button is ignored until it reports no buttons;
+- the widget table and the per-app pointer handlers keep their own pressed
+  state and miss packets while a drag, an overlay or the gate has the pointer.
+  They are fed only through one guarded path with its own record
+  (`PointerLineArbiter::apps`), and the cancel packet reaches them even then
+  (not at the gate: the cancel then waits until the gate is down);
+- if the Remote bind for the cancel packet fails, the Local packet behind it
+  is dropped, never delivered against the press.
+
+Tests: `tests/host/test_pointer_line_guard.cpp` (a model of the reader loop
+over the real arbiter and coalescer) and the reader wiring contract.
+
+**Deferred callbacks keep their line.** Dialog results and drops are run
+after the compositor lock is released, by whichever reader drains them. A
+dialog a Remote line opened or fed (key, character, click), and a drag a
+Remote line began or dropped, is marked; the drivers refuse to drain a marked
+item on the Local line, and the readers bind the Remote line around the drain
+(`DrainResolvedDialogOnItsLine` / `DrainResolvedDropOnItsLine`).
+
+Only Local input stamps the idle auto-lock clock (`InputActivityStamp`).
+
+Known limits (GAP):
+
+- Desktop Terminal text is bound to the Remote line only by the submitting
+  Enter. A line a drsh client typed and a local Enter submits, or a line the
+  client ran that a local user recalls from history, runs on the Local line.
+  COM1 text has a per-line mark and per-entry history origin
+  (`g_line_from_serial`); Remote text needs the same in `shell.cpp`.
+- A dialog opened by a worker task (not by an input event) carries no line,
+  even when a Remote click started the work; the local user's confirmation
+  then counts as Local.
+- Keyboard modifier state for mouse gestures (`WindowSetModifierState`) and
+  the desktop icon double-click counter are shared between the lines.
+- The pointer position is shared: a drsh client can move it under a local
+  user's click.
+
 ### Admin authority is per line
 
 There is one session slot, but admin authority belongs to the line a
@@ -684,9 +737,12 @@ name, the Notes scheme; `kernel/apps/user_scope.h`). They are loaded when the
 desktop is handed to a session and refuse to save without a Local session or
 after the session changed. The pre-per-user root `CALENDAR.TXT` and
 `BOOKMARK.TXT` are never read again (their owner is unknown) and stay on disk;
-an admin can rename one into the owner's hashed name by hand. The desktop
-Terminal's shell task keeps its cwd/env/history across a user switch (GAP in
-`terminal.cpp`).
+an admin can rename one into the owner's hashed name by hand. The shell
+history, the edit line and the session-owned env / aliases are wiped at every
+handover (`ShellHistorySecureWipe`). GAP (`terminal.cpp`): the desktop
+Terminal's shell task keeps its cwd across a user switch, and a Terminal tab
+bound to a PTY or a usershell keeps that program attached, so its later output
+is drawn for the next user.
 
 ## Known Limits / GAPs
 

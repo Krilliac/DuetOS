@@ -135,11 +135,13 @@ bool LoginHitTestPasswordField(u32 cx, u32 cy);
 
 /// Move keyboard focus to the username field and repaint the card
 /// so the focus indicator follows. No-op if the gate is not up in
-/// Gui mode.
+/// Gui mode, and no-op on a non-Local input line (DesktopInputChannel):
+/// a drsh client must not steer where the local user's keys land (the
+/// username field is drawn in clear text).
 void LoginFocusUsername();
 
 /// Move keyboard focus to the password field and repaint the card.
-/// No-op if the gate is not up in Gui mode.
+/// No-op if the gate is not up in Gui mode or the input line is not Local.
 void LoginFocusPassword();
 
 /// Re-open the gate for a caller that has already ended the session itself:
@@ -257,8 +259,9 @@ constexpr const char* DesktopLogoutRefusalText(DesktopLogoutResult result)
 // ---------------------------------------------------------------
 // Idle-timeout auto-lock.
 //
-// Every kbd / mouse ingest path stamps `InputActivityStamp` at
-// receive time. A dedicated `idle-lock` task wakes once a second,
+// Every local kbd / mouse ingest path stamps `InputActivityStamp` at
+// receive time (input the drsh desktop channel injects does not: a
+// remote client must not hold off the lock of the local session). A dedicated `idle-lock` task wakes once a second,
 // computes `now - last_activity`, and if the gap exceeds the
 // configured threshold and a session is currently active, calls
 // `LoginLock()` so the box re-prompts when the operator returns.

@@ -34,6 +34,7 @@
 #include "diag/fix_journal_persist.h"
 #include "drivers/input/hid_keyboard.h"
 #include "drivers/input/ps2kbd.h"
+#include "drivers/input/pointer_line_guard.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/iommu/iommu.h"
 #include "drivers/net/net.h"
@@ -206,6 +207,35 @@ void SleepFromUi()
     text[n] = '\0';
     NotifyShowKindSafe(text, res.succeeded ? duetos::drivers::video::NotifyKind::Success
                                            : duetos::drivers::video::NotifyKind::Warning);
+}
+
+// Deferred dialog and drag-and-drop callbacks run outside the compositor
+// lock, on whichever reader drains them. One that a drsh desktop client
+// (Remote line) opened, fed or dropped must run on the Remote line, so the
+// commit-point checks in the callback (admin, session owner) never see the
+// local console: a reader dispatching a Local event binds Remote around the
+// drain. A failed bind leaves it pending (the drivers refuse to drain it on
+// the Local line); the next drain retries. Task context, no lock held.
+bool DrainResolvedDialogOnItsLine()
+{
+    if (duetos::drivers::video::DialogPendingNeedsRemoteLine() &&
+        duetos::core::DesktopInputChannel() == duetos::core::AuthChannel::Local)
+    {
+        duetos::core::DesktopInputLine remote_line(true);
+        return remote_line.ok() && duetos::drivers::video::DialogDrainResolved();
+    }
+    return duetos::drivers::video::DialogDrainResolved();
+}
+
+bool DrainResolvedDropOnItsLine()
+{
+    if (duetos::drivers::video::DndPendingNeedsRemoteLine() &&
+        duetos::core::DesktopInputChannel() == duetos::core::AuthChannel::Local)
+    {
+        duetos::core::DesktopInputLine remote_line(true);
+        return remote_line.ok() && duetos::drivers::video::DndDrainResolved();
+    }
+    return duetos::drivers::video::DndDrainResolved();
 }
 
 } // namespace
@@ -1866,7 +1896,7 @@ void KbdReaderTask(void*)
             // compositor lock — it may do FAT32 I/O, and nesting
             // fat32 under compositor is the compositor<->fat32
             // lockdep cycle this defers to break.
-            if (duetos::drivers::video::DialogDrainResolved())
+            if (DrainResolvedDialogOnItsLine())
             {
                 duetos::drivers::video::CompositorLock();
                 duetos::drivers::video::CursorHide();
@@ -3797,16 +3827,20 @@ duetos::drivers::input::MousePacket AcquireCoalescedPacket(PendingMousePacket& p
     return acc;
 }
 
-void FlushTrailingMotionForCompose(PendingMousePacket& pending, duetos::u8 raw_buttons, duetos::u32* cx_io,
-                                   duetos::u32* cy_io)
+void FlushTrailingMotionForCompose(PendingMousePacket& pending, const duetos::drivers::input::MousePacket& current,
+                                   duetos::u32* cx_io, duetos::u32* cy_io)
 {
     using duetos::drivers::input::MousePacket;
     if (pending.valid)
     {
         return;
     }
+    const duetos::u8 raw_buttons = current.buttons;
     MousePacket tail{};
     tail.buttons = raw_buttons;
+    // Same line as the packet being dispatched: the coalescer parks a packet
+    // from the other line, so it is arbitrated on its own next iteration.
+    tail.source = current.source;
     const duetos::u32 merged = duetos::drivers::video::CoalesceSameButtonPackets(
         tail, pending.valid, pending.pkt, duetos::drivers::input::Ps2MouseTryReadPacket);
     if (merged == 0 || (tail.dx == 0 && tail.dy == 0 && tail.dz == 0))
@@ -4089,14 +4123,37 @@ void MouseReaderTask(void*)
     // coalescing drain stops on an edge (see AcquireCoalescedPacket).
     static PendingMousePacket pending{false, {}};
 
+    // Button state per input line (pointer_line_guard.h). A press is released
+    // on the line that pressed it: when the other line's packet arrives while
+    // a press is held, `cancel_packet` is true for one iteration that
+    // dispatches a zero-button Remote packet, and the packet that caused it
+    // waits in `line_deferred` for the next one.
+    static duetos::drivers::input::PointerLineArbiter line_arbiter{};
+    static duetos::drivers::input::DeferredPointerPacket<duetos::drivers::input::MousePacket> line_deferred{};
+
     for (;;)
     {
-        const auto p = AcquireCoalescedPacket(pending);
+        duetos::drivers::input::MousePacket arbitrated{};
+        bool cancel_packet = false;
+        if (!duetos::drivers::input::AcquireArbitratedPacket(
+                line_arbiter, line_deferred, [] { return AcquireCoalescedPacket(pending); }, arbitrated,
+                &cancel_packet))
+        {
+            continue; // Remote packet while the local console holds a button
+        }
+        const duetos::drivers::input::MousePacket p = arbitrated;
         // Same rule as the keyboard reader: a drsh-injected packet is a
         // Remote line for its whole dispatch; a failed bind drops it.
         duetos::core::DesktopInputLine input_line(p.source == duetos::drivers::input::InputSource::Remote);
         if (!input_line.ok())
+        {
+            // The cancel packet could not run on the Remote line: the packet
+            // waiting behind it is dropped too (fail closed), never delivered
+            // against the press it was meant to end.
+            if (cancel_packet)
+                line_deferred.valid = false;
             continue;
+        }
 
         // In TTY mode the cursor is hidden and windows aren't
         // painted — ignore UI-side mouse handling entirely.
@@ -4111,6 +4168,8 @@ void MouseReaderTask(void*)
             SerialWrite(" btn=");
             SerialWriteHex(p.buttons);
             SerialWrite("\n");
+            if (cancel_packet)
+                line_deferred.valid = false;
             continue;
         }
 
@@ -4405,6 +4464,9 @@ void MouseReaderTask(void*)
                 buttons_eff |= duetos::drivers::input::kMouseButtonLeft;
         }
 
+        // This packet's button mask now reaches the desktop's edge detection.
+        line_arbiter.desktop.Deliver(p.source, p.buttons);
+
         const bool left_down = (buttons_eff & duetos::drivers::input::kMouseButtonLeft) != 0;
         const bool press_edge = left_down && !prev_left;
         const bool release_edge = !left_down && prev_left;
@@ -4446,6 +4508,61 @@ void MouseReaderTask(void*)
             }
             duetos::drivers::video::CompositorUnlock();
             continue;
+        }
+
+        // The widget table and the per-app pointer handlers keep their own
+        // pressed state (ButtonWidget::pressed, AppButton Pressed, each app's
+        // previous-button bit) and act on the release. They are fed only from
+        // here, and `line_arbiter.apps` records every mask they were given.
+        auto route_to_apps = [&](duetos::u8 raw_mask, duetos::u8 eff_mask)
+        {
+            const duetos::u32 hit = duetos::drivers::video::WidgetRouteMouse(cx, cy, eff_mask);
+            if (hit != duetos::drivers::video::kWidgetInvalid)
+            {
+                SerialWrite("[ui] widget event id=");
+                SerialWriteHex(hit);
+                SerialWrite("\n");
+                // Dispatch to app-level handlers. Each app
+                // claims a private ID range (see Calculator's
+                // kIdBase); non-claiming handlers return false
+                // and the event is just logged above.
+                duetos::apps::calculator::CalculatorOnWidgetEvent(hit);
+                duetos::apps::settings::SettingsOnWidgetEvent(hit);
+            }
+            // Pass D: migrated apps own their own hit-testing and
+            // need to see every motion packet so AppButton hover
+            // state can track the cursor across tactility themes.
+            // Each call is internal-edge-detecting so press / release
+            // events still fire exactly once per click.
+            duetos::apps::calculator::CalculatorMouseInput(cx, cy, raw_mask);
+            duetos::apps::notes::NotesMouseInput(cx, cy, raw_mask);
+            duetos::apps::files::FilesMouseInput(cx, cy, raw_mask);
+            duetos::apps::taskman::TaskmanMouseInput(cx, cy, raw_mask);
+            duetos::apps::settings::SettingsMouseInput(cx, cy, raw_mask);
+            duetos::apps::browser::BrowserMouseInput(cx, cy, raw_mask);
+            duetos::apps::calendar::CalendarMouseInput(cx, cy, raw_mask);
+            duetos::apps::imageview::ImageViewMouseInput(cx, cy, raw_mask);
+            duetos::apps::clock::ClockMouseInput(cx, cy, raw_mask);
+            duetos::apps::hexview::HexViewMouseInput(cx, cy, raw_mask);
+            duetos::apps::notify_center::NotifyCenterMouseInput(cx, cy, raw_mask);
+            duetos::apps::charmap::CharMapMouseInput(cx, cy, raw_mask);
+            duetos::apps::devicemgr::DeviceMgrMouseInput(cx, cy, raw_mask);
+            duetos::apps::firewall::FirewallMouseInput(cx, cy, raw_mask);
+            duetos::apps::help::HelpMouseInput(cx, cy, raw_mask);
+            duetos::apps::netstatus::NetStatusMouseInput(cx, cy, raw_mask);
+            duetos::apps::sysmon::SysmonMouseInput(cx, cy, raw_mask);
+            duetos::apps::about::AboutMouseInput(cx, cy, raw_mask);
+        };
+        // Cancel packet: these consumers get the release now, on the Remote
+        // line this iteration is bound to, even when a drag or an overlay
+        // would otherwise keep the packet from them. (Not at the login gate,
+        // which returned above: nothing reaches the desktop while it is up.)
+        bool apps_served = false;
+        if (cancel_packet && line_arbiter.apps.Held())
+        {
+            route_to_apps(0, 0);
+            line_arbiter.apps.Deliver(duetos::drivers::input::InputSource::Remote, 0);
+            apps_served = true;
         }
 
         // Right-click opens a context menu. Different item set
@@ -5746,7 +5863,7 @@ void MouseReaderTask(void*)
 
         if (drag.active)
         {
-            FlushTrailingMotionForCompose(pending, p.buttons, &cx, &cy);
+            FlushTrailingMotionForCompose(pending, p, &cx, &cy);
             if (drag.pending_max_restore &&
                 duetos::drivers::video::DragExceedsThreshold(cx, cy, drag.anchor_cx, drag.anchor_cy, 4u))
             {
@@ -5823,7 +5940,7 @@ void MouseReaderTask(void*)
         }
         else if (sb_drag.active)
         {
-            FlushTrailingMotionForCompose(pending, p.buttons, &cx, &cy);
+            FlushTrailingMotionForCompose(pending, p, &cx, &cy);
             // Scrollbar drag — follow the cursor's vertical
             // position, translate via ScrollbarDragTo, dispatch.
             duetos::drivers::video::WindowScrollbarSurface s{};
@@ -5841,7 +5958,7 @@ void MouseReaderTask(void*)
         }
         else if (resize.active)
         {
-            FlushTrailingMotionForCompose(pending, p.buttons, &cx, &cy);
+            FlushTrailingMotionForCompose(pending, p, &cx, &cy);
             // Resize-drag: feed the cumulative cursor delta
             // since the press into the resize calc, anchored
             // on the press-time bounds.
@@ -5862,42 +5979,14 @@ void MouseReaderTask(void*)
             // cursor is NOT pinning a window move; this keeps
             // the button widget inert during drag, matching
             // Windows' "modal drag" semantics.
-            const duetos::u32 hit = duetos::drivers::video::WidgetRouteMouse(cx, cy, buttons_eff);
-            if (hit != duetos::drivers::video::kWidgetInvalid)
+            // Never against a press these consumers still hold from the other
+            // line (possible only when the login gate swallowed its cancel
+            // packet): the packet is withheld and the next one cancels first.
+            if (!apps_served && !line_arbiter.apps.NeedsCancel(p.source))
             {
-                SerialWrite("[ui] widget event id=");
-                SerialWriteHex(hit);
-                SerialWrite("\n");
-                // Dispatch to app-level handlers. Each app
-                // claims a private ID range (see Calculator's
-                // kIdBase); non-claiming handlers return false
-                // and the event is just logged above.
-                duetos::apps::calculator::CalculatorOnWidgetEvent(hit);
-                duetos::apps::settings::SettingsOnWidgetEvent(hit);
+                route_to_apps(p.buttons, buttons_eff);
+                line_arbiter.apps.Deliver(p.source, p.buttons);
             }
-            // Pass D: migrated apps own their own hit-testing and
-            // need to see every motion packet so AppButton hover
-            // state can track the cursor across tactility themes.
-            // Each call is internal-edge-detecting so press / release
-            // events still fire exactly once per click.
-            duetos::apps::calculator::CalculatorMouseInput(cx, cy, p.buttons);
-            duetos::apps::notes::NotesMouseInput(cx, cy, p.buttons);
-            duetos::apps::files::FilesMouseInput(cx, cy, p.buttons);
-            duetos::apps::taskman::TaskmanMouseInput(cx, cy, p.buttons);
-            duetos::apps::settings::SettingsMouseInput(cx, cy, p.buttons);
-            duetos::apps::browser::BrowserMouseInput(cx, cy, p.buttons);
-            duetos::apps::calendar::CalendarMouseInput(cx, cy, p.buttons);
-            duetos::apps::imageview::ImageViewMouseInput(cx, cy, p.buttons);
-            duetos::apps::clock::ClockMouseInput(cx, cy, p.buttons);
-            duetos::apps::hexview::HexViewMouseInput(cx, cy, p.buttons);
-            duetos::apps::notify_center::NotifyCenterMouseInput(cx, cy, p.buttons);
-            duetos::apps::charmap::CharMapMouseInput(cx, cy, p.buttons);
-            duetos::apps::devicemgr::DeviceMgrMouseInput(cx, cy, p.buttons);
-            duetos::apps::firewall::FirewallMouseInput(cx, cy, p.buttons);
-            duetos::apps::help::HelpMouseInput(cx, cy, p.buttons);
-            duetos::apps::netstatus::NetStatusMouseInput(cx, cy, p.buttons);
-            duetos::apps::sysmon::SysmonMouseInput(cx, cy, p.buttons);
-            duetos::apps::about::AboutMouseInput(cx, cy, p.buttons);
         }
 
         // Single change-gated recompose for open overlays, hover transitions,
@@ -5917,8 +6006,8 @@ void MouseReaderTask(void*)
         // Drain deferred modal-dialog and DnD callbacks strictly outside
         // CompositorLock() so FAT32/storage I/O and NotifyShow never invert
         // lock order with the compositor lock.
-        const bool drained_dialog = duetos::drivers::video::DialogDrainResolved();
-        const bool drained_dnd = duetos::drivers::video::DndDrainResolved();
+        const bool drained_dialog = DrainResolvedDialogOnItsLine();
+        const bool drained_dnd = DrainResolvedDropOnItsLine();
         if (drained_dialog || drained_dnd)
         {
             duetos::drivers::video::CompositorLock();

@@ -651,7 +651,12 @@ void MouseInjectPacket(const MousePacket& p)
     {
         WarnRingFullOnce();
     }
-    duetos::core::InputActivityStamp();
+    // Only the machine's own devices count as user activity: a drsh desktop
+    // client must not hold off the idle auto-lock of the local session.
+    if (p.source == InputSource::Local)
+    {
+        duetos::core::InputActivityStamp();
+    }
     // Wake the mouse-reader task (matching KeyboardInjectEvent in
     // ps2kbd.cpp). Without this wake, headless / USB-HID / VirtIO /
     // DRSH / gui-fuzz pointer injection stalls forever as soon as

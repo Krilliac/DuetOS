@@ -224,6 +224,18 @@ void SerialWrite(const char* s)
 void SerialWriteHex(u64) {}
 } // namespace duetos::arch
 
+// L07: the input line the calling task is dispatching (input_source.h; the
+// kernel defines it in security/login.cpp).
+#include "drivers/input/input_source.h"
+static duetos::drivers::input::InputSource g_current_input_line = duetos::drivers::input::InputSource::Local;
+namespace duetos::drivers::input
+{
+InputSource CurrentDesktopInputSource()
+{
+    return g_current_input_line;
+}
+} // namespace duetos::drivers::input
+
 namespace duetos::debug
 {
 void ProbeFire(ProbeId, u64, u64) {}
@@ -775,6 +787,45 @@ int TestDndZOrderOcclusionDeferredDrainAndBadge()
     EXPECT_EQ(s_files_drops, 0u);
     EXPECT_EQ(s_notes_drops, 0u);
     EXPECT_FALSE(DndDrainResolved()); // drained once only
+
+    // L07: a drag a Remote line (drsh desktop client) began, dropped by the
+    // Local line, must not run its drop callback on the Local line: the drain
+    // refuses there, keeps the drop pending, and runs it on the Remote line.
+    {
+        using duetos::drivers::input::InputSource;
+        g_current_input_line = InputSource::Remote;
+        ASSERT_TRUE(DndBegin(kFiles, payload, 20, 20));
+        g_current_input_line = InputSource::Local;
+        EXPECT_TRUE(DndResolveAt(120, 120));
+        EXPECT_TRUE(DndPendingNeedsRemoteLine());
+        EXPECT_FALSE(DndDrainResolved());
+        EXPECT_EQ(s_img_drops, 1u);
+        EXPECT_TRUE(DndPendingNeedsRemoteLine());
+        g_current_input_line = InputSource::Remote;
+        EXPECT_TRUE(DndDrainResolved());
+        EXPECT_EQ(s_img_drops, 2u);
+        EXPECT_FALSE(DndPendingNeedsRemoteLine());
+
+        // A Local drag dropped from the Remote line is Remote as well.
+        g_current_input_line = InputSource::Local;
+        ASSERT_TRUE(DndBegin(kFiles, payload, 20, 20));
+        g_current_input_line = InputSource::Remote;
+        EXPECT_TRUE(DndResolveAt(120, 120));
+        g_current_input_line = InputSource::Local;
+        EXPECT_FALSE(DndDrainResolved());
+        EXPECT_EQ(s_img_drops, 2u);
+        g_current_input_line = InputSource::Remote;
+        EXPECT_TRUE(DndDrainResolved());
+        EXPECT_EQ(s_img_drops, 3u);
+
+        // The mark does not outlive its drag: a wholly Local one drains Local.
+        g_current_input_line = InputSource::Local;
+        ASSERT_TRUE(DndBegin(kFiles, payload, 20, 20));
+        EXPECT_TRUE(DndResolveAt(120, 120));
+        EXPECT_FALSE(DndPendingNeedsRemoteLine());
+        EXPECT_TRUE(DndDrainResolved());
+        EXPECT_EQ(s_img_drops, 4u);
+    }
 
     // Case C: DndCompose handles zero FB safely and computes Rec. 601 contrast
     // ink on dark Classic accent + frosted glass on Aurora.

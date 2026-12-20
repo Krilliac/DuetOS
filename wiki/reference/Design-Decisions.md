@@ -17517,7 +17517,7 @@ Calendar events and browser bookmarks persist per user, `CALENDAR/<8 hex>.TXT` a
 
 The elevation broker binds a request to the session it resolved: a session change while the prompt is up is `NoSession` before the password is verified, so another user's typed password does not count as a failed attempt on the original account. No new outcome code (token syscall mapping unchanged).
 
-Desktop input provenance rides in `KeyEvent::source` / `MousePacket::source` (zero = Local; only drsh writes Remote) and the reader tasks bind the dispatching task to the Remote line for the event's duration (the per-task channel ledger, not a new global "last input source"). The login gate drops Remote (drsh) input entirely and always opens a Local session (fix cycle 2); Notes/Calendar/bookmark documents and Local-only admin gates therefore never see a gate-minted Remote session.
+Desktop input provenance rides in `KeyEvent::source` / `MousePacket::source` (zero = Local; only drsh writes Remote) and the reader tasks bind the dispatching task to the Remote line for the event's duration (the per-task channel ledger, not a new global "last input source"). The login gate drops Remote (drsh) input entirely and always opens a Local session (fix cycle 3); Notes/Calendar/bookmark documents and Local-only admin gates therefore never see a gate-minted Remote session.
 
 Rejected:
 - Per-app ad-hoc path schemes or a shared root file per app: the shared files are what crossed users.
@@ -17531,7 +17531,7 @@ Rejected:
 
 The secure attention chord used to end any session because input provenance was not tracked, so it was left unconditional (the earlier entry "Applying the desktop rule to Ctrl+Alt+K as well" rejected the Local-session-only rule because it would remove the only keyboard path that reclaims an unlocked desktop from a remote session, and no provenance existed to tell a keyboard from a remote client). Provenance now exists (`KeyEvent::source` plus the reader's `DesktopInputLine` channel), and a drsh desktop client supplies its own modifier bits, so an unconditional chord let a remote client end the local console's session. The Ctrl+Alt+K branch now refuses unless the event source is Local and the dispatching line is Local (`SecureAttentionChordAllowed`, fail closed), shows a notice and continues; a physical keyboard still ends any session, so the console can be reclaimed. That rejection is superseded: the provenance check keeps the reclaim path (Local chord ends any session) and removes the remote one.
 
-Superseded by fix cycle 2: the sticky `kChannelRemote` mark and `GateInputChannel` are removed. `LoginFeedKey` returns without feeding the form when `DesktopInputChannel()` is Remote (so a Remote sign-in click is inert too), the gate always opens a Local session, and `LoginLock` refuses a Remote line so a drsh client cannot lock the screen. Test: `TestGateDropsRemoteInput` (host, w3s_e3) plus the wiring contract.
+Superseded by fix cycle 3: the sticky `kChannelRemote` mark and `GateInputChannel` are removed. `LoginFeedKey` returns without feeding the form when `DesktopInputChannel()` is Remote (so a Remote sign-in click is inert too), the gate always opens a Local session, and `LoginLock` refuses a Remote line so a drsh client cannot lock the screen. Test: `TestGateDropsRemoteInput` (host, w3s_e3) plus the wiring contract.
 
 Rejected:
 - Keeping the chord unconditional with a warning: it is the exact defect this lane exists to close.
@@ -17544,3 +17544,17 @@ Rejected:
 Rejected:
 - Re-checking only `stop_requested` after the unlock: the flag is cleared by the next `StartFetch`, so a new navigation hides the stale worker.
 - Joining the worker in the logout path: logout runs under the compositor lock and the worker needs it to finish.
+
+### Pointer button state is per input line; deferred UI callbacks keep their line (2026-12-20, L07 fix cycle 4)
+
+The desktop has one pointer and two input lines (Local devices, the drsh desktop channel as Remote). Button edges were computed from one shared "previous mask" in the mouse reader, in the widget table and in each app's `*MouseInput`, and the release half of a click is what runs the action. A drsh client could park the pointer on LOG OUT / SHUT DOWN, press and never release; the next physical mouse packet (no buttons) was a release on the Local line and the action ran as the local console. Now `drivers/input/pointer_line_guard.h` decides per packet (`PointerLineArbiter::Step`, used by the reader through `AcquireArbitratedPacket`): a held press is ended by a zero-button packet on the Remote line before the other line's packet is delivered, Remote packets are dropped while the local console really holds a button, and a Remote button still held after such a cancel is ignored until the client reports none. The widget table and the app handlers see only some packets (not during a drag, under an overlay or at the gate), so they have their own record (`apps`) and are fed through one guarded path; the cancel packet reaches them regardless, except at the gate, where it waits. A failed Remote bind drops the packet behind the cancel.
+
+Dialogs and drag-and-drop record that a non-Local line opened, fed or dropped them; the drivers refuse to drain such an item on the Local line and the readers bind Remote around the drain. The gate's focus setters and `LoginSwitchUser` refuse a non-Local line (a Remote click that focused the clear-text username field exposed the rest of a password being typed). Remote input no longer stamps the idle auto-lock clock.
+
+Rejected:
+- One button mask per line with the desktop seeing the OR of both: the release edge would still be delivered by whichever line dropped last, and the apps keep their own edge state.
+- Recording the pressing line in `AppButton` only: the legacy widget table, sub-panel handlers and the reader's own release paths (Control Center, on-screen keyboard) have the same shape; the mask stream is the one place they all read.
+- Cancelling a Remote press silently (clearing pressed state with no release): there is no cancel event in the widget model, and 19 apps keep a private previous-button bit. A release on the Remote line is the same thing the client could have sent itself.
+- Releasing a Local press when a Remote packet arrives: the client could then end the local user's drag wherever it moved the pointer. Local keeps the pointer while it holds a button.
+- Treating Remote-typed Terminal text like COM1 text by raising the existing serial mark: the line would then run on the Serial line and could act for a COM1 session. It needs its own mark and history origin bit in `shell.cpp`; left as a GAP (see Auth and Login).
+- Letting Remote input keep the idle auto-lock from firing: the lock protects the local session, and the client cannot unlock it anyway.

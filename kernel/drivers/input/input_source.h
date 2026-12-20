@@ -29,6 +29,14 @@ enum class InputSource : u8
     Remote = 1,
 };
 
+/// The line of the desktop input the calling task is dispatching right now:
+/// Remote while a reader task is bound to a non-Local line (DesktopInputLine),
+/// Local otherwise. For code below the security layer (dialogs, drag and
+/// drop) that must remember which line started or fed a deferred action.
+/// Defined in kernel/security/login.cpp over core::DesktopInputChannel; a
+/// host test that links such code supplies its own. Task context.
+InputSource CurrentDesktopInputSource();
+
 /// The secure attention chord (Ctrl+Alt+K: ends ANY session and re-opens the
 /// gate) is honoured only when it was typed at the machine. A drsh desktop
 /// client supplies its own modifier bits, so a Remote chord is refused (fail

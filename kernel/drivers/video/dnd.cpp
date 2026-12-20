@@ -1,6 +1,7 @@
 #include "drivers/video/dnd.h"
 
 #include "arch/x86_64/serial.h"
+#include "drivers/input/input_source.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/cursor.h"
 #include "drivers/video/framebuffer.h"
@@ -32,9 +33,18 @@ struct DndState
     WindowHandle source;
     DndPayload payload;
     u32 cur_x, cur_y;
+    // A non-Local input line (drsh desktop client) began this drag. The drop
+    // callback then never runs on the Local line (DndDrainResolved), whoever
+    // drops it.
+    bool remote;
 };
 
 constinit DndState g_state = {};
+
+bool CalledFromRemoteLine()
+{
+    return duetos::drivers::input::CurrentDesktopInputSource() != duetos::drivers::input::InputSource::Local;
+}
 
 struct PendingDrop
 {
@@ -44,6 +54,7 @@ struct PendingDrop
     DndPayload payload;
     u32 cx;
     u32 cy;
+    bool remote; // the drag began, or was dropped, on a non-Local line
 };
 
 constinit sync::SpinLock g_pending_lock{};
@@ -118,6 +129,7 @@ bool DndBegin(WindowHandle source_hwnd, const DndPayload& payload, u32 grab_x, u
     StorePayload(g_state.payload, payload);
     g_state.cur_x = grab_x;
     g_state.cur_y = grab_y;
+    g_state.remote = CalledFromRemoteLine();
     WindowSetCapture(source_hwnd);
     duetos::arch::SerialWrite("[dnd] begin source=");
     duetos::arch::SerialWriteHex(source_hwnd);
@@ -149,6 +161,8 @@ bool DndResolveAt(u32 cx, u32 cy)
 {
     if (!g_state.active)
         return false;
+    // Read before g_pending_lock: the probe takes the auth lock.
+    const bool dropped_remote = g_state.remote || CalledFromRemoteLine();
 
     bool queued = false;
     // Consult WindowTopmostAt so occluded windows underneath a foreground
@@ -178,6 +192,7 @@ bool DndResolveAt(u32 cx, u32 cy)
                 StorePayload(g_pending_drop.payload, g_state.payload);
                 g_pending_drop.cx = cx;
                 g_pending_drop.cy = cy;
+                g_pending_drop.remote = dropped_remote;
             }
             queued = true;
             break;
@@ -185,13 +200,21 @@ bool DndResolveAt(u32 cx, u32 cy)
     }
 
     g_state.active = false;
+    g_state.remote = false;
     g_state.payload.kind = DndKind::None;
     WindowReleaseCapture();
     return queued;
 }
 
+bool DndPendingNeedsRemoteLine()
+{
+    sync::SpinLockGuard guard(g_pending_lock);
+    return g_pending_drop.pending && g_pending_drop.cb != nullptr && g_pending_drop.remote;
+}
+
 bool DndDrainResolved()
 {
+    const bool on_remote_line = CalledFromRemoteLine();
     PendingDrop drop{};
     {
         sync::SpinLockGuard guard(g_pending_lock);
@@ -200,6 +223,10 @@ bool DndDrainResolved()
             g_pending_drop.pending = false;
             return false;
         }
+        // Fail closed: a drop a Remote line began or made is left pending
+        // until a caller bound to the Remote line drains it.
+        if (g_pending_drop.remote && !on_remote_line)
+            return false;
         drop = g_pending_drop;
         g_pending_drop = PendingDrop{};
     }
@@ -215,6 +242,7 @@ void DndCancel()
     if (!g_state.active)
         return;
     g_state.active = false;
+    g_state.remote = false;
     g_state.payload.kind = DndKind::None;
     WindowReleaseCapture();
     duetos::arch::SerialWrite("[dnd] cancel\n");

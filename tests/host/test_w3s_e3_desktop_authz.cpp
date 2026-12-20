@@ -2639,9 +2639,21 @@ namespace duetos::core
 constexpr u32 kUsernameFieldMax = kAuthNameMax;
 constexpr u8 kChannelKeyboard = 0x01u;
 constexpr u8 kChannelSerial = 0x02u;
+enum class LoginMode : u8
+{
+    Tty,
+    Gui,
+};
+enum class Field : u8
+{
+    Username = 0,
+    Password = 1,
+};
 struct LoginState
 {
     char username[kUsernameFieldMax];
+    LoginMode mode;
+    Field focus;
     bool locked;
     u8 input_channels;
     char desktop_owner[kUsernameFieldMax];
@@ -2705,6 +2717,14 @@ bool FeedKeyImpl(u16)
 }
 #include "w3s_e3_login_feed_serial.inc"
 #include "w3s_e3_login_feed_key.inc"
+// The mouse reader's gate clicks: the real focus setters, with a counting repaint.
+int g_gui_repaints = 0;
+void GuiRepaint()
+{
+    ++g_gui_repaints;
+}
+#include "w3s_e3_login_focus_username.inc"
+#include "w3s_e3_login_focus_password.inc"
 } // namespace duetos::core
 
 namespace
@@ -2970,6 +2990,42 @@ void TestGateDropsRemoteInput()
     EXPECT_EQ(duetos::core::g_feed_key_impl_calls, 1);
     EXPECT_TRUE(duetos::core::g_session.active);
     EXPECT_TRUE(duetos::core::g_session.channel == AuthChannel::Local);
+}
+
+// A drsh client's click on the gate must not move the focus: with the
+// username field focused, the rest of the password the local user is typing
+// would be drawn in clear text (and sent over the desktop stream).
+void TestGateFocusIgnoresRemoteClick()
+{
+    using duetos::core::AuthChannel;
+    using duetos::core::Field;
+    ResetGate();
+    RaiseGate(true);
+    duetos::core::g_login.mode = duetos::core::LoginMode::Gui;
+    duetos::core::g_login.focus = Field::Password;
+    duetos::core::g_gui_repaints = 0;
+
+    duetos::core::g_dispatch_channel = AuthChannel::Remote;
+    duetos::core::LoginFocusUsername();
+    EXPECT_TRUE(duetos::core::g_login.focus == Field::Password);
+    EXPECT_EQ(duetos::core::g_gui_repaints, 0);
+    duetos::core::g_login.focus = Field::Username;
+    duetos::core::LoginFocusPassword();
+    EXPECT_TRUE(duetos::core::g_login.focus == Field::Username);
+    EXPECT_EQ(duetos::core::g_gui_repaints, 0);
+
+    // A COM1-bound task is not the local console either.
+    duetos::core::g_dispatch_channel = AuthChannel::Serial;
+    duetos::core::LoginFocusPassword();
+    EXPECT_TRUE(duetos::core::g_login.focus == Field::Username);
+
+    // The local mouse still moves it, both ways.
+    duetos::core::g_dispatch_channel = AuthChannel::Local;
+    duetos::core::LoginFocusPassword();
+    EXPECT_TRUE(duetos::core::g_login.focus == Field::Password);
+    duetos::core::LoginFocusUsername();
+    EXPECT_TRUE(duetos::core::g_login.focus == Field::Username);
+    EXPECT_EQ(duetos::core::g_gui_repaints, 2);
 }
 
 void TestSerialAdmissionKeepsBinding()
@@ -3285,6 +3341,7 @@ int main()
     TestFollowBindsQuietlyBeforeAnyAdmission();
     TestSerialAdmissionKeepsBinding();
     TestGateDropsRemoteInput();
+    TestGateFocusIgnoresRemoteClick();
     TestScrubWarnsOnCookieJarSaveFailure();
     TestLateSetCookieIsDropped();
     TestSpkiRecordIsPerTask();

@@ -318,8 +318,10 @@ void CopyName(char* dst, const char* src, u32 cap)
 // GAP: the cookie jar file is one shared file, so clearing it also ends
 // cookie persistence across boots and across logout - revisit with per-user
 // browser profiles and a per-user cookie jar path in net/cookies.cpp. The
-// desktop Terminal's shell task keeps its cwd/env/history across a user
-// switch (only its visible scrollback is scrubbed). The pre-per-user shared
+// desktop Terminal's shell task keeps its cwd across a user switch (its
+// history, edit line and session-owned env / aliases are wiped, its
+// scrollback is scrubbed), and a Terminal tab bound to a PTY or usershell
+// keeps that program attached (GAPs in terminal.cpp). The pre-per-user shared
 // CALENDAR.TXT and BOOKMARK.TXT at the FAT root stay on disk, unowned and
 // never loaded. Saving the
 // cleared (empty) jar removes COOKIES.TXT and COOKIES.TMP without any
@@ -1507,9 +1509,15 @@ bool LoginHitTestPasswordField(u32 cx, u32 cy)
     return (cx >= rx) && (cx < rx + rw) && (cy >= ry) && (cy < ry + rh);
 }
 
+// Focus is part of the gate form: with the username field focused, the keys
+// the local user types next (a password) are drawn in clear text, on the
+// screen and on the drsh desktop stream. A drsh client (Remote line) must not
+// move it, the same rule as LoginFeedKey. Fail closed: only Local passes.
 void LoginFocusUsername()
 {
     if (!LoginActiveLoad() || g_login.mode != LoginMode::Gui)
+        return;
+    if (DesktopInputChannel() != AuthChannel::Local)
         return;
     if (g_login.focus == Field::Username)
         return; // already focused, no repaint
@@ -1520,6 +1528,8 @@ void LoginFocusUsername()
 void LoginFocusPassword()
 {
     if (!LoginActiveLoad() || g_login.mode != LoginMode::Gui)
+        return;
+    if (DesktopInputChannel() != AuthChannel::Local)
         return;
     if (g_login.focus == Field::Password)
         return;
@@ -1610,6 +1620,14 @@ DesktopLogoutResult LoginDesktopLogout(LoginMode gate_mode)
 
 void LoginSwitchUser()
 {
+    // A drsh desktop client must not touch the local gate: the logout below
+    // would refuse it, but only after writing its refusal on the gate (or,
+    // with no session open, after clearing the form the local user is
+    // typing into). Fail closed: only Local passes.
+    if (DesktopInputChannel() != AuthChannel::Local)
+    {
+        return;
+    }
     if (!g_login.locked)
     {
         // Caller assumed the gate is locked; if it isn't, the desktop
@@ -1914,3 +1932,16 @@ bool LoginGuiSelfTestPassed()
 }
 
 } // namespace duetos::core
+
+namespace duetos::drivers::input
+{
+
+// input_source.h. Any non-Local line (drsh, and a COM1-bound task) reads as
+// Remote: the deferred action it started or fed must not run as the console.
+InputSource CurrentDesktopInputSource()
+{
+    return duetos::core::DesktopInputChannel() == duetos::core::AuthChannel::Local ? InputSource::Local
+                                                                                   : InputSource::Remote;
+}
+
+} // namespace duetos::drivers::input

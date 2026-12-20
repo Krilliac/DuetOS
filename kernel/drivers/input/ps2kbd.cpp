@@ -1191,7 +1191,12 @@ void KeyboardInjectEvent(const KeyEvent& ev)
         g_inject_ring[g_inject_head & kInjectRingMask] = ev;
         ++g_inject_head;
     }
-    duetos::core::InputActivityStamp();
+    // Only the machine's own devices count as user activity: a drsh desktop
+    // client must not hold off the idle auto-lock of the local session.
+    if (ev.source == InputSource::Local)
+    {
+        duetos::core::InputActivityStamp();
+    }
     duetos::sched::WaitQueueWakeOne(&g_readers);
 }
 

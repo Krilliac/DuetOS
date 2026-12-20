@@ -361,9 +361,30 @@ Input events the channel injects (`InputKey`, `InputMouse`) are tagged
 `InputSource::Remote` (`MakeRemoteKeyEvent` / `MakeRemoteMousePacket` in
 `drsh_desktop_wire.h`) and dispatched on the Remote line, so a drsh desktop
 client is never the local console: it cannot log out the console's session (its Ctrl+Alt+K is refused),
-pass `AuthLocalConsoleIsAdmin`, type into an elevation prompt, or open a Local
-session at the login gate (a gate login it types opens a Remote session). See
+pass `AuthLocalConsoleIsAdmin`, type into an elevation prompt, or use the login
+gate at all (the gate drops its keys and clicks, focus changes included, and
+never opens a session for it). See
 [Auth and Login](../security/Auth-and-Login.md).
+
+A click is a press and a release, and the release runs the action, so the
+mouse reader keeps button state per line (`drivers/input/pointer_line_guard.h`):
+a press the client makes is released on the Remote line, also when the
+machine's own mouse moves first (a zero-button Remote packet is dispatched
+before the local one). While the local mouse holds a button, the client's
+packets are dropped. Dialogs and drag-and-drop remember that a Remote line
+opened, fed or dropped them and run their callback on the Remote line.
+
+Remote input does not count as user activity: only the machine's own keyboard
+and mouse hold off the idle auto-lock. When the local session locks, the
+desktop client keeps its picture of the lock screen and cannot unlock it.
+
+Known limits (GAP): text the client types into the desktop Terminal is bound to
+the Remote line only by the Enter that submits it. If the local user presses
+Enter on a line the client typed, or recalls a line the client ran from
+history, it runs on the Local line (COM1-typed text is tracked per line and per
+history entry; Remote-typed text is not yet). The pointer is shared: the client
+can move it, so a local user who clicks without looking clicks where the
+client left it.
 
 Tile geometry is 32 × 30 pixels max per frame (chosen so
 `32 * 30 * 4 + 9` ≤ `kDrshMaxPayload`); tail rows / columns of the

@@ -7215,6 +7215,8 @@ host_kernel_function(w3s_e3_desktop_authz security/login.cpp "SubmitOutcome Subm
 host_kernel_function(w3s_e3_desktop_authz security/login.cpp "bool LoginDesktopFollowSession" w3s_e3_login_follow)
 host_kernel_function(w3s_e3_desktop_authz security/login.cpp "bool LoginFeedKeyFromSerial" w3s_e3_login_feed_serial)
 host_kernel_function(w3s_e3_desktop_authz security/login.cpp "bool LoginFeedKey" w3s_e3_login_feed_key)
+host_kernel_function(w3s_e3_desktop_authz security/login.cpp "void LoginFocusUsername" w3s_e3_login_focus_username)
+host_kernel_function(w3s_e3_desktop_authz security/login.cpp "void LoginFocusPassword" w3s_e3_login_focus_password)
 host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "bool StrEqI" w3s_e3_browser_str_eqi)
 host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "void StrCopyCap" w3s_e3_browser_str_copy_cap)
 host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "bool BrowserCertVerify" w3s_e3_browser_cert_verify)
@@ -8120,3 +8122,7 @@ add_host_test(drsh_input_source)
 
 # L07: desktop input provenance wiring (reader DesktopInputLine sites, Ctrl+Alt+K guard).
 add_test(NAME l07_desktop_input_wiring_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-l07-desktop-input-wiring-contract.py")
+
+# L07 fix cycle 4: pointer button state per input line (kernel/drivers/input/pointer_line_guard.h). A Remote (drsh)
+# press is never completed by a Local packet; also pins the coalescer's never-fold-across-lines rule.
+add_host_test(pointer_line_guard)

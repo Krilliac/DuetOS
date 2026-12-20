@@ -182,7 +182,18 @@ bool DialogFeedChar(char c);
 /// take any lock (e.g. FAT32). Returns true if a callback fired.
 /// Call it after CompositorUnlock on every input path that may
 /// have fed a dialog.
+///
+/// Input line: a dialog that a non-Local line (a drsh desktop client)
+/// opened or fed (key, character, click) is drained only by a caller on a
+/// non-Local line; from the Local line this returns false and the dialog
+/// stays pending. The input readers bind the Remote line around the drain
+/// when DialogPendingNeedsRemoteLine() says so, so its callback's authority
+/// checks see Remote, never the local console.
 bool DialogDrainResolved();
+
+/// True when a resolved dialog is waiting whose callback must run on the
+/// Remote line (see DialogDrainResolved). Any context; takes a spinlock.
+bool DialogPendingNeedsRemoteLine();
 
 /// Feed a press-edge mouse click. (cx, cy) is in framebuffer
 /// coords. Returns true if the click landed inside the dialog

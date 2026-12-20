@@ -89,7 +89,16 @@ bool DndResolveAt(u32 cx, u32 cy);
 /// outside `CompositorLock()` (mirrors `DialogDrainResolved()`) because drop
 /// callbacks perform FAT32/storage I/O and show notifications. Returns true iff
 /// a pending drop ran and the target callback accepted it.
+///
+/// Input line: a drop whose drag began on, or was dropped from, a non-Local
+/// line (a drsh desktop client) is drained only by a caller on a non-Local
+/// line; from the Local line this returns false and the drop stays pending
+/// (see DndPendingNeedsRemoteLine).
 bool DndDrainResolved();
+
+/// True when a recorded drop is waiting whose callback must run on the
+/// Remote line. Any context; takes a spinlock.
+bool DndPendingNeedsRemoteLine();
 
 /// Cancel an in-flight drag without consuming. Used by Esc
 /// during drag.
