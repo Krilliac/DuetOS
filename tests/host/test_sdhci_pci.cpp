@@ -124,7 +124,7 @@ void ResetWindow(SdhciPciDmaWindow& win, const SdhciBlockDevice* dev)
 void TestClassAndSlotInfo()
 {
     EXPECT_TRUE(SdhciPciClassMatches(0x08u, 0x05u, 0x00u));
-    EXPECT_TRUE(SdhciPciClassMatches(0x08u, 0x05u, 0x01u)); // QEMU sdhci-pci
+    EXPECT_TRUE(SdhciPciClassMatches(0x08u, 0x05u, 0x01u));  // QEMU sdhci-pci
     EXPECT_FALSE(SdhciPciClassMatches(0x08u, 0x05u, 0x02u)); // vendor-unique interface
     EXPECT_FALSE(SdhciPciClassMatches(0x08u, 0x06u, 0x01u));
     EXPECT_FALSE(SdhciPciClassMatches(0x01u, 0x06u, 0x01u)); // AHCI

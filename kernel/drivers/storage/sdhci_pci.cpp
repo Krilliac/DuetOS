@@ -519,8 +519,8 @@ bool BringUpSlot(u32 fi, const pci::Device& d, u8 bar_index)
     s.window = r.value();
     s.window_live = true;
     auto* const base = static_cast<u8*>(s.window.virt);
-    s.win = SdhciPciDmaWindow{base, s.window.phys, base + kSdhciPciBounceBytes,
-                              s.window.phys + kSdhciPciBounceBytes, &s.dev, 0u, 0u};
+    s.win = SdhciPciDmaWindow{
+        base, s.window.phys, base + kSdhciPciBounceBytes, s.window.phys + kSdhciPciBounceBytes, &s.dev, 0u, 0u};
     s.reg_ops = SdhciRegOps{&s, &RegRead8, &RegRead16, &RegRead32, &RegWrite8, &RegWrite16, &RegWrite32};
     s.dma_ops = SdhciDmaOps{&s.win, &SdhciPciVirtToPhys, nullptr, nullptr};
 
