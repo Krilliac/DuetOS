@@ -1013,7 +1013,7 @@ u32 DrainEventsImpl(AmdViIommuInfo& info, amdvi::AmdViEvent* last_out, bool* ove
         {
             if (const AmdViFaultSink sink = __atomic_load_n(&g_amd_fault_sink, __ATOMIC_ACQUIRE); sink != nullptr)
                 sink(ev.device_id, info.pci_segment, ev.address, ev.flags, (ev.flags & kEventFlagRw) != 0u);
-            if (!defer_non_fault) // the event-log IRQ is the only deferring drainer
+            if (defer_non_fault) // the event-log IRQ is the only deferring drainer
                 AtomicAddU64(&g_event_irq_fault_count, 1ULL);
         }
 

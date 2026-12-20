@@ -552,7 +552,7 @@ void GpuInit()
             {
                 // Shared arena window: GpuInit re-runs on every drivers/gpu
                 // restart and the mapping is never unmapped.
-                g.mmio_virt = mm::MapMmio(bar0.address, map_bytes);
+                g.mmio_virt = mm::MapMmioShared(bar0.address, map_bytes);
             }
         }
 

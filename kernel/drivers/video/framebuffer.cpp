@@ -421,7 +421,7 @@ void FramebufferInit(uptr multiboot_info_phys)
     // restart) gets the boot mapping back instead of bump-allocating the
     // whole surface again. A reused window keeps the PAT type the last
     // bind programmed on it; the WC enable below re-applies it.
-    void* virt = mm::MapMmio(tag->addr, geom.total_bytes);
+    void* virt = mm::MapMmioShared(tag->addr, geom.total_bytes);
     if (virt == nullptr)
     {
         SerialWrite("[video/fb] MapMmio failed for framebuffer — disabled\n");
