@@ -1017,7 +1017,7 @@ KeyEvent Ps2KeyboardReadEvent()
             const bool got = InjectRingPop(&injected);
             arch::Sti();
             if (got)
-                return injected;
+                return g_sak.Apply(injected);
         }
 
         const u8 sc = Ps2KeyboardRead();
@@ -1075,7 +1075,7 @@ KeyEvent Ps2KeyboardReadEvent()
             ev.code = extended;
             ev.modifiers = CurrentModifiers();
             // Ctrl+Alt+Del is the Secure Attention Key, never a Delete key.
-            return ev;
+            return g_sak.Apply(ev);
         }
 
         // Non-extended modifiers.
@@ -1153,7 +1153,7 @@ KeyEvent Ps2KeyboardReadEvent()
         {
             ev.code = kKeyDelete;
             ev.modifiers = CurrentModifiers();
-            return ev;
+            return g_sak.Apply(ev);
         }
 
         // Printable-ASCII fall-through via the existing US QWERTY
