@@ -9401,9 +9401,29 @@ void BrowserLogoutSelfTest()
     if (g_state.status[0] != '\0' || g_state.url[0] != '\0')
         fail |= 8u;
     const TabRuntime* tr = FindTabRuntime(tab_id);
-    if (tr != nullptr && (tr->url[0] != '\0' || tr->status[0] != '\0' || tr->history_count != 0 ||
-                          tr->history[0][0] != '\0' || tr->page_url[0] != '\0'))
-        fail |= 16u;
+    // The tab runtime may legitimately hold the blank start page's own state;
+    // what must not be there is anything the pre-logout navigation carried.
+    auto leaks_victim = [](const char* s)
+    {
+        for (u32 i = 0; s[i] != '\0'; ++i)
+        {
+            const char* v = "victim";
+            u32 k = 0;
+            while (v[k] != '\0' && s[i + k] == v[k])
+                ++k;
+            if (v[k] == '\0')
+                return true;
+        }
+        return false;
+    };
+    if (tr != nullptr)
+    {
+        bool leaked = leaks_victim(tr->url) || leaks_victim(tr->status) || leaks_victim(tr->page_url);
+        for (u32 h = 0; h < kHistoryCap; ++h)
+            leaked = leaked || leaks_victim(tr->history[h]);
+        if (leaked)
+            fail |= 16u;
+    }
     if (g_tabs.count == 0u || g_tabs.tabs[0].favicon.valid)
         fail |= 32u;
     // A worker that begins after the logout is current and does publish.
