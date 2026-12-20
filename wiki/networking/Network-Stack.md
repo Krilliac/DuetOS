@@ -540,19 +540,80 @@ throughput display.
 `NetUdpBindRx`, queues datagrams in a 16-slot ring (`net/wg_udp_ring.h`, drops counted when full or
 oversize) and drains them on the `wg-worker` task into `wireguard::InputDatagram`; the worker also
 runs `ServiceTimers` once a second. TX resolves the next hop with `NetResolveIpv4Destination` and
-sends with `NetUdpSend` from the worker or the `WgUdpSendInner` caller, never the RX task. Off by
-default: no port is bound until Start succeeds, and the binding is released (never an unrelated
+sends with `NetUdpSendOuter` (the one UDP send that is never offered to the egress hook) from the
+worker or the `WgUdpSendInner` caller, never the RX task. Off by default: no port is bound until
+Start succeeds (and the worker task exists), and the binding is released (never an unrelated
 service's) on Stop or when the interface is destroyed (the worker compares
-`wireguard::InterfaceGeneration`). Cookie DoS defence: the worker drives `SetUnderLoad` from ring
+`wireguard::InterfaceGeneration`). After a stop the hook stays installed as a fail-closed hold on
+the former AllowedIPs until `wg unblock` or the next start. Cookie DoS defence: the worker drives `SetUnderLoad` from ring
 occupancy with hysteresis (on at 12 queued or any full-ring drop, off at 4). The worker handles at
 most 8 datagrams per pass and still runs timers and egress every pass.
 
 Stack integration: `NetStackSetIpv4EgressHook` is called by the UDP, ICMP echo, ICMP echo-reply and
 TCP builders with the finished IPv4 packet. The WireGuard hook claims packets whose destination a
-peer owns (AllowedIPs), except our own encapsulation and link-local/broadcast traffic
-(`IsTunnelExemptIpv4`), queues them and returns; the worker clamps SYN MSS, then `SendInner`.
+peer owns (AllowedIPs), except limited-broadcast and 224.0.0.0/24 destinations
+(`IsTunnelExemptIpv4`; there is no exemption for the transport's own datagrams, which never reach
+the hook because they leave through `NetUdpSendOuter`), queues them and returns; the worker clamps SYN MSS, then `SendInner`.
 Inbound decrypted packets reach `NetStackInjectIpv4`, which wraps them in a synthetic Ethernet frame
 for the normal IPv4 RX path.
+
+## Name resolution (`net/name_resolver.cpp`, `net/name_resolver_kernel.cpp`)
+
+Every kernel A lookup goes through `NetDnsQueryA`, and `NetDnsQueryA` asks the system resolver
+(`NetDnsSetRouteHook`, installed at boot by `resolver::ResolverInit`) where the name goes before it
+builds a packet. Callers (browser, `wget`, `nslookup`, the DNS syscall, revocation fetches, the
+net smoke) did not change. `tools/test/check-resolver-wiring.sh` pins the wiring.
+
+1. An IPv4 literal is answered with no packet.
+2. `*.local` goes to a one-shot mDNS query (RFC 6762 5.1): UDP to 224.0.0.251:5353 at
+   01:00:5e:00:00:fb from an ephemeral port, no flags. It is never sent to the unicast resolver.
+   The answer is accepted from any on-link source port 5353 to exactly that port, with the query
+   ID and question checked and the cache-flush bit masked; while the query is outstanding that one
+   reply is exempt from the ingress default policy (it comes from the responder's unicast address,
+   so connection tracking cannot match it). `resolver mdns off` sends `.local` to DNS instead.
+3. With DoH on (`resolver doh on IPV4 HOST [PORT] [fallback]`), the lookup is an RFC 8484 POST over
+   `tls_socket` to the given bootstrap address, verified against `HOST`. Off by default and strict
+   by default: a transport failure refuses the lookup rather than falling back to UDP/53;
+   `fallback` opts into that. A valid negative answer is final. One exchange at a time; a lookup
+   the TLS layer makes during the exchange (revocation) is refused under the strict policy.
+4. Otherwise the plain UDP/53 query.
+
+The mDNS responder (`net/mdns_service.cpp`) is a separate, opt-in listener: `resolver mdns respond
+on [LABEL]` binds UDP 5353 and answers for `LABEL.local` (default `duetos`) with the interface
+address; multicast for a 5353 query, unicast with no cache-flush bit and a 10 s TTL cap for a
+legacy query from an on-link host, nothing for an off-link source, at most 8 replies a second.
+Policy changes and the responder need the admin role; `resolver status` and `resolver lookup NAME`
+do not. Host test: `test_net_resolver_stack` (real stack, scripted TLS).
+
+GAP: A records only (no AAAA path); the DoH connection fails closed until a TLS verifier is
+installed (today only the browser installs one, so DoH works after the browser has started); the
+mDNS querier takes the first answer and does no conflict handling; the responder does not probe or
+announce and sends with the default IP TTL instead of 255. QUIC remains a codec library with no
+transport caller (see Design Decisions).
+
+## RDP listener (`net/rdp_listener.cpp`, `net/rdp_listener_service.cpp`)
+
+Off by default. `rdp listen start [PORT] [--external]` (admin) binds TCP 3389 or `PORT`, mints a
+32-byte access key and prints it once; `rdp listen stop` closes it and drops the client; `rdp
+status` shows the transport line. Loopback peers only unless `--external`. One client at a time
+(there is one global RDP session).
+
+A connection starts with a DuetOS pre-handshake: the server sends `DRDP`, a version byte and a
+32-byte nonce; the client answers HMAC-SHA256(access key, label || nonce). Nothing reaches the RDP
+session before that verifies; five failures in a row (a silent client counts) lock the listener
+for 30 s. After it, the stream is the RDP PDU stream of `rdp_server.cpp`: X.224, MCS, channel
+joins, then the listener activates the session, which still requires that an admin ran `rdp init`
+and `rdp bind` on an unlocked, verified login session. Fast-path input is injected as
+remote-tagged key events (`kKeySourceRemote`) and relative mouse packets; framebuffer changes go
+out as tile envelopes when the framebuffer is 32-bpp and matches the session geometry.
+Host tests: `test_net_rdp_listener` (real socket layer and session), `test_pkg_rdp_ops_wave22`
+(shell verbs and the status line).
+
+GAP: no transport encryption or integrity after the pre-handshake (there is no server-side TLS),
+so stock clients (mstsc, FreeRDP) cannot connect and SSL/HYBRID requests get RDP_NEG_FAILURE; an
+on-path attacker can read or hijack an authenticated session, so `--external` belongs on a trusted
+link only. Tile output is the DuetOS tile codec, not MS-RDPBCGR bitmap updates. The loopback-only
+peer check has no host test (the host rig has no non-loopback TCP client).
 
 GAP: there is no tunnel netif, so the inner source address is the NIC's address; the remote peer's
 AllowedIPs must include it. Inner packets over 1420 bytes (a full 1500-byte segment) are dropped and

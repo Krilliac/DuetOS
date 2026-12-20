@@ -17876,26 +17876,58 @@ Rejected:
 - Exempting the caller's own children from the recheck: the job-terminate reach it would give over a child the caller can no longer manage diverges from the process-terminate policy.
 - Killing the child when the `OutThread` copy fails: the spawn already committed; teardown there is a separate lifetime change.
 
-### QUIC stays a GAP-marked library; no plaintext RDP listener (2026-12-20, L13a-net-services-owner)
+### QUIC stays a GAP-marked library (2026-12-20, L13a-net-services-owner)
 
-`kernel/net/quic.cpp` is kept as a KAT-validated codec plus RFC 9001 Initial protection library and carries a `// GAP:` marker naming what is missing (UDP transport, loss recovery, TLS 1.3 handshake driver); an HTTP/3 client is the roadmap item that will consume it. `kernel/net/rdp_server.cpp` stays shell-only: no TCP 3389 listener is wired until a server-side `tls_socket` handshake and certificate provisioning exist. Any RDP listener, when it lands, is off by default.
+`kernel/net/quic.cpp` is kept as a KAT-validated codec plus RFC 9001 Initial protection library and carries a `// GAP:` marker naming what is missing (UDP transport, loss recovery, TLS 1.3 handshake driver); an HTTP/3 client is the roadmap item that will consume it.
 
 Rejected:
 - Deleting `quic.cpp`: the wire-or-delete rule favours deletion, but the code is KAT-validated and has a roadmap consumer, so a visible GAP marker is cheaper than rewriting it later.
-- A plaintext or loopback-only RDP test listener: it would add an unauthenticated remote-desktop path that production images could not tell apart from the real one.
+
+### RDP listener: built, off by default, behind an access-key pre-handshake (2026-12-20, L13a-net-services-owner)
+
+Owner decision 12 says "RDP listener: implement it, off by default". An earlier revision of this entry declined to build it; that was this lane overriding the owner and is withdrawn. The listener exists (`kernel/net/rdp_listener*.cpp`, `rdp listen start|stop`).
+
+- Off by default and admin-only to open; loopback peers only unless `--external` is given.
+- The tree has no server-side TLS, so the listener cannot offer RDP's own TLS/CredSSP. Rather than accept unauthenticated plain RDP, every connection first proves knowledge of a per-start random access key (HMAC-SHA256 over a server nonce). Nothing reaches the session before that; repeated failures lock the listener. SSL/HYBRID requests are answered with RDP_NEG_FAILURE instead of being "selected" with nothing behind them.
+- The access key gates the transport only. The session still needs `rdp init` + `rdp bind` to an unlocked, verified login session with the remote-desktop capability; a client that authenticates without one is refused at activation.
+- Input is tagged `kKeySourceRemote`, so a network client can never supply local presence to an owner-authority prompt.
+- The listener reaches the session, the framebuffer and the input queues through a small platform table, so the whole service runs in a host test against the real socket layer.
+
+Cost, stated plainly: the stream is not encrypted or integrity-protected after the pre-handshake, and stock RDP clients cannot connect. Both are `// GAP:` markers in `kernel/net/rdp_listener.h` and in the wiki.
+
+Rejected:
+- Plain MS-RDPBCGR with no pre-handshake: an unauthenticated remote-desktop port the moment it is opened.
+- A static token in the X.224 cookie: replayable by anyone who sees one connection.
+- Waiting for a TLS server before building anything: the owner asked for the listener now.
+
+### System name resolver: one front end in NetDnsQueryA (2026-12-20, L13a-net-services-owner)
+
+mDNS and DoH were codecs with no caller. They are now reached through one hook at the top of `NetDnsQueryA` (`NetDnsSetRouteHook`), so every existing caller gets the policy without being edited and no caller can skip it (`tools/test/check-resolver-wiring.sh`).
+
+- `.local` goes to a one-shot mDNS query and never to the unicast resolver (RFC 6762 22).
+- DoH is off by default and strict by default: a DoH failure refuses the lookup instead of falling back to plaintext UDP/53; fallback is an explicit option. A valid negative DoH answer is final.
+- The DoH server is named by an IPv4 bootstrap address plus its TLS host name, so there is no circular lookup; a lookup made by the TLS layer during the exchange is refused, not recursed.
+- The mDNS responder is a new listener and therefore opt-in (`resolver mdns respond on`); it answers legacy unicast queries only for on-link sources and rate-limits replies.
+- The expected mDNS reply is exempt from the ingress default policy for exactly the outstanding query's port; nothing else from port 5353 is.
+
+Rejected:
+- Editing each DNS caller to call a resolver: seven call sites, and the next one added would bypass the policy.
+- Falling back to UDP/53 by default when DoH fails: it silently defeats the reason for enabling DoH.
+- Starting the mDNS responder at boot: it announces the host name to the whole link.
 
 ### WireGuard transport hardening choices (2026-12-20, L13a-net-services-owner)
 
 - Rekey on time only from the session initiator (`PeerShouldInitiateRekey`), the responder after a REKEY_TIMEOUT grace; both ends initiating at once wipes each other's pending handshake.
 - The UDP binding tracks `InterfaceGeneration` instead of the interface id, so destroying and re-creating an interface can never keep serving an old port with new keys; the module unbinds only a port it bound itself.
 - The egress hook claims every packet whose destination a peer owns even when the queue is full (counted, dropped): leaking tunnel-destined traffic in clear is worse than loss.
-- `IsTunnelExemptIpv4` no longer exempts by DHCP port numbers; it keys on address only.
+- `IsTunnelExemptIpv4` no longer exempts by DHCP port numbers or by a 0.0.0.0 source; it keys on the destination address only.
+- Stopping the transport leaves a fail-closed hold on the former AllowedIPs (`wg unblock` lifts it): the earlier behaviour let those destinations leave in clear the moment the tunnel went down.
+- Injected (tunnel-delivered) datagrams from port 67 or to port 68 are dropped before UDP dispatch; a tunnel peer must not reach the DHCP client.
 - The stack evaluates the egress firewall on the inner packet between the hook's `owns` and `claim` steps (`NetStackIpv4EgressClaim`), so a Deny rule or a default-deny policy drops tunnel traffic before encapsulation; only the outer datagram is otherwise gated, and a tunnel that skipped the inner check would turn AllowedIPs 0.0.0.0/0 into a firewall bypass.
 - There is no port-based exemption for the transport's own datagrams: they leave through `NetUdpSendOuter`, which never offers the packet to the hook. A source-port test would let any local socket on that port (or one that bound it before `wg up`) send cleartext to an AllowedIPs destination. `NetUdpBindRx` refuses a port a datagram socket holds, and ephemeral allocation skips kernel-bound ports.
 - UDP datagrams over one frame go through `IpSendUdpFragments`, which offers the pre-fragmentation destination to the hook's `owns` and drops the datagram when the tunnel owns it (fail closed) rather than fragmenting plaintext onto the carrier NIC.
 - Packets injected from the tunnel (`NetStackInjectIpv4`) never reach ARP auto-learn: the frame carries a synthetic source MAC and a peer-chosen source address, and a full-tunnel peer could otherwise overwrite the carrier gateway's ARP entry.
 - `wg up` and the worker's generation release are serialised by one transition flag so a late release cannot remove a newer Start's hook.
-- The RDP listener (requested as an off-by-default feature) stays unimplemented: the only transport available is plaintext TCP (no server-side TLS/CredSSP), and an unauthenticated remote-desktop listener, even off by default, is a security regression the earlier entry rejected. It needs server `tls_socket` plus certificate provisioning first.
 
 Rejected:
 - Running encapsulation inline in the stack egress hook: it would take the UDP/ARP path under the caller's TCP/UDP locks.
