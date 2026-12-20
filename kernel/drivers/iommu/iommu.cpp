@@ -2426,7 +2426,7 @@ ClaimResult ClaimDmaIds(u16 segment, u16 bdf, u16 alias_bdf, u16* existing_handl
         }
     }
     if (IdClaimedLocked(segment, bdf) ||
-        (alias_bdf != bdf && (IdClaimedLocked(segment, alias_bdf) || false)))
+        (alias_bdf != bdf && (IdClaimedLocked(segment, alias_bdf) || RegistryHasDomainAt(segment, alias_bdf))))
     {
         *why = ::duetos::core::ErrorCode::BadState;
         return ClaimResult::Refused;
