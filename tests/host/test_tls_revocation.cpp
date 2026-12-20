@@ -285,9 +285,20 @@ void TestOcspVerdicts()
 // Truncation + single-bit-flip sweep (fuzz-style): nothing may crash
 // (ASan/UBSan) and no mutation of the signed region may yield Good, nor turn
 // a revoked response into anything but Revoked / Invalid. The sweep is split
-// into parts so each can run as its own ctest entry (every part is ~hundreds
-// of full ECDSA verifies); each part checks its own iteration count so an
-// empty shard cannot pass vacuously.
+// into parts so each can run as its own ctest entry; each part checks its own
+// iteration count so an empty shard cannot pass vacuously. Every iteration
+// that survives framing re-checks the same fixed (leaf, issuer) signature
+// before parsing the response; LeafMemoScope memoises that one result (host
+// test seam, byte-content keyed) so only the first check per shard is real.
+// The core entry never enables the memo and so always runs the real check.
+struct LeafMemoScope
+{
+    LeafMemoScope() { x509::SetHostTestLeafSignatureMemo(true); }
+    ~LeafMemoScope() { x509::SetHostTestLeafSignatureMemo(false); }
+    LeafMemoScope(const LeafMemoScope&) = delete;
+    LeafMemoScope& operator=(const LeafMemoScope&) = delete;
+};
+
 enum class SweepPart
 {
     Trunc,
@@ -300,6 +311,7 @@ template <size_t A, size_t C>
 void MutationSweep(const unsigned char (&cert)[A], const unsigned char (&resp)[C], RevocationStatus original,
                    SweepPart part)
 {
+    LeafMemoScope memo;
     const size_t n = C;
     const size_t certs_off = CertsOffset(resp, n);
     EXPECT_TRUE(certs_off < n); // OpenSSL embeds the signer cert
@@ -406,10 +418,12 @@ void TestCrlVerdicts()
               RevocationStatus::Revoked);
 }
 
-// The CRL mutation sweeps are separate ctest shards (~200 / ~350 full ECDSA
-// verifies): flips == false runs the truncation loop, true the bit-flip loop.
+// The CRL mutation sweeps are separate ctest shards: flips == false runs the
+// truncation loop, true the bit-flip loop. One iteration per CRL byte; the
+// leaf-signature memo (see LeafMemoScope) leaves one real leaf check per shard.
 void CrlSweep(bool flips)
 {
+    LeafMemoScope memo;
     u32 bad = 0;
     size_t iters = 0;
     Bytes buf(k_ec_ca_crl, k_ec_ca_crl + sizeof(k_ec_ca_crl));
@@ -1264,8 +1278,32 @@ const Shard k_shards[] = {
     {"crl_flip", [] { CrlSweep(true); }},
 };
 
+// The leaf-signature memo must never turn a bad certificate into a good one:
+// warm it with the genuine leaf, then check a tampered signature, a tampered
+// TBS byte and a wrong issuer all still fail (memo is keyed on byte content).
+void TestLeafMemoCannotMaskTampering()
+{
+    LeafMemoScope memo;
+    const RevocationStatus ok = x509::VerifyCrlForCertEx(k_crl_leaf, L(k_crl_leaf), k_ec_ca, L(k_ec_ca), k_ec_ca_crl,
+                                                         L(k_ec_ca_crl), kNow, 300, nullptr);
+    EXPECT_EQ(ok, RevocationStatus::Good);
+    Bytes bad_sig(k_crl_leaf, k_crl_leaf + sizeof(k_crl_leaf));
+    bad_sig[bad_sig.size() - 1] ^= 0x01;
+    EXPECT_EQ(x509::VerifyCrlForCertEx(bad_sig.data(), static_cast<u32>(bad_sig.size()), k_ec_ca, L(k_ec_ca),
+                                       k_ec_ca_crl, L(k_ec_ca_crl), kNow, 300, nullptr),
+              RevocationStatus::Invalid);
+    Bytes bad_tbs(k_crl_leaf, k_crl_leaf + sizeof(k_crl_leaf));
+    bad_tbs[bad_tbs.size() / 2] ^= 0x01;
+    EXPECT_TRUE(x509::VerifyCrlForCertEx(bad_tbs.data(), static_cast<u32>(bad_tbs.size()), k_ec_ca, L(k_ec_ca),
+                                         k_ec_ca_crl, L(k_ec_ca_crl), kNow, 300, nullptr) != RevocationStatus::Good);
+    EXPECT_EQ(x509::VerifyCrlForCertEx(k_crl_leaf, L(k_crl_leaf), k_other_ca, L(k_other_ca), k_ec_ca_crl,
+                                       L(k_ec_ca_crl), kNow, 300, nullptr),
+              RevocationStatus::Invalid);
+}
+
 void RunCore()
 {
+    TestLeafMemoCannotMaskTampering();
     TestOcspVerdicts();
     TestCrlVerdicts();
     TestCertInfo();
@@ -1280,7 +1318,7 @@ void RunCore()
 } // namespace
 
 // No argument: the core (non-sweep) cases. A shard name runs one mutation
-// sweep. "all" runs everything in the original order (local use). An unknown
+// sweep. "list" prints the shard names. "all" runs everything in the original order (local use). An unknown
 // name is an error, never a silent pass.
 int main(int argc, char** argv)
 {
@@ -1290,6 +1328,14 @@ int main(int argc, char** argv)
         return duetos_host_test::finish_main("tls_revocation");
     }
     const std::string arg = argv[1];
+    // "list": print the shard names, one per line (CMake compares this with
+    // the ctest shard list, see check_tls_revocation_shards.cmake).
+    if (arg == "list")
+    {
+        for (const Shard& sh : k_shards)
+            std::printf("%s\n", sh.name);
+        return 0;
+    }
     if (arg == "all")
     {
         TestOcspVerdicts();

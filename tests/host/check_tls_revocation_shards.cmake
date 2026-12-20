@@ -1,0 +1,17 @@
+# Compares the shard names registered with ctest (EXPECTED, a ;-list) against
+# the shard names the test binary reports for `list`. Any difference fails.
+execute_process(COMMAND "${EXE}" list RESULT_VARIABLE _rc OUTPUT_VARIABLE _out)
+if(NOT _rc EQUAL 0)
+    message(FATAL_ERROR "test_tls_revocation list exited with ${_rc}")
+endif()
+string(STRIP "${_out}" _out)
+string(REPLACE "\n" ";" _actual "${_out}")
+list(LENGTH _actual _na)
+list(LENGTH EXPECTED _ne)
+if(_na EQUAL 0 OR _ne EQUAL 0)
+    message(FATAL_ERROR "empty shard list (binary: ${_na}, CMake: ${_ne})")
+endif()
+if(NOT "${_actual}" STREQUAL "${EXPECTED}")
+    message(FATAL_ERROR "tls_revocation shard list mismatch\n  binary: ${_actual}\n  CMake:  ${EXPECTED}")
+endif()
+message(STATUS "tls_revocation shard list matches (${_na} shards)")

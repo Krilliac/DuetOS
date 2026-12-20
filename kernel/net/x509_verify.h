@@ -183,6 +183,13 @@ u32 LastVerifySigChecks();
 /// in both `TrustAnchorVerifies` and `FindLeafIssuer`. Pass 0 to restore real
 /// store cutoffs.
 void SetHostTestDistrustAfterOverride(u64 cutoff_unix);
+
+/// Host-test hook: while enabled, a successful issuer-signs-certificate check
+/// is remembered (by full byte content) so the repeated identical leaf check
+/// in the revocation mutation sweeps is not re-run; the signature budget is
+/// still charged. Enabling or disabling clears the memo, so the first check
+/// after enabling is always a real verify. Compiled out of the kernel build.
+void SetHostTestLeafSignatureMemo(bool enable);
 #endif
 
 /// Verify a presented certificate against the embedded trust store.
