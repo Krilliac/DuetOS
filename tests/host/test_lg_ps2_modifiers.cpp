@@ -358,6 +358,60 @@ void TestInjectedEventsGoThroughTheSameReservation()
     g_inject.push_back(forged);
     ev = Ps2KeyboardReadEvent();
     EXPECT_EQ(ev.code, u16{kKeyNone});
+
+    ResetDecoder();
+    del.source = kKeySourceOnScreen; // the on-screen keyboard (pointer-driven)
+    g_inject.push_back(del);
+    ev = Ps2KeyboardReadEvent();
+    EXPECT_EQ(ev.code, u16{kKeyDelete});
+    EXPECT_EQ(ev.source, kKeySourceOnScreen);
+}
+
+// The chord's Delete break byte is lost (a dropped PS/2 byte). Letting go of
+// Ctrl ends the swallow window: the next Ctrl+Alt+Del is the SAK again, not
+// an "auto-repeat" that is silently eaten.
+void TestLostDeleteBreakDoesNotEatTheNextChord()
+{
+    ResetDecoder();
+    Script({kMakeLCtrl, kMakeLAlt, kE0, kExtDelete, // chord; its break never arrives
+            static_cast<u8>(kMakeLCtrl | kBreak), kMakeLCtrl, kE0, kExtDelete});
+    (void)Ps2KeyboardReadEvent();
+    (void)Ps2KeyboardReadEvent();
+    KeyEvent ev = Ps2KeyboardReadEvent();
+    EXPECT_EQ(ev.code, u16{kKeySecureAttention});
+    (void)Ps2KeyboardReadEvent(); // LCtrl up
+    (void)Ps2KeyboardReadEvent(); // LCtrl down
+    ev = Ps2KeyboardReadEvent();
+    EXPECT_EQ(ev.code, u16{kKeySecureAttention});
+
+    // Right Alt going up counts too.
+    ResetDecoder();
+    Script({kMakeLCtrl, kE0, kMakeLAlt, kE0, kExtDelete, kE0, static_cast<u8>(kMakeLAlt | kBreak), kE0, kMakeLAlt, kE0,
+            kExtDelete});
+    (void)Ps2KeyboardReadEvent();
+    (void)Ps2KeyboardReadEvent();
+    ev = Ps2KeyboardReadEvent();
+    EXPECT_EQ(ev.code, u16{kKeySecureAttention});
+    (void)Ps2KeyboardReadEvent();
+    (void)Ps2KeyboardReadEvent();
+    ev = Ps2KeyboardReadEvent();
+    EXPECT_EQ(ev.code, u16{kKeySecureAttention});
+
+    // Keypad Del: Ctrl up first, then the key's break. The break still
+    // belongs to the chord and is swallowed, not dropped into the next key.
+    ResetDecoder();
+    Script({kMakeLCtrl, kMakeLAlt, kKeypadDel, static_cast<u8>(kMakeLCtrl | kBreak),
+            static_cast<u8>(kKeypadDel | kBreak), kMakeA});
+    (void)Ps2KeyboardReadEvent();
+    (void)Ps2KeyboardReadEvent();
+    ev = Ps2KeyboardReadEvent();
+    EXPECT_EQ(ev.code, u16{kKeySecureAttention});
+    (void)Ps2KeyboardReadEvent(); // LCtrl up
+    ev = Ps2KeyboardReadEvent();  // keypad Del up
+    EXPECT_EQ(ev.code, u16{kKeyNone});
+    EXPECT_FALSE(g_sak.SwallowsDeleteRelease());
+    ev = Ps2KeyboardReadEvent();
+    EXPECT_EQ(ev.code, u16{'a'});
 }
 
 } // namespace
@@ -375,5 +429,6 @@ int main()
     TestCtrlAltDelIsTheSecureAttentionKey();
     TestDeleteWithoutTheFullChordIsADeleteKey();
     TestInjectedEventsGoThroughTheSameReservation();
+    TestLostDeleteBreakDoesNotEatTheNextChord();
     return ::duetos_host_test::finish_main("lg_ps2_modifiers");
 }

@@ -1050,14 +1050,16 @@ KeyEvent Ps2KeyboardReadEvent()
                 g_mods.Set(kPs2ModRCtrl, !released);
                 ev.code = kKeyNone;
                 ev.modifiers = CurrentModifiers();
-                return ev;
+                // Through the filter: Ctrl or Alt going up ends a Secure Attention
+                // chord whose Delete release was lost.
+                return g_sak.Apply(ev);
             }
             if (code == kScanExtRAlt)
             {
                 g_mods.Set(kPs2ModRAlt, !released);
                 ev.code = kKeyNone;
                 ev.modifiers = CurrentModifiers();
-                return ev;
+                return g_sak.Apply(ev);
             }
             if (code == kScanExtMetaLeft || code == kScanExtMetaRight)
             {
@@ -1091,14 +1093,14 @@ KeyEvent Ps2KeyboardReadEvent()
             g_mods.Set(kPs2ModLCtrl, !released);
             ev.code = kKeyNone;
             ev.modifiers = CurrentModifiers();
-            return ev;
+            return g_sak.Apply(ev);
         }
         if (code == kScanLAlt)
         {
             g_mods.Set(kPs2ModLAlt, !released);
             ev.code = kKeyNone;
             ev.modifiers = CurrentModifiers();
-            return ev;
+            return g_sak.Apply(ev);
         }
         if (code == kScanCapsLock)
         {
@@ -1149,7 +1151,7 @@ KeyEvent Ps2KeyboardReadEvent()
         // Keypad Del: the Secure Attention chord with Ctrl+Alt held (and the
         // release that ends it); otherwise it stays unmapped and is dropped
         // below.
-        if (code == kScanKeypadDel && (released ? g_sak.chord_delete_down : (g_mods.Ctrl() && g_mods.Alt())))
+        if (code == kScanKeypadDel && (released ? g_sak.SwallowsDeleteRelease() : (g_mods.Ctrl() && g_mods.Alt())))
         {
             ev.code = kKeyDelete;
             ev.modifiers = CurrentModifiers();

@@ -4476,9 +4476,14 @@ void MouseReaderTask(void*)
         // above is released and the loop continues.
         // Secure Attention screen up: the windows underneath are hidden, so a
         // click must not reach them (the same rule as the login gate below).
-        // The screen is keyboard-only.
+        // The screen is keyboard-only. A button release still reaches the
+        // on-screen keyboard, so a key pressed there before the screen came
+        // up is let go instead of staying down behind it; its release event
+        // is not a local key and the secure screen ignores it.
         if (duetos::security::SecureAttentionScreenActive())
         {
+            if (release_edge && duetos::drivers::video::OskIsVisible())
+                (void)duetos::drivers::video::OskHandleMouse(cx, cy, false, true);
             duetos::drivers::video::CompositorUnlock();
             continue;
         }

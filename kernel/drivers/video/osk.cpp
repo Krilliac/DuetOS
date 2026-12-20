@@ -474,6 +474,10 @@ void DefaultKernelOskSink(const OskEmittedKey& ev, void* /*user_ctx*/)
     ke.code = code;
     ke.modifiers = ev.modifiers;
     ke.is_release = ev.is_release;
+    // Not a local keyboard: the pointer that pressed this key may be a
+    // remote desktop client's, so Ctrl+Alt+Del typed here must not become
+    // the Secure Attention Key.
+    ke.source = input::kKeySourceOnScreen;
     input::KeyboardInjectEvent(ke);
 }
 

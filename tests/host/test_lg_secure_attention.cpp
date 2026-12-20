@@ -126,6 +126,72 @@ void TestLostReleaseDoesNotEatLaterDeletes()
     EXPECT_TRUE(rel.is_release);
 }
 
+// The inject ring drops its oldest event when full, a PS/2 byte can be lost,
+// and a USB keyboard can be unplugged with Delete held: the chord's Delete
+// release never arrives. The next real Ctrl+Alt+Del must still be the SAK.
+void TestLostReleaseDoesNotEatALaterChord()
+{
+    // Ctrl released and pressed again (a modifier-only event shows it up).
+    SakFilter f{};
+    EXPECT_EQ(f.Apply(Key(kKeyDelete, kCtrlAlt)).code, u16{kKeySecureAttention});
+    (void)f.Apply(Key(kKeyNone, kKeyModAlt, true)); // Ctrl up
+    (void)f.Apply(Key(kKeyNone, kCtrlAlt));         // Ctrl down again
+    EXPECT_EQ(f.Apply(Key(kKeyDelete, kCtrlAlt)).code, u16{kKeySecureAttention});
+
+    // Any other local key seen without the full chord ends the window too.
+    f = SakFilter{};
+    EXPECT_EQ(f.Apply(Key(kKeyDelete, kCtrlAlt)).code, u16{kKeySecureAttention});
+    EXPECT_EQ(f.Apply(Key('x', 0)).code, u16{'x'});
+    EXPECT_EQ(f.Apply(Key(kKeyDelete, kCtrlAlt)).code, u16{kKeySecureAttention});
+
+    // Ctrl and Alt still held: other keys do not end it, repeats stay swallowed.
+    f = SakFilter{};
+    EXPECT_EQ(f.Apply(Key(kKeyDelete, kCtrlAlt)).code, u16{kKeySecureAttention});
+    EXPECT_EQ(f.Apply(Key('x', kCtrlAlt)).code, u16{'x'});
+    EXPECT_EQ(f.Apply(Key(kKeyDelete, kCtrlAlt)).code, u16{kKeyNone});
+
+    // Events that are not from a local keyboard never end the window.
+    f = SakFilter{};
+    EXPECT_EQ(f.Apply(Key(kKeyDelete, kCtrlAlt)).code, u16{kKeySecureAttention});
+    (void)f.Apply(Key('x', 0, false, kKeySourceRemote));
+    (void)f.Apply(Key('x', 0, false, kKeySourceOnScreen));
+    EXPECT_EQ(f.Apply(Key(kKeyDelete, kCtrlAlt)).code, u16{kKeyNone});
+
+    // The normal order "Ctrl up, then Delete up" still swallows the release
+    // of the key that formed the chord, exactly once.
+    f = SakFilter{};
+    EXPECT_EQ(f.Apply(Key(kKeyDelete, kCtrlAlt)).code, u16{kKeySecureAttention});
+    (void)f.Apply(Key(kKeyNone, kKeyModAlt, true));
+    EXPECT_TRUE(f.SwallowsDeleteRelease());
+    KeyEvent out = f.Apply(Key(kKeyDelete, kKeyModAlt, true));
+    EXPECT_EQ(out.code, u16{kKeyNone});
+    EXPECT_FALSE(out.is_release);
+    EXPECT_FALSE(f.SwallowsDeleteRelease());
+    out = f.Apply(Key(kKeyDelete, 0, true));
+    EXPECT_EQ(out.code, u16{kKeyDelete});
+    EXPECT_TRUE(out.is_release);
+}
+
+// The on-screen keyboard is typed with the pointer, and the mouse queue has
+// no provenance (a drsh desktop client feeds it), so its keys are not a
+// local keyboard: no SAK, no effect on a local chord's swallow window.
+void TestOnScreenKeyboardCannotRaiseIt()
+{
+    SakFilter f{};
+    KeyEvent out = f.Apply(Key(kKeyDelete, kCtrlAlt, false, kKeySourceOnScreen));
+    EXPECT_EQ(out.code, u16{kKeyDelete});
+    EXPECT_EQ(out.source, kKeySourceOnScreen);
+    EXPECT_FALSE(f.chord_delete_down);
+    out = f.Apply(Key(kKeyDelete, kCtrlAlt, true, kKeySourceOnScreen));
+    EXPECT_EQ(out.code, u16{kKeyDelete});
+    EXPECT_TRUE(out.is_release);
+
+    EXPECT_EQ(f.Apply(Key(kKeyDelete, kCtrlAlt)).code, u16{kKeySecureAttention});
+    (void)f.Apply(Key(kKeyDelete, 0, true, kKeySourceOnScreen));
+    (void)f.Apply(Key(kKeyDelete, 0, false, kKeySourceOnScreen));
+    EXPECT_EQ(f.Apply(Key(kKeyDelete, kCtrlAlt)).code, u16{kKeyNone}); // the local key repeating
+}
+
 void TestMenuPolicy()
 {
     const u8 L = kKeySourceLocal;
@@ -145,6 +211,22 @@ void TestMenuPolicy()
     // Nothing a remote injector sends acts on the secure screen.
     for (u16 code : {u16{kKeyEsc}, u16{kKeyEnter}, u16{'l'}, u16{'L'}, u16{kKeySecureAttention}})
         EXPECT_TRUE(SakMenuKey(code, false, R, true, true) == SakMenuAction::None);
+    // Nor does the on-screen keyboard.
+    for (u16 code : {u16{kKeyEsc}, u16{kKeyEnter}, u16{'l'}, u16{'L'}, u16{kKeySecureAttention}})
+        EXPECT_TRUE(SakMenuKey(code, false, kKeySourceOnScreen, true, true) == SakMenuAction::None);
+}
+
+// Another task raised the login gate while the menu was up: the gate is on
+// screen, so no key may act on the menu (Enter must not start an elevation
+// prompt) and every event, of any kind or source, is handed to the gate.
+void TestLoginGateTakesOverTheMenu()
+{
+    for (u8 source : {kKeySourceLocal, kKeySourceRemote, kKeySourceOnScreen})
+        for (bool release : {false, true})
+            for (u16 code : {u16{kKeyEsc}, u16{kKeyEnter}, u16{'l'}, u16{'x'}, u16{kKeyNone}, u16{kKeySecureAttention}})
+                EXPECT_TRUE(SakMenuKey(code, release, source, true, true, true) == SakMenuAction::YieldToGate);
+    // Gate down: unchanged.
+    EXPECT_TRUE(SakMenuKey(kKeyEnter, false, kKeySourceLocal, true, true, false) == SakMenuAction::AnswerRequest);
 }
 
 } // namespace
@@ -156,6 +238,9 @@ int main()
     TestRemoteInputCannotRaiseIt();
     TestInjectedSakCodeIsNeutralised();
     TestLostReleaseDoesNotEatLaterDeletes();
+    TestLostReleaseDoesNotEatALaterChord();
+    TestOnScreenKeyboardCannotRaiseIt();
     TestMenuPolicy();
+    TestLoginGateTakesOverTheMenu();
     return ::duetos_host_test::finish_main("lg_secure_attention");
 }

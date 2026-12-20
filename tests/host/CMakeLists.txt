@@ -8561,3 +8561,12 @@ host_kernel_function(lg_broker_sak_prompt security/broker.cpp "void PaintGuiProm
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "void PaintGuiPromptThunk" lg_bsp_paint_gui_prompt_thunk)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "bool DefaultPromptGui" lg_bsp_default_prompt_gui)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "bool DefaultPromptCli" lg_bsp_default_prompt_cli)
+
+# LG-input-keyboard (RBAC v1 Secure Attention Key, review fix): the on-screen
+# keyboard is pointer-driven (the mouse queue has no provenance), so its
+# Ctrl+Alt+Del must not become the Secure Attention Key. Real OSK state
+# machine into the verbatim kernel sink, then through the real SakFilter.
+add_host_test(lg_osk_sak)
+target_compile_definitions(test_lg_osk_sak PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_lg_osk_sak PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/osk.cpp")
+host_kernel_function(lg_osk_sak drivers/video/osk.cpp "void DefaultKernelOskSink" lg_osk_default_sink)

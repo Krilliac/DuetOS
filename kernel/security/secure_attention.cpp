@@ -188,7 +188,7 @@ u32 SecureScreenPaintFrame()
     FramebufferFillRect(0, 0, fb.width, 28, kTitleBg);
     FramebufferDrawString(16, 10, "DUETOS SECURE SCREEN", kAccent, kTitleBg);
     FramebufferDrawString(16, 44, "YOU PRESSED CTRL+ALT+DEL. THE KERNEL DREW THIS SCREEN.", kText, kBg);
-    FramebufferDrawString(16, 58, "NO APPLICATION CAN DRAW IT, COVER IT OR READ WHAT YOU TYPE HERE.", kText, kBg);
+    FramebufferDrawString(16, 58, "NO WINDOW CAN COVER IT AND NO APPLICATION CAN READ WHAT YOU TYPE HERE.", kText, kBg);
     return 88;
 }
 
@@ -266,9 +266,21 @@ SakResult SecureAttentionRun()
             CompositorUnlock();
         }
 
-        const SakMenuAction act = SakMenuKey(ev.code, ev.is_release, ev.source, view.pending, view.session);
+        const SakMenuAction act = SakMenuKey(ev.code, ev.is_release, ev.source, view.pending, view.session,
+                                             duetos::core::LoginIsActive());
         if (act == SakMenuAction::None)
             continue;
+        if (act == SakMenuAction::YieldToGate)
+        {
+            // Another task raised the login gate while the menu was up; the
+            // gate is what the user sees. Hand this event back to the queue
+            // so the gate gets it (a SAK press is dropped: the filter would
+            // neutralise it anyway, and the compose below repaints the gate).
+            if (ev.code != duetos::drivers::input::kKeySecureAttention)
+                duetos::drivers::input::KeyboardInjectEvent(ev);
+            result = SakResult::GateRepainted;
+            break;
+        }
         if (act == SakMenuAction::Repaint)
         {
             CompositorLock();
@@ -302,8 +314,9 @@ SakResult SecureAttentionRun()
         CursorShow();
     }
     CompositorUnlock();
-    arch::SerialWrite(result == SakResult::LockRequested ? "[sak] lock requested\n"
-                                                         : "[sak] secure screen dismissed\n");
+    arch::SerialWrite(result == SakResult::LockRequested   ? "[sak] lock requested\n"
+                      : result == SakResult::GateRepainted ? "[sak] login gate took over the secure screen\n"
+                                                           : "[sak] secure screen dismissed\n");
     return result;
 }
 
@@ -342,6 +355,32 @@ void SecureAttentionSelfTest()
         plain.code = kKeyDelete;
         Expect(f.Apply(plain).code == kKeyDelete, "plain delete is untouched");
     }
+    // The on-screen keyboard is pointer-driven (possibly a remote pointer):
+    // its Ctrl+Alt+Del is a Delete key and it cannot act on the secure screen.
+    {
+        SakFilter f{};
+        KeyEvent del{};
+        del.code = kKeyDelete;
+        del.modifiers = static_cast<u8>(kKeyModCtrl | kKeyModAlt);
+        del.source = kKeySourceOnScreen;
+        Expect(f.Apply(del).code == kKeyDelete && !f.chord_delete_down, "on-screen ctrl+alt+del stays a delete key");
+        Expect(SakMenuKey(kKeyEsc, false, kKeySourceOnScreen, true, true) == SakMenuAction::None,
+               "on-screen keys do nothing on the secure screen");
+    }
+    // A lost Delete release does not eat the next chord once Ctrl or Alt was
+    // seen up.
+    {
+        SakFilter f{};
+        KeyEvent del{};
+        del.code = kKeyDelete;
+        del.modifiers = static_cast<u8>(kKeyModCtrl | kKeyModAlt);
+        Expect(f.Apply(del).code == kKeySecureAttention, "chord before the lost release");
+        KeyEvent mods_up{};
+        mods_up.code = kKeyNone;
+        mods_up.modifiers = kKeyModAlt;
+        (void)f.Apply(mods_up);
+        Expect(f.Apply(del).code == kKeySecureAttention, "the chord after a lost release is a new SAK");
+    }
     // Menu policy.
     {
         Expect(SakMenuKey(kKeyEsc, false, kKeySourceLocal, false, false) == SakMenuAction::Dismiss, "esc dismisses");
@@ -354,6 +393,8 @@ void SecureAttentionSelfTest()
         Expect(SakMenuKey('l', false, kKeySourceLocal, false, false) == SakMenuAction::None, "lock needs a session");
         Expect(SakMenuKey('L', false, kKeySourceLocal, false, true) == SakMenuAction::Lock, "L locks");
         Expect(SakMenuKey(kKeyEsc, true, kKeySourceLocal, false, true) == SakMenuAction::None, "releases are ignored");
+        Expect(SakMenuKey(kKeyEnter, false, kKeySourceLocal, true, true, true) == SakMenuAction::YieldToGate,
+               "a login gate raised under the menu takes the key");
     }
     // Painter slot bookkeeping (single-threaded boot: no compositor yet).
     {

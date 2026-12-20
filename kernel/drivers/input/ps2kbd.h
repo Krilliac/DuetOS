@@ -173,8 +173,14 @@ struct KeyEvent
 /// virtio-console RX worker; any future injector such as an RDP listener MUST
 /// tag itself remote): owner-authority prompts refuse a password that any
 /// remote-tagged key helped to type (security/local_presence.h).
+/// OnScreen marks keys typed on the on-screen keyboard. The pointer drives
+/// it, and the mouse queue carries no provenance (the drsh desktop channel
+/// feeds the same queue as a local mouse), so an on-screen key is never
+/// proof of a local keyboard: it cannot raise the Secure Attention Key and
+/// the secure screen ignores it (secure_attention_key.h).
 inline constexpr u8 kKeySourceLocal = 0;
 inline constexpr u8 kKeySourceRemote = 1;
+inline constexpr u8 kKeySourceOnScreen = 2;
 
 /// Block the calling task until the next keyboard edge (press or
 /// release) resolves to a KeyEvent. Modifier-only transitions update

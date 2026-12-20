@@ -300,12 +300,23 @@ HID, virtio-input and the drsh desktop channel inject). Its last step is
 `SakFilter` (`kernel/drivers/input/secure_attention_key.h`): a Delete
 press with Ctrl and Alt held, from a local device, leaves as
 `kKeySecureAttention` and never as a Delete key; the key's repeats and
-its release are swallowed. The keypad Del key forms the chord too. A
-remote-tagged event (`kKeySourceRemote`: drsh, virtio-console) stays a
-Delete key, and an injected `kKeySecureAttention` is turned into
-`kKeyNone`, so no injector can raise or fake the key. No syscall delivers
-`kKeySecureAttention` to user mode: the keyboard reader consumes it before
-any overlay, hotkey or window dispatch.
+its release are swallowed. The keypad Del key forms the chord too. Only
+a `kKeySourceLocal` event can form it: a remote-tagged event
+(`kKeySourceRemote`: drsh, virtio-console) stays a Delete key, and so
+does a key typed on the on-screen keyboard (`kKeySourceOnScreen`). The
+on-screen keyboard is driven by the pointer, and the mouse queue carries
+no provenance (the drsh desktop channel feeds it like a local mouse), so
+its Ctrl+Alt+Del is not proof of a person at the machine. An injected
+`kKeySecureAttention` is turned into `kKeyNone`. So no key injector can
+raise or fake the key. No syscall delivers `kKeySecureAttention` to user
+mode: the keyboard reader consumes it before any overlay, hotkey or
+window dispatch.
+
+If the chord's Delete release is lost (the 32-entry inject ring drops its
+oldest event when full, a PS/2 byte is dropped, a keyboard is unplugged
+with Delete held), the filter would take the next chord for auto-repeat.
+Any local event that shows Ctrl or Alt up ends that window, so the next
+Ctrl+Alt+Del is a new SAK.
 
 **What it does** (`kernel/security/secure_attention.{h,cpp}`,
 `SecureAttentionRun`, called by the keyboard reader):
@@ -322,19 +333,50 @@ any overlay, hotkey or window dispatch.
 While the secure screen is up, `DesktopCompose` repaints it instead of
 composing windows (`SecureAttentionScreenActive` / `SecureAttentionRepaint`),
 so a focused full-screen surface cannot cover it, and mouse clicks do not
-reach the hidden windows. The screen acts on local keys only
-(`SakMenuKey`, `kernel/security/secure_attention_policy.h`).
+reach the hidden windows (a button release still reaches the on-screen
+keyboard, so a key held there is let go). The screen acts on local
+keyboard keys only (`SakMenuKey`,
+`kernel/security/secure_attention_policy.h`): remote keys and on-screen
+keyboard keys do nothing on it. If another task raises the login gate
+while the menu is up (idle lock, a logout from COM1 or drsh), the menu
+leaves at the next key event and hands that event to the gate
+(`SakMenuAction::YieldToGate`); it never acts on a key typed at the
+visible gate.
 
 Serial markers: `[sak] secure screen up pending=0|1`,
 `[sak] secure screen dismissed`, `[sak] lock requested`,
 `[sak] elevation prompt on the secure screen`,
-`[sak] login gate repainted`, `[sak] selftest pass` (boot self-test).
+`[sak] login gate repainted`,
+`[sak] login gate took over the secure screen`,
+`[sak] selftest pass` (boot self-test).
 
 Limits:
 
 - GAP: code that draws without going through `DesktopCompose` (the cursor
   sprite, toasts, a direct framebuffer blit) can still put pixels on the
-  secure screen until the next compose repaints it.
+  secure screen until the next compose repaints it. That includes callers
+  with the scanout privilege (`HasScanoutPrivilege`,
+  `kernel/syscall/syscall_vk.cpp`), which write the live framebuffer
+  directly. The on-screen text therefore claims only that no window can
+  cover the screen and no application can read what is typed.
+- The on-screen keyboard cannot raise the key or act on the secure
+  screen, so a machine with no physical keyboard has no Secure Attention
+  Key. Tracking pointer provenance (local mouse or touch against the drsh
+  desktop channel) would lift this.
+- The chord is evaluated per device. A PS/2 Delete uses the PS/2
+  keyboard's modifier state and a USB or Bluetooth Delete uses that
+  report's modifier byte, so Ctrl+Alt held on one keyboard and Del pressed
+  on another (a laptop's internal keyboard plus a USB keyboard) is not the
+  SAK and reaches the focused window as Delete. For the same reason, with
+  the chord held on one keyboard, a key event from a second keyboard that
+  shows Ctrl or Alt up re-arms the filter and the held key's next repeat
+  is a second SAK (the secure screen repaints).
+- GAP: a login gate raised by another task while a broker GUI prompt is
+  on the keyboard reader (not the SAK menu) still leaves the prompt
+  reading keys under the visible gate until the prompt ends.
+- With the Delete release lost and Ctrl+Alt never released, the next one
+  Ctrl+Alt+Del is still swallowed as auto-repeat; its own release re-arms
+  the filter.
 - virtio-input is tagged local, so the hypervisor can raise the key. It
   cannot type a password the user did not type any more than before.
 - The secure screen shows only requests that use the deferred prompt slot
@@ -343,8 +385,10 @@ Limits:
 
 Host tests: `tests/host/test_lg_secure_attention.cpp` (filter and screen
 key policy), `test_lg_ps2_modifiers.cpp` (reservation in the real
-`Ps2KeyboardReadEvent`), `test_lg_broker_sak_prompt.cpp` (the real broker
-prompts). Live: `tools/test/sak-smoke.sh [BUILD_DIR]` boots QEMU twice
+`Ps2KeyboardReadEvent`), `test_lg_osk_sak.cpp` (the real on-screen
+keyboard into its kernel sink, then the filter),
+`test_lg_broker_sak_prompt.cpp` (the real broker prompts). Contract:
+`tools/test/test-sak-osk-provenance-contract.py`. Live: `tools/test/sak-smoke.sh [BUILD_DIR]` boots QEMU twice
 (desktop, TTY) and types Ctrl+Alt+Del on the emulated PS/2 keyboard.
 
 ## Win32 facade routing
