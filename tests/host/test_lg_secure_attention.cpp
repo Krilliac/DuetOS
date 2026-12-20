@@ -12,6 +12,8 @@
 #include "drivers/input/secure_attention_key.h"
 #include "security/secure_attention_policy.h"
 
+#include <initializer_list>
+
 using namespace duetos::drivers::input;
 using duetos::u16;
 using duetos::u8;
