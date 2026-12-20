@@ -321,6 +321,9 @@ expected=(
     '[hexdump-selftest] PASS'
     '[process-selftest] PASS'
     '[broker-bind-selftest] PASS'
+    '[login-scrub-selftest] PASS'
+    '[login-channel-selftest] PASS'
+    '[browser-logout-selftest] PASS'
     '[fs/vfs] self-test OK (lookup + jail + .. + path_max + VfsResolve)'
     # Disk-installer layout self-test (pure math, no I/O). A
     # regression here means the partition planner drifted.
@@ -466,6 +469,9 @@ selftest_sigs=(
     "[string-selftest] PASS"
     "[hexdump-selftest] PASS"
     "[process-selftest] PASS"
+    "[login-scrub-selftest] PASS"
+    "[login-channel-selftest] PASS"
+    "[browser-logout-selftest] PASS"
     "[fs/vfs] self-test OK (32 cases"
 )
 

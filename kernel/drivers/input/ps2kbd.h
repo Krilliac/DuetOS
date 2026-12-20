@@ -1,5 +1,6 @@
 #pragma once
 
+#include "drivers/input/input_source.h"
 #include "util/result.h"
 #include "util/types.h"
 
@@ -157,9 +158,12 @@ struct KeyEvent
     u16 code;        // KeyCode value or printable-ASCII byte
     u8 modifiers;    // bitmask of KeyModifier
     bool is_release; // false = press (or auto-repeat), true = release
-    u8 _pad;
-    u8 source; // kKeySource*: where the event came from (0 = a local device)
+    // Provenance: Local (0) for PS/2, USB-HID, BT-HID and virtio-input;
+    // Remote (kKeySourceRemote) for the drsh desktop channel and the
+    // virtio-console RX worker. Zero-initialised = Local.
+    InputSource source;
 };
+static_assert(sizeof(KeyEvent) == 6, "KeyEvent layout changed");
 
 /// KeyEvent::source values. Local (0) is the default for hardware input
 /// devices (PS/2, xHCI HID, virtio-input). Remote marks events pushed by a
@@ -167,8 +171,10 @@ struct KeyEvent
 /// virtio-console RX worker; any future injector such as an RDP listener MUST
 /// tag itself remote): owner-authority prompts refuse a password that any
 /// remote-tagged key helped to type (security/local_presence.h).
-inline constexpr u8 kKeySourceLocal = 0;
-inline constexpr u8 kKeySourceRemote = 1;
+/// Same values as InputSource (drivers/input/input_source.h); a Remote key
+/// is also dispatched on the Remote desktop line by the kbd reader task.
+inline constexpr InputSource kKeySourceLocal = InputSource::Local;
+inline constexpr InputSource kKeySourceRemote = InputSource::Remote;
 
 /// Block the calling task until the next keyboard edge (press or
 /// release) resolves to a KeyEvent. Modifier-only transitions update

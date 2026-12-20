@@ -1,5 +1,6 @@
 #pragma once
 
+#include "drivers/input/input_source.h"
 #include "util/result.h"
 #include "util/types.h"
 
@@ -80,7 +81,10 @@ struct MousePacket
     i32 dz;     // wheel ticks, positive = scroll up. Always 0 for
                 // PS/2 packets and for USB-HID boot-protocol reports.
     u8 buttons; // bitmask of kMouseButton*
-    u8 _pad[3];
+    // Provenance: Local (0) for PS/2, USB-HID, virtio and BT; only the drsh
+    // desktop channel sets Remote. Zero-initialised = Local.
+    InputSource source;
+    u8 _pad[2];
 };
 
 /// Enable the 8042 aux channel, reset + configure the mouse, route

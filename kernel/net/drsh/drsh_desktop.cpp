@@ -303,39 +303,19 @@ void HandleInputKey(const u8* p, u32 plen)
     desktop_wire::KeyInput input{};
     if (!desktop_wire::DecodeKeyInput(p, plen, &input))
         return;
-    duetos::drivers::input::KeyEvent ev{};
-    ev.code = input.code;
-    ev.modifiers = input.modifiers;
-    ev.is_release = !input.pressed;
-    // Tag the event: owner-authority prompts (reseal, floor-reset) refuse a password typed with
-    // remote keys, so a drsh client cannot supply physical presence.
+    // MakeRemoteKeyEvent tags the event Remote, so the kbd reader dispatches it on the Remote
+    // line. The explicit tag below restates it for the owner-authority prompts (reseal,
+    // floor-reset), which refuse a password typed with remote keys, so a drsh client cannot
+    // supply physical presence.
+    duetos::drivers::input::KeyEvent ev = desktop_wire::MakeRemoteKeyEvent(input);
     ev.source = duetos::drivers::input::kKeySourceRemote;
     duetos::drivers::input::KeyboardInjectEvent(ev);
 }
 
-// Mouse injection requires a PS/2-style 3-byte packet shape. The
-// PS/2 driver's MouseInjectPacket lives in drivers/input/ps2mouse.h;
-// we forward-declare and bridge to keep this TU's includes minimal.
-} // namespace
-
-} // namespace duetos::net::drsh::internal
-
-namespace duetos::drivers::input
-{
-struct MousePacket
-{
-    u8 buttons;
-    i8 dx;
-    i8 dy;
-};
-void MouseInjectPacket(const MousePacket& p);
-} // namespace duetos::drivers::input
-
-namespace duetos::net::drsh::internal
-{
-
-namespace
-{
+// Mouse injection goes through the PS/2 driver's MouseInjectPacket
+// (drivers/input/ps2mouse.h, included through drsh_desktop_wire.h): the one
+// MousePacket definition, so the provenance field cannot be dropped by a
+// private redeclaration.
 
 void HandleInputMouse(const u8* p, u32 plen)
 {
@@ -348,10 +328,8 @@ void HandleInputMouse(const u8* p, u32 plen)
     // shape. Repeating the same button mask does not create extra edges.
     do
     {
-        duetos::drivers::input::MousePacket pk{};
-        pk.buttons = buttons;
-        pk.dx = desktop_wire::MouseDeltaStep(remaining_x);
-        pk.dy = desktop_wire::MouseDeltaStep(remaining_y);
+        const duetos::drivers::input::MousePacket pk = desktop_wire::MakeRemoteMousePacket(
+            buttons, desktop_wire::MouseDeltaStep(remaining_x), desktop_wire::MouseDeltaStep(remaining_y));
         duetos::drivers::input::MouseInjectPacket(pk);
         remaining_x -= pk.dx;
         remaining_y -= pk.dy;

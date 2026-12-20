@@ -105,6 +105,14 @@ void MenuClose();
 /// True iff at least one panel is open.
 bool MenuIsOpen();
 
+/// True iff the menu was opened, navigated or re-highlighted from a line
+/// other than the local console since MenuOpen (a drsh desktop client). The
+/// action it fires then has to run on the Remote line even when a Local
+/// Enter or click activates it: the readers bind it and drop the action if
+/// the bind fails. Stays valid after MenuClose (reset by the next MenuOpen).
+/// Read it under the compositor lock, in the same hold as the activation.
+bool MenuNeedsRemoteLine();
+
 /// True iff the root panel currently open is the taskbar Start Menu
 /// (context == 0, window_identity == 0, root item 0 is "APPS").
 /// Used by the taskbar to paint the active/open state on the START cell.

@@ -57,7 +57,10 @@ void ShellBackspace();
 /// command table, print output, reset the buffer, show a fresh
 /// prompt. A line that COM1 edited (ShellSerialEditScope), or that recalls
 /// a history entry COM1 typed, runs bound as Serial input whoever presses
-/// Enter (security/auth.h AuthChannel). The line is snapshotted and the
+/// Enter (security/auth.h AuthChannel). A line that Remote desktop input
+/// edited (ShellRemoteEditScope) runs bound as Remote input and is not
+/// stored in history; a line with both origins, or whose bind fails, is not
+/// run. The line is snapshotted and the
 /// shared buffer reset before its origin is read.
 void ShellSubmit();
 
@@ -89,6 +92,38 @@ struct ShellSerialEditScope
     ~ShellSerialEditScope() { ShellSerialEditEnd(); }
     ShellSerialEditScope(const ShellSerialEditScope&) = delete;
     ShellSerialEditScope& operator=(const ShellSerialEditScope&) = delete;
+};
+
+/// The same bracket for a Remote line: input the drsh desktop channel
+/// injected, dispatched by a reader task bound to the Remote line
+/// (core::DesktopInputLine). ShellFeedChar, ShellBackspace, ShellHistoryPrev,
+/// ShellHistoryNext and ShellTabComplete open it themselves, so every feed
+/// site (keyboard reader, Terminal, Quake shell, on-screen keyboard, paste,
+/// Quick Launcher run-command) is covered without its own call. Begin is a
+/// no-op returning false on a Local or Serial line; on any other line it
+/// counts an open edit, marks the line and returns true, and the caller must
+/// then call End. A line with the Remote mark runs bound as Remote input when
+/// a local Enter submits it, is never stored in history, and is refused when
+/// it also has a Serial origin. The mark is taken, dropped, parked and
+/// re-raised by the same g_history_lock holds, in the same order, as the
+/// serial mark above. Any task context; lock-free (seq_cst atomics).
+bool ShellRemoteEditBegin();
+void ShellRemoteEditEnd();
+struct ShellRemoteEditScope
+{
+    ShellRemoteEditScope() : open_(ShellRemoteEditBegin()) {}
+    ~ShellRemoteEditScope()
+    {
+        if (open_)
+        {
+            ShellRemoteEditEnd();
+        }
+    }
+    ShellRemoteEditScope(const ShellRemoteEditScope&) = delete;
+    ShellRemoteEditScope& operator=(const ShellRemoteEditScope&) = delete;
+
+  private:
+    bool open_;
 };
 
 /// Recall the previous history entry into the edit buffer,

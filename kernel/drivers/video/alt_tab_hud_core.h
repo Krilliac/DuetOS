@@ -496,7 +496,18 @@ u32 CoalesceSameButtonPackets(PacketT& acc, bool& pending_valid, PacketT& pendin
     PacketT next{};
     while (merged < kAltTabMaxCoalesceDrain && try_read(&next))
     {
-        if (next.buttons == acc.buttons)
+        // A packet from another input line (drsh vs local, PacketT::source) is
+        // never folded into this one: it is parked like a button edge, so a
+        // Remote motion cannot ride in under a Local packet's provenance.
+        bool same_line = true;
+        if constexpr (requires {
+                          next.source;
+                          acc.source;
+                      })
+        {
+            same_line = (next.source == acc.source);
+        }
+        if (next.buttons == acc.buttons && same_line)
         {
             acc.dx = SaturatingAddI32(acc.dx, next.dx);
             acc.dy = SaturatingAddI32(acc.dy, next.dy);

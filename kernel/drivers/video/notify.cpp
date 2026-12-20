@@ -365,6 +365,26 @@ void NotifyHistoryClear()
     g_history_count = 0;
 }
 
+void NotifyScrubAll()
+{
+    // Volatile byte stores over every slot and the live toast: the text of a
+    // previous user's notifications must not remain in RAM.
+    for (u32 s = 0; s < kNotifyHistoryCap; ++s)
+    {
+        volatile char* text = g_history[s].text;
+        for (u32 i = 0; i < sizeof(g_history[s].text); ++i)
+            text[i] = '\0';
+        g_history[s].len = 0;
+        g_history[s].kind = NotifyKind::Info;
+    }
+    g_history_count = 0;
+    volatile char* toast = g_toast.text;
+    for (u32 i = 0; i < sizeof(g_toast.text); ++i)
+        toast[i] = '\0';
+    g_toast.len = 0;
+    g_toast.ttl = 0;
+}
+
 bool NotifyIsActive()
 {
     return g_toast.ttl > 0 && g_toast.len > 0;

@@ -39,6 +39,7 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
 #include "debug/probes.h"
+#include "drivers/input/input_source.h"
 #include "drivers/input/ps2mouse.h"
 #include "sched/sched.h"
 #include "sync/lockdep.h"
@@ -1100,6 +1101,13 @@ constinit u64 g_caret_phase_start_ms = 0;
 // matches Win32 in that the clipboard is a system singleton.
 constinit char g_clipboard[kWindowClipboardMax] = {};
 constinit u32 g_clipboard_len = 0;
+// Which line wrote the active clipboard: true when the writer was not the
+// local console (a drsh desktop client, a ring-3 process through the Win32
+// syscall, or a Remote Ctrl+Shift+V that chose it from the history). Text
+// with this mark is pasted into the kernel shell on the Remote line
+// (core/menu_dispatch.cpp TerminalPasteClipboard), never with the console's
+// authority. Compositor-lock state, like the text.
+constinit bool g_clipboard_remote = false;
 
 // History ring for the clipboard. Each slot holds up to
 // kWindowClipboardMax bytes plus a null terminator. The ring is
@@ -1112,6 +1120,7 @@ struct ClipboardHistorySlot
     char text[kWindowClipboardMax];
     u32 len;
     bool used;
+    bool remote; // origin of this payload (g_clipboard_remote when it was active)
 };
 constinit ClipboardHistorySlot g_clipboard_hist[kWindowClipboardHistoryDepth] = {};
 
@@ -5232,13 +5241,17 @@ bool ClipboardEqual(const char* a, u32 a_len, const char* b, u32 b_len)
 // ring. Dedupes against slot 0 — setting the same payload twice
 // leaves the ring unchanged. Caller must hold the compositor /
 // clipboard discipline (which today amounts to "called from the
-// keyboard reader thread").
-void ClipboardHistoryPushFront(const char* text, u32 len)
+// keyboard reader thread"). `remote` is the payload's origin; a deduped
+// entry keeps the lower trust of the two.
+void ClipboardHistoryPushFront(const char* text, u32 len, bool remote)
 {
     if (len == 0)
         return;
     if (g_clipboard_hist[0].used && ClipboardEqual(g_clipboard_hist[0].text, g_clipboard_hist[0].len, text, len))
+    {
+        g_clipboard_hist[0].remote = g_clipboard_hist[0].remote || remote;
         return;
+    }
     // Shift slots [0..N-2] down to [1..N-1]; oldest falls off.
     for (u32 i = kWindowClipboardHistoryDepth - 1; i > 0; --i)
     {
@@ -5247,14 +5260,15 @@ void ClipboardHistoryPushFront(const char* text, u32 len)
     auto& s = g_clipboard_hist[0];
     s.used = true;
     s.len = len;
+    s.remote = remote;
     for (u32 i = 0; i < len; ++i)
         s.text[i] = text[i];
     s.text[len] = '\0';
 }
 
-} // namespace
-
-void WindowClipboardSetText(const char* text)
+// Replace the active clipboard; `remote` is the writer's origin (see
+// g_clipboard_remote). Caller holds the compositor lock.
+void ClipboardStore(const char* text, bool remote)
 {
     // Capture the previous content first so we can promote it to
     // history before overwriting. An empty previous slot is not
@@ -5265,6 +5279,7 @@ void WindowClipboardSetText(const char* text)
         prev_len = kWindowClipboardMax - 1;
     for (u32 i = 0; i < prev_len; ++i)
         prev[i] = g_clipboard[i];
+    const bool prev_remote = g_clipboard_remote;
 
     u32 i = 0;
     if (text != nullptr)
@@ -5282,7 +5297,49 @@ void WindowClipboardSetText(const char* text)
     // that's just a no-op set, not a clipboard transition.
     if (!ClipboardEqual(prev, prev_len, g_clipboard, g_clipboard_len))
     {
-        ClipboardHistoryPushFront(prev, prev_len);
+        ClipboardHistoryPushFront(prev, prev_len, prev_remote);
+    }
+    g_clipboard_remote = remote;
+}
+
+} // namespace
+
+void WindowClipboardSetText(const char* text)
+{
+    // The writer is whoever's desktop input is being dispatched: a kernel
+    // app's copy runs inside the reader that delivered the key or click.
+    ClipboardStore(text, input::CurrentDesktopInputSource() != input::InputSource::Local);
+}
+
+void WindowClipboardSetTextUntrusted(const char* text)
+{
+    ClipboardStore(text, true);
+}
+
+bool WindowClipboardIsRemoteOrigin()
+{
+    return g_clipboard_remote;
+}
+
+void WindowClipboardClear()
+{
+    // Volatile byte stores: the active buffer and every history slot are
+    // wiped, not just their lengths, and the compiler may not drop the
+    // scrub as a dead store. SetText("") is not enough: it would push the
+    // old payload onto the history ring.
+    volatile char* clip = g_clipboard;
+    for (u32 i = 0; i < kWindowClipboardMax; ++i)
+        clip[i] = '\0';
+    g_clipboard_len = 0;
+    g_clipboard_remote = false;
+    for (u32 s = 0; s < kWindowClipboardHistoryDepth; ++s)
+    {
+        volatile char* text = g_clipboard_hist[s].text;
+        for (u32 i = 0; i < kWindowClipboardMax; ++i)
+            text[i] = '\0';
+        g_clipboard_hist[s].used = false;
+        g_clipboard_hist[s].len = 0;
+        g_clipboard_hist[s].remote = false;
     }
 }
 
@@ -5345,8 +5402,13 @@ bool WindowClipboardHistoryRotate()
     for (u32 i = 0; i < old_active_len; ++i)
         old_active[i] = g_clipboard[i];
     old_active[old_active_len] = '\0';
+    const bool old_active_remote = g_clipboard_remote;
 
-    // Promote ring[0] to active.
+    // Promote ring[0] to active. The promoted text keeps its origin, and a
+    // rotate from a non-Local line marks it too: which payload is active is
+    // then that line's choice, whoever wrote the text.
+    const bool remote_pick = input::CurrentDesktopInputSource() != input::InputSource::Local;
+    g_clipboard_remote = g_clipboard_hist[0].remote || remote_pick;
     const u32 nl = g_clipboard_hist[0].len;
     for (u32 i = 0; i < nl; ++i)
         g_clipboard[i] = g_clipboard_hist[0].text[i];
@@ -5361,13 +5423,14 @@ bool WindowClipboardHistoryRotate()
     auto& tail = g_clipboard_hist[kWindowClipboardHistoryDepth - 1];
     tail.used = false;
     tail.len = 0;
+    tail.remote = false;
     tail.text[0] = '\0';
 
     // The displaced active goes to the new ring front so the user
     // can rotate back to it.
     if (old_active_len > 0)
     {
-        ClipboardHistoryPushFront(old_active, old_active_len);
+        ClipboardHistoryPushFront(old_active, old_active_len, old_active_remote);
     }
     return true;
 }

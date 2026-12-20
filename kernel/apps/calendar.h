@@ -82,8 +82,8 @@ bool CalendarSelfTestPassed();
 /// before CalendarInit has wired a window.
 void CalendarMouseInput(duetos::u32 cursor_x, duetos::u32 cursor_y, duetos::u8 button_mask);
 
-/// Maximum events the in-RAM table holds. v0 has no on-disk
-/// persistence — events vanish at reboot. 64 is well above the
+/// Maximum events the in-RAM table holds. The table belongs to the desktop
+/// session; CalendarSave persists it per user. 64 is well above the
 /// "personal calendar" usage envelope and keeps the table
 /// fully on `.bss`.
 inline constexpr duetos::u32 kMaxEvents = 64;
@@ -141,25 +141,33 @@ duetos::u32 CalendarEventCount();
 bool CalendarEventAt(duetos::u32 index, duetos::u32* year, duetos::u8* month, duetos::u8* day, char* text_out,
                      duetos::u32 text_cap);
 
-/// Persist the in-RAM event table to `CALENDAR.TXT` on the
-/// FAT32 root volume. Atomic via CALENDAR.TMP + rename. One
-/// line per event in `YYYY-MM-DD\tEVENT TEXT\n` form. Returns
-/// true on success; false if no FAT32 volume is mounted or
-/// the I/O failed. Caller MUST hold the compositor lock.
+/// Wipe every event slot (including text left past the count by older
+/// removals), the footer echo and the selection, and resume tracking the
+/// RTC month. Called by the desktop handover scrub (login.cpp) under the
+/// compositor lock; nothing remains that could restore the events.
+void CalendarResetForLogout();
+
+/// Persist the in-RAM event table to the desktop session user's own
+/// `CALENDAR/<8 hex>.TXT` on the FAT32 root volume (apps/user_scope.h),
+/// atomic via a .TMP + rename. One line per event in
+/// `YYYY-MM-DD\tEVENT TEXT\n` form. Refuses (false) with no Local
+/// session, or when the session changed since the table was bound (the
+/// table is the previous user's and is dropped). Also false when no FAT32
+/// volume is mounted or the I/O failed. Caller MUST hold the compositor lock.
 bool CalendarSave();
 
-/// Replace the in-RAM event table with the contents of
-/// `CALENDAR.TXT` on the FAT32 root volume. Bytes that fail
-/// to parse are skipped; the live table is untouched on
-/// total I/O failure. Returns true on success. Caller MUST
-/// hold the compositor lock.
+/// Replace the in-RAM event table with the contents of the session user's
+/// `CALENDAR/<8 hex>.TXT`. Bytes that fail to parse are skipped; the live
+/// table is untouched on total I/O failure or with no Local session. The
+/// legacy shared root `CALENDAR.TXT` is ignored (its owner is unknown).
+/// Caller MUST hold the compositor lock.
 bool CalendarLoad();
 
 /// Round-trip self-test for CalendarSave / CalendarLoad. Plants
 /// a known event marker, saves, drops the in-RAM table, loads,
 /// asserts the marker round-tripped. Cleans up afterwards.
-/// Skipped silently when no FAT32 volume is mounted or
-/// CALENDAR.TXT already exists. Prints one PASS / FAIL / SKIP
+/// Runs against the scratch file CALST.TXT, never a user file. Skipped
+/// silently when no FAT32 volume is mounted or CALST.TXT already exists. Prints one PASS / FAIL / SKIP
 /// line to COM1.
 void CalendarPersistSelfTest();
 

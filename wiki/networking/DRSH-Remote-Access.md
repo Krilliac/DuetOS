@@ -357,6 +357,41 @@ legacy form requests native dimensions. Every refresh begins with a new
 | 4 `InputMouse` | C → S | `dx_be(i16) dy_be(i16) buttons` |
 | 5 `ResizeAck` | C → S | reserved; ignored in v0 |
 
+Input events the channel injects (`InputKey`, `InputMouse`) are tagged
+`InputSource::Remote` (`MakeRemoteKeyEvent` / `MakeRemoteMousePacket` in
+`drsh_desktop_wire.h`) and dispatched on the Remote line, so a drsh desktop
+client is never the local console: it cannot log out the console's session (its Ctrl+Alt+K is refused),
+pass `AuthLocalConsoleIsAdmin`, type into an elevation prompt, or use the login
+gate at all (the gate drops its keys and clicks, focus changes included, and
+never opens a session for it). See
+[Auth and Login](../security/Auth-and-Login.md).
+
+A click is a press and a release, and the release runs the action, so the
+mouse reader keeps button state per line (`drivers/input/pointer_line_guard.h`):
+a press the client makes is released on the Remote line, also when the
+machine's own mouse moves first (a zero-button Remote packet is dispatched
+before the local one). While the local mouse holds a button, the client's
+packets are dropped. Dialogs and drag-and-drop remember that a Remote line
+opened, fed or dropped them and run their callback on the Remote line.
+
+Remote input does not count as user activity: only the machine's own keyboard
+and mouse hold off the idle auto-lock. When the local session locks, the
+desktop client keeps its picture of the lock screen and cannot unlock it.
+
+Text the client types into the kernel shell line (desktop Terminal, Quake
+shell, on-screen keyboard, the fallback shell, a paste) marks that line as
+Remote: it runs on the Remote line whoever presses Enter, and it is not stored
+in shell history. Text the client copies to the clipboard keeps that origin:
+when the person at the machine pastes it into the Terminal it goes in as
+Remote text too, and a paste never submits a command by itself. The Quick Launcher, the Aero start menu and the popup menus (classic Start menu, context menus) do the same for
+their query and selection: once the client opened or fed one, the action it
+activates runs on the Remote line. A line that also carries COM1 text is
+refused.
+
+Known limits (GAP): text fields and selections inside the other desktop apps
+are not tracked per line. The pointer is shared: the client can move it, so a
+local user who clicks without looking clicks where the client left it.
+
 Tile geometry is 32 × 30 pixels max per frame (chosen so
 `32 * 30 * 4 + 9` ≤ `kDrshMaxPayload`); tail rows / columns of the
 framebuffer come back as smaller tiles. The server sends a full

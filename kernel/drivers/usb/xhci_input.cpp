@@ -204,7 +204,7 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
         ev.code = kKeyNone;
         ev.modifiers = mods;
         ev.is_release = false;
-        ev._pad = 0u;
+        ev.source = duetos::drivers::input::InputSource::Local;
         KeyboardInjectEvent(ev);
     }
 
@@ -220,7 +220,7 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
         ev.code = code;
         ev.modifiers = mods;
         ev.is_release = true;
-        ev._pad = 0u;
+        ev.source = duetos::drivers::input::InputSource::Local;
         KeyboardInjectEvent(ev);
     }
 
@@ -236,7 +236,7 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
         ev.code = code;
         ev.modifiers = mods;
         ev.is_release = false;
-        ev._pad = 0u;
+        ev.source = duetos::drivers::input::InputSource::Local;
         KeyboardInjectEvent(ev);
     }
 

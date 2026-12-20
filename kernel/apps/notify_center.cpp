@@ -500,6 +500,14 @@ void NotifyCenterOnWheel(duetos::i32 dz, duetos::u8 modifiers)
     g_selection = duetos::apps::ux::WheelStepSelection(g_selection, n, dz, step_rows);
 }
 
+void NotifyCenterResetForLogout()
+{
+    duetos::drivers::video::NotifyScrubAll();
+    g_selection = 0;
+    g_scroll = 0;
+    g_hover_row_1 = 0;
+}
+
 void NotifyCenterSelfTest()
 {
     using arch::SerialWrite;
@@ -533,6 +541,15 @@ void NotifyCenterSelfTest()
         ok = false;
     RefreshNotifyCenterFooter();
     if (g_footer_text[0] == '\0')
+        ok = false;
+
+    // Handover scrub: a notification posted by the previous user is gone
+    // (history ring and live toast) after the logout reset.
+    duetos::drivers::video::NotifyShow("scrub-probe");
+    if (duetos::drivers::video::NotifyHistoryCount() == 0U)
+        ok = false; // the probe never landed: the check below would be vacuous
+    NotifyCenterResetForLogout();
+    if (duetos::drivers::video::NotifyHistoryCount() != 0U || duetos::drivers::video::NotifyIsActive())
         ok = false;
 
     g_notify_center_self_test_passed = ok;

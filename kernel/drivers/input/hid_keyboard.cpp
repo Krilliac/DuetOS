@@ -266,6 +266,7 @@ void HidKeyboardSelfTest()
         Expect(ev[0].code == u16('a'), "press 'a' code");
         Expect(!ev[0].is_release, "press 'a' is press");
         Expect(ev[0].modifiers == 0, "press 'a' no mods");
+        Expect(ev[0].source == InputSource::Local, "HID key stays on the Local line");
     }
 
     // Hold LShift then press 'a' → modifier edge + press 'A'.

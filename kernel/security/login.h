@@ -1,5 +1,6 @@
 #pragma once
 
+#include "security/auth.h"
 #include "util/types.h"
 
 /*
@@ -68,6 +69,27 @@ bool LoginIsActive();
 /// I/O (the cookie jar rewrite).
 bool LoginDesktopFollowSession();
 
+/// The auth session generation the desktop state is currently bound to
+/// (BindDesktopToSession). False when the desktop was never bound. Compare
+/// it with the generation AuthCurrentSessionUser returned to know a name
+/// snapshot still belongs to the session the desktop state came from.
+bool LoginDesktopBoundGeneration(u64* out_generation);
+
+/// Boot self-test: the desktop handover scrub table has a hook for every
+/// app that keeps session state (notes, files, calendar, browser, terminal,
+/// calculator, notify, clipboard). Emits `[login-scrub-selftest] PASS|FAIL`;
+/// FAIL fires kBootSelftestFail. Non-destructive; any task context.
+void LoginDesktopScrubSelfTest();
+
+/// Boot self-test: a Remote desktop event is a Remote line. Logs a throwaway
+/// Admin account (random password, deleted afterwards) in at the console (Local), binds the task to Remote and
+/// checks DesktopInputChannel(), AuthLocalConsoleIsAdmin() and
+/// LoginDesktopLogout() refuse; then unbinds and checks they act as Local
+/// again. Skips when the account cannot be created or a session
+/// is already open. Emits `[login-channel-selftest] PASS|FAIL|SKIP`; FAIL fires
+/// kBootSelftestFail. Task context (after SchedInit), before any login surface.
+void LoginDesktopChannelSelfTest();
+
 /// Which UI flavour is currently active. Meaningless when
 /// !LoginIsActive().
 LoginMode LoginCurrentMode();
@@ -113,11 +135,13 @@ bool LoginHitTestPasswordField(u32 cx, u32 cy);
 
 /// Move keyboard focus to the username field and repaint the card
 /// so the focus indicator follows. No-op if the gate is not up in
-/// Gui mode.
+/// Gui mode, and no-op on a non-Local input line (DesktopInputChannel):
+/// a drsh client must not steer where the local user's keys land (the
+/// username field is drawn in clear text).
 void LoginFocusUsername();
 
 /// Move keyboard focus to the password field and repaint the card.
-/// No-op if the gate is not up in Gui mode.
+/// No-op if the gate is not up in Gui mode or the input line is not Local.
 void LoginFocusPassword();
 
 /// Re-open the gate for a caller that has already ended the session itself:
@@ -158,6 +182,38 @@ bool LoginIsLocked();
 /// lock — this paints.
 void LoginSwitchUser();
 
+/// The line the desktop input being dispatched arrived on: Local (the
+/// machine's own keyboard and mouse) unless the dispatching task is bound to
+/// another line (DesktopInputLine, below). One lookup in the per-task channel
+/// ledger; any task context.
+AuthChannel DesktopInputChannel();
+
+/// RAII line for one desktop input event. The kbd and mouse reader tasks
+/// construct it with `remote` set when the event's source is Remote (injected
+/// by the drsh desktop channel); it binds the task to the Remote line in the
+/// per-task channel ledger and unbinds in the destructor. A Local event binds
+/// nothing. `ok()` is false when a Remote bind failed (ledger full): the
+/// caller must drop the event (fail closed), never dispatch it as Local.
+/// Bind takes the auth lock and then g_sched_lock (two spinlocks, one after
+/// the other), so it may run under the compositor lock (a mutex) as well as
+/// before it: ShellSubmit, the Terminal paste and the popup menu dispatch
+/// bind under it. Never construct it with a spinlock held.
+/// Non-copyable; thread affinity: the constructing task.
+class DesktopInputLine
+{
+  public:
+    explicit DesktopInputLine(bool remote);
+    ~DesktopInputLine();
+    DesktopInputLine(const DesktopInputLine&) = delete;
+    DesktopInputLine& operator=(const DesktopInputLine&) = delete;
+    bool ok() const { return ok_; }
+
+  private:
+    u64 task_id_;
+    bool bound_;
+    bool ok_;
+};
+
 /// What a desktop logout did (LoginDesktopLogout).
 enum class DesktopLogoutResult : u8
 {
@@ -168,9 +224,9 @@ enum class DesktopLogoutResult : u8
 };
 
 /// Logout requested by the desktop (Settings "Log out", the menu LOG OUT,
-/// the Aero Start lock, the locked gate's switch-user chord). Desktop input
-/// is treated as the local console (the input queues carry no provenance;
-/// see the GAP in login.cpp), so it may end only a session
+/// the Aero Start lock, the locked gate's switch-user chord). Local desktop
+/// input is the local console; Remote input (drsh) is refused earlier, by
+/// DesktopInputChannel. It may end only a session
 /// that was opened at the local console, and only the session it checked:
 /// one AuthCurrentSession snapshot; a Serial / Remote session is refused
 /// (DEBUG log, nothing changes); a Local one is ended with
@@ -206,8 +262,9 @@ constexpr const char* DesktopLogoutRefusalText(DesktopLogoutResult result)
 // ---------------------------------------------------------------
 // Idle-timeout auto-lock.
 //
-// Every kbd / mouse ingest path stamps `InputActivityStamp` at
-// receive time. A dedicated `idle-lock` task wakes once a second,
+// Every local kbd / mouse ingest path stamps `InputActivityStamp` at
+// receive time (input the drsh desktop channel injects does not: a
+// remote client must not hold off the lock of the local session). A dedicated `idle-lock` task wakes once a second,
 // computes `now - last_activity`, and if the gap exceeds the
 // configured threshold and a session is currently active, calls
 // `LoginLock()` so the box re-prompts when the operator returns.

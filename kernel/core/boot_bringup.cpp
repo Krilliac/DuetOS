@@ -2149,6 +2149,8 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // The binding test uses its own account, so it needs no admin credential.
     DUETOS_BOOT_SELFTEST(duetos::security::GraceCacheSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::security::BrokerSessionBindingSelfTest());
+    // Remote desktop input is a Remote line (needs a task context: after SchedInit).
+    DUETOS_BOOT_SELFTEST(duetos::core::LoginDesktopChannelSelfTest());
 
     // Pre-stage the boot-time stress driver mode (no task spawn yet
     // — that happens later from kernel_main once the shell + ring3
@@ -3245,10 +3247,9 @@ void BootBringupDevices(bool force_net_smoke)
     // still toggle back with M (memory).
     duetos::apps::files::FilesPromoteToDisk();
 
-    // Restore the saved Calendar event table from CALENDAR.TXT if
-    // one exists. Silent no-op if the file isn't there — first-
-    // boot Calendar simply starts with an empty event store.
-    duetos::apps::calendar::CalendarLoad();
+    // The Calendar table is per user (CALENDAR/<8 hex>.TXT): there is no
+    // desktop session yet, so it is loaded when the login gate hands the
+    // desktop to a session (login.cpp HandDesktopTo), not here.
 
     if (!duetos::core::BootNoDiskWrite())
     {
@@ -4647,6 +4648,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     duetos::apps::browser::BrowserInit(browser_handle);
     duetos::drivers::video::WindowSetVisible(browser_handle, false);
     DUETOS_BOOT_SELFTEST(duetos::apps::browser::BrowserSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::apps::browser::BrowserLogoutSelfTest());
     // DockSurface (browser shell redesign, Phase 1) — snap-dock state
     // machine + geometry for the Assistant/Library surfaces. Pure logic.
     DUETOS_BOOT_SELFTEST(duetos::apps::browser::DockSurfaceSelfTest());
@@ -4774,6 +4776,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     duetos::drivers::video::WindowSetVisible(calendar_handle, false);
     DUETOS_BOOT_SELFTEST(duetos::apps::calendar::CalendarSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::apps::calendar::CalendarPersistSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::core::LoginDesktopScrubSelfTest());
 
     // NOTIFICATION CENTER — windowed reader over the toast
     // history ring kept in drivers/video/notify.cpp. Same

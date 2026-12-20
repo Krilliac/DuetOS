@@ -1,5 +1,6 @@
 #include "drivers/video/quick_launcher.h"
 
+#include "drivers/input/input_source.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
@@ -30,6 +31,9 @@ namespace
 
 constinit QuickLauncherCoreState g_launcher{};
 constinit u8 g_launcher_open_atomic = 0u;
+// Lines that opened or fed the launcher since it last opened (input_source.h).
+// Compositor-lock state, like g_launcher.
+constinit input::OverlayLineTaint g_launcher_line{};
 
 void SyncLauncherOpenAtomic()
 {
@@ -183,6 +187,7 @@ const char* KindTagLabel(QuickLaunchKind kind)
 
 void QuickLauncherOpen()
 {
+    g_launcher_line.Open(input::CurrentDesktopInputSource());
     g_launcher.ResetCatalog();
 
     // Index currently live windows so users can jump straight to open
@@ -253,6 +258,7 @@ const char* QuickLauncherQuery()
 
 bool QuickLauncherFeedKey(u16 key_code, u8 modifiers)
 {
+    g_launcher_line.Feed(input::CurrentDesktopInputSource());
     const bool was_open = g_launcher.IsOpen();
     const bool handled = g_launcher.FeedKey(key_code, modifiers);
     SyncLauncherOpenAtomic();
@@ -265,6 +271,7 @@ bool QuickLauncherFeedKey(u16 key_code, u8 modifiers)
 
 bool QuickLauncherFeedChar(char c)
 {
+    g_launcher_line.Feed(input::CurrentDesktopInputSource());
     const bool was_open = g_launcher.IsOpen();
     const bool handled = g_launcher.FeedChar(c);
     SyncLauncherOpenAtomic();
@@ -284,6 +291,7 @@ bool QuickLauncherFeedMouse(u32 x, u32 y, bool press_edge)
     const FramebufferInfo fb = FramebufferGet();
     const bool aero = IsDuetAeroTheme(ThemeCurrentId());
     const bool was_open = g_launcher.IsOpen();
+    g_launcher_line.Feed(input::CurrentDesktopInputSource());
     const bool consumed = g_launcher.FeedMouse(x, y, press_edge, fb.width, fb.height, aero);
     SyncLauncherOpenAtomic();
     if (was_open && !g_launcher.IsOpen())
@@ -296,6 +304,11 @@ bool QuickLauncherFeedMouse(u32 x, u32 y, bool press_edge)
 QuickLaunchAction QuickLauncherTakePendingAction()
 {
     return g_launcher.TakePendingAction();
+}
+
+bool QuickLauncherNeedsRemoteLine()
+{
+    return g_launcher_line.NeedsRemoteLine();
 }
 
 void QuickLauncherRender()

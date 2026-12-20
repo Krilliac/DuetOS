@@ -6791,8 +6791,11 @@ if(NOT _gl_login_pos EQUAL -1)
     host_kernel_function(auth_gui_logout_gl security/login.cpp "void LoginReopenGate" gl_login_reopen_gate)
     host_kernel_function(auth_gui_logout_gl security/login.cpp "void LoginSwitchUser" gl_login_switch_user)
     host_kernel_function(auth_gui_logout_gl security/login.cpp "void LoginLock" gl_login_lock)
+    # The line a desktop event arrived on (LoginDesktopLogout refuses a Remote one); optional so a tree without it
+    # still configures (the lifted LoginDesktopLogout then has no such call).
+    host_kernel_function_optional(auth_gui_logout_gl security/login.cpp "AuthChannel DesktopInputChannel" gl_login_desktop_input_channel)
 else()
-    foreach(_gl_inc gl_login_clear_field gl_login_copy_name gl_login_reopen_gate gl_login_switch_user gl_login_lock)
+    foreach(_gl_inc gl_login_clear_field gl_login_copy_name gl_login_reopen_gate gl_login_switch_user gl_login_lock gl_login_desktop_input_channel)
         file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${_gl_inc}.inc" CONTENT "\n")
     endforeach()
 endif()
@@ -7207,6 +7210,26 @@ host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellFeedChar" w3s_e2_fe
 host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellSerialEditBegin" w3s_e2_serial_edit_begin)
 host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellSerialEditEnd" w3s_e2_serial_edit_end)
 host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellInterruptLine" w3s_e2_interrupt_line)
+# L07 fix cycle 5 (smallest addition to this test): the Remote line mark next to the serial mark.
+host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellBackspace" w3s_e2_backspace)
+host_kernel_function(w3s_e2_shell shell/shell.cpp "bool ShellRemoteEditBegin" w3s_e2_remote_edit_begin)
+host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellRemoteEditEnd" w3s_e2_remote_edit_end)
+# L07 fix cycle 6 (smallest addition to this test): the clipboard's origin mark and the Terminal PASTE path.
+host_kernel_function(w3s_e2_shell security/login.cpp "AuthChannel DesktopInputChannel" w3s_e2_desktop_input_channel)
+host_kernel_function(w3s_e2_shell security/login.cpp "DesktopInputLine::DesktopInputLine" w3s_e2_desktop_input_line_ctor)
+host_kernel_function(w3s_e2_shell security/login.cpp "DesktopInputLine::~DesktopInputLine" w3s_e2_desktop_input_line_dtor)
+host_kernel_function(w3s_e2_shell security/login.cpp "InputSource CurrentDesktopInputSource" w3s_e2_current_desktop_input_source)
+host_kernel_function(w3s_e2_shell drivers/video/widget.cpp "bool ClipboardEqual" w3s_e2_clipboard_equal)
+host_kernel_function(w3s_e2_shell drivers/video/widget.cpp "void ClipboardHistoryPushFront" w3s_e2_clipboard_history_push_front)
+host_kernel_function(w3s_e2_shell drivers/video/widget.cpp "void ClipboardStore" w3s_e2_clipboard_store)
+host_kernel_function(w3s_e2_shell drivers/video/widget.cpp "void WindowClipboardSetText" w3s_e2_clipboard_set_text)
+host_kernel_function(w3s_e2_shell drivers/video/widget.cpp "void WindowClipboardSetTextUntrusted" w3s_e2_clipboard_set_text_untrusted)
+host_kernel_function(w3s_e2_shell drivers/video/widget.cpp "bool WindowClipboardIsRemoteOrigin" w3s_e2_clipboard_is_remote_origin)
+host_kernel_function(w3s_e2_shell drivers/video/widget.cpp "void WindowClipboardClear" w3s_e2_clipboard_clear)
+host_kernel_function(w3s_e2_shell drivers/video/widget.cpp "u32 WindowClipboardGetText" w3s_e2_clipboard_get_text)
+host_kernel_function(w3s_e2_shell drivers/video/widget.cpp "u32 WindowClipboardHistoryCount" w3s_e2_clipboard_history_count)
+host_kernel_function(w3s_e2_shell drivers/video/widget.cpp "bool WindowClipboardHistoryRotate" w3s_e2_clipboard_history_rotate)
+host_kernel_function(w3s_e2_shell core/menu_dispatch.cpp "void TerminalPasteClipboard" w3s_e2_terminal_paste_clipboard)
 # w3s-e3: desktop authority + per-user teardown (E-S6 Settings power, E-S13 RTC/NTP, E-S8 Files FAT, E-S7 Notes per-user file + session-bound desktop state (gate + shell su), E-S18 per-task SPKI record).
 add_host_test(w3s_e3_desktop_authz)
 target_include_directories(test_w3s_e3_desktop_authz PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
@@ -7274,12 +7297,19 @@ host_kernel_function(w3s_e3_desktop_authz apps/notes_persist.cpp "bool NotesSave
 host_kernel_function(w3s_e3_desktop_authz apps/notes_persist.cpp "bool NotesLoad" w3s_e3_notes_load)
 host_kernel_function(w3s_e3_desktop_authz apps/notes.cpp "void NotesResetForLogout" w3s_e3_notes_reset)
 host_kernel_function(w3s_e3_desktop_authz security/login.cpp "void CopyName" w3s_e3_login_copy_name)
+host_kernel_function(w3s_e3_desktop_authz apps/user_scope.cpp "bool DesktopSessionUser" w3s_e3_user_scope_session_user)
+fuvm_extract_span(w3s_e3_desktop_authz security/login.cpp "struct DesktopScrubHook\n{" "\n};" w3s_e3_login_scrub_hook_struct)
+fuvm_extract_span(w3s_e3_desktop_authz security/login.cpp "constexpr DesktopScrubHook kDesktopScrubHooks[] = {" "\n};" w3s_e3_login_scrub_hook_table)
+host_kernel_function(w3s_e3_desktop_authz security/login.cpp "void ScrubDesktopAppState" w3s_e3_login_scrub_app_state)
 host_kernel_function(w3s_e3_desktop_authz security/login.cpp "void ScrubDesktopState" w3s_e3_login_scrub)
 host_kernel_function(w3s_e3_desktop_authz security/login.cpp "void BindDesktopToSession" w3s_e3_login_bind)
 host_kernel_function(w3s_e3_desktop_authz security/login.cpp "void HandDesktopTo" w3s_e3_login_hand_desktop)
 host_kernel_function(w3s_e3_desktop_authz security/login.cpp "SubmitOutcome SubmitAndHandOver" w3s_e3_login_submit_hand_over)
 host_kernel_function(w3s_e3_desktop_authz security/login.cpp "bool LoginDesktopFollowSession" w3s_e3_login_follow)
 host_kernel_function(w3s_e3_desktop_authz security/login.cpp "bool LoginFeedKeyFromSerial" w3s_e3_login_feed_serial)
+host_kernel_function(w3s_e3_desktop_authz security/login.cpp "bool LoginFeedKey" w3s_e3_login_feed_key)
+host_kernel_function(w3s_e3_desktop_authz security/login.cpp "void LoginFocusUsername" w3s_e3_login_focus_username)
+host_kernel_function(w3s_e3_desktop_authz security/login.cpp "void LoginFocusPassword" w3s_e3_login_focus_password)
 host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "bool StrEqI" w3s_e3_browser_str_eqi)
 host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "void StrCopyCap" w3s_e3_browser_str_copy_cap)
 host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "bool BrowserCertVerify" w3s_e3_browser_cert_verify)
@@ -8518,3 +8548,76 @@ add_test(
     COMMAND Python3::Interpreter -B
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-nt-translate-table-agree.py"
 )
+
+# L07-user-isolation: per-user FAT document path scheme shared by Notes, Calendar and Browser bookmarks
+# (kernel/apps/user_scope.h); pins the Notes on-disk names across the refactor.
+add_host_test(user_scope)
+
+# L07-user-isolation: desktop Terminal logout scrub (TerminalResetForLogout wipes grid + scrollback bytes).
+# terminal.cpp is #included by the test (it reads the session rings), so it is not listed in target_sources.
+add_host_test(terminal_logout_scrub)
+target_compile_definitions(test_terminal_logout_scrub PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_terminal_logout_scrub
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/ime.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tty/devpts.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tty/pty.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_mux.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/i18n/locale_table.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/screen_reader.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/a11y_compositor.cpp"
+)
+
+# L07-user-isolation: input provenance. drsh desktop key events and mouse packets are Remote (HandleInputKey /
+# HandleInputMouse build them through these helpers); value-initialised events from every other producer are Local.
+add_host_test(drsh_input_source)
+
+# L07: desktop input provenance wiring (reader DesktopInputLine sites, Ctrl+Alt+K guard).
+add_test(NAME l07_desktop_input_wiring_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-l07-desktop-input-wiring-contract.py")
+
+# L07 fix cycle 4: pointer button state per input line (kernel/drivers/input/pointer_line_guard.h). A Remote (drsh)
+# press is never completed by a Local packet; also pins the coalescer's never-fold-across-lines rule.
+add_host_test(pointer_line_guard)
+
+# L07 fix cycle 5: an overlay action (Quick Launcher, Aero start menu) runs on the Remote line when Remote input opened
+# or fed the overlay, even when a Local Enter activates it. Lifts the real wrappers and the reader's line-binding step.
+add_host_test(l07_overlay_line)
+target_compile_definitions(test_l07_overlay_line PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(l07_overlay_line drivers/video/quick_launcher.cpp "void SyncLauncherOpenAtomic" l07_ql_sync_open_atomic)
+host_kernel_function(l07_overlay_line drivers/video/quick_launcher.cpp "void QuickLauncherOpen" l07_ql_open)
+host_kernel_function(l07_overlay_line drivers/video/quick_launcher.cpp "void QuickLauncherOpenPalette" l07_ql_open_palette)
+host_kernel_function(l07_overlay_line drivers/video/quick_launcher.cpp "bool QuickLauncherFeedKey" l07_ql_feed_key)
+host_kernel_function(l07_overlay_line drivers/video/quick_launcher.cpp "bool QuickLauncherFeedChar" l07_ql_feed_char)
+host_kernel_function(l07_overlay_line drivers/video/quick_launcher.cpp "QuickLaunchAction QuickLauncherTakePendingAction" l07_ql_take_pending)
+host_kernel_function(l07_overlay_line drivers/video/quick_launcher.cpp "bool QuickLauncherNeedsRemoteLine" l07_ql_needs_remote_line)
+host_kernel_function(l07_overlay_line drivers/video/aero_start_menu.cpp "void AeroStartMenuOpen" l07_as_open)
+host_kernel_function(l07_overlay_line drivers/video/aero_start_menu.cpp "bool AeroStartMenuIsOpen" l07_as_is_open)
+host_kernel_function(l07_overlay_line drivers/video/aero_start_menu.cpp "bool AeroStartMenuFeedKey" l07_as_feed_key)
+host_kernel_function(l07_overlay_line drivers/video/aero_start_menu.cpp "bool AeroStartMenuFeedChar" l07_as_feed_char)
+host_kernel_function(l07_overlay_line drivers/video/aero_start_menu.cpp "AeroStartAction AeroStartMenuTakePendingAction" l07_as_take_pending)
+host_kernel_function(l07_overlay_line drivers/video/aero_start_menu.cpp "bool AeroStartMenuNeedsRemoteLine" l07_as_needs_remote_line)
+host_kernel_function(l07_overlay_line core/boot_tasks.cpp "void ExecuteQuickLaunchActionOnItsLine" l07_exec_quick_on_its_line)
+host_kernel_function(l07_overlay_line core/boot_tasks.cpp "void ExecuteAeroStartActionOnItsLine" l07_exec_start_on_its_line)
+host_kernel_function(l07_overlay_line drivers/video/menu.cpp "u32 PanelHeightFor" l07_menu_panel_height_for)
+host_kernel_function(l07_overlay_line drivers/video/menu.cpp "bool ItemIsActivatable" l07_menu_item_is_activatable)
+host_kernel_function(l07_overlay_line drivers/video/menu.cpp "i32 PanelAt" l07_menu_panel_at)
+host_kernel_function(l07_overlay_line drivers/video/menu.cpp "i32 RowInPanel" l07_menu_row_in_panel)
+host_kernel_function(l07_overlay_line drivers/video/menu.cpp "static u64 HoverSignature" l07_menu_hover_signature)
+host_kernel_function(l07_overlay_line drivers/video/menu.cpp "void MenuOpen" l07_menu_open)
+host_kernel_function(l07_overlay_line drivers/video/menu.cpp "void MenuOpenWindow" l07_menu_open_window)
+host_kernel_function(l07_overlay_line drivers/video/menu.cpp "void MenuOpenSubmenu" l07_menu_open_submenu)
+host_kernel_function(l07_overlay_line drivers/video/menu.cpp "bool MenuPopSubmenu" l07_menu_pop_submenu)
+host_kernel_function(l07_overlay_line drivers/video/menu.cpp "u32 MenuStackDepth" l07_menu_stack_depth)
+host_kernel_function(l07_overlay_line drivers/video/menu.cpp "u32 MenuContext" l07_menu_context)
+host_kernel_function(l07_overlay_line drivers/video/menu.cpp "u32 MenuWindowIdentity" l07_menu_window_identity)
+host_kernel_function(l07_overlay_line drivers/video/menu.cpp "void MenuClose" l07_menu_close)
+host_kernel_function(l07_overlay_line drivers/video/menu.cpp "bool MenuNeedsRemoteLine" l07_menu_needs_remote_line)
+host_kernel_function(l07_overlay_line drivers/video/menu.cpp "bool MenuIsOpen" l07_menu_is_open)
+host_kernel_function(l07_overlay_line drivers/video/menu.cpp "u32 MenuItemAt" l07_menu_item_at)
+host_kernel_function(l07_overlay_line drivers/video/menu.cpp "bool MenuTrackHoverAt" l07_menu_track_hover_at)
+host_kernel_function(l07_overlay_line drivers/video/menu.cpp "void MenuSetHover" l07_menu_set_hover)
+host_kernel_function(l07_overlay_line drivers/video/menu.cpp "void MenuMoveHover" l07_menu_move_hover)
+host_kernel_function(l07_overlay_line drivers/video/menu.cpp "u32 MenuActivateHover" l07_menu_activate_hover)
+host_kernel_function(l07_overlay_line drivers/video/menu.cpp "u32 MenuFeedKey" l07_menu_feed_key)
+host_kernel_function(l07_overlay_line core/boot_tasks.cpp "void DispatchBootMenuActionOnItsLine" l07_dispatch_menu_on_its_line)

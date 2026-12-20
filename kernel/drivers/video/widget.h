@@ -1042,7 +1042,26 @@ constexpr u32 kWindowClipboardHistoryDepth = 8;
 /// A null pointer clears the clipboard. The previous value is
 /// pushed onto the history ring (deduped — setting the same text
 /// twice in a row leaves the ring unchanged).
+/// The clipboard remembers which line wrote it: Local only when the caller
+/// is dispatching the local console's input (CurrentDesktopInputSource).
+/// Caller holds the compositor lock.
 void WindowClipboardSetText(const char* text);
+
+/// As WindowClipboardSetText for a writer that is not desktop input at all
+/// (the Win32 clipboard syscall: any ring-3 process). The text is recorded
+/// as not Local whatever line the calling task is on.
+void WindowClipboardSetTextUntrusted(const char* text);
+
+/// True when the active clipboard text was written, or chosen from the
+/// history ring (WindowClipboardHistoryRotate), by anything other than the
+/// local console. Such text must never reach the kernel shell with Local
+/// authority. Caller holds the compositor lock.
+bool WindowClipboardIsRemoteOrigin();
+
+/// Wipe the active clipboard and the whole history ring (every byte, not
+/// only the lengths). Desktop handover scrub; unlike SetText("") it pushes
+/// nothing onto the history. Caller holds the compositor lock.
+void WindowClipboardClear();
 
 /// Copy current clipboard text into `dst` (cap = buffer size
 /// including NUL). Returns the stored length (bytes without

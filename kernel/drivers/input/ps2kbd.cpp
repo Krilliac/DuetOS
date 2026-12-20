@@ -34,6 +34,7 @@
 #include "drivers/input/ps2mouse.h"
 #include "log/klog.h"
 #include "sched/sched.h"
+#include "sync/spinlock.h"
 #include "security/driver_domain.h"
 #include "security/login.h"
 #include "util/saturating.h"
@@ -132,6 +133,11 @@ constexpr u64 kInjectRingMask = kInjectRingSize - 1;
 constinit KeyEvent g_inject_ring[kInjectRingSize] = {};
 constinit u64 g_inject_head = 0;
 constinit u64 g_inject_tail = 0;
+// Several producers push (HID poll task, Bluetooth HID, one drsh desktop task
+// per session, the broker wake): head/tail and the slot are written under
+// this lock, so a torn slot can never carry a stale `source`. The reader pops
+// under it too. Leaf lock: nothing else is taken while it is held.
+constinit sync::SpinLock g_inject_lock{};
 
 bool InjectRingEmpty()
 {
@@ -140,6 +146,7 @@ bool InjectRingEmpty()
 
 bool InjectRingPop(KeyEvent* out)
 {
+    sync::SpinLockGuard guard{g_inject_lock};
     if (InjectRingEmpty())
         return false;
     *out = g_inject_ring[g_inject_tail & kInjectRingMask];
@@ -1170,20 +1177,26 @@ Ps2Stats Ps2KeyboardStats()
 
 void KeyboardInjectEvent(const KeyEvent& ev)
 {
-    arch::Cli();
-    // Full-ring policy: drop the oldest event so the newest
-    // always lands. The HID keyboard's state-diff path relies on
-    // every press/release edge making it through; losing the
-    // freshest edge (typical "drop newest" policy) would leave a
-    // key permanently stuck down from the reader's perspective.
-    if (g_inject_head - g_inject_tail >= kInjectRingSize)
     {
-        ++g_inject_tail;
+        sync::SpinLockGuard guard{g_inject_lock};
+        // Full-ring policy: drop the oldest event so the newest
+        // always lands. The HID keyboard's state-diff path relies on
+        // every press/release edge making it through; losing the
+        // freshest edge (typical "drop newest" policy) would leave a
+        // key permanently stuck down from the reader's perspective.
+        if (g_inject_head - g_inject_tail >= kInjectRingSize)
+        {
+            ++g_inject_tail;
+        }
+        g_inject_ring[g_inject_head & kInjectRingMask] = ev;
+        ++g_inject_head;
     }
-    g_inject_ring[g_inject_head & kInjectRingMask] = ev;
-    ++g_inject_head;
-    arch::Sti();
-    duetos::core::InputActivityStamp();
+    // Only the machine's own devices count as user activity: a drsh desktop
+    // client must not hold off the idle auto-lock of the local session.
+    if (ev.source == InputSource::Local)
+    {
+        duetos::core::InputActivityStamp();
+    }
     duetos::sched::WaitQueueWakeOne(&g_readers);
 }
 

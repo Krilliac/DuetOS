@@ -1,5 +1,7 @@
 #pragma once
 
+#include "drivers/input/ps2kbd.h"
+#include "drivers/input/ps2mouse.h"
 #include "util/types.h"
 
 namespace duetos::net::drsh::desktop_wire
@@ -114,6 +116,30 @@ inline i8 MouseDeltaStep(i32 remaining)
     if (remaining < -128)
         return -128;
     return static_cast<i8>(remaining);
+}
+
+/// The key event a drsh desktop client's InputKey becomes: provenance Remote,
+/// so the reader tasks dispatch it on the Remote line (never the local
+/// console's).
+inline duetos::drivers::input::KeyEvent MakeRemoteKeyEvent(const KeyInput& in)
+{
+    duetos::drivers::input::KeyEvent ev{};
+    ev.code = in.code;
+    ev.modifiers = in.modifiers;
+    ev.is_release = !in.pressed;
+    ev.source = duetos::drivers::input::InputSource::Remote;
+    return ev;
+}
+
+/// One step of a drsh desktop client's InputMouse delta, tagged Remote.
+inline duetos::drivers::input::MousePacket MakeRemoteMousePacket(u8 buttons, i32 dx, i32 dy)
+{
+    duetos::drivers::input::MousePacket pk{};
+    pk.buttons = buttons;
+    pk.dx = dx;
+    pk.dy = dy;
+    pk.source = duetos::drivers::input::InputSource::Remote;
+    return pk;
 }
 
 /// ResizeAck payload: subtype(1) == kResizeAck | width_be(2) | height_be(2).

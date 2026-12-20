@@ -168,6 +168,7 @@ AuthSessionSnapshot AuthCurrentSession()
     }
     return snapshot;
 }
+#include "gl_login_desktop_input_channel.inc"
 #include "gl_login_reopen_gate_in.inc"
 #include "gl_login_gate_mode_for_display.inc"
 #include "gl_login_reopen_gate.inc"
@@ -483,6 +484,33 @@ void TestSwitchUserRefusedForCom1Session()
     EXPECT_EQ(gl_shim::g_repaints, 1u);
 }
 
+// A drsh desktop client (Remote line) pressing the switch-user chord must not
+// touch the local gate at all: no session ends, no refusal text is written on
+// it, nothing repaints. The same chord from the local keyboard then works.
+void TestSwitchUserIgnoredFromRemoteLine()
+{
+    using namespace duetos::core;
+    LockUnder(AuthChannel::Local, duetos::drivers::video::DisplayMode::Desktop);
+    const AuthSessionSnapshot before = AuthCurrentSession();
+    gl_shim::g_login.status = nullptr;
+    const u32 repaints = gl_shim::g_repaints;
+    const u32 raises = g_gl_gate_raises;
+
+    EXPECT_TRUE(AuthTaskChannelBind(duetos::sched::CurrentTaskId(), AuthChannel::Remote));
+    gl_shim::LoginSwitchUser();
+    AuthTaskChannelUnbind(duetos::sched::CurrentTaskId());
+
+    EXPECT_TRUE(SameSession(AuthCurrentSession(), before));
+    EXPECT_TRUE(gl_shim::g_login.locked);
+    EXPECT_TRUE(gl_shim::g_login.status == nullptr);
+    EXPECT_EQ(gl_shim::g_repaints, repaints);
+    EXPECT_EQ(g_gl_gate_raises, raises);
+
+    gl_shim::LoginSwitchUser();
+    EXPECT_FALSE(AuthCurrentSession().active);
+    EXPECT_FALSE(gl_shim::g_login.locked);
+}
+
 void TestRefusalText()
 {
     using namespace duetos::core;
@@ -508,6 +536,7 @@ int main()
     TestReopenGateFollowsTheDisplay();
     TestSwitchUserEndsLocalSessionInTheLockedGatesMode();
     TestSwitchUserRefusedForCom1Session();
+    TestSwitchUserIgnoredFromRemoteLine();
     TestRefusalText();
 #else
     // A tree without LoginDesktopLogout has no desktop logout rule to test.

@@ -59,7 +59,58 @@ void BrowserPurgeHttpState(u64 session_generation)
     ++g_browser_http_purge_calls;
     g_browser_http_purge_last_gen = session_generation;
 }
+int g_browser_resets = 0;
+void BrowserResetForLogout()
+{
+    ++g_browser_resets;
+}
 } // namespace duetos::apps::browser
+
+// The other desktop apps' logout hooks (login.cpp kDesktopScrubHooks): recording
+// stand-ins, each app's own scrub has its own test. g_scrub_hook_calls counts
+// calls so a test can tell the table ran every row.
+int g_scrub_hook_calls = 0;
+int g_calendar_loads = 0;
+namespace duetos::apps::calendar
+{
+void CalendarResetForLogout()
+{
+    ++g_scrub_hook_calls;
+}
+bool CalendarLoad()
+{
+    ++g_calendar_loads;
+    return false;
+}
+} // namespace duetos::apps::calendar
+namespace duetos::apps::terminal
+{
+void TerminalResetForLogout()
+{
+    ++g_scrub_hook_calls;
+}
+} // namespace duetos::apps::terminal
+namespace duetos::apps::calculator
+{
+void CalculatorResetForLogout()
+{
+    ++g_scrub_hook_calls;
+}
+} // namespace duetos::apps::calculator
+namespace duetos::apps::notify_center
+{
+void NotifyCenterResetForLogout()
+{
+    ++g_scrub_hook_calls;
+}
+} // namespace duetos::apps::notify_center
+namespace duetos::drivers::video
+{
+void WindowClipboardClear()
+{
+    ++g_scrub_hook_calls;
+}
+} // namespace duetos::drivers::video
 
 namespace duetos::core
 {
@@ -79,6 +130,12 @@ using duetos::u8;
 // ---------------------------------------------------------------
 namespace duetos::core
 {
+// Counts desktop handover wipes of the shell command history (ScrubDesktopState).
+int g_history_wipes = 0;
+void ShellHistorySecureWipe()
+{
+    ++g_history_wipes;
+}
 enum class AuthChannel : u8
 {
     Local = 0,
@@ -120,6 +177,19 @@ bool AuthLocalConsoleIsAdmin()
 AuthSessionSnapshot AuthCurrentSession()
 {
     return g_session;
+}
+AuthSessionSnapshot AuthCurrentSessionUser(char* out_user, u32 out_cap)
+{
+    // One snapshot: the name and the generation describe one session (the
+    // real one copies both under g_auth_lock). A write landing during the
+    // copy in the old code is not modelled here: there is no window left.
+    const AuthSessionSnapshot snapshot = g_session;
+    if (out_user != nullptr && out_cap != 0)
+    {
+        std::strncpy(out_user, snapshot.active ? g_session_name : "", out_cap - 1);
+        out_user[out_cap - 1] = '\0';
+    }
+    return snapshot;
 }
 const char* AuthCurrentUserName()
 {
@@ -1647,6 +1717,14 @@ void TestFilesClipAndPasteRules()
 // E-S7 / E-S8: Notes per-user document and logout scrub.
 // ---------------------------------------------------------------
 #include "apps/notes_internal.h"
+#include "apps/user_scope.h"
+
+// The real per-user session lookup (user_scope.cpp), lifted: Notes' and
+// Calendar's DesktopSessionUser delegate to it.
+namespace duetos::apps::user_scope
+{
+#include "w3s_e3_user_scope_session_user.inc"
+} // namespace duetos::apps::user_scope
 
 namespace duetos::apps::notes
 {
@@ -1817,10 +1895,20 @@ void TestNotesSavesPerUser()
     EXPECT_TRUE(NotesSave());
     EXPECT_EQ(fat::g_files.count(ExpectedNotesPath("../a/b:c")), static_cast<size_t>(1));
 
-    // A session change during the name copy is refused, not mixed.
-    duetos::core::g_bump_generation_on_name_read = true;
-    EXPECT_FALSE(NotesSave());
-    duetos::core::g_bump_generation_on_name_read = false;
+    // The name is copied with its generation under one auth-lock hold
+    // (AuthCurrentSessionUser): there is no window left in which a session
+    // change lands during the copy and pairs one session's name with
+    // another's, so no refusal path models it any more. The copy is the
+    // session's own name, and a non-Local session yields nothing.
+    {
+        char who[duetos::core::kAuthNameMax] = {};
+        EXPECT_TRUE(duetos::apps::notes::detail::DesktopSessionUser(who, sizeof(who)));
+        EXPECT_EQ(std::string(who), std::string("../a/b:c"));
+        duetos::core::SetSession(true, AuthRole::User, AuthChannel::Serial, "../a/b:c");
+        EXPECT_FALSE(duetos::apps::notes::detail::DesktopSessionUser(who, sizeof(who)));
+        EXPECT_EQ(std::string(who), std::string(""));
+        duetos::core::SetSession(true, AuthRole::User, AuthChannel::Local, "../a/b:c");
+    }
 
     // Ctrl+O loads the session user's own document (the real load path:
     // the previous user's buffer is scrubbed, so nothing is asked).
@@ -2551,9 +2639,21 @@ namespace duetos::core
 constexpr u32 kUsernameFieldMax = kAuthNameMax;
 constexpr u8 kChannelKeyboard = 0x01u;
 constexpr u8 kChannelSerial = 0x02u;
+enum class LoginMode : u8
+{
+    Tty,
+    Gui,
+};
+enum class Field : u8
+{
+    Username = 0,
+    Password = 1,
+};
 struct LoginState
 {
     char username[kUsernameFieldMax];
+    LoginMode mode;
+    Field focus;
     bool locked;
     u8 input_channels;
     char desktop_owner[kUsernameFieldMax];
@@ -2575,11 +2675,13 @@ enum class SubmitOutcome : u8
     Failed,
 };
 SubmitOutcome g_next_outcome = SubmitOutcome::Failed;
+// Line the faked gate login opens its session on (Remote = typed over drsh).
+AuthChannel g_next_open_channel = AuthChannel::Local;
 // Models AuthLogin: an accepted submit writes the session slot.
 SubmitOutcome SubmitCredentialsOrChange()
 {
     if (g_next_outcome == SubmitOutcome::Opened)
-        SetSession(true, AuthRole::User, AuthChannel::Local, g_login.username);
+        SetSession(true, AuthRole::User, g_next_open_channel, g_login.username);
     return g_next_outcome;
 }
 bool AuthIsAuthenticated()
@@ -2592,17 +2694,37 @@ void AuthMarkSessionSerialConsole()
     ++g_session.generation;
 }
 #include "w3s_e3_login_copy_name.inc"
+#include "w3s_e3_login_scrub_hook_struct.inc"
+#include "w3s_e3_login_scrub_hook_table.inc"
+#include "w3s_e3_login_scrub_app_state.inc"
 #include "w3s_e3_login_scrub.inc"
 #include "w3s_e3_login_bind.inc"
 #include "w3s_e3_login_hand_desktop.inc"
 #include "w3s_e3_login_submit_hand_over.inc"
 #include "w3s_e3_login_follow.inc"
 // The serial-pump key feed; the fake FeedKeyImpl submits the form.
+int g_feed_key_impl_calls = 0;
+// The line the dispatching task is bound to (Remote = drsh desktop reader).
+AuthChannel g_dispatch_channel = AuthChannel::Local;
+AuthChannel DesktopInputChannel()
+{
+    return g_dispatch_channel;
+}
 bool FeedKeyImpl(u16)
 {
+    ++g_feed_key_impl_calls;
     return SubmitAndHandOver() != SubmitOutcome::Opened;
 }
 #include "w3s_e3_login_feed_serial.inc"
+#include "w3s_e3_login_feed_key.inc"
+// The mouse reader's gate clicks: the real focus setters, with a counting repaint.
+int g_gui_repaints = 0;
+void GuiRepaint()
+{
+    ++g_gui_repaints;
+}
+#include "w3s_e3_login_focus_username.inc"
+#include "w3s_e3_login_focus_password.inc"
 } // namespace duetos::core
 
 namespace
@@ -2618,6 +2740,13 @@ void ResetGate()
     duetos::net::g_jar_save_ok = true;
     duetos::apps::browser::g_browser_http_purge_calls = 0;
     duetos::apps::browser::g_browser_http_purge_last_gen = 0;
+    g_scrub_hook_calls = 0;
+    duetos::core::g_history_wipes = 0;
+    duetos::core::g_next_open_channel = duetos::core::AuthChannel::Local;
+    duetos::core::g_dispatch_channel = duetos::core::AuthChannel::Local;
+    duetos::core::g_feed_key_impl_calls = 0;
+    duetos::apps::browser::g_browser_resets = 0;
+    g_calendar_loads = 0;
     g_klog_warns = 0;
 }
 
@@ -2728,10 +2857,18 @@ void TestSuOutsideTheGateHandsNothingOver()
     // gate(alice) -> su bob -> desktop use: alice's state is dropped at once.
     SetNotesText("alice's notes");
     Su("bob");
+    const int resets_before = duetos::apps::browser::g_browser_resets;
+    const int hooks_before = g_scrub_hook_calls;
+    const int loads_before = g_calendar_loads;
     EXPECT_TRUE(LoginDesktopFollowSession());
     EXPECT_TRUE(NotesEmpty());
     EXPECT_EQ(duetos::net::g_jar_clears, clears_after_alice + 2);
     EXPECT_EQ(duetos::apps::browser::g_browser_http_purge_calls, clears_after_alice + 2);
+    // The handover ran the whole scrub table (browser reset, per-app hooks) and
+    // loaded the new session user's calendar.
+    EXPECT_EQ(duetos::apps::browser::g_browser_resets, resets_before + 1);
+    EXPECT_TRUE(g_scrub_hook_calls > hooks_before);
+    EXPECT_TRUE(g_calendar_loads > loads_before);
     EXPECT_EQ(duetos::apps::browser::g_browser_http_purge_last_gen, duetos::core::g_session.generation);
     EXPECT_FALSE(LoginDesktopFollowSession()); // bound to bob's session now
     EXPECT_EQ(duetos::net::g_jar_clears, clears_after_alice + 2);
@@ -2824,6 +2961,71 @@ void TestFollowBindsQuietlyBeforeAnyAdmission()
     EXPECT_TRUE(LoginDesktopFollowSession());
     EXPECT_EQ(duetos::net::g_jar_clears, 1);
     EXPECT_TRUE(NotesEmpty());
+}
+
+// A drsh desktop client (Remote line) must not reach the gate form at all:
+// not even a no-op key may leave a mark that a later local login inherits, and
+// a Remote submit must not open any session. Local input still works.
+void TestGateDropsRemoteInput()
+{
+    using duetos::core::AuthChannel;
+    using duetos::core::SubmitOutcome;
+    ResetGate();
+    duetos::core::SetSession(false, duetos::core::AuthRole::Guest, AuthChannel::Local, "");
+    RaiseGate(true);
+    std::strncpy(duetos::core::g_login.username, "frank", duetos::core::kUsernameFieldMax - 1);
+    duetos::core::g_next_outcome = SubmitOutcome::Opened;
+
+    // Remote key (a no-op Backspace) and a Remote submit: dropped, gate stays up.
+    duetos::core::g_dispatch_channel = AuthChannel::Remote;
+    EXPECT_TRUE(duetos::core::LoginFeedKey(0x08));
+    EXPECT_TRUE(duetos::core::LoginFeedKey('\n'));
+    EXPECT_EQ(duetos::core::g_feed_key_impl_calls, 0);
+    EXPECT_FALSE(duetos::core::g_session.active);
+    EXPECT_TRUE(duetos::core::g_gate_active);
+
+    // The local user then logs in at the physical keyboard: Local session.
+    duetos::core::g_dispatch_channel = AuthChannel::Local;
+    EXPECT_FALSE(duetos::core::LoginFeedKey('\n'));
+    EXPECT_EQ(duetos::core::g_feed_key_impl_calls, 1);
+    EXPECT_TRUE(duetos::core::g_session.active);
+    EXPECT_TRUE(duetos::core::g_session.channel == AuthChannel::Local);
+}
+
+// A drsh client's click on the gate must not move the focus: with the
+// username field focused, the rest of the password the local user is typing
+// would be drawn in clear text (and sent over the desktop stream).
+void TestGateFocusIgnoresRemoteClick()
+{
+    using duetos::core::AuthChannel;
+    using duetos::core::Field;
+    ResetGate();
+    RaiseGate(true);
+    duetos::core::g_login.mode = duetos::core::LoginMode::Gui;
+    duetos::core::g_login.focus = Field::Password;
+    duetos::core::g_gui_repaints = 0;
+
+    duetos::core::g_dispatch_channel = AuthChannel::Remote;
+    duetos::core::LoginFocusUsername();
+    EXPECT_TRUE(duetos::core::g_login.focus == Field::Password);
+    EXPECT_EQ(duetos::core::g_gui_repaints, 0);
+    duetos::core::g_login.focus = Field::Username;
+    duetos::core::LoginFocusPassword();
+    EXPECT_TRUE(duetos::core::g_login.focus == Field::Username);
+    EXPECT_EQ(duetos::core::g_gui_repaints, 0);
+
+    // A COM1-bound task is not the local console either.
+    duetos::core::g_dispatch_channel = AuthChannel::Serial;
+    duetos::core::LoginFocusPassword();
+    EXPECT_TRUE(duetos::core::g_login.focus == Field::Username);
+
+    // The local mouse still moves it, both ways.
+    duetos::core::g_dispatch_channel = AuthChannel::Local;
+    duetos::core::LoginFocusPassword();
+    EXPECT_TRUE(duetos::core::g_login.focus == Field::Password);
+    duetos::core::LoginFocusUsername();
+    EXPECT_TRUE(duetos::core::g_login.focus == Field::Username);
+    EXPECT_EQ(duetos::core::g_gui_repaints, 2);
 }
 
 void TestSerialAdmissionKeepsBinding()
@@ -3066,6 +3268,34 @@ void TestMenuPowerNeedsAdmin()
     EXPECT_EQ(g_menu_halts, 1);
 }
 
+// A screen unlock typed over the drsh desktop channel opens a Remote session,
+// which is not the Local session the desktop state belongs to: the state is
+// scrubbed (fail closed), and every handover wipes the shell history.
+void TestRemoteUnlockScrubsLocalDesktop()
+{
+    using duetos::core::SubmitOutcome;
+    ResetGate();
+    RaiseGate(false);
+    Admit("alice", SubmitOutcome::Opened);
+    EXPECT_EQ(duetos::core::g_history_wipes, 1);
+    SetNotesText("alice's draft");
+
+    // Local unlock keeps the draft and does not wipe history again.
+    RaiseGate(true);
+    Admit("alice", SubmitOutcome::Opened);
+    EXPECT_EQ(duetos::net::g_jar_clears, 1);
+    EXPECT_EQ(duetos::core::g_history_wipes, 1);
+    EXPECT_FALSE(NotesEmpty());
+
+    // The same unlock typed over drsh: the session is Remote -> scrub.
+    RaiseGate(true);
+    duetos::core::g_next_open_channel = duetos::core::AuthChannel::Remote;
+    Admit("alice", SubmitOutcome::Opened);
+    EXPECT_EQ(duetos::net::g_jar_clears, 2);
+    EXPECT_EQ(duetos::core::g_history_wipes, 2);
+    EXPECT_TRUE(NotesEmpty());
+}
+
 void TestScrubWarnsOnCookieJarSaveFailure()
 {
     ResetGate();
@@ -3098,6 +3328,7 @@ int main()
     TestFilesWorkerScreensSingleFileAgain();
     TestFilesClipScrub();
     TestFilesClipAndPasteRules();
+    TestRemoteUnlockScrubsLocalDesktop();
     TestNotesSavesPerUser();
     TestNotesNeverSavesAnOpenedFileIntoUserNotes();
     TestNotesOpenedFileSaveBackNeedsAdmin();
@@ -3109,6 +3340,8 @@ int main()
     TestLogoutScrubsFilesClip();
     TestFollowBindsQuietlyBeforeAnyAdmission();
     TestSerialAdmissionKeepsBinding();
+    TestGateDropsRemoteInput();
+    TestGateFocusIgnoresRemoteClick();
     TestScrubWarnsOnCookieJarSaveFailure();
     TestLateSetCookieIsDropped();
     TestSpkiRecordIsPerTask();

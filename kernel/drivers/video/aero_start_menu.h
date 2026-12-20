@@ -1077,6 +1077,11 @@ bool AeroStartMenuHandleMouse(u32 x, u32 y, bool click);
 bool AeroStartMenuFeedKey(u16 key_code);
 bool AeroStartMenuFeedChar(char ch);
 AeroStartAction AeroStartMenuTakePendingAction();
+/// True when a non-Local line (drivers/input/input_source.h) opened or fed the
+/// menu since it last opened: the taken action then has to run on the Remote
+/// line, never as the console. Still valid after the menu closed. Read it
+/// with the take, under the compositor lock.
+bool AeroStartMenuNeedsRemoteLine();
 void AeroStartMenuRefreshUserApps();
 void AeroStartMenuSetUserLabel(const char* label);
 

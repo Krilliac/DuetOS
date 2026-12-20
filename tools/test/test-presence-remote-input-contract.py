@@ -28,7 +28,7 @@ bs = read("kernel/shell/shell_bootslot.cpp")
 pres = read("kernel/security/local_presence.h")
 vcon = read("kernel/drivers/virtio/virtio_console.cpp")
 
-if "kKeySourceRemote" not in kbd or not re.search(r"u8\s+source\s*;", kbd):
+if "kKeySourceRemote" not in kbd or not re.search(r"(?:u8|InputSource)\s+source\s*;", kbd):
     fails.append("ps2kbd.h: KeyEvent must carry a source tag with kKeySourceRemote")
 m = re.search(r"void HandleInputKey\(.*?\n}\n", desk, re.S)
 if not m or "ev.source = duetos::drivers::input::kKeySourceRemote" not in m.group(0):

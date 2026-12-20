@@ -25,8 +25,13 @@
 #include "security/login.h"
 
 #include "apps/browser.h"
+#include "apps/calculator.h"
+#include "apps/calendar.h"
 #include "apps/files.h"
 #include "apps/notes.h"
+#include "apps/notify_center.h"
+#include "apps/terminal.h"
+#include "crypto/wipe.h"
 #include "arch/x86_64/rtc.h"
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
@@ -46,6 +51,7 @@
 #include "shell/shell.h"
 #include "time/tick.h"
 #include "util/datetime.h"
+#include "util/random.h"
 #include "util/string.h"
 
 namespace duetos::core
@@ -212,7 +218,7 @@ SubmitOutcome SubmitCredentialsOrChange()
             return SubmitOutcome::NewPasswordWeak;
         }
         const bool ok = AuthChangePassword(g_login.username, g_login.old_password, g_login.password) &&
-                        AuthLogin(g_login.username, g_login.password);
+                        AuthLoginOn(g_login.username, g_login.password, AuthChannel::Local);
         EndChangeStage();
         if (ok)
         {
@@ -235,7 +241,11 @@ SubmitOutcome SubmitCredentialsOrChange()
         g_login.changing = true;
         return SubmitOutcome::NeedNewPassword;
     }
-    return AuthLogin(g_login.username, g_login.password) ? SubmitOutcome::Opened : SubmitOutcome::Failed;
+    // The gate only ever opens a Local session: Remote (drsh desktop) input is
+    // dropped in LoginFeedKey before it reaches the form, so no session the
+    // drsh shell line could act for is minted here.
+    return AuthLoginOn(g_login.username, g_login.password, AuthChannel::Local) ? SubmitOutcome::Opened
+                                                                               : SubmitOutcome::Failed;
 }
 
 // The session is open: drop the one-time password from the console grid
@@ -305,22 +315,59 @@ void CopyName(char* dst, const char* src, u32 cap)
 // Only one case keeps the state across the gate: it was raised by the
 // screen lock on the very session that owns it, and the same account
 // unlocks. A logout and a login, even by the same account, starts empty.
-// GAP: the browser's tabs, history, bookmarks (FAT root) and live page,
-// and the desktop clipboard, still pass to the next user; the cookie jar
-// file is one shared file, so clearing it also ends cookie persistence
-// across boots and across logout - revisit with per-user browser profiles
-// and a per-user cookie jar path in net/cookies.cpp. Saving the
+// GAP: the cookie jar file is one shared file, so clearing it also ends
+// cookie persistence across boots and across logout - revisit with per-user
+// browser profiles and a per-user cookie jar path in net/cookies.cpp. The
+// desktop Terminal's shell task keeps its cwd across a user switch (its
+// history, edit line and session-owned env / aliases are wiped, its
+// scrollback is scrubbed), and a Terminal tab bound to a PTY or usershell
+// keeps that program attached (GAPs in terminal.cpp). The pre-per-user shared
+// CALENDAR.TXT and BOOKMARK.TXT at the FAT root stay on disk, unowned and
+// never loaded. Saving the
 // cleared (empty) jar removes COOKIES.TXT and COOKIES.TMP without any
 // write or allocation; only a failed FAT delete (WARNed by cookies.cpp)
 // can leave the previous jar on disk.
+//
+// Every desktop app that keeps session-scoped state in RAM has one row in
+// kDesktopScrubHooks; LoginDesktopScrubSelfTest pins the row names so a
+// dropped hook fails the boot self-test.
+struct DesktopScrubHook
+{
+    const char* name;
+    void (*reset)();
+};
+
+constexpr DesktopScrubHook kDesktopScrubHooks[] = {
+    {"notes", &duetos::apps::notes::NotesResetForLogout},
+    {"files", &duetos::apps::files::FilesResetForLogout},
+    {"calendar", &duetos::apps::calendar::CalendarResetForLogout},
+    {"browser", &duetos::apps::browser::BrowserResetForLogout},
+    {"terminal", &duetos::apps::terminal::TerminalResetForLogout},
+    {"calculator", &duetos::apps::calculator::CalculatorResetForLogout},
+    {"notify", &duetos::apps::notify_center::NotifyCenterResetForLogout},
+    {"clipboard", &duetos::drivers::video::WindowClipboardClear},
+};
+
+// In-RAM desktop app state of one session. No I/O.
+void ScrubDesktopAppState()
+{
+    for (const DesktopScrubHook& hook : kDesktopScrubHooks)
+    {
+        hook.reset();
+    }
+}
+
 void ScrubDesktopState()
 {
     duetos::net::CookieJarClear();
     if (!duetos::net::CookieJarSave())
         KLOG_WARN("login", "desktop handover: cookie jar file not rewritten; the previous jar may remain on disk");
     duetos::apps::browser::BrowserPurgeHttpState(AuthCurrentSession().generation);
-    duetos::apps::notes::NotesResetForLogout();
-    duetos::apps::files::FilesResetForLogout();
+    ScrubDesktopAppState();
+    // The previous session's command history and edit buffer must not be
+    // recallable in the next user's desktop Terminal (a COM1 / shell login or
+    // su that replaced the session reaches here without LoginDesktopLogout).
+    ShellHistorySecureWipe();
 }
 
 void BindDesktopToSession(u64 generation, const char* user)
@@ -336,15 +383,23 @@ void BindDesktopToSession(u64 generation, const char* user)
 void HandDesktopTo(const char* user)
 {
     const AuthSessionSnapshot session = AuthCurrentSession();
+    // An unlock typed over the drsh desktop channel opens a Remote session: it
+    // is not the Local session whose documents the desktop holds, so the
+    // state is scrubbed rather than rebound to it (fail closed).
     const bool unlocked_same_session = g_login.locked && g_login.desktop_bound &&
                                        g_login.gate_generation == g_login.desktop_generation &&
-                                       StrEqual(g_login.desktop_owner, user);
+                                       StrEqual(g_login.desktop_owner, user) && session.channel == AuthChannel::Local;
     if (!unlocked_same_session)
     {
         ScrubDesktopState();
         KLOG_INFO("login", "desktop handed to a new session: cookie jar cleared, notes buffer empty");
     }
     BindDesktopToSession(session.generation, user);
+    if (!unlocked_same_session)
+    {
+        // The new user's own calendar (silent when they have none).
+        (void)duetos::apps::calendar::CalendarLoad();
+    }
 }
 
 // The gate's submit: credentials (or the forced change), then, once a
@@ -1049,6 +1104,155 @@ bool GuiFeedKey(u16 code)
 
 } // namespace
 
+void LoginDesktopScrubSelfTest()
+{
+    // Non-destructive: it only checks that the handover scrub table still
+    // carries a hook for every desktop app that keeps session state. Each
+    // hook's behaviour is covered by its own app test.
+    constexpr const char* kRequired[] = {"notes",    "files",      "calendar", "browser",
+                                         "terminal", "calculator", "notify",   "clipboard"};
+    u32 fail = 0;
+    u32 bit = 1;
+    for (const char* name : kRequired)
+    {
+        bool found = false;
+        for (const DesktopScrubHook& hook : kDesktopScrubHooks)
+        {
+            if (hook.reset != nullptr && StrEqual(hook.name, name))
+            {
+                found = true;
+            }
+        }
+        if (!found)
+        {
+            fail |= bit;
+        }
+        bit <<= 1;
+    }
+    // Clipboard hook behaviour: text copied by the previous user, and the
+    // history ring it displaced into, are gone after the clear.
+    {
+        char probe[8] = {};
+        duetos::drivers::video::WindowClipboardSetText("scrub-a");
+        duetos::drivers::video::WindowClipboardSetText("scrub-b");
+        if (duetos::drivers::video::WindowClipboardGetText(probe, sizeof(probe)) == 0 ||
+            duetos::drivers::video::WindowClipboardHistoryCount() == 0)
+        {
+            fail |= 0x100u; // setup did not land: the check below would be vacuous
+        }
+        duetos::drivers::video::WindowClipboardClear();
+        if (duetos::drivers::video::WindowClipboardGetText(probe, sizeof(probe)) != 0 ||
+            duetos::drivers::video::WindowClipboardHistoryCount() != 0)
+        {
+            fail |= 0x200u;
+        }
+    }
+    if (fail == 0)
+    {
+        duetos::arch::SerialWrite("[login-scrub-selftest] PASS (handover scrub table complete)\n");
+        return;
+    }
+    KLOG_WARN("login", "desktop scrub self-test FAILED: a desktop app's logout hook is missing");
+    duetos::arch::SerialWrite("[login-scrub-selftest] FAIL\n");
+    KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0x5C0B0000u | fail);
+}
+
+void LoginDesktopChannelSelfTest()
+{
+    // Own Admin account with a random per-run password (the admin self-test
+    // credential window is closed by now); no session may be open, and the
+    // account is deleted again before returning. Needs a task context (the
+    // channel ledger tracks the bound task), so it runs after SchedInit.
+    constexpr const char kUser[] = "chnst-line";
+    if (AuthCurrentSession().active)
+    {
+        duetos::arch::SerialWrite("[login-channel-selftest] SKIP (a session is already open)\n");
+        return;
+    }
+    char pw[25] = {};
+    {
+        u8 raw[12] = {};
+        duetos::core::RandomFillBytes(raw, sizeof(raw));
+        constexpr char kHex[] = "0123456789abcdef";
+        for (u32 i = 0; i < sizeof(raw); ++i)
+        {
+            pw[2 * i] = kHex[raw[i] >> 4];
+            pw[2 * i + 1] = kHex[raw[i] & 0xF];
+        }
+        pw[2 * sizeof(raw)] = '\0';
+        duetos::crypto::VolatileZero(raw, sizeof(raw));
+    }
+    const bool created = AuthAddUser(kUser, pw, AuthRole::Admin);
+    const bool logged_in = created && AuthLogin(kUser, pw);
+    duetos::crypto::VolatileZero(pw, sizeof(pw));
+    if (!logged_in)
+    {
+        if (created)
+        {
+            (void)AuthDeleteUser(kUser);
+        }
+        duetos::arch::SerialWrite("[login-channel-selftest] SKIP (self-test account could not be created)\n");
+        return;
+    }
+    u32 fail = 0;
+    const u64 task = duetos::sched::CurrentTaskId();
+    const u64 generation = AuthCurrentSession().generation;
+    // Local input: the console's own admin.
+    if (DesktopInputChannel() != AuthChannel::Local)
+        fail |= 1u;
+    if (!AuthLocalConsoleIsAdmin())
+        fail |= 2u;
+    // Remote input (a drsh desktop client's event): not the console's admin,
+    // and it cannot end the Local session.
+    if (!AuthTaskChannelBind(task, AuthChannel::Remote))
+    {
+        fail |= 4u;
+    }
+    else
+    {
+        if (DesktopInputChannel() != AuthChannel::Remote)
+            fail |= 8u;
+        if (AuthLocalConsoleIsAdmin())
+            fail |= 16u;
+        if (LoginDesktopLogout(LoginMode::Gui) != DesktopLogoutResult::NotLocal)
+            fail |= 32u;
+        const AuthSessionSnapshot after = AuthCurrentSession();
+        if (!after.active || after.generation != generation)
+            fail |= 64u;
+        AuthTaskChannelUnbind(task);
+    }
+    // Unbound again: Local.
+    if (DesktopInputChannel() != AuthChannel::Local || !AuthLocalConsoleIsAdmin())
+        fail |= 128u;
+    // The RAII line binds only for Remote events and releases on scope exit.
+    {
+        DesktopInputLine local_line(false);
+        if (!local_line.ok() || DesktopInputChannel() != AuthChannel::Local)
+            fail |= 256u;
+    }
+    {
+        DesktopInputLine remote_line(true);
+        if (!remote_line.ok() || DesktopInputChannel() != AuthChannel::Remote)
+            fail |= 512u;
+    }
+    if (DesktopInputChannel() != AuthChannel::Local)
+        fail |= 1024u;
+    // The self-test opened this session and account itself, before any login
+    // surface can: end the session the plain way and drop the account.
+    AuthLogout();
+    (void)AuthDeleteUser(kUser);
+    if (fail == 0)
+    {
+        duetos::arch::SerialWrite("[login-channel-selftest] PASS (remote desktop input is a Remote line)\n");
+        return;
+    }
+    KLOG_WARN("login", "desktop channel self-test FAILED: remote desktop input acts as Local");
+    duetos::arch::SerialWrite("[login-channel-selftest] FAIL bits=");
+    duetos::arch::SerialWriteHex(fail);
+    duetos::arch::SerialWrite("\n");
+    KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0x5C0C0000u | fail);
+}
+
 void LoginStart(LoginMode mode)
 {
     // The login gate is the first point where a person can type a
@@ -1082,6 +1286,40 @@ bool LoginIsActive()
     return LoginActiveLoad();
 }
 
+AuthChannel DesktopInputChannel()
+{
+    return AuthTaskChannelOr(duetos::sched::CurrentTaskId(), AuthChannel::Local);
+}
+
+DesktopInputLine::DesktopInputLine(bool remote) : task_id_(0), bound_(false), ok_(true)
+{
+    if (!remote)
+    {
+        return;
+    }
+    task_id_ = duetos::sched::CurrentTaskId();
+    bound_ = AuthTaskChannelBind(task_id_, AuthChannel::Remote);
+    ok_ = bound_;
+}
+
+DesktopInputLine::~DesktopInputLine()
+{
+    if (bound_)
+    {
+        AuthTaskChannelUnbind(task_id_);
+    }
+}
+
+bool LoginDesktopBoundGeneration(u64* out_generation)
+{
+    if (out_generation == nullptr || !g_login.desktop_bound)
+    {
+        return false;
+    }
+    *out_generation = g_login.desktop_generation;
+    return true;
+}
+
 bool LoginDesktopFollowSession()
 {
     if (LoginActiveLoad())
@@ -1104,20 +1342,27 @@ bool LoginDesktopFollowSession()
     {
         ScrubDesktopState();
     }
-    // The account name is read outside the snapshot; a write landing in
-    // between leaves the owner unnamed, which only means a later screen
-    // lock of this session cannot keep the state.
+    // The account name is copied under one auth-lock hold with its
+    // generation; a session change since `session` was taken leaves the
+    // owner unnamed, which only means a later screen lock of this session
+    // cannot keep the state.
     char user[kUsernameFieldMax] = {};
     if (session.active)
     {
-        const char* name = AuthCurrentUserName();
-        CopyName(user, (name != nullptr) ? name : "", kUsernameFieldMax);
-        if (AuthCurrentSession().generation != session.generation)
+        char name[kUsernameFieldMax] = {};
+        const AuthSessionSnapshot named = AuthCurrentSessionUser(name, sizeof(name));
+        if (named.generation == session.generation)
         {
-            user[0] = '\0';
+            CopyName(user, name, kUsernameFieldMax);
         }
     }
     BindDesktopToSession(session.generation, user);
+    if (user[0] != '\0')
+    {
+        // The session user's own calendar (silent when they have none). Bound
+        // above, so the load's own follow-session check returns at once.
+        (void)duetos::apps::calendar::CalendarLoad();
+    }
     if (drop)
     {
         KLOG_INFO("login", "desktop session changed outside the gate: cookie jar cleared, notes buffer empty");
@@ -1172,6 +1417,13 @@ bool LoginFeedKey(u16 code)
     if (!LoginActiveLoad())
     {
         return false;
+    }
+    if (DesktopInputChannel() == AuthChannel::Remote)
+    {
+        // Fail closed: a drsh desktop client holds only the drsh password, not
+        // an account password, and must not type into (or mark) the local
+        // gate. The key is consumed and the gate stays up.
+        return true;
     }
     g_login.input_channels |= kChannelKeyboard;
     return FeedKeyImpl(code);
@@ -1257,9 +1509,15 @@ bool LoginHitTestPasswordField(u32 cx, u32 cy)
     return (cx >= rx) && (cx < rx + rw) && (cy >= ry) && (cy < ry + rh);
 }
 
+// Focus is part of the gate form: with the username field focused, the keys
+// the local user types next (a password) are drawn in clear text, on the
+// screen and on the drsh desktop stream. A drsh client (Remote line) must not
+// move it, the same rule as LoginFeedKey. Fail closed: only Local passes.
 void LoginFocusUsername()
 {
     if (!LoginActiveLoad() || g_login.mode != LoginMode::Gui)
+        return;
+    if (DesktopInputChannel() != AuthChannel::Local)
         return;
     if (g_login.focus == Field::Username)
         return; // already focused, no repaint
@@ -1270,6 +1528,8 @@ void LoginFocusUsername()
 void LoginFocusPassword()
 {
     if (!LoginActiveLoad() || g_login.mode != LoginMode::Gui)
+        return;
+    if (DesktopInputChannel() != AuthChannel::Local)
         return;
     if (g_login.focus == Field::Password)
         return;
@@ -1327,9 +1587,10 @@ DesktopLogoutResult LoginDesktopLogout(LoginMode gate_mode)
     // (AuthSnapshotOwnedByLine, the shell `logout` rule). Refusals are an
     // expected outcome the caller shows to the user, so they log at DEBUG
     // only.
-    // GAP: input events carry no source, and the drsh desktop channel injects
-    // keys and mouse packets into the same queues, so a connected drsh desktop
-    // client counts as Local here — revisit when input events carry their source.
+    // Input the drsh desktop channel injected arrives on the Remote line
+    // (DesktopInputLine around its dispatch) and owns no session here, not
+    // even a Remote one a drsh shell opened: a desktop logout only ends the
+    // local console's own session.
     const AuthSessionSnapshot session = AuthCurrentSession();
     if (!session.active)
     {
@@ -1338,9 +1599,10 @@ DesktopLogoutResult LoginDesktopLogout(LoginMode gate_mode)
         ReopenGateIn(gate_mode);
         return DesktopLogoutResult::NoSession;
     }
-    if (!AuthSnapshotOwnedByLine(session, AuthChannel::Local))
+    if (DesktopInputChannel() != AuthChannel::Local || !AuthSnapshotOwnedByLine(session, AuthChannel::Local))
     {
-        KLOG_DEBUG_V("login", "desktop logout refused: session not opened at the local console", session.generation);
+        KLOG_DEBUG_V("login", "desktop logout refused: remote input or session not opened at the local console",
+                     session.generation);
         return DesktopLogoutResult::NotLocal;
     }
     // End it only if it is still the session checked above: a login on
@@ -1358,6 +1620,14 @@ DesktopLogoutResult LoginDesktopLogout(LoginMode gate_mode)
 
 void LoginSwitchUser()
 {
+    // A drsh desktop client must not touch the local gate: the logout below
+    // would refuse it, but only after writing its refusal on the gate (or,
+    // with no session open, after clearing the form the local user is
+    // typing into). Fail closed: only Local passes.
+    if (DesktopInputChannel() != AuthChannel::Local)
+    {
+        return;
+    }
     if (!g_login.locked)
     {
         // Caller assumed the gate is locked; if it isn't, the desktop
@@ -1394,6 +1664,12 @@ void LoginSwitchUser()
 
 void LoginLock()
 {
+    // A drsh desktop client must not lock the local user's screen (it could
+    // not unlock it: the gate drops Remote input). Fail closed.
+    if (DesktopInputChannel() != AuthChannel::Local)
+    {
+        return;
+    }
     // Like LoginReopenGate but WITHOUT ending anything — the session
     // stays valid under the hood, the gate just intercepts kbd
     // until credentials are re-entered. Capture the active user
@@ -1406,8 +1682,9 @@ void LoginLock()
     // stored mode: after an autologin=1 boot that is the zero value Tty, and
     // a TTY gate on the desktop leaves the windows taking mouse clicks.
     const LoginMode mode = GateModeForDisplay();
-    const char* active = AuthCurrentUserName();
-    if (active != nullptr && active[0] != '\0')
+    char active[kUsernameFieldMax] = {};
+    (void)AuthCurrentSessionUser(active, sizeof(active));
+    if (active[0] != '\0')
     {
         g_login.locked = true;
         CopyName(g_login.locked_user, active, kUsernameFieldMax);
@@ -1655,3 +1932,16 @@ bool LoginGuiSelfTestPassed()
 }
 
 } // namespace duetos::core
+
+namespace duetos::drivers::input
+{
+
+// input_source.h. Any non-Local line (drsh, and a COM1-bound task) reads as
+// Remote: the deferred action it started or fed must not run as the console.
+InputSource CurrentDesktopInputSource()
+{
+    return duetos::core::DesktopInputChannel() == duetos::core::AuthChannel::Local ? InputSource::Local
+                                                                                   : InputSource::Remote;
+}
+
+} // namespace duetos::drivers::input
