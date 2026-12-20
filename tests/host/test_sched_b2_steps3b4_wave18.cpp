@@ -29,6 +29,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <memory>
@@ -635,6 +636,7 @@ void TestMultiThreadRwLockSeqLockTryStealStress()
         std::atomic<u32> remaining{kTotalTasks};
         std::atomic<u32> stolen_count{0u};
         std::atomic<u32> ready_threads{0u};
+        std::atomic<bool> steal_wait_timed_out{false};
 
         std::vector<std::thread> cpus;
         for (u32 self = 0; self < kNumCpus; ++self)
@@ -653,11 +655,23 @@ void TestMultiThreadRwLockSeqLockTryStealStress()
                         u32 task_id = 0xFFFFFFFFu;
                         bool got_task = false;
 
-                        // Wait briefly on CPU 0 if peers haven't stolen once yet so heavy
-                        // CPU contention never lets CPU 0 drain all 4000 items solo.
-                        if (self == 0u && local_pops >= 64u && stolen_count.load(std::memory_order_acquire) == 0u)
+                        // Once CPU 0 has popped 64 locally, hold it back until a peer has
+                        // stolen at least once, so CPU 0 can never drain all 4000 items solo
+                        // (ASan + parallel ctest starves the peers otherwise). Bounded by a
+                        // deadline: on expiry record the failure and carry on, never hang.
+                        if (self == 0u && local_pops >= 64u && stolen_count.load(std::memory_order_acquire) == 0u &&
+                            !steal_wait_timed_out.load(std::memory_order_relaxed))
                         {
-                            std::this_thread::yield();
+                            const auto steal_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                            while (stolen_count.load(std::memory_order_acquire) == 0u)
+                            {
+                                if (std::chrono::steady_clock::now() >= steal_deadline)
+                                {
+                                    steal_wait_timed_out.store(true, std::memory_order_relaxed);
+                                    break;
+                                }
+                                std::this_thread::yield();
+                            }
                         }
 
                         // Local pop first.
@@ -719,6 +733,11 @@ void TestMultiThreadRwLockSeqLockTryStealStress()
             th.join();
         }
 
+        if (steal_wait_timed_out.load())
+        {
+            std::fprintf(stderr, "4c: no peer CPU stole a task within 5s of CPU 0 holding back\n");
+        }
+        EXPECT_FALSE(steal_wait_timed_out.load());
         EXPECT_EQ(remaining.load(), 0u);
         EXPECT_TRUE(stolen_count.load() > 0u);
         for (u32 id = 0; id < kTotalTasks; ++id)
