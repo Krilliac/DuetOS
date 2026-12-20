@@ -17375,3 +17375,15 @@ Rejected:
 - Moving the ADMA2 tables out of `SdhciBlockDevice` (an external table pointer). It grows two already-oversized TUs and every synthetic-card user for the same effect the shadow copy gets in the glue.
 - Translating caller buffers directly (`VirtToPhys` plus a per-I/O `DmaMapRange`). It costs an IOMMU map and IOTLB flush per transfer and exposes whole caller pages; the 32 KiB copy is cheaper for SD speeds.
 - Accepting a CMD6 switch on its R1 alone. The status block has to be clocked out anyway (QEMU's card otherwise stays in sending-data and rejects the next read), and only its function-group-1 result says whether the switch took.
+
+### Restartable driver init paths map BARs through MapMmioShared; one-shot and probe-and-unmap sites stay on MapMmio (2026-12-20, claude/fl-l18-pci-iommu-virtio)
+Every `MapMmio(` site was classified by whether a fault-domain restart re-runs it. Re-run and never unmapped: AHCI ABAR, NVMe BAR0, NIC BARs, audio BAR0, GPU BAR0, virtio-gpu capability windows, the framebuffer (`FramebufferInit`, `FramebufferRebind`); these now call `mm::MapMmioShared`. The audio and virtio-gpu private `(phys, bytes, virt)` caches were deleted. `tools/test/mmio-restart-smoke.sh` (`mmio-restart-probe=1`) restarts ten driver domains and requires a flat arena cursor; before the change the GPU restart cost 16 MiB and the framebuffer restart 3 MiB of the 512 MiB arena each time.
+
+Ruled out:
+
+- Deleting the NIC BDF/BAR cache in `net.cpp`. It is bounded, fails closed (probe-only) when full and is pinned by `test-wireless-watch-lifecycle-contract.py`; only its miss path moved to the shared table.
+- Deleting the AHCI / NVMe cached-controller records. They also hold the BAR values the S3 resume path restores; only their miss path moved.
+- Keeping the framebuffer out of the shared table because `FramebufferEnableWriteCombining` rewrites its PTEs to WC. Only a display BAR0 that is itself the framebuffer aperture (Bochs/std-VGA, AMD VRAM) can share that window, `gpu.cpp` only reads it, and a private framebuffer cache would be the per-driver duplicate the earlier entry removed. A reused window keeps the PAT type the last bind programmed.
+- Moving probe-and-unmap sites (AMD BAR5 / VRAM-tail probes, SMBus/I2C, TPM event log) to the shared table. They unmap on purpose (a safety-gated ASIC's registers must not stay mapped) and a shared window can never be unmapped. They still spend VA per call; the callers run once per boot except the AMD probes on a `drivers/gpu` restart (4 KiB plus at most one BAR5 window per restart).
+- Reclaiming VA in `UnmapMmio` (cursor roll-back or a free list). Same reasons as the earlier entry.
+- Restarting domains from the boot thread before `BootBringupDevices` for the probe. The storage drivers take sleeping mutexes, so the probe runs at the end of device bring-up in task context.
