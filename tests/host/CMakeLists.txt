@@ -9241,3 +9241,30 @@ host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u16 Transl
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u16 TranslateFKey" lg_fair_translate_fkey)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" lg_fair_read_event)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "void KeyboardInjectEvent" lg_fair_inject_event)
+
+# PR #503 workpool UBSan regression: TryPushToLane/TryPopFromLane hold lane.lock across
+# p->inner count_total updates so a woken worker cannot underflow count_total (0 -> UINT64_MAX).
+# Production workpool.cpp uses GCC/Clang __atomic_fetch_add, so keep this target under NOT MSVC.
+if(NOT MSVC)
+add_host_test(workpool_ubsan)
+target_sources(
+    test_workpool_ubsan
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/sched/workpool.cpp"
+)
+target_link_libraries(test_workpool_ubsan PRIVATE Threads::Threads)
+if(DUETOS_HOST_TESTS_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(
+        test_workpool_ubsan
+        PRIVATE
+            -fsanitize=unsigned-integer-overflow
+            -fno-sanitize-recover=unsigned-integer-overflow
+    )
+    target_link_options(
+        test_workpool_ubsan
+        PRIVATE
+            -fsanitize=unsigned-integer-overflow
+    )
+endif()
+set_tests_properties(workpool_ubsan PROPERTIES TIMEOUT 60)
+endif()
