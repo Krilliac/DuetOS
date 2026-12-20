@@ -31,7 +31,8 @@ constexpr u64 kServiceIntervalTicks = 100; // 1 s at 100 Hz
 void RxHandler(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, const void* payload, u64 len)
 {
     const sync::IrqFlags f = sync::SpinLockAcquire(g_lock);
-    if (g_active && iface_index == g_l2_iface && dst_port == g_port && WgUdpRingPush(g_ring, src_ip, src_port, payload, len))
+    if (g_active && iface_index == g_l2_iface && dst_port == g_port &&
+        WgUdpRingPush(g_ring, src_ip, src_port, payload, len))
         ++g_stats.rx_queued;
     else
         ++g_stats.rx_dropped;
@@ -106,7 +107,8 @@ void WorkerEntry(void*)
         const wireguard::WgDatagramSink sink = MakeSink();
         if (got)
         {
-            (void)wireguard::InputDatagram(wg_iface, g_work.data, g_work.len, g_work.src_ip, g_work.src_port, now, sink);
+            (void)wireguard::InputDatagram(wg_iface, g_work.data, g_work.len, g_work.src_ip, g_work.src_port, now,
+                                           sink);
             f = sync::SpinLockAcquire(g_lock);
             ++g_stats.rx_processed;
             sync::SpinLockRelease(g_lock, f);
@@ -192,7 +194,8 @@ bool WgUdpSendInner(const u8* ip_packet, u64 len)
     sync::SpinLockRelease(g_lock, f);
     if (!active)
         return false;
-    return wireguard::SendInner(wg_iface, ip_packet, len, sched::SchedNowTicks(), MakeSink()) == wireguard::WgStatus::Ok;
+    return wireguard::SendInner(wg_iface, ip_packet, len, sched::SchedNowTicks(), MakeSink()) ==
+           wireguard::WgStatus::Ok;
 }
 
 Stats WgUdpStatsRead()

@@ -27,7 +27,8 @@ void TestRing()
 
     // Fill, then overflow is dropped and counted.
     for (u32 i = 0; i < kWgUdpRingSlots; ++i)
-        EXPECT_TRUE(WgUdpRingPush(g_ring, Ipv4Address{{10, 0, 0, static_cast<u8>(i)}}, static_cast<u16>(1000 + i), buf, 10 + i));
+        EXPECT_TRUE(WgUdpRingPush(g_ring, Ipv4Address{{10, 0, 0, static_cast<u8>(i)}}, static_cast<u16>(1000 + i), buf,
+                                  10 + i));
     EXPECT_TRUE(!WgUdpRingPush(g_ring, Ipv4Address{{1, 1, 1, 1}}, 1, buf, 4));
     EXPECT_TRUE(g_ring.dropped_full == 1);
 
@@ -48,10 +49,11 @@ void TestRing()
             EXPECT_TRUE(out.data[b] == buf[b]);
     }
     EXPECT_TRUE(WgUdpRingPop(g_ring, &out));
-    EXPECT_TRUE(out.src_port == 77 && out.len == kWgUdpMaxDatagram && out.data[kWgUdpMaxDatagram - 1] == buf[kWgUdpMaxDatagram - 1]);
+    EXPECT_TRUE(out.src_port == 77 && out.len == kWgUdpMaxDatagram &&
+                out.data[kWgUdpMaxDatagram - 1] == buf[kWgUdpMaxDatagram - 1]);
     EXPECT_TRUE(!WgUdpRingPop(g_ring, &out));
 }
-}
+} // namespace
 
 int main()
 {
