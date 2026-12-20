@@ -1230,19 +1230,6 @@ disk quotas, and NFSv3 client have all landed — see owning pages under
   unmapped on truncate, no frame->PTE reverse map; backlog:
   `mm-proc-sched:truncate-mapped-sigbus`)
 - **NFSv3 physical server integration tests** (loopback/wire transport landed).
-- **Installer vs sysvol legacy migration race on a fresh ESP (about 1 run in 3).**
-  Symptom: `tools/test/installer-uefi-boot-smoke.sh` fails with `FAT link
-  invalid`, then `fs/installer : StageBootArtifacts: ESP boot-skeleton write
-  failed` (`kernel/fs/installer.cpp` `StageBootArtifacts`), then
-  `fs/installer : Install: ESP boot-artifact staging failed` (the line the
-  smoke's failure check matches), so no `/SYSVOL.DAT` lands on the new ESP. Cause under
-  investigation: the sysvol legacy migration (`kernel/fs/system_volume.cpp`)
-  writes the freshly formatted ESP while the installer
-  (`kernel/fs/installer.cpp`) is still staging it. Repro: run the smoke with a
-  `DUETOS_INSTALLER_KERNEL_EMBED=ON` kernel; it failed 1 of 3 runs on the
-  lane's measurement. PROOF: the smoke passes 10 runs in a row. The CI job
-  `installer-uefi-smoke` is a red-capable check (not a `publish-rolling` gate)
-  and can flake red until this lands; its serial logs upload as an artifact.
 
 ### Tier 5 — networking
 

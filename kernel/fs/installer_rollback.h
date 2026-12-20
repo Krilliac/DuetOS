@@ -8,8 +8,9 @@
 /*
  * DuetOS - installer partition rollback.
  *
- * `Install()` creates three partition block devices (ESP, system, crash-dump),
- * then probes FAT32 volumes on them and mounts /esp and /system. Any failure
+ * `Install()` takes the three partition views (ESP, system, crash-dump) its
+ * GptProbe of the fresh table registered, then probes FAT32 volumes on them
+ * and mounts /esp and /system. Any failure
  * after the devices exist used to leave them registered: the next install
  * attempt (or a retry in the same boot) then ran against stale partition
  * handles and leaked block-registry slots. This guard undoes the registrations
@@ -19,7 +20,7 @@
  * handle), then the FAT32 volumes riding the partition handles (a volume must
  * never outlive its device), then the devices. Entries still holding
  * `kBlockHandleInvalid` / `kInvalidMountId` were never created and are
- * skipped, so the guard can be armed right after the first create call.
+ * skipped, so the guard can be armed right after the views are looked up.
  *
  * Ownership: the guard owns no memory; it holds handle / mount ids by value.
  * Thread affinity: construct, Commit and destroy on the installing task

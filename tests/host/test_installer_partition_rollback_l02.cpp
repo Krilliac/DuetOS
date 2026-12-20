@@ -9,9 +9,16 @@
 //      volumes, then devices (reverse of creation); skips ids that were never
 //      created; does nothing once Commit()ed.
 //   2. installer.cpp wires it: the guard is armed before the first failure
-//      branch after the creates, records both mounts, and is committed next to
-//      the owned-region guard (a source-shape scan, because InstallWithArtifacts
-//      itself needs the whole GPT / auth / scheduler stack).
+//      branch after the partition views are looked up, records both mounts,
+//      and is committed next to the owned-region guard (a source-shape scan,
+//      because InstallWithArtifacts itself needs the whole GPT / auth /
+//      scheduler stack).
+//   3. Lane installer-esp: InstallWithArtifacts registers no partition views
+//      of its own (it takes the ones its GptProbe registered, so no partition
+//      gets a second block device and FAT32 a second Volume over the same
+//      sectors), and holds ONE function-scope storage-pass mutex from before
+//      the GPT write to the return, so the settle task's late pass cannot
+//      probe or run a legacy-migration selection mid-install.
 
 #include "host_test_helper.h"
 
@@ -133,7 +140,7 @@ void TestInstallWiresTheGuard()
     EXPECT_TRUE(!src.empty());
     const std::size_t install = Find(src, "Status InstallWithArtifacts(");
     EXPECT_TRUE(install != std::string::npos);
-    const std::size_t third_create = Find(src, "\"install_crash\"", install);
+    const std::size_t third_create = Find(src, "gpt::GptPartitionBlockHandle(gpt_idx, i, &views[i]);", install);
     const std::size_t guard = Find(src, "InstallPartitionRollback part_guard(", install);
     const std::size_t first_fail = Find(src, "return Status::PartitionRegisterFailed;", install);
     const std::size_t esp_mount = Find(src, "part_guard.mounts[0] = esp_mount;", install);
@@ -141,12 +148,58 @@ void TestInstallWiresTheGuard()
     const std::size_t commit = Find(src, "part_guard.Commit();", install);
     const std::size_t owned_commit = Find(src, "owned_guard.Commit();", install);
     EXPECT_TRUE(third_create != std::string::npos && guard != std::string::npos);
-    EXPECT_TRUE(third_create < guard); // armed after the creates ...
+    EXPECT_TRUE(third_create < guard); // armed after the view lookups ...
     EXPECT_TRUE(guard < first_fail);   // ... and before the first failure branch
     EXPECT_TRUE(esp_mount != std::string::npos && esp_mount < sys_mount);
     EXPECT_TRUE(commit != std::string::npos && commit < owned_commit);
     // The guard is destroyed before the owned-region guard rolls back.
     EXPECT_TRUE(Find(src, "OwnedRegionRollbackGuard owned_guard", install) < guard);
+}
+
+// The body of InstallWithArtifacts: from its signature to the first line that
+// is a lone closing brace at column 0.
+std::string InstallBody(const std::string& src)
+{
+    const std::size_t install = Find(src, "Status InstallWithArtifacts(");
+    if (install == std::string::npos)
+        return std::string();
+    const std::size_t end = Find(src, "\n}\n", install);
+    if (end == std::string::npos)
+        return std::string();
+    return src.substr(install, end - install);
+}
+
+std::size_t Count(const std::string& hay, const char* needle)
+{
+    std::size_t n = 0;
+    for (std::size_t at = hay.find(needle); at != std::string::npos; at = hay.find(needle, at + 1))
+        ++n;
+    return n;
+}
+
+void TestInstallReusesGptViewsUnderOneStoragePass()
+{
+    const std::string fn = InstallBody(ReadSource("kernel/fs/installer.cpp"));
+    EXPECT_TRUE(!fn.empty());
+    // No second set of partition views over the fresh table's LBAs.
+    EXPECT_EQ(Count(fn, "PartitionBlockDeviceCreate("), 0u);
+    // One storage-pass hold, at function scope (4-space indent: not inside a
+    // nested block that would release it before the install ends).
+    EXPECT_EQ(Count(fn, "SystemVolumeStoragePassScope"), 1u);
+    const std::size_t scope = Find(fn, "\n    SystemVolumeStoragePassScope storage_pass;\n");
+    const std::size_t owned = Find(fn, "OwnedRegionRollbackGuard owned_guard");
+    const std::size_t gpt_init = Find(fn, "gpt::GptInitDisk(");
+    const std::size_t gpt_probe = Find(fn, "gpt::GptProbe(block_handle, &gpt_idx)");
+    const std::size_t views = Find(fn, "gpt::GptPartitionBlockHandle(gpt_idx,");
+    const std::size_t guard = Find(fn, "InstallPartitionRollback part_guard(");
+    const std::size_t record = Find(fn, "SystemVolumeRecordInstall(");
+    EXPECT_TRUE(scope != std::string::npos);
+    EXPECT_TRUE(owned != std::string::npos && owned < scope); // released before the owned-region rollback
+    EXPECT_TRUE(gpt_init != std::string::npos && scope < gpt_init);
+    EXPECT_TRUE(gpt_probe != std::string::npos && gpt_init < gpt_probe);
+    EXPECT_TRUE(views != std::string::npos && gpt_probe < views);
+    EXPECT_TRUE(guard != std::string::npos && views < guard); // part_guard dies first, under the hold
+    EXPECT_TRUE(record != std::string::npos && guard < record);
 }
 } // namespace
 
@@ -157,5 +210,6 @@ int main()
     TestPartialMountRollsBackOnlyTheMountedOne();
     TestCommittedGuardDoesNothing();
     TestInstallWiresTheGuard();
+    TestInstallReusesGptViewsUnderOneStoragePass();
     return duetos_host_test::finish_main("installer_partition_rollback_l02");
 }

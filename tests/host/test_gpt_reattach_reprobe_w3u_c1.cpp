@@ -9,6 +9,11 @@
 // record. Records are now keyed by the handle's block generation; a stale
 // record is hidden, and a full registry reuses a stale slot.
 //
+// Lane installer-esp: GptPartitionBlockHandle hands back exactly the views
+// GptProbe registered (the installer takes them instead of registering a
+// second device per partition, which let FAT32 adopt two Volumes over the
+// same sectors), and refuses a view that was unregistered since.
+//
 // Real kernel/drivers/storage/block.cpp + kernel/fs/gpt.cpp + util/crc32.cpp.
 // The disk is a RAM-flagged fake backend whose BlockDesc the test owns, so it
 // can be re-attached with the same descriptor.
@@ -223,10 +228,84 @@ void TestReattachRestoresPartitions()
     u64 count = 0;
     EXPECT_FALSE(fs::gpt::GptFindCrashDumpRegion(h, &first, &count)); // no dump partition in this table
 }
+
+FakeDisk g_disk3;
+
+// Three partitions like the installer's ESP / system / crash-dump layout:
+// GptPartitionBlockHandle returns the very views GptProbe registered, in
+// table order, and no other view exists over those ranges.
+void TestPartitionViewAccessor()
+{
+    g_disk3.media.assign(static_cast<std::size_t>(kDiskSectors * kSs), 0u);
+    BlockDesc d{};
+    d.name = "fakegpt3";
+    d.ops = &kFakeOps;
+    d.cookie = &g_disk3;
+    d.sector_size = kSs;
+    d.sector_count = kDiskSectors;
+    d.is_ram_backed = true;
+    const u32 h = BlockDeviceRegister(d);
+    EXPECT_NE(h, kBlockHandleInvalid);
+
+    static const u8 kType[16] = {3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3};
+    static const u8 kU0[16] = {1};
+    static const u8 kU1[16] = {2};
+    static const u8 kU2[16] = {3};
+    static const u8 kName[72] = {'p', 0};
+    const fs::gpt::PartitionSpec specs[3] = {
+        {kType, kU0, 34, 99, 0, kName},
+        {kType, kU1, 100, 299, 0, kName},
+        {kType, kU2, 300, 400, 0, kName},
+    };
+    EXPECT_TRUE(fs::gpt::GptInitDisk(h, kDiskSectors, kU0, specs, 3));
+    u32 idx = 0;
+    EXPECT_TRUE(fs::gpt::GptProbe(h, &idx));
+    EXPECT_EQ(LivePartitionsOf(h), 3u); // GptProbe registered one view per entry, nothing else
+
+    const u64 first[3] = {34, 100, 300};
+    const u64 last[3] = {99, 299, 400};
+    u32 views[3] = {kBlockHandleInvalid, kBlockHandleInvalid, kBlockHandleInvalid};
+    for (u32 i = 0; i < 3; ++i)
+    {
+        EXPECT_TRUE(fs::gpt::GptPartitionBlockHandle(idx, i, &views[i]));
+        u32 parent = kBlockHandleInvalid;
+        u64 lba = 0;
+        EXPECT_TRUE(BlockDevicePartitionOf(views[i], &parent, &lba));
+        EXPECT_EQ(parent, h);
+        EXPECT_EQ(lba, first[i]);
+        EXPECT_EQ(BlockDeviceSectorCount(views[i]), last[i] - first[i] + 1u);
+    }
+    EXPECT_NE(views[0], views[1]);
+    EXPECT_NE(views[1], views[2]);
+    // Looking the views up registers nothing.
+    EXPECT_EQ(LivePartitionsOf(h), 3u);
+
+    // Out of range, null output, and a bogus record index are refused.
+    u32 out = 0xABCDu;
+    EXPECT_FALSE(fs::gpt::GptPartitionBlockHandle(idx, 3, &out));
+    EXPECT_FALSE(fs::gpt::GptPartitionBlockHandle(idx, 0, nullptr));
+    EXPECT_FALSE(fs::gpt::GptPartitionBlockHandle(fs::gpt::kMaxDisks, 0, &out));
+    EXPECT_EQ(out, 0xABCDu); // untouched on refusal
+
+    // An unregistered view (the installer's rollback) is never handed out
+    // again; the others still are.
+    EXPECT_TRUE(BlockDeviceUnregister(views[1]));
+    EXPECT_FALSE(fs::gpt::GptPartitionBlockHandle(idx, 1, &out));
+    EXPECT_EQ(out, 0xABCDu);
+    u32 again = kBlockHandleInvalid;
+    EXPECT_TRUE(fs::gpt::GptPartitionBlockHandle(idx, 0, &again));
+    EXPECT_EQ(again, views[0]);
+
+    // A detached parent hides the record, so none of its views resolve.
+    EXPECT_TRUE(BlockDeviceUnregister(h));
+    EXPECT_FALSE(fs::gpt::GptPartitionBlockHandle(idx, 0, &out));
+    EXPECT_FALSE(fs::gpt::GptPartitionBlockHandle(idx, 2, &out));
+}
 } // namespace
 
 int main()
 {
     TestReattachRestoresPartitions();
+    TestPartitionViewAccessor();
     return ::duetos_host_test::finish_main("gpt_reattach_reprobe_w3u_c1");
 }

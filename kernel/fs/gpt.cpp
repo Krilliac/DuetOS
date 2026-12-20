@@ -488,6 +488,9 @@ bool GptProbe(u32 block_handle, u32* out_index)
 
         const u32 ph = drivers::storage::PartitionBlockDeviceCreate(out, block_handle, disk.partitions[i].first_lba,
                                                                     disk.partitions[i].last_lba);
+        disk.partition_block_handles[i] = ph;
+        disk.partition_block_generations[i] =
+            (ph == drivers::storage::kBlockHandleInvalid) ? 0u : drivers::storage::BlockDeviceGeneration(ph);
         if (ph == drivers::storage::kBlockHandleInvalid)
         {
             core::LogWithValue(core::LogLevel::Error, "fs/gpt", "partition-block register failed idx", i);
@@ -539,6 +542,25 @@ const Disk* GptDisk(u32 index)
     if (index >= g_disk_count || !DiskRecordLive(g_disks[index]))
         return nullptr;
     return &g_disks[index];
+}
+
+bool GptPartitionBlockHandle(u32 disk_index, u32 part_index, u32* out_handle)
+{
+    if (out_handle == nullptr)
+        return false;
+    const Disk* d = GptDisk(disk_index);
+    if (d == nullptr || part_index >= d->partition_count)
+        return false;
+    const u32 h = d->partition_block_handles[part_index];
+    const u32 gen = d->partition_block_generations[part_index];
+    if (h == drivers::storage::kBlockHandleInvalid || gen == 0u)
+        return false;
+    // Unregister bumps the slot generation, so equality also means the view
+    // was never detached and its slot never handed to another device.
+    if (!drivers::storage::BlockDeviceIsAlive(h) || drivers::storage::BlockDeviceGeneration(h) != gen)
+        return false;
+    *out_handle = h;
+    return true;
 }
 
 bool GptFindCrashDumpRegion(u32 block_handle, u64* first_lba_out, u64* sector_count_out)
