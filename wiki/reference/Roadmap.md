@@ -657,13 +657,6 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md); the wiki's KDF
   admin one-time password (deep-pass A-S3; printed to COM1 only, never
   to the console) with a userland
   install wizard launched by init when the system volume has no sealed store yet (no `AUTH.DUE`).
-- **v1 — Secure Attention Key.** Reserve Ctrl+Alt+Del at the
-  PS/2 driver level → kernel-drawn full-screen broker prompt, so
-  a paranoid user can force a known-good prompt. The v0 modal is
-  drawn under the compositor lock but doesn't pre-empt a focused
-  full-screen surface. (v0 broker + role table + grace cache +
-  CLI/GUI prompt + `NtAdjustPrivilegesToken` facade routing
-  landed.)
 
 ### Network Status — real RF scan
 

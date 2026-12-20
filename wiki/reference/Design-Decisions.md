@@ -17875,3 +17875,29 @@ Rejected:
 Rejected:
 - Exempting the caller's own children from the recheck: the job-terminate reach it would give over a child the caller can no longer manage diverges from the process-terminate policy.
 - Killing the child when the `OutThread` copy fails: the spawn already committed; teardown there is a separate lifetime change.
+
+### Keyboard input: rollover reports carry no state, per-key PS/2 modifiers, one leaf lock for the shell's live line (2026-12-20, LG-input-keyboard)
+
+**B42.** A USB boot report whose key slots are all `0x01` (ErrorRollOver) was diffed like any other report, so every held key was released and then pressed again on the next good report. Such a report is now ignored: no events, and the previous report is kept (`HidKeyboardBootReportStep`; the Bluetooth HID path does the same).
+
+**B43.** PS/2 kept one flag per modifier, so releasing the right Shift cleared Shift while the left one was still held. Each physical modifier key has its own bit (`Ps2ModifierState`).
+
+**B3.** The keyboard reader, the COM1 pump, the Terminal app and tab completion all changed `g_input` / `g_len` with no lock, relying on x86 store ordering. Two backspaces on a one-character line could take `g_len` to `0xFFFFFFFF` and index outside the buffer. The live line now has a leaf spinlock, `g_input_lock` (order `g_history_lock` -> `g_input_lock`): every write, and every read except two `g_len` peeks that are harmless when stale, runs under it. It is never held across console output or a call that can block.
+
+Rejected:
+- Releasing all keys on a rollover report: that is the bug; the keys are still held.
+- Clearing the modifier on the release of either key and re-deriving it from a later make code: the still-held key sends no new make code, so Shift would stay off.
+- Holding `g_history_lock` over every feeder edit: it is held across history walks and the session switch; a per-character edit would contend with them, and the feeders echo to the console, which must not run under a spinlock.
+- A lock-free compare-and-swap on `g_len`: the character store and the length change must be one step for the secret-mask echo and the submit snapshot; CAS on the length alone leaves a window where the slot is claimed but not yet written.
+
+### Secure Attention Key is reserved in `Ps2KeyboardReadEvent`, and the secure screen takes over `DesktopCompose` (2026-12-20, LG-input-keyboard)
+
+Ctrl+Alt+Del becomes `kKeySecureAttention` in the last step of `Ps2KeyboardReadEvent`, the one function all key consumers read from, and the keyboard reader handles it before any overlay or hotkey. The secure screen is a painter that `DesktopCompose` calls instead of composing windows while it is registered. Inside a broker prompt the key moves the prompt onto that screen and wipes what was typed. Detail: [RBAC and Elevation](../security/RBAC-and-Elevation.md#secure-attention-key-ctrlaltdel).
+
+Rejected:
+- Detecting the chord in the PS/2 scan-code decoder only (the Roadmap's wording): USB, Bluetooth and virtio-input keyboards inject decoded events and would not raise it. The filter sits after both sources, at the PS/2 driver's read function.
+- Detecting it in each driver before injection: three more places to keep right, and the inject ring would then carry a code an injector could forge.
+- Letting remote input raise it: the key's meaning is "a person at this machine asks"; a drsh client can already paint what it likes on its own display.
+- A top z-layer window for the prompt: a window is composed with the others and a full-screen surface or a later direct blit can still cover it; taking over the compose path cannot be out-ordered by a window.
+- Rewriting the secure screen's lock choice into a Ctrl+Alt+K event: overlays and the deferred-prompt pump run before the hotkey and could consume it. The lock body is a function (`LockScreenFromKeyboard`) both callers use.
+- Keeping what was typed when the prompt moves to the secure screen: those characters were entered before the user had verified the prompt.

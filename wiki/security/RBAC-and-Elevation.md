@@ -66,8 +66,9 @@ This slice adds:
    exists, no new input path needed.
 4. **GUI trusted path:** small modal drawn under the compositor lock.
    Same discipline as `LoginStart` (compositor lock + framebuffer
-   primitives). No Secure Attention Key yet — reserved as future work
-   when a real attack model demands it (see *Future work* below).
+   primitives). Ctrl+Alt+Del is the Secure Attention Key: it moves the
+   prompt onto the kernel's full-screen secure screen (see
+   *Secure Attention Key* below).
 5. **Win32 UAC mapping:** `NtAdjustPrivilegesToken` translates mapped
    privileges into kernel operations. Disable clears live authority,
    `SE_PRIVILEGE_REMOVED` permanently lowers the Process ceiling, and
@@ -281,18 +282,70 @@ input that never arrives, because the kernel ate the bytes.
 ## Anti-spoofing — GUI v1 (this slice)
 
 The GUI elevation modal is drawn by the broker under the compositor
-lock, same discipline as the boot login screen. Other windows cannot
-paint over it (the broker raises a `kElevationOverlay` z-layer above
-every app window). Keystrokes still demultiplex through `LoginFeedKey`.
+lock, same discipline as the boot login screen, and the keyboard reader
+task reads its keys straight from `Ps2KeyboardReadEvent`, so no window
+receives them. The modal is a panel painted once per keypress over the
+desktop. There is no overlay z-layer: a later compose can paint over it,
+and a full-screen surface can cover or imitate it. Its last line says
+`CTRL+ALT+DEL: VERIFY THIS PROMPT`.
 
-## Anti-spoofing — GUI v2 (deferred)
+## Secure Attention Key (Ctrl+Alt+Del)
 
-A future hardening: bind a Secure Attention Key (Ctrl+Alt+Del at the
-PS/2 driver level) that *always* shows the kernel-drawn broker prompt,
-so a paranoid user can force a known-good prompt rather than trusting
-that the current one is the broker's. The keycode and the
-broker-prompt syscall shape are reserved now so the future SAK
-implementation has the seams to plug into.
+Ctrl+Alt+Del is reserved by the kernel so a user can always get a screen
+that only the kernel can draw.
+
+**Reservation.** `Ps2KeyboardReadEvent` is the one function every key
+consumer reads from (PS/2 scan codes and the events USB HID, Bluetooth
+HID, virtio-input and the drsh desktop channel inject). Its last step is
+`SakFilter` (`kernel/drivers/input/secure_attention_key.h`): a Delete
+press with Ctrl and Alt held, from a local device, leaves as
+`kKeySecureAttention` and never as a Delete key; the key's repeats and
+its release are swallowed. The keypad Del key forms the chord too. A
+remote-tagged event (`kKeySourceRemote`: drsh, virtio-console) stays a
+Delete key, and an injected `kKeySecureAttention` is turned into
+`kKeyNone`, so no injector can raise or fake the key. No syscall delivers
+`kKeySecureAttention` to user mode: the keyboard reader consumes it before
+any overlay, hotkey or window dispatch.
+
+**What it does** (`kernel/security/secure_attention.{h,cpp}`,
+`SecureAttentionRun`, called by the keyboard reader):
+
+| Console state | Result |
+|---|---|
+| Desktop | Full-screen secure screen: says whether an elevation request is waiting (with its reason and origin), `ENTER` answers it there, `L` locks when a session is open, `ESC` returns. |
+| Inside a broker GUI prompt | The prompt moves onto the secure screen and the entry starts again: what was typed before the check is wiped and not used. |
+| Inside a broker TTY prompt | A notice that the console is kernel-drawn; the entry starts again. |
+| TTY console, no prompt | A notice, and a waiting request's prompt runs. |
+| Login gate up | The gate is repainted from kernel state. |
+| Security-guard modal up | Ignored (that modal is kernel-drawn and owns the screen). |
+
+While the secure screen is up, `DesktopCompose` repaints it instead of
+composing windows (`SecureAttentionScreenActive` / `SecureAttentionRepaint`),
+so a focused full-screen surface cannot cover it, and mouse clicks do not
+reach the hidden windows. The screen acts on local keys only
+(`SakMenuKey`, `kernel/security/secure_attention_policy.h`).
+
+Serial markers: `[sak] secure screen up pending=0|1`,
+`[sak] secure screen dismissed`, `[sak] lock requested`,
+`[sak] elevation prompt on the secure screen`,
+`[sak] login gate repainted`, `[sak] selftest pass` (boot self-test).
+
+Limits:
+
+- GAP: code that draws without going through `DesktopCompose` (the cursor
+  sprite, toasts, a direct framebuffer blit) can still put pixels on the
+  secure screen until the next compose repaints it.
+- virtio-input is tagged local, so the hypervisor can raise the key. It
+  cannot type a password the user did not type any more than before.
+- The secure screen shows only requests that use the deferred prompt slot
+  (a request raised off the keyboard reader task). A prompt already
+  running on the keyboard reader handles the key itself (table above).
+
+Host tests: `tests/host/test_lg_secure_attention.cpp` (filter and screen
+key policy), `test_lg_ps2_modifiers.cpp` (reservation in the real
+`Ps2KeyboardReadEvent`), `test_lg_broker_sak_prompt.cpp` (the real broker
+prompts). Live: `tools/test/sak-smoke.sh [BUILD_DIR]` boots QEMU twice
+(desktop, TTY) and types Ctrl+Alt+Del on the emulated PS/2 keyboard.
 
 ## Win32 facade routing
 

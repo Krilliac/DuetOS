@@ -52,7 +52,13 @@ translator over the existing raw byte ring. `Ps2KeyboardReadChar`
 drains scan codes in task context, handles make/break edges, tracks
 LShift/RShift + Caps Lock, consumes 0xE0-prefixed extended scans
 silently, and returns only on a real press resolving to a printable
-US-QWERTY character. The raw scan-code ring enforces a single-producer /
+US-QWERTY character. Modifier state is kept per physical key
+(`Ps2ModifierState`, `kernel/drivers/input/ps2_modifiers.h`: left and
+right Shift, Ctrl, Alt, Meta each have a bit), so releasing one Shift
+while the other is still held leaves Shift on (B43; host test
+`tests/host/test_lg_ps2_modifiers.cpp`). `Ps2KeyboardReadEvent` reserves
+Ctrl+Alt+Del as the Secure Attention Key for every keyboard that feeds it
+(see [RBAC and Elevation](../security/RBAC-and-Elevation.md#secure-attention-key-ctrlaltdel)). The raw scan-code ring enforces a single-producer /
 single-consumer SMP invariant: the IRQ writes only `g_ring_head`,
 task-context readers write only `g_ring_tail`, and overflow drops the
 incoming (newest) scan code rather than advancing `g_ring_tail` from
@@ -89,6 +95,11 @@ xHCI interrupt-IN poll (`kernel/drivers/usb/xhci_init.cpp`
   `duetos::drivers::input::HidKeyboardDiffAndInject`
   (`kernel/drivers/input/hid_keyboard.{h,cpp}`).
 - Routes events into the same queue PS/2 uses.
+- A report whose key slots are all `0x01` (ErrorRollOver: more keys held
+  than the keyboard can report) describes no key state. The boot path
+  (`HidKeyboardBootReportStep`) and the Bluetooth HID path emit nothing
+  for it and keep the previous report, so held keys are not released and
+  re-pressed around it (B42; host test `tests/host/test_lg_hid_rollover.cpp`).
 
 ## USB HID Gamepad
 

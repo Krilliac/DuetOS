@@ -127,9 +127,11 @@ Bluetooth HID, the hypervisor's virtio-input and the drsh desktop
 channel's key and mouse injection, so "desktop input is local" holds only
 while no drsh desktop client is connected.
 
-Two paths keep a plain `AuthLogout` on purpose. The secure attention
-sequence **Ctrl+Alt+K** ends any session, COM1 and drsh included, so a
-person at the keyboard can reclaim an unlocked desktop. It is read from
+Two paths keep a plain `AuthLogout` on purpose. The lock chord
+**Ctrl+Alt+K** (and the `L` choice on the Ctrl+Alt+Del secure screen, see
+[RBAC and Elevation](RBAC-and-Elevation.md#secure-attention-key-ctrlaltdel);
+both run `LockScreenFromKeyboard`) ends any session, COM1 and drsh
+included, so a person at the keyboard can reclaim an unlocked desktop. It is read from
 the same keyboard queue (so the drsh desktop channel and virtio-input can
 send it too; COM1 text and virtio-console cannot form the chord), and it
 is not reached while the gate is up: keys go to the gate first. With a
