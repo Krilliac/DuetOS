@@ -250,6 +250,7 @@ void RdpServerSession::Close()
     bound_auth_gen_ = 0u;
 }
 
+// GAP: negotiates SSL/HYBRID but performs no TLS/CredSSP upgrade and no TCP 3389 listener exists -- revisit when server-side tls_socket handshake + cert provisioning land
 RdpServerStatus RdpServerSession::HandleX224ConnReq(const u8* in_pdu, usize in_len, u8* out_resp, usize out_cap,
                                                     usize* out_len)
 {

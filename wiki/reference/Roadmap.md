@@ -1246,8 +1246,7 @@ disk quotas, and NFSv3 client have all landed — see owning pages under
 
 ### Tier 5 — networking
 
-(TLS 1.3 + mTLS/PSK/OCSP, dual-stack IPv6 + NDP/SLAAC, WireGuard, QUIC/HTTP3,
-DoH, mDNS, and `http_pool` have landed — see [Network Stack](../networking/Network-Stack.md).)
+(TLS 1.3 + mTLS/PSK/OCSP, dual-stack IPv6 + NDP/SLAAC, and `http_pool` have landed; WireGuard, DoH, mDNS and QUIC exist as protocol engines/codecs but are not yet wired to a transport or resolver (backlog lane L13a: WireGuard UDP transport, mDNS responder + `.local` resolver, opt-in DoH resolver; QUIC stays a codec library until an HTTP/3 client lands) — see [Network Stack](../networking/Network-Stack.md).)
 
 - **IPv6 deferred items:** MLD multicast and IPv6 fragment reassembly.
 - **NAT + bridging.** (The firewall / packet filter and WPA3-SAE

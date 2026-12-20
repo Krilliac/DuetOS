@@ -1,3 +1,5 @@
+// GAP: codec + RFC 9001 Initial protection only; no UDP transport, loss recovery, or TLS 1.3 handshake driver -- revisit with the HTTP/3 client roadmap item
+
 #include "net/quic.h"
 
 #include "crypto/aes.h"

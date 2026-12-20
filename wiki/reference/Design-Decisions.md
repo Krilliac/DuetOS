@@ -17875,3 +17875,11 @@ Rejected:
 Rejected:
 - Exempting the caller's own children from the recheck: the job-terminate reach it would give over a child the caller can no longer manage diverges from the process-terminate policy.
 - Killing the child when the `OutThread` copy fails: the spawn already committed; teardown there is a separate lifetime change.
+
+### QUIC stays a GAP-marked library; no plaintext RDP listener (2026-12-20, L13a-net-services-owner)
+
+`kernel/net/quic.cpp` is kept as a KAT-validated codec plus RFC 9001 Initial protection library and carries a `// GAP:` marker naming what is missing (UDP transport, loss recovery, TLS 1.3 handshake driver); an HTTP/3 client is the roadmap item that will consume it. `kernel/net/rdp_server.cpp` stays shell-only: no TCP 3389 listener is wired until a server-side `tls_socket` handshake and certificate provisioning exist. Any RDP listener, when it lands, is off by default (OWNER-DECISIONS #12).
+
+Rejected:
+- Deleting `quic.cpp`: the wire-or-delete rule favours deletion, but the code is KAT-validated and has a roadmap consumer, so a visible GAP marker is cheaper than rewriting it later.
+- A plaintext or loopback-only RDP test listener: it would add an unauthenticated remote-desktop path that production images could not tell apart from the real one.
