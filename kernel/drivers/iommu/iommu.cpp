@@ -912,9 +912,12 @@ bool IommuIntrRemapActive()
 
 #if !defined(DUETOS_HOST_TEST)
     const char* vendor_str = (intel_ok && amd_ok) ? "both" : (intel_ok ? "intel" : "amd");
-    arch::SerialWrite("[iommu] intremap active vendor=");
-    arch::SerialWrite(vendor_str);
-    arch::SerialWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[iommu] intremap active vendor=");
+        arch::SerialWrite(vendor_str);
+        arch::SerialWrite("\n");
+    }
 #endif
     return {};
 }

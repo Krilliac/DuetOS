@@ -5182,12 +5182,10 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     const char* cmdline = FindBootCmdline(multiboot_info);
     if (cmdline != nullptr)
     {
-        {
-            duetos::arch::SerialLineGuard line;
-            SerialWrite("[boot] cmdline: \"");
-            SerialWrite(cmdline);
-            SerialWrite("\"\n");
-        }
+        duetos::arch::SerialLineGuard line;
+        SerialWrite("[boot] cmdline: \"");
+        SerialWrite(cmdline);
+        SerialWrite("\"\n");
     }
     // panic_wait=gdb cmdline arms the panic-wait gate so a
     // panic later in boot stops for GDB attach instead of

@@ -557,6 +557,7 @@ bool ProbeBlk(const Transport& t)
     const u8 st = BlkRequest(kBlkTypeIn, 0, 1, sector);
     const u64 irqs1 = __atomic_load_n(&g_blk.irqs, __ATOMIC_RELAXED);
     const bool ok0 = st == kBlkStatusOk && Sector0Ok(sector);
+    const u32 sector_crc32 = util::Crc32(sector, kSectorBytes);
     {
         arch::SerialLineGuard line;
         ConsoleWrite(ok0 ? "[virtio-blk] sector 0 read OK: \"" : "[virtio-blk] sector 0 read FAILED: \"");
@@ -568,7 +569,7 @@ bool ProbeBlk(const Transport& t)
         ConsoleWrite("\" sig=");
         ConsoleWriteHex(static_cast<u64>(sector[510]) << 8 | sector[511]);
         ConsoleWrite(" crc32=");
-        ConsoleWriteHex(util::Crc32(sector, kSectorBytes));
+        ConsoleWriteHex(sector_crc32);
         ConsoleWrite(" status=");
         ConsoleWriteDec(st);
         ConsoleWrite(" capacity=");
@@ -1336,13 +1337,14 @@ bool ProbeNet(const Transport& t)
         const u64 e0 = TimerNowNs();
         echo_ok =
             NetSend(frame, BuildEcho(frame, gw_mac, ack.yiaddr, e)) && NetReceive(&IsEchoReply, &e, kArpTimeoutTicks);
+        const u64 echo_ms = (TimerNowNs() - e0) / 1000000ULL;
         {
             arch::SerialLineGuard line;
             ConsoleWrite(echo_ok ? "[virtio-net] ICMP echo reply from 10.0.2.2: "
                                  : "[virtio-net] ICMP echo FAILED: no reply from 10.0.2.2 ");
             ConsoleWriteDec(kEchoPayload);
             ConsoleWrite("-byte payload intact (id 0xd0e7 seq 1, ");
-            ConsoleWriteDec((TimerNowNs() - e0) / 1000000ULL);
+            ConsoleWriteDec(echo_ms);
             ConsoleWrite(" ms; ");
             ConsoleWriteDec(g_tx_frames);
             ConsoleWrite(" TX / ");
