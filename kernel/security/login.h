@@ -75,13 +75,13 @@ bool LoginDesktopFollowSession();
 /// FAIL fires kBootSelftestFail. Non-destructive; any task context.
 void LoginDesktopScrubSelfTest();
 
-/// Boot self-test: a Remote desktop event is a Remote line. Logs the admin
-/// self-test account in at the console (Local), binds the task to Remote and
+/// Boot self-test: a Remote desktop event is a Remote line. Logs a throwaway
+/// Admin account (random password, deleted afterwards) in at the console (Local), binds the task to Remote and
 /// checks DesktopInputChannel(), AuthLocalConsoleIsAdmin() and
 /// LoginDesktopLogout() refuse; then unbinds and checks they act as Local
-/// again. Skips without a usable self-test credential or with a session
-/// already open. Emits `[login-channel-selftest] PASS|FAIL|SKIP`; FAIL fires
-/// kBootSelftestFail. Boot task context, inside the self-test window.
+/// again. Skips when the account cannot be created or a session
+/// is already open. Emits `[login-channel-selftest] PASS|FAIL|SKIP`; FAIL fires
+/// kBootSelftestFail. Task context (after SchedInit), before any login surface.
 void LoginDesktopChannelSelfTest();
 
 /// Which UI flavour is currently active. Meaningless when

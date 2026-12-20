@@ -2118,6 +2118,8 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // The binding test uses its own account, so it needs no admin credential.
     DUETOS_BOOT_SELFTEST(duetos::security::GraceCacheSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::security::BrokerSessionBindingSelfTest());
+    // Remote desktop input is a Remote line (needs a task context: after SchedInit).
+    DUETOS_BOOT_SELFTEST(duetos::core::LoginDesktopChannelSelfTest());
 
     // Pre-stage the boot-time stress driver mode (no task spawn yet
     // — that happens later from kernel_main once the shell + ring3
@@ -4959,7 +4961,6 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     DUETOS_BOOT_SELFTEST(duetos::security::RbacSnapshotSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::security::GraceCacheSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::security::BrokerSelfTest());
-    DUETOS_BOOT_SELFTEST(duetos::core::LoginDesktopChannelSelfTest());
     // Per-pid prompt cooldown (Win32 token path). Needs the self-test
     // credential window, so it must stay above AuthEndBootSelfTestWindow.
     DUETOS_BOOT_SELFTEST(duetos::security::BrokerRateLimitSelfTest());

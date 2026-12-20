@@ -31,6 +31,7 @@
 #include "apps/notes.h"
 #include "apps/notify_center.h"
 #include "apps/terminal.h"
+#include "crypto/wipe.h"
 #include "arch/x86_64/rtc.h"
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
@@ -50,6 +51,7 @@
 #include "shell/shell.h"
 #include "time/tick.h"
 #include "util/datetime.h"
+#include "util/random.h"
 #include "util/string.h"
 
 namespace duetos::core
@@ -1130,23 +1132,39 @@ void LoginDesktopScrubSelfTest()
 
 void LoginDesktopChannelSelfTest()
 {
-    // Same credential window as BrokerSelfTest: the admin self-test password
-    // exists only while the boot self-test window is open.
+    // Own Admin account with a random per-run password (the admin self-test
+    // credential window is closed by now); no session may be open, and the
+    // account is deleted again before returning. Needs a task context (the
+    // channel ledger tracks the bound task), so it runs after SchedInit.
+    constexpr const char kUser[] = "chnst-line";
     if (AuthCurrentSession().active)
     {
         duetos::arch::SerialWrite("[login-channel-selftest] SKIP (a session is already open)\n");
         return;
     }
-    char pw[32] = {};
-    const bool usable = AuthSelfTestAdminPassword(pw, sizeof(pw)) && !AuthPasswordChangeRequired("admin");
-    const bool logged_in = usable && AuthLogin("admin", pw);
-    for (u32 i = 0; i < sizeof(pw); ++i)
+    char pw[25] = {};
     {
-        static_cast<volatile char*>(pw)[i] = '\0';
+        u8 raw[12] = {};
+        duetos::core::RandomFillBytes(raw, sizeof(raw));
+        constexpr char kHex[] = "0123456789abcdef";
+        for (u32 i = 0; i < sizeof(raw); ++i)
+        {
+            pw[2 * i] = kHex[raw[i] >> 4];
+            pw[2 * i + 1] = kHex[raw[i] & 0xF];
+        }
+        pw[2 * sizeof(raw)] = '\0';
+        duetos::crypto::VolatileZero(raw, sizeof(raw));
     }
+    const bool created = AuthAddUser(kUser, pw, AuthRole::Admin);
+    const bool logged_in = created && AuthLogin(kUser, pw);
+    duetos::crypto::VolatileZero(pw, sizeof(pw));
     if (!logged_in)
     {
-        duetos::arch::SerialWrite("[login-channel-selftest] SKIP (no usable admin self-test credential)\n");
+        if (created)
+        {
+            (void)AuthDeleteUser(kUser);
+        }
+        duetos::arch::SerialWrite("[login-channel-selftest] SKIP (self-test account could not be created)\n");
         return;
     }
     u32 fail = 0;
@@ -1192,16 +1210,19 @@ void LoginDesktopChannelSelfTest()
     }
     if (DesktopInputChannel() != AuthChannel::Local)
         fail |= 1024u;
-    // The self-test opened this session inside the boot window; end it the
-    // plain way, nobody else can have opened one.
+    // The self-test opened this session and account itself, before any login
+    // surface can: end the session the plain way and drop the account.
     AuthLogout();
+    (void)AuthDeleteUser(kUser);
     if (fail == 0)
     {
         duetos::arch::SerialWrite("[login-channel-selftest] PASS (remote desktop input is a Remote line)\n");
         return;
     }
     KLOG_WARN("login", "desktop channel self-test FAILED: remote desktop input acts as Local");
-    duetos::arch::SerialWrite("[login-channel-selftest] FAIL\n");
+    duetos::arch::SerialWrite("[login-channel-selftest] FAIL bits=");
+    duetos::arch::SerialWriteHex(fail);
+    duetos::arch::SerialWrite("\n");
     KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0x5C0C0000u | fail);
 }
 
