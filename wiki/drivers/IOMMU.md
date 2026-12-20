@@ -411,7 +411,9 @@ resolved over the device table by `pci::PciDmaAlias`).
   `tests/host/test_iommu_bridge_alias.cpp` (mirrored translation over the
   real SLPT walker, both collision orders, legacy ids, map rollback, a
   forged second claimant refused, rescan-in-flight refused, detach retry,
-  a reused domain id after a partial detach),
+  a reused domain id after a partial detach, including a destroy whose
+  post-detach flush failed: the unified slot is released with an error, so
+  the claim drops the id by slot state, not by result code),
   and `tools/test/iommu-bridge-alias-smoke.sh` (`IOMMU_STRICT=1
   IOMMU_BRIDGE_ALIAS=1 iommu-smoke.sh`, virtio-rng behind a
   `pcie-pci-bridge`; a CI tool-smokes leg).

@@ -149,10 +149,13 @@ void VirtioInit()
 // workers of every other attached function. Each class Detach retires only
 // the matched function's worker through its own DriverWorkerLease.
 //
-// Called from the Device Manager's UI dispatch, so it must not sleep on a
+// Called from the Device Manager's UI dispatch, so it should not sleep on a
 // driver's command gate: virtio-scsi try-acquires its gate and reports Busy
 // while a command is in flight (PciTryRescan's rule). Busy is returned only
 // when no class detached the function; nothing was torn down then.
+// GAP: VirtioBlkDetach still waits (in-flight request, quiesce ack), so an
+// eject of a virtio-blk function can sleep UI dispatch
+// (FL-l18-virtio-blk-eject-blocks).
 VirtioDetachResult VirtioPciDetachDevice(pci::DeviceAddress addr)
 {
     bool detached = false;

@@ -1255,8 +1255,9 @@ void RearmEventIrq(u32 idx)
     __atomic_store_n(&g_event_irq_throttled[idx], false, __ATOMIC_RELEASE);
 }
 
-// Caller holds g_ctrl_lock. The unit behind `mmio` is being disabled or
-// reprogrammed: a pending throttle must not set EventIntEn on it later.
+// Caller holds g_ctrl_lock. The unit behind `mmio` is being disabled: a
+// pending throttle must not set EventIntEn on it later. (A reprogram does
+// not call this: the re-arm needs IommuEn and EventLogEn set.)
 void ForgetEventIrqThrottleLocked(const void* mmio)
 {
     for (u32 i = 0u; i < kMaxAmdViIommus; ++i)

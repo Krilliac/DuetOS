@@ -88,10 +88,12 @@ bool VirtioVsockDetach(pci::DeviceAddress addr);
 
 /// Detach a specific VirtIO PCI function by BDF (surprise removal or explicit
 /// hot-unplug). Bumps the VirtIO module generation and routes to the owning
-/// class driver's detach/quiesce path. Never waits for an in-flight command
-/// (safe from UI dispatch): Detached when an attached function matched
-/// `addr` and was released, Busy when its driver is mid-command (nothing was
-/// torn down; retry), NotMine otherwise.
+/// class driver's detach/quiesce path. Detached when an attached function
+/// matched `addr` and was released, Busy when its driver is mid-command
+/// (nothing was torn down; retry), NotMine otherwise. Only virtio-scsi
+/// reports Busy instead of waiting for an in-flight command; VirtioBlkDetach
+/// still waits for its in-flight request and the quiesce ack (GAP,
+/// FL-l18-virtio-blk-eject-blocks), so the call is not wait-free.
 VirtioDetachResult VirtioPciDetachDevice(pci::DeviceAddress addr);
 
 /// Boot-time self-test for VirtIO multiport console, SCSI/vsock ring builders,

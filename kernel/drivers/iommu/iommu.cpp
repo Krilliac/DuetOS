@@ -16,6 +16,7 @@
 #include "sync/spinlock.h"
 #else
 #include <atomic>
+#include <cstdlib>
 #include <mutex>
 #endif
 
@@ -79,6 +80,12 @@ std::atomic<u64> g_host_backend_destroy_calls{0ULL};
 // Unified domain id whose IommuDestroyDeviceDomain fails with IoError before
 // the backend is touched (0 = none). Guarded by g_host_backend_lock.
 u16 g_host_fail_destroy_domain_id = 0u;
+// Unified domain ids whose IommuDestroyDeviceDomain detaches the backend
+// domain and then fails the post-detach flush with Timeout (0 = empty slot):
+// the backend id is quarantined and the unified slot is released, as on
+// hardware whose invalidation hangs. Guarded by g_host_backend_lock.
+constexpr u32 kHostFailDestroyFlushIds = 4u;
+u16 g_host_fail_destroy_flush_ids[kHostFailDestroyFlushIds] = {};
 bool g_host_ir_wait_hw_ready = false;
 
 struct HostVtdBackend
@@ -981,6 +988,8 @@ void IommuResetForHostTest()
         g_host_amd = HostAmdBackend{};
         g_host_backend_destroy_calls.store(0ULL, std::memory_order_relaxed);
         g_host_fail_destroy_domain_id = 0u;
+        for (u32 i = 0u; i < kHostFailDestroyFlushIds; ++i)
+            g_host_fail_destroy_flush_ids[i] = 0u;
     }
     {
         std::lock_guard<std::mutex> guard(g_ir_lock);
@@ -1015,6 +1024,23 @@ void IommuFailDomainDestroyForHostTest(u16 domain_id)
 {
     std::lock_guard<std::mutex> guard(g_host_backend_lock);
     g_host_fail_destroy_domain_id = domain_id;
+}
+
+void IommuFailDomainDestroyFlushForHostTest(u16 domain_id)
+{
+    std::lock_guard<std::mutex> guard(g_host_backend_lock);
+    for (u32 i = 0u; i < kHostFailDestroyFlushIds; ++i)
+    {
+        if (domain_id == 0u)
+            g_host_fail_destroy_flush_ids[i] = 0u;
+        else if (g_host_fail_destroy_flush_ids[i] == 0u || g_host_fail_destroy_flush_ids[i] == domain_id)
+        {
+            g_host_fail_destroy_flush_ids[i] = domain_id;
+            return;
+        }
+    }
+    if (domain_id != 0u)
+        std::abort(); // more injected ids than the seam holds: a test bug
 }
 
 void IommuSetNextUnifiedDomainIdForHostTest(u16 next)
@@ -1517,8 +1543,17 @@ void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dt
     return ::duetos::core::Err{::duetos::core::ErrorCode::NoDevice};
 }
 
-::duetos::core::Result<void> IommuDestroyDeviceDomain(u16 domain_id, IommuDetachMode detach_mode)
+// IommuDestroyDeviceDomain, also reporting whether the unified slot of
+// `domain_id` was released by this call. A released slot's id is free for
+// AllocUnifiedDomainIdLocked again, whatever the result says: a post-detach
+// flush failure returns an error AND releases the slot. A caller that keeps
+// the id (the DMA-id claims) must decide "gone" from *slot_released, never
+// from the error code. *slot_released is false on every early return
+// (including NotFound: this call released nothing).
+static ::duetos::core::Result<void> DestroyDeviceDomainReportSlot(u16 domain_id, IommuDetachMode detach_mode,
+                                                                  bool* slot_released)
 {
+    *slot_released = false;
     if (domain_id == 0u)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
 
@@ -1560,9 +1595,12 @@ void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dt
     ::duetos::core::Result<void> destroy_r = ::duetos::core::Err{::duetos::core::ErrorCode::NoDevice};
 #if defined(DUETOS_HOST_TEST)
     bool host_fail_destroy = false;
+    bool host_fail_flush = false;
     {
         std::lock_guard<std::mutex> bguard(g_host_backend_lock);
         host_fail_destroy = g_host_fail_destroy_domain_id == domain_id;
+        for (u32 i = 0u; i < kHostFailDestroyFlushIds; ++i)
+            host_fail_flush = host_fail_flush || g_host_fail_destroy_flush_ids[i] == domain_id;
     }
 #else
     constexpr bool host_fail_destroy = false; // host-test seam only
@@ -1595,8 +1633,10 @@ void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dt
                 slot.backend_domain_id, detach_mode, &detached_root, &detached_agaw);
             if (destroy_r.has_value())
             {
-                auto flush_r =
+                ::duetos::core::Result<void> flush_r =
                     VtdFlushAllIommusDomain(slot.backend_domain_id, /*inv_context=*/true, /*wait_hw_ready=*/false);
+                if (host_fail_flush)
+                    flush_r = ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
                 if (!flush_r.has_value())
                 {
                     // Quarantine: hardware may still cache the detached tree and
@@ -1633,17 +1673,20 @@ void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dt
             if (destroy_r.has_value())
             {
                 bool flushed = true;
+                ::duetos::core::Result<void> flush_r{};
                 if (g_host_amd.flush_iommu != nullptr)
                 {
-                    auto flush_r = AmdViCompletePaging(*g_host_amd.flush_iommu, detached_devid, slot.backend_domain_id,
-                                                       0ULL, /*invalidate_devtab=*/true, /*all_pages=*/true,
-                                                       /*wait_hw_ready=*/false);
-                    if (!flush_r.has_value())
-                    {
-                        flushed = false;
-                        destroy_r = flush_r;
-                        (void)AmdViQuarantineDomainId(g_host_amd.did_alloc, slot.backend_domain_id);
-                    }
+                    flush_r = AmdViCompletePaging(*g_host_amd.flush_iommu, detached_devid, slot.backend_domain_id, 0ULL,
+                                                  /*invalidate_devtab=*/true, /*all_pages=*/true,
+                                                  /*wait_hw_ready=*/false);
+                }
+                if (host_fail_flush)
+                    flush_r = ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+                if (!flush_r.has_value())
+                {
+                    flushed = false;
+                    destroy_r = flush_r;
+                    (void)AmdViQuarantineDomainId(g_host_amd.did_alloc, slot.backend_domain_id);
                 }
                 if (flushed && detached_pml4 != 0ULL)
                     AmdViFreeIoPtTreeWithOps(g_host_amd.ops, detached_pml4);
@@ -1673,10 +1716,17 @@ void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dt
         else
         {
             g_unified_domains[claimed_index] = UnifiedDomainSlot{};
+            *slot_released = true;
         }
     }
 
     return destroy_r;
+}
+
+::duetos::core::Result<void> IommuDestroyDeviceDomain(u16 domain_id, IommuDetachMode detach_mode)
+{
+    bool slot_released = false;
+    return DestroyDeviceDomainReportSlot(domain_id, detach_mode, &slot_released);
 }
 
 bool IommuGetDeviceDomainInfo(u16 domain_id, IommuDomainInfo* out_info)
@@ -2506,9 +2556,10 @@ void DropDmaIds(u16 segment, u16 bdf)
 }
 
 // Alias domain that mirrors live DMA handle `handle`, or 0. A claim matches
-// only through `handle`, which names a domain that still exists: a failed
-// detach that destroyed the own domain zeroes it (the value moves to
-// retry_handle), so a later function that is handed the same id by the
+// only through `handle`, which names a domain whose unified slot still
+// exists: a failed detach that released the own slot zeroes it (the value
+// moves to retry_handle), and one that released the alias slot zeroes
+// alias_domain, so a later function that is handed the same id by the
 // wrapped 16-bit cursor is never mirrored into the leftover alias domain. A
 // pending claim whose own domain survived keeps its handle, so an unmap
 // still reaches both domains.
@@ -2719,12 +2770,21 @@ void LogDmaRefusal(const char* what, u16 bdf, u16 alias_bdf, const char* tag)
     return r;
 }
 
-// A domain this detach no longer has to destroy: destroyed now, or already
-// gone (NotFound: an earlier attempt released the slot, e.g. after a failed
-// flush quarantined the domain id).
-bool DomainGone(const ::duetos::core::Result<void>& r)
+// A destroy with nothing left to report: the domain was destroyed and
+// flushed, or it was not there (NotFound).
+bool DestroyClean(const ::duetos::core::Result<void>& r)
 {
     return r.has_value() || r.error() == ::duetos::core::ErrorCode::NotFound;
+}
+
+// A domain id the claim must stop naming: its unified slot is no longer
+// this claim's. Decided from the slot, not only from the result code: a
+// destroy whose post-detach flush failed returns that error but has released
+// the slot (the backend id is quarantined), and AllocUnifiedDomainIdLocked
+// may hand the unified id to another function.
+bool DomainGone(const ::duetos::core::Result<void>& r, bool slot_released)
+{
+    return slot_released || DestroyClean(r);
 }
 
 ::duetos::core::Result<void> DmaOpsDetach(u16 domain)
@@ -2777,21 +2837,30 @@ bool DomainGone(const ::duetos::core::Result<void>& r)
         }
     }
     ::duetos::core::Result<void> a{};
+    bool alias_released = false;
     if (alias_domain != 0u)
-        a = IommuDestroyDeviceDomain(alias_domain, IommuDetachMode::FailClosed);
+        a = DestroyDeviceDomainReportSlot(alias_domain, IommuDetachMode::FailClosed, &alias_released);
     // On a retry with the own domain already destroyed, `domain` no longer
     // names this claim's domain (it may be another function's by now).
     ::duetos::core::Result<void> r{};
+    bool own_released = false;
     if (!own_already_gone)
-        r = IommuDestroyDeviceDomain(domain, IommuDetachMode::FailClosed);
+        r = DestroyDeviceDomainReportSlot(domain, IommuDetachMode::FailClosed, &own_released);
     if (!claimed)
     {
         if (!a.has_value())
             return a;
         return r;
     }
-    const bool alias_gone = alias_domain == 0u || DomainGone(a);
-    const bool own_gone = own_already_gone || DomainGone(r);
+    const bool alias_gone = alias_domain == 0u || DomainGone(a, alias_released);
+    const bool own_gone = own_already_gone || DomainGone(r, own_released);
+    // Both slots gone but a flush failed: the hardware may still translate
+    // through the detached tables, so the claim stays pending (both requester
+    // ids reserved, re-attach refused Busy) with no domain id left in it, and
+    // the caller gets the error. A retry finds nothing to destroy and
+    // releases the claim, as the NotFound retry did before.
+    const bool alias_clean = alias_domain == 0u || DestroyClean(a);
+    const bool own_clean = own_already_gone || DestroyClean(r);
     {
         AliasLockGuard g;
         for (DmaIdClaim& c : g_dma_id_claims)
@@ -2799,7 +2868,7 @@ bool DomainGone(const ::duetos::core::Result<void>& r)
             // detach_busy was set above by this call; a peer returns Busy.
             if (c.used && c.segment == segment && c.device_bdf == bdf && c.detach_busy)
             {
-                if (alias_gone && own_gone)
+                if (alias_gone && own_gone && alias_clean && own_clean)
                 {
                     c = DmaIdClaim{};
                 }
@@ -2807,7 +2876,7 @@ bool DomainGone(const ::duetos::core::Result<void>& r)
                 {
                     if (alias_gone)
                         c.alias_domain = 0u;
-                    if (own_gone)
+                    if (own_gone && !own_already_gone)
                     {
                         // The id is free for the allocator again: stop
                         // answering to it as a live handle.
@@ -2821,9 +2890,9 @@ bool DomainGone(const ::duetos::core::Result<void>& r)
             }
         }
     }
-    if (!alias_gone)
+    if (!alias_clean)
         return a;
-    if (!own_gone)
+    if (!own_clean)
         return r;
     return {};
 }

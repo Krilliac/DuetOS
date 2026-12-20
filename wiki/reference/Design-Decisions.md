@@ -17401,3 +17401,12 @@ Ruled out:
 - A blocking eject with a timeout. UI dispatch would still sleep for it; the caller already has a BUSY path for the PCI rescan.
 - Making `VirtioScsiQuiesce` try-only as well. The `drivers/virtio` fault-domain restart must not leave the adapter up; it runs in task context and waits at most one command poll budget.
 - Closing the root-bus alias gap (FL-l18-alias-rootbus-crs) from config space. A forged secondary bus on a second root bus is indistinguishable from a real conventional bridge without the host bridges' bus ranges; the fix needs an ACPI namespace walk for PNP0A03/PNP0A08 `_BBN` / `_CRS`, which is outside this lane.
+
+### A DMA-id claim drops a domain id when its unified slot is released, not when the destroy succeeds (2026-12-20, claude/fl-l18-pci-iommu-virtio)
+`IommuDestroyDeviceDomain` can detach the backend domain, fail the IOTLB flush, quarantine the backend id and release the unified slot, all while returning the flush error. `DmaOpsDetach` now learns from the destroy itself whether the slot was released (`DestroyDeviceDomainReportSlot`) and zeroes `handle` (kept in `retry_handle`) or `alias_domain` for a released slot. The claim stays pending while any destroy reported a failure, so both requester ids stay reserved and the caller sees the error; a retry with nothing left to destroy releases it. Host seam `IommuFailDomainDestroyFlushForHostTest`.
+
+Ruled out:
+
+- Deciding "gone" from the result code (success or NotFound). That was the previous rule; the flush-failure path returns another error with the slot released, so the claim kept an id the allocator could reissue.
+- Looking the id up in the registry after the failed destroy. Another attach could be handed the id between the release and the lookup, and the claim would then keep naming the new holder's domain.
+- Releasing the claim at once when both slots are gone after a failed flush. The hardware may still hold translations for the detached tables; the ids stay reserved until the caller retries, as before this change.

@@ -540,6 +540,165 @@ void TestStaleHandleRetryWhileIdReused()
     EXPECT_TRUE(a_final.has_value());
 }
 
+// FL-l18-alias-stale-handle, flush-failure path. The own destroy detaches
+// the backend domain and then fails its flush: the call returns an error but
+// the unified slot is released, so the id is free for the allocator. The
+// claim must stop naming it (decided from the slot, not the error code) and
+// stay pending. Pre-fix the claim kept the released id as a live handle: the
+// function handed the wrapped id had its detach matched to A's claim, which
+// released A's ids and left B's claim naming a destroyed domain.
+void TestStaleHandleAfterOwnFlushFailure()
+{
+    ASSERT_TRUE(SetUp());
+    IommuSetDmaAliasForHostTest(0x0608u, 0x0500u);
+    auto a = DmaOpsAttach(0u, 0x06u, 0x01u, 0u, "test-a");
+    ASSERT_TRUE(a.has_value());
+    const u16 stale = a.value();
+    ASSERT_TRUE(IommuDmaAliasDomainForHostTest(stale) != 0u);
+
+    IommuFailDomainDestroyFlushForHostTest(stale);
+    auto d = DmaOpsDetach(stale);
+    EXPECT_FALSE(d.has_value()); // the failed flush is reported
+    if (!d.has_value())
+        EXPECT_TRUE(d.error() == core::ErrorCode::Timeout);
+    EXPECT_EQ(SlotsInUse(), 0u); // both slots released: the id is free again
+    IommuFailDomainDestroyFlushForHostTest(0u);
+    auto a_busy = DmaOpsAttach(0u, 0x06u, 0x01u, 0u, "test-a");
+    EXPECT_FALSE(a_busy.has_value()); // ids stay reserved after the failed flush
+    if (!a_busy.has_value())
+        EXPECT_TRUE(a_busy.error() == core::ErrorCode::Busy);
+
+    // The cursor wraps onto the released id: 07:00.0 gets it.
+    IommuSetNextUnifiedDomainIdForHostTest(stale);
+    auto b = DmaOpsAttach(0u, 0x07u, 0x00u, 0u, "test-b");
+    ASSERT_TRUE(b.has_value());
+    ASSERT_TRUE(b.value() == stale); // the collision this test is about
+    ASSERT_TRUE(DmaOpsMap(b.value(), kBufOther, 0x1000u, true).has_value());
+    EXPECT_TRUE(Translates(0x07u, 0x00u, 0u, kBufOther));
+    ASSERT_TRUE(DmaOpsUnmap(b.value(), kBufOther, 0x1000u).has_value());
+
+    // B's detach releases B's claim, not A's pending one.
+    EXPECT_TRUE(DmaOpsDetach(b.value()).has_value());
+    EXPECT_EQ(SlotsInUse(), 0u);
+    auto a_still = DmaOpsAttach(0u, 0x06u, 0x01u, 0u, "test-a");
+    EXPECT_FALSE(a_still.has_value()); // A's claim is still pending
+    if (!a_still.has_value())
+        EXPECT_TRUE(a_still.error() == core::ErrorCode::Busy);
+    auto b_again = DmaOpsAttach(0u, 0x07u, 0x00u, 0u, "test-b");
+    EXPECT_TRUE(b_again.has_value()); // B's claim was released
+    IommuDomainInfo info{};
+    if (b_again.has_value())
+    {
+        EXPECT_TRUE(IommuGetDeviceDomainInfo(b_again.value(), &info)); // a live domain, not a dangling handle
+        EXPECT_TRUE(DmaOpsDetach(b_again.value()).has_value());
+    }
+
+    // A's retry with the handle it still holds finds nothing left to destroy
+    // and releases the claim.
+    EXPECT_TRUE(DmaOpsDetach(stale).has_value());
+    EXPECT_EQ(SlotsInUse(), 0u);
+    auto a_final = DmaOpsAttach(0u, 0x06u, 0x01u, 0u, "test-a");
+    EXPECT_TRUE(a_final.has_value());
+}
+
+// Same path with both flushes failing (one hung invalidation queue fails
+// both): the own id D and the alias-domain id are both released. With the
+// cursor wrapped, two unrelated functions are handed them. Pre-fix the
+// claim still paired D with the released alias id: B's maps were mirrored
+// into C's domain and B's detach destroyed C's domain.
+void TestStaleHandleAfterOwnAndAliasFlushFailure()
+{
+    ASSERT_TRUE(SetUp());
+    IommuSetDmaAliasForHostTest(0x0608u, 0x0500u);
+    auto a = DmaOpsAttach(0u, 0x06u, 0x01u, 0u, "test-a");
+    ASSERT_TRUE(a.has_value());
+    const u16 stale = a.value();
+    const u16 stale_alias = IommuDmaAliasDomainForHostTest(stale);
+    ASSERT_TRUE(stale_alias != 0u);
+
+    IommuFailDomainDestroyFlushForHostTest(stale);
+    IommuFailDomainDestroyFlushForHostTest(stale_alias);
+    auto d = DmaOpsDetach(stale);
+    EXPECT_FALSE(d.has_value());
+    if (!d.has_value())
+        EXPECT_TRUE(d.error() == core::ErrorCode::Timeout);
+    EXPECT_EQ(SlotsInUse(), 0u);
+    IommuFailDomainDestroyFlushForHostTest(0u);
+    // Neither released id resolves through the pending claim any more.
+    EXPECT_EQ(u32{IommuDmaAliasDomainForHostTest(stale)}, 0u);
+    EXPECT_FALSE(Translates(0x06u, 0x01u, 0u, kBufA)); // fail-closed detach
+    EXPECT_FALSE(Translates(0x05u, 0x00u, 0u, kBufA));
+
+    // The cursor wraps: 07:00.0 gets D, 08:00.0 gets the old alias-domain id.
+    IommuSetNextUnifiedDomainIdForHostTest(stale);
+    auto b = DmaOpsAttach(0u, 0x07u, 0x00u, 0u, "test-b");
+    ASSERT_TRUE(b.has_value());
+    ASSERT_TRUE(b.value() == stale);
+    IommuSetNextUnifiedDomainIdForHostTest(stale_alias);
+    auto c = DmaOpsAttach(0u, 0x08u, 0x00u, 0u, "test-c");
+    ASSERT_TRUE(c.has_value());
+    ASSERT_TRUE(c.value() == stale_alias);
+
+    EXPECT_EQ(u32{IommuDmaAliasDomainForHostTest(b.value())}, 0u);
+    ASSERT_TRUE(DmaOpsMap(b.value(), kBufOther, 0x1000u, true).has_value());
+    EXPECT_TRUE(Translates(0x07u, 0x00u, 0u, kBufOther));
+    EXPECT_FALSE(Translates(0x08u, 0x00u, 0u, kBufOther)); // not mirrored into C's domain
+    ASSERT_TRUE(DmaOpsUnmap(b.value(), kBufOther, 0x1000u).has_value());
+
+    // B's detach leaves C's domain alone.
+    EXPECT_TRUE(DmaOpsDetach(b.value()).has_value());
+    IommuDomainInfo info{};
+    EXPECT_TRUE(IommuGetDeviceDomainInfo(c.value(), &info));
+    EXPECT_EQ(SlotsInUse(), 1u);
+
+    // A's retry (no domain id left in its claim) leaves C's domain alone
+    // too and releases A's ids.
+    EXPECT_TRUE(DmaOpsDetach(stale).has_value());
+    EXPECT_TRUE(IommuGetDeviceDomainInfo(c.value(), &info));
+    ASSERT_TRUE(DmaOpsMap(c.value(), kBufOther, 0x1000u, true).has_value());
+    EXPECT_TRUE(Translates(0x08u, 0x00u, 0u, kBufOther));
+    ASSERT_TRUE(DmaOpsUnmap(c.value(), kBufOther, 0x1000u).has_value());
+    EXPECT_TRUE(DmaOpsDetach(c.value()).has_value());
+    EXPECT_EQ(SlotsInUse(), 0u);
+    auto a_final = DmaOpsAttach(0u, 0x06u, 0x01u, 0u, "test-a");
+    EXPECT_TRUE(a_final.has_value());
+}
+
+// The alias destroy alone fails its flush: the alias slot is released while
+// the own domain is destroyed cleanly. The claim stays pending with no
+// domain id in it, and a retry never destroys the function that was handed
+// the released alias-domain id. Pre-fix the retry destroyed that domain.
+void TestAliasFlushFailureRetryLeavesReusedIdAlone()
+{
+    ASSERT_TRUE(SetUp());
+    IommuSetDmaAliasForHostTest(0x0608u, 0x0500u);
+    auto a = DmaOpsAttach(0u, 0x06u, 0x01u, 0u, "test-a");
+    ASSERT_TRUE(a.has_value());
+    const u16 stale = a.value();
+    const u16 stale_alias = IommuDmaAliasDomainForHostTest(stale);
+    ASSERT_TRUE(stale_alias != 0u);
+
+    IommuFailDomainDestroyFlushForHostTest(stale_alias);
+    auto d = DmaOpsDetach(stale);
+    EXPECT_FALSE(d.has_value());
+    if (!d.has_value())
+        EXPECT_TRUE(d.error() == core::ErrorCode::Timeout);
+    EXPECT_EQ(SlotsInUse(), 0u);
+    IommuFailDomainDestroyFlushForHostTest(0u);
+
+    IommuSetNextUnifiedDomainIdForHostTest(stale_alias);
+    auto c = DmaOpsAttach(0u, 0x08u, 0x00u, 0u, "test-c");
+    ASSERT_TRUE(c.has_value());
+    ASSERT_TRUE(c.value() == stale_alias);
+
+    EXPECT_TRUE(DmaOpsDetach(stale).has_value()); // A's retry
+    IommuDomainInfo info{};
+    EXPECT_TRUE(IommuGetDeviceDomainInfo(c.value(), &info)); // C's domain untouched
+    EXPECT_EQ(SlotsInUse(), 1u);
+    EXPECT_TRUE(DmaOpsDetach(c.value()).has_value());
+    EXPECT_EQ(SlotsInUse(), 0u);
+}
+
 } // namespace
 
 int main()
@@ -558,5 +717,8 @@ int main()
     TestAliasIdWithUnclaimedDomainRefused();
     TestStaleHandleAfterPartialDetach();
     TestStaleHandleRetryWhileIdReused();
+    TestStaleHandleAfterOwnFlushFailure();
+    TestStaleHandleAfterOwnAndAliasFlushFailure();
+    TestAliasFlushFailureRetryLeavesReusedIdAlone();
     return ::duetos_host_test::finish_main("test_iommu_bridge_alias");
 }
