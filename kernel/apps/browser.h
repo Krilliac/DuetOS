@@ -97,7 +97,7 @@ struct PrivOriginPolicy;
  *                 Esc / L          back to view
  *
  * Persistence:
- *   - Bookmarks live in `BOOKMARK.TXT` on the FAT32 root, one URL
+ *   - Bookmarks live per desktop user in `BOOKMARK/<8 hex>.TXT`, one URL
  *     per line. Loaded on first window-show, saved after every
  *     mutation. Plain ASCII `\n`-terminated so users can hand-edit.
  *   - The manual `S` save lands at the next free `DLNNNN.HTM` slot

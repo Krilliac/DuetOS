@@ -204,7 +204,7 @@ void PrintShortcutHelp()
     ConsoleWriteln("    SHIFT+UP/DOWN      STEP SELECTION 7 DAYS");
     ConsoleWriteln("    ENTER              ADD EVENT (selected date)");
     ConsoleWriteln("    DEL                REMOVE EVENT (selected date)");
-    ConsoleWriteln("    CTRL+S / CTRL+O    SAVE / LOAD CALENDAR.TXT");
+    ConsoleWriteln("    CTRL+S / CTRL+O    SAVE / LOAD YOUR CALENDAR");
     ConsoleWriteln("");
     ConsoleWriteln("  SETTINGS BUTTONS");
     ConsoleWriteln("    THEME / OPACITY / TZ / LOG OUT / REBOOT / SHUTDOWN");

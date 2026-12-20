@@ -2254,7 +2254,7 @@ void KbdReaderTask(void*)
 
         // Ctrl+S — persist Notes / Calendar to the FAT32 root.
         // Active-window-gated: Notes -> the user's own
-        // NOTES/<8 hex>.TXT, Calendar -> CALENDAR.TXT. Anywhere else this chord is unbound.
+        // NOTES/<8 hex>.TXT, Calendar -> CALENDAR/<8 hex>.TXT. Anywhere else this chord is unbound.
         if (ctrl && !alt && (ev.code == 's' || ev.code == 'S'))
         {
             duetos::drivers::video::CompositorLock();
@@ -2272,7 +2272,7 @@ void KbdReaderTask(void*)
             {
                 const bool ok = duetos::apps::calendar::CalendarSave();
                 duetos::drivers::video::CompositorUnlock();
-                duetos::drivers::video::NotifyShowKind(ok ? "saved to CALENDAR.TXT" : "calendar save failed",
+                duetos::drivers::video::NotifyShowKind(ok ? "calendar saved" : "calendar save failed",
                                                        ok ? duetos::drivers::video::NotifyKind::Success
                                                           : duetos::drivers::video::NotifyKind::Error);
                 SerialWrite(ok ? "[ui] ^S calendar saved\n" : "[ui] ^S calendar save FAILED\n");
@@ -2645,7 +2645,7 @@ void KbdReaderTask(void*)
             {
                 const bool ok = duetos::apps::calendar::CalendarLoad();
                 duetos::drivers::video::CompositorUnlock();
-                duetos::drivers::video::NotifyShowKind(ok ? "loaded CALENDAR.TXT" : "calendar load failed",
+                duetos::drivers::video::NotifyShowKind(ok ? "calendar loaded" : "calendar load failed",
                                                        ok ? duetos::drivers::video::NotifyKind::Success
                                                           : duetos::drivers::video::NotifyKind::Error);
                 SerialWrite(ok ? "[ui] ^O calendar loaded\n" : "[ui] ^O calendar load FAILED\n");
