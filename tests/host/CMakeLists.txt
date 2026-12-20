@@ -8169,15 +8169,6 @@ if(NOT MSVC)
         add_executable(test_${_l23} test_${_l23}.c)
         target_compile_options(
             test_${_l23}
-
-# LG-win32-userland-libs: Win32 userland lib bug fixes (triage-E B13, B18, U24,
-# U30). Same freestanding-TU-in-a-C-test technique as the w2a_* loop above; the
-# source-contract tests read the shipping .c files (LGWIN_*_SRC).
-if(NOT MSVC)
-    foreach(_lgwin wininet_body winhttp_hdr dnsapi_wtype ucrt32_calloc k32_wpath)
-        add_executable(test_lgwin_${_lgwin} test_lgwin_${_lgwin}.c)
-        target_compile_options(
-            test_lgwin_${_lgwin}
             PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
                     -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
                     -Wno-cast-function-type
@@ -8240,6 +8231,19 @@ target_sources(test_win32_kusd_boottime_l21a PRIVATE "${CMAKE_SOURCE_DIR}/../../
 # includes the S3 sleep total, as Windows does (real DoPerfCounter body).
 add_host_test(win32_perf_counter_boottime_l21a)
 host_kernel_function(win32_perf_counter_boottime_l21a syscall/time_syscall.cpp "void DoPerfCounter" l21a_do_perf_counter)
+
+# LG-win32-userland-libs: Win32 userland lib bug fixes (triage-E B13, B18, U24,
+# U30). Same freestanding-TU-in-a-C-test technique as the w2a_* loop above; the
+# source-contract tests read the shipping .c files (LGWIN_*_SRC).
+if(NOT MSVC)
+    foreach(_lgwin wininet_body winhttp_hdr dnsapi_wtype ucrt32_calloc k32_wpath)
+        add_executable(test_lgwin_${_lgwin} test_lgwin_${_lgwin}.c)
+        target_compile_options(
+            test_lgwin_${_lgwin}
+            PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
+                    -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+                    -Wno-cast-function-type
+        )
         target_link_libraries(test_lgwin_${_lgwin} PRIVATE Threads::Threads)
         add_test(NAME lgwin_${_lgwin} COMMAND test_lgwin_${_lgwin})
     endforeach()
@@ -8343,6 +8347,7 @@ target_sources(test_ttf_fallback_l06 PRIVATE
 )
 target_compile_definitions(test_ttf_fallback_l06 PRIVATE
     DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
+)
 
 # LG-crypto-kat-ct: HKDF info / PBKDF2 salt have no length cap (BS56), PRF + KDF-SHA256 known-answer vectors (BS57), AES-GCM / RSA / HKDF boot KAT failures fire the kBootSelftestFail verdict probe (US6), RSA PS 7-vs-8 boundary over a real digest (US16). Real hkdf/pbkdf2/prf/aes_gcm/rsa TUs.
 add_host_test(crypto_kat_ct_lg)
@@ -8360,6 +8365,7 @@ target_sources(test_crypto_kat_ct_lg PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+)
 
 # LG-iommu-hardening: iommu=off last-token-wins, REQUIRE fail-closed on rejected DMAR/IVRS, VT-d base map honours SLLPS 1 GiB.
 add_host_test(lg_iommu_failclosed)
@@ -8413,6 +8419,7 @@ if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     host_kernel_function(diag_ring_reset_lg diag/perf_profile.cpp "u32 PerfSnapshot" lgr_perf_snapshot)
     host_kernel_function(diag_ring_reset_lg diag/perf_profile.cpp "u32 PerfSnapshotSince" lgr_perf_since)
     host_kernel_function(diag_ring_reset_lg diag/perf_profile.cpp "void PerfReset" lgr_perf_reset)
+endif()
 
 # LG-shell-commands: kernel shell command bugs, production functions compiled
 # verbatim. cp refuses a source tmpfs would truncate (E-B60); mv onto itself
