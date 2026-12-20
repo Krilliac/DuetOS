@@ -8504,3 +8504,28 @@ add_test(
     COMMAND Python3::Interpreter -B
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-nt-translate-table-agree.py"
 )
+
+# LG-input-keyboard (triage-C B42): an ErrorRollOver boot report yields no key
+# events and does not replace the last trusted report. Real hid_keyboard.cpp
+# plus the verbatim xHCI keyboard report router.
+add_host_test(lg_hid_rollover)
+target_compile_definitions(test_lg_hid_rollover PRIVATE DUETOS_HOST_TEST=1 DUETOS_HOSTED_TEST=1)
+target_sources(test_lg_hid_rollover PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp")
+host_kernel_function(lg_hid_rollover drivers/usb/xhci_input.cpp "void HidKeyboardReportInject" lg_hid_report_inject)
+
+# LG-input-keyboard (triage-C B43): the PS/2 decoders track each physical
+# modifier key, so releasing one Shift / Ctrl / Alt / Meta while the other
+# is held keeps the modifier. Verbatim ps2kbd.cpp decoders against a
+# scripted scan-code source.
+add_host_test(lg_ps2_modifiers)
+if(NOT MSVC)
+    target_compile_options(test_lg_ps2_modifiers PRIVATE -Wno-unused-const-variable -Wno-unused-variable -Wno-unused-function)
+endif()
+fuvm_extract_span(lg_ps2_modifiers drivers/input/ps2kbd.cpp "constexpr u8 kScanExtendedPrefix = 0xE0;" "constexpr u64 kKeymapSize = 128;" lg_ps2_scan_consts_a)
+fuvm_extract_span(lg_ps2_modifiers drivers/input/ps2kbd.cpp "constexpr u8 kScanLCtrl = 0x1D;" "constexpr u8 kScanExtMetaRight = 0x5C;" lg_ps2_scan_consts_b)
+host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "u8 CurrentModifiers" lg_ps2_current_modifiers)
+host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "u16 TranslateExtendedScan" lg_ps2_translate_ext)
+host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "u16 TranslateFKey" lg_ps2_translate_fkey)
+host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "char Ps2KeyboardReadChar" lg_ps2_read_char)
+host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "char Ps2KeyboardTryReadChar" lg_ps2_try_read_char)
+host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" lg_ps2_read_event)
