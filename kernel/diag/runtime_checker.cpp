@@ -866,13 +866,7 @@ void CaptureMissingDiskBaselines(bool ensure_advisory_mode)
         // mutate those sectors, so guarding/checking "LBA 0/1"
         // on partition handles would false-positive every healthy
         // boot. Baseline only whole-disk handles here.
-        //
-        // RAM-backed devices are skipped too: they are volatile, so a
-        // bootkit has nothing to persist into, and boot self-tests (the
-        // exFAT "ramexfat" disk keeps its FAT at LBA 1) legitimately
-        // rewrite LBA 0/1 right after creating them. A scan landing in
-        // that window would otherwise report a phantom bootkit.
-        if (drivers::storage::BlockDeviceIsPartition(i) || drivers::storage::BlockDeviceIsRamBacked(i))
+        if (drivers::storage::BlockDeviceIsPartition(i))
             continue;
         const u32 sector_size = drivers::storage::BlockDeviceSectorSize(i);
         if (sector_size == 0 || sector_size > sizeof(g_health_scratch))
@@ -983,9 +977,7 @@ bool CheckBootSectors()
     const u32 cap = (n < kMaxBlockDevicesForHealth) ? n : u32(kMaxBlockDevicesForHealth);
     for (u32 i = 0; i < cap; ++i)
     {
-        // Same filter as CaptureMissingDiskBaselines: partition views and
-        // volatile RAM-backed disks carry no boot-sector baseline.
-        if (drivers::storage::BlockDeviceIsPartition(i) || drivers::storage::BlockDeviceIsRamBacked(i))
+        if (drivers::storage::BlockDeviceIsPartition(i))
             continue;
         for (u32 lba = 0; lba < 2; ++lba)
         {
