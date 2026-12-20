@@ -1393,6 +1393,7 @@ duetos_embed_blob(generated_kernel32_dll.h
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_console.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_console_vt.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_console_input.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_sync.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_srwlock.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_fs.c"
@@ -1488,11 +1489,17 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_gdi32_32_helpers.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi_ext_abi.h")
     elseif("${name}" STREQUAL "ucrtbase")
-        list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_math_ieee754.h")
+        list(APPEND _extra_32_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_math_ieee754.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_checked_mul.h")
     elseif("${name}" STREQUAL "steam_api")
         list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/steam_api/steam_appid_parse.h")
-    elseif("${name}" STREQUAL "ntdll" OR "${name}" STREQUAL "vcruntime140")
+    elseif("${name}" STREQUAL "ntdll")
         list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h")
+    elseif("${name}" STREQUAL "vcruntime140")
+        list(APPEND _extra_32_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_cxx_throw32.h")
     elseif("${name}" STREQUAL "advapi32")
         list(APPEND _extra_32_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_security_acl.h"

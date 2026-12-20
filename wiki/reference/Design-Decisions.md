@@ -17618,3 +17618,21 @@ Rejected:
 - Re-anchoring the vvar page at `MonotonicNs()` alone after S3: the vvar rate and the kernel clocksource are calibrated separately, so the vvar axis can be ms to s ahead after long uptimes and vDSO MONOTONIC would step back. The rebase takes the larger of the pre-sleep vvar reading and the kernel clock.
 - Fixed 1 s S0ix re-idle windows with an idle budget: 16 spurious retries end the cycle at about 17 s, before a longer budget's CMOS alarm, so the RTC wake was never attributed. One hook call now covers the budget (`S0ixDeepIdleWindowNs`). Also rejected: raising `max_spurious_wakes` with the budget, which leaves the retry count meaning "ticks of 1 s" instead of "unexplained wakes".
 - Leaving S3 sleep out of `SYS_PERF_COUNTER` (the first plan, on the belief that QPC is sleep-exclusive): wrong, Microsoft Learn says QueryPerformanceCounter includes standby and hibernate time. The handler (GetTickCount*, 32-bit QPC, NtQueryPerformanceCounter) adds `NsToTicks(BoottimeOffsetNs())`, as the KUSD tick count does. 64-bit kernel32 QPC reads `SYS_NOW_NS` = `MonotonicNs` and still leaves sleep out (GAP in `time_syscall.cpp`).
+### Win32 userland lib fixes: wide-path narrowing fails, CREATE_ALWAYS truncates in place, EOF append (2026-12-19, LG-win32-userland-libs)
+
+**Wide paths (triage-E B13).** `DeleteFileW`, `MoveFileW` and `CreateFileW` narrowed UTF-16 with `& 0xFF`, so U+0100 ended the path and U+0141 aliased to `A`: a call could act on a different file than the one named. They now go through `Win32WidePathToNarrow` (`kernel32_wpath.h`), which fails with `ERROR_INVALID_NAME` for a code unit above 0xFF and `ERROR_FILENAME_EXCED_RANGE` for an over-long path.
+
+**CREATE_ALWAYS / TRUNCATE_EXISTING (B12).** An existing file is truncated through the already-open handle (`SYS_FILE_TRUNCATE`, size 0), not unlinked and re-created; unlink + create-new remains only as the fallback for a handle opened without write access.
+
+**Overlapped append (B11).** An `OVERLAPPED` with Offset = OffsetHigh = 0xFFFFFFFF resolves to the file size (`SYS_FILE_FSTAT`) and writes with `SYS_FILE_WRITE_AT`. GAP: the size read and the write are not atomic, so two concurrent appenders can pick the same EOF.
+
+**PE32 `_CxxThrowException` (B34).** It raises 0xE06D7363 through the fs:[0] SEH chain (`duet_cxx_throw32.h`) instead of exiting. The `__CxxFrameHandler3` catch/unwind personality is still absent (GAP in `vcruntime140_32.c`).
+
+**HTTP request framing (U24 follow-up).** The POST/PUT body is only sent after a complete header block. wininet measures the request line + headers before any socket exists and fails `HttpSendRequestA/W` (and the lazy send in `InternetReadFile`) with `ERROR_INSUFFICIENT_BUFFER`, not sticky, when they need more than 2048 bytes; caller header blocks in `HttpSendRequestA/W`, `HttpAddRequestHeadersA/W`, `InternetOpenUrlA/W` and the WinHTTP `WinHttpSendRequest` / `WinHttpAddRequestHeaders` copies are taken whole or refused the same way, and an unterminated last header line gets its own CRLF before the blank line.
+
+Rejected:
+- Encoding wide paths as UTF-8 for the kernel: the kernel path layer and FAT32 names are byte/Latin-1 today, so a UTF-8 name would silently create a different file. Revisit when the kernel carries UTF-8 names.
+- Unlink + create for CREATE_ALWAYS: leaves a window where the name does not exist and breaks other handles opened with `FILE_SHARE_DELETE` (they keep the old inode).
+- Failing an overlapped write when the EOF size query fails: pipes also reach this branch (their offset is ignored), so the cursor write is kept for a handle with no queryable size.
+- A 6 KiB on-stack request buffer in wininet for POST/PUT: the freestanding PE build has no `__chkstk`; the body is sent from the request slot in a second send.
+- Clipping an oversize header block and sending it: the clip drops the blank line (and maybe the caller's Content-Length), so the body that follows is parsed as headers. A growable request buffer was ruled out for the same `__chkstk` reason and because the slot has no heap.

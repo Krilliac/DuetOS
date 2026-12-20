@@ -8114,6 +8114,15 @@ if(NOT MSVC)
         add_executable(test_${_l23} test_${_l23}.c)
         target_compile_options(
             test_${_l23}
+
+# LG-win32-userland-libs: Win32 userland lib bug fixes (triage-E B13, B18, U24,
+# U30). Same freestanding-TU-in-a-C-test technique as the w2a_* loop above; the
+# source-contract tests read the shipping .c files (LGWIN_*_SRC).
+if(NOT MSVC)
+    foreach(_lgwin wininet_body winhttp_hdr dnsapi_wtype ucrt32_calloc k32_wpath)
+        add_executable(test_lgwin_${_lgwin} test_lgwin_${_lgwin}.c)
+        target_compile_options(
+            test_lgwin_${_lgwin}
             PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
                     -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
                     -Wno-cast-function-type
@@ -8176,3 +8185,35 @@ target_sources(test_win32_kusd_boottime_l21a PRIVATE "${CMAKE_SOURCE_DIR}/../../
 # includes the S3 sleep total, as Windows does (real DoPerfCounter body).
 add_host_test(win32_perf_counter_boottime_l21a)
 host_kernel_function(win32_perf_counter_boottime_l21a syscall/time_syscall.cpp "void DoPerfCounter" l21a_do_perf_counter)
+        target_link_libraries(test_lgwin_${_lgwin} PRIVATE Threads::Threads)
+        add_test(NAME lgwin_${_lgwin} COMMAND test_lgwin_${_lgwin})
+    endforeach()
+    target_compile_definitions(
+        test_lgwin_ucrt32_calloc
+        PRIVATE LGWIN_UCRT32_SRC="${CMAKE_SOURCE_DIR}/../../userland/libs/ucrtbase_32/ucrtbase_32.c"
+    )
+    target_compile_definitions(
+        test_lgwin_k32_wpath
+        PRIVATE
+            LGWIN_K32_FS_SRC="${CMAKE_SOURCE_DIR}/../../userland/libs/kernel32/kernel32_fs.c"
+            LGWIN_K32_IO_SRC="${CMAKE_SOURCE_DIR}/../../userland/libs/kernel32/kernel32_io.c"
+    )
+endif()
+
+# LG-win32-userland-libs (triage-E B34): PE32 _CxxThrowException raises through
+# the SEH chain (duet_cxx_throw32.h) instead of exiting.
+add_host_test(lgwin_cxx_throw32)
+target_compile_definitions(
+    test_lgwin_cxx_throw32
+    PRIVATE
+        DUETOS_HOST_TEST=1
+        LGWIN_VCRT32_SRC="${CMAKE_SOURCE_DIR}/../../userland/libs/vcruntime140_32/vcruntime140_32.c"
+)
+
+# LG-win32-userland-libs cycle 2: PE32 copies of B11 (WriteFile EOF append) and
+# B13 (wide path narrowing).
+add_host_test(lgwin_pe32_residual)
+target_compile_definitions(
+    test_lgwin_pe32_residual
+    PRIVATE LGWIN_K32_32_SRC="${CMAKE_SOURCE_DIR}/../../userland/libs/kernel32_32/kernel32_32.c"
+)

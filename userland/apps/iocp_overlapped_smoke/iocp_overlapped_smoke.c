@@ -26,6 +26,7 @@
 #define TEST_KEY 0xCAFEBABEULL
 #define TEST_PATH "/disk/0/IOCPOVL.BIN"
 #define TEST_BYTES 32
+#define LG_PATH "/disk/0/LGAPPEND.BIN"
 
 void __cdecl mainCRTStartup(void)
 {
@@ -228,6 +229,59 @@ void __cdecl mainCRTStartup(void)
         SmokeFinish("ring3-iocp-overlapped-smoke");
     }
     SmokeOut("[iocp_overlapped] result failure semantics = PASS\r\n");
+
+    /* LG-win32-userland-libs B11: an OVERLAPPED whose Offset and OffsetHigh
+     * are both 0xFFFFFFFF is FILE_WRITE_TO_END_OF_FILE: the write appends at
+     * EOF instead of landing at the cursor. The cursor is rewound to 0 first,
+     * so a cursor write would overwrite the head of the file. */
+    {
+        const DWORD share_all = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        HANDLE af = CreateFileA(LG_PATH, GENERIC_READ | GENERIC_WRITE, share_all, NULL, CREATE_ALWAYS, 0, NULL);
+        DWORD aw = 0;
+        LARGE_INTEGER asz;
+        asz.QuadPart = -1;
+        SmokeOut("[iocp_overlapped] append open             = ");
+        SmokeExpect(af != INVALID_HANDLE_VALUE, "PASS\r\n", "FAIL\r\n");
+        if (af != INVALID_HANDLE_VALUE)
+        {
+            SmokeOut("[iocp_overlapped] append seed write       = ");
+            SmokeExpect(WriteFile(af, "0123456789", 10, &aw, NULL) && aw == 10 &&
+                            SetFilePointer(af, 0, NULL, FILE_BEGIN) == 0,
+                        "PASS\r\n", "FAIL\r\n");
+            OVERLAPPED aov;
+            for (unsigned i = 0; i < sizeof(aov); ++i)
+                ((unsigned char*)&aov)[i] = 0;
+            aov.Offset = 0xFFFFFFFFUL;
+            aov.OffsetHigh = 0xFFFFFFFFUL;
+            aw = 0;
+            BOOL awr = WriteFile(af, "AB", 2, &aw, &aov);
+            SmokeOut("[iocp_overlapped] append at EOF           = ");
+            SmokeExpect(awr && aw == 2 && GetFileSizeEx(af, &asz) && asz.QuadPart == 12, "PASS\r\n", "FAIL\r\n");
+
+            /* LG B12: CREATE_ALWAYS on an existing file truncates it in
+             * place. The first handle (opened with FILE_SHARE_DELETE) must
+             * observe the truncation; an unlink + create-new would leave it
+             * attached to the old, still-12-byte object. */
+            HANDLE bf = CreateFileA(LG_PATH, GENERIC_WRITE, share_all, NULL, CREATE_ALWAYS, 0, NULL);
+            const DWORD b_err = GetLastError();
+            asz.QuadPart = -1;
+            SmokeOut("[iocp_overlapped] CREATE_ALWAYS in place  = ");
+            SmokeExpect(bf != INVALID_HANDLE_VALUE && b_err == ERROR_ALREADY_EXISTS && GetFileSizeEx(af, &asz) &&
+                            asz.QuadPart == 0,
+                        "PASS\r\n", "FAIL\r\n");
+            if (bf != INVALID_HANDLE_VALUE)
+            {
+                DWORD bw = 0;
+                asz.QuadPart = -1;
+                SmokeOut("[iocp_overlapped] in-place write visible  = ");
+                SmokeExpect(WriteFile(bf, "Z", 1, &bw, NULL) && bw == 1 && GetFileSizeEx(af, &asz) && asz.QuadPart == 1,
+                            "PASS\r\n", "FAIL\r\n");
+                CloseHandle(bf);
+            }
+            CloseHandle(af);
+        }
+        (void)DeleteFileA(LG_PATH);
+    }
 
     CloseHandle(iocp);
     CloseHandle(rf);

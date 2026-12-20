@@ -1187,18 +1187,21 @@ __declspec(dllexport) BOOL DeleteFileA(const char* path)
     return 0;
 }
 
+#include "kernel32_wpath.h"
+
 __declspec(dllexport) BOOL DeleteFileW(const wchar_t16* path)
 {
     if (path == (const WCHAR_t*)0)
         return 0;
     char ascii[256];
-    int i = 0;
-    while (i < 255 && path[i] != 0)
+    /* A code unit above 0xFF (or an over-long path) must fail, not be masked
+     * into a different path. */
+    const int n = Win32WidePathToNarrow(path, ascii, (int)sizeof(ascii));
+    if (n < 0)
     {
-        ascii[i] = (char)(path[i] & 0xFF);
-        ++i;
+        SetLastError(n == WIN32_WPATH_TOO_LONG ? 206u /* ERROR_FILENAME_EXCED_RANGE */ : 123u /* ERROR_INVALID_NAME */);
+        return 0;
     }
-    ascii[i] = '\0';
     return DeleteFileA(ascii);
 }
 
@@ -1247,20 +1250,15 @@ __declspec(dllexport) BOOL MoveFileW(const wchar_t16* src, const wchar_t16* dst)
         return 0;
     char ascii_src[256];
     char ascii_dst[256];
-    int i = 0;
-    while (i < 255 && src[i] != 0)
+    const int ns = Win32WidePathToNarrow(src, ascii_src, (int)sizeof(ascii_src));
+    const int nd = ns < 0 ? 0 : Win32WidePathToNarrow(dst, ascii_dst, (int)sizeof(ascii_dst));
+    if (ns < 0 || nd < 0)
     {
-        ascii_src[i] = (char)(src[i] & 0xFF);
-        ++i;
+        const int bad = ns < 0 ? ns : nd;
+        SetLastError(bad == WIN32_WPATH_TOO_LONG ? 206u /* ERROR_FILENAME_EXCED_RANGE */
+                                                 : 123u /* ERROR_INVALID_NAME */);
+        return 0;
     }
-    ascii_src[i] = '\0';
-    int j = 0;
-    while (j < 255 && dst[j] != 0)
-    {
-        ascii_dst[j] = (char)(dst[j] & 0xFF);
-        ++j;
-    }
-    ascii_dst[j] = '\0';
     return MoveFileA(ascii_src, ascii_dst);
 }
 

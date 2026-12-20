@@ -1,4 +1,5 @@
 #include "kernel32_internal.h"
+#include "kernel32_wpath.h"
 
 typedef unsigned long NTSTATUS;
 
@@ -137,7 +138,7 @@ typedef struct
     unsigned long long alloc_size;
     DWORD protect;
     void* base;
-    char name[64];
+    char name[260]; /* MAX_PATH, including the NUL */
 } DUETOS_FILEMAPPING;
 
 #define DUETOS_FILEMAPPING_MAX 32
@@ -183,6 +184,20 @@ __declspec(dllexport) HANDLE CreateFileMappingW(HANDLE hFile, void* sec, DWORD p
     {
         SetLastError(ERROR_ACCESS_DENIED);
         return (HANDLE)0;
+    }
+
+    /* The name is narrowed whole or the call fails: masking each code unit
+     * with 0xFF or clipping at 63 chars let distinct names alias one mapping. */
+    char nbuf[sizeof(g_filemappings[0].name)];
+    nbuf[0] = 0;
+    if (name != (const WCHAR_t*)0)
+    {
+        const int wn = Win32WidePathToNarrow(name, nbuf, (int)sizeof(nbuf));
+        if (wn < 0)
+        {
+            SetLastError(wn == WIN32_WPATH_TOO_LONG ? ERROR_FILENAME_EXCED_RANGE : 123UL /* ERROR_INVALID_NAME */);
+            return (HANDLE)0;
+        }
     }
 
     int slot = -1;
@@ -326,16 +341,8 @@ __declspec(dllexport) HANDLE CreateFileMappingW(HANDLE hFile, void* sec, DWORD p
     g_filemappings[slot].alloc_size = alloc_size;
     g_filemappings[slot].protect = protect;
     g_filemappings[slot].base = mem;
-    int ni = 0;
-    if (name != (const WCHAR_t*)0)
-    {
-        while (ni < 63 && name[ni] != 0)
-        {
-            g_filemappings[slot].name[ni] = (char)(name[ni] & 0xFF);
-            ++ni;
-        }
-    }
-    g_filemappings[slot].name[ni] = 0;
+    for (int ni = 0; ni < (int)sizeof(nbuf); ++ni)
+        g_filemappings[slot].name[ni] = nbuf[ni];
     /* Sentinel handle: 0x6000 + slot. */
     return (HANDLE)(unsigned long long)(0x6000 + slot);
 }
@@ -346,14 +353,15 @@ __declspec(dllexport) HANDLE OpenFileMappingW(DWORD desired, BOOL inherit, const
     (void)inherit;
     if (name == (const WCHAR_t*)0)
         return (HANDLE)0;
-    char abuf[64];
-    int i = 0;
-    while (i < 63 && name[i] != 0)
+    /* Narrowed whole or not at all, like CreateFileMappingW: a masked or
+     * clipped name could open a different mapping. */
+    char abuf[sizeof(g_filemappings[0].name)];
+    const int wn = Win32WidePathToNarrow(name, abuf, (int)sizeof(abuf));
+    if (wn < 0)
     {
-        abuf[i] = (char)(name[i] & 0xFF);
-        ++i;
+        SetLastError(wn == WIN32_WPATH_TOO_LONG ? ERROR_FILENAME_EXCED_RANGE : 123UL /* ERROR_INVALID_NAME */);
+        return (HANDLE)0;
     }
-    abuf[i] = 0;
     if (abuf[0] == 0)
         return (HANDLE)0;
     for (int s = 0; s < DUETOS_FILEMAPPING_MAX; ++s)
@@ -2436,13 +2444,12 @@ __declspec(dllexport) HANDLE CreateNamedPipeW(const wchar_t16* lpName, DWORD dwO
     if (lpName == (const wchar_t16*)0)
         return (HANDLE)(long long)-1;
     char ascii[128];
-    int j = 0;
-    while (j < (int)(sizeof(ascii) - 1) && lpName[j] != 0)
+    const int wn = Win32WidePathToNarrow(lpName, ascii, (int)sizeof(ascii));
+    if (wn < 0)
     {
-        ascii[j] = (char)(lpName[j] & 0xFF);
-        ++j;
+        SetLastError(wn == WIN32_WPATH_TOO_LONG ? ERROR_FILENAME_EXCED_RANGE : 123UL /* ERROR_INVALID_NAME */);
+        return (HANDLE)(long long)-1;
     }
-    ascii[j] = '\0';
     return CreateNamedPipeA(ascii, dwOpenMode, dwPipeMode, nMaxInstances, nOutBufferSize, nInBufferSize,
                             nDefaultTimeOut, lpSecurityAttributes);
 }
@@ -2507,13 +2514,12 @@ __declspec(dllexport) BOOL WaitNamedPipeW(const wchar_t16* lpName, DWORD dwTimeo
     if (lpName == (const wchar_t16*)0)
         return 0;
     char ascii[128];
-    int j = 0;
-    while (j < (int)(sizeof(ascii) - 1) && lpName[j] != 0)
+    const int wn = Win32WidePathToNarrow(lpName, ascii, (int)sizeof(ascii));
+    if (wn < 0)
     {
-        ascii[j] = (char)(lpName[j] & 0xFF);
-        ++j;
+        SetLastError(wn == WIN32_WPATH_TOO_LONG ? ERROR_FILENAME_EXCED_RANGE : 123UL /* ERROR_INVALID_NAME */);
+        return 0;
     }
-    ascii[j] = '\0';
     return WaitNamedPipeA(ascii, dwTimeout);
 }
 
@@ -3226,14 +3232,36 @@ __declspec(dllexport) BOOL WriteFile(HANDLE hFile, const void* buf, DWORD n, DWO
      * surfaces the result. */
     if (kernel32_is_file_handle(h_raw))
     {
-        /* OVERLAPPED.Offset is read once, up front. ~0 is
-         * FILE_WRITE_TO_END_OF_FILE, not a position: cursor write. Any
-         * other offset goes through the positional SYS_FILE_WRITE_AT,
-         * which leaves the shared cursor alone, so concurrent overlapped
-         * writes on one handle never land at each other's offsets. */
-        const unsigned long long ov_off =
+        /* OVERLAPPED.Offset is read once, up front. A real offset goes
+         * through the positional SYS_FILE_WRITE_AT, which leaves the shared
+         * cursor alone, so concurrent overlapped writes on one handle never
+         * land at each other's offsets. A plain WriteFile (no OVERLAPPED)
+         * writes at the cursor. */
+        unsigned long long ov_off =
             lpOverlapped != (void*)0 ? win32_overlapped_offset(lpOverlapped) : 0xFFFFFFFFFFFFFFFFULL;
-        const int positional = ov_off != 0xFFFFFFFFFFFFFFFFULL;
+        int positional = ov_off != 0xFFFFFFFFFFFFFFFFULL;
+        /* OVERLAPPED Offset = OffsetHigh = 0xFFFFFFFF is
+         * FILE_WRITE_TO_END_OF_FILE: append at the current EOF. Resolve it to
+         * the file size and write positionally there, so the shared cursor is
+         * left alone. A handle that has no queryable size (a pipe: its offset is
+         * ignored anyway) keeps the cursor write.
+         * The size query + write below is not atomic (see the GAP marker). */
+        // GAP: EOF append is size query + write, not atomic; two concurrent appenders can pick the same EOF - revisit with a kernel append-write op
+        if (lpOverlapped != (void*)0 && !positional)
+        {
+            long long eof_size = -1;
+            long long fstat_rv;
+            __asm__ volatile("int $0x80"
+                             : "=a"(fstat_rv)
+                             : "a"((long long)24), /* SYS_FILE_FSTAT */
+                               "D"((long long)h_raw), "S"((long long)&eof_size)
+                             : "memory");
+            if (fstat_rv == 0 && eof_size >= 0)
+            {
+                ov_off = (unsigned long long)eof_size;
+                positional = 1;
+            }
+        }
         const unsigned char* src_bytes = (const unsigned char*)buf;
         DWORD total_written = 0;
         int ok = 1;
@@ -3589,8 +3617,26 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
         return (HANDLE)(long long)-1;
     }
 
-    /* SYS_FILE_CREATE is create-new. CREATE_ALWAYS and
-     * TRUNCATE_EXISTING therefore close and replace an existing entry. */
+    /* SYS_FILE_CREATE is create-new, so CREATE_ALWAYS and TRUNCATE_EXISTING
+     * on an existing file truncate the open handle in place: the inode, its
+     * permissions and any hard links survive, and there is no window in which
+     * the name does not exist. Only when the handle cannot be truncated (it
+     * was opened without write access, which CREATE_ALWAYS must still honour)
+     * do we fall back to replacing the entry with unlink + create-new. */
+    if (opened != -1 && (disposition == 2UL || disposition == 5UL))
+    {
+        long long trunc_rv;
+        __asm__ volatile("int $0x80"
+                         : "=a"(trunc_rv)
+                         : "a"((long long)232), /* SYS_FILE_TRUNCATE */
+                           "D"((long long)opened), "S"((long long)0)
+                         : "memory");
+        if (trunc_rv == 0)
+        {
+            SetLastError(disposition == 2UL ? ERROR_ALREADY_EXISTS : 0UL);
+            return (HANDLE)opened;
+        }
+    }
     if (opened != -1)
     {
         (void)NtClose((HANDLE)opened);
@@ -3705,6 +3751,8 @@ __declspec(dllexport) HANDLE CreateFileA(const char* lpFileName, DWORD dwDesired
 
 /* CreateFileW — UTF-16-to-ASCII facade over the same native open/create
  * path as CreateFileA. The five creation dispositions are distinguished. */
+#include "kernel32_wpath.h"
+
 __declspec(dllexport) HANDLE CreateFileW(const wchar_t16* lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
                                          void* lpSecurityAttributes, DWORD dwCreationDisposition,
                                          DWORD dwFlagsAndAttributes, HANDLE hTemplateFile)
@@ -3716,18 +3764,14 @@ __declspec(dllexport) HANDLE CreateFileW(const wchar_t16* lpFileName, DWORD dwDe
     }
 
     char raw_ascii[256];
-    int i = 0;
-    while (i < 255 && lpFileName[i] != 0)
+    /* A code unit above 0xFF must fail the open: masking it to one byte would
+     * open a different file (U+0100 even ends the path). */
+    const int wn = Win32WidePathToNarrow(lpFileName, raw_ascii, (int)sizeof(raw_ascii));
+    if (wn < 0)
     {
-        raw_ascii[i] = (char)(lpFileName[i] & 0xFF);
-        ++i;
-    }
-    if (lpFileName[i] != 0)
-    {
-        SetLastError(ERROR_FILENAME_EXCED_RANGE);
+        SetLastError(wn == WIN32_WPATH_TOO_LONG ? ERROR_FILENAME_EXCED_RANGE : 123UL /* ERROR_INVALID_NAME */);
         return (HANDLE)(long long)-1;
     }
-    raw_ascii[i] = '\0';
     return CreateFileA(raw_ascii, dwDesiredAccess, dwShareMode, lpSecurityAttributes, dwCreationDisposition,
                        dwFlagsAndAttributes, hTemplateFile);
 }

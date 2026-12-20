@@ -57,6 +57,8 @@ typedef void* HANDLE;
 #define WININET_HEADERS_NUL_TERMINATED 0xFFFFFFFFu /* (DWORD)-1L header length */
 
 #define WININET_ERROR_INVALID_HANDLE 6u
+#define WININET_ERROR_CALL_NOT_IMPLEMENTED 120u
+#define WININET_ERROR_INSUFFICIENT_BUFFER 122u
 #define WININET_ERROR_NAME_NOT_RESOLVED 12007u
 #define WININET_ERROR_CANNOT_CONNECT 12029u
 #define WININET_ERROR_CONNECTION_ABORTED 12030u
@@ -94,6 +96,10 @@ static long long wininet_op(long long op, long long a1, long long a2, long long 
 #define WININET_VERB_MAX 16
 #define WININET_HEADERS_MAX 1024
 #define WININET_RXBUF_MAX 4096
+/* Largest POST/PUT entity body HttpSendRequest accepts. Larger bodies fail
+ * with ERROR_INSUFFICIENT_BUFFER rather than being truncated on the wire. */
+// GAP: POST/PUT body capped at 4096 bytes (ERROR_INSUFFICIENT_BUFFER above that) - revisit with a growable or streamed request body
+#define WININET_BODY_MAX 4096
 
 typedef struct
 {
@@ -106,6 +112,8 @@ typedef struct
     char verb[WININET_VERB_MAX];
     char path[WININET_PATH_MAX];
     char extra_headers[WININET_HEADERS_MAX];
+    unsigned char body[WININET_BODY_MAX]; /* HttpSendRequest lpOptional entity body */
+    int body_len;
     SOCKET sock;
     int request_sent;
     int eof;
@@ -177,6 +185,19 @@ static DWORD wininet_w2a_n(char* dst, unsigned long dst_max, const wchar_t16* sr
     }
     dst[i] = 0;
     return (DWORD)i;
+}
+
+/* wininet_w2a_n for caller header blocks, which are taken whole or not at
+ * all: returns 0 when src holds more chars than dst can take (a clipped
+ * block can cut a Content-Length line short), else 1 with *out_n set. */
+static int wininet_w2a_hdrs(char* dst, unsigned long dst_max, const wchar_t16* src, DWORD count, DWORD* out_n)
+{
+    const DWORD n = wininet_w2a_n(dst, dst_max, src, count);
+    *out_n = n;
+    if (src && dst_max != 0 && n == dst_max - 1 && (count == WININET_HEADERS_NUL_TERMINATED || n < count) &&
+        src[n] != 0)
+        return 0;
+    return 1;
 }
 
 static unsigned long long wininet_make_handle(int kind, int slot)
@@ -351,43 +372,111 @@ static unsigned int wininet_u32_to_dec(char* dst, unsigned int dst_max, unsigned
     return o;
 }
 
-static unsigned int wininet_build_request(const WininetSlot* s, char* out, unsigned int out_max)
+/* Case-insensitive search for a Content-Length header name in the caller-supplied
+ * header block h[0, n) (only at a line start). */
+static int wininet_has_content_length(const char* h, unsigned long n)
+{
+    static const char kName[] = "content-length:";
+    const unsigned long name_len = sizeof(kName) - 1;
+    int line_start = 1;
+    for (unsigned long i = 0; i < n; ++i)
+    {
+        if (line_start && n - i >= name_len)
+        {
+            unsigned long k = 0;
+            while (k < name_len)
+            {
+                char c = h[i + k];
+                if (c >= 'A' && c <= 'Z')
+                    c = (char)(c - 'A' + 'a');
+                if (c != kName[k])
+                    break;
+                ++k;
+            }
+            if (k == name_len)
+                return 1;
+        }
+        line_start = (h[i] == '\n');
+    }
+    return 0;
+}
+
+static int wininet_verb_takes_body(const char* v)
+{
+    return (v[0] == 'P' && v[1] == 'O' && v[2] == 'S' && v[3] == 'T' && v[4] == 0) ||
+           (v[0] == 'P' && v[1] == 'U' && v[2] == 'T' && v[3] == 0);
+}
+
+/* Length of the caller header text in h[0, max): it ends at max or at the
+ * first NUL, whichever comes first. */
+static unsigned long wininet_hdr_len(const char* h, unsigned long max)
+{
+    unsigned long n = 0;
+    while (n < max && h[n] != 0)
+        ++n;
+    return n;
+}
+
+/* Append src[0, n) at *o. Bytes are stored only while they fit in
+ * out[0, out_max) (out may be NULL to measure); *o always advances, so the
+ * final *o is the size the whole block needs. */
+static void wininet_emit(char* out, unsigned int out_max, unsigned int* o, const char* src, unsigned long n)
+{
+    for (unsigned long i = 0; i < n; ++i, ++*o)
+        if (out && *o < out_max)
+            out[*o] = src[i];
+}
+
+static void wininet_emit_str(char* out, unsigned int out_max, unsigned int* o, const char* src)
+{
+    wininet_emit(out, out_max, o, src, wininet_strlen(src));
+}
+
+/* Largest request line + header block (through the final blank line) that
+ * wininet_perform_request sends. A request that needs more fails with
+ * ERROR_INSUFFICIENT_BUFFER before anything is sent: a clipped header block
+ * would lose its terminating blank line (and maybe the Content-Length), and
+ * the entity body that follows would then be parsed as headers. */
+#define WININET_REQUEST_MAX 2048u
+
+/* Build the request line and header block for slot s with caller headers
+ * hdrs[0, hdrs_len) and an entity body of body_len bytes. Writes what fits
+ * into out[0, out_max) (out may be NULL) and returns the full size the
+ * block needs; the block is complete only when that size is <= out_max.
+ * The block always ends with CRLF CRLF: an unterminated last caller header
+ * line gets its own CRLF first. */
+static unsigned int wininet_build_request(const WininetSlot* s, const char* hdrs, unsigned long hdrs_len, int body_len,
+                                          char* out, unsigned int out_max)
 {
     unsigned int o = 0;
     const char* verb = s->verb[0] ? s->verb : "GET";
-    for (int i = 0; verb[i] && o + 1 < out_max; ++i)
-        out[o++] = verb[i];
-    if (o + 1 < out_max)
-        out[o++] = ' ';
-    const char* path = s->path[0] ? s->path : "/";
-    for (int i = 0; path[i] && o + 1 < out_max; ++i)
-        out[o++] = path[i];
-    const char* tail = " HTTP/1.1\r\nHost: ";
-    for (int i = 0; tail[i] && o + 1 < out_max; ++i)
-        out[o++] = tail[i];
-    for (int i = 0; s->host[i] && o + 1 < out_max; ++i)
-        out[o++] = s->host[i];
+    wininet_emit_str(out, out_max, &o, verb);
+    wininet_emit_str(out, out_max, &o, " ");
+    wininet_emit_str(out, out_max, &o, s->path[0] ? s->path : "/");
+    wininet_emit_str(out, out_max, &o, " HTTP/1.1\r\nHost: ");
+    wininet_emit_str(out, out_max, &o, s->host);
     if (s->port != 80 && s->port != 443)
     {
-        if (o + 1 < out_max)
-            out[o++] = ':';
         char pbuf[8];
         unsigned int pl = wininet_u32_to_dec(pbuf, sizeof(pbuf), (unsigned int)s->port);
-        for (unsigned int i = 0; i < pl && o + 1 < out_max; ++i)
-            out[o++] = pbuf[i];
+        wininet_emit_str(out, out_max, &o, ":");
+        wininet_emit(out, out_max, &o, pbuf, pl);
     }
-    const char* ua = "\r\nUser-Agent: DuetOS-WinInet/1.0\r\nAccept: */*\r\nConnection: close\r\n";
-    for (int i = 0; ua[i] && o + 1 < out_max; ++i)
-        out[o++] = ua[i];
-    for (int i = 0; s->extra_headers[i] && o + 1 < out_max; ++i)
-        out[o++] = s->extra_headers[i];
-    if (o + 2 < out_max)
+    wininet_emit_str(out, out_max, &o, "\r\nUser-Agent: DuetOS-WinInet/1.0\r\nAccept: */*\r\nConnection: close\r\n");
+    /* An entity body needs a Content-Length unless the caller supplied one.
+     * POST/PUT with no body still declare Content-Length: 0 (RFC 9110). */
+    if (!wininet_has_content_length(hdrs, hdrs_len) && (body_len > 0 || wininet_verb_takes_body(verb)))
     {
-        out[o++] = '\r';
-        out[o++] = '\n';
+        char lbuf[12];
+        unsigned int ll = wininet_u32_to_dec(lbuf, sizeof(lbuf), (unsigned int)body_len);
+        wininet_emit_str(out, out_max, &o, "Content-Length: ");
+        wininet_emit(out, out_max, &o, lbuf, ll);
+        wininet_emit_str(out, out_max, &o, "\r\n");
     }
-    if (o < out_max)
-        out[o] = 0;
+    wininet_emit(out, out_max, &o, hdrs, hdrs_len);
+    if (hdrs_len > 0 && hdrs[hdrs_len - 1] != '\n')
+        wininet_emit_str(out, out_max, &o, "\r\n");
+    wininet_emit_str(out, out_max, &o, "\r\n");
     return o;
 }
 
@@ -553,6 +642,13 @@ static int wininet_perform_request(WininetSlot* s)
         return wininet_fail(s, s->error);
     if (s->request_sent)
         return 1;
+    /* Build the whole header block before any socket exists. If it does not
+     * fit, nothing is sent and the request stays unsent (not sticky). */
+    char req[WININET_REQUEST_MAX];
+    const unsigned int rl = wininet_build_request(
+        s, s->extra_headers, wininet_hdr_len(s->extra_headers, WININET_HEADERS_MAX), s->body_len, req, sizeof(req));
+    if (rl > sizeof(req))
+        return wininet_fail((WininetSlot*)0, WININET_ERROR_INSUFFICIENT_BUFFER);
     s->request_sent = 1;
     /* GAP: no userland TLS client - revisit when an SChannel/TLS provider
      * exists. Refuse secure requests before any socket is opened. */
@@ -575,9 +671,30 @@ static int wininet_perform_request(WininetSlot* s)
         s->sock = INVALID_SOCKET;
         return wininet_fail(s, WININET_ERROR_CANNOT_CONNECT);
     }
-    char req[2048];
-    unsigned int rl = wininet_build_request(s, req, sizeof(req));
-    long long sent = wininet_op(WSOP_SENDTO, sock, (long long)req, (long long)rl, 0, 0);
+    /* The kernel clamps each stream send (kDgramStageInline, 1500 bytes) and
+     * returns the count sent, so the header block is looped until all rl bytes
+     * are out; a zero-length or failed send aborts the request before the
+     * body can be mistaken for header data. */
+    long long sent = 0;
+    for (unsigned int hoff = 0; sent >= 0 && hoff < rl;)
+    {
+        sent = wininet_op(WSOP_SENDTO, sock, (long long)(req + hoff), (long long)(rl - hoff), 0, 0);
+        if (sent == 0)
+            sent = -1;
+        else if (sent > 0)
+            hoff += (unsigned int)sent;
+    }
+    /* The entity body follows the blank line that ends the header block. It is
+     * sent from the slot (the header buffer lives on a small stack) and must go
+     * out whole: a short or failed send aborts the request. */
+    for (int off = 0; sent >= 0 && off < s->body_len;)
+    {
+        sent = wininet_op(WSOP_SENDTO, sock, (long long)(s->body + off), (long long)(s->body_len - off), 0, 0);
+        if (sent == 0)
+            sent = -1;
+        else if (sent > 0)
+            off += (int)sent;
+    }
     if (sent < 0)
     {
         wininet_op(WSOP_CLOSE, sock, 0, 0, 0, 0);
@@ -703,23 +820,51 @@ __declspec(dllexport) HANDLE HttpOpenRequestA(HANDLE h, const char* verb, const 
 }
 __declspec(dllexport) BOOL HttpSendRequestA(HANDLE h, const char* hdrs, DWORD hlen, void* opt, DWORD ol)
 {
-    (void)opt;
-    (void)ol;
     int req = wininet_decode_handle(h, WININET_KIND_REQUEST);
     if (req < 0)
         return wininet_fail((WininetSlot*)0, WININET_ERROR_INVALID_HANDLE);
+    WininetSlot* s = &g_pool[req];
+    /* Every rejection below happens before the slot is touched or a socket
+     * exists, and is not sticky: the handle stays usable for a retry.
+     * lpOptional / dwOptionalLength: the POST/PUT entity body. Keep it whole or
+     * fail; a silently truncated upload is data loss. */
+    if (opt && ol != 0 && ol > WININET_BODY_MAX)
+        return wininet_fail((WininetSlot*)0, WININET_ERROR_INSUFFICIENT_BUFFER);
+    /* Caller headers are taken whole or not at all: a clipped block can cut a
+     * Content-Length line short. */
+    const char* new_hdrs = (const char*)0;
+    unsigned long new_hdrs_len = 0;
     if (hdrs && hlen != 0)
     {
         DWORD nh = hlen;
         if ((int)nh < 0)
             nh = (DWORD)wininet_strlen(hdrs);
-        if (nh >= sizeof(g_pool[req].extra_headers))
-            nh = (DWORD)sizeof(g_pool[req].extra_headers) - 1;
-        for (DWORD i = 0; i < nh; ++i)
-            g_pool[req].extra_headers[i] = hdrs[i];
-        g_pool[req].extra_headers[nh] = 0;
+        new_hdrs = hdrs;
+        new_hdrs_len = wininet_hdr_len(hdrs, nh);
+        if (new_hdrs_len >= sizeof(s->extra_headers))
+            return wininet_fail((WininetSlot*)0, WININET_ERROR_INSUFFICIENT_BUFFER);
     }
-    return wininet_perform_request(&g_pool[req]) ? 1 : 0;
+    const char* eff_hdrs = new_hdrs ? new_hdrs : s->extra_headers;
+    const unsigned long eff_hdrs_len =
+        new_hdrs ? new_hdrs_len : wininet_hdr_len(s->extra_headers, sizeof(s->extra_headers));
+    const int eff_body_len = (opt && ol != 0) ? (int)ol : s->body_len;
+    if (!s->request_sent &&
+        wininet_build_request(s, eff_hdrs, eff_hdrs_len, eff_body_len, (char*)0, 0) > WININET_REQUEST_MAX)
+        return wininet_fail((WininetSlot*)0, WININET_ERROR_INSUFFICIENT_BUFFER);
+    if (opt && ol != 0)
+    {
+        const unsigned char* src = (const unsigned char*)opt;
+        for (DWORD i = 0; i < ol; ++i)
+            s->body[i] = src[i];
+        s->body_len = (int)ol;
+    }
+    if (new_hdrs)
+    {
+        for (unsigned long i = 0; i < new_hdrs_len; ++i)
+            s->extra_headers[i] = new_hdrs[i];
+        s->extra_headers[new_hdrs_len] = 0;
+    }
+    return wininet_perform_request(s) ? 1 : 0;
 }
 /* Pull one body byte out of the rx window, pumping the socket when
  * the window drains. Returns 0 at EOF (socket closed / no more
@@ -908,8 +1053,14 @@ static HANDLE wininet_open_url_common(HANDLE session, const char* url, const cha
         DWORD nh = hlen;
         if ((int)nh < 0)
             nh = (DWORD)wininet_strlen(hdrs);
+        nh = (DWORD)wininet_hdr_len(hdrs, nh);
         if (nh >= sizeof(g_pool[slot].extra_headers))
-            nh = (DWORD)sizeof(g_pool[slot].extra_headers) - 1;
+        {
+            /* taken whole or not at all, like HttpSendRequestA */
+            wininet_slot_free(slot);
+            wininet_set_last_error(WININET_ERROR_INSUFFICIENT_BUFFER);
+            return (HANDLE)0;
+        }
         for (DWORD i = 0; i < nh; ++i)
             g_pool[slot].extra_headers[i] = hdrs[i];
         g_pool[slot].extra_headers[nh] = 0;
@@ -920,9 +1071,12 @@ static HANDLE wininet_open_url_common(HANDLE session, const char* url, const cha
      * socket exists, so nothing is ever sent in cleartext. */
     if (!wininet_perform_request(&g_pool[slot]))
     {
+        /* error is 0 when the request was refused without being sent; the
+         * thread's last error already holds the reason then. */
         const DWORD err = g_pool[slot].error;
         wininet_slot_free(slot);
-        wininet_set_last_error(err);
+        if (err)
+            wininet_set_last_error(err);
         return (HANDLE)0;
     }
     return (HANDLE)wininet_make_handle(WININET_KIND_REQUEST, slot);
@@ -944,8 +1098,11 @@ __declspec(dllexport) HANDLE InternetOpenUrlW(HANDLE h, const wchar_t16* url, co
     DWORD hdr_n = 0;
     wininet_w2a(url_a, sizeof(url_a), url);
     hdr_a[0] = 0;
-    if (hdrs && hlen != 0)
-        hdr_n = wininet_w2a_n(hdr_a, sizeof(hdr_a), hdrs, hlen);
+    if (hdrs && hlen != 0 && !wininet_w2a_hdrs(hdr_a, sizeof(hdr_a), hdrs, hlen, &hdr_n))
+    {
+        wininet_set_last_error(WININET_ERROR_INSUFFICIENT_BUFFER);
+        return (HANDLE)0;
+    }
     return wininet_open_url_common(h, url_a, hdr_n ? hdr_a : (const char*)0, hdr_n, flags);
 }
 
@@ -980,18 +1137,21 @@ __declspec(dllexport) BOOL HttpSendRequestW(HANDLE h, const wchar_t16* hdrs, DWO
     char hdr_a[WININET_HEADERS_MAX];
     DWORD hdr_n = 0;
     hdr_a[0] = 0;
-    if (hdrs && hlen != 0)
-        hdr_n = wininet_w2a_n(hdr_a, sizeof(hdr_a), hdrs, hlen);
+    if (hdrs && hlen != 0 && !wininet_w2a_hdrs(hdr_a, sizeof(hdr_a), hdrs, hlen, &hdr_n))
+        return wininet_fail((WininetSlot*)0, WININET_ERROR_INSUFFICIENT_BUFFER);
     return HttpSendRequestA(h, hdr_n ? hdr_a : (const char*)0, hdr_n, opt, ol);
 }
 
+// STUB: chunked upload bodies (HttpSendRequestEx + InternetWriteFile) are not sent; fails with ERROR_CALL_NOT_IMPLEMENTED instead of reporting the bytes as written
 __declspec(dllexport) BOOL InternetWriteFile(HANDLE h, const void* buf, DWORD cb, DWORD* written)
 {
     (void)h;
     (void)buf;
+    (void)cb;
     if (written)
-        *written = cb;
-    return 1;
+        *written = 0;
+    wininet_set_last_error(WININET_ERROR_CALL_NOT_IMPLEMENTED);
+    return 0;
 }
 
 __declspec(dllexport) BOOL InternetQueryDataAvailable(HANDLE h, DWORD* avail, DWORD flags, unsigned long long ctx)
@@ -1349,16 +1509,24 @@ __declspec(dllexport) BOOL HttpAddRequestHeadersA(HANDLE h, const char* hdrs, DW
     DWORD nh = len;
     if ((int)nh < 0)
         nh = (DWORD)wininet_strlen(hdrs);
+    const unsigned long add = wininet_hdr_len(hdrs, nh);
+    if (add == 0)
+        return 1;
     unsigned long have = wininet_strlen(s->extra_headers);
-    unsigned long room = sizeof(s->extra_headers) - have - 1;
-    if (room == 0)
-        return 0;
-    DWORD copy = nh;
-    if (copy > room)
-        copy = (DWORD)room;
-    for (DWORD i = 0; i < copy; ++i)
+    /* Blocks from separate calls never run together into one header line. */
+    const int sep = have > 0 && s->extra_headers[have - 1] != '\n';
+    /* Taken whole or not at all: a clipped block can cut a Content-Length
+     * line short. Nothing is stored on failure. */
+    if (have + (sep ? 2u : 0u) + add + 1 > sizeof(s->extra_headers))
+        return wininet_fail((WininetSlot*)0, WININET_ERROR_INSUFFICIENT_BUFFER);
+    if (sep)
+    {
+        s->extra_headers[have++] = '\r';
+        s->extra_headers[have++] = '\n';
+    }
+    for (unsigned long i = 0; i < add; ++i)
         s->extra_headers[have + i] = hdrs[i];
-    s->extra_headers[have + copy] = 0;
+    s->extra_headers[have + add] = 0;
     return 1;
 }
 
@@ -1367,8 +1535,8 @@ __declspec(dllexport) BOOL HttpAddRequestHeadersW(HANDLE h, const wchar_t16* hdr
     char hdr_a[WININET_HEADERS_MAX];
     DWORD hdr_n = 0;
     hdr_a[0] = 0;
-    if (hdrs && len != 0)
-        hdr_n = wininet_w2a_n(hdr_a, sizeof(hdr_a), hdrs, len);
+    if (hdrs && len != 0 && !wininet_w2a_hdrs(hdr_a, sizeof(hdr_a), hdrs, len, &hdr_n))
+        return wininet_fail((WininetSlot*)0, WININET_ERROR_INSUFFICIENT_BUFFER);
     return HttpAddRequestHeadersA(h, hdrs ? hdr_a : (const char*)0, hdr_n, modifiers);
 }
 
@@ -1392,6 +1560,7 @@ __declspec(dllexport) BOOL HttpEndRequestW(HANDLE h, void* buffers, DWORD flags,
 }
 
 /* HttpSendRequestExA / W — chunked send. */
+// STUB: chunked HttpSendRequestEx is not implemented; fails with ERROR_CALL_NOT_IMPLEMENTED
 __declspec(dllexport) BOOL HttpSendRequestExA(HANDLE h, void* buffers_in, void* buffers_out, DWORD flags,
                                               unsigned long long ctx)
 {
@@ -1400,9 +1569,11 @@ __declspec(dllexport) BOOL HttpSendRequestExA(HANDLE h, void* buffers_in, void* 
     (void)buffers_out;
     (void)flags;
     (void)ctx;
-    return 1;
+    wininet_set_last_error(WININET_ERROR_CALL_NOT_IMPLEMENTED);
+    return 0;
 }
 
+// STUB: chunked HttpSendRequestEx is not implemented; fails with ERROR_CALL_NOT_IMPLEMENTED
 __declspec(dllexport) BOOL HttpSendRequestExW(HANDLE h, void* buffers_in, void* buffers_out, DWORD flags,
                                               unsigned long long ctx)
 {
@@ -1411,7 +1582,8 @@ __declspec(dllexport) BOOL HttpSendRequestExW(HANDLE h, void* buffers_in, void* 
     (void)buffers_out;
     (void)flags;
     (void)ctx;
-    return 1;
+    wininet_set_last_error(WININET_ERROR_CALL_NOT_IMPLEMENTED);
+    return 0;
 }
 
 /* InternetReadFileExA / W — extended read. Forward to base. */

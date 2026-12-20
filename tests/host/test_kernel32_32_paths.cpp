@@ -116,8 +116,12 @@ int main()
         EXPECT_STREQ(out, "/etc/v");
 
         char tiny[4];
-        EXPECT_EQ(Duet32WideToAscii(wide, tiny, static_cast<int>(sizeof(tiny))), 3);
-        EXPECT_STREQ(tiny, "/et");
+        // Too long for the buffer: refused, not truncated.
+        EXPECT_EQ(Duet32WideToAscii(wide, tiny, static_cast<int>(sizeof(tiny))), 0);
+        EXPECT_STREQ(tiny, "");
+        char exact[7];
+        EXPECT_EQ(Duet32WideToAscii(wide, exact, static_cast<int>(sizeof(exact))), 6);
+        EXPECT_STREQ(exact, "/etc/v");
 
         EXPECT_EQ(Duet32WideToAscii(nullptr, out, static_cast<int>(sizeof(out))), 0);
     }
