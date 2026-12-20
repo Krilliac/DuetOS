@@ -676,6 +676,7 @@ void AmdViInit()
     const u32 units = amdvi::AmdViSelectIvhdUnits(keys, key_count, selected, kMaxAmdViIommus);
     if (units < key_count)
     {
+        arch::SerialLineGuard line;
         arch::SerialWrite("[amdvi] ivhd blocks=");
         SerialWriteDec(key_count);
         arch::SerialWrite(" units=");
@@ -1048,6 +1049,7 @@ u32 DrainEventsImpl(AmdViIommuInfo& info, amdvi::AmdViEvent* last_out, bool* ove
 #if !defined(DUETOS_HOST_TEST)
         if (log_serial)
         {
+            arch::SerialLineGuard line;
             arch::SerialWrite("[amdvi] EVENT ");
             arch::SerialWrite(EventCodeName(ev.code));
             arch::SerialWrite(" devid=");
@@ -1172,6 +1174,7 @@ void ReportIrqDrainedEvents()
     {
         const amdvi::AmdViEvent ev = amdvi::DecodeEvent(__atomic_load_n(&g_deferred_event_q0, __ATOMIC_RELAXED),
                                                         __atomic_load_n(&g_deferred_event_q1, __ATOMIC_RELAXED));
+        arch::SerialLineGuard line;
         arch::SerialWrite("[amdvi] EVENT ");
         arch::SerialWrite(amdvi::EventCodeName(ev.code));
         arch::SerialWrite(" devid=");
@@ -1185,6 +1188,7 @@ void ReportIrqDrainedEvents()
     if (!g_event_irq_reported && __atomic_load_n(&g_event_irq_count, __ATOMIC_RELAXED) != 0ULL)
     {
         g_event_irq_reported = true; // smoke sentinel, once per boot
+        arch::SerialLineGuard line;
         arch::SerialWrite("[amdvi] event irq delivered vector=");
         SerialWriteHex64(__atomic_load_n(&g_event_irq_vector, __ATOMIC_ACQUIRE));
         arch::SerialWrite("\n");
@@ -1195,6 +1199,7 @@ void ReportIrqDrainedEvents()
     if (!g_event_irq_fault_reported && __atomic_load_n(&g_event_irq_fault_count, __ATOMIC_RELAXED) != 0ULL)
     {
         g_event_irq_fault_reported = true; // smoke sentinel, once per boot
+        arch::SerialLineGuard line;
         arch::SerialWrite("[amdvi] event irq drained fault records=");
         SerialWriteDec(static_cast<u32>(__atomic_load_n(&g_event_irq_fault_count, __ATOMIC_RELAXED)));
         arch::SerialWrite("\n");
@@ -1204,6 +1209,7 @@ void ReportIrqDrainedEvents()
     {
         g_event_irq_throttle_reported = throttles;
         ++g_event_irq_throttle_lines;
+        arch::SerialLineGuard line;
         arch::SerialWrite("[amdvi] event irq storm: interrupt masked until this poll, re-armed (throttles=");
         SerialWriteDec(static_cast<u32>(throttles));
         arch::SerialWrite(")\n");
@@ -1361,9 +1367,12 @@ u32 AmdViArmEventIrq()
                                       static_cast<u8>(info.device_id & 0x7u), 0u};
         if (!ProgramIommuMsi(addr, static_cast<u8>(apic_id), vector))
         {
-            arch::SerialWrite("[amdvi] unit has no usable MSI; heartbeat poll devid=");
-            SerialWriteHex64(info.device_id);
-            arch::SerialWrite("\n");
+            {
+                arch::SerialLineGuard line;
+                arch::SerialWrite("[amdvi] unit has no usable MSI; heartbeat poll devid=");
+                SerialWriteHex64(info.device_id);
+                arch::SerialWrite("\n");
+            }
             continue;
         }
         {
@@ -1383,11 +1392,14 @@ u32 AmdViArmEventIrq()
         return 0u;
     }
     __atomic_store_n(&g_event_irq_vector, vector, __ATOMIC_RELEASE);
-    arch::SerialWrite("[amdvi] event irq armed vector=");
-    SerialWriteHex64(vector);
-    arch::SerialWrite(" units=");
-    SerialWriteDec(armed);
-    arch::SerialWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[amdvi] event irq armed vector=");
+        SerialWriteHex64(vector);
+        arch::SerialWrite(" units=");
+        SerialWriteDec(armed);
+        arch::SerialWrite("\n");
+    }
     // Anything logged before EventIntEn raised no interrupt: take it now.
     (void)AmdViPollEvents();
     return armed;

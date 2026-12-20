@@ -2408,6 +2408,7 @@ void VtdFaultPoll()
     {
         g_fault_irq_throttle_reported = throttles;
         ++g_fault_irq_throttle_lines;
+        arch::SerialLineGuard line;
         arch::SerialWrite("[vtd] fault irq storm: interrupt masked until this poll, re-armed (throttles=");
         SerialWriteDec(static_cast<u32>(throttles));
         arch::SerialWrite(")\n");

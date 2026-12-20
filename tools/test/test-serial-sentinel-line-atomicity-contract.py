@@ -86,7 +86,8 @@ def assert_every_occurrence_guarded(case: unittest.TestCase, text: str, needle: 
 
 
 # (file, first write of the line, number of emit sites). Each line is built
-# from several Serial* writes and a CI check (iommu-smoke.sh, ctest-boot-smoke.sh,
+# from several Serial* writes and a CI check (iommu-smoke.sh,
+# iommu-bridge-alias-smoke.sh, ctest-boot-smoke.sh,
 # installer-uefi-boot-smoke.sh, duet-term-live-smoke.sh, diff-boot-smoke.sh)
 # matches it whole, so a task interleaving between the writes breaks the match.
 MULTI_WRITE_SENTINELS = (
@@ -95,8 +96,18 @@ MULTI_WRITE_SENTINELS = (
     ("kernel/core/boot_bringup.cpp", 'SerialWrite("[boot] safety-policy safe=");', 1),
     ("kernel/core/boot_bringup.cpp", 'SerialWrite("[boot] karl=seed=");', 1),
     ("kernel/core/boot_bringup.cpp", 'SerialWrite("[boot] cmdline: \\"");', 1),
-    ("kernel/drivers/iommu/iommu.cpp", 'arch::SerialWrite("[iommu] domain create FAILED bdf=");', 1),
+    # LogDmaRefusal's body: every "domain create FAILED" / "domain REFUSED" /
+    # "alias domain create FAILED" line is emitted here (pinned by
+    # test_iommu_refusal_lines_go_through_the_guarded_helper).
+    ("kernel/drivers/iommu/iommu.cpp", "arch::SerialWrite(what);", 1),
     ("kernel/drivers/iommu/iommu.cpp", 'arch::SerialWrite("[iommu] domain bdf=");', 1),
+    ("kernel/drivers/iommu/iommu.cpp", 'arch::SerialWrite("[iommu] alias bdf=");', 1),
+    (
+        "kernel/drivers/iommu/iommu.cpp",
+        'arch::SerialWrite("[iommu] legacy-identity alias REFUSED (untrusted bridge topology) bdf=");',
+        1,
+    ),
+    ("kernel/drivers/iommu/iommu.cpp", 'arch::SerialWrite(ar.has_value() ? "[iommu] legacy-identity alias="', 1),
     ("kernel/drivers/iommu/iommu.cpp", 'arch::SerialWrite("[iommu] legacy-identity devices=");', 1),
     ("kernel/drivers/iommu/iommu.cpp", 'arch::SerialWrite(r.has_value() ? "[iommu] legacy-identity bdf="', 1),
     ("kernel/drivers/iommu/iommu.cpp", 'arch::SerialWrite("[iommu] DMA fault vendor=");', 1),
@@ -105,6 +116,9 @@ MULTI_WRITE_SENTINELS = (
     ("kernel/drivers/iommu/vtd.cpp", 'arch::SerialWrite("[vtd] intremap ioapic id=");', 2),
     ("kernel/drivers/iommu/ivrs.cpp", 'arch::SerialWrite("[ivrs] ivhd[");', 1),
     ("kernel/drivers/iommu/amdvi.cpp", 'arch::SerialWrite("[amdvi] intremap ioapic id=");', 1),
+    ("kernel/drivers/iommu/amdvi.cpp", 'arch::SerialWrite("[amdvi] event irq armed vector=");', 1),
+    ("kernel/drivers/iommu/amdvi.cpp", 'arch::SerialWrite("[amdvi] event irq delivered vector=");', 1),
+    ("kernel/drivers/iommu/amdvi.cpp", 'arch::SerialWrite("[amdvi] event irq drained fault records=");', 1),
     ("kernel/drivers/storage/block.cpp", 'arch::SerialWrite("[block] registered name=");', 1),
     ("kernel/drivers/storage/block.cpp", 'arch::SerialWrite("[block] unregistered name=");', 1),
     ("kernel/drivers/storage/block.cpp", 'arch::SerialWrite("[block] reattached name=");', 1),
@@ -200,6 +214,26 @@ class SerialSentinelLineAtomicityContract(unittest.TestCase):
         self.assertNotEqual(-1, exit_pos, "TestExit must follow the sentinel")
         # TestExit stays inside the same guard (no scope close before it).
         self.assertEqual(-1, tail[:exit_pos].find("}"), "guard must be held through TestExit")
+
+    def test_iommu_refusal_lines_go_through_the_guarded_helper(self) -> None:
+        """iommu-smoke.sh greps these whole; LogDmaRefusal writes them under one guard."""
+        text = (ROOT / "kernel/drivers/iommu/iommu.cpp").read_text(encoding="utf-8")
+        helper = text.find("void LogDmaRefusal(const char* what,")
+        self.assertNotEqual(-1, helper, "LogDmaRefusal not found")
+        for literal in (
+            '"[iommu] domain create FAILED bdf="',
+            '"[iommu] alias domain create FAILED bdf="',
+            '"[iommu] domain REFUSED (PCI rescan in flight) bdf="',
+            '"[iommu] domain REFUSED (untrusted bridge topology) bdf="',
+            '"[iommu] domain REFUSED (requester id shared with another function) bdf="',
+        ):
+            with self.subTest(literal=literal):
+                pos = text.find(literal)
+                self.assertNotEqual(-1, pos, f"{literal} not found")
+                self.assertEqual(-1, text.find(literal, pos + 1), f"{literal} must appear once")
+                call = text.rfind("LogDmaRefusal(", 0, pos)
+                self.assertGreater(call, helper, f"{literal} is not an argument of a LogDmaRefusal call")
+                self.assertEqual(-1, text.find(";", call, pos), f"{literal} is not an argument of LogDmaRefusal")
 
     def test_multi_write_ci_sentinels_are_guarded(self) -> None:
         for rel, needle, count in MULTI_WRITE_SENTINELS + AARCH64_MULTI_WRITE_SENTINELS:

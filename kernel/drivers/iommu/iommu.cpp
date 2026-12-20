@@ -3232,6 +3232,7 @@ u32 IommuAssignLegacyIdentityDevices()
                     {
                         // Fail closed: no identity at an id a device-controlled
                         // bus-number register may have named.
+                        arch::SerialLineGuard line;
                         arch::SerialWrite("[iommu] legacy-identity alias REFUSED (untrusted bridge topology) bdf=");
                         SerialWriteBdf(bdf);
                         arch::SerialWrite("\n");
@@ -3242,6 +3243,7 @@ u32 IommuAssignLegacyIdentityDevices()
                                                                                 static_cast<u8>((alias >> 3u) & 0x1Fu),
                                                                                 static_cast<u8>(alias & 0x7u))
                                           : AmdViAssignLegacyIdentity(alias);
+                        arch::SerialLineGuard line;
                         arch::SerialWrite(ar.has_value() ? "[iommu] legacy-identity alias="
                                                          : "[iommu] legacy-identity alias FAILED alias=");
                         SerialWriteBdf(alias);
