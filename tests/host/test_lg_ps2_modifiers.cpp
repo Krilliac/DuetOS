@@ -17,15 +17,14 @@
 #include <deque>
 #include <initializer_list>
 
-#define KASSERT(cond, subsystem, message)                                                                              \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        if (!(cond))                                                                                                   \
-        {                                                                                                              \
-            std::fprintf(stderr, "KASSERT %s: %s\n", subsystem, message);                                              \
-            std::exit(1);                                                                                              \
-        }                                                                                                              \
-    } while (0)
+namespace duetos::core
+{
+[[noreturn]] void Panic(const char* subsystem, const char* message)
+{
+    std::fprintf(stderr, "PANIC %s: %s\n", subsystem, message);
+    std::exit(1);
+}
+} // namespace duetos::core
 
 namespace duetos::arch
 {
