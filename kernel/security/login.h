@@ -195,10 +195,7 @@ class DesktopInputLine
     ~DesktopInputLine();
     DesktopInputLine(const DesktopInputLine&) = delete;
     DesktopInputLine& operator=(const DesktopInputLine&) = delete;
-    bool ok() const
-    {
-        return ok_;
-    }
+    bool ok() const { return ok_; }
 
   private:
     u64 task_id_;

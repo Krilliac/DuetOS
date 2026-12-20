@@ -500,7 +500,10 @@ u32 CoalesceSameButtonPackets(PacketT& acc, bool& pending_valid, PacketT& pendin
         // never folded into this one: it is parked like a button edge, so a
         // Remote motion cannot ride in under a Local packet's provenance.
         bool same_line = true;
-        if constexpr (requires { next.source; acc.source; })
+        if constexpr (requires {
+                          next.source;
+                          acc.source;
+                      })
         {
             same_line = (next.source == acc.source);
         }

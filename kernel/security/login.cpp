@@ -243,7 +243,7 @@ SubmitOutcome SubmitCredentialsOrChange()
     // login typed over the drsh desktop channel is a Remote session, which
     // no Local-only desktop authority honours.
     return AuthLoginOn(g_login.username, g_login.password, DesktopInputChannel()) ? SubmitOutcome::Opened
-                                                                                   : SubmitOutcome::Failed;
+                                                                                  : SubmitOutcome::Failed;
 }
 
 // The session is open: drop the one-time password from the console grid
@@ -1098,8 +1098,8 @@ void LoginDesktopScrubSelfTest()
     // Non-destructive: it only checks that the handover scrub table still
     // carries a hook for every desktop app that keeps session state. Each
     // hook's behaviour is covered by its own app test.
-    constexpr const char* kRequired[] = {"notes",    "files",  "calendar", "browser",
-                                         "terminal", "calculator", "notify", "clipboard"};
+    constexpr const char* kRequired[] = {"notes",    "files",      "calendar", "browser",
+                                         "terminal", "calculator", "notify",   "clipboard"};
     u32 fail = 0;
     u32 bit = 1;
     for (const char* name : kRequired)

@@ -48,8 +48,8 @@ int main()
         Check(UserScopedPath("BOOKMARK", u, true, p, sizeof(p)) && std::strcmp(p, want) == 0, "bookmark tmp matches");
     }
     char q[kUserScopePathCap];
-    Check(UserScopedPath("CALENDAR", "alice", false, p, sizeof(p)) && UserScopedPath("CALENDAR", "bob", false, q, sizeof(q)) &&
-              std::strcmp(p, q) != 0,
+    Check(UserScopedPath("CALENDAR", "alice", false, p, sizeof(p)) &&
+              UserScopedPath("CALENDAR", "bob", false, q, sizeof(q)) && std::strcmp(p, q) != 0,
           "distinct users, distinct files");
     Check(UserScopedPath("NOTES", "a/b\\c:d", false, p, sizeof(p)) && std::strchr(p + 6, '/') == nullptr &&
               std::strchr(p, '\\') == nullptr && std::strchr(p, ':') == nullptr,
