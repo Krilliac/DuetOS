@@ -1796,6 +1796,9 @@ void PciMsixMapSelfTest()
     }
     if (ok)
     {
+        // One physical line: a klog line from another context landed inside
+        // the PASS line once and broke the smoke grep (run l18-c3-green3).
+        arch::SerialLineGuard line;
         arch::SerialWrite("[pci-msix-map-selftest] PASS (tables=");
         arch::SerialWriteHex(checked);
         arch::SerialWrite(")\n");

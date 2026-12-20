@@ -95,19 +95,22 @@ void MmioRestartProbe()
         }
     }
 
-    arch::SerialLineGuard line;
     if (restarted != 0 && leaked == 0)
     {
+        arch::SerialLineGuard line;
         arch::SerialWrite("[mmio-restart-probe] PASS (restarted=");
         arch::SerialWriteHex(restarted);
         arch::SerialWrite(")\n");
         return;
     }
-    arch::SerialWrite("[mmio-restart-probe] FAIL (restarted=");
-    arch::SerialWriteHex(restarted);
-    arch::SerialWrite(" leaked=");
-    arch::SerialWriteHex(leaked);
-    arch::SerialWrite(")\n");
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[mmio-restart-probe] FAIL (restarted=");
+        arch::SerialWriteHex(restarted);
+        arch::SerialWrite(" leaked=");
+        arch::SerialWriteHex(leaked);
+        arch::SerialWrite(")\n");
+    }
     KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x4D52u /* 'MR' */);
 }
 
