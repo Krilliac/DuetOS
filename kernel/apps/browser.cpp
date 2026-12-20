@@ -9424,8 +9424,8 @@ void BrowserLogoutSelfTest()
     };
     if (tr != nullptr)
     {
-        bool leaked = tr->history_count != 0 || leaks_victim(tr->url) || leaks_victim(tr->status) ||
-                      leaks_victim(tr->page_url);
+        bool leaked =
+            tr->history_count != 0 || leaks_victim(tr->url) || leaks_victim(tr->status) || leaks_victim(tr->page_url);
         for (u32 h = 0; h < kHistoryCap; ++h)
             leaked = leaked || leaks_victim(tr->history[h]);
         if (leaked)
