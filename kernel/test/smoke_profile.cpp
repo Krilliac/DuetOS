@@ -209,9 +209,12 @@ SmokeProfile SmokeProfileInit(const char* cmdline)
                 if (TokenMatches(stall_val, stall_end, core::PhaseName(static_cast<core::Phase>(i))))
                 {
                     diag::BootObserveSetStallPhase(static_cast<core::Phase>(i));
-                    arch::SerialWrite("[smoke] boot-stall armed for phase=");
-                    arch::SerialWrite(core::PhaseName(static_cast<core::Phase>(i)));
-                    arch::SerialWrite("\n");
+                    {
+                        arch::SerialLineGuard line;
+                        arch::SerialWrite("[smoke] boot-stall armed for phase=");
+                        arch::SerialWrite(core::PhaseName(static_cast<core::Phase>(i)));
+                        arch::SerialWrite("\n");
+                    }
                     break;
                 }
             }
@@ -411,9 +414,12 @@ void SmokeProfileSleepAndExit()
     // line is the boundary marker the next-iteration analysis
     // greps for to localise "before SleepAndExit" vs
     // "inside SleepAndExit".
-    arch::SerialWrite("[smoke] entered SleepAndExit profile=");
-    arch::SerialWrite(SmokeProfileName(g_profile));
-    arch::SerialWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[smoke] entered SleepAndExit profile=");
+        arch::SerialWrite(SmokeProfileName(g_profile));
+        arch::SerialWrite("\n");
+    }
 
     // Debug injection (boot-stall=smoke-tail): deterministically
     // exercise the structured wedge → STUCK → TestExit → harness
@@ -443,6 +449,7 @@ void SmokeProfileSleepAndExit()
     // wiki/tooling/Coding-Standards.md).
     {
         const auto stats = sched::SchedStatsRead();
+        arch::SerialLineGuard line;
         arch::SerialWrite("[smoke] sched stats at entry: live=");
         arch::SerialWriteHex(stats.tasks_live);
         arch::SerialWrite(" sleeping=");

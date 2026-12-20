@@ -6,6 +6,7 @@
 #include "arch/aarch64/hw/percpu.h"
 #include "arch/aarch64/hw/sched.h"
 #include "arch/aarch64/hw/user.h"
+#include "arch/arch_serial.h"
 
 /*
  * DuetOS - AArch64 lazy FP/SIMD context switching (see fpsimd.h).
@@ -168,23 +169,26 @@ bool FpSelfTest()
     // 40 yields each, alternating on one CPU: every round re-traps.
     const bool ok = !ra.killed && !rb.killed && ra.exit_code == 0 && rb.exit_code == 0 && ra.yields == 42 &&
                     rb.yields == 42 && traps >= 80 && saves >= 80 && s1.states - s0.states == 2;
-    ConsoleWrite(ok ? "[fpsimd] lazy FP PASS: " : "[fpsimd] lazy FP FAIL: ");
-    ConsoleWrite("2 EL0 processes on CPU ");
-    ConsoleWriteDec(cpu);
-    ConsoleWrite(" (pids ");
-    ConsoleWriteDec(ra.pid);
-    ConsoleWrite(", ");
-    ConsoleWriteDec(rb.pid);
-    ConsoleWrite(") x 40 FP rounds with yields kept V1-V30, FPCR rounding mode and FPSR.IXC; FADD sums 10.0 / 20.0 "
-                 "exact (exit ");
-    ConsoleWriteDec(static_cast<u64>(ra.exit_code));
-    ConsoleWrite("/");
-    ConsoleWriteDec(static_cast<u64>(rb.exit_code));
-    ConsoleWrite("); ");
-    ConsoleWriteDec(traps);
-    ConsoleWrite(" first-use traps, ");
-    ConsoleWriteDec(saves);
-    ConsoleWrite(" switch-out saves\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite(ok ? "[fpsimd] lazy FP PASS: " : "[fpsimd] lazy FP FAIL: ");
+        ConsoleWrite("2 EL0 processes on CPU ");
+        ConsoleWriteDec(cpu);
+        ConsoleWrite(" (pids ");
+        ConsoleWriteDec(ra.pid);
+        ConsoleWrite(", ");
+        ConsoleWriteDec(rb.pid);
+        ConsoleWrite(") x 40 FP rounds with yields kept V1-V30, FPCR rounding mode and FPSR.IXC; FADD sums 10.0 / 20.0 "
+                     "exact (exit ");
+        ConsoleWriteDec(static_cast<u64>(ra.exit_code));
+        ConsoleWrite("/");
+        ConsoleWriteDec(static_cast<u64>(rb.exit_code));
+        ConsoleWrite("); ");
+        ConsoleWriteDec(traps);
+        ConsoleWrite(" first-use traps, ");
+        ConsoleWriteDec(saves);
+        ConsoleWrite(" switch-out saves\n");
+    }
     return ok;
 }
 

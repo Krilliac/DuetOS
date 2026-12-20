@@ -654,17 +654,20 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
             duetos::drivers::storage::NvmeSetNoDiskWrite(true);
             duetos::drivers::storage::AhciSetNoDiskWrite(true);
         }
-        SerialWrite("[boot] safety-policy safe=");
-        SerialWrite(policy.safe_mode ? "1" : "0");
-        SerialWrite(" nomodeset=");
-        SerialWrite(policy.nomodeset ? "1" : "0");
-        SerialWrite(" no_disk_write=");
-        SerialWrite(policy.no_disk_write ? "1" : "0");
-        SerialWrite(" hw_probe=");
-        SerialWrite(policy.hw_probe ? "1" : "0");
-        SerialWrite(" iommu=");
-        SerialWrite(duetos::core::BootIommuModeName(policy.iommu_mode));
-        SerialWrite("\n");
+        {
+            duetos::arch::SerialLineGuard line;
+            SerialWrite("[boot] safety-policy safe=");
+            SerialWrite(policy.safe_mode ? "1" : "0");
+            SerialWrite(" nomodeset=");
+            SerialWrite(policy.nomodeset ? "1" : "0");
+            SerialWrite(" no_disk_write=");
+            SerialWrite(policy.no_disk_write ? "1" : "0");
+            SerialWrite(" hw_probe=");
+            SerialWrite(policy.hw_probe ? "1" : "0");
+            SerialWrite(" iommu=");
+            SerialWrite(duetos::core::BootIommuModeName(policy.iommu_mode));
+            SerialWrite("\n");
+        }
     }
 
     // Parse the learned-autonomic-policy knobs from the same cmdline
@@ -690,48 +693,51 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     // when crash reports come in from different builds. The
     // sub-knobs match the ones declared in CMakeLists.txt and
     // surfaced by build_config.h.
-    SerialWrite("[boot] DuetOS build flavor: ");
-    SerialWrite(duetos::core::BuildFlavorName());
-    if constexpr (duetos::core::kAssertsEnabled)
     {
-        SerialWrite(" +asserts");
+        duetos::arch::SerialLineGuard line;
+        SerialWrite("[boot] DuetOS build flavor: ");
+        SerialWrite(duetos::core::BuildFlavorName());
+        if constexpr (duetos::core::kAssertsEnabled)
+        {
+            SerialWrite(" +asserts");
+        }
+        if constexpr (duetos::core::kBootSelfTests)
+        {
+            SerialWrite(" +selftests");
+        }
+        if constexpr (duetos::core::kLockOrderAudit)
+        {
+            SerialWrite(" +lockaudit");
+        }
+        if constexpr (duetos::core::kCapAuditMode == duetos::core::CapAuditMode::Full)
+        {
+            SerialWrite(" +capaudit=full");
+        }
+        else if constexpr (duetos::core::kCapAuditMode == duetos::core::CapAuditMode::Sample)
+        {
+            SerialWrite(" +capaudit=sample");
+        }
+        if constexpr (duetos::core::kUbsanRuntime)
+        {
+            SerialWrite(" +ubsan");
+        }
+        if constexpr (duetos::core::kKasanDiagnostics)
+        {
+            SerialWrite(" +kasan");
+        }
+        if constexpr (duetos::core::kKaslrEnabled)
+        {
+            SerialWrite(" +kaslr");
+        }
+        if constexpr (duetos::core::kKlogCompileFloor == 0)
+        {
+            // Trace-level call sites compiled in. Worth surfacing —
+            // operators looking at a forensic-release banner expect to
+            // see this so they know `loglevel t` will produce output.
+            SerialWrite(" +trace");
+        }
+        SerialWrite("\n");
     }
-    if constexpr (duetos::core::kBootSelfTests)
-    {
-        SerialWrite(" +selftests");
-    }
-    if constexpr (duetos::core::kLockOrderAudit)
-    {
-        SerialWrite(" +lockaudit");
-    }
-    if constexpr (duetos::core::kCapAuditMode == duetos::core::CapAuditMode::Full)
-    {
-        SerialWrite(" +capaudit=full");
-    }
-    else if constexpr (duetos::core::kCapAuditMode == duetos::core::CapAuditMode::Sample)
-    {
-        SerialWrite(" +capaudit=sample");
-    }
-    if constexpr (duetos::core::kUbsanRuntime)
-    {
-        SerialWrite(" +ubsan");
-    }
-    if constexpr (duetos::core::kKasanDiagnostics)
-    {
-        SerialWrite(" +kasan");
-    }
-    if constexpr (duetos::core::kKaslrEnabled)
-    {
-        SerialWrite(" +kaslr");
-    }
-    if constexpr (duetos::core::kKlogCompileFloor == 0)
-    {
-        // Trace-level call sites compiled in. Worth surfacing —
-        // operators looking at a forensic-release banner expect to
-        // see this so they know `loglevel t` will produce output.
-        SerialWrite(" +trace");
-    }
-    SerialWrite("\n");
 
     // KARL — Kernel Address Randomized Link. When ON, the kernel's
     // per-TU link order was randomized with the printed seed; a
@@ -742,9 +748,12 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     // the kernel ELF suffices.
     if constexpr (duetos::core::kKarlEnabled)
     {
-        SerialWrite("[boot] karl=seed=");
-        SerialWriteHex(duetos::core::kKarlBuildSeed);
-        SerialWrite("\n");
+        {
+            duetos::arch::SerialLineGuard line;
+            SerialWrite("[boot] karl=seed=");
+            SerialWriteHex(duetos::core::kKarlBuildSeed);
+            SerialWrite("\n");
+        }
     }
     else
     {
@@ -5173,9 +5182,12 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     const char* cmdline = FindBootCmdline(multiboot_info);
     if (cmdline != nullptr)
     {
-        SerialWrite("[boot] cmdline: \"");
-        SerialWrite(cmdline);
-        SerialWrite("\"\n");
+        {
+            duetos::arch::SerialLineGuard line;
+            SerialWrite("[boot] cmdline: \"");
+            SerialWrite(cmdline);
+            SerialWrite("\"\n");
+        }
     }
     // panic_wait=gdb cmdline arms the panic-wait gate so a
     // panic later in boot stops for GDB attach instead of

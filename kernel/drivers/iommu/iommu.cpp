@@ -735,9 +735,12 @@ bool IommuRequireEffective()
             // summary prefix first glued the first device line onto it, hiding
             // that device from iommu-smoke.sh's line-anchored class gate.
             const u32 legacy_devices = IommuAssignLegacyIdentityDevices();
-            arch::SerialWrite("[iommu] legacy-identity devices=");
-            SerialWriteDec(legacy_devices);
-            arch::SerialWrite("\n");
+            {
+                arch::SerialLineGuard line;
+                arch::SerialWrite("[iommu] legacy-identity devices=");
+                SerialWriteDec(legacy_devices);
+                arch::SerialWrite("\n");
+            }
         }
     }
 
@@ -3088,17 +3091,20 @@ void ReportFault(const IommuFaultInfo& f, const char* tag, bool log_line, bool s
 #if !defined(DUETOS_HOST_TEST)
     if (log_line)
     {
-        arch::SerialWrite("[iommu] DMA fault vendor=");
-        arch::SerialWrite(f.vendor == IommuVendor::Amd ? "amd" : "intel");
-        arch::SerialWrite(" sid=");
-        SerialWriteBdf(f.sid);
-        arch::SerialWrite(" driver=");
-        arch::SerialWrite(tag != nullptr ? tag : "none");
-        arch::SerialWrite(" addr=");
-        SerialWriteHex64(f.addr);
-        arch::SerialWrite(" reason=");
-        SerialWriteHex8(f.reason);
-        arch::SerialWrite(f.write ? " rw=w\n" : " rw=r\n");
+        {
+            arch::SerialLineGuard line;
+            arch::SerialWrite("[iommu] DMA fault vendor=");
+            arch::SerialWrite(f.vendor == IommuVendor::Amd ? "amd" : "intel");
+            arch::SerialWrite(" sid=");
+            SerialWriteBdf(f.sid);
+            arch::SerialWrite(" driver=");
+            arch::SerialWrite(tag != nullptr ? tag : "none");
+            arch::SerialWrite(" addr=");
+            SerialWriteHex64(f.addr);
+            arch::SerialWrite(" reason=");
+            SerialWriteHex8(f.reason);
+            arch::SerialWrite(f.write ? " rw=w\n" : " rw=r\n");
+        }
         KLOG_WARN_2V("iommu", "DMA fault blocked", "sid", f.sid, "addr", f.addr);
     }
     KLOG_DEBUG_V("iommu", "DMA fault reason", f.reason);
@@ -3196,17 +3202,20 @@ u32 IommuAssignLegacyIdentityDevices()
                 const u16 bdf = EncodeBdf(static_cast<u8>(bus), dev, func);
                 auto r = use_vtd ? vtd_paging::VtdAssignLegacyIdentity(static_cast<u8>(bus), dev, func)
                                  : AmdViAssignLegacyIdentity(bdf);
-                arch::SerialWrite(r.has_value() ? "[iommu] legacy-identity bdf="
-                                                : "[iommu] legacy-identity FAILED bdf=");
-                SerialWriteBdf(bdf);
-                arch::SerialWrite(" class=");
-                SerialWriteHex8(class_code);
-                arch::SerialWrite("/");
-                SerialWriteHex8(subclass);
-                arch::SerialWrite("/");
-                SerialWriteHex8(prog_if);
-                arch::SerialWrite(r.has_value() ? " (driver not converted to a per-device domain)\n"
-                                                : " -- device stays in the unity-only default domain\n");
+                {
+                    arch::SerialLineGuard line;
+                    arch::SerialWrite(r.has_value() ? "[iommu] legacy-identity bdf="
+                                                    : "[iommu] legacy-identity FAILED bdf=");
+                    SerialWriteBdf(bdf);
+                    arch::SerialWrite(" class=");
+                    SerialWriteHex8(class_code);
+                    arch::SerialWrite("/");
+                    SerialWriteHex8(subclass);
+                    arch::SerialWrite("/");
+                    SerialWriteHex8(prog_if);
+                    arch::SerialWrite(r.has_value() ? " (driver not converted to a per-device domain)\n"
+                                                    : " -- device stays in the unity-only default domain\n");
+                }
                 if (r.has_value())
                 {
                     KLOG_WARN_V("iommu", "legacy identity domain for unconverted driver, bdf", bdf);

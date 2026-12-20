@@ -11,6 +11,7 @@
 #include "arch/aarch64/hw/sched.h"
 #include "arch/aarch64/hw/spinlock.h"
 #include "arch/aarch64/hw/timer.h"
+#include "arch/arch_serial.h"
 #include "core/panic.h"
 #include "mm/frame_allocator.h"
 
@@ -169,11 +170,14 @@ u32 SmpBootSecondaries(const PlatformInfo& info)
         ++next;
     }
     const u32 online = CpuCountOnline();
-    ConsoleWrite("[smp] ");
-    ConsoleWriteDec(online);
-    ConsoleWrite(" CPUs online (");
-    ConsoleWriteDec(info.cpu_count);
-    ConsoleWrite(" in the DTB, PSCI CPU_ON)\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite("[smp] ");
+        ConsoleWriteDec(online);
+        ConsoleWrite(" CPUs online (");
+        ConsoleWriteDec(info.cpu_count);
+        ConsoleWrite(" in the DTB, PSCI CPU_ON)\n");
+    }
     return online;
 }
 
@@ -210,17 +214,20 @@ bool SmpSelfTest()
     }
     const u64 want = static_cast<u64>(ncpu) * kHammerIters;
     const bool ok = g_hammer_counter == want && (ncpu == 1 || ipis > ipis0);
-    ConsoleWrite(ok ? "[smp] spinlock contention PASS: " : "[smp] spinlock contention FAIL: ");
-    ConsoleWriteDec(ncpu);
-    ConsoleWrite(" CPUs x ");
-    ConsoleWriteDec(kHammerIters);
-    ConsoleWrite(" locked increments = ");
-    ConsoleWriteDec(g_hammer_counter);
-    ConsoleWrite(" (want ");
-    ConsoleWriteDec(want);
-    ConsoleWrite("); reschedule SGIs received so far: ");
-    ConsoleWriteDec(ipis);
-    ConsoleWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite(ok ? "[smp] spinlock contention PASS: " : "[smp] spinlock contention FAIL: ");
+        ConsoleWriteDec(ncpu);
+        ConsoleWrite(" CPUs x ");
+        ConsoleWriteDec(kHammerIters);
+        ConsoleWrite(" locked increments = ");
+        ConsoleWriteDec(g_hammer_counter);
+        ConsoleWrite(" (want ");
+        ConsoleWriteDec(want);
+        ConsoleWrite("); reschedule SGIs received so far: ");
+        ConsoleWriteDec(ipis);
+        ConsoleWrite("\n");
+    }
     return ok;
 }
 

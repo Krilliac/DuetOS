@@ -205,6 +205,12 @@ add_test(
 )
 
 add_test(
+    NAME serial_sentinel_line_atomicity_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-serial-sentinel-line-atomicity-contract.py"
+)
+
+add_test(
     NAME iphlpapi_socket_abi
     COMMAND Python3::Interpreter
             "${CMAKE_SOURCE_DIR}/../../tools/test/iphlpapi-socket-abi.py"
@@ -348,10 +354,14 @@ add_test(
 # ---------------------------------------------------------------
 
 add_library(host_trace_scope_stub STATIC host_trace_scope_stub.cpp)
+# No-op arch::SerialLineGuard for kernel TUs compiled whole into a host test
+# (auth.cpp, gpu.cpp, block.cpp guard their CI-grepped serial lines). Archive
+# semantics: a test that defines the guard itself never pulls this object in.
+add_library(host_serial_line_guard_stub STATIC host_serial_line_guard_stub.cpp)
 
 add_library(host_test_helper INTERFACE)
 target_include_directories(host_test_helper INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(host_test_helper INTERFACE host_trace_scope_stub)
+target_link_libraries(host_test_helper INTERFACE host_trace_scope_stub host_serial_line_guard_stub)
 
 # ---------------------------------------------------------------
 # Individual test executables. Each test_*.cpp links against

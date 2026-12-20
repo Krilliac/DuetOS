@@ -126,9 +126,12 @@ ROWS=(
 #     another writer. untangle_serial (below) undoes the two shapes that
 #     interleave produces before the line filter runs; the
 #     `[smoke] sched stats at entry:` and `[smoke] entered SleepAndExit`
-#     lines (counts already 0xX-normalised, torn by two unguarded writers
-#     splicing into each other, which cannot be undone) are reduced to
-#     their prefix.
+#     lines (counts already 0xX-normalised) are reduced to their prefix.
+#     Both used to be torn by two unguarded writers splicing into each
+#     other, which cannot be undone; they are SerialLineGuard scopes now
+#     (kernel/test/smoke_profile.cpp, pinned by
+#     test-serial-sentinel-line-atomicity-contract.py), and the prefix
+#     reduction stays as a belt-and-braces normalisation.
 CANON_TAGS='smoke|boot|panic|panic-summary|health|bringup-tail|string-selftest|hexdump-selftest|fs/vfs|hello-pe|hello-winapi|vcruntime140|strings|heap|advapi|perf-counter|heap-resize|calc|files|clock|block|ring3|linux-smoke|linux-elf'
 
 # Repair serial interleave so a sentinel is judged on its own text, not on

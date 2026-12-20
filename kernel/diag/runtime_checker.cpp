@@ -1885,29 +1885,32 @@ void RuntimeCheckerInit()
     // well into boot (we're past SmpStartAps so it is).
     CaptureDiskBaselines();
     g_report.baseline_captured = 1;
-    arch::SerialWrite("[health] baseline cr0=");
-    arch::SerialWriteHex(g_baseline_cr0);
-    arch::SerialWrite(" cr4=");
-    arch::SerialWriteHex(g_baseline_cr4);
-    arch::SerialWrite(" efer=");
-    arch::SerialWriteHex(g_baseline_efer);
-    arch::SerialWrite("\n[health] idt=");
-    arch::SerialWriteHex(g_baseline_idt_hash);
-    arch::SerialWrite(" gdt=");
-    arch::SerialWriteHex(g_baseline_gdt_hash);
-    arch::SerialWrite(" text_spot=");
-    arch::SerialWriteHex(g_baseline_text_spot_hash);
-    arch::SerialWrite(" text_full=");
-    arch::SerialWriteHex(g_baseline_text_full_hash);
-    arch::SerialWrite("\n[health] lstar=");
-    arch::SerialWriteHex(g_baseline_lstar);
-    arch::SerialWrite(" star=");
-    arch::SerialWriteHex(g_baseline_star);
-    arch::SerialWrite(" sysenter_eip=");
-    arch::SerialWriteHex(g_baseline_sysenter_eip);
-    arch::SerialWrite("\n[health] mca_banks=");
-    arch::SerialWriteHex(u64(g_mca_bank_count));
-    arch::SerialWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[health] baseline cr0=");
+        arch::SerialWriteHex(g_baseline_cr0);
+        arch::SerialWrite(" cr4=");
+        arch::SerialWriteHex(g_baseline_cr4);
+        arch::SerialWrite(" efer=");
+        arch::SerialWriteHex(g_baseline_efer);
+        arch::SerialWrite("\n[health] idt=");
+        arch::SerialWriteHex(g_baseline_idt_hash);
+        arch::SerialWrite(" gdt=");
+        arch::SerialWriteHex(g_baseline_gdt_hash);
+        arch::SerialWrite(" text_spot=");
+        arch::SerialWriteHex(g_baseline_text_spot_hash);
+        arch::SerialWrite(" text_full=");
+        arch::SerialWriteHex(g_baseline_text_full_hash);
+        arch::SerialWrite("\n[health] lstar=");
+        arch::SerialWriteHex(g_baseline_lstar);
+        arch::SerialWrite(" star=");
+        arch::SerialWriteHex(g_baseline_star);
+        arch::SerialWrite(" sysenter_eip=");
+        arch::SerialWriteHex(g_baseline_sysenter_eip);
+        arch::SerialWrite("\n[health] mca_banks=");
+        arch::SerialWriteHex(u64(g_mca_bank_count));
+        arch::SerialWrite("\n");
+    }
 }
 
 void RuntimeCheckerTeardown()

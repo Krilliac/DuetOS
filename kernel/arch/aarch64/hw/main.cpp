@@ -23,6 +23,7 @@
 #include "arch/aarch64/hw/virtio.h"
 #include "arch/aarch64/pl011_uart.h"
 #include "arch/aarch64/timer_arm64.h"
+#include "arch/arch_serial.h"
 #include "core/panic.h"
 #include "crypto/sha256.h"
 #include "mm/frame_allocator.h"
@@ -311,11 +312,14 @@ bool BootargsHas(const char* args, const char* word)
 // others are up; the panic path must stop them all and power off.
 void PanicTestMain(void* /*arg*/)
 {
-    ConsoleWrite("[panic-test] duetos.panic_test: panicking on CPU ");
-    ConsoleWriteDec(ThisCpu()->index);
-    ConsoleWrite(" with ");
-    ConsoleWriteDec(CpuCountOnline() - 1);
-    ConsoleWrite(" other CPU(s) online\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite("[panic-test] duetos.panic_test: panicking on CPU ");
+        ConsoleWriteDec(ThisCpu()->index);
+        ConsoleWrite(" with ");
+        ConsoleWriteDec(CpuCountOnline() - 1);
+        ConsoleWrite(" other CPU(s) online\n");
+    }
     core::Panic("panic-test", "deliberate panic (duetos.panic_test)");
 }
 
