@@ -59,13 +59,31 @@ u8 HidKeyboardTranslateModifiers(u8 hid_mod);
 /// modifier-only event (code == kKeyNone) on any modifier-byte
 /// change, then release edges, then press edges — the same order
 /// the live inject path uses. Returns the event count (≤ max). A
-/// null/short arg yields 0.
+/// null/short arg yields 0, and so does a rollover `curr`
+/// (`HidKeyboardReportIsRollover`): its modifier byte and key slots
+/// are not trusted.
 u32 HidKeyboardDiffEvents(const u8 prev[8], const u8 curr[8], KeyEvent* out, u32 max);
 
 /// Diff `prev`→`curr` and push every resulting KeyEvent through
 /// `KeyboardInjectEvent`. This is the transport-neutral entry the
 /// xHCI HID poll task and the Bluetooth HID path both call.
 void HidKeyboardDiffAndInject(const u8 prev[8], const u8 curr[8]);
+
+/// Pure: true when `report` is the keyboard's phantom state: one or more
+/// key slots hold 0x01 (ErrorRollOver, HID 1.11 Appendix B.1), which a boot
+/// keyboard sends in every slot when more keys are down than it can
+/// report. Such a report says "key state unknown", not "keys released".
+/// A null arg yields false.
+bool HidKeyboardReportIsRollover(const u8 report[8]);
+
+/// One step of a boot keyboard's report stream: diff `prev`→`curr`, inject
+/// the events, then make `curr` the new `prev`. A rollover report injects
+/// nothing and leaves `prev` as the last trusted report, so the keys held
+/// across the phantom state are neither released nor pressed twice; a key
+/// that really was released meanwhile is released by the next trusted
+/// report. `prev` is caller-owned per-device state; one caller per device
+/// at a time (the device's poll task).
+void HidKeyboardBootReportStep(u8 prev[8], const u8 curr[8]);
 
 /// Boot-time self-test. Drives canned report transitions through
 /// `HidKeyboardDiffEvents` and KASSERTs the decoded KeyEvents

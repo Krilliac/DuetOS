@@ -299,7 +299,10 @@ void EmitReportLocked(BtHidConnection& c, const u8 report[8])
     {
         duetos::drivers::input::HidKeyboardDiffAndInject(c.prev, report);
     }
-    CopyBytes(c.prev, report, 8);
+    // An ErrorRollOver report yields no events above; keep the last trusted
+    // report as the diff base so held keys are not pressed again after it.
+    if (!duetos::drivers::input::HidKeyboardReportIsRollover(report))
+        CopyBytes(c.prev, report, 8);
     ++c.reports_seen;
 }
 

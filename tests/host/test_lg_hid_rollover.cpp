@@ -101,11 +101,6 @@ bool UsageListContains(const u8* list, u8 count, u8 usage)
     return false;
 }
 
-void HidDiffAndInject(const u8 prev[8], const u8 curr[8])
-{
-    duetos::drivers::input::HidKeyboardDiffAndInject(prev, curr);
-}
-
 #include "lg_hid_report_inject.inc"
 } // namespace duetos::drivers::usb::xhci::internal
 
@@ -129,6 +124,9 @@ void TestDiffIgnoresRolloverReport()
     EXPECT_EQ(duetos::drivers::input::HidKeyboardDiffEvents(kAB, kRollover, ev, 16u), 0u);
     // The modifier byte of a phantom report is not trusted either.
     EXPECT_EQ(duetos::drivers::input::HidKeyboardDiffEvents(kA, kShiftRollover, ev, 16u), 0u);
+    EXPECT_TRUE(duetos::drivers::input::HidKeyboardReportIsRollover(kRollover));
+    EXPECT_FALSE(duetos::drivers::input::HidKeyboardReportIsRollover(kAB));
+    EXPECT_FALSE(duetos::drivers::input::HidKeyboardReportIsRollover(nullptr));
     // A normal release still works.
     EXPECT_EQ(duetos::drivers::input::HidKeyboardDiffEvents(kA, kNone, ev, 16u), 1u);
     EXPECT_TRUE(ev[0].is_release);
@@ -177,11 +175,33 @@ void TestXhciBootPathRolloverRunThenNewKey()
     EXPECT_EQ(g_injected.size(), std::size_t{1});
 }
 
+// The shared step (USB boot path and Bluetooth boot path both follow it).
+void TestBootReportStep()
+{
+    u8 prev[8] = {};
+    g_injected.clear();
+    duetos::drivers::input::HidKeyboardBootReportStep(prev, kAB);
+    EXPECT_EQ(g_injected.size(), std::size_t{2});
+    g_injected.clear();
+    duetos::drivers::input::HidKeyboardBootReportStep(prev, kShiftRollover);
+    EXPECT_EQ(g_injected.size(), std::size_t{0});
+    EXPECT_EQ(prev[0], u8{0});
+    EXPECT_EQ(prev[2], u8{0x04});
+    EXPECT_EQ(prev[3], u8{0x05});
+    duetos::drivers::input::HidKeyboardBootReportStep(prev, kA);
+    EXPECT_EQ(Releases('b'), 1u);
+    EXPECT_EQ(g_injected.size(), std::size_t{1});
+    duetos::drivers::input::HidKeyboardBootReportStep(nullptr, kA); // null guard
+    duetos::drivers::input::HidKeyboardBootReportStep(prev, nullptr);
+    EXPECT_EQ(g_injected.size(), std::size_t{1});
+}
+
 } // namespace
 
 int main()
 {
     TestDiffIgnoresRolloverReport();
+    TestBootReportStep();
     TestXhciBootPathKeepsHeldKeysAcrossRollover();
     TestXhciBootPathRolloverRunThenNewKey();
     duetos::drivers::input::HidKeyboardSelfTest();
