@@ -182,24 +182,39 @@ bool OomInjectionAppliesHere()
 }
 
 // Test-only task-scoped frame accounting (FrameAllocatorTaskAccountingBegin).
-// g_acct_task is the window owner, or null when no window is open. The
-// four counters are bumped with relaxed atomics from any CPU/context;
-// the task_* pair is only ever bumped by the owner in task context, so
-// it is exact. foreign_* is diagnostic and may race with End's read.
+// g_acct_task is the window owner, or null when no window is open.
+//
+// Every field here is written only under g_frame_lock, in the same
+// critical section that moves g_free_count: the public Allocate*/Free*
+// wrappers hold the lock across the *Unaccounted body AND the charge,
+// and Begin/End drain the pools, sample g_free_count and read or reset
+// the counters under it too. So any allocation is either wholly inside
+// the window (bitmap change and charge both seen by End) or wholly
+// outside it. Charging after the unlock instead left a gap (the unlock
+// ends with sti, so a pending tick lands exactly there) in which End
+// could see the g_free_count drop but not the charge, and report a
+// healthy boot as a leak.
+//
+// g_acct_task uses atomics only so the owner's unlocked KASSERT read in
+// End is well defined; it has no concurrent writer while a window is
+// open (only Begin, under the lock, writes it while it is null).
 constinit sched::Task* g_acct_task = nullptr;
 constinit u64 g_acct_task_allocated = 0;
 constinit u64 g_acct_task_freed = 0;
 constinit u64 g_acct_foreign_allocated = 0;
 constinit u64 g_acct_foreign_freed = 0;
+constinit u64 g_acct_free_frames_begin = 0;
 
 // Charge `frames` frames to the open accounting window, if any. Called
 // once per successful public Allocate*/Free* call (never from the
 // internal *Unaccounted helpers, so nested calls are not double
-// counted). IRQ/NMI context is always foreign: CurrentTask() there is
-// whichever task was interrupted, which is not who asked for the frame.
+// counted), with g_frame_lock held and therefore IRQs off: the
+// classification below cannot be split by a preemption or migration.
+// IRQ/NMI context is always foreign: CurrentTask() there is whichever
+// task was interrupted, which is not who asked for the frame.
 inline void AccountFrames(u64 frames, bool allocated)
 {
-    sched::Task* const owner = __atomic_load_n(&g_acct_task, __ATOMIC_ACQUIRE);
+    sched::Task* const owner = __atomic_load_n(&g_acct_task, __ATOMIC_RELAXED);
     if (owner == nullptr)
     {
         return;
@@ -207,7 +222,7 @@ inline void AccountFrames(u64 frames, bool allocated)
     const bool mine = arch::HardIrqNestDepth() == 0 && arch::NmiIstNestDepth() == 0 && sched::CurrentTask() == owner;
     u64* const counter = mine ? (allocated ? &g_acct_task_allocated : &g_acct_task_freed)
                               : (allocated ? &g_acct_foreign_allocated : &g_acct_foreign_freed);
-    __atomic_fetch_add(counter, frames, __ATOMIC_RELAXED);
+    *counter += frames;
 }
 
 // Per-CPU warm pool. Each CPU caches up to kFramePoolDepth recently-
@@ -1198,7 +1213,7 @@ void FrameAllocatorBuildNumaRanges()
 
 static core::Result<PhysAddr> AllocateFrameInRangeUnaccounted(PhysAddr max_phys)
 {
-    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
+    // Caller (the public wrapper below) holds g_frame_lock.
     u64 max_frames = g_bitmap_frames;
     if (max_phys != 0)
     {
@@ -1256,6 +1271,7 @@ PhysAddr ProcessAndReturnFrame(u64 frame, u8 node)
 
 static core::Result<PhysAddr> AllocateFrameNodeUnaccounted(u8 node)
 {
+    // Caller (the public wrapper below, or AllocateFrameUnaccounted) holds g_frame_lock.
     if (OomInjectionAppliesHere())
     {
         if (g_fail_after == 1)
@@ -1318,7 +1334,7 @@ static core::Result<PhysAddr> AllocateFrameNodeUnaccounted(u8 node)
 
 static core::Result<PhysAddr> AllocateFrameUnaccounted()
 {
-    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
+    // Caller (the public wrapper below) holds g_frame_lock.
     // ---- Per-CPU warm pool fast path ------------------------------
     // Skip when OOM injection is active so the test counter still
     // drives the failing leg the slow path is meant to exercise.
@@ -1464,7 +1480,7 @@ static core::Result<PhysAddr> AllocateFrameUnaccounted()
 
 static void FreeFrameUnaccounted(PhysAddr frame)
 {
-    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
+    // Caller (the public wrapper below) holds g_frame_lock.
     if (frame == kNullFrame)
     {
         return; // Freeing a null pointer is a no-op, matches convention.
@@ -1636,7 +1652,7 @@ void FrameAllocatorDrainPools()
 
 static core::Result<PhysAddr> AllocateContiguousFramesUnaccounted(u64 count)
 {
-    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
+    // Caller (the public wrapper below) holds g_frame_lock.
     if (count == 0)
     {
         return core::Err{core::ErrorCode::InvalidArgument};
@@ -1702,7 +1718,7 @@ static core::Result<PhysAddr> AllocateContiguousFramesUnaccounted(u64 count)
 
 static core::Result<PhysAddr> AllocateContiguousFramesInRangeUnaccounted(u64 count, PhysAddr max_phys)
 {
-    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
+    // Caller (the public wrapper below) holds g_frame_lock.
     if (count == 0)
     {
         return core::Err{core::ErrorCode::InvalidArgument};
@@ -1755,7 +1771,7 @@ static core::Result<PhysAddr> AllocateContiguousFramesInRangeUnaccounted(u64 cou
 
 static void FreeContiguousFramesUnaccounted(PhysAddr base, u64 count)
 {
-    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
+    // Caller (the public wrapper below) holds g_frame_lock.
     if (base == kNullFrame || count == 0)
     {
         return;
@@ -1790,9 +1806,16 @@ static void FreeContiguousFramesUnaccounted(PhysAddr base, u64 count)
 // -> AllocateFrame, the hint-wrap retry) only through the *Unaccounted
 // names, so each public call charges the task-scoped accounting window
 // exactly once, for exactly the frames it handed out or took back.
+//
+// Each wrapper takes g_frame_lock (recursively: a caller that already
+// holds it, such as the NUMA self-test, nests) and keeps it across both
+// the body and AccountFrames, so the g_free_count change and the charge
+// are one critical section. See g_acct_task for why that matters. This
+// is the only lock acquire on the path; the bodies no longer take it.
 
 core::Result<PhysAddr> AllocateFrameInRange(PhysAddr max_phys)
 {
+    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
     auto r = AllocateFrameInRangeUnaccounted(max_phys);
     if (r)
     {
@@ -1803,6 +1826,7 @@ core::Result<PhysAddr> AllocateFrameInRange(PhysAddr max_phys)
 
 core::Result<PhysAddr> AllocateFrameNode(u8 node)
 {
+    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
     auto r = AllocateFrameNodeUnaccounted(node);
     if (r)
     {
@@ -1813,6 +1837,7 @@ core::Result<PhysAddr> AllocateFrameNode(u8 node)
 
 core::Result<PhysAddr> AllocateFrame()
 {
+    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
     auto r = AllocateFrameUnaccounted();
     if (r)
     {
@@ -1823,6 +1848,7 @@ core::Result<PhysAddr> AllocateFrame()
 
 void FreeFrame(PhysAddr frame)
 {
+    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
     FreeFrameUnaccounted(frame);
     if (frame != kNullFrame)
     {
@@ -1832,6 +1858,7 @@ void FreeFrame(PhysAddr frame)
 
 core::Result<PhysAddr> AllocateContiguousFrames(u64 count)
 {
+    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
     auto r = AllocateContiguousFramesUnaccounted(count);
     if (r)
     {
@@ -1842,6 +1869,7 @@ core::Result<PhysAddr> AllocateContiguousFrames(u64 count)
 
 core::Result<PhysAddr> AllocateContiguousFramesInRange(u64 count, PhysAddr max_phys)
 {
+    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
     auto r = AllocateContiguousFramesInRangeUnaccounted(count, max_phys);
     if (r)
     {
@@ -1852,6 +1880,7 @@ core::Result<PhysAddr> AllocateContiguousFramesInRange(u64 count, PhysAddr max_p
 
 void FreeContiguousFrames(PhysAddr base, u64 count)
 {
+    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
     FreeContiguousFramesUnaccounted(base, count);
     if (base != kNullFrame && count != 0)
     {
@@ -1866,34 +1895,42 @@ bool FrameAllocatorTaskAccountingBegin()
     {
         return false;
     }
-    // Claim the single window slot first; zero the counters only once we
-    // own it, so a racing Begin can never reset a live window. Charges
-    // that land between the claim and the zeroing are dropped, and the
-    // caller has not sampled anything yet, so none of them belong to it.
-    sched::Task* expected = nullptr;
-    if (!__atomic_compare_exchange_n(&g_acct_task, &expected, self, /*weak=*/false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+    // One critical section: claim the single window slot, drain every
+    // per-CPU pool into the bitmap, zero the counters and sample
+    // g_free_count. No allocation or free can straddle the sample.
+    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
+    if (__atomic_load_n(&g_acct_task, __ATOMIC_RELAXED) != nullptr)
     {
         return false;
     }
-    __atomic_store_n(&g_acct_task_allocated, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_acct_task_freed, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_acct_foreign_allocated, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_acct_foreign_freed, 0, __ATOMIC_RELAXED);
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    FrameAllocatorDrainPools();
+    g_acct_task_allocated = 0;
+    g_acct_task_freed = 0;
+    g_acct_foreign_allocated = 0;
+    g_acct_foreign_freed = 0;
+    g_acct_free_frames_begin = g_free_count;
+    __atomic_store_n(&g_acct_task, self, __ATOMIC_RELAXED);
     return true;
 }
 
 FrameTaskAccounting FrameAllocatorTaskAccountingEnd()
 {
-    KASSERT(__atomic_load_n(&g_acct_task, __ATOMIC_ACQUIRE) == sched::CurrentTask(), "mm/frame_allocator",
+    // Owner-only read: nothing else writes g_acct_task while it is ours.
+    KASSERT(__atomic_load_n(&g_acct_task, __ATOMIC_RELAXED) == sched::CurrentTask(), "mm/frame_allocator",
             "FrameAllocatorTaskAccountingEnd by a task that does not own the window");
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    // Mirror of Begin: drain, sample g_free_count, read the counters and
+    // close the window in one critical section, so every frame the end
+    // sample sees leave the bitmap is already charged.
+    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
+    FrameAllocatorDrainPools();
     FrameTaskAccounting out{};
-    out.task_allocated = __atomic_load_n(&g_acct_task_allocated, __ATOMIC_RELAXED);
-    out.task_freed = __atomic_load_n(&g_acct_task_freed, __ATOMIC_RELAXED);
-    out.foreign_allocated = __atomic_load_n(&g_acct_foreign_allocated, __ATOMIC_RELAXED);
-    out.foreign_freed = __atomic_load_n(&g_acct_foreign_freed, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_acct_task, static_cast<sched::Task*>(nullptr), __ATOMIC_RELEASE);
+    out.task_allocated = g_acct_task_allocated;
+    out.task_freed = g_acct_task_freed;
+    out.foreign_allocated = g_acct_foreign_allocated;
+    out.foreign_freed = g_acct_foreign_freed;
+    out.free_frames_begin = g_acct_free_frames_begin;
+    out.free_frames_end = g_free_count;
+    __atomic_store_n(&g_acct_task, static_cast<sched::Task*>(nullptr), __ATOMIC_RELAXED);
     return out;
 }
 

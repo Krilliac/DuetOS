@@ -903,8 +903,15 @@ void ElfLoaderUnwindSelfTest()
     //    so a drop larger than the foreign allocation count is a leak
     //    even when (1) balanced. With no foreign allocation this is the
     //    old exact check. A gain is background frees (reaper, ...).
-    auto check_no_leak = [](u64 before, u64 after, const FrameTaskAccounting& acct, const char* tag)
+    //    Begin/End take both free-count samples in the same allocator
+    //    critical section as the counters, and every allocation charges
+    //    itself before it drops the allocator lock, so a foreign
+    //    allocation that lowered the end sample is always counted, even
+    //    if its task was preempted right after the allocation.
+    auto check_no_leak = [](const FrameTaskAccounting& acct, const char* tag)
     {
+        const u64 before = acct.free_frames_begin;
+        const u64 after = acct.free_frames_end;
         const bool task_leak = acct.task_allocated > acct.task_freed;
         const u64 drop = (after < before) ? before - after : 0;
         const bool global_leak = drop > acct.foreign_allocated;
@@ -959,22 +966,19 @@ void ElfLoaderUnwindSelfTest()
         }
     };
 
-    // Sample free-frame count BEFORE AddressSpaceCreate so the post-
-    // release balance includes the PML4 frame returned by Release.
-    // Otherwise free_after would be +1 vs free_before because Release
-    // returns a frame Create allocated outside the test's window.
+    // Open the window (and sample the free-frame count) BEFORE
+    // AddressSpaceCreate so the post-release balance includes the PML4
+    // frame returned by Release. Otherwise the end sample would be +1
+    // vs the begin sample because Release returns a frame Create
+    // allocated outside the test's window.
     //
-    // Drain per-CPU warm pools first. `FreeFramesCount` reports
-    // bitmap-free frames only; pool-resident frames count as USED.
-    // Without draining, the pre/post diff is dominated by frames
-    // that drift in and out of the pool (AS create may pop from
-    // pool; AS release pushes back into pool), making the balance
-    // non-deterministic. Draining BOTH before sampling AND before
-    // the final sample collapses pool state into the bitmap so the
-    // diff reflects real allocation drift.
+    // Begin and End drain the per-CPU warm pools before sampling.
+    // `FreeFramesCount` reports bitmap-free frames only; pool-resident
+    // frames count as USED. Without draining, the pre/post diff is
+    // dominated by frames that drift in and out of the pool (AS create
+    // may pop from pool; AS release pushes back into pool), making the
+    // balance non-deterministic.
     begin_accounting();
-    FrameAllocatorDrainPools();
-    const u64 free_before = FreeFramesCount();
 
     auto as_r = AddressSpaceCreate(/*frame_budget=*/64);
     if (!as_r)
@@ -1042,14 +1046,10 @@ void ElfLoaderUnwindSelfTest()
     }
 
     // The address space itself still owns its PML4/PDPT/PD frames; tear
-    // it down before sampling FreeFramesCount.
+    // it down before closing the window. End drains the pools again, so
+    // frames Release pushed into a warm pool show up in its sample.
     AddressSpaceRelease(as);
-
-    // Drain pools again so any frames Release pushed into the warm
-    // pool (instead of the bitmap) show up in the free count.
-    FrameAllocatorDrainPools();
-    const u64 free_after = FreeFramesCount();
-    check_no_leak(free_before, free_after, FrameAllocatorTaskAccountingEnd(), "oom-midsegment");
+    check_no_leak(FrameAllocatorTaskAccountingEnd(), "oom-midsegment");
 
     // -----------------------------------------------------------
     // Case 2 — image larger than the old fixed 1024-VA tracker,
@@ -1069,8 +1069,6 @@ void ElfLoaderUnwindSelfTest()
     write_u64(ph + 40, 0x500000); // p_memsz: 5 MiB → 1280 mapped pages
 
     begin_accounting();
-    FrameAllocatorDrainPools();
-    const u64 free_before_big = FreeFramesCount();
 
     auto as_big_r = AddressSpaceCreate(/*frame_budget=*/64);
     if (!as_big_r)
@@ -1097,9 +1095,7 @@ void ElfLoaderUnwindSelfTest()
     }
 
     AddressSpaceRelease(as_big);
-    FrameAllocatorDrainPools();
-    const u64 free_after_big = FreeFramesCount();
-    check_no_leak(free_before_big, free_after_big, FrameAllocatorTaskAccountingEnd(), "oversize-budget-refusal");
+    check_no_leak(FrameAllocatorTaskAccountingEnd(), "oversize-budget-refusal");
 
     SerialWrite("[elf-test] unwind-guard PASS\n");
 }

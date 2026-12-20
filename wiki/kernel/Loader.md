@@ -118,6 +118,17 @@ test is switched out (CI #503 lost one 1024x768 surface, 0x300 frames,
 that way). A drop fully covered by foreign allocations logs a WARN and
 fires the `loader.elf_unwind_smp_noise` probe.
 
+The global check is only sound because the counts and the free-count
+samples agree: each public `Allocate*` / `Free*` call charges its frames
+while it still holds the frame-allocator lock, in the same critical
+section that changes the free count, and `Begin` / `End` drain the
+per-CPU pools and take the before/after samples (`free_frames_begin` /
+`free_frames_end`) under that lock too. An earlier version charged after
+the unlock, and the unlock re-enables interrupts, so a pending timer tick
+could switch the allocating task out between the count drop and the
+charge; the test then saw an uncharged drop and panicked a leak-free
+boot.
+
 `ElfLoad` is the segment-mapping path the
 [process spawn](Process-Model.md#process-spawn) entry points
 (`SpawnElfFile` / `SpawnElfLinux`) build on; the structural validators

@@ -28,6 +28,16 @@ WHY
       3. The per-address-space page-count check stays.
     Widening a tolerance would blind the check, so a slack bump must not
     pass this contract.
+
+    2026-12-20 review: the first version charged frames AFTER the allocator
+    lock was dropped, and the test sampled FreeFramesCount() outside it. The
+    unlock ends with sti, so a tick pending during a long contiguous scan
+    could preempt the allocating task between its g_free_count drop and its
+    charge; the test task then sampled, closed the window, and (2) panicked a
+    leak-free boot. Now every public Allocate*/Free* wrapper holds
+    g_frame_lock across the body AND the charge, and Begin/End drain the
+    pools and sample the free count in that same lock, so (2) only ever sees
+    allocations that are already charged.
 """
 
 from __future__ import annotations
@@ -91,17 +101,23 @@ class TaskScopedOracle(unittest.TestCase):
     def test_every_window_is_task_scoped(self) -> None:
         body = selftest_body()
         # Two measured windows (oom-midsegment, oversize-budget-refusal),
-        # each opened before its first FreeFramesCount() sample and closed
-        # into its own check_no_leak call.
+        # each closed into its own check_no_leak call.
         self.assertEqual(body.count("begin_accounting();"), 2)
         self.assertEqual(
-            len(re.findall(r"check_no_leak\([^;]*FrameAllocatorTaskAccountingEnd\(\)", body)), 2,
+            len(re.findall(r"check_no_leak\(FrameAllocatorTaskAccountingEnd\(\)", body)), 2,
             "each leak check must consume the counts of its own window",
         )
-        for sample in ("const u64 free_before = FreeFramesCount();",
-                       "const u64 free_before_big = FreeFramesCount();"):
-            i_sample = body.index(sample)
-            self.assertNotEqual(body.rfind("begin_accounting();", 0, i_sample), -1, sample)
+
+    def test_free_count_samples_come_from_the_window(self) -> None:
+        # The before/after free counts must be the ones Begin/End took under
+        # the allocator lock. A FreeFramesCount() call in the test samples
+        # outside that lock and reopens the check-then-use race.
+        body = selftest_body()
+        self.assertIsNone(re.search(r"(?<!// )FreeFramesCount\(\);", body),
+                          "the test must not sample FreeFramesCount() itself")
+        checker = leak_checker()
+        self.assertIn("acct.free_frames_begin", checker)
+        self.assertIn("acct.free_frames_end", checker)
 
     def test_window_unavailable_is_a_hard_failure(self) -> None:
         body = selftest_body()
@@ -170,6 +186,33 @@ class AllocatorAccounting(unittest.TestCase):
             body = function_body(ALLOC, "\n" + signature)
             self.assertIn(impl + "(", body, signature)
             self.assertEqual(body.count("AccountFrames("), 1, signature)
+
+    def test_charge_is_in_the_same_critical_section_as_the_count_change(self) -> None:
+        # The wrapper's own guard, declared first, spans the body call and
+        # the charge, so the charge happens before the unlock (and its sti).
+        guard = "sync::SpinLockRecursiveGuard g_lock(g_frame_lock);"
+        for signature, impl in self.PUBLIC:
+            body = function_body(ALLOC, "\n" + signature)
+            first_stmt = body[1:].lstrip().split("\n", 1)[0]
+            self.assertEqual(first_stmt, guard, signature + " must take g_frame_lock first")
+            self.assertLess(body.index(guard), body.index(impl + "("), signature)
+            self.assertLess(body.index(impl + "("), body.index("AccountFrames("), signature)
+            self.assertNotIn("SpinLockRelease", body, signature)
+
+    def test_window_samples_are_taken_under_the_allocator_lock(self) -> None:
+        guard = "sync::SpinLockRecursiveGuard g_lock(g_frame_lock);"
+        begin = function_body(ALLOC, "\nbool FrameAllocatorTaskAccountingBegin()\n{")
+        end = function_body(ALLOC, "\nFrameTaskAccounting FrameAllocatorTaskAccountingEnd()\n{")
+        for name, body, sample in (("Begin", begin, "g_acct_free_frames_begin = g_free_count;"),
+                                   ("End", end, "out.free_frames_end = g_free_count;")):
+            self.assertIn(guard, body, name)
+            self.assertIn("FrameAllocatorDrainPools();", body, name)
+            self.assertIn(sample, body, name)
+            self.assertLess(body.index(guard), body.index("FrameAllocatorDrainPools();"), name)
+            self.assertLess(body.index("FrameAllocatorDrainPools();"), body.index(sample), name)
+        self.assertLess(end.index(guard), end.index("out.foreign_allocated = g_acct_foreign_allocated;"))
+        self.assertIn("u64 free_frames_begin;", ALLOC_H)
+        self.assertIn("u64 free_frames_end;", ALLOC_H)
 
     def test_internal_bodies_never_call_a_public_entry_point(self) -> None:
         # A body calling the public (charging) name would double count.

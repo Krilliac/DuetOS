@@ -187,12 +187,22 @@ u64 FrameAllocatorGetFailAfter();
 /// Allocate*/Free* API, so per-CPU pool traffic and pool drains do not
 /// show up. A freed frame the allocator keeps out of circulation (a
 /// hardware-poisoned frame) still counts as freed by its caller.
+///
+/// free_frames_begin / free_frames_end are FreeFramesCount() sampled by
+/// Begin and End after draining every per-CPU pool, in the same
+/// g_frame_lock critical section as the counters, and every Allocate*/
+/// Free* call charges its frames in the critical section that moves the
+/// free count. So the counts and the two samples are consistent: an
+/// allocation that lowered free_frames_end is always in task_allocated
+/// or foreign_allocated, on any CPU count.
 struct FrameTaskAccounting
 {
     u64 task_allocated;
     u64 task_freed;
     u64 foreign_allocated;
     u64 foreign_freed;
+    u64 free_frames_begin;
+    u64 free_frames_end;
 };
 
 /// Test-only. Open a task-scoped accounting window for the calling task.
@@ -205,12 +215,16 @@ struct FrameTaskAccounting
 /// window, even on one CPU, so self-tests use these counts instead.
 /// Mirrors the task scoping of FrameAllocatorSetFailAfter.
 ///
-/// Cost while no window is open: one relaxed load and a not-taken
-/// branch per successful Allocate*/Free* call.
+/// Begin drains the per-CPU pools and records free_frames_begin.
+///
+/// Cost while no window is open: one load and a not-taken branch per
+/// successful Allocate*/Free* call, inside the g_frame_lock critical
+/// section the call already holds.
 bool FrameAllocatorTaskAccountingBegin();
 
 /// Close the window opened by FrameAllocatorTaskAccountingBegin and
-/// return its counts. Must be called by the task that opened it.
+/// return its counts, after draining the per-CPU pools and recording
+/// free_frames_end. Must be called by the task that opened it.
 FrameTaskAccounting FrameAllocatorTaskAccountingEnd();
 
 /// Boot-time self-test for FrameAllocatorSetFailAfter / GetFailAfter.
