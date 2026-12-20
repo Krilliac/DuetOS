@@ -8520,3 +8520,6 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/wireguard.cpp"
 )
+
+# WireGuard UDP worker RX ring (FIFO, wrap, full/oversize drop accounting) (lane L13a).
+add_host_test(net_wg_udp_ring)
