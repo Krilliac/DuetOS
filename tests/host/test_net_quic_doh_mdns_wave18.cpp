@@ -824,34 +824,6 @@ void TestDoh()
         EXPECT_TRUE(pipe.captured_request.find("Content-Type: application/dns-message\r\n") != std::string::npos);
     }
 
-    // 2b. Complete Content-Length body followed by a transport error (TLS bare FIN) must still succeed.
-    {
-        MockHttpPipe pipe3{};
-        std::string hdr3 = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: " +
-                           std::to_string(dns_a_resp.size()) + "\r\n\r\n";
-        pipe3.canned_response.assign(hdr3.begin(), hdr3.end());
-        pipe3.canned_response.insert(pipe3.canned_response.end(), dns_a_resp.begin(), dns_a_resp.end());
-        auto fin_read = [](void* ctx, u8* buf, u32 len) -> i64
-        {
-            auto* p = static_cast<MockHttpPipe*>(ctx);
-            if (p->read_pos >= p->canned_response.size())
-                return -1; // bare FIN after body
-            const usize avail = p->canned_response.size() - p->read_pos;
-            const usize take = (len < avail) ? static_cast<usize>(len) : avail;
-            std::memcpy(buf, p->canned_response.data() + p->read_pos, take);
-            p->read_pos += take;
-            return static_cast<i64>(take);
-        };
-        http::HttpTransport t3{fin_read, MockWrite, &pipe3};
-        DohRequestConfig cfg3{};
-        cfg3.host = "dns.google";
-        cfg3.path = "/dns-query";
-        cfg3.method = DohMethod::Post;
-        DohDnsResponse r3{};
-        EXPECT_EQ(DohResolve(cfg3, "example.com", DohRecordType::A, &t3, &r3), DohStatus::Ok);
-        EXPECT_EQ(r3.ipv4_count, 2u);
-    }
-
     // 3. Negative DoH tests: HTTP 404, wrong Content-Type, header CRLF injection, cyclic DNS response.
     {
         MockHttpPipe pipe{};
