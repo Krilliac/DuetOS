@@ -730,6 +730,12 @@ u32 MdnsResponder::ServiceCount() const
 bool MdnsResponder::HandleQuery(const u8* query_pkt, usize query_len, u8* reply_buf, usize reply_cap,
                                 usize* out_reply_len) const
 {
+    return HandleQueryFrom(query_pkt, query_len, kMdnsPort, reply_buf, reply_cap, out_reply_len);
+}
+
+bool MdnsResponder::HandleQueryFrom(const u8* query_pkt, usize query_len, u16 src_port, u8* reply_buf,
+                                    usize reply_cap, usize* out_reply_len) const
+{
     if (query_pkt == nullptr || reply_buf == nullptr || out_reply_len == nullptr || m_hostname[0] == '\0' ||
         query_len < kMdnsHeaderBytes || reply_cap < kMdnsHeaderBytes)
         return false;
@@ -835,13 +841,27 @@ bool MdnsResponder::HandleQuery(const u8* query_pkt, usize query_len, u8* reply_
     }
 
     // Stream encoded records directly into reply_buf using a single reusable MdnsRecord scratch.
+    // RFC 6762 6.7: a query from a source port other than 5353 is a legacy
+    // unicast query. The reply must echo the query ID and the question
+    // section, and every TTL is capped at 10 seconds.
+    const bool legacy_unicast = (src_port != kMdnsPort);
     usize off = kMdnsHeaderBytes;
+    if (legacy_unicast)
+    {
+        const usize qbytes = qoff - kMdnsHeaderBytes;
+        if (qbytes > reply_cap - kMdnsHeaderBytes)
+            return false;
+        CopyBytes(reply_buf + kMdnsHeaderBytes, query_pkt + kMdnsHeaderBytes, qbytes);
+        off = kMdnsHeaderBytes + qbytes;
+    }
     u16 ancount = 0;
     u16 arcount = 0;
     MdnsRecord rec{};
 
     auto emit_rec = [&](u16& counter) -> bool
     {
+        if (legacy_unicast && rec.ttl > 10u)
+            rec.ttl = 10u;
         usize w = 0;
         if (!EncodeRecord(rec, reply_buf + off, reply_cap - off, &w))
             return false;
@@ -978,10 +998,11 @@ bool MdnsResponder::HandleQuery(const u8* query_pkt, usize query_len, u8* reply_
     if (add_host_aaaa && !ans_host_aaaa && arcount < kMdnsMaxAdditionals && !emit_host_aaaa(arcount))
         return false;
 
-    // Fill 12-byte mDNS response header (ID=0, QR=1, AA=1).
-    StoreBe16(reply_buf + 0u, 0u);
+    // Fill 12-byte mDNS response header (QR=1, AA=1). Multicast replies carry
+    // ID=0 and no questions; legacy-unicast replies echo both (RFC 6762 6.7).
+    StoreBe16(reply_buf + 0u, legacy_unicast ? LoadBe16(query_pkt + 0u) : static_cast<u16>(0u));
     StoreBe16(reply_buf + 2u, kMdnsResponseFlags);
-    StoreBe16(reply_buf + 4u, 0u);
+    StoreBe16(reply_buf + 4u, legacy_unicast ? qdcount : static_cast<u16>(0u));
     StoreBe16(reply_buf + 6u, ancount);
     StoreBe16(reply_buf + 8u, 0u);
     StoreBe16(reply_buf + 10u, arcount);
