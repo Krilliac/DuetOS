@@ -871,7 +871,7 @@ void TestDoh()
         {
             auto* p = static_cast<MockHttpPipe*>(ctx);
             if (len == 0 || p->read_pos >= p->canned_response.size())
-                return -1;
+                return 0;
             buf[0] = p->canned_response[p->read_pos++];
             return 1;
         };
