@@ -34,6 +34,15 @@ const char* LowerMap()
     return map;
 }
 
+const char* UpperMap()
+{
+    static char map[256] = {};
+    map[0x1E] = 'A';
+    map[0x30] = 'B';
+    map[0x2E] = 'C';
+    return map;
+}
+
 u32 Presses(u16 code)
 {
     u32 n = 0;
@@ -78,7 +87,7 @@ const char* Ps2KeyboardActiveLowerMap()
 }
 const char* Ps2KeyboardActiveUpperMap()
 {
-    return LowerMap();
+    return UpperMap();
 }
 void KeyboardInjectEvent(const KeyEvent& ev)
 {
