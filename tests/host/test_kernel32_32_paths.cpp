@@ -215,7 +215,7 @@ int main()
         lo = 0xAAAAAAAAu;
         hi = 0x55;
         EXPECT_TRUE(Duet32SplitSeekResult(0x100000000ULL, 0, &lo, &hi) == 0); // >4 GiB, no high
-        EXPECT_EQ(lo, 0xAAAAAAAAu);                                            // untouched on failure
+        EXPECT_EQ(lo, 0xAAAAAAAAu);                                           // untouched on failure
         EXPECT_EQ(hi, 0x55);
         EXPECT_TRUE(Duet32SplitSeekResult(0xFFFFFFFF00000000ULL, 1, &lo, &hi) == 1);
         EXPECT_EQ(lo, 0u);

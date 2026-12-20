@@ -223,8 +223,7 @@ void TestHitProvenanceText()
     const auto signed_blob = core::W3s8Prepare(Request(), &signed_node);
     EXPECT_TRUE(signed_blob.has_value());
     if (signed_blob.has_value())
-        EXPECT_TRUE(std::strstr(core::W3s8HitText(signed_blob.value()),
-                                "signature verified") != nullptr);
+        EXPECT_TRUE(std::strstr(core::W3s8HitText(signed_blob.value()), "signature verified") != nullptr);
 
     if (!core::FwPackageSignatureRequired())
     {
@@ -233,8 +232,7 @@ void TestHitProvenanceText()
         const auto blob = core::W3s8Prepare(Request(), &node);
         EXPECT_TRUE(blob.has_value());
         if (blob.has_value())
-            EXPECT_TRUE(std::strstr(core::W3s8HitText(blob.value()), "UNSIGNED") !=
-                        nullptr);
+            EXPECT_TRUE(std::strstr(core::W3s8HitText(blob.value()), "UNSIGNED") != nullptr);
     }
 }
 
@@ -252,7 +250,7 @@ static void TestRsaSelfTestFailureRefusesSignedLoad()
 {
     const fs::RamfsNode node = FileNode(core::testvec::kFwTestPackage, core::testvec::kFwTestPackageBytes);
     EXPECT_TRUE(core::W3s8Prepare(Request(), &node).has_value()); // control: good before
-    duetos::crypto::RsaSelfTestWith(66);                                 // real toy RSAVP1 result is 65
+    duetos::crypto::RsaSelfTestWith(66);                          // real toy RSAVP1 result is 65
     EXPECT_TRUE(duetos::crypto::RsaSelfTestFailed());
     const u32 warnsBefore = core::W3s8RefusalWarns();
     const auto r = core::W3s8Prepare(Request(), &node);
