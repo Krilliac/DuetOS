@@ -5151,7 +5151,7 @@ void WindowClipboardSetTextUntrusted(const char* text)
 
 bool WindowClipboardIsRemoteOrigin()
 {
-    return false;
+    return g_clipboard_remote;
 }
 
 void WindowClipboardClear()

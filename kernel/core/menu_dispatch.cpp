@@ -116,6 +116,10 @@ void TerminalPasteClipboard()
     for (duetos::u32 i = 0; i < n; ++i)
     {
         const char c = clip[i];
+        if (c < 0x20 || c > 0x7E)
+        {
+            continue;
+        }
         (void)duetos::apps::terminal::TerminalFeedChar(c);
     }
 }
