@@ -8942,6 +8942,7 @@ target_sources(test_lg_priv_fs_limits PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
