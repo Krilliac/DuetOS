@@ -265,7 +265,6 @@ void RunVendorProbe(GpuInfo& g)
     }
     g.family = family;
     {
-        arch::SerialLineGuard line;
         arch::SerialWrite("[gpu-probe] vid=");
         arch::SerialWriteHex(g.vendor_id);
         arch::SerialWrite(" did=");
