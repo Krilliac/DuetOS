@@ -302,12 +302,17 @@ void TestCetEnablePlanMatrix()
 
 void TestHardeningSourceContracts()
 {
-    // 1. Sticky ever_writable enforced across AddressSpaceProtectUserPage & DoMprotect.
+    // 1. Sticky ever_writable enforced across AddressSpaceProtectUserPage /
+    //    AddressSpaceProtectUserPageNoAccess (via ProtectOwnedUserLeaf) & DoMprotect.
     {
         const std::string as_cpp = ReadRepoFile("kernel/mm/address_space.cpp");
         const std::string prot_fn = ExtractFunctionBlock(as_cpp, "bool AddressSpaceProtectUserPage(");
-        EXPECT_TRUE(prot_fn.find("UserProtectGrantsExecOnEverWritable") != std::string::npos);
-        EXPECT_TRUE(prot_fn.find("UserPteMergedFlagsForProtect") != std::string::npos);
+        const std::string prot_noacc_fn = ExtractFunctionBlock(as_cpp, "bool AddressSpaceProtectUserPageNoAccess(");
+        const std::string leaf_fn = ExtractFunctionBlock(as_cpp, "bool ProtectOwnedUserLeaf(");
+        EXPECT_TRUE(prot_fn.find("ProtectOwnedUserLeaf(") != std::string::npos);
+        EXPECT_TRUE(prot_noacc_fn.find("ProtectOwnedUserLeaf(") != std::string::npos);
+        EXPECT_TRUE(leaf_fn.find("UserProtectGrantsExecOnEverWritable") != std::string::npos);
+        EXPECT_TRUE(leaf_fn.find("UserPteMergedFlagsForProtect") != std::string::npos);
 
         const std::string mm_sc = ReadRepoFile("kernel/subsystems/linux/syscall_mm.cpp");
         const std::string domprotect = ExtractFunctionBlock(mm_sc, "i64 DoMprotect(");
