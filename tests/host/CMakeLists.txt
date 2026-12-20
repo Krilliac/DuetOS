@@ -3093,6 +3093,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
 )
 target_link_libraries(test_fat32_concurrency_wave14 PRIVATE Threads::Threads)
+set_tests_properties(fat32_concurrency_wave14 PROPERTIES TIMEOUT 120)
 
 # Wave 14: Signed A/B System Updater (`DUPK` v1) + boot-slot epoch/GRUB staging.
 add_host_test(updater_wave14)
