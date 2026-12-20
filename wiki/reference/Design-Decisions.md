@@ -17323,6 +17323,21 @@ Rejected:
 - Shared group domains for functions behind one bridge. They cannot be isolated from each other anyway; refusing the second claimant matches the pre-alias behaviour (it was blocked) and keeps isolation fail-closed. Revisit with iommu groups when a supported board needs both bound.
 - Trusting `IommuCreateDeviceDomain` to refuse a second user of an id. It is idempotent per id by design and would hand back the other function's domain.
 
+### IOMMU requester-id aliases: refuse the attach over a forged or unreadable bridge topology (2026-12-20, claude/fl-l18-pci-iommu-virtio)
+The alias resolver accepts a parent bridge only when it is the one type-1 function claiming the bus, has class 06h/04h, and its bus window lies above its own bus and nests inside its parent's window. Any other topology, a device table being rewritten by a rescan, or a full device table refuses the attach (the driver does not bind), and the legacy walk gives no alias identity.
+
+Rejected:
+- First claimant in table order wins (the first cut). A hot-plugged or compromised function sets header type 1 and a bus-number register naming the victim's bus; DFS order puts it before the real parent, and the victim's buffers were mirrored into a domain at the hostile id.
+- Preferring the claimant with a PCIe capability, or the one with the narrowest window. Both are device-controlled config space; a hostile function can present either. Refusing on any ambiguity costs the victim its binding (a denial of service the hostile device could cause anyway by not answering), never its isolation.
+- Attaching the own id only when the topology cannot be read. That leaves the real alias id unclaimed, so the function that owns it could attach later and receive the first function's DMA.
+
+### AMD-Vi: one unit per IOMMU register file (2026-12-20, claude/fl-l18-pci-iommu-virtio)
+Of the IVHD blocks (10h/11h/40h) that share a register base, only the highest type becomes a `g_iommus[]` unit.
+
+Rejected:
+- Keying the event-drain busy/pending pair on the register base and keeping both units. The two units would still program one CmdBase/EventBase twice with different buffers, so completion waits and event heads would stay wrong.
+- Using only IVHD 10h. It carries no EFR image, so a unit whose MMIO EFR reads 0 would lose the IVHD fallback that 11h/40h provide.
+
 ### AMD-Vi event-log IRQ: busy/pending drain serialisation, report from process context (2026-12-19, claude/fl-l18-pci-iommu-virtio)
 The event-log MSI drains every unit from IRQ context through a per-unit busy/pending pair shared with `AmdViPollEvents`; the IRQ writes no serial and only captures (page faults into the fault ring, the last other event into a stash), and the heartbeat poll stays the single reporter.
 

@@ -132,9 +132,17 @@ iova)` is a software walk that simulates the hardware translation for tests.
 
 Mirror of the DMAR parser for AMD. `IvrsInit()` walks the ACPI IVRS table
 (Rust `duetos_ivrs` crate), surfacing `IvrsPresent()`, `IvrsInfo()` (the
-IVinfo bitfield), IVHD entries (each an AMD-Vi IOMMU, with a cached EFR image
+IVinfo bitfield), IVHD entries (one per IVHD block, with a cached EFR image
 for extended types 0x11/0x40), and IVMD entries (must-identity-map regions,
-AMD's analogue of RMRR).
+AMD's analogue of RMRR). Firmware describes one IOMMU with a block of every
+type it supports (QEMU: 0x10 and 0x11, same register base), so `AmdViInit`
+registers one unit per register base, the highest block type
+(`amdvi::AmdViSelectIvhdUnits`, as Linux's
+`get_highest_supported_ivhd_type`), and logs
+`[amdvi] ivhd blocks=<n> units=<m> (lower-type blocks for the same IOMMU ignored)`.
+Registering each block programmed one register file twice: the second
+CmdBase/EventBase write won, so the first unit's completion waits timed out
+and its event drain read a buffer the hardware no longer used.
 
 ## Threading & Locking Model
 
@@ -323,17 +331,37 @@ resolved over the device table by `pci::PciDmaAlias`).
   legacy walk, or already has a domain created outside the DMA ops.
   Without that refusal `IommuCreateDeviceDomain` (idempotent per id) would
   hand the second function the first one's domain.
-- The legacy-identity walk collects bridges in ascending bus order, gives
-  each unconverted function's alias identity too
-  (`[iommu] legacy-identity alias=.. for bdf=..`) and reserves both ids.
+- The resolver trusts the bus-number registers only when they form one
+  well-nested tree: the parent of a bus must be the only type-1 function
+  claiming it, be a PCI-to-PCI bridge by class (06h/04h), and have its
+  [secondary, subordinate] window above its own bus and inside its own
+  parent's window. Anything else (a second claimant, an out-of-range claim,
+  a non-bridge class) is `Untrusted`: a hot-plugged or compromised function
+  could otherwise name its own id as a victim's alias and receive the
+  victim's mirrored buffers. `DmaOpsAttach` refuses an `Untrusted` topology
+  (`Corrupt`) and a device table that a rescan is rewriting (`Busy`), since
+  attaching the own id alone would leave the real alias id free for another
+  function: `[iommu] domain REFUSED (untrusted bridge topology|PCI rescan in flight)`.
+  A full device table (`kMaxDevices`) is `Untrusted` too: a claimant may
+  have been dropped.
+- The legacy-identity walk first collects every type-1 function of the
+  segment, then gives each unconverted function's alias identity too
+  (`[iommu] legacy-identity alias=.. for bdf=..`) and reserves both ids. On
+  an `Untrusted` topology the function keeps its own identity and its alias
+  gets none (`[iommu] legacy-identity alias REFUSED (untrusted bridge topology)`).
+- A detach that fails keeps the claim (ids reserved, re-attach `Busy`) under
+  the same handle, so a retried detach finds it and releases it once both
+  domains are gone (a domain already destroyed counts as gone).
 - A fault on an alias id is reported under the owning function's driver tag.
 - Log lines: `[iommu] alias bdf=<alias> for bdf=<own> driver=<tag> id=<n>`
   and `[iommu] domain REFUSED (requester id shared with another function)`.
 - Proof: `tests/host/test_pci_dma_alias.cpp` (resolver),
   `tests/host/test_iommu_bridge_alias.cpp` (mirrored translation over the
-  real SLPT walker, both collision orders, legacy ids, map rollback), and
-  `IOMMU_STRICT=1 IOMMU_BRIDGE_ALIAS=1 tools/test/iommu-smoke.sh`
-  (virtio-rng behind a `pcie-pci-bridge`).
+  real SLPT walker, both collision orders, legacy ids, map rollback, a
+  forged second claimant refused, rescan-in-flight refused, detach retry),
+  and `tools/test/iommu-bridge-alias-smoke.sh` (`IOMMU_STRICT=1
+  IOMMU_BRIDGE_ALIAS=1 iommu-smoke.sh`, virtio-rng behind a
+  `pcie-pci-bridge`; a CI tool-smokes leg).
 
 ## Known Limits / GAPs / STUBs
 
@@ -344,6 +372,10 @@ resolved over the device table by `pci::PciDmaAlias`).
   refused (`[iommu] domain REFUSED ...`). There are no iommu groups.
   Aliases come from the PCI topology only: no quirk table, and IVRS alias
   entries (IVHD 0x42/0x43) are not consulted on AMD.
+- **Root-bus bridges are checked against their own bus only.** A type-1
+  function on a root bus can claim any higher bus number; the host-bridge
+  bus ranges (ACPI `_CRS`) are not recorded, so a lie there is caught only
+  when it collides with a real claimant.
 - **AMD event-log interrupt: segment 0, compatibility MSI only.** Units on
   a non-zero PCI segment, XT-interrupt-only units and a BSP APIC id above
   0xFF stay heartbeat-polled (`[amdvi] event irq unavailable ...`). The MSI
