@@ -14,9 +14,8 @@ use core::ffi::c_void;
 use crate::block_dev::BlockDevice;
 use crate::ffi::{
     duetfs_create_path, duetfs_create_path_mode, duetfs_create_symlink, duetfs_fsck, duetfs_link, duetfs_lookup,
-    duetfs_lookup_follow, duetfs_mkfs, duetfs_node_mode, duetfs_set_mode, duetfs_set_mode_path, duetfs_update_mode_path,
-    DuetFsDevice,
-    DuetFsFsckReport, DuetFsLookupResult,
+    duetfs_lookup_follow, duetfs_mkfs, duetfs_node_mode, duetfs_set_mode, duetfs_set_mode_path,
+    duetfs_update_mode_path, DuetFsDevice, DuetFsFsckReport, DuetFsLookupResult,
 };
 use crate::format::{
     BLOCK_SIZE, NODES_PER_BLOCK, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_SYMLINK, NODE_MODE_STORED, NODE_SIZE,

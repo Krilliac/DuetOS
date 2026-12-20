@@ -355,6 +355,7 @@ case "${PROFILE}" in
             "[msvcp] mutex-lock: PASS"
             "[msvcp] mutex-threads: PASS"
             "[msvcp] cond-handshake: PASS"
+            "[msvcp] at-thread-exit: PASS"
             "[msvcp] cond-timeout: PASS"
             "[msvcp] mtx-timedlock: PASS"
             "[msvcp] thrd-sleep: PASS"
