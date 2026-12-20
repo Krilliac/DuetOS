@@ -3520,6 +3520,9 @@ void SyscallDispatch(arch::TrapFrame* frame)
     case SYS_PTY_IOCTL:
         drivers::tty::DoPtyIoctl(frame);
         return;
+    case SYS_FILE_SET_MODE:
+        subsystems::win32::DoFileSetMode(frame);
+        return;
     case SYS_FILE_TRUNCATE:
         subsystems::win32::DoFileTruncate(frame);
         return;

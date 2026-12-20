@@ -1,13 +1,59 @@
-/* crypt32.dll — certificate / CMS stubs. All fail. */
+/*
+ * userland/libs/crypt32/crypt32.c
+ *
+ * Freestanding DuetOS crypt32.dll (x64). What actually works:
+ *
+ *   REAL
+ *     - CryptGenRandom: every byte comes from the kernel CSPRNG
+ *       (SYS_RANDOM_BYTES, chunked to the kernel's 1 MiB cap). A short or
+ *       negative count fails with NTE_FAIL; there is no fallback generator.
+ *     - CryptStringToBinaryA / CryptBinaryToStringA: base64 (optionally
+ *       wrapped in a PEM BEGIN/END pair) and hex / hexraw / hexascii.
+ *     - CryptCreateHash / CryptHashData / CryptGetHashParam /
+ *       CryptDestroyHash: CALG_MD5, CALG_SHA1 and CALG_SHA_256 objects from
+ *       the shared core (common/duet_capi_hash.h, the same implementation
+ *       advapi32 uses): 16 slots per process, generation-checked handles,
+ *       failures return FALSE with SetLastError. Handles are per DLL, so a
+ *       handle made here is not valid in advapi32.
+ *
+ *   FAIL CLOSED (FALSE / NULL plus SetLastError; nothing is ever reported
+ *   valid or trusted)
+ *     - X.509 verification: CertVerifyCertificateChainPolicy,
+ *       CryptVerifyCertificateSignature, CryptVerifyCertificateSignatureEx,
+ *       CertGetCertificateChain. There is no X.509 parser, trust store or
+ *       signature verifier (see the GAP markers below).
+ *     - Certificate stores and contexts: CertOpenStore,
+ *       CertFindCertificateInStore, CertEnumCertificatesInStore,
+ *       CertGetIssuerCertificateFromStore, CertCreateCertificateContext,
+ *       CertAddCertificateContextToStore, CertAddEncodedCertificateToStore,
+ *       the context-property calls and the PFX (PKCS#12) entry points.
+ *     - ASN.1 CryptDecodeObject(Ex) / CryptEncodeObject(Ex), the CMS /
+ *       PKCS#7 CryptMsg family and CryptSignAndEncryptMessage, DPAPI
+ *       CryptProtectData / CryptUnprotectData, and the wide converters
+ *       CryptStringToBinaryW / CryptBinaryToStringW.
+ *
+ *   BENIGN SUCCESS (no object of that kind can exist, so there is nothing
+ *   to do)
+ *     - CryptAcquireContextA/W hand out a sentinel CSP handle that
+ *       CryptGenRandom and CryptCreateHash ignore. CryptReleaseContext,
+ *       CertCloseStore, CertControlStore, CertFreeCertificateContext,
+ *       CertDeleteCertificateFromStore and CryptMsgClose return TRUE.
+ *       CertDuplicateCertificateContext returns its argument and
+ *       CertFreeCertificateChain does nothing.
+ *       CertGetNameStringA/W and CertNameToStrA/W return an empty string.
+ */
 typedef int BOOL;
 typedef unsigned int DWORD;
 typedef void* HANDLE;
 typedef unsigned short wchar_t16;
 
+#include "../common/duet_capi_hash.h"
+
 #define CRYPT32_ERROR_INVALID_PARAMETER 87u
 #define CRYPT32_NTE_FAIL 0x80090020u
 #define CRYPT32_NTE_NOT_SUPPORTED 0x80090029u
 #define CRYPT32_CERT_E_UNTRUSTEDROOT 0x800B0109u
+#define CRYPT32_CRYPT_E_NOT_FOUND 0x80092004u
 
 #ifndef DUETOS_CRYPT32_HOST_TEST
 /* Per-thread last-error is kernel-owned (SYS_SETLASTERROR = 10), the
@@ -42,6 +88,7 @@ __declspec(dllexport) HANDLE CertOpenStore(const void* prov, DWORD enc, HANDLE h
     (void)hcp;
     (void)flags;
     (void)para;
+    crypt32_set_last_error(CRYPT32_NTE_NOT_SUPPORTED);
     return (HANDLE)0;
 }
 __declspec(dllexport) BOOL CertCloseStore(HANDLE h, DWORD flags)
@@ -59,6 +106,7 @@ __declspec(dllexport) const void* CertFindCertificateInStore(HANDLE h, DWORD enc
     (void)find_type;
     (void)p;
     (void)prev;
+    crypt32_set_last_error(CRYPT32_CRYPT_E_NOT_FOUND);
     return (void*)0;
 }
 __declspec(dllexport) BOOL CertFreeCertificateContext(const void* ctx)
@@ -74,11 +122,10 @@ __declspec(dllexport) BOOL CryptAcquireContextA(unsigned long long* h, const cha
     (void)type;
     (void)flags;
     if (h)
-        *h = 0xC597001ULL; /* sentinel CSP handle */
+        *h = DUET_CAPI_PROV_HANDLE; /* sentinel CSP handle */
     return 1;
 }
 
-typedef unsigned short wchar_t16;
 __declspec(dllexport) BOOL CryptAcquireContextW(unsigned long long* h, const wchar_t16* ct, const wchar_t16* prov,
                                                 DWORD type, DWORD flags)
 {
@@ -87,7 +134,7 @@ __declspec(dllexport) BOOL CryptAcquireContextW(unsigned long long* h, const wch
     (void)type;
     (void)flags;
     if (h)
-        *h = 0xC597001ULL;
+        *h = DUET_CAPI_PROV_HANDLE;
     return 1;
 }
 __declspec(dllexport) BOOL CryptReleaseContext(unsigned long long h, DWORD flags)
@@ -128,6 +175,18 @@ __declspec(dllexport) BOOL CryptGenRandom(unsigned long long h, DWORD len, unsig
     }
     return 1;
 }
+/* DATA_BLOB (wincrypt.h): cbData at offset 0, pbData at offset 8 on x64. */
+typedef struct
+{
+    DWORD cbData;
+    unsigned char* pbData;
+} Crypt32DataBlob;
+
+/* GAP: DPAPI needs a per-user persisted master key - revisit with the user
+ * profile key store. Until then both calls fail closed: the output blob is
+ * emptied (never plaintext passed through) and the last error says why. A
+ * per-boot key would silently break every caller that persists the blob
+ * across reboots. */
 __declspec(dllexport) BOOL CryptProtectData(void* in, const wchar_t16* desc, void* entropy, void* reserved,
                                             void* prompt, DWORD flags, void* out)
 {
@@ -137,19 +196,30 @@ __declspec(dllexport) BOOL CryptProtectData(void* in, const wchar_t16* desc, voi
     (void)reserved;
     (void)prompt;
     (void)flags;
-    (void)out;
+    if (out)
+    {
+        ((Crypt32DataBlob*)out)->cbData = 0;
+        ((Crypt32DataBlob*)out)->pbData = (unsigned char*)0;
+    }
+    crypt32_set_last_error(CRYPT32_NTE_NOT_SUPPORTED);
     return 0;
 }
 __declspec(dllexport) BOOL CryptUnprotectData(void* in, wchar_t16** desc, void* entropy, void* reserved, void* prompt,
                                               DWORD flags, void* out)
 {
     (void)in;
-    (void)desc;
     (void)entropy;
     (void)reserved;
     (void)prompt;
     (void)flags;
-    (void)out;
+    if (desc)
+        *desc = (wchar_t16*)0;
+    if (out)
+    {
+        ((Crypt32DataBlob*)out)->cbData = 0;
+        ((Crypt32DataBlob*)out)->pbData = (unsigned char*)0;
+    }
+    crypt32_set_last_error(CRYPT32_NTE_NOT_SUPPORTED);
     return 0;
 }
 
@@ -458,562 +528,55 @@ __declspec(dllexport) BOOL CryptBinaryToStringA(const unsigned char* binary, DWO
     return 1;
 }
 
-/* CALG_* values used by CryptCreateHash. */
-#define CALG_MD5 0x00008003UL
-#define CALG_SHA1 0x00008004UL
-#define CALG_SHA_256 0x0000800CUL
-
-/* HP_* values for CryptGetHashParam. */
-#define HP_HASHVAL 0x0002UL
-#define HP_HASHSIZE 0x0004UL
-#define HP_ALGID 0x0001UL
-
-/* SHA-256 / SHA-1 / MD5 reference structures.  Independent from
- * bcrypt.dll because each freestanding DLL is its own translation
- * unit — the implementations are short enough that duplicating
- * them is cheaper than introducing an internal-shared static lib. */
-typedef struct
+/* Legacy CryptoAPI hashes: MD5 / SHA-1 / SHA-256 objects from the core shared
+ * with advapi32.dll and advapi32_32.dll (common/duet_capi_hash.h). The exports
+ * only validate the provider and turn a core error into SetLastError + FALSE.
+ * This DLL keeps its own per-process slot table, so a handle made here is not
+ * valid in advapi32's CryptHashData (Windows exports these from advapi32 only). */
+static BOOL crypt32_capi_result(unsigned int err)
 {
-    unsigned int h[8];
-    unsigned char buf[64];
-    unsigned long long bitlen;
-    unsigned int buflen;
-} C32_Sha256;
-
-typedef struct
-{
-    unsigned int h[5];
-    unsigned char buf[64];
-    unsigned long long bitlen;
-    unsigned int buflen;
-} C32_Sha1;
-
-typedef struct
-{
-    unsigned int a, b, c, d;
-    unsigned char buf[64];
-    unsigned long long bitlen;
-    unsigned int buflen;
-} C32_Md5;
-
-static unsigned int c32_rotr32(unsigned int x, unsigned int n)
-{
-    return (x >> n) | (x << (32 - n));
+    if (err == 0)
+        return 1;
+    crypt32_set_last_error((DWORD)err);
+    return 0;
 }
-static unsigned int c32_rotl32(unsigned int x, unsigned int n)
-{
-    return (x << n) | (x >> (32 - n));
-}
-
-static const unsigned int kC32Sha256K[64] = {
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
-
-static void c32_sha256_init(C32_Sha256* s)
-{
-    static const unsigned int H[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                                      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-    for (int i = 0; i < 8; ++i)
-        s->h[i] = H[i];
-    s->buflen = 0;
-    s->bitlen = 0;
-}
-
-static void c32_sha256_block(C32_Sha256* s, const unsigned char* p)
-{
-    unsigned int w[64];
-    for (int i = 0; i < 16; ++i)
-        w[i] = ((unsigned int)p[i * 4] << 24) | ((unsigned int)p[i * 4 + 1] << 16) | ((unsigned int)p[i * 4 + 2] << 8) |
-               (unsigned int)p[i * 4 + 3];
-    for (int i = 16; i < 64; ++i)
-    {
-        unsigned int s0 = c32_rotr32(w[i - 15], 7) ^ c32_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        unsigned int s1 = c32_rotr32(w[i - 2], 17) ^ c32_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-    unsigned int a = s->h[0], b = s->h[1], c = s->h[2], d = s->h[3];
-    unsigned int e = s->h[4], f = s->h[5], g = s->h[6], hh = s->h[7];
-    for (int i = 0; i < 64; ++i)
-    {
-        unsigned int S1 = c32_rotr32(e, 6) ^ c32_rotr32(e, 11) ^ c32_rotr32(e, 25);
-        unsigned int ch = (e & f) ^ (~e & g);
-        unsigned int t1 = hh + S1 + ch + kC32Sha256K[i] + w[i];
-        unsigned int S0 = c32_rotr32(a, 2) ^ c32_rotr32(a, 13) ^ c32_rotr32(a, 22);
-        unsigned int mj = (a & b) ^ (a & c) ^ (b & c);
-        unsigned int t2 = S0 + mj;
-        hh = g;
-        g = f;
-        f = e;
-        e = d + t1;
-        d = c;
-        c = b;
-        b = a;
-        a = t1 + t2;
-    }
-    s->h[0] += a;
-    s->h[1] += b;
-    s->h[2] += c;
-    s->h[3] += d;
-    s->h[4] += e;
-    s->h[5] += f;
-    s->h[6] += g;
-    s->h[7] += hh;
-}
-
-static void c32_sha256_update(C32_Sha256* s, const unsigned char* p, unsigned int n)
-{
-    s->bitlen += (unsigned long long)n * 8ULL;
-    while (n)
-    {
-        unsigned int room = 64 - s->buflen;
-        unsigned int take = n < room ? n : room;
-        for (unsigned int i = 0; i < take; ++i)
-            s->buf[s->buflen + i] = p[i];
-        s->buflen += take;
-        p += take;
-        n -= take;
-        if (s->buflen == 64)
-        {
-            c32_sha256_block(s, s->buf);
-            s->buflen = 0;
-        }
-    }
-}
-
-static void c32_sha256_final(C32_Sha256* s, unsigned char* out)
-{
-    s->buf[s->buflen++] = 0x80;
-    if (s->buflen > 56)
-    {
-        while (s->buflen < 64)
-            s->buf[s->buflen++] = 0;
-        c32_sha256_block(s, s->buf);
-        s->buflen = 0;
-    }
-    while (s->buflen < 56)
-        s->buf[s->buflen++] = 0;
-    unsigned long long bl = s->bitlen;
-    for (int i = 7; i >= 0; --i)
-        s->buf[56 + i] = (unsigned char)(bl >> ((7 - i) * 8));
-    c32_sha256_block(s, s->buf);
-    for (int i = 0; i < 8; ++i)
-    {
-        out[i * 4 + 0] = (unsigned char)(s->h[i] >> 24);
-        out[i * 4 + 1] = (unsigned char)(s->h[i] >> 16);
-        out[i * 4 + 2] = (unsigned char)(s->h[i] >> 8);
-        out[i * 4 + 3] = (unsigned char)(s->h[i] >> 0);
-    }
-}
-
-/* Keep SHA-1 + MD5 implementations compact — exact algorithm
- * matches the bcrypt copy. */
-static void c32_sha1_init(C32_Sha1* s)
-{
-    s->h[0] = 0x67452301;
-    s->h[1] = 0xEFCDAB89;
-    s->h[2] = 0x98BADCFE;
-    s->h[3] = 0x10325476;
-    s->h[4] = 0xC3D2E1F0;
-    s->buflen = 0;
-    s->bitlen = 0;
-}
-static void c32_sha1_block(C32_Sha1* s, const unsigned char* p)
-{
-    unsigned int w[80];
-    for (int i = 0; i < 16; ++i)
-        w[i] = ((unsigned int)p[i * 4] << 24) | ((unsigned int)p[i * 4 + 1] << 16) | ((unsigned int)p[i * 4 + 2] << 8) |
-               (unsigned int)p[i * 4 + 3];
-    for (int i = 16; i < 80; ++i)
-        w[i] = c32_rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
-    unsigned int a = s->h[0], b = s->h[1], c = s->h[2], d = s->h[3], e = s->h[4];
-    for (int i = 0; i < 80; ++i)
-    {
-        unsigned int f, k;
-        if (i < 20)
-        {
-            f = (b & c) | (~b & d);
-            k = 0x5A827999;
-        }
-        else if (i < 40)
-        {
-            f = b ^ c ^ d;
-            k = 0x6ED9EBA1;
-        }
-        else if (i < 60)
-        {
-            f = (b & c) | (b & d) | (c & d);
-            k = 0x8F1BBCDC;
-        }
-        else
-        {
-            f = b ^ c ^ d;
-            k = 0xCA62C1D6;
-        }
-        unsigned int t = c32_rotl32(a, 5) + f + e + k + w[i];
-        e = d;
-        d = c;
-        c = c32_rotl32(b, 30);
-        b = a;
-        a = t;
-    }
-    s->h[0] += a;
-    s->h[1] += b;
-    s->h[2] += c;
-    s->h[3] += d;
-    s->h[4] += e;
-}
-static void c32_sha1_update(C32_Sha1* s, const unsigned char* p, unsigned int n)
-{
-    s->bitlen += (unsigned long long)n * 8ULL;
-    while (n)
-    {
-        unsigned int room = 64 - s->buflen;
-        unsigned int take = n < room ? n : room;
-        for (unsigned int i = 0; i < take; ++i)
-            s->buf[s->buflen + i] = p[i];
-        s->buflen += take;
-        p += take;
-        n -= take;
-        if (s->buflen == 64)
-        {
-            c32_sha1_block(s, s->buf);
-            s->buflen = 0;
-        }
-    }
-}
-static void c32_sha1_final(C32_Sha1* s, unsigned char* out)
-{
-    s->buf[s->buflen++] = 0x80;
-    if (s->buflen > 56)
-    {
-        while (s->buflen < 64)
-            s->buf[s->buflen++] = 0;
-        c32_sha1_block(s, s->buf);
-        s->buflen = 0;
-    }
-    while (s->buflen < 56)
-        s->buf[s->buflen++] = 0;
-    unsigned long long bl = s->bitlen;
-    for (int i = 7; i >= 0; --i)
-        s->buf[56 + i] = (unsigned char)(bl >> ((7 - i) * 8));
-    c32_sha1_block(s, s->buf);
-    for (int i = 0; i < 5; ++i)
-    {
-        out[i * 4 + 0] = (unsigned char)(s->h[i] >> 24);
-        out[i * 4 + 1] = (unsigned char)(s->h[i] >> 16);
-        out[i * 4 + 2] = (unsigned char)(s->h[i] >> 8);
-        out[i * 4 + 3] = (unsigned char)(s->h[i] >> 0);
-    }
-}
-
-static const unsigned int kC32Md5K[64] = {
-    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
-    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
-    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
-    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
-    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
-    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
-    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391};
-
-static const unsigned int kC32Md5R[64] = {7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-                                          5, 9,  14, 20, 5, 9,  14, 20, 5, 9,  14, 20, 5, 9,  14, 20,
-                                          4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-                                          6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21};
-
-static void c32_md5_init(C32_Md5* s)
-{
-    s->a = 0x67452301;
-    s->b = 0xefcdab89;
-    s->c = 0x98badcfe;
-    s->d = 0x10325476;
-    s->buflen = 0;
-    s->bitlen = 0;
-}
-static void c32_md5_block(C32_Md5* s, const unsigned char* p)
-{
-    unsigned int M[16];
-    for (int i = 0; i < 16; ++i)
-        M[i] = (unsigned int)p[i * 4] | ((unsigned int)p[i * 4 + 1] << 8) | ((unsigned int)p[i * 4 + 2] << 16) |
-               ((unsigned int)p[i * 4 + 3] << 24);
-    unsigned int a = s->a, b = s->b, c = s->c, d = s->d;
-    for (int i = 0; i < 64; ++i)
-    {
-        unsigned int f, g;
-        if (i < 16)
-        {
-            f = (b & c) | (~b & d);
-            g = (unsigned int)i;
-        }
-        else if (i < 32)
-        {
-            f = (d & b) | (~d & c);
-            g = (5u * (unsigned int)i + 1u) & 15u;
-        }
-        else if (i < 48)
-        {
-            f = b ^ c ^ d;
-            g = (3u * (unsigned int)i + 5u) & 15u;
-        }
-        else
-        {
-            f = c ^ (b | ~d);
-            g = (7u * (unsigned int)i) & 15u;
-        }
-        unsigned int t = d;
-        d = c;
-        c = b;
-        b = b + c32_rotl32(a + f + kC32Md5K[i] + M[g], kC32Md5R[i]);
-        a = t;
-    }
-    s->a += a;
-    s->b += b;
-    s->c += c;
-    s->d += d;
-}
-static void c32_md5_update(C32_Md5* s, const unsigned char* p, unsigned int n)
-{
-    s->bitlen += (unsigned long long)n * 8ULL;
-    while (n)
-    {
-        unsigned int room = 64 - s->buflen;
-        unsigned int take = n < room ? n : room;
-        for (unsigned int i = 0; i < take; ++i)
-            s->buf[s->buflen + i] = p[i];
-        s->buflen += take;
-        p += take;
-        n -= take;
-        if (s->buflen == 64)
-        {
-            c32_md5_block(s, s->buf);
-            s->buflen = 0;
-        }
-    }
-}
-static void c32_md5_final(C32_Md5* s, unsigned char* out)
-{
-    s->buf[s->buflen++] = 0x80;
-    if (s->buflen > 56)
-    {
-        while (s->buflen < 64)
-            s->buf[s->buflen++] = 0;
-        c32_md5_block(s, s->buf);
-        s->buflen = 0;
-    }
-    while (s->buflen < 56)
-        s->buf[s->buflen++] = 0;
-    unsigned long long bl = s->bitlen;
-    for (int i = 0; i < 8; ++i)
-        s->buf[56 + i] = (unsigned char)(bl >> (i * 8));
-    c32_md5_block(s, s->buf);
-    unsigned int v[4] = {s->a, s->b, s->c, s->d};
-    for (int i = 0; i < 4; ++i)
-    {
-        out[i * 4 + 0] = (unsigned char)(v[i] >> 0);
-        out[i * 4 + 1] = (unsigned char)(v[i] >> 8);
-        out[i * 4 + 2] = (unsigned char)(v[i] >> 16);
-        out[i * 4 + 3] = (unsigned char)(v[i] >> 24);
-    }
-}
-
-/* Hash-handle slots. Single-threaded callers only. */
-typedef struct
-{
-    DWORD algid; /* CALG_* */
-    unsigned int active;
-    unsigned int finalized;
-    unsigned char digest[32];
-    unsigned int digest_len;
-    union
-    {
-        C32_Sha256 sha256;
-        C32_Sha1 sha1;
-        C32_Md5 md5;
-    } u;
-} CryptHashSlot;
-
-#define CRYPT32_HASH_SLOTS 4
-static CryptHashSlot g_hash_slots[CRYPT32_HASH_SLOTS];
 
 __declspec(dllexport) BOOL CryptCreateHash(unsigned long long h, DWORD algid, unsigned long long key, DWORD flags,
                                            unsigned long long* hash)
 {
-    (void)h;
-    (void)key;
-    (void)flags;
-    if (!hash)
-        return 0;
-    *hash = 0;
-    /* Find an unused slot. */
-    int slot = -1;
-    for (int i = 0; i < CRYPT32_HASH_SLOTS; ++i)
-    {
-        if (!g_hash_slots[i].active)
-        {
-            slot = i;
-            break;
-        }
-    }
-    if (slot < 0)
-        return 0;
-    CryptHashSlot* s = &g_hash_slots[slot];
-    s->algid = algid;
-    s->active = 1;
-    s->finalized = 0;
-    if (algid == CALG_SHA_256)
-    {
-        c32_sha256_init(&s->u.sha256);
-        s->digest_len = 32;
-    }
-    else if (algid == CALG_SHA1)
-    {
-        c32_sha1_init(&s->u.sha1);
-        s->digest_len = 20;
-    }
-    else if (algid == CALG_MD5)
-    {
-        c32_md5_init(&s->u.md5);
-        s->digest_len = 16;
-    }
-    else
-    {
-        s->active = 0;
-        return 0;
-    }
-    *hash = 0xCFA50000ULL | (unsigned int)slot;
-    return 1;
-}
-
-static CryptHashSlot* hash_slot_from_handle(unsigned long long h)
-{
-    if ((h & 0xFFFF0000ULL) != 0xCFA50000ULL)
-        return (CryptHashSlot*)0;
-    int idx = (int)(h & 0xFFFFu);
-    if (idx < 0 || idx >= CRYPT32_HASH_SLOTS)
-        return (CryptHashSlot*)0;
-    if (!g_hash_slots[idx].active)
-        return (CryptHashSlot*)0;
-    return &g_hash_slots[idx];
+    if (hash)
+        *hash = 0;
+    if (hash && h != DUET_CAPI_PROV_HANDLE)
+        return crypt32_capi_result(DUET_CAPI_ERROR_INVALID_HANDLE); /* documented CryptCreateHash error */
+    return crypt32_capi_result(duet_capi_create((unsigned int)algid, key, (unsigned int)flags, hash));
 }
 
 __declspec(dllexport) BOOL CryptHashData(unsigned long long h, const unsigned char* data, DWORD len, DWORD flags)
 {
-    (void)flags;
-    CryptHashSlot* s = hash_slot_from_handle(h);
-    if (!s || s->finalized)
-        return 0;
-    if (len == 0 || !data)
-        return 1;
-    if (s->algid == CALG_SHA_256)
-        c32_sha256_update(&s->u.sha256, data, (unsigned int)len);
-    else if (s->algid == CALG_SHA1)
-        c32_sha1_update(&s->u.sha1, data, (unsigned int)len);
-    else if (s->algid == CALG_MD5)
-        c32_md5_update(&s->u.md5, data, (unsigned int)len);
-    else
-        return 0;
-    return 1;
+    return crypt32_capi_result(duet_capi_hash_data(h, data, (unsigned int)len, (unsigned int)flags));
 }
 
 __declspec(dllexport) BOOL CryptDestroyHash(unsigned long long h)
 {
-    CryptHashSlot* s = hash_slot_from_handle(h);
-    if (s)
-        s->active = 0;
-    return 1;
+    return crypt32_capi_result(duet_capi_destroy(h));
 }
 
 __declspec(dllexport) BOOL CryptGetHashParam(unsigned long long h, DWORD param, unsigned char* buf, DWORD* len,
                                              DWORD flags)
 {
-    (void)flags;
-    CryptHashSlot* s = hash_slot_from_handle(h);
-    if (!s || !len)
-        return 0;
-    if (param == HP_HASHSIZE)
-    {
-        if (!buf)
-        {
-            *len = 4;
-            return 1;
-        }
-        if (*len < 4)
-        {
-            *len = 4;
-            return 0;
-        }
-        unsigned int v = s->digest_len;
-        buf[0] = (unsigned char)(v & 0xFF);
-        buf[1] = (unsigned char)((v >> 8) & 0xFF);
-        buf[2] = (unsigned char)((v >> 16) & 0xFF);
-        buf[3] = (unsigned char)((v >> 24) & 0xFF);
-        *len = 4;
-        return 1;
-    }
-    if (param == HP_ALGID)
-    {
-        if (!buf)
-        {
-            *len = 4;
-            return 1;
-        }
-        if (*len < 4)
-        {
-            *len = 4;
-            return 0;
-        }
-        unsigned int v = s->algid;
-        buf[0] = (unsigned char)(v & 0xFF);
-        buf[1] = (unsigned char)((v >> 8) & 0xFF);
-        buf[2] = (unsigned char)((v >> 16) & 0xFF);
-        buf[3] = (unsigned char)((v >> 24) & 0xFF);
-        *len = 4;
-        return 1;
-    }
-    if (param == HP_HASHVAL)
-    {
-        if (!s->finalized)
-        {
-            /* Win32: lazy-finalise on first HP_HASHVAL query. */
-            if (s->algid == CALG_SHA_256)
-                c32_sha256_final(&s->u.sha256, s->digest);
-            else if (s->algid == CALG_SHA1)
-                c32_sha1_final(&s->u.sha1, s->digest);
-            else if (s->algid == CALG_MD5)
-                c32_md5_final(&s->u.md5, s->digest);
-            else
-                return 0;
-            s->finalized = 1;
-        }
-        if (!buf)
-        {
-            *len = s->digest_len;
-            return 1;
-        }
-        if (*len < s->digest_len)
-        {
-            *len = s->digest_len;
-            return 0;
-        }
-        for (DWORD i = 0; i < s->digest_len; ++i)
-            buf[i] = s->digest[i];
-        *len = s->digest_len;
-        return 1;
-    }
-    *len = 0;
-    return 0;
+    if (!len)
+        return crypt32_capi_result(duet_capi_get_param(h, (unsigned int)param, buf, 0, (unsigned int)flags));
+    unsigned int n = (unsigned int)*len;
+    const unsigned int err = duet_capi_get_param(h, (unsigned int)param, buf, &n, (unsigned int)flags);
+    *len = n;
+    return crypt32_capi_result(err);
 }
 
 __declspec(dllexport) const void* CertEnumCertificatesInStore(HANDLE store, const void* prev)
 {
     (void)store;
     (void)prev;
+    crypt32_set_last_error(CRYPT32_CRYPT_E_NOT_FOUND);
     return (void*)0;
 }
 
@@ -1025,7 +588,7 @@ __declspec(dllexport) DWORD CertGetNameStringW(const void* ctx, DWORD type, DWOR
     (void)flags;
     (void)type_param;
     (void)name_len;
-    if (name)
+    if (name && name_len > 0)
         name[0] = 0;
     return 1; /* "" + NUL char count */
 }
@@ -1079,7 +642,7 @@ __declspec(dllexport) DWORD CertGetNameStringA(const void* ctx, DWORD type, DWOR
     (void)flags;
     (void)type_param;
     (void)name_len;
-    if (name)
+    if (name && name_len > 0)
         name[0] = 0;
     return 1;
 }
@@ -1092,6 +655,7 @@ __declspec(dllexport) BOOL CertGetCertificateContextProperty(const void* ctx, DW
     (void)data;
     if (data_size)
         *data_size = 0;
+    crypt32_set_last_error(CRYPT32_CRYPT_E_NOT_FOUND);
     return 0;
 }
 
@@ -1102,6 +666,7 @@ __declspec(dllexport) BOOL CertSetCertificateContextProperty(const void* ctx, DW
     (void)prop_id;
     (void)flags;
     (void)data;
+    crypt32_set_last_error(CRYPT32_NTE_NOT_SUPPORTED);
     return 0;
 }
 
@@ -1141,6 +706,7 @@ __declspec(dllexport) HANDLE PFXImportCertStore(const void* pfx_blob, const wcha
     (void)pfx_blob;
     (void)password;
     (void)flags;
+    crypt32_set_last_error(CRYPT32_NTE_NOT_SUPPORTED);
     return (HANDLE)0;
 }
 
@@ -1150,6 +716,7 @@ __declspec(dllexport) BOOL PFXExportCertStore(HANDLE store, void* pfx_blob, cons
     (void)pfx_blob;
     (void)password;
     (void)flags;
+    crypt32_set_last_error(CRYPT32_NTE_NOT_SUPPORTED);
     return 0;
 }
 
@@ -1173,6 +740,7 @@ __declspec(dllexport) BOOL CryptStringToBinaryW(const wchar_t16* str, DWORD str_
         *skip = 0;
     if (used_flags)
         *used_flags = 0;
+    crypt32_set_last_error(CRYPT32_NTE_NOT_SUPPORTED);
     return 0;
 }
 
@@ -1185,6 +753,7 @@ __declspec(dllexport) BOOL CryptBinaryToStringW(const unsigned char* binary, DWO
     (void)str;
     if (str_len)
         *str_len = 0;
+    crypt32_set_last_error(CRYPT32_NTE_NOT_SUPPORTED);
     return 0;
 }
 
@@ -1202,6 +771,7 @@ __declspec(dllexport) BOOL CryptDecodeObject(DWORD enc, const void* type, const 
     (void)out;
     if (out_size)
         *out_size = 0;
+    crypt32_set_last_error(CRYPT32_NTE_NOT_SUPPORTED);
     return 0;
 }
 
@@ -1217,6 +787,7 @@ __declspec(dllexport) BOOL CryptDecodeObjectEx(DWORD enc, const void* type, cons
     (void)out;
     if (out_size)
         *out_size = 0;
+    crypt32_set_last_error(CRYPT32_NTE_NOT_SUPPORTED);
     return 0;
 }
 
@@ -1229,6 +800,7 @@ __declspec(dllexport) BOOL CryptEncodeObject(DWORD enc, const void* type, const 
     (void)out;
     if (out_size)
         *out_size = 0;
+    crypt32_set_last_error(CRYPT32_NTE_NOT_SUPPORTED);
     return 0;
 }
 
@@ -1243,6 +815,7 @@ __declspec(dllexport) BOOL CryptEncodeObjectEx(DWORD enc, const void* type, cons
     (void)out;
     if (out_size)
         *out_size = 0;
+    crypt32_set_last_error(CRYPT32_NTE_NOT_SUPPORTED);
     return 0;
 }
 
@@ -1256,6 +829,7 @@ __declspec(dllexport) BOOL CertAddCertificateContextToStore(HANDLE store, const 
     (void)disposition;
     if (stored_ctx)
         *stored_ctx = (void*)0;
+    crypt32_set_last_error(CRYPT32_NTE_NOT_SUPPORTED);
     return 0;
 }
 
@@ -1271,6 +845,7 @@ __declspec(dllexport) const void* CertCreateCertificateContext(DWORD enc, const 
     (void)enc;
     (void)der_bytes;
     (void)der_byte_count;
+    crypt32_set_last_error(CRYPT32_NTE_NOT_SUPPORTED);
     return (void*)0;
 }
 
@@ -1324,6 +899,7 @@ __declspec(dllexport) const void* CertGetIssuerCertificateFromStore(HANDLE store
     (void)prev;
     if (flags)
         *flags = 0;
+    crypt32_set_last_error(CRYPT32_CRYPT_E_NOT_FOUND);
     return (void*)0;
 }
 
@@ -1339,6 +915,7 @@ __declspec(dllexport) BOOL CertGetCertificateChain(HANDLE chain_engine, const vo
     (void)reserved;
     if (chain_ctx)
         *chain_ctx = (void*)0;
+    crypt32_set_last_error(CRYPT32_NTE_NOT_SUPPORTED);
     return 0;
 }
 
@@ -1358,6 +935,7 @@ __declspec(dllexport) HANDLE CryptMsgOpenToDecode(DWORD enc, DWORD flags, DWORD 
     (void)crypt;
     (void)recipient_info;
     (void)stream_info;
+    crypt32_set_last_error(CRYPT32_NTE_NOT_SUPPORTED);
     return (HANDLE)0;
 }
 
@@ -1367,6 +945,7 @@ __declspec(dllexport) BOOL CryptMsgUpdate(HANDLE msg, const unsigned char* data,
     (void)data;
     (void)data_len;
     (void) final;
+    crypt32_set_last_error(CRYPT32_NTE_NOT_SUPPORTED);
     return 0;
 }
 
@@ -1378,6 +957,7 @@ __declspec(dllexport) BOOL CryptMsgGetParam(HANDLE msg, DWORD param_type, DWORD 
     (void)data;
     if (data_len)
         *data_len = 0;
+    crypt32_set_last_error(CRYPT32_NTE_NOT_SUPPORTED);
     return 0;
 }
 
@@ -1400,6 +980,7 @@ __declspec(dllexport) BOOL CryptSignAndEncryptMessage(void* sign_para, void* enc
     (void)out;
     if (out_len)
         *out_len = 0;
+    crypt32_set_last_error(CRYPT32_NTE_NOT_SUPPORTED);
     return 0;
 }
 
@@ -1414,5 +995,6 @@ __declspec(dllexport) BOOL CertAddEncodedCertificateToStore(HANDLE hCertStore, D
     (void)dwAddDisposition;
     if (ppCertContext)
         *ppCertContext = (const void*)0;
+    crypt32_set_last_error(CRYPT32_NTE_NOT_SUPPORTED);
     return 0;
 }

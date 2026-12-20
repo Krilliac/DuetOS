@@ -183,6 +183,16 @@ MountId VfsMount(const char* mount_point, FsType fs_type, u32 block_handle)
     return kInvalidMountId;
 }
 
+MountId VfsMountReadOnly(const char* mount_point, FsType fs_type, u32 block_handle)
+{
+    const MountId id = VfsMount(mount_point, fs_type, block_handle);
+    if (id != kInvalidMountId)
+    {
+        g_mounts[id].read_only = true;
+    }
+    return id;
+}
+
 MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, u32* out_volume_idx)
 {
     if (!ValidMountPoint(mount_point) || block_handle == drivers::storage::kBlockHandleInvalid)

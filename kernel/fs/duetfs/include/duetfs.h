@@ -319,6 +319,15 @@ extern "C"
     /// the name cannot move to another node between resolve and store.
     u32 duetfs_set_mode_path(const Device* dev, const u8* path, usize path_max, u32 mode);
 
+    /// Masked chmod by path: resolve `path` and store
+    /// `(mode & ~clear_bits) | set_bits` as one read-modify-write under the
+    /// metadata lock. Only the permission bits 0777 may be named;
+    /// setuid/setgid/sticky bits or a bit in both masks are kStatusInvalid.
+    /// `path` must be symlink-free (the caller expands symlinks inside its
+    /// own root first): any symlink component, intermediate or final, is
+    /// kStatusSymlinkLoop and nothing is stored.
+    u32 duetfs_update_mode_path(const Device* dev, const u8* path, usize path_max, u32 clear_bits, u32 set_bits);
+
     /// Remove `path`. Refuses to remove a non-empty directory
     /// (kStatusDirNotEmpty) or a missing path (kStatusNotFound).
     u32 duetfs_unlink_path(const Device* dev, const u8* path, usize path_max);

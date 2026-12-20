@@ -8103,3 +8103,24 @@ add_host_test(trap_tight_descent_dp25)
 # attribution is in diag_pmu_bridge_g3; NMI wiring in
 # tools/test/test-pmu-nmi-sample-contract.py.
 add_host_test(perf_frames_l21b)
+# L23 (userland win32 libs): freestanding Win32 DLL sources compiled verbatim
+# into C host tests with their int-0x80 wrappers mocked. dinput8: the
+# IDirectInputDevice8 / IDirectInput8 vtables are pinned to dinput.h slot order.
+# msvcp140: notify_all_at_thread_exit registry (DUETOS_MSVCP140_HOST_FUTEX shim).
+# kernel32: waitable-timer completion APC state. advapi32 / advapi32_32: CryptoAPI keys, HMAC, AES-CBC.
+if(NOT MSVC)
+    foreach(_l23 l23_dinput8_vtbl l23_msvcp140_at_thread_exit l23_wtimer_apc l23_capi_keys l23_capi_keys32)
+        add_executable(test_${_l23} test_${_l23}.c)
+        target_compile_options(
+            test_${_l23}
+            PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
+                    -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+                    -Wno-cast-function-type
+        )
+        target_link_libraries(test_${_l23} PRIVATE Threads::Threads)
+        add_test(NAME ${_l23} COMMAND test_${_l23})
+    endforeach()
+endif()
+
+# L23: Win32 READONLY <-> DuetFS mode bits (kernel/fs/win32_attrs.h + kernel32_fattr.h).
+add_host_test(l23_win32_attr_mode)

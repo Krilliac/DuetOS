@@ -378,6 +378,7 @@ side reads `src/ffi.rs`.
 | `duetfs_node_mode(dev, node_id, out_mode)` | Permission bits of a node: the stored mode, else the kind's default. |
 | `duetfs_set_mode(dev, node_id, mode)` | chmod by node id (journaled). `kStatusReadOnly` / `kStatusNotFound` / `kStatusInvalid` (symlink, bits above 0o7777). |
 | `duetfs_set_mode_path(dev, path, path_max, mode)` | chmod by path, following every symlink; resolve and store in one locked call. |
+| `duetfs_update_mode_path(dev, path, path_max, clear_bits, set_bits)` | Masked chmod by path: stores `(mode & ~clear_bits) \| set_bits` as one read-modify-write under the same lock, so a concurrent chmod cannot lose bits. Only 0777 may be named. Follows no symlink: the caller expands symlinks inside its own root first, and any symlink component (intermediate or final) is `kStatusSymlinkLoop` with nothing stored. Backs `SYS_FILE_SET_MODE` (Win32 `SetFileAttributes` READONLY). |
 | `duetfs_unlink_path(dev, path, path_max)` | Remove a file or empty directory. |
 | `duetfs_truncate(dev, node_id, new_size)` | Set a file's logical size, growing extents as needed, freeing full tail blocks on shrink, and zeroing bytes exposed by later growth. |
 | `duetfs_fsck(dev, repair, out)` | Walk metadata, verify per-block CRCs, recompute bitmap, optionally repair. |

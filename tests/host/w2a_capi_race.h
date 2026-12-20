@@ -166,4 +166,149 @@ static void w2a_race_duplicate(void)
     w2a_race_check("duplicate", w2a_race_dup_thread, 1);
 }
 
+/* Key objects share the hash slots, so a pin or kind bug shows up when a key
+ * is destroyed while other threads use it:
+ *  - w2a_race_key_hmac: CryptCreateHash(CALG_HMAC, key) pins the key and copies
+ *    its bytes. Every HMAC object that is created must carry the intact key
+ *    (never the zeroed bytes of a wiped slot) and a create that starts after
+ *    CryptDestroyKey returned must fail.
+ *  - w2a_race_key_cipher: CryptEncrypt on the key, same two rules. */
+static unsigned long long g_w2a_race_key;
+
+static unsigned long long w2a_race_new_key(void)
+{
+    unsigned char blob[12 + 16];
+    blob[0] = 8;
+    blob[1] = 2;
+    blob[2] = 0;
+    blob[3] = 0;
+    blob[4] = 0x0Eu; /* CALG_AES_128 0x660E, little endian */
+    blob[5] = 0x66u;
+    blob[6] = 0;
+    blob[7] = 0;
+    blob[8] = 16;
+    blob[9] = blob[10] = blob[11] = 0;
+    for (unsigned i = 0; i < 16; ++i)
+        blob[12 + i] = 0xC3u;
+    unsigned long long h = 0;
+    for (long spin = 0; spin < (1L << 24) && duet_capi_import_key(blob, sizeof(blob), 0, 0, &h) != 0; ++spin)
+        sched_yield();
+    return h;
+}
+
+static void* w2a_race_key_hmac_thread(void* arg)
+{
+    (void)arg;
+    for (;;)
+    {
+        const int destroyed_before = atomic_load(&g_w2a_race_destroyed);
+        unsigned long long hh = 0;
+        const unsigned int err = duet_capi_create(DUET_CAPI_CALG_HMAC, g_w2a_race_key, 0, &hh);
+        atomic_fetch_add(&g_w2a_race_calls, 1);
+        if (err == DUET_CAPI_NTE_NO_MEMORY)
+            continue;
+        if (err != 0)
+            return 0;
+        if (destroyed_before)
+            g_w2a_race_late_ok = 1;
+        unsigned int slot = 0, gen = 0;
+        if (!duet_capi_decode(hh, &slot, &gen))
+            g_w2a_race_bad_dup = 1;
+        else
+        {
+            const DuetCapiHash* st = &g_duet_capi_hashes[slot];
+            int intact = st->key_len == 16u && st->alg_id == DUET_CAPI_CALG_HMAC;
+            for (unsigned i = 0; i < 16u; ++i)
+                intact &= st->key[i] == 0xC3u;
+            if (!intact)
+                g_w2a_race_bad_dup = 1;
+        }
+        duet_capi_destroy(hh);
+    }
+}
+
+static void* w2a_race_key_cipher_thread(void* arg)
+{
+    (void)arg;
+    for (;;)
+    {
+        const int destroyed_before = atomic_load(&g_w2a_race_destroyed);
+        unsigned char buf[32];
+        unsigned int len = 16;
+        memset(buf, 0x5A, sizeof(buf));
+        const unsigned int err = duet_capi_cipher(g_w2a_race_key, 0, 1, 0, 1, buf, &len, sizeof(buf));
+        atomic_fetch_add(&g_w2a_race_calls, 1);
+        if (err != 0)
+            return 0;
+        if (destroyed_before)
+            g_w2a_race_late_ok = 1;
+        if (len != 32u)
+            g_w2a_race_bad_dup = 1;
+    }
+}
+
+static void w2a_race_key_run(void* (*worker)(void*), int iter, int* corrupt, int* late_ok, int* bad,
+                             int* destroy_failed)
+{
+    unsigned long long fill[DUET_CAPI_SLOTS];
+    unsigned nfill = 0;
+    g_w2a_race_key = w2a_race_new_key();
+    W2A_EXPECT(g_w2a_race_key != 0);
+    while (nfill < DUET_CAPI_SLOTS - 3 && duet_capi_create(DUET_CAPI_CALG_SHA1, 0, 0, &fill[nfill]) == 0)
+        ++nfill;
+    atomic_store(&g_w2a_race_destroyed, 0);
+    atomic_store(&g_w2a_race_calls, 0);
+    g_w2a_race_late_ok = 0;
+    g_w2a_race_bad_dup = 0;
+    pthread_t t;
+    pthread_create(&t, 0, worker, 0);
+    while (atomic_load(&g_w2a_race_calls) < 1 + (iter & 3))
+    {
+    }
+    for (volatile int d = 0; d < (iter * 37) % 2000; ++d)
+    {
+    }
+    if (duet_capi_destroy_key(g_w2a_race_key) != 0)
+        ++*destroy_failed;
+    atomic_store(&g_w2a_race_destroyed, 1);
+    /* The freed slot comes back as a hash: a stale key handle must not reach it. */
+    const unsigned long long nh = w2a_race_create();
+    if (nh == 0 || !w2a_race_finish_is_abc(nh, "abc"))
+        ++*corrupt;
+    pthread_join(t, 0);
+    if (g_w2a_race_late_ok)
+        ++*late_ok;
+    if (g_w2a_race_bad_dup)
+        ++*bad;
+    duet_capi_destroy(nh);
+    for (unsigned i = 0; i < nfill; ++i)
+        duet_capi_destroy(fill[i]);
+}
+
+static void w2a_race_key_check(const char* name, void* (*worker)(void*))
+{
+    int corrupt = 0;
+    int late_ok = 0;
+    int bad = 0;
+    int destroy_failed = 0;
+    for (int iter = 0; iter < W2A_RACE_ITERS; ++iter)
+        w2a_race_key_run(worker, iter, &corrupt, &late_ok, &bad, &destroy_failed);
+    if (corrupt || late_ok || bad || destroy_failed)
+        printf("  %s: corrupt=%d late_ok=%d bad=%d destroy_failed=%d\n", name, corrupt, late_ok, bad, destroy_failed);
+    W2A_EXPECT(destroy_failed == 0);
+    W2A_EXPECT(corrupt == 0);
+    W2A_EXPECT(late_ok == 0);
+    W2A_EXPECT(bad == 0);
+}
+
+static void w2a_race_key_hmac(void)
+{
+    w2a_race_key_check("key_hmac", w2a_race_key_hmac_thread);
+}
+
+static void w2a_race_key_cipher(void)
+{
+    w2a_race_key_check("key_cipher", w2a_race_key_cipher_thread);
+}
+
 #endif /* DUETOS_TESTS_HOST_W2A_CAPI_RACE_H */

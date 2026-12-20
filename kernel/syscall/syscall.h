@@ -2583,6 +2583,23 @@ enum SyscallNumber : u64
     // returns u64(-1) when nothing is readable and SYS_FILE_WRITE returns
     // 0 when the peer ring is full; callers wait with kIoctlDuetPtyPoll.
     SYS_PTY_IOCTL = 244,
+
+    // SYS_FILE_SET_MODE - masked permission-bit update (Win32 SetFileAttributes
+    // FILE_ATTRIBUTE_READONLY).
+    //   rdi = user path (NUL-terminated, as SYS_FILE_MKDIR), rsi = path length
+    //         excluding the NUL (1..255)
+    //   rdx = clear_bits, r10 = set_bits: the stored mode becomes
+    //         (mode & ~clear_bits) | set_bits. Only 0777 may be named; setuid /
+    //         setgid / sticky bits, or a bit in both masks, are refused.
+    // Only DuetFS stores a mode; every other backend fails with
+    // STATUS_NOT_SUPPORTED. The new mode is metadata only: authority stays
+    // capability-based, so a read-only mode does not make a later write fail.
+    // Requires kCapFsWrite (cap_table.def). Returns an NT status:
+    // STATUS_SUCCESS (0), STATUS_INVALID_PARAMETER (0xC000000D),
+    // STATUS_OBJECT_NAME_NOT_FOUND (0xC0000034), STATUS_NOT_SUPPORTED
+    // (0xC00000BB), STATUS_ACCESS_DENIED (0xC0000022; read-only volume or a
+    // canary / persistence wall), STATUS_UNSUCCESSFUL (0xC0000001).
+    SYS_FILE_SET_MODE = 245,
 };
 
 // Vulkan syscall op-codes. Used as the `rdi` value to SYS_VK_CALL

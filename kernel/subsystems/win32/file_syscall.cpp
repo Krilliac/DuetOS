@@ -728,6 +728,51 @@ void DoFileMkdir(arch::TrapFrame* frame)
     frame->rax = fs::routing::MkdirForProcess(proc, kpath) ? kStatusSuccess : kStatusObjectNameCollision;
 }
 
+void DoFileSetMode(arch::TrapFrame* frame)
+{
+    // rdi = user path, rsi = path_cap (excluding NUL), rdx = clear_bits,
+    // r10 = set_bits. Returns an NT status.
+    KDBG_2V(Win32Thunk, "win32/file", "DoFileSetMode", "user_path", frame->rdi, "path_cap", frame->rsi);
+    constexpr u64 kStatusNotSupported = 0xC00000BBULL;
+    constexpr u64 kStatusAccessDenied = 0xC0000022ULL;
+    constexpr u64 kStatusObjectNameNotFound = 0xC0000034ULL;
+    constexpr u64 kStatusUnsuccessful = 0xC0000001ULL;
+    core::Process* proc = core::CurrentProcess();
+    if (proc == nullptr)
+    {
+        frame->rax = kStatusInvalidParameter;
+        return;
+    }
+    char kpath[core::kSyscallPathMax];
+    if (!CopyPathArg(frame, frame->rdi, frame->rsi, kpath) || frame->rdx > 0xFFFFFFFFULL || frame->r10 > 0xFFFFFFFFULL)
+    {
+        frame->rax = kStatusInvalidParameter;
+        return;
+    }
+    switch (
+        fs::routing::UpdateModeBitsForProcess(proc, kpath, static_cast<u32>(frame->rdx), static_cast<u32>(frame->r10)))
+    {
+    case fs::routing::ModeUpdateStatus::Ok:
+        frame->rax = kStatusSuccess;
+        return;
+    case fs::routing::ModeUpdateStatus::NotFound:
+        frame->rax = kStatusObjectNameNotFound;
+        return;
+    case fs::routing::ModeUpdateStatus::NotSupported:
+        frame->rax = kStatusNotSupported;
+        return;
+    case fs::routing::ModeUpdateStatus::Denied:
+        frame->rax = kStatusAccessDenied;
+        return;
+    case fs::routing::ModeUpdateStatus::Invalid:
+        frame->rax = kStatusInvalidParameter;
+        return;
+    case fs::routing::ModeUpdateStatus::IoError:
+        break;
+    }
+    frame->rax = kStatusUnsuccessful;
+}
+
 void DoFileSymlink(arch::TrapFrame* frame)
 {
     // rdi = symlink path, rsi = path_cap, rdx = target, r10 = target_cap.

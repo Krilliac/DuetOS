@@ -292,6 +292,7 @@ function's result counts as implemented.
 | 242 | `SYS_FILE_READ_AT` |
 | 243 | `SYS_FILE_WRITE_AT` |
 | 244 | `SYS_PTY_IOCTL` |
+| 245 | `SYS_FILE_SET_MODE` |
 <!-- /AUTO:syscall_list -->
 
 ## Native Syscall Argument / Return Reference

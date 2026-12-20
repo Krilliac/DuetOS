@@ -9333,6 +9333,57 @@
         "category": "filesystem",
         "sensitive": false
       }
+    },
+    {
+      "arguments": [
+        {
+          "description": "user pointer to the NUL-terminated path",
+          "kind": "user_pointer",
+          "register": "rdi"
+        },
+        {
+          "description": "path length in bytes excluding the NUL (1 through 255)",
+          "kind": "size",
+          "register": "rsi"
+        },
+        {
+          "description": "permission bits to clear (0777 only; setuid, setgid and sticky are refused)",
+          "kind": "flags",
+          "register": "rdx"
+        },
+        {
+          "description": "permission bits to set (0777 only; must not overlap the clear mask)",
+          "kind": "flags",
+          "register": "r10"
+        }
+      ],
+      "authorization": {
+        "capabilities": [
+          "kCapFsWrite"
+        ],
+        "mode": "static",
+        "owner": "kernel/syscall/cap_gate.cpp",
+        "rationale": "The generated pre-dispatch capability gate requires every listed capability."
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "mixed"
+      },
+      "name": "SYS_FILE_SET_MODE",
+      "number": 245,
+      "object_rights": {
+        "mode": "dynamic",
+        "owner": "delegated handler",
+        "rationale": "fs::routing::UpdateModeBitsForProcess resolves the path through the caller's namespace root, applies the canary and persistence walls and refuses read-only volumes.",
+        "rights": []
+      },
+      "returns": "an NT status: 0 on success, STATUS_INVALID_PARAMETER, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_NOT_SUPPORTED (a backend that stores no mode), STATUS_ACCESS_DENIED (read-only volume or canary wall), STATUS_UNSUCCESSFUL",
+      "status": "implemented",
+      "summary": "SYS_FILE_SET_MODE: masked permission-bit update used by SetFileAttributes(FILE_ATTRIBUTE_READONLY). rdi = path, rsi = path length, rdx = clear_bits, r10 = set_bits; the stored DuetFS mode becomes (mode & ~clear_bits) | set_bits in one locked read-modify-write. Only DuetFS stores a mode; every other backend returns STATUS_NOT_SUPPORTED. Metadata only: capability-based authority is unchanged. Requires kCapFsWrite.",
+      "trace": {
+        "category": "filesystem",
+        "sensitive": false
+      }
     }
   ]
 }

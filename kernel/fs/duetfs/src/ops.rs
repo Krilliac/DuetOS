@@ -724,6 +724,40 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         self.lookup_path_with(path, /*follow_final=*/ true)
     }
 
+    /// Strict resolution for callers that already expanded every symlink in
+    /// their own namespace: no component, intermediate or final, may be a
+    /// symlink (`FsError::SymlinkLoop`). A name swapped for a symlink after
+    /// the caller's expansion therefore fails closed instead of being
+    /// followed from the volume root. `..` is `FsError::Invalid`, as in
+    /// `lookup_path`.
+    pub fn lookup_path_no_symlinks(&self, path: &[u8]) -> FsResult<Resolved> {
+        if path.len() > PATH_SCRATCH_BYTES {
+            return Err(FsError::SymlinkLoop);
+        }
+        let root = self.read_node(ROOT_NODE_ID)?;
+        let mut current = Resolved {
+            node_id: ROOT_NODE_ID,
+            node: root,
+        };
+        for comp in path.split(|b| *b == b'/') {
+            if comp.is_empty() || comp == b"." {
+                continue;
+            }
+            if comp == b".." {
+                return Err(FsError::Invalid);
+            }
+            if current.node.kind != NODE_KIND_DIR {
+                return Err(FsError::NotADir);
+            }
+            let found = self.find_in_dir(&current.node, comp)?;
+            if found.node.kind == NODE_KIND_SYMLINK {
+                return Err(FsError::SymlinkLoop);
+            }
+            current = found;
+        }
+        Ok(current)
+    }
+
     fn lookup_path_with(&self, path: &[u8], follow_final: bool) -> FsResult<Resolved> {
         if path.len() > PATH_SCRATCH_BYTES {
             return Err(FsError::SymlinkLoop);
@@ -1018,6 +1052,20 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         }
         node.set_mode(mode);
         self.write_node(node_id, &node)
+    }
+
+    /// Masked chmod: store `(mode & !clear) | set` as one read-modify-write
+    /// through this `Fs` session, so a concurrent chmod on the same node
+    /// cannot lose bits between the read and the write. Only the permission
+    /// bits `0o777` may be named in `clear` / `set` (setuid / setgid /
+    /// sticky are refused) and a bit may not be in both. Otherwise as
+    /// `set_mode`.
+    pub fn update_mode(&mut self, node_id: u32, clear: u32, set: u32) -> FsResult<()> {
+        if (clear | set) & !0o777 != 0 || clear & set != 0 {
+            return Err(FsError::Invalid);
+        }
+        let current = self.node_mode(node_id)?;
+        self.set_mode(node_id, (current & !clear) | set)
     }
 
     /// Create a symbolic link at parent/name pointing at `target`.

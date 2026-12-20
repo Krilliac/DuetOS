@@ -936,6 +936,49 @@ pub unsafe extern "C" fn duetfs_set_mode_path(
     }
 }
 
+/// Masked chmod by path: resolve `path` with no symlink followed, then store
+/// `(mode & !clear_bits) | set_bits` in one read-modify-write under the same
+/// session, so the name cannot move between resolve and store. Only bits in
+/// `0o777` may be named (setuid / setgid / sticky are `STATUS_INVALID`).
+///
+/// The caller (SYS_FILE_SET_MODE) has already expanded symlinks inside its
+/// own root, so `path` must be symlink-free: any symlink component,
+/// intermediate or final, is `STATUS_SYMLINK_LOOP` and nothing is stored.
+/// Following one here would resolve it from the volume root and could leave
+/// the caller's root.
+///
+/// # Safety
+/// Raw pointer arguments must satisfy the C ABI contract in `include/duetfs.h`
+/// for the duration of the call; DuetFS never retains them after returning.
+#[no_mangle]
+pub unsafe extern "C" fn duetfs_update_mode_path(
+    desc: *const DuetFsDevice,
+    path: *const c_uchar,
+    path_max: usize,
+    clear_bits: u32,
+    set_bits: u32,
+) -> c_uint {
+    let Some(mut dev) = (unsafe { make_dev(desc) }) else {
+        return STATUS_INVALID;
+    };
+    let path_scope = ();
+    let Some(path_bytes) = (unsafe { cstr_to_slice(path, path_max, &path_scope) }) else {
+        return STATUS_INVALID;
+    };
+    let mut fs = match Fs::open(&mut dev) {
+        Ok(f) => f,
+        Err(e) => return err_to_status(e),
+    };
+    let target = match fs.lookup_path_no_symlinks(path_bytes) {
+        Ok(r) => r,
+        Err(e) => return err_to_status(e),
+    };
+    match fs.update_mode(target.node_id, clear_bits, set_bits) {
+        Ok(()) => STATUS_OK,
+        Err(e) => err_to_status(e),
+    }
+}
+
 /// # Safety
 /// Raw pointer arguments must satisfy the C ABI contract in `include/duetfs.h`
 /// for the duration of the call; DuetFS never retains them after returning.

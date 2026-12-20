@@ -1387,6 +1387,8 @@ duetos_embed_blob(generated_kernel32_dll.h
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_sync.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_srwlock.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_fs.c"
+        "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_fattr.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/wtimer_apc.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_psapi.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_seh.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/seh_capture.S"
@@ -1486,6 +1488,7 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
         list(APPEND _extra_32_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_security_acl.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_capi_hash.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_aes.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_hash.h")
     elseif("${name}" STREQUAL "ole32")
         # ole32_32's DCOM client compiles the rpcrt4_32 NDR / connection /
@@ -1642,6 +1645,7 @@ duetos_embed_blob(generated_advapi32_dll.h
     EXTRA_DEPS
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_security_acl.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_capi_hash.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_aes.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_hash.h"
     COMMENT "Compiling + embedding advapi32.dll (Reg* / token / ACL-SDDL / ETW / GetUserName / RtlGenRandom)")
 
@@ -1701,9 +1705,17 @@ macro(duetos_stub_dll name base_va exports)
         list(APPEND _extra_stub_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi32_fill.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi32_path_geom.h")
+    elseif("${name}" STREQUAL "crypt32")
+        # CryptoAPI hash objects shared with advapi32.dll.
+        list(APPEND _extra_stub_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_capi_hash.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_aes.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_hash.h")
     elseif("${name}" STREQUAL "bcrypt")
-        # MD5 / SHA-1 / SHA-256 cores shared with advapi32.dll.
-        list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_hash.h")
+        # MD5 / SHA-1 / SHA-256 cores shared with advapi32.dll; AES shared with the CryptoAPI core.
+        list(APPEND _extra_stub_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_aes.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_hash.h")
     endif()
     add_custom_command(
         OUTPUT "${_header}"

@@ -205,7 +205,9 @@ Win32 handle semantics in `file_route.cpp` (deep pass, 2026-12-13):
   `[fs/route-selftest] fat32 handle semantics` (four handles on
   `/disk/0/HELLO.TXT`; runs under emulation too, skipped only with
   `no-disk-write=1`), `[fs/route-duetfs-selftest]` (`SetEndOfFile` on
-  `/duetfs`), `[fs/route-ramvol-selftest]` and `[fs/route-ntfs-selftest]`.
+  `/duetfs`), `[fs/route-setmode-selftest]` (`SYS_FILE_SET_MODE` on a
+  `/duetfs` file: Ok + readback, a read-only mapping Denied),
+  `[fs/route-ramvol-selftest]` and `[fs/route-ntfs-selftest]`.
 
 ## Capability Surface
 

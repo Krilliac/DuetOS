@@ -9351,6 +9351,57 @@
       ],
       "returns": "0 on success, or a negative errno: -EBADF (dead handle), -ENOTTY (not a pseudo-terminal or request not valid for this end), -EINVAL (bad size or value), -EFAULT (bad user pointer)",
       "summary": "SYS_PTY_IOCTL: terminal control on a native pseudo-terminal handle. rdi = handle, rsi = request, rdx = user argument pointer, r10 = argument size. Carries the Linux TTY request codes devpts implements plus kIoctlDuetPtyPoll (0x80044450), a non-blocking readiness query (u32 mask: 0x1 readable, 0x4 writable, 0x8 error, 0x10 hangup). SYS_FILE_READ / SYS_FILE_WRITE on these handles never block, so callers wait with the readiness query."
+    },
+    {
+      "number": 245,
+      "name": "SYS_FILE_SET_MODE",
+      "status": "implemented",
+      "authorization": {
+        "mode": "static",
+        "capabilities": [
+          "kCapFsWrite"
+        ],
+        "owner": "kernel/syscall/cap_gate.cpp",
+        "rationale": "The generated pre-dispatch capability gate requires every listed capability."
+      },
+      "object_rights": {
+        "mode": "dynamic",
+        "rights": [],
+        "owner": "delegated handler",
+        "rationale": "fs::routing::UpdateModeBitsForProcess resolves the path through the caller's namespace root, applies the canary and persistence walls and refuses read-only volumes."
+      },
+      "trace": {
+        "category": "filesystem",
+        "sensitive": false
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "mixed"
+      },
+      "arguments": [
+        {
+          "register": "rdi",
+          "kind": "user_pointer",
+          "description": "user pointer to the NUL-terminated path"
+        },
+        {
+          "register": "rsi",
+          "kind": "size",
+          "description": "path length in bytes excluding the NUL (1 through 255)"
+        },
+        {
+          "register": "rdx",
+          "kind": "flags",
+          "description": "permission bits to clear (0777 only; setuid, setgid and sticky are refused)"
+        },
+        {
+          "register": "r10",
+          "kind": "flags",
+          "description": "permission bits to set (0777 only; must not overlap the clear mask)"
+        }
+      ],
+      "returns": "an NT status: 0 on success, STATUS_INVALID_PARAMETER, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_NOT_SUPPORTED (a backend that stores no mode), STATUS_ACCESS_DENIED (read-only volume or canary wall), STATUS_UNSUCCESSFUL",
+      "summary": "SYS_FILE_SET_MODE: masked permission-bit update used by SetFileAttributes(FILE_ATTRIBUTE_READONLY). rdi = path, rsi = path length, rdx = clear_bits, r10 = set_bits; the stored DuetFS mode becomes (mode & ~clear_bits) | set_bits in one locked read-modify-write. Only DuetFS stores a mode; every other backend returns STATUS_NOT_SUPPORTED. Metadata only: capability-based authority is unchanged. Requires kCapFsWrite."
     }
   ]
 }

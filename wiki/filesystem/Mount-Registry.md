@@ -66,6 +66,7 @@ rules instead of treating either zero or all-ones as universally absent.
 | Function                          | Purpose                                                                              |
 |-----------------------------------|--------------------------------------------------------------------------------------|
 | `VfsMount(path, fs, handle)`      | Register a new mount. Rejects mounting on top of an existing mount.                  |
+| `VfsMountReadOnly(path, fs, handle)` | As `VfsMount`, with `MountEntry::read_only` set whatever the volume allows (a read-only view of a writable volume). Self-test caller only today (GAP). |
 | `VfsUmount(id)`                   | Drop a mount by id. Idempotent.                                                      |
 | `VfsMountFind(path)`              | Exact-match lookup. Returns the entry pointer (stable until that mount's umount).    |
 | `VfsMountResolve(path, &sub)`     | **Longest-prefix** lookup. Returns the matched entry plus the in-mount subpath.      |

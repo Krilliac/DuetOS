@@ -231,6 +231,15 @@ expected=(
     "[advapi] advapi32 + event/wait/time/proc OK"
     "[perf-counter] perf counter + tick count OK"
     "[heap-resize] HeapSize + HeapReAlloc + realloc OK"
+    "[reg-fattr] Reg + FileAttributes OK"
+    # SetFileAttributes(READONLY) must succeed and read back on DuetFS: the
+    # hello_winapi line is the kernel32 -> SYS_FILE_SET_MODE success path, the
+    # kernel line is the routing self-test (Ok + readback, read-only mapping
+    # Denied). Neither has a fallback that passes without a store.
+    "[fattr-duetfs] READONLY set + readback + clear OK"
+    "[setmode-args] SYS_FILE_SET_MODE argument checks OK"
+    "[fs/route-setmode-selftest] PASS"
+    "[wtimer-apc] PASS"
     "[calculator-selftest] PASS"
     "[files] self-test OK"
     "[clock] self-test OK"

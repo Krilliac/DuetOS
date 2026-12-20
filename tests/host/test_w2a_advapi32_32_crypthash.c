@@ -14,8 +14,14 @@
 #define __declspec(x)
 #define __stdcall
 static void adv32_set_last_error(unsigned err);
+static int duet32_csprng_fill(void* buf, unsigned len);
 #include "../../userland/libs/advapi32_32/advapi32_32.c"
 #undef __declspec
+
+static int duet32_csprng_fill(void* buf, unsigned len)
+{
+    return w2a_mock_random_bytes(buf, len) == (long long)len;
+}
 
 static void adv32_set_last_error(unsigned err)
 {
@@ -116,10 +122,12 @@ int main(void)
     HCRYPTKEY k = (HCRYPTKEY)1;
     W2A_EXPECT(CryptGetUserKey(prov, 1, &k) == 0 && k == 0 && g_w2a_last_error == ADV32_ERROR_NOT_SUPPORTED);
     g_w2a_last_error = 0;
-    W2A_EXPECT(CryptSetHashParam(0, 1, 0, 0) == 0 && g_w2a_last_error == ADV32_ERROR_NOT_SUPPORTED);
+    W2A_EXPECT(CryptSetHashParam(0, 1, 0, 0) == 0 && g_w2a_last_error == DUET_CAPI_NTE_BAD_HASH); /* no such hash */
     test_gen_wrap();
     /* Races with the DUET_CAPI_HANDLE32 (20-bit generation) encoding. */
     w2a_race_late_hash_data();
     w2a_race_duplicate();
+    w2a_race_key_hmac();
+    w2a_race_key_cipher();
     return w2a_finish("w2a_advapi32_32_crypthash");
 }

@@ -254,7 +254,7 @@ class NativeSyscallDispatchBijectionTests(unittest.TestCase):
         self.assertEqual(1, len(reported.stdout.splitlines()))
         parsed = json.loads(reported.stdout)
         self.assertTrue(parsed["ok"])
-        self.assertEqual(241, parsed["counts"]["idl"])
+        self.assertEqual(242, parsed["counts"]["idl"])
 
     def test_cli_failure_is_text_by_default_and_json_only_on_report(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -289,11 +289,11 @@ class NativeSyscallDispatchBijectionTests(unittest.TestCase):
         report = AUDITOR.audit_repository(ROOT)
         self.assertTrue(report["ok"], report["errors"])
         self.assertEqual(
-            {"dispatch": 241, "enum": 241, "idl": 241, "implemented": 241, "reserved": 0, "retired": 0},
+            {"dispatch": 242, "enum": 242, "idl": 242, "implemented": 242, "reserved": 0, "retired": 0},
             report["counts"],
         )
         self.assertEqual([176, 177, 178, 179], report["unassigned_numbers"])
-        self.assertEqual(241, sum(report["classification_counts"].values()))
+        self.assertEqual(242, sum(report["classification_counts"].values()))
         cases = {row["name"]: row for row in report["cases"]}
         self.assertEqual("delegated_call", cases["SYS_FILE_OPEN"]["classification"])
         self.assertEqual("subsystems::win32::DoFileOpen", cases["SYS_FILE_OPEN"]["delegate"])
@@ -312,6 +312,9 @@ class NativeSyscallDispatchBijectionTests(unittest.TestCase):
         # Pseudo-terminal control (244): the ioctl family for DevPts file handles.
         self.assertEqual(244, cases["SYS_PTY_IOCTL"]["number"])
         self.assertEqual("drivers::tty::DoPtyIoctl", cases["SYS_PTY_IOCTL"]["delegate"])
+        # Masked permission-bit update (245): Win32 SetFileAttributes READONLY.
+        self.assertEqual(245, cases["SYS_FILE_SET_MODE"]["number"])
+        self.assertEqual("subsystems::win32::DoFileSetMode", cases["SYS_FILE_SET_MODE"]["delegate"])
 
 
 if __name__ == "__main__":

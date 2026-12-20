@@ -69,6 +69,13 @@ struct MountEntry
 /// kInvalidMountId on failure.
 MountId VfsMount(const char* mount_point, FsType fs_type, u32 block_handle);
 
+/// As `VfsMount`, with `MountEntry::read_only = true` whatever the backing
+/// volume allows: a read-only view of a volume that is writable through
+/// another mount point. Path mapping reports it as
+/// `VfsBackendTarget::read_only`.
+// GAP: no production caller (only fs::routing's SYS_FILE_SET_MODE boot self-test) and only SYS_FILE_SET_MODE and the Linux chmod path refuse a read-only DuetFS mapping - revisit with a `mount -o ro` front end and the other by-path DuetFS mutators.
+MountId VfsMountReadOnly(const char* mount_point, FsType fs_type, u32 block_handle);
+
 /// Explicit, opt-in, strictly READ-ONLY mount for a foreign FAT32
 /// block device (Windows ESP, Linux FAT, USB media). Probes the BPB
 /// through `fat32::Fat32MountForeignReadOnly` (running full

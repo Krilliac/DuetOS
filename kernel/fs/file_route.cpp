@@ -42,6 +42,7 @@
 #include "fs/ramfs.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
+#include "fs/win32_attrs.h"
 #include "fs/win32_fat32_holds.h"
 #include "fs/win32_file_access.h"
 #include "ipc/named_pipes.h"
@@ -190,8 +191,10 @@ bool ParseDiskPath(const ::duetos::core::Process* proc, const char* path, u32* o
 // and pivoted DuetFS global root.
 bool ParseDuetFsPathForOp(const ::duetos::core::Process* proc, const char* path, bool follow_final,
                           u32* out_block_handle, char (&out_subpath)[kPathMax],
-                          char (*out_expanded)[kPathMax] = nullptr)
+                          char (*out_expanded)[kPathMax] = nullptr, bool* out_read_only = nullptr)
 {
+    if (out_read_only != nullptr)
+        *out_read_only = false;
     if (proc == nullptr || path == nullptr || path[0] == '\0' || out_block_handle == nullptr)
         return false;
     out_subpath[0] = '\0';
@@ -237,6 +240,8 @@ bool ParseDuetFsPathForOp(const ::duetos::core::Process* proc, const char* path,
     }
 
     *out_block_handle = target.handle;
+    if (out_read_only != nullptr)
+        *out_read_only = target.read_only;
     if (out_expanded != nullptr && !CopyCStringCap(*out_expanded, kPathMax, expanded))
         return false;
     return CopyCStringCap(out_subpath, sizeof(out_subpath), target.backend_path);
@@ -2528,6 +2533,56 @@ bool RmdirForProcess(::duetos::core::Process* proc, const char* path)
     return true;
 }
 
+ModeUpdateStatus UpdateModeBitsForProcess(::duetos::core::Process* proc, const char* path, u32 clear_bits, u32 set_bits)
+{
+    if (proc == nullptr || path == nullptr || path[0] == '\0')
+        return ModeUpdateStatus::Invalid;
+    if (!win32attr::ModeMasksValid(clear_bits, set_bits))
+        return ModeUpdateStatus::Invalid;
+    u32 duet_handle = 0;
+    char duet_sub[kPathMax];
+    bool duet_read_only = false;
+    if (ParseDuetFsPathForOp(proc, path, true, &duet_handle, duet_sub, nullptr, &duet_read_only))
+    {
+        // A read-only mapping of a DuetFS subtree must not have its metadata
+        // changed (the Linux chmod twin returns EROFS for the same case).
+        if (duet_read_only)
+            return ModeUpdateStatus::Denied;
+        if (::duetos::security::CanaryCheck(duet_sub, "set-mode") ||
+            ::duetos::security::PersistenceCheck(duet_sub, "set-mode"))
+            return ModeUpdateStatus::Denied;
+        const auto dev = DuetFsDeviceFor(duet_handle);
+        if (dev.read == nullptr)
+            return ModeUpdateStatus::IoError;
+        // duet_sub is symlink-free (expanded above inside the caller's root).
+        // duetfs_update_mode_path follows no symlink, so a component swapped
+        // for one since then is kStatusSymlinkLoop instead of being followed
+        // from the volume root, outside the caller's root.
+        const u32 st = duetfs_update_mode_path(&dev, reinterpret_cast<const u8*>(duet_sub), PathLen(duet_sub) + 1,
+                                               clear_bits, set_bits);
+        if (st == duetos::fs::duetfs::kStatusOk)
+        {
+            ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::DuetFs, duet_handle), duet_sub,
+                                                 ::duetos::fs::FsWatchMask::kAttrib);
+            return ModeUpdateStatus::Ok;
+        }
+        if (st == duetos::fs::duetfs::kStatusNotFound)
+            return ModeUpdateStatus::NotFound;
+        if (st == duetos::fs::duetfs::kStatusReadOnly || st == duetos::fs::duetfs::kStatusSymlinkLoop)
+            return ModeUpdateStatus::Denied;
+        if (st == duetos::fs::duetfs::kStatusInvalid)
+            return ModeUpdateStatus::Invalid;
+        return ModeUpdateStatus::IoError;
+    }
+    // GAP: FAT32 ATTR_READ_ONLY dirent write - revisit with FAT32 in-place metadata writes.
+    // No other backend stores a mode; a missing path is still NotFound.
+    u64 size = 0;
+    bool is_dir = false;
+    if (!StatPathForProcess(proc, path, &size, &is_dir))
+        return ModeUpdateStatus::NotFound;
+    return ModeUpdateStatus::NotSupported;
+}
+
 bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new_size)
 {
     if (proc == nullptr || path == nullptr || path[0] == '\0')
@@ -3280,6 +3335,85 @@ void DuetFsSetEndOfFileSelfTest(::duetos::core::Process& p)
         SerialWrite("[fs/route-duetfs-selftest] PASS (SetEndOfFile shrink to cursor + zero-filled grow)\n");
 }
 
+// SYS_FILE_SET_MODE routing (Win32 SetFileAttributes READONLY) on a real
+// /duetfs file: the masked update returns Ok and reads back through the same
+// stat SYS_FILE_QUERY_ATTRIBUTES uses, a read-only mapping of the same volume
+// is Denied and changes nothing, and the non-DuetFS / missing / bad-mask
+// statuses hold. `ramvol_path` is an existing RamVol file. Prints its own
+// PASS / SKIP / FAIL lines and removes its file and mount.
+void DuetFsSetModeSelfTest(::duetos::core::Process& p, const char* ramvol_path)
+{
+    using arch::SerialWrite;
+    const MountEntry* boot = VfsMountFind("/duetfs");
+    if (boot == nullptr)
+    {
+        SerialWrite("[fs/route-setmode-selftest] SKIP (/duetfs not mounted)\n");
+        return;
+    }
+    u32 failures = 0;
+    auto check = [&](bool ok, const char* what, u64 code)
+    {
+        if (ok)
+            return;
+        ++failures;
+        SerialWrite("[fs/route-setmode-selftest] FAIL (");
+        SerialWrite(what);
+        SerialWrite(")\n");
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0x4C00u | code);
+    };
+    // READONLY as Win32 sees it, or -1 when the path does not stat.
+    auto read_only = [&](const char* path) -> int
+    {
+        bool ro = false;
+        bool is_dir = true;
+        if (!StatPathForProcess(&p, path, nullptr, &is_dir, &ro) || is_dir)
+            return -1;
+        return ro ? 1 : 0;
+    };
+
+    constexpr const char* kPath = "/duetfs/RTMODE.BIN";
+    constexpr const char* kRoMount = "/rtmode-ro";
+    constexpr const char* kRoPath = "/rtmode-ro/RTMODE.BIN";
+    constexpr u32 kAllWrite = win32attr::kModeAllWrite;
+    constexpr u32 kOwnerWrite = win32attr::kModeOwnerWrite;
+    const u64 h = CreateForProcess(&p, kPath, "m", 1);
+    check(h != u64(-1), "create", 1);
+    if (h != u64(-1))
+    {
+        CloseForProcess(&p, h);
+        check(read_only(kPath) == 0, "new file is not READONLY", 2);
+        check(UpdateModeBitsForProcess(&p, kPath, kAllWrite, 0) == ModeUpdateStatus::Ok && read_only(kPath) == 1,
+              "set READONLY returns Ok and reads back", 3);
+        check(UpdateModeBitsForProcess(&p, kPath, 0, kOwnerWrite) == ModeUpdateStatus::Ok && read_only(kPath) == 0,
+              "clear READONLY returns Ok and reads back", 4);
+
+        // The same volume through a read-only mapping: Denied, nothing stored.
+        const MountId ro_mount = VfsMountReadOnly(kRoMount, FsType::DuetFs, boot->block_handle);
+        check(ro_mount != kInvalidMountId, "read-only mount", 5);
+        if (ro_mount != kInvalidMountId)
+        {
+            check(read_only(kRoPath) == 0, "file visible through the read-only mapping", 6);
+            check(UpdateModeBitsForProcess(&p, kRoPath, kAllWrite, 0) == ModeUpdateStatus::Denied &&
+                      read_only(kPath) == 0,
+                  "read-only mapping is Denied and stores nothing", 7);
+            check(VfsUmount(ro_mount), "read-only umount", 8);
+        }
+
+        check(UpdateModeBitsForProcess(&p, kPath, 0, 04000) == ModeUpdateStatus::Invalid &&
+                  UpdateModeBitsForProcess(&p, kPath, kOwnerWrite, kOwnerWrite) == ModeUpdateStatus::Invalid &&
+                  read_only(kPath) == 0,
+              "setuid bit and overlapping masks are Invalid", 9);
+        check(UpdateModeBitsForProcess(&p, "/duetfs/RTMODE.MISSING", kAllWrite, 0) == ModeUpdateStatus::NotFound,
+              "missing DuetFS file is NotFound", 10);
+        check(UpdateModeBitsForProcess(&p, ramvol_path, kAllWrite, 0) == ModeUpdateStatus::NotSupported,
+              "RamVol file is NotSupported", 11);
+        check(UnlinkForProcess(&p, kPath), "cleanup unlink", 12);
+    }
+    if (failures == 0)
+        SerialWrite("[fs/route-setmode-selftest] PASS (DuetFS READONLY set + readback + clear, read-only mapping "
+                    "Denied)\n");
+}
+
 } // namespace
 
 void RamVolFdSelfTest()
@@ -3311,8 +3445,9 @@ void RamVolFdSelfTest()
         p.win32_handles[i].cursor = 0;
     }
 
-    // Shares this test process (one static ~73 KB Process instead of two).
+    // Share this test process (one static ~73 KB Process instead of three).
     DuetFsSetEndOfFileSelfTest(p);
+    DuetFsSetModeSelfTest(p, "/run/fdtest");
 
     const char msg[] = "ramvol-fd-roundtrip";
     const u64 mlen = sizeof(msg) - 1;

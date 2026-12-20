@@ -44,6 +44,7 @@ void DoFileRename(arch::TrapFrame* frame);
 // return a generic NTSTATUS error. See syscall.h for the per-
 // register ABI documentation.
 void DoFileMkdir(arch::TrapFrame* frame);
+void DoFileSetMode(arch::TrapFrame* frame);
 void DoFileSymlink(arch::TrapFrame* frame);
 void DoFileLink(arch::TrapFrame* frame);
 void DoFileReadlink(arch::TrapFrame* frame);

@@ -57,6 +57,14 @@ set +e
     /export:CryptHashData \
     /export:CryptGetHashParam \
     /export:CryptDestroyHash \
+    /export:CryptSetHashParam \
+    /export:CryptImportKey \
+    /export:CryptGenKey \
+    /export:CryptDeriveKey \
+    /export:CryptDestroyKey \
+    /export:CryptSetKeyParam \
+    /export:CryptEncrypt \
+    /export:CryptDecrypt \
     /export:CryptGenRandom \
     /export:GetCurrentHwProfileA \
     /export:GetFileSecurityW \
