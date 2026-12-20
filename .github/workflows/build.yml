@@ -1050,6 +1050,10 @@ jobs:
     #     plus a virtcon=off negative control.
     #   sdhci-pci-smoke.sh: sdhci-pci + sd-card bound as sd0; LBA 0 reads the
     #     stamped magic, plain and under intel-iommu iommu=strict.
+    #   iommu-fault-probe-smoke.sh: iommu-smoke.sh under intel-iommu
+    #     iommu=strict with the out-of-domain AHCI write probe (PASS + fault).
+    #   mmio-restart-smoke.sh: every BAR-owning driver domain restarted with
+    #     mmio-restart-probe=1; the MMIO arena cursor must not move.
     #   s3-cycle-smoke.sh: one ACPI S3 suspend, QMP system_wakeup, resume, and
     #     post-resume liveness (SeaBIOS, s3test=smp).
     # installer-uefi-boot-smoke.sh needs a kernel built with
@@ -1075,6 +1079,8 @@ jobs:
           - iommu-bridge-alias-smoke.sh
           - virtio-console-klog-smoke.sh
           - sdhci-pci-smoke.sh
+          - iommu-fault-probe-smoke.sh
+          - mmio-restart-smoke.sh
           - s3-cycle-smoke.sh
     steps:
       - uses: actions/checkout@v4
@@ -1143,7 +1149,7 @@ jobs:
             # forces a panic and idles to the run.sh timeout
             bootslot-early-charge-smoke.sh) export DUETOS_TIMEOUT=300 ;;
             # QEMU runs to this wall-clock cap by design (exit 124 is the normal end)
-            iommu-smoke.sh|iommu-bridge-alias-smoke.sh) export DUETOS_TIMEOUT=180 ;;
+            iommu-smoke.sh|iommu-bridge-alias-smoke.sh|iommu-fault-probe-smoke.sh) export DUETOS_TIMEOUT=180 ;;
             *) export DUETOS_TIMEOUT=600 ;;
           esac
           set +e
@@ -1165,6 +1171,7 @@ jobs:
             build/x86_64-debug/smoke-removable-media.log
             build/x86_64-debug/bootslot-early-charge.*.log
             build/x86_64-debug/iommu-smoke-*.log
+            build/x86_64-debug/mmio-restart-smoke.log
             ${{ runner.temp }}/smoke-work/**/*.log
             ${{ runner.temp }}/smoke-work/**/*.txt
           retention-days: 7

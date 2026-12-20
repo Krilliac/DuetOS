@@ -125,6 +125,7 @@ void TestIrqDrainsFaultIntoSink()
     EXPECT_EQ(u32{g_sink[0].devid}, 0x0010u);
     EXPECT_EQ(g_sink[0].addr, 0xDEAD000ULL);
     EXPECT_EQ(AmdViEventIrqCount(), 1ULL);
+    EXPECT_EQ(AmdViEventIrqFaultCount(), 1ULL); // drained by the IRQ, not a poll
     // The heartbeat poll finds the log already drained.
     EXPECT_EQ(AmdViPollEvents(), 0u);
     EXPECT_EQ(g_sink_count, 1u);
@@ -150,6 +151,9 @@ void TestPreemptingIrqNeitherLosesNorReplays()
     EXPECT_EQ(Rd64(kRegEventHead), u64{2u * kRingEntryBytes});
     EXPECT_EQ(g_sink_count, 2u);
     EXPECT_EQ(u32{g_sink[1].devid}, 0x0018u);
+    // Both records were drained by the poll (the nested IRQ only left
+    // `pending`), so none counts as IRQ-drained.
+    EXPECT_EQ(AmdViEventIrqFaultCount(), 0ULL);
     EXPECT_EQ(AmdViPollEvents(), 0u);
     EXPECT_EQ(g_sink_count, 2u);
 }

@@ -1,0 +1,31 @@
+#pragma once
+
+/*
+ * DuetOS -- MMIO arena growth probe for driver fault-domain restarts.
+ *
+ * WHAT
+ *   With `mmio-restart-probe=1` on the boot command line, restarts every
+ *   BAR-owning driver fault domain once and checks that the MMIO arena
+ *   cursor did not move. The arena is a bump allocator that never reclaims
+ *   VA (mm/paging.h), so an init path that maps its BAR again on every
+ *   restart eventually exhausts it for every driver.
+ *
+ * OUTPUT (COM1, one line per domain plus a verdict; CI sentinels)
+ *   [mmio-restart-probe] domain=<name> restart=ok|err|absent grown=<hex> leak=no|yes
+ *   [mmio-restart-probe] PASS (restarted=<n>)
+ *   [mmio-restart-probe] FAIL (restarted=<n> leaked=<m>)
+ *
+ * Never set on a production command line: it tears down and re-binds
+ * storage, network, audio, USB and display drivers mid-boot.
+ *
+ * Context: boot thread, after Phase::Drivers (every driver domain is
+ * registered and its first init has run). Not re-entrant.
+ */
+
+namespace duetos::security
+{
+
+/// No-op unless `mmio-restart-probe=1` is on the boot command line.
+void MmioRestartProbe();
+
+} // namespace duetos::security

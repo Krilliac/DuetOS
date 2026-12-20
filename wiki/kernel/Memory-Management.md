@@ -114,6 +114,23 @@ lock, so two first-time callers never double-map. A full table still maps
 (unrecorded, logged once). Shared VAs stay mapped for the whole boot:
 `UnmapMmio` refuses a range that overlaps one and logs a WARN.
 
+Every driver init path that a fault-domain restart re-runs maps its BAR
+this way: AHCI ABAR, NVMe BAR0, the NIC BARs (behind the bounded BDF/BAR
+cache in `net.cpp`), HDA/audio BAR0, GPU BAR0, virtio-gpu capability
+windows, the SDHCI slot window and the linear framebuffer
+(`FramebufferInit` / `FramebufferRebind`; a reused framebuffer window
+keeps the PAT type the last bind programmed). Paths that run once per boot
+(xHCI BAR0 in `UsbInit`, ECAM, IOMMU register files, TPM, MEI/PSP/NPU,
+LAPIC/IOAPIC/HPET) and probes that unmap straight away (AMD BAR5/VRAM-tail
+probes, SMBus/I2C, the TPM event log) stay on `MapMmio`; the latter still
+spend VA per call, since `UnmapMmio` frees page tables only.
+
+Proof: `tools/test/mmio-restart-smoke.sh` boots with
+`mmio-restart-probe=1` (`kernel/security/mmio_restart_probe.cpp`), which
+restarts each BAR-owning driver domain and prints
+`[mmio-restart-probe] domain=<name> restart=ok grown=<hex> leak=no` per
+domain; growth on two restarts in a row is a leak and fails the smoke.
+
 Splitting 2 MiB PS pages into 4 KiB PTEs is **not** supported in v0 —
 the boot direct map never wants 4 KiB granularity, and there are no
 other PS users.

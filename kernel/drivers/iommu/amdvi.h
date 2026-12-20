@@ -289,6 +289,11 @@ u32 AmdViArmEventIrq();
 /// Event-log interrupts taken since boot.
 u64 AmdViEventIrqCount();
 
+/// IO_PAGE_FAULT records drained by the event-log interrupt handler itself
+/// (not by a poll) since boot. Non-zero proves a fault arrived through the
+/// interrupt; AmdViEventIrqCount alone only proves the MSI is routed.
+u64 AmdViEventIrqFaultCount();
+
 /// Receiver for every drained IO_PAGE_FAULT event (`write` = event flag RW,
 /// 0x020). Called from AmdViDrainEventsOnMmio with no amdvi lock held.
 using AmdViFaultSink = void (*)(u16 device_id, u16 segment, u64 addr, u16 flags, bool write);

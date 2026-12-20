@@ -27,6 +27,9 @@ namespace
 {
 
 constexpr u32 kMaxAmdViIommus = 8u; // matches ivrs::kIvrsMaxIvhds
+// AmdViInit sizes its IVHD key table with this, so every block the IVRS
+// parser stores is seen before the per-register-file de-duplication.
+static_assert(kMaxAmdViIommus >= ivrs::kIvrsMaxIvhds, "AmdViInit must scan every stored IVHD block");
 constexpr u64 kCompletionMagic = 0x5649434F4D504C31ULL;
 constexpr u32 kDteBytes = 32u;
 constexpr u32 kTableEntries = 512u;
@@ -69,6 +72,8 @@ constexpr u32 kEventDrainPasses = 4u;
 constinit bool g_event_drain_busy[kMaxAmdViIommus]{};
 constinit bool g_event_drain_pending[kMaxAmdViIommus]{};
 constinit u64 g_event_irq_count = 0ULL;
+// IO_PAGE_FAULT records the event-log IRQ itself drained (not the poll).
+constinit u64 g_event_irq_fault_count = 0ULL;
 // Last non-page-fault event drained by the IRQ (which writes no serial),
 // printed by the next AmdViPollEvents. Relaxed field stores: a torn pair
 // costs one diagnostic line, never correctness.
@@ -78,6 +83,7 @@ constinit u64 g_deferred_event_q1 = 0ULL;
 #if !defined(DUETOS_HOST_TEST)
 constinit u8 g_event_irq_vector = 0u;        // 0 = not armed: heartbeat polling only
 constinit bool g_event_irq_reported = false; // process context only
+constinit bool g_event_irq_fault_reported = false; // process context only
 #endif
 
 // IOAPIC remapping state (AmdViEnableIoapicRemapWithIds / the RTE hook).
@@ -1007,6 +1013,8 @@ u32 DrainEventsImpl(AmdViIommuInfo& info, amdvi::AmdViEvent* last_out, bool* ove
         {
             if (const AmdViFaultSink sink = __atomic_load_n(&g_amd_fault_sink, __ATOMIC_ACQUIRE); sink != nullptr)
                 sink(ev.device_id, info.pci_segment, ev.address, ev.flags, (ev.flags & kEventFlagRw) != 0u);
+            if (defer_non_fault) // the event-log IRQ is the only deferring drainer
+                AtomicAddU64(&g_event_irq_fault_count, 1ULL);
         }
 
 #if !defined(DUETOS_HOST_TEST)
@@ -1153,6 +1161,16 @@ void ReportIrqDrainedEvents()
         SerialWriteHex64(__atomic_load_n(&g_event_irq_vector, __ATOMIC_ACQUIRE));
         arch::SerialWrite("\n");
     }
+    // The line above only proves the MSI is routed (QEMU also raises it per
+    // COMPLETION_WAIT). This one proves a page fault record was drained by
+    // the interrupt handler rather than the heartbeat poll.
+    if (!g_event_irq_fault_reported && __atomic_load_n(&g_event_irq_fault_count, __ATOMIC_RELAXED) != 0ULL)
+    {
+        g_event_irq_fault_reported = true; // smoke sentinel, once per boot
+        arch::SerialWrite("[amdvi] event irq drained fault records=");
+        SerialWriteDec(static_cast<u32>(__atomic_load_n(&g_event_irq_fault_count, __ATOMIC_RELAXED)));
+        arch::SerialWrite("\n");
+    }
 }
 #endif
 
@@ -1177,6 +1195,11 @@ void AmdViHandleEventIrq()
 u64 AmdViEventIrqCount()
 {
     return __atomic_load_n(&g_event_irq_count, __ATOMIC_RELAXED);
+}
+
+u64 AmdViEventIrqFaultCount()
+{
+    return __atomic_load_n(&g_event_irq_fault_count, __ATOMIC_RELAXED);
 }
 
 u32 AmdViArmEventIrq()
@@ -3756,6 +3779,7 @@ void AmdViEventIrqResetForHostTest()
         __atomic_store_n(&g_event_drain_pending[i], false, __ATOMIC_SEQ_CST);
     }
     __atomic_store_n(&g_event_irq_count, 0ULL, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_event_irq_fault_count, 0ULL, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_deferred_event_count, 0u, __ATOMIC_SEQ_CST);
 }
 

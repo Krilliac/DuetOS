@@ -550,7 +550,9 @@ void GpuInit()
             const u64 map_bytes = BoundedBar0MapSize(d.vendor_id, bar0.size);
             if (map_bytes != 0u)
             {
-                g.mmio_virt = mm::MapMmio(bar0.address, map_bytes);
+                // Shared arena window: GpuInit re-runs on every drivers/gpu
+                // restart and the mapping is never unmapped.
+                g.mmio_virt = mm::MapMmioShared(bar0.address, map_bytes);
             }
         }
 
@@ -587,10 +589,10 @@ void GpuInit()
     // GAP: Intel RCS ring, GGTT window and forcewake (intel::Bringup) and
     // the AMD / NVIDIA backends stay live across a restart; their Bringup
     // is once per boot (AlreadyExists / BDF guard) and the next GpuInit
-    // reuses that state, so nothing dangles. Each GpuInit also re-maps
-    // BAR0 from the MMIO bump arena, which never reclaims virtual ranges
-    // (mm/paging.h) — revisit when a backend gains a teardown path or the
-    // arena gains reclaim.
+    // reuses that state, so nothing dangles. BAR0 stays mapped: the next
+    // GpuInit gets the same window back from mm::MapMmioShared, so a
+    // restart costs no MMIO arena. Revisit when a backend gains a
+    // teardown path.
     const u64 dropped = g_gpu_count;
     g_gpu_count = 0;
     g_init_done = false;

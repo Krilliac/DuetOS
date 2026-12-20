@@ -130,7 +130,9 @@ void* AcquireNicMmioMapping(const pci::DeviceAddress& address, u8 bar_index, u64
     {
         if (entry.valid)
             continue;
-        void* mapping = mm::MapMmio(physical_address, mapped_bytes);
+        // Shared arena window: a BAR that reappears under another BDF or
+        // slot after a rescan costs no new arena.
+        void* mapping = mm::MapMmioShared(physical_address, mapped_bytes);
         if (mapping == nullptr)
             return nullptr;
         entry.valid = true;

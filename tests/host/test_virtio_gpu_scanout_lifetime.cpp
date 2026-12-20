@@ -635,7 +635,7 @@ Snapshot BootFakeFunction()
 // C-S9: a common_cfg cap shorter than the 0x38-byte structure is ignored
 // (BringUp would write queue registers up to +0x37 through it), without
 // spending an MMIO mapping on it. A later full-size instance is used.
-// Must run before any test maps BAR page 0: MapCapWindow caches that
+// Must run before any test maps BAR page 0: the shared-map fake keeps that
 // window for the rest of the process, so a later MapMmio is not observable.
 void TestProbeRejectsShortCommonCap()
 {
@@ -1018,6 +1018,29 @@ void* MapMmio(PhysAddr phys, u64 bytes)
     if (phys < base || bytes > kBarSize || phys - base > kBarSize - bytes)
         return nullptr;
     return (second ? g_bar2 : g_bar) + (phys - base);
+}
+
+// The driver maps its cap windows through the shared table. Model the
+// reuse: a window already handed out is returned without a new MapMmio.
+void* MapMmioShared(PhysAddr phys, u64 bytes)
+{
+    struct Win
+    {
+        PhysAddr phys;
+        u64 bytes;
+        void* virt;
+    };
+    static Win s_wins[16];
+    static u32 s_count = 0;
+    for (u32 i = 0; i < s_count; ++i)
+    {
+        if (s_wins[i].phys == phys && s_wins[i].bytes == bytes)
+            return s_wins[i].virt;
+    }
+    void* virt = MapMmio(phys, bytes);
+    if (virt != nullptr && s_count < 16)
+        s_wins[s_count++] = Win{phys, bytes, virt};
+    return virt;
 }
 
 } // namespace duetos::mm

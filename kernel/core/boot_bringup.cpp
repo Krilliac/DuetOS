@@ -232,6 +232,7 @@
 #include "apps/browser/assistant_backend.h"
 #include "apps/browser/dock_surface.h"
 #include "apps/browser/omnibox.h"
+#include "security/mmio_restart_probe.h"
 #include "security/privilege/arm_state.h"
 #include "security/privilege/audit.h"
 #include "security/privilege/broker.h"
@@ -4028,6 +4029,12 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // tore down its own test hooks; it deliberately runs before
     // any real hook is registered.)
     DUETOS_BOOT_SELFTEST(duetos::drivers::gpu::DisplayPowerSelfTest());
+
+    // `mmio-restart-probe=1` (QEMU smoke only): restart every BAR-owning
+    // driver domain and require a flat MMIO arena cursor. Here because
+    // Phase::Drivers just registered the self-registering driver domains
+    // (gpu, audio, net, nvme, virtio) and the framebuffer is up.
+    duetos::security::MmioRestartProbe();
 
     // GUI composition. Order for every paint pass:
     //   1. Desktop fill

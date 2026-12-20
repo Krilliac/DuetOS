@@ -2158,7 +2158,9 @@ bool BringUpControllerBound(const pci::Device& dev, u32 ctrl_idx)
     }
     else
     {
-        void* mapped = mm::MapMmio(bar0.address, bar0.size);
+        // Shared arena window: a re-bind whose cached slot no longer matches
+        // (controller order changed by a rescan) costs no new arena.
+        void* mapped = mm::MapMmioShared(bar0.address, bar0.size);
         if (mapped == nullptr)
         {
             core::DebugPanicOrWarn("drivers/nvme", "MapMmio failed for BAR0");

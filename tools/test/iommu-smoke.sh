@@ -56,8 +56,10 @@
 #                     before amdvi_page_fault; v10.2.0's fetch_pte walk logs
 #                     it). The event leg is checked again once CI's QEMU is
 #                     10.2.0 or newer. On amd with PASS, also requires
-#                     `[amdvi] event irq delivered vector=` (the fault came
-#                     in through the event-log MSI).
+#                     `[amdvi] event irq delivered vector=` (the IOMMU's
+#                     MSI is routed) and `[amdvi] event irq drained fault
+#                     records=<n>` with n > 0 (an IO_PAGE_FAULT record was
+#                     drained by the interrupt handler, not the poll).
 #                     GAP: amd on QEMU 10.2.0 .. 11.1.x logs the event with the
 #                     address field zeroed: amdvi_setevent_bits(evt, addr, 64,
 #                     64) builds its mask with MAKE_64BIT_MASK(start=64, 64),
@@ -347,7 +349,7 @@ fi
 # never powers off, so `timeout` ending QEMU (124) is the expected outcome;
 # anything else but 0 means QEMU itself failed.
 set +e
-timeout "${TIMEOUT_SECS}" qemu-system-x86_64 \
+timeout -k 15 "${TIMEOUT_SECS}" qemu-system-x86_64 \
     -machine q35,accel=kvm:tcg,kernel-irqchip=split \
     -cpu max \
     -smp 4 \
@@ -507,6 +509,8 @@ elif [[ "${STRICT}" == "1" ]]; then
                 fail_dp20 "QEMU ${QEMU_VER/ /.} amd-iommu: no zero-address IO_PAGE_FAULT line for the probe function ${PROBE_BDF}"
             grep -qE "^\[amdvi\] event irq delivered vector=0x[0-9a-fA-F]+" "${LOG}" ||
                 fail_dp20 "the probe's AMD IO_PAGE_FAULT raised no event-log interrupt"
+            grep -qE "^\[amdvi\] event irq drained fault records=[1-9][0-9]*" "${LOG}" ||
+                fail_dp20 "no IO_PAGE_FAULT record was drained by the AMD event-log interrupt handler"
             echo "iommu-smoke: GAP -- QEMU ${QEMU_VER/ /.} amd-iommu zeroes the IO_PAGE_FAULT address" \
                 "(MAKE_64BIT_MASK(64, 64), fixed in 11.2.0); checked the write was blocked and an" \
                 "IO_PAGE_FAULT came from ${PROBE_BDF}, not the address match"
@@ -524,6 +528,8 @@ elif [[ "${STRICT}" == "1" ]]; then
             if [[ "${VENDOR}" == "amd" ]]; then
                 grep -qE "^\[amdvi\] event irq delivered vector=0x[0-9a-fA-F]+" "${LOG}" ||
                     fail_dp20 "the probe's AMD IO_PAGE_FAULT raised no event-log interrupt"
+                grep -qE "^\[amdvi\] event irq drained fault records=[1-9][0-9]*" "${LOG}" ||
+                    fail_dp20 "no IO_PAGE_FAULT record was drained by the AMD event-log interrupt handler"
             fi
         fi
     fi
