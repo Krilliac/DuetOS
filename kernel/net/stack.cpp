@@ -3432,6 +3432,8 @@ bool DnsPublishAnswered(u32 iface_index, u64 generation, Ipv4Address answer, u64
     return true;
 }
 
+} // namespace
+
 bool DnsMdnsReplyExpected(u32 iface_index, u16 src_port, u16 dst_port)
 {
     if (src_port != 5353 || dst_port == 0)
@@ -3441,8 +3443,6 @@ bool DnsMdnsReplyExpected(u32 iface_index, u16 src_port, u16 dst_port)
     sync::SpinLockRelease(g_dns_lock, flags);
     return expected;
 }
-
-} // namespace
 
 void NetDnsSetRouteHook(DnsRouteFn fn)
 {
