@@ -2110,10 +2110,109 @@ bool VerifyRawSignatureBudgeted(const u8* tbs, u32 tbs_len, CertSigAlgo sig_algo
     return VerifyRawSignature(tbs, tbs_len, sig_algo, sig, sig_len, issuer);
 }
 
+#if defined(DUETOS_HOST_TEST)
+// Host-test-only memo of ONE successful (cert, issuer) signature check, used by
+// the tls_revocation mutation sweeps where the leaf and issuer are fixed
+// fixtures. Disabled by default; compiled out of the kernel build. The key is
+// the full byte content (tbs, signature, issuer key bits, algo, curve), never
+// a pointer, so a different cert or key can never hit. Only successes are
+// stored, the budget charge still happens on a hit, and the first call after
+// enabling always runs the real verify.
+struct HostLeafMemo
+{
+    static constexpr u32 kTbsCap = 4096;
+    static constexpr u32 kSigCap = 1024;
+    static constexpr u32 kKeyCap = 1024;
+    bool enabled = false;
+    bool valid = false;
+    int lock = 0;
+    CertSigAlgo algo = CertSigAlgo::Other;
+    bool ec_present = false;
+    duetos::net::ec::CurveId curve = duetos::net::ec::CurveId::P256;
+    u32 tbs_len = 0, sig_len = 0, key_len = 0;
+    u8 tbs[kTbsCap];
+    u8 sig[kSigCap];
+    u8 key[kKeyCap];
+};
+HostLeafMemo g_host_leaf_memo;
+
+bool HostMemoSame(const u8* a, const u8* b, u32 n)
+{
+    for (u32 i = 0; i < n; ++i)
+        if (a[i] != b[i])
+            return false;
+    return true;
+}
+
+bool HostMemoMatches(const ParsedCert& cert, const ParsedCert& issuer)
+{
+    const HostLeafMemo& m = g_host_leaf_memo;
+    return m.valid && m.algo == cert.sig_algo && m.ec_present == issuer.ec_present && m.curve == issuer.ec_curve &&
+           m.tbs_len == cert.base.tbs_len && m.sig_len == cert.base.signature_len &&
+           m.key_len == issuer.base.spki_key_bits_len && HostMemoSame(m.tbs, cert.base.tbs, m.tbs_len) &&
+           HostMemoSame(m.sig, cert.base.signature, m.sig_len) &&
+           HostMemoSame(m.key, issuer.base.spki_key_bits, m.key_len);
+}
+
+void HostMemoStore(const ParsedCert& cert, const ParsedCert& issuer)
+{
+    HostLeafMemo& m = g_host_leaf_memo;
+    if (cert.base.tbs_len > HostLeafMemo::kTbsCap || cert.base.signature_len > HostLeafMemo::kSigCap ||
+        issuer.base.spki_key_bits_len > HostLeafMemo::kKeyCap || cert.base.tbs == nullptr ||
+        cert.base.signature == nullptr || issuer.base.spki_key_bits == nullptr)
+        return;
+    m.algo = cert.sig_algo;
+    m.ec_present = issuer.ec_present;
+    m.curve = issuer.ec_curve;
+    m.tbs_len = cert.base.tbs_len;
+    m.sig_len = cert.base.signature_len;
+    m.key_len = issuer.base.spki_key_bits_len;
+    for (u32 i = 0; i < m.tbs_len; ++i)
+        m.tbs[i] = cert.base.tbs[i];
+    for (u32 i = 0; i < m.sig_len; ++i)
+        m.sig[i] = cert.base.signature[i];
+    for (u32 i = 0; i < m.key_len; ++i)
+        m.key[i] = issuer.base.spki_key_bits[i];
+    m.valid = true;
+}
+
+void HostMemoLock()
+{
+    while (__atomic_exchange_n(&g_host_leaf_memo.lock, 1, __ATOMIC_ACQUIRE) != 0)
+    {
+    }
+}
+void HostMemoUnlock()
+{
+    __atomic_store_n(&g_host_leaf_memo.lock, 0, __ATOMIC_RELEASE);
+}
+#endif
+
 bool IssuerSignsBudgeted(const ParsedCert& cert, const ParsedCert& issuer, VerifyBudget* budget)
 {
     if (!DnEquals(cert.issuer_dn, cert.issuer_dn_len, issuer.subject_dn, issuer.subject_dn_len))
         return false;
+#if defined(DUETOS_HOST_TEST)
+    if (__atomic_load_n(&g_host_leaf_memo.enabled, __ATOMIC_ACQUIRE))
+    {
+        if (!ChargeSignatureBudget(cert.sig_algo, issuer, budget))
+            return false;
+        HostMemoLock();
+        const bool hit = HostMemoMatches(cert, issuer);
+        HostMemoUnlock();
+        if (hit)
+            return true;
+        const bool ok = VerifyRawSignature(cert.base.tbs, cert.base.tbs_len, cert.sig_algo, cert.base.signature,
+                                           cert.base.signature_len, issuer);
+        if (ok)
+        {
+            HostMemoLock();
+            HostMemoStore(cert, issuer);
+            HostMemoUnlock();
+        }
+        return ok;
+    }
+#endif
     return VerifyRawSignatureBudgeted(cert.base.tbs, cert.base.tbs_len, cert.sig_algo, cert.base.signature,
                                       cert.base.signature_len, issuer, budget);
 }
@@ -3083,6 +3182,14 @@ u32 LastVerifySigChecks()
 void SetHostTestDistrustAfterOverride(u64 cutoff_unix)
 {
     __atomic_store_n(&g_host_test_distrust_after_override, cutoff_unix, __ATOMIC_RELAXED);
+}
+
+void SetHostTestLeafSignatureMemo(bool enable)
+{
+    HostMemoLock();
+    g_host_leaf_memo.valid = false;
+    HostMemoUnlock();
+    __atomic_store_n(&g_host_leaf_memo.enabled, enable, __ATOMIC_RELEASE);
 }
 #endif
 

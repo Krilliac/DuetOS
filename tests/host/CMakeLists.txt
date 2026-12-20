@@ -1704,9 +1704,11 @@ target_sources(
 add_dependencies(test_tls_revocation duetos_tls13_host_rust)
 target_link_libraries(test_tls_revocation PRIVATE "${DUETOS_TLS13_HOST_STATICLIB}")
 set_property(TARGET test_tls_revocation APPEND PROPERTY LINK_DEPENDS "${DUETOS_TLS13_HOST_STATICLIB}")
-# The OCSP/CRL mutation sweeps run ~5000 full ECDSA P-256 verifies (software
-# bigint, ~85 ms each under ASan even at -O2); unoptimised ASan takes far
-# longer, so optimise this target's TUs (sanitizers stay on).
+# The OCSP/CRL mutation sweeps run thousands of full ECDSA P-256 verifies
+# (software bigint, ~85 ms each under ASan even at -O2) on the response side;
+# unoptimised ASan takes far longer, so optimise this target's TUs (sanitizers
+# stay on). The fixed leaf-vs-issuer check is memoised inside the sweep shards
+# only (SetHostTestLeafSignatureMemo), once real per shard.
 target_compile_options(test_tls_revocation PRIVATE -Wno-comment -O2)
 # add_host_test(tls_revocation) above runs the core (non-sweep) cases. The
 # mutation sweeps are separate ctest entries (one process each) so they run in
@@ -1722,6 +1724,12 @@ foreach(_s IN LISTS _tlsrev_shards)
     list(APPEND _tlsrev_tests tls_revocation_${_s})
 endforeach()
 set_tests_properties(tls_revocation ${_tlsrev_tests} PROPERTIES TIMEOUT 300 COST 100)
+# Guard: the shard list above must equal k_shards in test_tls_revocation.cpp
+# (binary's `list` argument), so a shard added on one side only fails here
+# instead of being silently unrun or an unknown-case error.
+add_test(NAME tls_revocation_shard_list
+         COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:test_tls_revocation> "-DEXPECTED=${_tlsrev_shards}"
+                 -P "${CMAKE_CURRENT_SOURCE_DIR}/check_tls_revocation_shards.cmake")
 endif()
 
 add_host_test(gui_broker_protocol)
