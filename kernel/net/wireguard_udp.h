@@ -21,7 +21,8 @@ namespace duetos::net::wg_udp
 {
 
 /// Inner-packet sink: decrypted, AllowedIPs-checked IP packet from peer.
-/// Runs on the wg-worker task. Null (default) counts the packet as dropped.
+/// Runs on the wg-worker task. Null (default) injects the packet into the IPv4 RX path of the
+/// carrier interface (NetStackInjectIpv4).
 using InnerRxFn = void (*)(u32 wg_iface_id, u32 peer_idx, const u8* ip_packet, u64 len);
 
 struct Stats
@@ -33,6 +34,9 @@ struct Stats
     u64 tx_failed;
     u64 inner_delivered;
     u64 inner_dropped;
+    u64 egress_queued;  ///< stack packets claimed by the egress hook and queued
+    u64 egress_dropped; ///< claimed but the egress ring was full or the transport stopped
+    u64 egress_failed;  ///< dequeued but SendInner did not send (no session yet, too large, ...)
 };
 
 /// Bind `wg_iface_id`'s listen port on L2 interface `l2_iface_index` and start

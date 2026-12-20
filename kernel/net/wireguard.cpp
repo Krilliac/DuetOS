@@ -232,6 +232,7 @@ struct Interface
     bool active;
     u16 listen_port;
     bool under_load;
+    u32 generation; ///< unique per CreateInterface; 0 while inactive
     u32 next_sender_index;
     u8 private_key[kWgKeyBytes];
     u8 public_key[kWgKeyBytes];
@@ -242,6 +243,7 @@ struct Interface
 
 constinit Interface g_ifaces[kWgMaxInterfaces] = {};
 constinit WgStats g_stats = {};
+constinit u32 g_next_generation = 0; // guarded by g_wg_lock
 constinit sync::SpinLock g_wg_lock = {
     .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
 
@@ -605,6 +607,9 @@ i32 CreateInterface(const u8 private_key[kWgKeyBytes], u16 listen_port)
             g_ifaces[i].active = true;
             g_ifaces[i].listen_port = listen_port;
             g_ifaces[i].under_load = false;
+            if (++g_next_generation == 0)
+                g_next_generation = 1;
+            g_ifaces[i].generation = g_next_generation;
             g_ifaces[i].next_sender_index = 1u + (i << 24);
             CopyBytes(g_ifaces[i].private_key, private_key, kWgKeyBytes);
             CopyBytes(g_ifaces[i].public_key, pub, kWgKeyBytes);
@@ -1634,12 +1639,42 @@ bool PeerNeedsRekey(u32 iface_id, u32 peer_idx)
     return needs;
 }
 
+bool PeerShouldInitiateRekey(u32 iface_id, u32 peer_idx, u64 now_ticks)
+{
+    if (iface_id >= kWgMaxInterfaces || peer_idx >= kWgMaxPeersPerInterface)
+        return false;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_wg_lock);
+    const Peer& peer = g_ifaces[iface_id].peers[peer_idx];
+    bool ok = g_ifaces[iface_id].active && peer.active && peer.needs_rekey && peer.current.valid;
+    if (ok && !peer.current.is_initiator)
+    {
+        // Only the initiator rekeys on time; the responder steps in after a grace
+        // period in case the initiator is gone.
+        ok = now_ticks >= peer.current.created_ticks &&
+             (now_ticks - peer.current.created_ticks) >= kRekeyAfterTimeTicks + kRekeyTimeoutTicks;
+    }
+    sync::SpinLockRelease(g_wg_lock, flags);
+    return ok;
+}
+
 WgStats StatsRead()
 {
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_wg_lock);
     const WgStats snap = g_stats;
     sync::SpinLockRelease(g_wg_lock, flags);
     return snap;
+}
+
+u32 InterfaceGeneration(u32 iface_id)
+{
+    if (iface_id >= kWgMaxInterfaces)
+    {
+        return 0;
+    }
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_wg_lock);
+    const u32 gen = g_ifaces[iface_id].active ? g_ifaces[iface_id].generation : 0u;
+    sync::SpinLockRelease(g_wg_lock, flags);
+    return gen;
 }
 
 u16 InterfaceListenPort(u32 iface_id)
@@ -1754,7 +1789,15 @@ u64 InnerIpLength(const u8* p, u64 n)
 {
     if (n >= 20 && (p[0] >> 4) == 4)
     {
-        return (static_cast<u64>(p[2]) << 8) | p[3];
+        // Fail closed: the header must be self-consistent before AllowedIPs-approved
+        // bytes are handed on (IHL >= 20, total length covers the whole header).
+        const u64 ihl = static_cast<u64>(p[0] & 0x0Fu) * 4u;
+        const u64 total = (static_cast<u64>(p[2]) << 8) | p[3];
+        if (ihl < 20u || ihl > n || total < ihl)
+        {
+            return 0;
+        }
+        return total;
     }
     if (n >= 40 && (p[0] >> 4) == 6)
     {
@@ -1942,7 +1985,7 @@ void ServiceTimers(u64 now_ticks, const WgDatagramSink& sink)
     {
         for (u32 p = 0; p < kWgMaxPeersPerInterface; ++p)
         {
-            if (PeerHasActiveSession(i, p) && PeerNeedsRekey(i, p))
+            if (PeerHasActiveSession(i, p) && PeerShouldInitiateRekey(i, p, now_ticks))
             {
                 (void)StartHandshake(i, p, now_ticks, sink);
             }
@@ -2049,21 +2092,11 @@ bool IsTunnelExemptIpv4(const u8* pkt, u64 len)
     }
     const bool src_zero = pkt[12] == 0 && pkt[13] == 0 && pkt[14] == 0 && pkt[15] == 0;
     const bool dst_limited_bcast = pkt[16] == 255 && pkt[17] == 255 && pkt[18] == 255 && pkt[19] == 255;
-    const bool dst_multicast = (pkt[16] & 0xF0u) == 0xE0u;
-    if (src_zero || dst_limited_bcast || dst_multicast)
-    {
-        return true;
-    }
-    if (pkt[9] == 17 && (LoadBe16(pkt + 6) & 0x1FFFu) == 0 && len >= ihl + 8u)
-    {
-        const u16 sp = LoadBe16(pkt + ihl);
-        const u16 dp = LoadBe16(pkt + ihl + 2);
-        if ((sp == 67 || sp == 68) && (dp == 67 || dp == 68))
-        {
-            return true;
-        }
-    }
-    return false;
+    // Link-local multicast only (224.0.0.0/24): wider scopes could leak off-link.
+    const bool dst_multicast = pkt[16] == 224 && pkt[17] == 0 && pkt[18] == 0;
+    // DHCP is exempt only while the client has no address or broadcasts; a bare
+    // port match would let any local sender bypass the tunnel to an arbitrary host.
+    return src_zero || dst_limited_bcast || dst_multicast;
 }
 
 bool IsUdpFromPort(const u8* pkt, u64 len, u16 port)

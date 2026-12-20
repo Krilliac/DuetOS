@@ -2346,6 +2346,11 @@ void Dispatch(char* line)
         CmdPkg(argc, argv);
         return;
     }
+    if (StrEq(cmd, "wg"))
+    {
+        CmdWg(argc, argv);
+        return;
+    }
     if (StrEq(cmd, "rdp"))
     {
         CmdRdp(argc, argv);

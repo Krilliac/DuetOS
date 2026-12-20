@@ -86,4 +86,18 @@ inline bool WgUdpRingPop(WgUdpRing& r, WgUdpRxSlot* out)
     return true;
 }
 
+inline constexpr u32 kWgUdpLoadHigh = 12; ///< enter under-load at >= this many queued
+inline constexpr u32 kWgUdpLoadLow = 4;   ///< leave under-load at <= this many queued
+
+/// Cookie-defence hysteresis: stay under load until the ring has drained to the
+/// low mark; a full-ring drop since the last evaluation forces under load.
+inline constexpr bool WgUdpNextUnderLoad(bool currently_under_load, u32 queued, bool dropped_since_last)
+{
+    if (dropped_since_last || queued >= kWgUdpLoadHigh)
+        return true;
+    if (queued <= kWgUdpLoadLow)
+        return false;
+    return currently_under_load;
+}
+
 } // namespace duetos::net

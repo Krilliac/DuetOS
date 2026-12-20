@@ -201,6 +201,8 @@ void TimerTick(u64 now_ticks);
 
 bool PeerHasActiveSession(u32 iface_id, u32 peer_idx);
 bool PeerNeedsRekey(u32 iface_id, u32 peer_idx);
+/// PeerNeedsRekey, restricted to the session initiator (the responder only after a grace period).
+bool PeerShouldInitiateRekey(u32 iface_id, u32 peer_idx, u64 now_ticks);
 WgStats StatsRead();
 
 // ---------------------------------------------------------------------------
@@ -220,6 +222,9 @@ inline constexpr u16 kWgTunnelMss = static_cast<u16>(kWgMaxPayloadBytes - 40u);
 
 /// Listen port recorded by CreateInterface, or 0 when `iface_id` is not live.
 u16 InterfaceListenPort(u32 iface_id);
+/// Nonzero id unique to this incarnation of the interface (changes when the slot is
+/// destroyed and re-created); 0 when the interface is not live.
+u32 InterfaceGeneration(u32 iface_id);
 
 /// Configured UDP endpoint of a live peer.
 bool GetPeerEndpoint(u32 iface_id, u32 peer_idx, Ipv4Address* out_ip, u16* out_port);
@@ -250,8 +255,8 @@ void ServiceTimers(u64 now_ticks, const WgDatagramSink& sink);
 /// Returns true iff the packet was modified.
 bool ClampTcpSynMssIpv4(u8* pkt, u64 len, u16 max_mss);
 
-/// Pure: IPv4 traffic that must never enter a tunnel (limited broadcast, 224/4,
-/// src 0.0.0.0, DHCP ports 67/68). False for anything that is not a well-formed IPv4 packet.
+/// Pure: IPv4 traffic that must never enter a tunnel (limited broadcast, 224.0.0.0/24,
+/// src 0.0.0.0). False for anything that is not a well-formed IPv4 packet.
 bool IsTunnelExemptIpv4(const u8* pkt, u64 len);
 
 /// Pure: IPv4 UDP datagram (first fragment) whose source port is `port` (our own encapsulation).

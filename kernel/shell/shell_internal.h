@@ -659,6 +659,7 @@ void CmdFbdump(u32 argc, char** argv);
 // usbnet) stay in shell.cpp until a follow-up slice extracts them.
 // ---------------------------------------------------------------
 void CmdPing(u32 argc, char** argv);
+void CmdWg(u32 argc, char** argv);
 void CmdHttp(u32 argc, char** argv);
 void CmdNtp(u32 argc, char** argv);
 void CmdNslookup(u32 argc, char** argv);

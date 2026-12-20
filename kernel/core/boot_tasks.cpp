@@ -157,8 +157,8 @@ void EnsureControlCenterCallbacksWired()
 void SyncControlCenterTelemetryOutsideLock(bool* out_guard_on, bool* out_wg_on, bool* out_vtd_on)
 {
     *out_guard_on = (duetos::security::GuardMode() != duetos::security::Mode::Off);
-    const auto wg_st = duetos::net::wireguard::StatsRead();
-    *out_wg_on = (wg_st.transport_tx + wg_st.transport_rx + wg_st.handshakes_init_tx) > 0ULL;
+    // Live session state, not cumulative counters: the boot selftest leaves those nonzero.
+    *out_wg_on = duetos::net::wireguard::AnyPeerActiveSession();
     *out_vtd_on = duetos::drivers::iommu::IommuTranslationActive();
 }
 
@@ -309,13 +309,12 @@ void UiTickerTask(void*)
         const duetos::u64 tot_frames = duetos::mm::TotalFrames();
         const duetos::u64 free_frames = duetos::mm::FreeFramesCount();
         const duetos::u64 used_frames = (tot_frames > free_frames) ? (tot_frames - free_frames) : 0ULL;
-        const auto wg_st = duetos::net::wireguard::StatsRead();
         duetos::drivers::video::TopStripTelemetry strip_tel{};
         strip_tel.cpu_pct = cpu_pct;
         strip_tel.ram_total_mb = static_cast<duetos::u32>((tot_frames * 4ULL) >> 10);
         strip_tel.ram_used_mb = static_cast<duetos::u32>((used_frames * 4ULL) >> 10);
         strip_tel.vtd_active = duetos::drivers::iommu::IommuTranslationActive();
-        strip_tel.wg0_up = (wg_st.transport_tx + wg_st.transport_rx + wg_st.handshakes_init_tx) > 0ULL;
+        strip_tel.wg0_up = duetos::net::wireguard::AnyPeerActiveSession();
         strip_tel.guard_enforcing = (duetos::security::GuardMode() == duetos::security::Mode::Enforce);
 
         duetos::drivers::video::CompositorLock();

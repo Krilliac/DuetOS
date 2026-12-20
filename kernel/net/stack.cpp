@@ -93,6 +93,7 @@ constinit IcmpStats g_icmp_stats = {};
 // Interface lifetime, ARP lookup, TX, and time reads all happen unlocked.
 constinit sync::SpinLock g_icmp_lock = {
     .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
+constinit Ipv4EgressHookFn g_ipv4_egress_hook = nullptr;
 
 void Ipv4StatIncrement(u64 Ipv4Stats::*field)
 {
@@ -2102,7 +2103,7 @@ bool Ipv4HandleIncoming(u32 iface_index, const void* frame, u64 len)
         r_icmp[2] = u8(icmp_ck >> 8);
         r_icmp[3] = u8(icmp_ck & 0xFF);
 
-        if (IfaceTx(iface_index, reply, reply_len))
+        if (NetStackIpv4EgressClaim(r_ip, u64(total_len)) || IfaceTx(iface_index, reply, reply_len))
         {
             IcmpStatIncrement(&IcmpStats::echo_replies_tx);
         }
@@ -2359,6 +2360,11 @@ bool NetUdpSend(u32 iface_index, const MacAddress& dst_mac, Ipv4Address dst_ip, 
     udp[6] = u8(udp_ck >> 8);
     udp[7] = u8(udp_ck & 0xFF);
 
+    if (NetStackIpv4EgressClaim(ip, u64(ip_total_len)))
+    {
+        UdpStatIncrement(g_udp_stats.tx_packets);
+        return true;
+    }
     if (!IfaceTx(iface_index, frame, frame_len))
     {
         UdpStatIncrement(g_udp_stats.tx_failures);
@@ -2366,6 +2372,43 @@ bool NetUdpSend(u32 iface_index, const MacAddress& dst_mac, Ipv4Address dst_ip, 
     }
     UdpStatIncrement(g_udp_stats.tx_packets);
     return true;
+}
+
+void NetStackSetIpv4EgressHook(Ipv4EgressHookFn fn)
+{
+    __atomic_store_n(&g_ipv4_egress_hook, fn, __ATOMIC_RELEASE);
+}
+
+bool NetStackIpv4EgressClaim(const u8* ip_packet, u64 len)
+{
+    const Ipv4EgressHookFn hook = __atomic_load_n(&g_ipv4_egress_hook, __ATOMIC_ACQUIRE);
+    return hook != nullptr && hook(ip_packet, len);
+}
+
+bool NetStackInjectIpv4(u32 iface_index, const u8* ip_packet, u64 len)
+{
+    if (ip_packet == nullptr || len < sizeof(Ipv4Header) || len + 14 > kEthFrameMaxBytes || (ip_packet[0] >> 4) != 4u)
+        return false;
+    // Wrap in a synthetic Ethernet header (dst = our MAC, src = a fixed locally administered
+    // address) so the normal RX path applies. Replies are routed back by the egress hook.
+    NetInterfaceSnapshot snap{};
+    if (!NetStackAcquireInterface(iface_index, &snap))
+        return false;
+    u8 frame[kEthFrameMaxBytes];
+    for (u64 i = 0; i < 6; ++i)
+        frame[i] = snap.mac.octets[i];
+    frame[6] = 0x02;
+    frame[7] = 0x57;
+    frame[8] = 0x47;
+    frame[9] = 0x00;
+    frame[10] = 0x00;
+    frame[11] = 0x01;
+    frame[12] = 0x08;
+    frame[13] = 0x00;
+    for (u64 i = 0; i < len; ++i)
+        frame[14 + i] = ip_packet[i];
+    NetStackReleaseInterface(snap.binding);
+    return Ipv4HandleIncoming(iface_index, frame, len + 14);
 }
 
 UdpStats UdpStatsRead()
@@ -2925,6 +2968,11 @@ bool NetIcmpSendEcho(u32 iface_index, Ipv4Address dst_ip, u16 id, u16 seq)
         g_ping_binding_generation = operation.generation;
     }
     sync::SpinLockRelease(g_icmp_lock, ping_flags);
+    if (NetStackIpv4EgressClaim(ip, u64(total_len)))
+    {
+        IcmpStatIncrement(&IcmpStats::echo_requests_tx);
+        return true;
+    }
     if (!IfaceTx(iface_index, frame, sizeof(frame)))
     {
         IcmpStatIncrement(&IcmpStats::tx_failures);
