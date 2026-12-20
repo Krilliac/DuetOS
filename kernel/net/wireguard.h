@@ -70,6 +70,8 @@ enum class WgStatus : u8
     AllowedIpRejected,
     BufferTooSmall,
     ZeroSharedSecret,
+    TransportFailed, // sink.send_udp refused the datagram
+    NoSession,       // no live session; a rate-limited initiation was sent, packet dropped
 };
 
 /// 64-bit sliding anti-replay window for 64-bit transport packet counters.
@@ -200,6 +202,60 @@ void TimerTick(u64 now_ticks);
 bool PeerHasActiveSession(u32 iface_id, u32 peer_idx);
 bool PeerNeedsRekey(u32 iface_id, u32 peer_idx);
 WgStats StatsRead();
+
+// ---------------------------------------------------------------------------
+// Datagram transport seam. The engine stays transport-agnostic: the kernel
+// binding or a host-test loopback supplies UDP TX and inner-packet delivery.
+// Callbacks are never invoked with the engine lock held.
+// ---------------------------------------------------------------------------
+struct WgDatagramSink
+{
+    bool (*send_udp)(void* ctx, u32 iface_id, Ipv4Address dst_ip, u16 dst_port, const u8* data, u64 len);
+    void (*deliver_inner)(void* ctx, u32 iface_id, u32 peer_idx, const u8* ip_packet, u64 len);
+    void* ctx;
+};
+
+/// Largest inner TCP MSS that fits one transport message without fragmentation.
+inline constexpr u16 kWgTunnelMss = static_cast<u16>(kWgMaxPayloadBytes - 40u);
+
+/// Listen port recorded by CreateInterface, or 0 when `iface_id` is not live.
+u16 InterfaceListenPort(u32 iface_id);
+
+/// Configured UDP endpoint of a live peer.
+bool GetPeerEndpoint(u32 iface_id, u32 peer_idx, Ipv4Address* out_ip, u16* out_port);
+
+/// True iff any live peer on any interface has an active transport session.
+bool AnyPeerActiveSession();
+
+/// Create an interface whose private key comes from the kernel CSPRNG and is
+/// wiped before return. Returns -1 if the CSPRNG is not yet seeded.
+i32 CreateInterfaceGenerated(u16 listen_port);
+
+/// Consume one UDP datagram received on `iface_id`'s listen port.
+WgStatus InputDatagram(u32 iface_id, const u8* pkt, u64 pkt_len, Ipv4Address src_ip, u16 src_port, u64 now_ticks,
+                       const WgDatagramSink& sink);
+
+/// Send a Type 1 initiation; at most one per kRekeyTimeoutTicks per peer (suppressed call returns Ok).
+WgStatus StartHandshake(u32 iface_id, u32 peer_idx, u64 now_ticks, const WgDatagramSink& sink);
+
+/// Encapsulate one plaintext IPv4/IPv6 packet for the AllowedIPs owner of its
+/// destination. AllowedIpRejected = no owner; NoSession = handshake started, packet dropped.
+WgStatus SendInner(u32 iface_id, const u8* ip_packet, u64 len, u64 now_ticks, const WgDatagramSink& sink,
+                   u32* out_peer_idx = nullptr);
+
+/// TimerTick + a rekey initiation for every peer with a live session that PeerNeedsRekey reports.
+void ServiceTimers(u64 now_ticks, const WgDatagramSink& sink);
+
+/// Pure: rewrite an IPv4 TCP SYN's MSS option down to `max_mss` (RFC 1624 checksum update).
+/// Returns true iff the packet was modified.
+bool ClampTcpSynMssIpv4(u8* pkt, u64 len, u16 max_mss);
+
+/// Pure: IPv4 traffic that must never enter a tunnel (limited broadcast, 224/4,
+/// src 0.0.0.0, DHCP ports 67/68). False for anything that is not a well-formed IPv4 packet.
+bool IsTunnelExemptIpv4(const u8* pkt, u64 len);
+
+/// Pure: IPv4 UDP datagram (first fragment) whose source port is `port` (our own encapsulation).
+bool IsUdpFromPort(const u8* pkt, u64 len, u16 port);
 
 /// Boot-time self-test: full Noise_IKpsk2 initiator<->responder handshake,
 /// bidirectional encrypted transport, tamper/replay/TAI64N/AllowedIPs/cookie
