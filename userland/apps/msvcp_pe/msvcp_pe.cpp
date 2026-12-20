@@ -543,15 +543,19 @@ struct AtExitState
     MtxStorage mtx;
     CndStorage cnd;
     volatile int ready;
+    volatile int locked; /* worker holds the mutex and has registered */
 };
 
 /* Locks the mutex and returns still holding it, after registering it: the
- * thread's exit must set `ready` and release the mutex. */
+ * thread's exit must set `ready` and release the mutex. `locked` tells main
+ * the worker really owns the mutex, so main's timed lock cannot win the race
+ * against the worker's own lock. */
 static int at_exit_worker(void* raw)
 {
     AtExitState* s = (AtExitState*)raw;
     _Mtx_lock(&s->mtx);
     _Cnd_register_at_thread_exit(&s->cnd, &s->mtx, (int*)&s->ready);
+    __atomic_store_n(&s->locked, 1, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -559,11 +563,27 @@ static int test_at_thread_exit()
 {
     static AtExitState s;
     s.ready = 0;
+    s.locked = 0;
     _Mtx_init_in_situ(&s.mtx, kMtxPlain);
     _Cnd_init_in_situ(&s.cnd);
     ThrdT t;
     if (_Thrd_start(&t, at_exit_worker, &s) != kThrdSuccess)
         return 0;
+    /* Wait (bounded, ~2 s) until the worker owns the mutex; otherwise the
+     * timed lock below could take the free mutex before the worker does. */
+    for (int i = 0; i < 2000 && !__atomic_load_n(&s.locked, __ATOMIC_ACQUIRE); ++i)
+    {
+        xtime nap;
+        xtime_after_ms(&nap, 1);
+        _Thrd_sleep(&nap);
+    }
+    if (!__atomic_load_n(&s.locked, __ATOMIC_ACQUIRE))
+    {
+        _Thrd_join(t, 0);
+        _Cnd_destroy_in_situ(&s.cnd);
+        _Mtx_destroy_in_situ(&s.mtx);
+        return 0;
+    }
     /* Bounded: before the registry existed the mutex stayed locked forever. */
     xtime deadline;
     xtime_after_ms(&deadline, 2000);
