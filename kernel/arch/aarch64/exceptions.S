@@ -24,17 +24,22 @@
  *   0x700   Lower      AArch32   FIQ
  *   0x780   Lower      AArch32   SError
  *
- * Each entry is 128 bytes. We use the branch-to-common-handler
- * pattern: 32-bit `b` is enough for +/-128 MiB of code reach, and
- * fits well within 128 bytes. The common handlers save the
- * trap frame, call into C++, restore, and ERET.
+ * Each entry is 128 bytes and holds a single `b` (+/-128 MiB reach)
+ * to its own stub below. Every stub saves the 288-byte trap frame,
+ * calls its own C++ handler in hw/traps.cpp, restores and ERETs:
  *
- * GAP: every entry currently routes to the same dispatcher
- * stub. As the kernel grows, AArch64-side trap classification
- * (decode ESR_EL1.EC: SVC vs data abort vs instruction abort
- * vs MMU fault) and per-class handlers replace the unified
- * stub. The vector LAYOUT is correct already - only the
- * handler body grows.
+ *   EL1 sync    AArch64KernelSyncEntry (guard-page check, may switch
+ *               to the overflow stack) -> AArch64KernelSyncException:
+ *               boot self-check traps are skipped, anything else panics
+ *   EL1 IRQ     AArch64KernelIrq: GIC dispatch, then the preemption
+ *               point (skipped for a pseudo-NMI taken while masked)
+ *   EL0 sync    AArch64UserSyncException -> hw::UserSyncException
+ *               (hw/user.cpp) decodes ESR_EL1.EC: SVC64 is the syscall
+ *               path, EC 0x07 the lazy FP/SIMD trap (hw/fpsimd.cpp),
+ *               aborts and other faults kill the process
+ *   EL0 IRQ     AArch64UserIrq: GIC dispatch, preemption point,
+ *               group-exit check before returning to EL0
+ *   FIQ, SError, SP0 and AArch32 slots: fatal (syndrome dump + panic)
  */
 
     .section .text.vectors, "ax", %progbits
@@ -98,7 +103,7 @@ vectors:
 /* -------------------------------------------------------------------------
  * Common stubs. Each saves the 31 GPRs to the stack, captures
  * ELR/SPSR/ESR/FAR (the AArch64 trap-frame essentials), calls
- * a C++ handler, then restores and ERETs.
+ * its C++ handler in hw/traps.cpp, then restores and ERETs.
  *
  * The trap frame layout (top-of-stack first, growing down by
  * pushes - AArch64 grows toward lower addresses):
@@ -115,10 +120,14 @@ vectors:
  *
  * Total: 36 x 8 = 288 bytes. Aligned to 16 (stack ABI).
  *
+ * The C++ view of this layout is Arm64TrapFrame
+ * (arch/aarch64/exc_dispatch.h); keep the two in sync.
+ *
  * AArch64UnhandledExceptionStub is the "this shouldn't happen"
- * sink. AArch64Kernel* / AArch64User* dispatch to per-source
- * C++ handlers (KernelTrapAArch64 / UserTrapAArch64) once those
- * exist.
+ * sink for the SP0 and AArch32 slots. The AArch64Kernel* /
+ * AArch64User* stubs call the same-named C handlers
+ * (AArch64KernelSyncException, AArch64KernelIrq, ...,
+ * AArch64UserSyncException, AArch64UserIrq, ...) in hw/traps.cpp.
  * ------------------------------------------------------------------------- */
 
     .section .text, "ax", %progbits
@@ -193,7 +202,7 @@ vectors:
 AArch64UnhandledExceptionStub:
     SAVE_TRAP_FRAME 0
     mov     x0, sp                          /* arg0 = TrapFrame* */
-    bl      AArch64UnhandledException       /* C++ handler; STUB body lives in arch/aarch64/traps.cpp once written */
+    bl      AArch64UnhandledException       /* hw/traps.cpp: syndrome + register dump, then panic */
     RESTORE_TRAP_FRAME 0
     .size   AArch64UnhandledExceptionStub, . - AArch64UnhandledExceptionStub
 
@@ -207,10 +216,10 @@ AArch64UnhandledExceptionStub:
  * frame stores would fault again forever: switch to this CPU's overflow
  * stack (CpuLocal +0 via TPIDR_EL1) first.
  *
- * Scratch: TPIDRRO_EL0 holds x0 across the check. It is a kernel scratch
- * register on this path; EL0 must not rely on its value (the kernel never
- * gives it one). IRQs are masked by the exception entry, and nothing in
- * the window can fault, so the scratch cannot be clobbered by nesting.
+ * Scratch: TPIDRRO_EL0 holds x0 across the check. IRQs are masked by the
+ * exception entry and nothing in the window can fault, so nesting cannot
+ * clobber it. TPIDRRO_EL0 is readable at EL0, so both exits clear it once
+ * x0 is back in place: no kernel register value outlives this stub.
  * ------------------------------------------------------------------------- */
     .globl  AArch64KernelSyncEntry
     .type   AArch64KernelSyncEntry, %function
@@ -226,6 +235,7 @@ AArch64KernelSyncEntry:
     tbz     x0, #14, AArch64KernelStackOverflowStub
 1:
     mrs     x0, tpidrro_el0
+    msr     tpidrro_el0, xzr                /* EL0-readable: do not leave kernel x0 behind */
     b       AArch64KernelSyncStub
     .size   AArch64KernelSyncEntry, . - AArch64KernelSyncEntry
 
@@ -238,6 +248,7 @@ AArch64KernelStackOverflowStub:
     sub     sp, sp, x0                      /*   SP = overflow stack top */
     stp     x0, xzr, [sp, #-16]!            /* keep the overflowing SP */
     mrs     x0, tpidrro_el0                 /* the interrupted x0 */
+    msr     tpidrro_el0, xzr
     SAVE_TRAP_FRAME 0
     ldr     x1, [sp, #288]
     str     x1, [sp, #0xF8]                 /* frame SP slot = the overflowing SP */
@@ -289,7 +300,7 @@ AArch64KernelSErrorStub:
 AArch64UserSyncStub:
     SAVE_TRAP_FRAME 1
     mov     x0, sp
-    bl      AArch64UserSyncException        /* SVC dispatch lives here once syscall plumbing arrives */
+    bl      AArch64UserSyncException        /* hw/traps.cpp -> hw::UserSyncException (hw/user.cpp) */
     RESTORE_TRAP_FRAME 1
     .size   AArch64UserSyncStub, . - AArch64UserSyncStub
 

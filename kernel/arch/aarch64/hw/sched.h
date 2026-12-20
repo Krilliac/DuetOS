@@ -126,6 +126,11 @@ void SchedInitBoot();
 /// nullptr on allocation failure.
 Thread* ThreadCreate(const char* name, void (*entry)(void*), void* arg, u32 cpu);
 void ThreadStart(Thread* t);
+/// Enqueue two created threads of one CPU under one run-queue lock hold, so
+/// the CPU cannot dispatch the first before the second is queued (a lone
+/// first thread would run its yields without a partner). Threads on different
+/// CPUs are started one after the other.
+void ThreadStartPair(Thread* a, Thread* b);
 /// Free a thread that was created but never started (creation rollback).
 void ThreadDiscard(Thread* t);
 /// Allow idle CPUs to steal `t` (call before ThreadStart).

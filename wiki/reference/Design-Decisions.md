@@ -17788,3 +17788,16 @@ The only path that speaks typed characters is the IME hook. It quotes the compos
 Rejected:
 - Asking the shell whether the line being typed has a secret argument: the terminal window talks to a ring-3 shell through a PTY, so the kernel key loop cannot see the line; an allow-list of plain editors fails closed instead.
 - Keeping the text in the log at a new "Trace" level: any level that can be turned on at runtime has the same reader.
+### aarch64 EL0 entry and SVC dispatch live only in `kernel/arch/aarch64/hw/` (2026-12-19, L29a)
+
+EL0 entry is `hw/user_entry.S` (`Aarch64EnterUser`). EL0 synchronous exceptions go `exceptions.S` `AArch64UserSyncStub` -> `hw/traps.cpp` `AArch64UserSyncException` -> `hw::UserSyncException` (`hw/user.cpp`), which decodes ESR_EL1.EC in C++ (SVC dispatch, EC 0x07 lazy-FP trap, fault kill). The 2026-05 starter alternatives, an asm SVC trampoline (`syscall_entry.S` -> `AArch64SyscallDispatch`) and a standalone `AArch64EnterUserMode` (`usermode.S`), were deleted rather than kept as a future fast path: a second dispatch path would duplicate the cap-gated syscall decode. Every top-level `kernel/arch/aarch64/*.S` must be linked into the aarch64 kernel; `tools/test/test-aarch64-asm-wired.sh` enforces it (ctest `duetos-aarch64-asm-wired` and the CI structural-contracts step).
+
+### Trap entry stubs must not leave kernel state in EL0-readable registers (2026-12-19, L29a)
+
+`AArch64KernelSyncEntry` uses TPIDRRO_EL0 as a one-register scratch (the interrupted x0) while it checks for a guard-page hit. TPIDRRO_EL0 is readable at EL0, so both exits (`AArch64KernelSyncStub` and `AArch64KernelStackOverflowStub`) now clear it with `msr tpidrro_el0, xzr` once x0 is back; before, the first EL0 thread on a CPU that had taken any EL1 sync exception could read a kernel register value (possibly a pointer). `TrapSelfTest` pins it: it traps a BRK with a marker in x0 and requires TPIDRRO_EL0 to read 0 (`[trap] tpidrro_el0 clear after EL1 sync PASS`).
+
+Rejected: a scratch in the trap frame (the frame is not allocated yet when the stack check runs, which is the point of the check); a GPR scratch (all 31 are live on entry).
+
+### The aarch64 lazy-FP self-test starts its two processes under one run-queue hold (2026-12-19, L29a)
+
+`FpSelfTest` asserts >= 80 first-use traps and saves for two processes yielding 40 times on one CPU, which presumes they alternate from the first round. Started with two `ProcessStart` calls, the home CPU dispatched the first process as soon as it was queued; on a slow runner (4 TCG vCPUs on 2 host cores, CI 2026-12-19, gicv3 variant: 79 traps / 77 saves, exit 0/0) it ran rounds alone, each yield found no partner and neither trapped nor saved. `ProcessStartPair` / `ThreadStartPair` queue both under one `rq_lock` hold. Rejected: lowering the threshold (it would then pass a scheduler that never alternates) and more warm-up yields in the EL0 program (still a race, only a longer one).

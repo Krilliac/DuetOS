@@ -157,8 +157,7 @@ bool FpSelfTest()
         ConsoleWrite("[fpsimd] FAIL: process creation\n");
         return false;
     }
-    ProcessStart(a);
-    ProcessStart(b);
+    ProcessStartPair(a, b); // one run-queue hold: neither runs alone for a round
     ProcessResult ra{};
     ProcessResult rb{};
     ProcessWait(a, &ra);

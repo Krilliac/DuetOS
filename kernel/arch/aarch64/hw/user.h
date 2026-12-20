@@ -132,6 +132,9 @@ Process* ProcessCreate(const u8* image, u64 image_bytes, u64 arg0, u32 cpu);
 Process* ProcessCreateElf(const u8* elf, u64 elf_bytes, const char* const* argv, u32 argc, u32 cpu);
 
 void ProcessStart(Process* p);
+/// ProcessStart for two processes at once (ThreadStartPair): when both have
+/// the same home CPU neither runs before both are queued.
+void ProcessStartPair(Process* a, Process* b);
 
 struct ProcessResult
 {

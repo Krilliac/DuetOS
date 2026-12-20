@@ -106,11 +106,12 @@ list(FILTER DUETOS_KERNEL_SHARED_SOURCES EXCLUDE REGEX "^drivers/net/iwlwifi_fw_
 list(FILTER DUETOS_KERNEL_SHARED_SOURCES EXCLUDE REGEX "^drivers/iommu/dmar_rust/(target|cargo-target|dmar-cargo-target)/")
 list(FILTER DUETOS_KERNEL_SHARED_SOURCES EXCLUDE REGEX "^drivers/iommu/ivrs_rust/(target|cargo-target|ivrs-cargo-target)/")
 list(FILTER DUETOS_KERNEL_SHARED_SOURCES EXCLUDE REGEX "^rust/(target|cargo-target|duetos-kernel-rust-cargo-target)/")
-# AArch64 starter files (boot.S, exceptions.S, context_switch.S,
-# usermode.S, syscall_entry.S) — second-tier-pillar surface that
-# does not yet build into a runnable kernel. Exclude from the
-# x86_64 kernel image; the assemble-verify rule below proves the
-# files are valid AArch64 without trying to link a kernel.
+# AArch64 assembly (kernel/arch/aarch64/*.S and hw/*.S) is built and
+# linked only by the aarch64 kernel target (kernel/arch/aarch64/
+# CMakeLists.txt, aarch64-* presets). Exclude it from the x86_64 image;
+# the duetos-aarch64-asm-verify rule at the end of this file still
+# assembles the top-level files so an x86_64-only build catches aarch64
+# asm syntax rot.
 list(FILTER DUETOS_KERNEL_SHARED_SOURCES EXCLUDE REGEX "^arch/aarch64/.*\\.S$")
 # AArch64 hardware layer (kernel/arch/aarch64/hw/): inline-asm / MMIO TUs
 # that only the aarch64 kernel target (kernel/arch/aarch64/CMakeLists.txt)
@@ -2673,16 +2674,17 @@ endif()
 # ----------------------------------------------------------------------------
 # AArch64 assemble-verify target.
 #
-# The second-tier-pillar starter set (kernel/arch/aarch64/*.S) does
-# not yet build into a runnable kernel — the C++ side that
-# AArch64UserSyncException / KernelMainAArch64 / AArch64SyscallDispatch
-# resolves to hasn't been written. But the .S files must stay
-# valid AArch64 asm so a future kernel slice picks up clean
-# code rather than rotted syntax. This rule assembles each
-# file with clang's built-in aarch64 backend (no system cross-
-# toolchain needed) and just checks the .o appears non-empty.
-# Drives off `make duetos-aarch64-asm-verify` or as a dependency
-# of `all`.
+# The top-level kernel/arch/aarch64/*.S files are linked into
+# duetos-kernel-aarch64 by the aarch64-* presets. This rule also
+# assembles them from the x86_64 build with clang's built-in aarch64
+# backend (no cross toolchain needed), so a lane that only builds
+# x86_64 still sees an aarch64 asm syntax break. It proves assembly
+# only, not linkage: tools/test/test-aarch64-asm-wired.sh checks that
+# every file here is in the aarch64 kernel source list. Link and boot
+# coverage come from tools/test/qemu-aarch64-smoke.sh (CI job
+# build-aarch64). Build it with
+# `cmake --build build/x86_64-debug --target duetos-aarch64-asm-verify`
+# or as part of `all`.
 # ----------------------------------------------------------------------------
 file(GLOB DUETOS_AARCH64_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/arch/aarch64/*.S")

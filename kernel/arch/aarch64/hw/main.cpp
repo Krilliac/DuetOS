@@ -421,7 +421,8 @@ extern "C" [[noreturn]] __attribute__((no_stack_protector)) void KernelMainAArch
     const u64 text_alias = reinterpret_cast<u64>(PhysToVirt(kernel_pa));
     if (!TrapSelfTest(kernel_pa, text_alias))
     {
-        core::Panic("arch/aarch64/trap", "exception vector self-check did not observe all three traps");
+        core::Panic("arch/aarch64/trap",
+                    "exception vector self-check failed (a trap was not observed, or TPIDRRO_EL0 was left set)");
     }
     ConsoleWrite("[trap] vector table self-check PASS (BRK + data abort caught and resumed)\n");
     ConsoleWrite("[mmu] direct-map alias of kernel text/rodata is RO+XN (");

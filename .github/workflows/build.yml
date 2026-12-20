@@ -360,6 +360,7 @@ jobs:
           python3 tools/test/test-diff-boot-smoke-rc.py
           python3 tools/test/test-check-ubsan-reports.py
           python3 tools/test/test-check-wiki-links.py
+          bash tools/test/test-aarch64-asm-wired.sh
       - name: Configure
         run: cmake --preset x86_64-debug
       - name: Build

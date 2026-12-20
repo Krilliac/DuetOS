@@ -89,6 +89,7 @@ NEEDLES=(
     "[mmu] final 4K-granule tables live"
     "[pmm] handed out pages: "
     "[dma] dcache line="
+    "[trap] tpidrro_el0 clear after EL1 sync PASS"
     "[trap] vector table self-check PASS"
     "[pmm] selftest: sparse layout 3 ranges -> 2 regions"
     "[pmm] selftest PASS: live frees of kernel/DTB/bitmap frames -> reserved"

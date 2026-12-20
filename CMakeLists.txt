@@ -654,6 +654,12 @@ set_tests_properties(duetos-diff-boot-smoke PROPERTIES
     SKIP_RETURN_CODE 3
 )
 
+# Every top-level kernel/arch/aarch64/*.S must be linked into the aarch64
+# kernel (the x86_64 assemble-verify target only assembles them).
+add_test(NAME duetos-aarch64-asm-wired
+    COMMAND bash "${CMAKE_SOURCE_DIR}/tools/test/test-aarch64-asm-wired.sh" "${CMAKE_SOURCE_DIR}")
+set_tests_properties(duetos-aarch64-asm-wired PROPERTIES LABELS "contract;aarch64" TIMEOUT 30)
+
 message(STATUS "")
 message(STATUS "DuetOS configured.")
 message(STATUS "  Build type : ${CMAKE_BUILD_TYPE}")

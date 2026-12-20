@@ -67,8 +67,13 @@ the symbols for gdb and objdump.
 | `gicv3, mmu_arm64, timer_arm64, pl011_uart, psci_virt, exc_dispatch` | Portable contract TUs, also built into x86_64 and the host tests |
 | `tools/switch-arch-seams.py` | Mechanical switch of arch-neutral x86 call sites to the arch seams (dry run by default) |
 
-New hardware-layer TUs go in `hw/`. `kernel/CMakeLists.txt` excludes
-`arch/aarch64/hw/` from the x86_64 source glob.
+New hardware-layer TUs go in `hw/`. `kernel/CMakeLists.txt` excludes all
+aarch64 `.S` files and `arch/aarch64/hw/` from the x86_64 source glob; the
+top-level `.S` files are still assembled there by `duetos-aarch64-asm-verify`.
+That target only assembles, so it cannot tell a linked file from a dead one:
+every top-level `*.S` here must also be in `DUETOS_AARCH64_HW_SOURCES`
+(`kernel/arch/aarch64/CMakeLists.txt`), which
+`tools/test/test-aarch64-asm-wired.sh` enforces.
 
 ## Boot order (hw/main.cpp)
 
@@ -197,7 +202,9 @@ security/stack_canary.cpp (cpuid, rdrand).
   `/bin/child`); children are not reparented to `/init`, they are reaped
   with their parent; at most 8 threads and 16 fds per process; the VFS is
   an 8-node in-memory ramfs (4 KiB per file, no directories) until the
-  arch-neutral `fs/` builds for aarch64; kernel FP/SIMD is not supported.
+  arch-neutral `fs/` builds for aarch64; kernel FP/SIMD is not supported;
+  no EL0 TLS (TPIDR_EL0 is not part of the per-thread context, see
+  Roadmap) and no SVE/SME state handling.
 - Pseudo-NMI: only SGIs 2 and 3 are NMI class (no PMU / watchdog NMI
   source yet). On GICv2 a CPU spinning with IRQs masked still cannot take
   the panic stop SGI; the panic reports it as not answering.

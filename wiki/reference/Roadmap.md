@@ -1378,6 +1378,7 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 ### AArch64 early-memory follow-ups
 
 - AArch64 unmap primitive (`AsUnmap`): a failed `SysMmap` leaves its partially mapped pages mapped and charged until exit (`// GAP:` in `kernel/arch/aarch64/hw/user.cpp`).
+- aarch64: per-thread TPIDR_EL0 (EL0 TLS): `AArch64ContextSwitch` (`kernel/arch/aarch64/context_switch.S`) does not save or restore TPIDR_EL0, so EL0 TLS is unusable and a value one EL0 thread writes is visible to the next EL0 thread scheduled on that CPU (a cross-process channel). Fix: save/restore it in the reserved `+0x68` slot of `ThreadContext`, zero it for new threads, define fork/clone inheritance (fork inherits; a set-TLS syscall sets it) and add an EL0 proctest where two processes' values survive repeated yields on one CPU; then remove the GAP in `context_switch.S` and the README Known-gaps clause.
 - `kBootInfoFlag` truncation bit: the UEFI loader cannot tell the kernel its memory map was cut (`// GAP:` in `boot/uefi/main.cpp`).
 
 ### Authenticated time and AEAD CryptoAPI (LSEC-sec-crypto)

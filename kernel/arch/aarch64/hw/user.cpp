@@ -2118,6 +2118,13 @@ void ProcessStart(Process* p)
     ThreadStart(p->threads[0]->t);
 }
 
+void ProcessStartPair(Process* a, Process* b)
+{
+    a->started = true;
+    b->started = true;
+    ThreadStartPair(a->threads[0]->t, b->threads[0]->t);
+}
+
 void ProcessWait(Process* p, ProcessResult* out)
 {
     WaitZombie(p);

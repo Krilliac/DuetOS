@@ -552,6 +552,24 @@ void ThreadStart(Thread* t)
     Kick(c);
 }
 
+void ThreadStartPair(Thread* a, Thread* b)
+{
+    if (a->cpu != b->cpu)
+    {
+        ThreadStart(a);
+        ThreadStart(b);
+        return;
+    }
+    CpuLocal* c = CpuByIndex(a->cpu);
+    const u64 daif = c->rq_lock.LockIrqSave();
+    a->state = ThreadState::kReady;
+    b->state = ThreadState::kReady;
+    Enqueue(c, a);
+    Enqueue(c, b);
+    c->rq_lock.UnlockIrqRestore(daif);
+    Kick(c);
+}
+
 void Yield()
 {
     const u64 daif = IrqSaveDisable();
