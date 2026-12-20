@@ -90,6 +90,7 @@
 
 ### Networking
 - [Network Stack](networking/Network-Stack.md)
+- [WireGuard](networking/WireGuard.md)
 - [TCP State Machine](networking/TCP-State-Machine.md)
 - [Live Internet Verification](networking/Live-Internet.md)
 - [TLS Client](networking/TLS-Roadmap.md)

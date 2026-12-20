@@ -17878,7 +17878,7 @@ Rejected:
 
 ### QUIC stays a GAP-marked library; no plaintext RDP listener (2026-12-20, L13a-net-services-owner)
 
-`kernel/net/quic.cpp` is kept as a KAT-validated codec plus RFC 9001 Initial protection library and carries a `// GAP:` marker naming what is missing (UDP transport, loss recovery, TLS 1.3 handshake driver); an HTTP/3 client is the roadmap item that will consume it. `kernel/net/rdp_server.cpp` stays shell-only: no TCP 3389 listener is wired until a server-side `tls_socket` handshake and certificate provisioning exist. Any RDP listener, when it lands, is off by default (OWNER-DECISIONS #12).
+`kernel/net/quic.cpp` is kept as a KAT-validated codec plus RFC 9001 Initial protection library and carries a `// GAP:` marker naming what is missing (UDP transport, loss recovery, TLS 1.3 handshake driver); an HTTP/3 client is the roadmap item that will consume it. `kernel/net/rdp_server.cpp` stays shell-only: no TCP 3389 listener is wired until a server-side `tls_socket` handshake and certificate provisioning exist. Any RDP listener, when it lands, is off by default.
 
 Rejected:
 - Deleting `quic.cpp`: the wire-or-delete rule favours deletion, but the code is KAT-validated and has a roadmap consumer, so a visible GAP marker is cheaper than rewriting it later.
@@ -17890,7 +17890,12 @@ Rejected:
 - The UDP binding tracks `InterfaceGeneration` instead of the interface id, so destroying and re-creating an interface can never keep serving an old port with new keys; the module unbinds only a port it bound itself.
 - The egress hook claims every packet whose destination a peer owns even when the queue is full (counted, dropped): leaking tunnel-destined traffic in clear is worse than loss.
 - `IsTunnelExemptIpv4` no longer exempts by DHCP port numbers; it keys on address only.
-- The RDP listener from OWNER-DECISIONS #12 stays unimplemented in this lane: the only transport available is plaintext TCP (no server-side TLS/CredSSP), and an unauthenticated remote-desktop listener, even off by default, is a security regression the earlier entry rejected. It needs server `tls_socket` plus certificate provisioning first.
+- The stack evaluates the egress firewall on the inner packet between the hook's `owns` and `claim` steps (`NetStackIpv4EgressClaim`), so a Deny rule or a default-deny policy drops tunnel traffic before encapsulation; only the outer datagram is otherwise gated, and a tunnel that skipped the inner check would turn AllowedIPs 0.0.0.0/0 into a firewall bypass.
+- There is no port-based exemption for the transport's own datagrams: they leave through `NetUdpSendOuter`, which never offers the packet to the hook. A source-port test would let any local socket on that port (or one that bound it before `wg up`) send cleartext to an AllowedIPs destination. `NetUdpBindRx` refuses a port a datagram socket holds, and ephemeral allocation skips kernel-bound ports.
+- UDP datagrams over one frame go through `IpSendUdpFragments`, which offers the pre-fragmentation destination to the hook's `owns` and drops the datagram when the tunnel owns it (fail closed) rather than fragmenting plaintext onto the carrier NIC.
+- Packets injected from the tunnel (`NetStackInjectIpv4`) never reach ARP auto-learn: the frame carries a synthetic source MAC and a peer-chosen source address, and a full-tunnel peer could otherwise overwrite the carrier gateway's ARP entry.
+- `wg up` and the worker's generation release are serialised by one transition flag so a late release cannot remove a newer Start's hook.
+- The RDP listener (requested as an off-by-default feature) stays unimplemented: the only transport available is plaintext TCP (no server-side TLS/CredSSP), and an unauthenticated remote-desktop listener, even off by default, is a security regression the earlier entry rejected. It needs server `tls_socket` plus certificate provisioning first.
 
 Rejected:
 - Running encapsulation inline in the stack egress hook: it would take the UDP/ARP path under the caller's TCP/UDP locks.
