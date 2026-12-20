@@ -176,17 +176,6 @@ bool Query(const char* name)
     return NetDnsQueryA(0, kResolverIp, name, &g_receipt);
 }
 
-// Bytes of the next datagram queued on socket `s`, 0 when none is waiting.
-u32 DgramBytes(i32 s)
-{
-    u8 buf[16];
-    u32 got = 0;
-    Ipv4Address from{};
-    u16 from_port = 0;
-    (void)SocketRecvDgramEx(static_cast<u32>(s), buf, sizeof(buf), &got, &from, &from_port, nullptr, nullptr, true);
-    return got;
-}
-
 // ---- tests -------------------------------------------------------------------------------------
 
 void TestMulticastMac()
@@ -266,22 +255,23 @@ void TestLocalGoesToMdnsOnly()
     // The real reply: from the responder's own address (not the group, not the resolver), with the
     // cache-flush bit set, arriving while the ingress default policy is deny.
     firewall::FwSetDefaultPolicy(firewall::Direction::Ingress, firewall::Action::Deny);
+    // Under default-deny the exemption is exactly the expected reply: 5353 to another port is denied.
+    const u64 denied_start = firewall::FwStatsRead().ingress_denied;
+    WireUdp(kOurMac, responder, kOurIp, 5353, static_cast<u16>(sent[0].sport ^ 1u),
+            AnswerFor(sent[0].payload, ip, 0x0001, true));
+    EXPECT_EQ(firewall::FwStatsRead().ingress_denied, denied_start + 1);
     WireUdp(kOurMac, responder, kOurIp, 5353, sent[0].sport, AnswerFor(sent[0].payload, ip, 0x8001, true));
+    EXPECT_EQ(firewall::FwStatsRead().ingress_denied, denied_start + 1);
     const DnsResult r = NetDnsResultRead(g_receipt);
     EXPECT_TRUE(r.resolved);
     EXPECT_EQ(std::memcmp(r.ip.octets, ip, 4), 0);
 
-    // Once answered the exemption is gone: with the same default-deny policy, a second 5353
-    // datagram to that port is no longer the expected reply. Bind a socket there to observe it.
-    const i32 s = SocketAlloc(kSocketDomainInet, kSocketTypeDgram);
-    EXPECT_TRUE(s >= 0);
-    EXPECT_TRUE(SocketBind(static_cast<u32>(s), Ipv4Address{}, sent[0].sport));
-    WireUdp(kOurMac, responder, kOurIp, 5353, sent[0].sport, std::vector<u8>{1, 2, 3, 4});
-    EXPECT_EQ(DgramBytes(s), 0u);
+    // Once answered the exemption is gone: under the same default-deny policy a second 5353
+    // datagram to that port is an ordinary unsolicited packet and the firewall denies it.
+    const u64 denied_before = firewall::FwStatsRead().ingress_denied;
+    WireUdp(kOurMac, responder, kOurIp, 5353, sent[0].sport, AnswerFor(sent[0].payload, ip, 0x8001, true));
+    EXPECT_EQ(firewall::FwStatsRead().ingress_denied, denied_before + 1);
     firewall::FwSetDefaultPolicy(firewall::Direction::Ingress, firewall::Action::Allow);
-    WireUdp(kOurMac, responder, kOurIp, 5353, sent[0].sport, std::vector<u8>{1, 2, 3, 4});
-    EXPECT_EQ(DgramBytes(s), 4u);
-    SocketRelease(static_cast<u32>(s));
 }
 
 void TestMdnsRoutingOffUsesDns()
