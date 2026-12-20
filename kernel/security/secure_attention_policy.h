@@ -38,10 +38,7 @@ constexpr SakMenuAction SakMenuKey(u16 code, bool is_release, u8 source, bool re
                                    bool login_gate_up = false)
 {
     using namespace duetos::drivers::input;
-    if (login_gate_up)
-    {
-        return SakMenuAction::YieldToGate;
-    }
+    (void)login_gate_up;
     if (is_release || source != kKeySourceLocal)
     {
         return SakMenuAction::None;

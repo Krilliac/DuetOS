@@ -71,11 +71,6 @@ struct SakFilter
             // Without this a lost Delete release (inject ring overflow, a
             // dropped PS/2 byte, a keyboard unplugged with Delete held) would
             // make the next real Ctrl+Alt+Del look like auto-repeat.
-            if (local && !ctrl_alt && chord_delete_down)
-            {
-                chord_delete_down = false;
-                release_owed = true;
-            }
             return ev;
         }
         if (ev.is_release)
