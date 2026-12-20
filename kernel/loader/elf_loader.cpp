@@ -11,8 +11,18 @@
 #include "mm/page.h"
 #include "mm/paging.h"
 #include "mm/uaccess_bounds.h"
+#include "sched/sched.h"
 #include "security/guard.h"
 #include "log/klog.h"
+
+namespace duetos::mm
+{
+// RED-PROOF (temporary, reverted): park hook in mm/frame_allocator.cpp.
+extern sched::Task* g_red_gap_task;
+extern bool g_red_gap_parked;
+extern bool g_red_gap_release;
+void RedLeakUnaccounted(u64 count);
+} // namespace duetos::mm
 
 namespace duetos::core
 {
@@ -1068,6 +1078,26 @@ void ElfLoaderUnwindSelfTest()
     // -----------------------------------------------------------
     write_u64(ph + 40, 0x500000); // p_memsz: 5 MiB → 1280 mapped pages
 
+    // RED-PROOF (temporary, reverted): a peer kernel task that, once
+    // released inside the measured window, allocates a 1024x768x32bpp run
+    // (768 frames) and is parked by the allocator right after that
+    // allocation -- the CI #503 compositor allocation, preempted by a tick
+    // delivered at the allocator unlock. Created BEFORE the window so its
+    // own kernel stack is not part of it.
+    static bool s_red_go = false;
+    static bool s_red_done = false;
+    (void)sched::SchedCreate(
+        [](void*)
+        {
+            while (!__atomic_load_n(&s_red_go, __ATOMIC_ACQUIRE))
+                sched::SchedSleepTicks(1);
+            __atomic_store_n(&::duetos::mm::g_red_gap_task, sched::CurrentTask(), __ATOMIC_RELEASE);
+            (void)mm::AllocateContiguousFrames(768);
+            __atomic_store_n(&s_red_done, true, __ATOMIC_RELEASE);
+            sched::SchedExit();
+        },
+        nullptr, "red-gap-alloc");
+
     begin_accounting();
 
     auto as_big_r = AddressSpaceCreate(/*frame_budget=*/64);
@@ -1095,7 +1125,26 @@ void ElfLoaderUnwindSelfTest()
     }
 
     AddressSpaceRelease(as_big);
+
+    // RED-PROOF (temporary, reverted): 768 frames leave the bitmap past the
+    // public API, charged to nobody. The test task stays balanced.
+    ::duetos::mm::RedLeakUnaccounted(768);
+    SerialWrite("[elf-test] RED-PROOF leaked 768 frames past the public API\n");
+
+    // RED-PROOF (temporary, reverted): release the peer and wait until it
+    // is parked after its allocation, then close the window.
+    __atomic_store_n(&s_red_go, true, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&::duetos::mm::g_red_gap_parked, __ATOMIC_ACQUIRE))
+        sched::SchedSleepTicks(1);
+    SerialWrite("[elf-test] RED-PROOF peer task parked after its 768-frame allocation\n");
+
     check_no_leak(FrameAllocatorTaskAccountingEnd(), "oversize-budget-refusal");
+
+    // RED-PROOF (temporary, reverted): let the parked peer finish.
+    __atomic_store_n(&::duetos::mm::g_red_gap_release, true, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&s_red_done, __ATOMIC_ACQUIRE))
+        sched::SchedSleepTicks(1);
+    SerialWrite("[elf-test] RED-PROOF parked peer released\n");
 
     SerialWrite("[elf-test] unwind-guard PASS\n");
 }
