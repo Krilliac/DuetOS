@@ -748,12 +748,10 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     // the kernel ELF suffices.
     if constexpr (duetos::core::kKarlEnabled)
     {
-        {
-            duetos::arch::SerialLineGuard line;
-            SerialWrite("[boot] karl=seed=");
-            SerialWriteHex(duetos::core::kKarlBuildSeed);
-            SerialWrite("\n");
-        }
+        duetos::arch::SerialLineGuard line;
+        SerialWrite("[boot] karl=seed=");
+        SerialWriteHex(duetos::core::kKarlBuildSeed);
+        SerialWrite("\n");
     }
     else
     {

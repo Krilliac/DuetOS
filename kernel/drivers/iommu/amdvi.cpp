@@ -3574,25 +3574,27 @@ u32 AmdViEnableIoapicRemapWithIds(const u8* ioapic_ids, u32 ioapic_count, const 
         if (tbl == nullptr)
             continue;
 
-        AmdIoapicLockGuard guard(g_amd_ioapic_lock);
-        AmdViIoapicRemap* st = nullptr;
-        for (u32 k = 0u; k < g_amd_ioapic_remap_count; ++k)
         {
-            if (g_amd_ioapic_remap[k].active && g_amd_ioapic_remap[k].ioapic_id == ioapic_ids[i])
-                st = &g_amd_ioapic_remap[k];
+            AmdIoapicLockGuard guard(g_amd_ioapic_lock);
+            AmdViIoapicRemap* st = nullptr;
+            for (u32 k = 0u; k < g_amd_ioapic_remap_count; ++k)
+            {
+                if (g_amd_ioapic_remap[k].active && g_amd_ioapic_remap[k].ioapic_id == ioapic_ids[i])
+                    st = &g_amd_ioapic_remap[k];
+            }
+            if (st == nullptr)
+            {
+                if (g_amd_ioapic_remap_count >= kAmdViMaxRemappedIoapics)
+                    continue;
+                st = &g_amd_ioapic_remap[g_amd_ioapic_remap_count++];
+                *st = AmdViIoapicRemap{};
+            }
+            st->active = true;
+            st->ioapic_id = ioapic_ids[i];
+            st->device_id = devid;
+            st->table = tbl;
+            ++covered;
         }
-        if (st == nullptr)
-        {
-            if (g_amd_ioapic_remap_count >= kAmdViMaxRemappedIoapics)
-                continue;
-            st = &g_amd_ioapic_remap[g_amd_ioapic_remap_count++];
-            *st = AmdViIoapicRemap{};
-        }
-        st->active = true;
-        st->ioapic_id = ioapic_ids[i];
-        st->device_id = devid;
-        st->table = tbl;
-        ++covered;
 #if !defined(DUETOS_HOST_TEST)
         {
             arch::SerialLineGuard line;

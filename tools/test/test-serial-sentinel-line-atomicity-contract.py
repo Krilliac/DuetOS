@@ -34,7 +34,9 @@ a guard there is a no-op.
 
 from __future__ import annotations
 
+import re
 import unittest
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -43,7 +45,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # A guard further above than this is some other block, not this line's.
 MAX_GUARD_DISTANCE = 400
 WRITE_FN_NAMES = frozenset({"SerialWrite", "ConsoleWrite"})
-PUTC_FN_NAMES = frozenset({"SerialPutc", "ConsolePutc"})
+PUTC_FN_NAMES = frozenset({"SerialWriteByte", "SerialPutc", "ConsolePutc"})
 STRING_PREFIXES = ("u8", "u", "U", "L")
 IOMMU_REFUSAL_LITERALS = (
     '"[iommu] domain create FAILED bdf="',
@@ -94,51 +96,125 @@ def _read_raw_string(text: str, r_pos: int) -> int:
     return end_pos + len(closing)
 
 
-def _strip_comments_from_directive(raw: str) -> str:
-    """Strip C/C++ comments and line continuations from a preprocessor directive."""
+def _skip_line_comment(text: str, start: int) -> int:
+    """Return index just past a `//` comment, following trailing `\\` line splices."""
+    n = len(text)
+    pos = start + 2
+    while pos < n:
+        nl = text.find("\n", pos)
+        if nl == -1:
+            return n
+        line_end = nl - 1 if (nl > pos and text[nl - 1] == "\r") else nl
+        if line_end > pos and text[line_end - 1] == "\\":
+            pos = nl + 1
+            continue
+        return nl + 1
+    return n
+
+
+def _scan_directive(text: str, start: int) -> tuple[int, str]:
+    """Scan a preprocessor directive starting at `#`, returning `(end_idx, clean_text)`."""
+    n = len(text)
+    j = start
     out: list[str] = []
-    i = 0
-    n = len(raw)
-    while i < n:
-        if raw[i] == "\\" and i + 1 < n and raw[i + 1] in "\r\n":
-            i += 2 if (raw[i + 1] == "\n") else (3 if i + 2 < n and raw[i + 2] == "\n" else 2)
+    while j < n:
+        ch = text[j]
+        if ch == "\\" and j + 1 < n and text[j + 1] in "\r\n":
+            j += 2 if text[j + 1] == "\n" else (3 if j + 2 < n and text[j + 2] == "\n" else 2)
             out.append(" ")
             continue
-        if raw[i : i + 2] == "//":
-            break
-        if raw[i : i + 2] == "/*":
-            end = raw.find("*/", i + 2)
+        if ch.isdigit():
+            k = j + 1
+            while k < n and (text[k].isalnum() or text[k] in "._'"):
+                k += 1
+            out.append(text[j:k])
+            j = k
+            continue
+        if ch == "R" and j + 1 < n and text[j + 1] == '"':
+            # Raw string `R"..."` or prefixed `u8R"..."` / `uR"..."` / `UR"..."` / `LR"..."`.
+            ok = j == start or not (text[j - 1].isalnum() or text[j - 1] == "_")
+            if not ok:
+                for pref in STRING_PREFIXES:
+                    plen = len(pref)
+                    if j >= plen and text[j - plen : j] == pref and (
+                        j - plen == start or not (text[j - plen - 1].isalnum() or text[j - plen - 1] == "_")
+                    ):
+                        ok = True
+                        break
+            if ok:
+                end = _read_raw_string(text, j)
+                out.append(text[j:end])
+                j = end
+                continue
+        if ch in ('"', "'"):
+            end = _read_quoted(text, j, ch)
+            out.append(text[j:end])
+            j = end
+            continue
+        if text[j : j + 2] == "/*":
+            end = text.find("*/", j + 2)
             if end == -1:
-                raise ValueError("unterminated block comment in preprocessor directive")
+                raise ValueError(f"unterminated block comment in directive at offset {j}")
             out.append(" ")
-            i = end + 2
+            j = end + 2
             continue
-        out.append(raw[i])
-        i += 1
-    return " ".join("".join(out).split())
+        if text[j : j + 2] == "//":
+            j = _skip_line_comment(text, j)
+            if j > start and text[j - 1] == "\n":
+                j -= 1
+            break
+        if ch == "\n":
+            break
+        out.append(ch)
+        j += 1
+    return (j, " ".join("".join(out).split()))
 
 
-def _is_if_zero_expr(expr: str) -> bool:
-    s = expr.strip()
-    while s.startswith("(") and s.endswith(")"):
-        s = s[1:-1].strip()
-    return s in ("0", "0u", "0U", "0l", "0L", "0ll", "0LL", "0ull", "0ULL", "false")
+def _eval_trivial_pp_const(expr: str) -> bool | None:
+    """Evaluate constant #if/#elif conditions (`0`, `1`, `false`, `true`, `!0`, `!1`), else None."""
+    def strip_parens(s: str) -> str:
+        s = s.strip()
+        while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+            depth = 0
+            for idx, c in enumerate(s):
+                depth += (1 if c == "(" else -1 if c == ")" else 0)
+                if depth == 0:
+                    if idx == len(s) - 1:
+                        s = s[1:-1].strip()
+                    else:
+                        return s
+                    break
+            else:
+                return s
+        return s
+
+    s = strip_parens(expr)
+    negate = False
+    while s.startswith("!"):
+        negate = not negate
+        s = strip_parens(s[1:])
+    val: bool | None = None
+    if s in ("false", "true"):
+        val = s == "true"
+    elif re.fullmatch(r"(?:0[xX][0-9a-fA-F]+|0[bB][01]+|[0-9]+)[uUlL]*", s):
+        val = int(s.rstrip("uUlL"), 0) != 0
+    return None if val is None else ((not val) if negate else val)
 
 
 def _directive_keyword_and_rest(clean: str) -> tuple[str, str]:
     body = clean.lstrip()
     if body.startswith("#"):
         body = body[1:].lstrip()
-    parts = body.split(None, 1)
-    if not parts:
+    m = re.match(r"([A-Za-z_]\w*)(.*)", body, re.DOTALL)
+    if not m:
         return ("", "")
-    return (parts[0], parts[1] if len(parts) > 1 else "")
+    return (m.group(1), m.group(2).strip())
 
 
 def tokenize_cpp(text: str) -> list[Token]:
-    """Tokenize C++ source, stripping comments and tracking #if 0 blocks."""
+    """Tokenize C++ source, stripping comments and tracking constant #if 0 / #if 1 branches."""
     tokens: list[Token] = []
-    # Stack entries: (is_if0_frame, currently_disabled)
+    # Stack entries: (branch_taken_in_chain, current_branch_disabled)
     pp_stack: list[tuple[bool, bool]] = []
     i = 0
     n = len(text)
@@ -155,10 +231,9 @@ def tokenize_cpp(text: str) -> list[Token]:
             line_start = True
             continue
 
-        # Line comment
+        # Line comment (follows trailing `\` line splices)
         if ch == "/" and i + 1 < n and text[i + 1] == "/":
-            nl = text.find("\n", i + 2)
-            i = n if nl == -1 else nl + 1
+            i = _skip_line_comment(text, i)
             line_start = True
             continue
 
@@ -173,45 +248,35 @@ def tokenize_cpp(text: str) -> list[Token]:
         # Preprocessor directive at start of line
         if ch == "#" and line_start:
             start = i
-            j = i + 1
-            while j < n:
-                if text[j] == "\\" and j + 1 < n and text[j + 1] in "\r\n":
-                    j += 2 if text[j + 1] == "\n" else (3 if j + 2 < n and text[j + 2] == "\n" else 2)
-                    continue
-                if text[j] == '"':
-                    j = _read_quoted(text, j, '"')
-                    continue
-                if text[j : j + 2] == "/*":
-                    end = text.find("*/", j + 2)
-                    if end == -1:
-                        raise ValueError(f"unterminated block comment in directive at offset {j}")
-                    j = end + 2
-                    continue
-                if text[j : j + 2] == "//":
-                    nl = text.find("\n", j + 2)
-                    j = n if nl == -1 else nl
-                    break
-                if text[j] == "\n":
-                    break
-                j += 1
-            clean = _strip_comments_from_directive(text[start:j])
+            j, clean = _scan_directive(text, start)
             kw, rest = _directive_keyword_and_rest(clean)
             if kw == "if":
-                is_zero = _is_if_zero_expr(rest)
-                pp_stack.append((is_zero, is_zero))
+                cond = _eval_trivial_pp_const(rest)
+                if cond is False:
+                    pp_stack.append((False, True))
+                elif cond is True:
+                    pp_stack.append((True, False))
+                else:
+                    pp_stack.append((False, False))
             elif kw in ("ifdef", "ifndef"):
                 pp_stack.append((False, False))
             elif kw == "elif":
                 if pp_stack:
-                    was_if0, _ = pp_stack[-1]
-                    if was_if0:
-                        is_zero = _is_if_zero_expr(rest)
-                        pp_stack[-1] = (True, is_zero)
+                    taken, _ = pp_stack[-1]
+                    if taken:
+                        pp_stack[-1] = (True, True)
+                    else:
+                        cond = _eval_trivial_pp_const(rest)
+                        if cond is False:
+                            pp_stack[-1] = (False, True)
+                        elif cond is True:
+                            pp_stack[-1] = (True, False)
+                        else:
+                            pp_stack[-1] = (False, False)
             elif kw == "else":
                 if pp_stack:
-                    was_if0, was_disabled = pp_stack[-1]
-                    if was_if0:
-                        pp_stack[-1] = (True, not was_disabled)
+                    taken, _ = pp_stack[-1]
+                    pp_stack[-1] = (True, taken)
             elif kw == "endif":
                 if pp_stack:
                     pp_stack.pop()
@@ -452,27 +517,115 @@ def _is_non_statement_block(tokens: list[Token], open_brace_idx: int) -> bool:
     return False
 
 
+def _skip_trailing_attribute_backward(tokens: list[Token], i: int) -> int:
+    """If `tokens` ends a C++11 `[[...]]` attribute at `i`, return index before `[[`, else `i`."""
+    if (
+        i < 3
+        or tokens[i].kind != "PUNCT"
+        or tokens[i].text != "]"
+        or tokens[i - 1].kind != "PUNCT"
+        or tokens[i - 1].text != "]"
+    ):
+        return i
+    depth = 0
+    j = i
+    while j >= 0:
+        if tokens[j].kind == "PUNCT" and tokens[j].text == "]":
+            depth += 1
+        elif tokens[j].kind == "PUNCT" and tokens[j].text == "[":
+            depth -= 1
+            if depth == 0:
+                if j + 1 < i and tokens[j + 1].kind == "PUNCT" and tokens[j + 1].text == "[":
+                    return j - 1
+                return i
+        j -= 1
+    return i
+
+
 def _is_function_or_lambda_body(tokens: list[Token], open_brace_idx: int, paren_map: dict[int, int]) -> bool:
     """True if `{` at `open_brace_idx` is a function or lambda body (not an if/for/while/switch/plain block)."""
     if open_brace_idx <= 0:
         return False
-    # Build reverse lookup only for the matching '(' of an immediately preceding ')'.
-    i = open_brace_idx - 1
-    while i >= 0 and (
-        tokens[i].kind == "PREPROC"
-        or (tokens[i].kind == "IDENT" and tokens[i].text in ("const", "noexcept", "override", "final", "mutable"))
-    ):
-        i -= 1
+    close_to_open_paren = {cp: op for op, cp in paren_map.items()}
+
+    def skip_qualifiers(idx: int) -> int:
+        while idx >= 0:
+            if tokens[idx].kind == "PREPROC":
+                idx -= 1
+                continue
+            if tokens[idx].kind == "IDENT" and tokens[idx].text in (
+                "const",
+                "volatile",
+                "noexcept",
+                "override",
+                "final",
+                "mutable",
+                "constexpr",
+                "consteval",
+                "static",
+            ):
+                idx -= 1
+                continue
+            if tokens[idx].kind == "PUNCT" and tokens[idx].text in ("&", "&&"):
+                idx -= 1
+                continue
+            new_idx = _skip_trailing_attribute_backward(tokens, idx)
+            if new_idx != idx:
+                idx = new_idx
+                continue
+            if tokens[idx].kind == "PUNCT" and tokens[idx].text == ")" and idx in close_to_open_paren:
+                op = close_to_open_paren[idx]
+                prev = op - 1
+                while prev >= 0 and tokens[prev].kind == "PREPROC":
+                    prev -= 1
+                if prev >= 0 and tokens[prev].kind == "IDENT" and tokens[prev].text in ("noexcept", "requires"):
+                    idx = prev - 1
+                    continue
+            break
+        return idx
+
+    i = skip_qualifiers(open_brace_idx - 1)
     # Handle trailing return type `-> T {` for lambdas/functions.
-    if i >= 0 and tokens[i].kind != "PUNCT":
+    if i >= 0 and not (tokens[i].kind == "PUNCT" and tokens[i].text in (";", "{", "}", ")", "]")):
         j = i
-        while j >= 0 and not (tokens[j].kind == "PUNCT" and tokens[j].text in (";", "{", "}", "->")):
+        nest = 0
+        while j >= 0:
+            if tokens[j].kind == "PUNCT" and tokens[j].text in (")", "]"):
+                nest += 1
+            elif tokens[j].kind == "PUNCT" and tokens[j].text in ("(", "["):
+                if nest == 0:
+                    break
+                nest -= 1
+            elif nest == 0 and tokens[j].kind == "PUNCT" and tokens[j].text in (";", "{", "}", "->"):
+                break
             j -= 1
         if j >= 0 and tokens[j].kind == "PUNCT" and tokens[j].text == "->":
-            i = j - 1
-    if i < 0 or tokens[i].kind != "PUNCT" or tokens[i].text != ")":
+            i = skip_qualifiers(j - 1)
+    if i < 0:
         return False
-    open_paren = next((op for op, cp in paren_map.items() if cp == i), None)
+    # Parameterless lambda: `[captures] [qualifiers/attrs] [-> T] { ... }`
+    if tokens[i].kind == "PUNCT" and tokens[i].text == "]":
+        return True
+    # C++20 generic parameterless lambda: `[captures]<typename T> [qualifiers/attrs] { ... }`
+    if tokens[i].kind == "PUNCT" and tokens[i].text == ">":
+        depth = 0
+        j = i
+        while j >= 0:
+            if tokens[j].kind == "PUNCT" and tokens[j].text == ">":
+                depth += 1
+            elif tokens[j].kind == "PUNCT" and tokens[j].text == "<":
+                depth -= 1
+                if depth == 0:
+                    k = j - 1
+                    while k >= 0 and tokens[k].kind == "PREPROC":
+                        k -= 1
+                    if k >= 0 and tokens[k].kind == "PUNCT" and tokens[k].text == "]":
+                        return True
+                    break
+            j -= 1
+    if tokens[i].kind != "PUNCT" or tokens[i].text != ")":
+        return False
+    open_paren = close_to_open_paren.get(i)
     if open_paren is None:
         return False
     k = open_paren - 1
@@ -518,6 +671,34 @@ def _is_statement_boundary(tokens: list[Token], idx: int) -> bool:
     return False
 
 
+def _skip_leading_attributes(tokens: list[Token], idx: int, limit: int) -> int:
+    """Advance past zero or more leading C++11 `[[...]]` attribute specifiers."""
+    while (
+        idx + 1 < limit
+        and tokens[idx].kind == "PUNCT"
+        and tokens[idx].text == "["
+        and tokens[idx + 1].kind == "PUNCT"
+        and tokens[idx + 1].text == "["
+    ):
+        depth = 0
+        j = idx
+        closed = False
+        while j < limit:
+            if tokens[j].kind == "PUNCT" and tokens[j].text == "[":
+                depth += 1
+            elif tokens[j].kind == "PUNCT" and tokens[j].text == "]":
+                depth -= 1
+                if depth == 0:
+                    j += 1
+                    closed = True
+                    break
+            j += 1
+        if not closed:
+            break
+        idx = j
+    return idx
+
+
 def _find_guard_declarations(tokens: list[Token]) -> list[tuple[int, int]]:
     """Return (decl_start_idx, decl_semi_idx) for every live SerialLineGuard variable."""
     guards: list[tuple[int, int]] = []
@@ -528,7 +709,7 @@ def _find_guard_declarations(tokens: list[Token]) -> list[tuple[int, int]]:
         if tok.disabled or not _is_statement_boundary(tokens, i):
             i += 1
             continue
-        j = i
+        j = _skip_leading_attributes(tokens, i, n)
         if j < n and tokens[j].kind == "PUNCT" and tokens[j].text == "::":
             j += 1
         while (
@@ -651,6 +832,9 @@ def _expr_unconditionally_ends_with_newline(expr: list[Token], is_putc: bool) ->
         return len(expr) == 1 and expr[0].kind == "CHAR" and decode_cpp_char_literal(expr[0].text) == "\n"
     if all(t.kind == "STR" for t in expr):
         combined = "".join(decode_cpp_string_literal(t.text) for t in expr)
+        nul = combined.find("\x00")
+        if nul != -1:
+            combined = combined[:nul]
         return combined.endswith("\n")
     return False
 
@@ -712,6 +896,10 @@ def _advance_to_semicolon(tokens: list[Token], start: int, limit: int, paren_map
     return limit
 
 
+def _stmt_equals(stmt_tokens: list[Token], expected_tokens: list[Token]) -> bool:
+    return [(t.kind, t.text) for t in stmt_tokens] == [(t.kind, t.text) for t in expected_tokens]
+
+
 def _parse_statement(
     tokens: list[Token],
     start: int,
@@ -720,51 +908,77 @@ def _parse_statement(
     brace_map: dict[int, int],
     inner_loop_depth: int,
     inner_switch_depth: int,
+    on_stmt: Callable[[int, int], None] | None = None,
 ) -> tuple[int, str, list[Token], str | None]:
     """Parse one C++ statement starting at `start` within `[start, limit)`.
 
     Returns `(next_idx, kind, stmt_tokens, forbidden_exit_reason)`.
-    `kind` is one of: PREPROC, EMPTY, BLOCK, CONTROL, EXIT, LABEL, STMT.
+    `kind` is one of: PREPROC, DISABLED, EMPTY, BLOCK, CONTROL, EXIT, LABEL, STMT.
+    `stmt_tokens` has any leading `[[...]]` C++11 attributes stripped.
+    When `on_stmt` is given, invokes `on_stmt(eff, semi)` for each reachable STMT.
     """
     tok = tokens[start]
-    if tok.disabled:
-        return (start + 1, "PREPROC", [tok], None)
     if tok.kind == "PREPROC":
         return (start + 1, "PREPROC", [tok], None)
+    if tok.disabled:
+        return (start + 1, "DISABLED", [tok], None)
+    eff = _skip_leading_attributes(tokens, start, limit)
+    if eff >= limit:
+        return (limit, "STMT", tokens[start:limit], None)
+    tok = tokens[eff]
     if tok.kind == "PUNCT" and tok.text == ";":
-        return (start + 1, "EMPTY", [tok], None)
+        return (eff + 1, "EMPTY", [tok], None)
     if tok.kind == "PUNCT" and tok.text == "{":
-        close = brace_map.get(start, limit)
+        close = brace_map.get(eff, limit)
         inner_end = min(close, limit)
-        j = start + 1
+        j = eff + 1
         exit_reason: str | None = None
+        reachable = True
+        local_pp_depth = 0
         while j < inner_end:
-            j, _, _, sub_exit = _parse_statement(
-                tokens, j, inner_end, paren_map, brace_map, inner_loop_depth, inner_switch_depth
+            j, sub_kind, sub_toks, sub_exit = _parse_statement(
+                tokens,
+                j,
+                inner_end,
+                paren_map,
+                brace_map,
+                inner_loop_depth,
+                inner_switch_depth,
+                on_stmt=on_stmt if reachable else None,
             )
+            if sub_kind == "PREPROC":
+                pkw, _ = _directive_keyword_and_rest(sub_toks[0].text)
+                if pkw in ("if", "ifdef", "ifndef"):
+                    local_pp_depth += 1
+                elif pkw == "endif" and local_pp_depth > 0:
+                    local_pp_depth -= 1
+            elif sub_kind == "LABEL":
+                reachable = True
+            elif sub_kind == "EXIT" and local_pp_depth == 0:
+                reachable = False
             if sub_exit is not None and exit_reason is None:
                 exit_reason = sub_exit
         next_idx = close + 1 if close < limit else limit
-        return (next_idx, "BLOCK", tokens[start:next_idx], exit_reason)
+        return (next_idx, "BLOCK", tokens[eff:next_idx], exit_reason)
 
     if tok.kind == "IDENT":
         kw = tok.text
         if kw in ("return", "goto"):
-            semi = _advance_to_semicolon(tokens, start + 1, limit, paren_map, brace_map)
+            semi = _advance_to_semicolon(tokens, eff + 1, limit, paren_map, brace_map)
             next_idx = min(semi + 1, limit)
-            return (next_idx, "EXIT", tokens[start:next_idx], f"early '{kw}'")
+            return (next_idx, "EXIT", tokens[eff:next_idx], f"early '{kw}'")
         if kw == "break":
-            semi = _advance_to_semicolon(tokens, start + 1, limit, paren_map, brace_map)
+            semi = _advance_to_semicolon(tokens, eff + 1, limit, paren_map, brace_map)
             next_idx = min(semi + 1, limit)
             reason = "early 'break'" if (inner_loop_depth == 0 and inner_switch_depth == 0) else None
-            return (next_idx, "EXIT", tokens[start:next_idx], reason)
+            return (next_idx, "EXIT", tokens[eff:next_idx], reason)
         if kw == "continue":
-            semi = _advance_to_semicolon(tokens, start + 1, limit, paren_map, brace_map)
+            semi = _advance_to_semicolon(tokens, eff + 1, limit, paren_map, brace_map)
             next_idx = min(semi + 1, limit)
             reason = "early 'continue'" if inner_loop_depth == 0 else None
-            return (next_idx, "EXIT", tokens[start:next_idx], reason)
+            return (next_idx, "EXIT", tokens[eff:next_idx], reason)
         if kw in ("if", "for", "while", "switch"):
-            j = start + 1
+            j = eff + 1
             if kw == "if" and j < limit and tokens[j].kind == "IDENT" and tokens[j].text == "constexpr":
                 j += 1
             if j < limit and tokens[j].kind == "PUNCT" and tokens[j].text == "(" and j in paren_map:
@@ -772,23 +986,25 @@ def _parse_statement(
             next_loop = inner_loop_depth + (1 if kw in ("for", "while") else 0)
             next_switch = inner_switch_depth + (1 if kw == "switch" else 0)
             if j >= limit:
-                return (limit, "CONTROL", tokens[start:limit], None)
-            j, _, _, exit_reason = _parse_statement(tokens, j, limit, paren_map, brace_map, next_loop, next_switch)
+                return (limit, "CONTROL", tokens[eff:limit], None)
+            j, _, _, exit_reason = _parse_statement(
+                tokens, j, limit, paren_map, brace_map, next_loop, next_switch, on_stmt=on_stmt
+            )
             if kw == "if" and j < limit and tokens[j].kind == "IDENT" and tokens[j].text == "else":
                 j += 1
                 if j < limit:
                     j, _, _, else_exit = _parse_statement(
-                        tokens, j, limit, paren_map, brace_map, inner_loop_depth, inner_switch_depth
+                        tokens, j, limit, paren_map, brace_map, inner_loop_depth, inner_switch_depth, on_stmt=on_stmt
                     )
                     if else_exit is not None and exit_reason is None:
                         exit_reason = else_exit
-            return (j, "CONTROL", tokens[start:j], exit_reason)
+            return (j, "CONTROL", tokens[eff:j], exit_reason)
         if kw == "do":
-            j = start + 1
+            j = eff + 1
             if j >= limit:
-                return (limit, "CONTROL", tokens[start:limit], None)
+                return (limit, "CONTROL", tokens[eff:limit], None)
             j, _, _, exit_reason = _parse_statement(
-                tokens, j, limit, paren_map, brace_map, inner_loop_depth + 1, inner_switch_depth
+                tokens, j, limit, paren_map, brace_map, inner_loop_depth + 1, inner_switch_depth, on_stmt=on_stmt
             )
             if j < limit and tokens[j].kind == "IDENT" and tokens[j].text == "while":
                 j += 1
@@ -796,37 +1012,72 @@ def _parse_statement(
                     j = paren_map[j] + 1
                 if j < limit and tokens[j].kind == "PUNCT" and tokens[j].text == ";":
                     j += 1
-            return (j, "CONTROL", tokens[start:j], exit_reason)
+            return (j, "CONTROL", tokens[eff:j], exit_reason)
         if kw in ("case", "default"):
-            j = start + 1
+            j = eff + 1
             while j < limit and not (tokens[j].kind == "PUNCT" and tokens[j].text == ":"):
                 j += 1
             next_idx = min(j + 1, limit)
-            return (next_idx, "LABEL", tokens[start:next_idx], None)
-        if start + 1 < limit and tokens[start + 1].kind == "PUNCT" and tokens[start + 1].text == ":":
-            return (start + 2, "LABEL", tokens[start : start + 2], None)
+            return (next_idx, "LABEL", tokens[eff:next_idx], None)
+        if eff + 1 < limit and tokens[eff + 1].kind == "PUNCT" and tokens[eff + 1].text == ":":
+            return (eff + 2, "LABEL", tokens[eff : eff + 2], None)
 
-    semi = _advance_to_semicolon(tokens, start, limit, paren_map, brace_map)
+    semi = _advance_to_semicolon(tokens, eff, limit, paren_map, brace_map)
     next_idx = min(semi + 1, limit)
-    return (next_idx, "STMT", tokens[start:next_idx], None)
+    if on_stmt is not None and semi < limit:
+        on_stmt(eff, semi)
+    return (next_idx, "STMT", tokens[eff:next_idx], None)
+
+
+@dataclass(frozen=True)
+class ParsedSource:
+    tokens: list[Token]
+    brace_map: dict[int, int]
+    paren_map: dict[int, int]
+    enclosing_block: list[tuple[int, int]]
+    guards: list[tuple[int, int]]
+
+
+_FILE_PARSE_CACHE: dict[Path, ParsedSource] = {}
+
+
+def _parse_source(source: str | ParsedSource) -> ParsedSource:
+    if isinstance(source, ParsedSource):
+        return source
+    tokens = tokenize_cpp(source)
+    brace_map, paren_map, enclosing_block = _build_delimiter_maps(tokens)
+    guards = _find_guard_declarations(tokens)
+    return ParsedSource(tokens, brace_map, paren_map, enclosing_block, guards)
+
+
+def _parse_file(rel: str) -> ParsedSource:
+    path = ROOT / rel
+    cached = _FILE_PARSE_CACHE.get(path)
+    if cached is None:
+        cached = _parse_source(path.read_text(encoding="utf-8"))
+        _FILE_PARSE_CACHE[path] = cached
+    return cached
 
 
 def _check_site_guarded_in_tokens(
     case: unittest.TestCase,
-    tokens: list[Token],
-    brace_map: dict[int, int],
-    paren_map: dict[int, int],
-    enclosing_block: list[tuple[int, int]],
-    guards: list[tuple[int, int]],
+    parsed: ParsedSource,
     start_idx: int,
     needle_len: int,
     needle: str,
-    through_needle: str | None = None,
-) -> tuple[int, int, int]:
+    through_needles: tuple[str, ...] = (),
+    require_terminator: str | None = None,
+) -> tuple[int, int, int, int]:
     """Verify the site at `start_idx` is guarded through its unconditional terminating '\\n'.
 
-    Returns `(guard_block_open, guard_block_close, terminating_stmt_end_idx)`.
+    Returns `(guard_block_open, guard_block_close, write_block_close, terminating_stmt_end_idx)`.
     """
+    tokens = parsed.tokens
+    brace_map = parsed.brace_map
+    paren_map = parsed.paren_map
+    enclosing_block = parsed.enclosing_block
+    guards = parsed.guards
+
     site_blocks = _enclosing_blocks(start_idx, enclosing_block)
     _write_open, write_close = site_blocks[0]
 
@@ -862,8 +1113,9 @@ def _check_site_guarded_in_tokens(
         stmt_end = _advance_to_semicolon(tokens, needle_end, write_close, paren_map, brace_map)
         case.assertLess(stmt_end, write_close, f"opening write for {needle!r} lacks ';' before scope close")
 
-    through_tokens = tokenize_cpp(through_needle) if through_needle is not None else None
-    passed_through = through_tokens is None
+    through_seqs = [tokenize_cpp(n) for n in through_needles]
+    through_pos = 0
+    req_term_tokens = tokenize_cpp(require_terminator) if require_terminator is not None else None
 
     # Walk statements unconditionally at the write's block level until the terminating '\n'.
     idx = stmt_end + 1
@@ -890,127 +1142,155 @@ def _check_site_guarded_in_tokens(
             case.fail(f"{exit_reason} exits guard scope before terminating newline of {needle!r}")
 
         if kind == "STMT" and local_pp_depth == 0:
-            if not passed_through and through_tokens is not None:
-                if _find_token_sequence(tokens, through_tokens, start=idx, end=next_idx):
-                    passed_through = True
-                    # Do not count a leading "\n" inside `through_needle` itself as terminating;
-                    # continue scanning for the unconditional newline write after it.
+            if through_pos < len(through_seqs):
+                if _stmt_equals(stmt_tokens, through_seqs[through_pos]):
+                    through_pos += 1
                     idx = next_idx
                     continue
+                if _is_unconditional_newline_write(stmt_tokens):
+                    case.fail(
+                        f"premature newline write before {through_needles[through_pos]!r} after {needle!r}"
+                    )
             elif _is_unconditional_newline_write(stmt_tokens):
-                return (g_open, g_close, next_idx - 1)
+                if req_term_tokens is not None and not _stmt_equals(stmt_tokens, req_term_tokens):
+                    case.fail(
+                        f"expected terminating write {require_terminator!r} after {needle!r}, "
+                        f"got {' '.join(t.text for t in stmt_tokens)!r}"
+                    )
+                return (g_open, g_close, write_close, next_idx - 1)
 
         idx = next_idx
 
-    if not passed_through:
-        case.fail(f"guard scope closed before reaching {through_needle!r} after {needle!r}")
+    if through_pos < len(through_seqs):
+        case.fail(f"guard scope closed before reaching {through_needles[through_pos]!r} after {needle!r}")
     case.fail(f"no unconditional newline-terminated write before guard scope closes for {needle!r}")
 
 
-def assert_site_guarded(
-    case: unittest.TestCase, text: str, needle: str, occurrence_idx: int = 0, through_needle: str | None = None
-) -> tuple[list[Token], dict[int, int], dict[int, int], tuple[int, int, int]]:
-    """Verify the `occurrence_idx`-th tokenized emit site of `needle` is guarded through '\\n'."""
-    tokens = tokenize_cpp(text)
-    brace_map, paren_map, enclosing_block = _build_delimiter_maps(tokens)
-    guards = _find_guard_declarations(tokens)
-    needle_tokens = tokenize_cpp(needle)
-    hits = _find_token_sequence(tokens, needle_tokens)
-    case.assertGreater(len(hits), occurrence_idx, f"{needle!r} not found (wanted occurrence {occurrence_idx})")
-    span = _check_site_guarded_in_tokens(
-        case,
-        tokens,
-        brace_map,
-        paren_map,
-        enclosing_block,
-        guards,
-        hits[occurrence_idx],
-        len(needle_tokens),
-        needle,
-        through_needle=through_needle,
-    )
-    return tokens, brace_map, paren_map, span
-
-
 def assert_guarded(
-    case: unittest.TestCase, text: str, needle: str, through_needle: str | None = None
-) -> tuple[list[Token], dict[int, int], dict[int, int], tuple[int, int, int]]:
+    case: unittest.TestCase,
+    source: str | ParsedSource,
+    needle: str,
+    through_needles: tuple[str, ...] = (),
+    require_terminator: str | None = None,
+) -> tuple[ParsedSource, tuple[int, int, int, int]]:
     """`needle` must appear once in live code and sit inside a SerialLineGuard through '\\n'."""
-    tokens = tokenize_cpp(text)
-    brace_map, paren_map, enclosing_block = _build_delimiter_maps(tokens)
-    guards = _find_guard_declarations(tokens)
+    parsed = _parse_source(source)
     needle_tokens = tokenize_cpp(needle)
-    hits = _find_token_sequence(tokens, needle_tokens)
+    hits = _find_token_sequence(parsed.tokens, needle_tokens)
     case.assertNotEqual(0, len(hits), f"{needle!r} not found")
     case.assertEqual(1, len(hits), f"{needle!r} must appear once (found {len(hits)})")
     span = _check_site_guarded_in_tokens(
         case,
-        tokens,
-        brace_map,
-        paren_map,
-        enclosing_block,
-        guards,
+        parsed,
         hits[0],
         len(needle_tokens),
         needle,
-        through_needle=through_needle,
+        through_needles=through_needles,
+        require_terminator=require_terminator,
     )
-    return tokens, brace_map, paren_map, span
+    return parsed, span
 
 
 def assert_every_occurrence_guarded(
-    case: unittest.TestCase, text: str, needle: str, expected: int, through_needle: str | None = None
+    case: unittest.TestCase,
+    source: str | ParsedSource,
+    needle: str,
+    expected: int,
+    through_needles: tuple[str, ...] = (),
+    require_terminator: str | None = None,
 ) -> None:
     """Every live emit site of `needle` (exactly `expected` of them) is in an open guard scope."""
-    tokens = tokenize_cpp(text)
-    brace_map, paren_map, enclosing_block = _build_delimiter_maps(tokens)
-    guards = _find_guard_declarations(tokens)
+    parsed = _parse_source(source)
     needle_tokens = tokenize_cpp(needle)
-    hits = _find_token_sequence(tokens, needle_tokens)
+    hits = _find_token_sequence(parsed.tokens, needle_tokens)
     case.assertEqual(expected, len(hits), f"{needle!r}: expected {expected} emit site(s), found {len(hits)}")
     for hit in hits:
         _check_site_guarded_in_tokens(
             case,
-            tokens,
-            brace_map,
-            paren_map,
-            enclosing_block,
-            guards,
+            parsed,
             hit,
             len(needle_tokens),
             needle,
-            through_needle=through_needle,
+            through_needles=through_needles,
+            require_terminator=require_terminator,
         )
 
 
-def _find_function_body(
+def assert_completion_sentinel_contract(case: unittest.TestCase, source: str | ParsedSource) -> None:
+    """Completion sentinel emits profile=<name> complete\\n directly before standalone arch::TestExit(0x10);."""
+    needle = 'arch::SerialWrite("\\n[smoke] profile=");'
+    parsed, (_g_open, _g_close, write_close, term_end) = assert_guarded(
+        case,
+        source,
+        needle,
+        through_needles=("arch::SerialWrite(SmokeProfileName(g_profile));",),
+        require_terminator='arch::SerialWrite(" complete\\n");',
+    )
+    exit_tokens = tokenize_cpp("arch::TestExit(0x10);")
+    idx = term_end + 1
+    local_pp_depth = 0
+    found_exit = False
+    while idx < write_close:
+        next_idx, kind, stmt_tokens, exit_reason = _parse_statement(
+            parsed.tokens,
+            idx,
+            write_close,
+            parsed.paren_map,
+            parsed.brace_map,
+            inner_loop_depth=0,
+            inner_switch_depth=0,
+        )
+        case.assertGreater(next_idx, idx, "parser made no progress after completion sentinel")
+        if kind == "PREPROC":
+            kw, _ = _directive_keyword_and_rest(stmt_tokens[0].text)
+            if kw in ("if", "ifdef", "ifndef"):
+                local_pp_depth += 1
+            elif kw in ("else", "elif"):
+                case.assertGreater(local_pp_depth, 0, f"preprocessor {kw} splits guard before TestExit")
+            elif kw == "endif":
+                case.assertGreater(local_pp_depth, 0, "preprocessor endif splits guard before TestExit")
+                local_pp_depth -= 1
+            idx = next_idx
+            continue
+        case.assertIsNone(exit_reason, f"early exit before TestExit: {exit_reason}")
+        if kind == "STMT" and local_pp_depth == 0 and _stmt_equals(stmt_tokens, exit_tokens):
+            found_exit = True
+            break
+        idx = next_idx
+    case.assertTrue(found_exit, "standalone arch::TestExit(0x10); must run unconditionally inside the completion guard")
+
+
+def _find_function_def(
     case: unittest.TestCase,
-    tokens: list[Token],
-    brace_map: dict[int, int],
-    paren_map: dict[int, int],
+    parsed: ParsedSource,
     fn_name: str,
-) -> tuple[int, int]:
-    """Return `(open_brace_idx, close_brace_idx)` for the live definition of `fn_name`."""
-    bodies: list[tuple[int, int]] = []
+) -> tuple[int, int, int, int]:
+    """Return `(open_paren, close_paren, open_brace, close_brace)` for the live definition of `fn_name`."""
+    tokens = parsed.tokens
+    brace_map = parsed.brace_map
+    paren_map = parsed.paren_map
+    defs: list[tuple[int, int, int, int]] = []
     n = len(tokens)
     for i, tok in enumerate(tokens):
         if tok.disabled or tok.kind != "IDENT" or tok.text != fn_name:
             continue
         if i + 1 >= n or tokens[i + 1].kind != "PUNCT" or tokens[i + 1].text != "(":
             continue
-        # Must not be a member call (`.fn(` or `->fn(`).
         if i > 0 and tokens[i - 1].kind == "PUNCT" and tokens[i - 1].text in (".", "->"):
             continue
         close_paren = paren_map.get(i + 1)
         if close_paren is None:
             continue
         j = close_paren + 1
-        while j < n and (tokens[j].kind == "PREPROC" or (tokens[j].kind == "IDENT" and tokens[j].text in ("const", "noexcept"))):
+        while j < n and (
+            tokens[j].kind == "PREPROC"
+            or (tokens[j].kind == "IDENT" and tokens[j].text in ("const", "noexcept"))
+        ):
             j += 1
         if j < n and tokens[j].kind == "PUNCT" and tokens[j].text == "{" and j in brace_map:
-            bodies.append((j, brace_map[j]))
-    case.assertEqual(1, len(bodies), f"expected exactly one definition of {fn_name}, found {len(bodies)}")
-    return bodies[0]
+            defs.append((i + 1, close_paren, j, brace_map[j]))
+    case.assertEqual(1, len(defs), f"expected exactly one definition of {fn_name}, found {len(defs)}")
+    return defs[0]
 
 
 def _extract_first_arg_value_literals(arg_tokens: list[Token]) -> list[int]:
@@ -1066,14 +1346,79 @@ def _extract_first_arg_value_literals(arg_tokens: list[Token]) -> list[int]:
     return walk(indexed)
 
 
-def assert_iommu_refusal_contract(case: unittest.TestCase, text: str) -> None:
-    """Verify LogDmaRefusal's guarded body and live balanced calls inside DmaOpsAttach."""
-    tokens = tokenize_cpp(text)
-    brace_map, paren_map, enclosing_block = _build_delimiter_maps(tokens)
-    guards = _find_guard_declarations(tokens)
+def _record_direct_refusal_call_stmt(
+    tokens: list[Token],
+    eff: int,
+    semi: int,
+    paren_map: dict[int, int],
+    out_indices: set[int],
+) -> None:
+    """If `tokens[eff:semi]` is a standalone `LogDmaRefusal(...)` call, record arg-0 string literal indices."""
+    j = eff
+    if j < semi and tokens[j].kind == "PUNCT" and tokens[j].text == "::":
+        j += 1
+    while j + 1 < semi and tokens[j].kind == "IDENT" and tokens[j + 1].kind == "PUNCT" and tokens[j + 1].text == "::":
+        j += 2
+    if (
+        j + 2 >= semi
+        or tokens[j].kind != "IDENT"
+        or tokens[j].text != "LogDmaRefusal"
+        or tokens[j + 1].kind != "PUNCT"
+        or tokens[j + 1].text != "("
+        or (j + 1) not in paren_map
+    ):
+        return
+    close_paren = paren_map[j + 1]
+    if close_paren != semi - 1:
+        return
+    depth = 0
+    arg0_end = close_paren
+    for k in range(j + 2, close_paren):
+        if tokens[k].kind == "PUNCT" and tokens[k].text in ("(", "[", "{"):
+            depth += 1
+        elif tokens[k].kind == "PUNCT" and tokens[k].text in (")", "]", "}"):
+            depth -= 1
+        elif depth == 0 and tokens[k].kind == "PUNCT" and tokens[k].text == ",":
+            arg0_end = k
+            break
+    arg0_tokens = tokens[j + 2 : arg0_end]
+    for rel_idx in _extract_first_arg_value_literals(arg0_tokens):
+        out_indices.add(j + 2 + rel_idx)
 
-    # 1. Extract LogDmaRefusal's own body and verify guarded `arch::SerialWrite(what);` -> '\n' inside it.
-    helper_open, helper_close = _find_function_body(case, tokens, brace_map, paren_map, "LogDmaRefusal")
+
+def _first_param_name(tokens: list[Token], open_paren: int, close_paren: int) -> str | None:
+    """Return the parameter name of argument 0 in `tokens[open_paren+1:close_paren]`, or None."""
+    depth = 0
+    param_toks: list[Token] = []
+    for k in range(open_paren + 1, close_paren):
+        tok = tokens[k]
+        if tok.disabled or tok.kind == "PREPROC":
+            continue
+        if tok.kind == "PUNCT" and tok.text in ("(", "[", "{", "<"):
+            depth += 1
+        elif tok.kind == "PUNCT" and tok.text in (")", "]", "}", ">"):
+            if depth > 0:
+                depth -= 1
+        elif depth == 0 and tok.kind == "PUNCT" and tok.text in (",", "="):
+            break
+        param_toks.append(tok)
+    if not param_toks or param_toks[-1].kind != "IDENT":
+        return None
+    return param_toks[-1].text
+
+
+def assert_iommu_refusal_contract(case: unittest.TestCase, source: str | ParsedSource) -> None:
+    """Verify LogDmaRefusal's signature/guarded body and reachable calls inside DmaOpsAttach."""
+    parsed = _parse_source(source)
+    tokens = parsed.tokens
+
+    # 1. Extract LogDmaRefusal's signature + body, verify param 0 is `what` and direct reachable `arch::SerialWrite(what);`.
+    h_op, h_cp, helper_open, helper_close = _find_function_def(case, parsed, "LogDmaRefusal")
+    case.assertEqual(
+        "what",
+        _first_param_name(tokens, h_op, h_cp),
+        "LogDmaRefusal parameter 0 must be named 'what'",
+    )
     write_what_tokens = tokenize_cpp("arch::SerialWrite(what);")
     helper_hits = _find_token_sequence(tokens, write_what_tokens, start=helper_open, end=helper_close)
     case.assertEqual(
@@ -1081,73 +1426,62 @@ def assert_iommu_refusal_contract(case: unittest.TestCase, text: str) -> None:
         len(helper_hits),
         f"LogDmaRefusal body must contain exactly one 'arch::SerialWrite(what);' (found {len(helper_hits)})",
     )
-    case.assertEqual(
-        (helper_open, helper_close),
-        enclosing_block[helper_hits[0]],
-        "LogDmaRefusal must emit arch::SerialWrite(what); unconditionally in its top-level body",
+    write_idx: int | None = None
+    idx = helper_open + 1
+    local_pp_depth = 0
+    while idx < helper_close:
+        next_idx, kind, stmt_tokens, exit_reason = _parse_statement(
+            tokens, idx, helper_close, parsed.paren_map, parsed.brace_map, inner_loop_depth=0, inner_switch_depth=0
+        )
+        case.assertGreater(next_idx, idx, "parser made no progress in LogDmaRefusal")
+        if kind == "PREPROC":
+            kw, _ = _directive_keyword_and_rest(stmt_tokens[0].text)
+            if kw in ("if", "ifdef", "ifndef"):
+                local_pp_depth += 1
+            elif kw in ("else", "elif"):
+                case.assertGreater(local_pp_depth, 0, f"preprocessor {kw} splits LogDmaRefusal before SerialWrite(what)")
+            elif kw == "endif":
+                case.assertGreater(local_pp_depth, 0, "preprocessor endif splits LogDmaRefusal before SerialWrite(what)")
+                local_pp_depth -= 1
+            idx = next_idx
+            continue
+        case.assertIsNone(exit_reason, f"LogDmaRefusal exits before arch::SerialWrite(what): {exit_reason}")
+        if kind == "STMT" and local_pp_depth == 0 and _stmt_equals(stmt_tokens, write_what_tokens):
+            write_idx = _skip_leading_attributes(tokens, idx, next_idx)
+            break
+        idx = next_idx
+    case.assertIsNotNone(
+        write_idx,
+        "LogDmaRefusal must execute arch::SerialWrite(what); unconditionally at top level before any exit",
     )
-    g_open, g_close, _term = _check_site_guarded_in_tokens(
+    assert write_idx is not None
+    g_open, g_close, _w_close, _term = _check_site_guarded_in_tokens(
         case,
-        tokens,
-        brace_map,
-        paren_map,
-        enclosing_block,
-        guards,
-        helper_hits[0],
+        parsed,
+        write_idx,
         len(write_what_tokens),
         "arch::SerialWrite(what);",
     )
     case.assertGreaterEqual(g_open, helper_open, "LogDmaRefusal's guard must live inside LogDmaRefusal")
     case.assertLessEqual(g_close, helper_close, "LogDmaRefusal's guard must close inside LogDmaRefusal")
 
-    # 2. Extract DmaOpsAttach's body and collect all live balanced LogDmaRefusal(...) call statements.
-    attach_open, attach_close = _find_function_body(case, tokens, brace_map, paren_map, "DmaOpsAttach")
+    # 2. Walk DmaOpsAttach's reachable statements for direct LogDmaRefusal(...) calls (skipping lambdas/dead tails).
+    _a_op, _a_cp, attach_open, attach_close = _find_function_def(case, parsed, "DmaOpsAttach")
     first_arg_literal_indices: set[int] = set()
-    i = attach_open + 1
-    while i < attach_close:
-        tok = tokens[i]
-        if tok.disabled:
-            i += 1
-            continue
-        if (
-            tok.kind == "IDENT"
-            and tok.text == "LogDmaRefusal"
-            and i + 1 < attach_close
-            and tokens[i + 1].kind == "PUNCT"
-            and tokens[i + 1].text == "("
-            and (i + 1) in paren_map
-        ):
-            # Must be a standalone call statement (statement boundary before callee, ';' right after ')').
-            callee_start = i
-            while callee_start >= 2 and tokens[callee_start - 1].kind == "PUNCT" and tokens[callee_start - 1].text == "::":
-                callee_start -= 2 if tokens[callee_start - 2].kind == "IDENT" else 1
-            close_paren = paren_map[i + 1]
-            is_stmt_call = (
-                _is_statement_boundary(tokens, callee_start)
-                and close_paren + 1 < attach_close
-                and tokens[close_paren + 1].kind == "PUNCT"
-                and tokens[close_paren + 1].text == ";"
-            )
-            if is_stmt_call:
-                # Find first top-level comma inside (...) to isolate argument 0 (`what`).
-                depth = 0
-                arg0_end = close_paren
-                for k in range(i + 2, close_paren):
-                    if tokens[k].kind == "PUNCT" and tokens[k].text in ("(", "[", "{"):
-                        depth += 1
-                    elif tokens[k].kind == "PUNCT" and tokens[k].text in (")", "]", "}"):
-                        depth -= 1
-                    elif depth == 0 and tokens[k].kind == "PUNCT" and tokens[k].text == ",":
-                        arg0_end = k
-                        break
-                arg0_tokens = tokens[i + 2 : arg0_end]
-                for rel_idx in _extract_first_arg_value_literals(arg0_tokens):
-                    first_arg_literal_indices.add(i + 2 + rel_idx)
-            i = close_paren + 1
-            continue
-        i += 1
+    _parse_statement(
+        tokens,
+        attach_open,
+        attach_close + 1,
+        parsed.paren_map,
+        parsed.brace_map,
+        0,
+        0,
+        on_stmt=lambda eff, semi: _record_direct_refusal_call_stmt(
+            tokens, eff, semi, parsed.paren_map, first_arg_literal_indices
+        ),
+    )
 
-    # 3. Every refusal literal must appear once across all live tokens and be arg 0 of a live call in DmaOpsAttach.
+    # 3. Every refusal literal must appear once across all live tokens and be arg 0 of a reachable call in DmaOpsAttach.
     for literal in IOMMU_REFUSAL_LITERALS:
         lit_tokens = tokenize_cpp(literal)
         case.assertEqual(1, len(lit_tokens))
@@ -1156,7 +1490,7 @@ def assert_iommu_refusal_contract(case: unittest.TestCase, text: str) -> None:
         case.assertIn(
             hits[0],
             first_arg_literal_indices,
-            f"{literal} is not passed as the 'what' argument of a live LogDmaRefusal(...) call in DmaOpsAttach",
+            f"{literal} is not passed as the 'what' argument of a reachable LogDmaRefusal(...) call in DmaOpsAttach",
         )
 
 
@@ -1570,8 +1904,60 @@ class GuardScopeCheckSelfTest(unittest.TestCase):
                 self,
                 split_block,
                 'arch::SerialWrite("[health] baseline cr0=");',
-                through_needle='arch::SerialWrite("\\n[health] mca_banks=");',
+                through_needles=('arch::SerialWrite("\\n[health] mca_banks=");',),
             )
+
+    def test_line_splice_if_paren_and_if_one_else_guards_are_rejected(self) -> None:
+        cases = (
+            ("line_spliced", 'void f() {\n// c \\\narch::SerialLineGuard g;\narch::SerialWrite("[x] a=");\narch::SerialWrite("\\n");\n}\n'),
+            ("if_paren_zero", 'void f() {\n#if(0)\narch::SerialLineGuard g;\n#endif\narch::SerialWrite("[x] a=");\narch::SerialWrite("\\n");\n}\n'),
+            ("if_one_else", 'void f() {\n#if 1\nint k = 1;\n#else\narch::SerialLineGuard g;\n#endif\narch::SerialWrite("[x] a=");\narch::SerialWrite("\\n");\n}\n'),
+            ("if_one_elif", 'void f() {\n#if 1\nint k = 1;\n#elif 1\narch::SerialLineGuard g;\n#endif\narch::SerialWrite("[x] a=");\narch::SerialWrite("\\n");\n}\n'),
+        )
+        for label, src in cases:
+            with self.subTest(label=label):
+                with self.assertRaises(AssertionError):
+                    assert_guarded(self, src, 'arch::SerialWrite("[x] a=");')
+        define_edge = (
+            '#define STR "/*"\n#define Q \'"\'\n#define RAW R"xx(abc"def)xx"\n#define N 0xAB\'CD\n'
+            'void f() { arch::SerialLineGuard g; arch::SerialWrite("[x] a="); arch::SerialWrite("\\n"); }\n'
+        )
+        assert_guarded(self, define_edge, 'arch::SerialWrite("[x] a=");')
+
+    def test_parameterless_lambda_attributed_exit_and_nul_terminator_are_rejected(self) -> None:
+        cases = (
+            ("paramless_lambda", 'void f() { arch::SerialLineGuard g; auto cb = [&] { arch::SerialWrite("[x] a="); arch::SerialWrite("\\n"); }; }'),
+            ("qualified_lambda", 'void f() { arch::SerialLineGuard g; auto cb = [&] mutable noexcept [[unlikely]] -> void { arch::SerialWrite("[x] a="); arch::SerialWrite("\\n"); }; }'),
+            ("attributed_return", 'void f(bool b) { arch::SerialLineGuard g; arch::SerialWrite("[x] a="); if (b) [[unlikely]] return; arch::SerialWrite("\\n"); }'),
+            ("nul_newline", 'void f() { arch::SerialLineGuard g; arch::SerialWrite("[x] a="); arch::SerialWrite("\\0\\n"); }'),
+        )
+        for label, src in cases:
+            with self.subTest(label=label):
+                with self.assertRaises(AssertionError):
+                    assert_guarded(self, src, 'arch::SerialWrite("[x] a=");')
+        assert_guarded(
+            self,
+            'void f(bool ok) { arch::SerialLineGuard g; if (ok) [[likely]] { arch::SerialWrite("[x] a="); arch::SerialWrite("\\n"); } }',
+            'arch::SerialWrite("[x] a=");',
+        )
+
+    def test_completion_sentinel_rejects_deleted_complete_or_lambda_exit(self) -> None:
+        valid = (
+            'void f() { arch::SerialLineGuard g; arch::SerialWrite("\\n[smoke] profile="); '
+            'arch::SerialWrite(SmokeProfileName(g_profile)); arch::SerialWrite(" complete\\n"); '
+            'arch::SerialWrite("[smoke] calling TestExit(0x10)\\n"); arch::TestExit(0x10); }'
+        )
+        assert_completion_sentinel_contract(self, valid)
+        cases = (
+            ("deleted_complete", valid.replace('arch::SerialWrite(" complete\\n"); ', "")),
+            ("missing_nl", valid.replace('" complete\\n"', '" complete"')),
+            ("reordered", valid.replace('arch::SerialWrite(SmokeProfileName(g_profile)); arch::SerialWrite(" complete\\n");', 'arch::SerialWrite(" complete\\n"); arch::SerialWrite(SmokeProfileName(g_profile));')),
+            ("lambda_exit", valid.replace("arch::TestExit(0x10);", "auto fn = [&] { arch::TestExit(0x10); };")),
+        )
+        for label, src in cases:
+            with self.subTest(label=label):
+                with self.assertRaises(AssertionError):
+                    assert_completion_sentinel_contract(self, src)
 
 
 class LogDmaRefusalContractSelfTest(unittest.TestCase):
@@ -1673,73 +2059,83 @@ class LogDmaRefusalContractSelfTest(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     assert_iommu_refusal_contract(self, src)
 
+    def test_helper_control_flow_param_swap_and_attach_lambda_are_rejected(self) -> None:
+        braceless_if = self.VALID_SRC.replace(
+            "    arch::SerialWrite(what);\n",
+            "    if (false) arch::SerialWrite(what);\n",
+        )
+        early_return = self.VALID_SRC.replace(
+            "    arch::SerialWrite(what);\n",
+            "    return;\n    arch::SerialWrite(what);\n",
+        )
+        param_swap = self.VALID_SRC.replace(
+            "void LogDmaRefusal(const char* what, u16 bdf, u16 alias_bdf, const char* tag)",
+            "void LogDmaRefusal(const char* tag, u16 bdf, u16 alias_bdf, const char* what)",
+        )
+        lambda_call = self.VALID_SRC.replace(
+            'LogDmaRefusal("[iommu] domain create FAILED bdf=", bdf, bdf, tag);',
+            'auto f = [&] { LogDmaRefusal("[iommu] domain create FAILED bdf=", bdf, bdf, tag); }; (void)f;',
+        )
+        after_return = self.VALID_SRC.replace(
+            'LogDmaRefusal("[iommu] domain create FAILED bdf=", bdf, bdf, tag);',
+            'return 1; LogDmaRefusal("[iommu] domain create FAILED bdf=", bdf, bdf, tag);',
+        )
+        for label, src in (
+            ("braceless_if", braceless_if),
+            ("early_return", early_return),
+            ("param_swap", param_swap),
+            ("lambda_call", lambda_call),
+            ("after_return", after_return),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaises(AssertionError):
+                    assert_iommu_refusal_contract(self, src)
+
 
 class SerialSentinelLineAtomicityContract(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.timer = (ROOT / "kernel/arch/x86_64/timer.cpp").read_text(encoding="utf-8")
-        cls.smoke = (ROOT / "kernel/test/smoke_profile.cpp").read_text(encoding="utf-8")
-        cls.tcp_selftest = (ROOT / "kernel/net/tcp_selftest.cpp").read_text(encoding="utf-8")
-
     def test_tick_irq_heartbeat_is_one_guarded_line(self) -> None:
-        assert_guarded(self, self.timer, 'SerialWrite("[tick-irq] g_ticks=");')
+        assert_guarded(self, _parse_file("kernel/arch/x86_64/timer.cpp"), 'SerialWrite("[tick-irq] g_ticks=");')
 
     def test_smoke_progress_lines_are_guarded(self) -> None:
-        assert_guarded(self, self.smoke, 'arch::SerialWrite("[smoke] sleeping ticks=");')
-        assert_guarded(self, self.smoke, 'arch::SerialWrite("[smoke] tick=");')
-
-    def test_tcp_selftest_verdict_lines_are_guarded(self) -> None:
-        assert_guarded(self, self.tcp_selftest, 'arch::SerialWrite("[net/tcp-selftest] PASS (");')
-        assert_guarded(self, self.tcp_selftest, 'arch::SerialWrite("[net/tcp-selftest] FAIL (");')
-
-    def test_completion_sentinel_starts_a_fresh_line_under_its_guard(self) -> None:
-        needle = 'arch::SerialWrite("\\n[smoke] profile=");'
-        tokens, brace_map, paren_map, (_g_open, g_close, term_end) = assert_guarded(self, self.smoke, needle)
-        exit_tokens = tokenize_cpp("arch::TestExit(0x10);")
-        idx = term_end + 1
-        local_pp_depth = 0
-        found_exit = False
-        while idx < g_close:
-            next_idx, kind, stmt_tokens, exit_reason = _parse_statement(
-                tokens, idx, g_close, paren_map, brace_map, inner_loop_depth=0, inner_switch_depth=0
-            )
-            if kind == "PREPROC":
-                kw, _ = _directive_keyword_and_rest(stmt_tokens[0].text)
-                if kw in ("if", "ifdef", "ifndef"):
-                    local_pp_depth += 1
-                elif kw in ("else", "elif"):
-                    self.assertGreater(local_pp_depth, 0, f"preprocessor {kw} splits guard before TestExit")
-                elif kw == "endif":
-                    self.assertGreater(local_pp_depth, 0, "preprocessor endif splits guard before TestExit")
-                    local_pp_depth -= 1
-                idx = next_idx
-                continue
-            self.assertIsNone(exit_reason, f"early exit before TestExit: {exit_reason}")
-            if kind == "STMT" and local_pp_depth == 0 and _find_token_sequence(tokens, exit_tokens, start=idx, end=next_idx):
-                found_exit = True
-                break
-            idx = next_idx
-        self.assertTrue(found_exit, "arch::TestExit(0x10); must run unconditionally inside the completion guard")
-
-    def test_runtime_checker_health_baseline_is_guarded_through_final_line(self) -> None:
-        text = (ROOT / "kernel/diag/runtime_checker.cpp").read_text(encoding="utf-8")
+        smoke = _parse_file("kernel/test/smoke_profile.cpp")
         assert_guarded(
             self,
-            text,
+            smoke,
+            'arch::SerialWrite("[smoke] profile=");',
+            through_needles=("arch::SerialWrite(SmokeProfileName(g_profile));",),
+            require_terminator='arch::SerialWrite(" selected\\n");',
+        )
+        assert_guarded(self, smoke, 'arch::SerialWrite("[smoke] sleeping ticks=");')
+        assert_guarded(self, smoke, 'arch::SerialWrite("[smoke] tick=");')
+
+    def test_tcp_selftest_verdict_lines_are_guarded(self) -> None:
+        tcp = _parse_file("kernel/net/tcp_selftest.cpp")
+        assert_guarded(self, tcp, 'arch::SerialWrite("[net/tcp-selftest] PASS (");')
+        assert_guarded(self, tcp, 'arch::SerialWrite("[net/tcp-selftest] FAIL (");')
+
+    def test_completion_sentinel_starts_a_fresh_line_under_its_guard(self) -> None:
+        assert_completion_sentinel_contract(self, _parse_file("kernel/test/smoke_profile.cpp"))
+
+    def test_runtime_checker_health_baseline_is_guarded_through_final_line(self) -> None:
+        assert_guarded(
+            self,
+            _parse_file("kernel/diag/runtime_checker.cpp"),
             'arch::SerialWrite("[health] baseline cr0=");',
-            through_needle='arch::SerialWrite("\\n[health] mca_banks=");',
+            through_needles=(
+                'arch::SerialWrite("\\n[health] idt=");',
+                'arch::SerialWrite("\\n[health] lstar=");',
+                'arch::SerialWrite("\\n[health] mca_banks=");',
+            ),
         )
 
     def test_iommu_refusal_lines_go_through_the_guarded_helper(self) -> None:
         """iommu-smoke.sh greps these whole; LogDmaRefusal writes them under one guard."""
-        text = (ROOT / "kernel/drivers/iommu/iommu.cpp").read_text(encoding="utf-8")
-        assert_iommu_refusal_contract(self, text)
+        assert_iommu_refusal_contract(self, _parse_file("kernel/drivers/iommu/iommu.cpp"))
 
     def test_multi_write_ci_sentinels_are_guarded(self) -> None:
         for rel, needle, count in MULTI_WRITE_SENTINELS + AARCH64_MULTI_WRITE_SENTINELS:
             with self.subTest(file=rel, needle=needle):
-                text = (ROOT / rel).read_text(encoding="utf-8")
-                assert_every_occurrence_guarded(self, text, needle, count)
+                assert_every_occurrence_guarded(self, _parse_file(rel), needle, count)
 
 
 if __name__ == "__main__":
