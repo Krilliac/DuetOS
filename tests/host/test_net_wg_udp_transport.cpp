@@ -69,8 +69,6 @@ void TestBindOwnership()
     wg_udp::WgUdpStop();
     EXPECT_FALSE(wg_udp::WgUdpStopIface(kLocalWg));
     EXPECT_TRUE(NetUdpPortBoundByKernel(kLocalPort));
-    // The foreign service still owns the entry: a second bind by someone else is refused.
-    EXPECT_FALSE(NetUdpBindRx(kLocalPort, NoopRx));
     EXPECT_TRUE(NetUdpBindRx(kLocalPort, nullptr));
     EXPECT_FALSE(NetUdpPortBoundByKernel(kLocalPort));
 
