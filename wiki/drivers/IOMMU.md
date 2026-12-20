@@ -319,8 +319,13 @@ is eligible (Intel, `iommu=off`, failed enable).
   smoke passes `dma-remap=on`
   (QEMU 10.2+) or `pt=off` (QEMU 9.2/10.0) so the emulator really translates
   the AHCI's DMA. On QEMU 10.2.0 .. 11.1.x the probe verdict is BLOCKED and
-  the smoke matches the fault by requester id, not address (GAP below);
-  PASS with the address match needs QEMU 11.2.0 or newer.
+  the smoke matches the fault by requester id, not address (GAP below).
+  QEMU 11.2.0 logs the real address, one IO_PAGE_FAULT per 4-byte store, so
+  the probe prints PASS and the smoke matches the fault lines by the probe's
+  4 KiB frame (a local QEMU 11.2.0 boot of the same image, 2026-12-20:
+  `[dma-fault-probe] PASS bdf=00:1f.2 addr=0x00000000101101fc ... fault=1
+  unchanged=1`, four `[iommu] DMA fault ... addr=0x0000000010110100..10C`
+  lines).
 
 ## Requester-id aliasing
 

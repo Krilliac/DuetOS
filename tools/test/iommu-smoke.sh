@@ -46,7 +46,9 @@
 #                     add ahci nvme e1000 hda once those drivers attach).
 #   IOMMU_FAULT_PROBE — "1": also pass `iommu-fault-probe=1` and require
 #                     `[dma-fault-probe] PASS bdf=<b> addr=<X>` plus a
-#                     `[iommu] DMA fault ... addr=<X>` line with the same address.
+#                     `[iommu] DMA fault ... addr=<Y>` line with Y in X's 4 KiB
+#                     frame (QEMU 11.2's amd-iommu faults per 4-byte store and
+#                     the kernel prints only the first 4 per source).
 #                     GAP: amd on QEMU < 10.2.0 also accepts `[dma-fault-probe]
 #                     BLOCKED` (write stopped, frame unchanged, no fault event):
 #                     those QEMUs log no IO_PAGE_FAULT for an all-zero PTE
@@ -470,6 +472,7 @@ elif [[ "${STRICT}" == "1" ]]; then
             fail_dp20 "virtio without iommu_platform: kernel did not log the missing ACCESS_PLATFORM"
     fi
     PROBE_ADDR=""
+    PROBE_PAGE_RE=""
     if [[ "${FAULT_PROBE}" == "1" ]]; then
         PROBE_LINE="$(grep -E "^\[dma-fault-probe\] " "${LOG}" | tail -1 || true)"
         PROBE_LINE="${PROBE_LINE%$'\r'}" # serial logs end lines with CR LF
@@ -510,10 +513,14 @@ elif [[ "${STRICT}" == "1" ]]; then
         else
             [[ "${PROBE_LINE}" == "[dma-fault-probe] PASS "* ]] ||
                 fail_dp20 "probe line is '${PROBE_LINE:-absent}', want PASS"
-            PROBE_ADDR="$(sed -nE 's/.* addr=(0x[0-9A-Fa-f]+).*/\1/p' <<< "${PROBE_LINE}")"
+            PROBE_ADDR="$(sed -nE 's/.* addr=(0x[0-9A-Fa-f]{4,}).*/\1/p' <<< "${PROBE_LINE}")"
             [[ -n "${PROBE_ADDR}" ]] || fail_dp20 "probe PASS line carries no addr="
-            grep -qiE "^\[iommu\] DMA fault .*addr=${PROBE_ADDR}( |$)" "${LOG}" ||
-                fail_dp20 "no [iommu] DMA fault line with the probe address ${PROBE_ADDR}"
+            # Match the probe's 4 KiB frame, not the exact address: QEMU 11.2's
+            # amd-iommu logs one IO_PAGE_FAULT per 4-byte store, the kernel
+            # prints 4 per source, and the probe reports the last one.
+            PROBE_PAGE_RE="${PROBE_ADDR:0:${#PROBE_ADDR}-3}[0-9A-Fa-f]{3}"
+            grep -qiE "^\[iommu\] DMA fault .*addr=${PROBE_PAGE_RE}( |$)" "${LOG}" ||
+                fail_dp20 "no [iommu] DMA fault line in the probe's frame (probe addr ${PROBE_ADDR})"
             if [[ "${VENDOR}" == "amd" ]]; then
                 grep -qE "^\[amdvi\] event irq delivered vector=0x[0-9a-fA-F]+" "${LOG}" ||
                     fail_dp20 "the probe's AMD IO_PAGE_FAULT raised no event-log interrupt"
@@ -526,7 +533,7 @@ elif [[ "${STRICT}" == "1" ]]; then
         if [[ -n "${AMD_ZERO_ADDR_FAULT:-}" ]] && grep -qE "${AMD_ZERO_ADDR_FAULT}" <<< "${fline}"; then
             continue # the probe's own write, as QEMU < 11.2 encodes it (GAP above)
         fi
-        if [[ -z "${PROBE_ADDR}" ]] || ! grep -qiE "addr=${PROBE_ADDR}( |$)" <<< "${fline}"; then
+        if [[ -z "${PROBE_ADDR}" ]] || ! grep -qiE "addr=${PROBE_PAGE_RE}( |$)" <<< "${fline}"; then
             fail_dp20 "unexpected DMA fault: ${fline}"
         fi
     done < <(grep -E "^\[iommu\] DMA fault vendor=" "${LOG}" || true)
