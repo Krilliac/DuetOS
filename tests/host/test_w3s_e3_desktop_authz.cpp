@@ -59,7 +59,58 @@ void BrowserPurgeHttpState(u64 session_generation)
     ++g_browser_http_purge_calls;
     g_browser_http_purge_last_gen = session_generation;
 }
+int g_browser_resets = 0;
+void BrowserResetForLogout()
+{
+    ++g_browser_resets;
+}
 } // namespace duetos::apps::browser
+
+// The other desktop apps' logout hooks (login.cpp kDesktopScrubHooks): recording
+// stand-ins, each app's own scrub has its own test. g_scrub_hook_calls counts
+// calls so a test can tell the table ran every row.
+int g_scrub_hook_calls = 0;
+int g_calendar_loads = 0;
+namespace duetos::apps::calendar
+{
+void CalendarResetForLogout()
+{
+    ++g_scrub_hook_calls;
+}
+bool CalendarLoad()
+{
+    ++g_calendar_loads;
+    return false;
+}
+} // namespace duetos::apps::calendar
+namespace duetos::apps::terminal
+{
+void TerminalResetForLogout()
+{
+    ++g_scrub_hook_calls;
+}
+} // namespace duetos::apps::terminal
+namespace duetos::apps::calculator
+{
+void CalculatorResetForLogout()
+{
+    ++g_scrub_hook_calls;
+}
+} // namespace duetos::apps::calculator
+namespace duetos::apps::notify_center
+{
+void NotifyCenterResetForLogout()
+{
+    ++g_scrub_hook_calls;
+}
+} // namespace duetos::apps::notify_center
+namespace duetos::drivers::video
+{
+void WindowClipboardClear()
+{
+    ++g_scrub_hook_calls;
+}
+} // namespace duetos::drivers::video
 
 namespace duetos::core
 {
@@ -120,6 +171,19 @@ bool AuthLocalConsoleIsAdmin()
 AuthSessionSnapshot AuthCurrentSession()
 {
     return g_session;
+}
+AuthSessionSnapshot AuthCurrentSessionUser(char* out_user, u32 out_cap)
+{
+    // One snapshot: the name and the generation describe one session (the
+    // real one copies both under g_auth_lock). A write landing during the
+    // copy in the old code is not modelled here: there is no window left.
+    const AuthSessionSnapshot snapshot = g_session;
+    if (out_user != nullptr && out_cap != 0)
+    {
+        std::strncpy(out_user, snapshot.active ? g_session_name : "", out_cap - 1);
+        out_user[out_cap - 1] = '\0';
+    }
+    return snapshot;
 }
 const char* AuthCurrentUserName()
 {
@@ -1647,6 +1711,14 @@ void TestFilesClipAndPasteRules()
 // E-S7 / E-S8: Notes per-user document and logout scrub.
 // ---------------------------------------------------------------
 #include "apps/notes_internal.h"
+#include "apps/user_scope.h"
+
+// The real per-user session lookup (user_scope.cpp), lifted: Notes' and
+// Calendar's DesktopSessionUser delegate to it.
+namespace duetos::apps::user_scope
+{
+#include "w3s_e3_user_scope_session_user.inc"
+} // namespace duetos::apps::user_scope
 
 namespace duetos::apps::notes
 {
@@ -1817,10 +1889,20 @@ void TestNotesSavesPerUser()
     EXPECT_TRUE(NotesSave());
     EXPECT_EQ(fat::g_files.count(ExpectedNotesPath("../a/b:c")), static_cast<size_t>(1));
 
-    // A session change during the name copy is refused, not mixed.
-    duetos::core::g_bump_generation_on_name_read = true;
-    EXPECT_FALSE(NotesSave());
-    duetos::core::g_bump_generation_on_name_read = false;
+    // The name is copied with its generation under one auth-lock hold
+    // (AuthCurrentSessionUser): there is no window left in which a session
+    // change lands during the copy and pairs one session's name with
+    // another's, so no refusal path models it any more. The copy is the
+    // session's own name, and a non-Local session yields nothing.
+    {
+        char who[duetos::core::kAuthNameMax] = {};
+        EXPECT_TRUE(duetos::apps::notes::detail::DesktopSessionUser(who, sizeof(who)));
+        EXPECT_EQ(std::string(who), std::string("../a/b:c"));
+        duetos::core::SetSession(true, AuthRole::User, AuthChannel::Serial, "../a/b:c");
+        EXPECT_FALSE(duetos::apps::notes::detail::DesktopSessionUser(who, sizeof(who)));
+        EXPECT_EQ(std::string(who), std::string(""));
+        duetos::core::SetSession(true, AuthRole::User, AuthChannel::Local, "../a/b:c");
+    }
 
     // Ctrl+O loads the session user's own document (the real load path:
     // the previous user's buffer is scrubbed, so nothing is asked).
@@ -2592,6 +2674,9 @@ void AuthMarkSessionSerialConsole()
     ++g_session.generation;
 }
 #include "w3s_e3_login_copy_name.inc"
+#include "w3s_e3_login_scrub_hook_struct.inc"
+#include "w3s_e3_login_scrub_hook_table.inc"
+#include "w3s_e3_login_scrub_app_state.inc"
 #include "w3s_e3_login_scrub.inc"
 #include "w3s_e3_login_bind.inc"
 #include "w3s_e3_login_hand_desktop.inc"
