@@ -782,7 +782,7 @@ void TestShellCmdPkgAndRdpOps()
         static u32 start_calls = 0;
         static u32 stop_calls = 0;
         static lst::StartResult next_result = lst::StartResult::Ok;
-        static const RdpListenerShellOps ops = {
+        static const RdpListenerShellOps fake_listener_ops = {
             []() { return fake_status; },
             [](u16 port, bool allow_external, u8* out_key) {
                 ++start_calls;
@@ -816,7 +816,7 @@ void TestShellCmdPkgAndRdpOps()
         EXPECT_NE(cap.output.find("listener not available"), std::string::npos);
 
         // Registered but stopped: off by default.
-        SetShellRdpListenerOps(&ops);
+        SetShellRdpListenerOps(&fake_listener_ops);
         cap.output.clear();
         CmdRdp("status");
         EXPECT_NE(cap.output.find("  transport     : off (TCP listener stopped"), std::string::npos);
