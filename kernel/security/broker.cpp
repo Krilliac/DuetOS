@@ -90,20 +90,6 @@ bool DefaultPromptCli(const char* reason, const char* origin, char* out_pw, u32 
             __atomic_store_n(&g_prompt_saw_remote, true, __ATOMIC_RELEASE);
         if (ev.is_release)
             continue;
-        if (ev.code == duetos::drivers::input::kKeySecureAttention)
-        {
-            // Ctrl+Alt+Del: the console is the kernel's own surface, so there
-            // is no screen to take over. Confirm that, and start the entry
-            // again so nothing typed before the check is used.
-            duetos::crypto::VolatileZero(out_pw, out_pw_cap);
-            pos = 0;
-            ConsoleWrite("\n[sak] secure attention: this prompt is drawn by the kernel. entry restarted.\n");
-            ConsoleWrite("[elevate] password required for ");
-            ConsoleWrite(reason != nullptr ? reason : "(unknown)");
-            ConsoleWrite(" (esc to cancel): ");
-            duetos::arch::SerialWrite("[sak] elevation prompt verified (tty)\n");
-            continue;
-        }
         if (ev.code == duetos::drivers::input::kKeyEsc)
         {
             ConsoleWrite("\n[elevate] cancelled\n");
@@ -241,30 +227,6 @@ bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 
             __atomic_store_n(&g_prompt_saw_remote, true, __ATOMIC_RELEASE);
         if (ev.is_release)
             continue;
-        if (ev.code == duetos::drivers::input::kKeySecureAttention)
-        {
-            // Ctrl+Alt+Del (local keyboards only; no user-mode code can
-            // produce or swallow it): move this prompt onto the kernel's
-            // full-screen secure screen and start the entry again, so
-            // nothing typed before the check is used. From here on no
-            // window or full-screen surface can cover or imitate it.
-            CompositorLock();
-            duetos::crypto::VolatileZero(out_pw, out_pw_cap);
-            duetos::crypto::VolatileZero(view.mask, sizeof(view.mask));
-            pos = 0;
-            view.secure = true;
-            if (!owns_secure_screen)
-            {
-                prev = SecureScreenSwapPainter(SecureScreenPainter{&PaintGuiPromptThunk, &view});
-                owns_secure_screen = true;
-            }
-            CursorHide();
-            PaintGuiPrompt(view);
-            CursorShow();
-            CompositorUnlock();
-            duetos::arch::SerialWrite("[sak] elevation prompt on the secure screen\n");
-            continue;
-        }
         if (ev.code == duetos::drivers::input::kKeyEsc)
         {
             // Not secure: the panel stays until the next compositor
