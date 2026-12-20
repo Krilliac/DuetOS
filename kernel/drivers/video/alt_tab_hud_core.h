@@ -505,7 +505,7 @@ u32 CoalesceSameButtonPackets(PacketT& acc, bool& pending_valid, PacketT& pendin
                           acc.source;
                       })
         {
-            same_line = (next.buttons == acc.buttons);
+            same_line = (next.source == acc.source);
         }
         if (next.buttons == acc.buttons && same_line)
         {

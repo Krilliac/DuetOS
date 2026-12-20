@@ -102,6 +102,24 @@ struct PointerLineArbiter
             }
         }
 
+        // The local console really holds a button: it keeps the pointer.
+        if (source == InputSource::Remote && desktop.Held() && desktop.press_line == InputSource::Local &&
+            local_raw != 0)
+        {
+            return PointerStep{PointerStepAction::Drop, 0};
+        }
+
+        if (desktop.NeedsCancel(source) || apps.NeedsCancel(source))
+        {
+            // A Local packet ends a Remote press. The Remote client may still
+            // hold its button down; that stale mask must not press again.
+            if (source == InputSource::Local && remote_raw != 0)
+            {
+                remote_latched = true;
+            }
+            return PointerStep{PointerStepAction::CancelFirst, 0};
+        }
+
         const u8 buttons = (source == InputSource::Remote && remote_latched) ? static_cast<u8>(0) : raw_buttons;
         return PointerStep{PointerStepAction::Deliver, buttons};
     }

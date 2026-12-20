@@ -225,6 +225,8 @@ bool DndDrainResolved()
         }
         // Fail closed: a drop a Remote line began or made is left pending
         // until a caller bound to the Remote line drains it.
+        if (g_pending_drop.remote && !on_remote_line)
+            return false;
         drop = g_pending_drop;
         g_pending_drop = PendingDrop{};
     }

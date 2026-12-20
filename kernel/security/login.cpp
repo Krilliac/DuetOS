@@ -1517,6 +1517,8 @@ void LoginFocusUsername()
 {
     if (!LoginActiveLoad() || g_login.mode != LoginMode::Gui)
         return;
+    if (DesktopInputChannel() != AuthChannel::Local)
+        return;
     if (g_login.focus == Field::Username)
         return; // already focused, no repaint
     g_login.focus = Field::Username;
@@ -1526,6 +1528,8 @@ void LoginFocusUsername()
 void LoginFocusPassword()
 {
     if (!LoginActiveLoad() || g_login.mode != LoginMode::Gui)
+        return;
+    if (DesktopInputChannel() != AuthChannel::Local)
         return;
     if (g_login.focus == Field::Password)
         return;
@@ -1620,6 +1624,10 @@ void LoginSwitchUser()
     // would refuse it, but only after writing its refusal on the gate (or,
     // with no session open, after clearing the form the local user is
     // typing into). Fail closed: only Local passes.
+    if (DesktopInputChannel() != AuthChannel::Local)
+    {
+        return;
+    }
     if (!g_login.locked)
     {
         // Caller assumed the gate is locked; if it isn't, the desktop
