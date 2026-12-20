@@ -1842,8 +1842,8 @@ void TestL07InHoldRemoteEdit()
              ShellInterruptLine();
              g_interrupt = false;
          },
-         {ShellHoldPoint::InterruptHoldStart, ShellHoldPoint::InterruptMarkCleared,
-          ShellHoldPoint::InterruptLenDropped, ShellHoldPoint::InterruptLineZeroed},
+         {ShellHoldPoint::InterruptHoldStart, ShellHoldPoint::InterruptMarkCleared, ShellHoldPoint::InterruptLenDropped,
+          ShellHoldPoint::InterruptLineZeroed},
          4u},
         {"ShellHistorySecureWipe",
          []() { ShellHistorySecureWipe(); },
@@ -1938,7 +1938,7 @@ void TestL07SubmitSplitRemoteEditAcrossClear()
                 ShellInterruptLine();
                 g_interrupt = false;
             }
-            EXPECT_FALSE(L07RemoteMark());  // the clear ran
+            EXPECT_FALSE(L07RemoteMark()); // the clear ran
             EXPECT_EQ(g_remote_edits, 1u); // the edit is still open
             // The open edit's chars (its own scope is the Begin above).
             std::strcpy(g_input, kL07RemoteLine);

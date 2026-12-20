@@ -1101,8 +1101,8 @@ void ExecuteQuickLaunchAction(const duetos::drivers::video::QuickLaunchAction& a
 // outside the compositor lock (DesktopInputLine).
 void ExecuteQuickLaunchActionOnItsLine(const duetos::drivers::video::QuickLaunchAction& act, bool needs_remote_line)
 {
-    duetos::core::DesktopInputLine remote_line(needs_remote_line && duetos::core::DesktopInputChannel() ==
-                                                                        duetos::core::AuthChannel::Local);
+    duetos::core::DesktopInputLine remote_line(needs_remote_line &&
+                                               duetos::core::DesktopInputChannel() == duetos::core::AuthChannel::Local);
     if (!remote_line.ok())
     {
         duetos::arch::SerialWrite("[ui] quick-launch action dropped: remote line bind failed\n");
@@ -1343,8 +1343,8 @@ void ExecuteAeroStartAction(const duetos::drivers::video::AeroStartAction& act)
 // Same rule as ExecuteQuickLaunchActionOnItsLine, for the Aero start menu.
 void ExecuteAeroStartActionOnItsLine(const duetos::drivers::video::AeroStartAction& act, bool needs_remote_line)
 {
-    duetos::core::DesktopInputLine remote_line(needs_remote_line && duetos::core::DesktopInputChannel() ==
-                                                                        duetos::core::AuthChannel::Local);
+    duetos::core::DesktopInputLine remote_line(needs_remote_line &&
+                                               duetos::core::DesktopInputChannel() == duetos::core::AuthChannel::Local);
     if (!remote_line.ok())
     {
         duetos::arch::SerialWrite("[ui] start-menu action dropped: remote line bind failed\n");

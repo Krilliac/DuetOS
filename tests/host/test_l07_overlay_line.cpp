@@ -113,7 +113,6 @@ bool WindowIsVisible(WindowHandle)
 }
 void StartMenuAppsAppendTo(MenuItem*, u32*, u32) {}
 void FramebufferDropSnapshot() {}
-void AeroStartMenuRefreshUserApps() {}
 
 namespace
 {
@@ -142,6 +141,12 @@ AeroStartMenuLayout CurrentLayout()
     return {};
 }
 } // namespace
+
+// The kernel one initialises the menu state before it rescans /APPS.
+void AeroStartMenuRefreshUserApps()
+{
+    EnsureInitialized();
+}
 
 #include "l07_ql_open.inc"
 #include "l07_ql_open_palette.inc"
