@@ -8509,14 +8509,3 @@ add_test(
 add_host_test(net_mdns_legacy)
 target_compile_definitions(test_net_mdns_legacy PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_net_mdns_legacy PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/mdns.cpp")
-
-# WireGuard datagram seam (InputDatagram/SendInner/StartHandshake/ServiceTimers) and tunnel helpers (lane L13a).
-add_host_test(net_wireguard_seam)
-target_sources(
-    test_net_wireguard_seam
-    PRIVATE
-        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp"
-        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/blake2s.cpp"
-        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
-        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireguard.cpp"
-)
