@@ -310,8 +310,13 @@ is eligible (Intel, `iommu=off`, failed enable).
 - `AmdViDisableOnMmio` clears EventIntEn with the other enables.
 - Proof: `tests/host/test_amdvi_event_irq.cpp` and
   `IOMMU_VENDOR=amd IOMMU_STRICT=1 IOMMU_FAULT_PROBE=1 tools/test/iommu-smoke.sh`
-  (armed line, `units=1`; the probe's fault must arrive through the
-  interrupt, `[amdvi] event irq delivered`). The smoke passes `dma-remap=on`
+  (armed line, `units=1`, and `[amdvi] event irq delivered`). The
+  delivered sentinel proves the IOMMU's MSI is routed to the handler, not
+  that the probe's fault came through it: QEMU raises the same MSI for every
+  `COMPLETION_WAIT` with the i bit (the kernel sets it on every flush wait)
+  even with Control.ComWaitIntEn clear, so strict runs without any fault
+  print it too. The IRQ drain path itself is covered by the host test. The
+  smoke passes `dma-remap=on`
   (QEMU 10.2+) or `pt=off` (QEMU 9.2/10.0) so the emulator really translates
   the AHCI's DMA. On QEMU 10.2.0 .. 11.1.x the probe verdict is BLOCKED and
   the smoke matches the fault by requester id, not address (GAP below);

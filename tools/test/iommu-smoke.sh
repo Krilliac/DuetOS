@@ -70,6 +70,10 @@
 #                     BLOCKED` (frame unchanged) only together with an
 #                     `[iommu] DMA fault vendor=amd sid=<probe bdf> ...
 #                     addr=0x0..0 reason=0a` line and the event-irq sentinel.
+#                     The sentinel shows the IOMMU's MSI is routed, not that
+#                     this fault came through it: QEMU also raises that MSI
+#                     for every COMPLETION_WAIT with i=1 (the kernel sets i on
+#                     every flush wait), ignoring Control.ComWaitIntEn.
 #   (amd strict)    With IOMMU_STRICT=1 the amd-iommu is told to translate
 #                     emulated-device DMA: `dma-remap=on` where the property
 #                     exists (QEMU 10.2+, default off = passthrough), else
@@ -501,8 +505,8 @@ elif [[ "${STRICT}" == "1" ]]; then
             grep -qE "^\[amdvi\] event irq delivered vector=0x[0-9a-fA-F]+" "${LOG}" ||
                 fail_dp20 "the probe's AMD IO_PAGE_FAULT raised no event-log interrupt"
             echo "iommu-smoke: GAP -- QEMU ${QEMU_VER/ /.} amd-iommu zeroes the IO_PAGE_FAULT address" \
-                "(MAKE_64BIT_MASK(64, 64), fixed in 11.2.0); checked the write was blocked and the event" \
-                "came from ${PROBE_BDF} through the event-log interrupt, not the address match"
+                "(MAKE_64BIT_MASK(64, 64), fixed in 11.2.0); checked the write was blocked and an" \
+                "IO_PAGE_FAULT came from ${PROBE_BDF}, not the address match"
         else
             [[ "${PROBE_LINE}" == "[dma-fault-probe] PASS "* ]] ||
                 fail_dp20 "probe line is '${PROBE_LINE:-absent}', want PASS"
