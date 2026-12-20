@@ -135,6 +135,7 @@ struct Device
     u64 irqs;
     u32 irq_cpu_mask;
     u32 timeouts;
+    u16 irq_used_idx; // q[0] used->idx observed by the last used-buffer IRQ
 };
 
 u32 R32(const Transport& t, u32 off)
@@ -174,12 +175,27 @@ void OnVirtioIrq(void* ctx, u32 /*intid*/)
     auto* d = static_cast<Device*>(ctx);
     const u32 st = R32(d->t, reg::kInterruptStatus);
     W32(d->t, reg::kInterruptAck, st);
-    __atomic_fetch_or(&d->irq_cpu_mask, 1u << ThisCpu()->index, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&d->irqs, 1u, __ATOMIC_RELAXED);
-    Thread* w = __atomic_load_n(&d->waiter, __ATOMIC_ACQUIRE);
-    if (w != nullptr)
+    // VIRTIO 1.2 §4.2.2: bit 0 is Used Buffer Notification; bit 1 is
+    // Configuration Change Notification. Only used-buffer interrupts count as
+    // completion IRQs (config-change interrupts must not satisfy completion
+    // waits). Record q[0]'s used->idx alongside the IRQ count so a delayed IRQ
+    // from an earlier multi-completion batch cannot satisfy a subsequent batch
+    // before the ring advances past the new batch's starting index.
+    if ((st & 1u) != 0u)
     {
-        Wake(w);
+        __atomic_fetch_or(&d->irq_cpu_mask, 1u << ThisCpu()->index, __ATOMIC_RELAXED);
+        if (d->q[0].used != nullptr)
+        {
+            DcacheInvalidateRange(d->q[0].used, 4);
+            const u16 seen = *reinterpret_cast<const volatile u16*>(d->q[0].used + 2);
+            __atomic_store_n(&d->irq_used_idx, seen, __ATOMIC_RELEASE);
+        }
+        __atomic_fetch_add(&d->irqs, 1u, __ATOMIC_RELEASE);
+        Thread* w = __atomic_load_n(&d->waiter, __ATOMIC_ACQUIRE);
+        if (w != nullptr)
+        {
+            Wake(w);
+        }
     }
 }
 
@@ -314,7 +330,11 @@ void Notify(const Device& d, const Virtq& q)
 u16 UsedIdx(const Virtq& q)
 {
     DcacheInvalidateRange(q.used, 4 + sizeof(VirtqUsedElem) * kQueueSize);
-    return *reinterpret_cast<const volatile u16*>(q.used + 2);
+    const u16 idx = *reinterpret_cast<const volatile u16*>(q.used + 2);
+    // Full-system DMA read barrier (stronger than dma_rmb / dmb oshld):
+    // order observing used->idx before loading UsedElem entries.
+    asm volatile("dmb ld" ::: "memory");
+    return idx;
 }
 
 VirtqUsedElem UsedElem(const Virtq& q, u16 slot)
@@ -366,10 +386,18 @@ struct BlkBatchStats
     u32 completed;
     u32 harvests;     // passes over the used ring that found new entries
     u32 max_per_pass; // most completions found in one pass
+    bool irq_seen;    // at least one used-buffer IRQ observed for this batch
 };
 
 Device g_blk{};
 u32 g_blk_requests = 0;
+
+bool BlkBatchIrqObserved(u64 irqs0, u16 start_used)
+{
+    const u64 cur_irqs = __atomic_load_n(&g_blk.irqs, __ATOMIC_ACQUIRE);
+    const u16 cur_used = __atomic_load_n(&g_blk.irq_used_idx, __ATOMIC_ACQUIRE);
+    return cur_irqs > irqs0 && static_cast<i16>(static_cast<u16>(cur_used - start_used)) > 0;
+}
 
 // Submit `n` requests (n <= kBlkMaxInFlight) together: request i owns
 // descriptors 3i..3i+2 (header / data / status), all n chains are
@@ -442,6 +470,8 @@ BlkBatchStats BlkBatch(BlkIo* ios, u32 n)
         q.desc[h + 1] = VirtqDesc{dat[i], static_cast<u32>(bytes), data_flags, static_cast<u16>(h + 2)};
         q.desc[h + 2] = VirtqDesc{ctl[i] + 512, 1, kDescWrite, 0};
     }
+    const u16 start_used = q.last_used;
+    const u64 irqs0 = __atomic_load_n(&g_blk.irqs, __ATOMIC_ACQUIRE);
     __atomic_store_n(&g_blk.waiter, CurrentThread(), __ATOMIC_RELEASE);
     for (u32 i = 0; i < n; ++i)
     {
@@ -475,6 +505,26 @@ BlkBatchStats BlkBatch(BlkIo* ios, u32 n)
         ++st.harvests;
         st.max_per_pass = found > st.max_per_pass ? found : st.max_per_pass;
     }
+    if (st.completed == n)
+    {
+        // Complete = all n used entries harvested AND at least one used-buffer
+        // completion IRQ observed after the ring advanced past start_used
+        // (mirrors pci.cpp RngVirtqueueTest: under TCG the used ring can become
+        // visible on CPU 0 before CPU N-1's SPI handler runs and publishes
+        // irq_cpu_mask/irqs, while associating irq_used_idx prevents a delayed
+        // IRQ from an earlier multi-completion batch from satisfying this one).
+        while (!BlkBatchIrqObserved(irqs0, start_used))
+        {
+            const u64 now = TimerTicks();
+            if (now >= deadline)
+            {
+                ++g_blk.timeouts;
+                break;
+            }
+            (void)BlockTimeout(deadline - now);
+        }
+        st.irq_seen = BlkBatchIrqObserved(irqs0, start_used);
+    }
     __atomic_store_n(&g_blk.waiter, static_cast<Thread*>(nullptr), __ATOMIC_RELEASE);
 
     for (u32 i = 0; i < n; ++i)
@@ -507,8 +557,8 @@ BlkBatchStats BlkBatch(BlkIo* ios, u32 n)
 u8 BlkRequest(u32 type, u64 sector, u32 nsect, u8* io)
 {
     BlkIo r{type, sector, nsect, io, 0xFF};
-    (void)BlkBatch(&r, 1);
-    return r.status;
+    const BlkBatchStats st = BlkBatch(&r, 1);
+    return (st.completed == 1u && st.irq_seen) ? r.status : 0xFFu;
 }
 
 // Queue-depth pattern: sector `lba`, byte `i`. The smoke script checks the
@@ -555,7 +605,7 @@ bool ProbeBlk(const Transport& t)
     // 1. Sector 0 (one-sector read).
     static u8 sector[kSectorBytes];
     const u8 st = BlkRequest(kBlkTypeIn, 0, 1, sector);
-    const u64 irqs1 = __atomic_load_n(&g_blk.irqs, __ATOMIC_RELAXED);
+    const u64 irqs1 = __atomic_load_n(&g_blk.irqs, __ATOMIC_ACQUIRE);
     const bool ok0 = st == kBlkStatusOk && Sector0Ok(sector);
     const u32 sector_crc32 = util::Crc32(sector, kSectorBytes);
     {
@@ -600,7 +650,7 @@ bool ProbeBlk(const Transport& t)
     const u32 crc = util::Crc32(rbuf, sizeof(rbuf));
     const u8 mst = BlkRequest(kBlkTypeIn, 0, kBlkMaxSectors, rbuf);
     const bool multi_ok = mst == kBlkStatusOk && Sector0Ok(rbuf);
-    const u64 irqs = __atomic_load_n(&g_blk.irqs, __ATOMIC_RELAXED);
+    const u64 irqs = __atomic_load_n(&g_blk.irqs, __ATOMIC_ACQUIRE);
     const bool ok = ok0 && match && multi_ok && g_blk.timeouts == 0 && irqs >= g_blk_requests;
     {
         arch::SerialLineGuard line;
@@ -645,14 +695,14 @@ bool ProbeBlk(const Transport& t)
         ios[k] = BlkIo{kBlkTypeOut, lba, kBlkMaxSectors, qw[k], 0xFF};
     }
     const BlkBatchStats ws = BlkBatch(ios, kQd);
-    bool qd_ok = ws.completed == kQd;
+    bool qd_ok = ws.completed == kQd && ws.irq_seen;
     for (u32 k = 0; k < kQd; ++k)
     {
         qd_ok = qd_ok && ios[k].status == kBlkStatusOk;
         ios[k] = BlkIo{kBlkTypeIn, kQdLba + k * kBlkMaxSectors, kBlkMaxSectors, qr[k], 0xFF};
     }
     const BlkBatchStats rs = BlkBatch(ios, kQd);
-    qd_ok = qd_ok && rs.completed == kQd;
+    qd_ok = qd_ok && rs.completed == kQd && rs.irq_seen && g_blk.timeouts == 0;
     for (u32 k = 0; k < kQd; ++k)
     {
         qd_ok = qd_ok && ios[k].status == kBlkStatusOk;

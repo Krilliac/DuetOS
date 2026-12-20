@@ -232,6 +232,7 @@ bool InitV3ThisCpu(bool boot)
     DUETOS_A64_WRITE_SYSREG(icc_bpr1_el1, 0);
     DUETOS_A64_WRITE_SYSREG(icc_igrpen1_el1, 1);
     Isb();
+    DsbSy();
     return true;
 }
 

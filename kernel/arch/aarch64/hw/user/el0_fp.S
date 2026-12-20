@@ -11,16 +11,16 @@
  *   FPSR.IXC  = set by an inexact FDIV for seed 1 only (cumulative flag)
  *   V1..V30   = lo (seed << 32 | n), hi ~lo
  *   D31       = increment (seed 1: 0.25, seed 2: 0.5), D0 = accumulator
- * 2 warm-up yields, then 40 rounds of: D0 += D31; yield; check FPCR and
+ * 2 warm-up yields, then 44 rounds of: D0 += D31; yield; check FPCR and
  * all of V1..V30.
- * At the end D0 must be 10.0 (seed 1) or 20.0 (seed 2) and FPSR.IXC as
+ * At the end D0 must be 11.0 (seed 1) or 22.0 (seed 2) and FPSR.IXC as
  * set up. Exit code 0 = pass; 10 FPCR lost, 11 a V register lost, 12 bad
  * sum, 13 bad FPSR.
  */
 
 #define SYS_YIELD  1
 #define SYS_EXIT   2
-#define ROUNDS     40
+#define ROUNDS     44
 
     .section .rodata.el0_fp_image, "a", %progbits
     .balign 16
@@ -77,10 +77,10 @@ __el0_fp_start:
     subs    x21, x21, #1
     b.ne    .Lround
 
-    movz    x10, #0x4024, lsl #48          /* 10.0 */
+    movz    x10, #0x4026, lsl #48          /* 11.0 */
     cmp     x19, #1
     b.eq    3f
-    movz    x10, #0x4034, lsl #48          /* 20.0 */
+    movz    x10, #0x4036, lsl #48          /* 22.0 */
 3:
     fmov    x12, d0
     cmp     x12, x10

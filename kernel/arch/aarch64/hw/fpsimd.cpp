@@ -166,9 +166,13 @@ bool FpSelfTest()
     const FpStats s1 = FpGetStats();
     const u64 traps = s1.traps - s0.traps;
     const u64 saves = s1.saves - s0.saves;
-    // 40 yields each, alternating on one CPU: every round re-traps.
-    const bool ok = !ra.killed && !rb.killed && ra.exit_code == 0 && rb.exit_code == 0 && ra.yields == 42 &&
-                    rb.yields == 42 && traps >= 80 && saves >= 80 && s1.states - s0.states == 2;
+    // 2 warm-up + 44 FP-round yields each (46 yields), alternating on one CPU.
+    // Clean alternation produces 90 traps / 88 saves; keeping the floor at 80
+    // still proves genuine alternation (a lone partner yields <=2 traps / 0
+    // saves) while giving 8 saves of headroom against a timer-tick preemption
+    // skewing one partner while its fp_live is false.
+    const bool ok = !ra.killed && !rb.killed && ra.exit_code == 0 && rb.exit_code == 0 && ra.yields == 46 &&
+                    rb.yields == 46 && traps >= 80 && saves >= 80 && s1.states - s0.states == 2;
     {
         arch::SerialLineGuard line;
         ConsoleWrite(ok ? "[fpsimd] lazy FP PASS: " : "[fpsimd] lazy FP FAIL: ");
@@ -178,7 +182,7 @@ bool FpSelfTest()
         ConsoleWriteDec(ra.pid);
         ConsoleWrite(", ");
         ConsoleWriteDec(rb.pid);
-        ConsoleWrite(") x 40 FP rounds with yields kept V1-V30, FPCR rounding mode and FPSR.IXC; FADD sums 10.0 / 20.0 "
+        ConsoleWrite(") x 44 FP rounds with yields kept V1-V30, FPCR rounding mode and FPSR.IXC; FADD sums 11.0 / 22.0 "
                      "exact (exit ");
         ConsoleWriteDec(static_cast<u64>(ra.exit_code));
         ConsoleWrite("/");
