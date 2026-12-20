@@ -377,8 +377,8 @@ legitimately and "foreground" would couple `security/` to the compositor.
 A broker request is bound to the session it resolved. The user name is copied
 with the session generation in one `g_auth_lock` hold (`AuthCurrentSessionUser`);
 the role gate, the grace row, the password check and the lease all act for that
-session. A login, logout, COM1 re-mark or role change while the prompt is up
-returns `NoSession` before `AuthVerify` runs, so the typed text (possibly
+session. A login, logout or COM1 re-mark while the prompt is up
+returns `NoSession` before `AuthVerify` runs (a role change does not move the generation: it is caught after the verify, as `Denied`), so the typed text (possibly
 another user's password) is neither verified for nor counted as a failed
 attempt against the original account; the generation is checked again after the
 KDF and before the lease is published. `AuthCurrentUserName` is display-only

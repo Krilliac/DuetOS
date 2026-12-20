@@ -17526,3 +17526,13 @@ Rejected:
 - Two "last consumed source" latches read by the authority checks: a drsh viewer moving its pointer would poison every local gate login (the latch ORs devices) and the provenance would not follow deferred dialog callbacks; the per-task line follows the event that triggered the action.
 - Refusing gate logins typed over drsh outright: it blocks a legitimate remote-desktop user from unlocking their own screen; the Remote session is already kept out of every Local-only authority.
 - A new `BrokerOutcome` for "session changed": the token syscall maps outcomes to NTSTATUS, and `NoSession` already means the session the request named is gone.
+
+### Ctrl+Alt+K refuses Remote input; gate attribution is sticky (2026-12-19, L07-user-isolation fix cycle 1)
+
+The secure attention chord used to end any session because input provenance was not tracked, so it was left unconditional (the earlier entry "Applying the desktop rule to Ctrl+Alt+K as well" rejected the Local-session-only rule because it would remove the only keyboard path that reclaims an unlocked desktop from a remote session, and no provenance existed to tell a keyboard from a remote client). Provenance now exists (`KeyEvent::source` plus the reader's `DesktopInputLine` channel), and a drsh desktop client supplies its own modifier bits, so an unconditional chord let a remote client end the local console's session. The Ctrl+Alt+K branch now refuses unless the event source is Local and the dispatching line is Local (`SecureAttentionChordAllowed`, fail closed), shows a notice and continues; a physical keyboard still ends any session, so the console can be reclaimed. That rejection is superseded: the provenance check keeps the reclaim path (Local chord ends any session) and removes the remote one.
+
+A gate login opens a Remote session as soon as any key of the attempt came from a drsh client (`kChannelRemote` in the gate's input-channel mask), not only when the submitting key did: typed-by-remote plus local Enter, and mixed drsh + COM1, are Remote.
+
+Rejected:
+- Keeping the chord unconditional with a warning: it is the exact defect this lane exists to close.
+- A separate remote-only confirmation on the local screen before honouring a remote chord: a remote client has no business ending the console's session at all; it has the drsh session commands.

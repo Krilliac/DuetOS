@@ -543,6 +543,15 @@ void NotifyCenterSelfTest()
     if (g_footer_text[0] == '\0')
         ok = false;
 
+    // Handover scrub: a notification posted by the previous user is gone
+    // (history ring and live toast) after the logout reset.
+    duetos::drivers::video::NotifyShow("scrub-probe");
+    if (duetos::drivers::video::NotifyHistoryCount() == 0U)
+        ok = false; // the probe never landed: the check below would be vacuous
+    NotifyCenterResetForLogout();
+    if (duetos::drivers::video::NotifyHistoryCount() != 0U || duetos::drivers::video::NotifyIsActive())
+        ok = false;
+
     g_notify_center_self_test_passed = ok;
     SerialWrite(ok ? "[notify_center-selftest] PASS\n" : "[notify_center-selftest] FAIL\n");
 }

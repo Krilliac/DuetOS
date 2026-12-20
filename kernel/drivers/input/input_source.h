@@ -29,4 +29,13 @@ enum class InputSource : u8
     Remote = 1,
 };
 
+/// The secure attention chord (Ctrl+Alt+K: ends ANY session and re-opens the
+/// gate) is honoured only when it was typed at the machine. A drsh desktop
+/// client supplies its own modifier bits, so a Remote chord is refused (fail
+/// closed: only an explicit Local source passes).
+constexpr bool SecureAttentionChordAllowed(InputSource source)
+{
+    return source == InputSource::Local;
+}
+
 } // namespace duetos::drivers::input

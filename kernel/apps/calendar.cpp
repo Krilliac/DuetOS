@@ -1580,7 +1580,7 @@ bool CalendarSave()
     char user[duetos::core::kAuthNameMax];
     char dst[us::kUserScopePathCap];
     char tmp[us::kUserScopePathCap];
-    if (!us::DesktopSessionUser(user, sizeof(user)) ||
+    if (!us::DesktopSessionUserBound(user, sizeof(user)) ||
         !us::UserScopedPath(kUserCalendarDir, user, false, dst, sizeof(dst)) ||
         !us::UserScopedPath(kUserCalendarDir, user, true, tmp, sizeof(tmp)))
     {

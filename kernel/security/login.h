@@ -69,8 +69,14 @@ bool LoginIsActive();
 /// I/O (the cookie jar rewrite).
 bool LoginDesktopFollowSession();
 
+/// The auth session generation the desktop state is currently bound to
+/// (BindDesktopToSession). False when the desktop was never bound. Compare
+/// it with the generation AuthCurrentSessionUser returned to know a name
+/// snapshot still belongs to the session the desktop state came from.
+bool LoginDesktopBoundGeneration(u64* out_generation);
+
 /// Boot self-test: the desktop handover scrub table has a hook for every
-/// app that keeps session state (notes, files, calendar, terminal,
+/// app that keeps session state (notes, files, calendar, browser, terminal,
 /// calculator, notify, clipboard). Emits `[login-scrub-selftest] PASS|FAIL`;
 /// FAIL fires kBootSelftestFail. Non-destructive; any task context.
 void LoginDesktopScrubSelfTest();
@@ -213,9 +219,9 @@ enum class DesktopLogoutResult : u8
 };
 
 /// Logout requested by the desktop (Settings "Log out", the menu LOG OUT,
-/// the Aero Start lock, the locked gate's switch-user chord). Desktop input
-/// is treated as the local console (the input queues carry no provenance;
-/// see the GAP in login.cpp), so it may end only a session
+/// the Aero Start lock, the locked gate's switch-user chord). Local desktop
+/// input is the local console; Remote input (drsh) is refused earlier, by
+/// DesktopInputChannel. It may end only a session
 /// that was opened at the local console, and only the session it checked:
 /// one AuthCurrentSession snapshot; a Serial / Remote session is refused
 /// (DEBUG log, nothing changes); a Local one is ended with

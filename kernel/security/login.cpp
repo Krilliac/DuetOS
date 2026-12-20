@@ -152,6 +152,7 @@ struct State
 
 constexpr u8 kChannelKeyboard = 0x01u;
 constexpr u8 kChannelSerial = 0x02u;
+constexpr u8 kChannelRemote = 0x04u; // a drsh desktop client typed at least one key
 
 constinit State g_login = {};
 
@@ -206,6 +207,19 @@ enum class SubmitOutcome : u8
     Failed,          // wrong credentials, or the change was refused
 };
 
+// The line a gate login opens its session on. One Remote key anywhere in the
+// attempt (username, password or the submit) makes it a Remote session, so a
+// drsh client cannot type the credentials and let a local Enter turn it into
+// a Local one. Mixed Remote + COM1 input is Remote too.
+AuthChannel GateInputChannel()
+{
+    if ((g_login.input_channels & kChannelRemote) != 0u)
+    {
+        return AuthChannel::Remote;
+    }
+    return DesktopInputChannel();
+}
+
 // Shared by the TTY and GUI submit paths. Runs KDFs (task context).
 SubmitOutcome SubmitCredentialsOrChange()
 {
@@ -218,7 +232,7 @@ SubmitOutcome SubmitCredentialsOrChange()
             return SubmitOutcome::NewPasswordWeak;
         }
         const bool ok = AuthChangePassword(g_login.username, g_login.old_password, g_login.password) &&
-                        AuthLoginOn(g_login.username, g_login.password, DesktopInputChannel());
+                        AuthLoginOn(g_login.username, g_login.password, GateInputChannel());
         EndChangeStage();
         if (ok)
         {
@@ -244,7 +258,7 @@ SubmitOutcome SubmitCredentialsOrChange()
     // The session opens on the line the submitting input arrived on: a gate
     // login typed over the drsh desktop channel is a Remote session, which
     // no Local-only desktop authority honours.
-    return AuthLoginOn(g_login.username, g_login.password, DesktopInputChannel()) ? SubmitOutcome::Opened
+    return AuthLoginOn(g_login.username, g_login.password, GateInputChannel()) ? SubmitOutcome::Opened
                                                                                   : SubmitOutcome::Failed;
 }
 
@@ -1120,6 +1134,24 @@ void LoginDesktopScrubSelfTest()
         }
         bit <<= 1;
     }
+    // Clipboard hook behaviour: text copied by the previous user, and the
+    // history ring it displaced into, are gone after the clear.
+    {
+        char probe[8] = {};
+        duetos::drivers::video::WindowClipboardSetText("scrub-a");
+        duetos::drivers::video::WindowClipboardSetText("scrub-b");
+        if (duetos::drivers::video::WindowClipboardGetText(probe, sizeof(probe)) == 0 ||
+            duetos::drivers::video::WindowClipboardHistoryCount() == 0)
+        {
+            fail |= 0x100u; // setup did not land: the check below would be vacuous
+        }
+        duetos::drivers::video::WindowClipboardClear();
+        if (duetos::drivers::video::WindowClipboardGetText(probe, sizeof(probe)) != 0 ||
+            duetos::drivers::video::WindowClipboardHistoryCount() != 0)
+        {
+            fail |= 0x200u;
+        }
+    }
     if (fail == 0)
     {
         duetos::arch::SerialWrite("[login-scrub-selftest] PASS (handover scrub table complete)\n");
@@ -1283,6 +1315,16 @@ DesktopInputLine::~DesktopInputLine()
     }
 }
 
+bool LoginDesktopBoundGeneration(u64* out_generation)
+{
+    if (out_generation == nullptr || !g_login.desktop_bound)
+    {
+        return false;
+    }
+    *out_generation = g_login.desktop_generation;
+    return true;
+}
+
 bool LoginDesktopFollowSession()
 {
     if (LoginActiveLoad())
@@ -1382,6 +1424,10 @@ bool LoginFeedKey(u16 code)
         return false;
     }
     g_login.input_channels |= kChannelKeyboard;
+    if (DesktopInputChannel() == AuthChannel::Remote)
+    {
+        g_login.input_channels |= kChannelRemote;
+    }
     return FeedKeyImpl(code);
 }
 

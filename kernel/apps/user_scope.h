@@ -64,6 +64,13 @@ inline bool UserScopedPath(const char* dir, const char* user, bool temp, char* o
 /// session). False with an empty `out` when no Local session is open.
 bool DesktopSessionUser(char* out, u32 cap);
 
+/// DesktopSessionUser, and the session it named must also be the one the
+/// desktop state is bound to (LoginDesktopBoundGeneration): a session switch
+/// landing between LoginDesktopFollowSession and this call makes it fail
+/// (empty `out`), so a save never writes the old table into the new user's
+/// file. Use for every per-user save.
+bool DesktopSessionUserBound(char* out, u32 cap);
+
 /// Atomic document write on volume 0: delete a stale `tmp`, create `tmp`
 /// with `data`, delete `dst` when present, rename `tmp` to `dst`. A failed
 /// temp write leaves the old document. False (with a serial note) on any

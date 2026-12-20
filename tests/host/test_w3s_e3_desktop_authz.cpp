@@ -2703,6 +2703,9 @@ void ResetGate()
     duetos::net::g_jar_save_ok = true;
     duetos::apps::browser::g_browser_http_purge_calls = 0;
     duetos::apps::browser::g_browser_http_purge_last_gen = 0;
+    g_scrub_hook_calls = 0;
+    duetos::apps::browser::g_browser_resets = 0;
+    g_calendar_loads = 0;
     g_klog_warns = 0;
 }
 
@@ -2813,10 +2816,18 @@ void TestSuOutsideTheGateHandsNothingOver()
     // gate(alice) -> su bob -> desktop use: alice's state is dropped at once.
     SetNotesText("alice's notes");
     Su("bob");
+    const int resets_before = duetos::apps::browser::g_browser_resets;
+    const int hooks_before = g_scrub_hook_calls;
+    const int loads_before = g_calendar_loads;
     EXPECT_TRUE(LoginDesktopFollowSession());
     EXPECT_TRUE(NotesEmpty());
     EXPECT_EQ(duetos::net::g_jar_clears, clears_after_alice + 2);
     EXPECT_EQ(duetos::apps::browser::g_browser_http_purge_calls, clears_after_alice + 2);
+    // The handover ran the whole scrub table (browser reset, per-app hooks) and
+    // loaded the new session user's calendar.
+    EXPECT_EQ(duetos::apps::browser::g_browser_resets, resets_before + 1);
+    EXPECT_TRUE(g_scrub_hook_calls > hooks_before);
+    EXPECT_TRUE(g_calendar_loads > loads_before);
     EXPECT_EQ(duetos::apps::browser::g_browser_http_purge_last_gen, duetos::core::g_session.generation);
     EXPECT_FALSE(LoginDesktopFollowSession()); // bound to bob's session now
     EXPECT_EQ(duetos::net::g_jar_clears, clears_after_alice + 2);

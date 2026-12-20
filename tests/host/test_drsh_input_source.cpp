@@ -47,6 +47,10 @@ int main()
     Check(step.source == InputSource::Remote, "drsh mouse packet is Remote");
     Check(step.buttons == 0x01 && step.dx == -7 && step.dy == 12 && step.dz == 0, "drsh mouse fields carried");
 
+    // Secure attention chord (Ctrl+Alt+K): only a Local source may end a session.
+    Check(duetos::drivers::input::SecureAttentionChordAllowed(hid.source), "Local chord allowed");
+    Check(!duetos::drivers::input::SecureAttentionChordAllowed(press.source), "Remote (drsh) chord refused");
+
     if (g_fail == 0)
         std::printf("test_drsh_input_source: PASS\n");
     return g_fail == 0 ? 0 : 1;

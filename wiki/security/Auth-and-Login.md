@@ -121,18 +121,22 @@ migration (per-user Notes documents live under `NOTES/<fnv32>.TXT`). A
 failed `CookieJarSave` returns `false` and logs a warning from
 `ScrubDesktopState`.
 
-Known limit: the kernel input queues do not record where an event came
-from. The desktop's keyboard and mouse queues are fed by PS/2, USB and
-Bluetooth HID, the hypervisor's virtio-input and the drsh desktop
-channel's key and mouse injection, so "desktop input is local" holds only
-while no drsh desktop client is connected.
+Input provenance: every key event and mouse packet carries a source (Local
+for the machine's PS/2, USB, Bluetooth and virtio devices; Remote for the
+drsh desktop channel's injection), and the reader tasks dispatch a Remote
+event on the Remote line. A gate login is Remote as soon as one Remote key
+fed the attempt, even when a local Enter submits it. Contract:
+`tools/test/test-l07-desktop-input-wiring-contract.py`.
 
 Two paths keep a plain `AuthLogout` on purpose. The secure attention
 sequence **Ctrl+Alt+K** ends any session, COM1 and drsh included, so a
-person at the keyboard can reclaim an unlocked desktop. It is read from
-the same keyboard queue (so the drsh desktop channel and virtio-input can
-send it too; COM1 text and virtio-console cannot form the chord), and it
-is not reached while the gate is up: keys go to the gate first. With a
+person at the keyboard can reclaim an unlocked desktop. Only a
+Local-sourced chord counts: a drsh desktop client supplies its own modifier
+bits, so a Remote chord (`KeyEvent::source`, and the reader's
+`DesktopInputLine` channel) is refused with a "lock refused: remote input"
+notice and the session survives (`SecureAttentionChordAllowed`; COM1 text
+and virtio-console cannot form the chord). It is not reached while the gate
+is up: keys go to the gate first. With a
 COM1 or drsh session open and the gate locked to that user, a person at
 the keyboard cannot reclaim the console (Ctrl+Alt+S is refused for a
 non-local session) without that user's password or a reboot. The broker

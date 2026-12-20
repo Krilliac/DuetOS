@@ -2882,17 +2882,26 @@ void KbdReaderTask(void*)
         // desktop logouts (LoginDesktopLogout: local-console
         // sessions only, generation-checked) it ends ANY
         // session, COM1 and drsh included, so a person at the
-        // keyboard can reclaim an UNLOCKED desktop. Limits:
-        // the chord comes from the kernel keyboard queue, fed
-        // by PS/2, USB and Bluetooth HID, the hypervisor's
-        // virtio-input and the drsh desktop channel's key
-        // injection (input provenance is not tracked), not
-        // only a keyboard at the machine; COM1 text and
-        // virtio-console cannot form it (no modifiers). While
-        // the gate is up keys go to the gate first (above), so
-        // this handler is not reached on a locked screen.
+        // keyboard can reclaim an UNLOCKED desktop. Only a
+        // Local-sourced chord counts: the drsh desktop channel
+        // supplies its own modifier bits, so a Remote chord
+        // (ev.source, and the DesktopInputLine channel) is
+        // refused with a notice and the session survives.
+        // COM1 text and virtio-console cannot form the chord
+        // (no modifiers). While the gate is up keys go to the
+        // gate first (above), so this handler is not reached on
+        // a locked screen.
         if (ctrl && alt && (ev.code == 'k' || ev.code == 'K'))
         {
+            if (!duetos::drivers::input::SecureAttentionChordAllowed(ev.source) ||
+                duetos::core::DesktopInputChannel() != duetos::core::AuthChannel::Local)
+            {
+                duetos::drivers::video::CompositorLock();
+                duetos::drivers::video::NotifyShow("lock refused: remote input");
+                duetos::drivers::video::CompositorUnlock();
+                SerialWrite("[ui] screen lock refused (remote input)\n");
+                continue;
+            }
             // Capture session state BEFORE the compositor
             // lock — SessionRestoreSave issues a FAT32 write
             // and we don't want to hold the lock across that

@@ -3,6 +3,7 @@
 #include "arch/x86_64/serial.h"
 #include "fs/fat32.h"
 #include "security/auth.h"
+#include "security/login.h"
 
 namespace duetos::apps::user_scope
 {
@@ -14,6 +15,22 @@ bool DesktopSessionUser(char* out, u32 cap)
     out[0] = '\0';
     const duetos::core::AuthSessionSnapshot session = duetos::core::AuthCurrentSessionUser(out, cap);
     if (!duetos::core::AuthSnapshotOwnedByLine(session, duetos::core::AuthChannel::Local) || out[0] == '\0')
+    {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+bool DesktopSessionUserBound(char* out, u32 cap)
+{
+    if (out == nullptr || cap == 0)
+        return false;
+    out[0] = '\0';
+    const duetos::core::AuthSessionSnapshot session = duetos::core::AuthCurrentSessionUser(out, cap);
+    u64 bound_generation = 0;
+    if (!duetos::core::AuthSnapshotOwnedByLine(session, duetos::core::AuthChannel::Local) || out[0] == '\0' ||
+        !duetos::core::LoginDesktopBoundGeneration(&bound_generation) || bound_generation != session.generation)
     {
         out[0] = '\0';
         return false;

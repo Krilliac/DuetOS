@@ -1411,7 +1411,11 @@ void SaveBookmarks()
     }
     char dst[user_scope::kUserScopePathCap];
     char tmp_path[user_scope::kUserScopePathCap];
-    if (!BookmarkPath(false, dst, sizeof(dst)) || !BookmarkPath(true, tmp_path, sizeof(tmp_path)))
+    // One name snapshot, checked against the session the list is bound to.
+    char user[core::kAuthNameMax];
+    if (!user_scope::DesktopSessionUserBound(user, sizeof(user)) ||
+        !user_scope::UserScopedPath(kBookmarkDir, user, false, dst, sizeof(dst)) ||
+        !user_scope::UserScopedPath(kBookmarkDir, user, true, tmp_path, sizeof(tmp_path)))
     {
         StatusSet("no desktop session; bookmarks not saved");
         return;
@@ -6269,6 +6273,11 @@ void BookmarkCurrent()
         StatusSet("no URL to bookmark");
         return;
     }
+    // The in-RAM list is empty after a handover (BrowserResetForLogout): load
+    // this user's saved list before appending, or the save would overwrite
+    // it with the single new entry.
+    (void)core::LoginDesktopFollowSession();
+    RescanBookmarks();
     if (g_state.bookmark_count >= kBookmarkCap)
     {
         StatusSet("bookmarks full (16)");
