@@ -1416,6 +1416,13 @@ bool LoginFeedKey(u16 code)
     {
         return false;
     }
+    if (DesktopInputChannel() == AuthChannel::Remote)
+    {
+        // Fail closed: a drsh desktop client holds only the drsh password, not
+        // an account password, and must not type into (or mark) the local
+        // gate. The key is consumed and the gate stays up.
+        return true;
+    }
     g_login.input_channels |= kChannelKeyboard;
     return FeedKeyImpl(code);
 }
