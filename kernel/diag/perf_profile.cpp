@@ -32,6 +32,10 @@ constinit u64 g_total = 0;
 // and 2*ticket+2 once published. Readers copy a slot only if it names the
 // expected ticket, published, before and after the copy.
 constinit u64 g_seq[kPerfRingCapacity] = {};
+// g_total only ever grows (tickets are never reused); PerfReset moves this
+// base up to it instead of rewinding (w3s-e4 reset race). The samples visible
+// after a reset are tickets [g_perf_base, g_total).
+constinit u64 g_perf_base = 0;
 
 // Word-wise relaxed stores / loads so a reader racing a writer on the same
 // slot is never a plain data race; the per-slot ticket check around the copy
@@ -103,7 +107,11 @@ void PerfRecord(u64 rip, u32 cpu_id, u32 pid, const u64* callers, u32 caller_cou
 
 u64 PerfTotalSamples()
 {
-    return __atomic_load_n(&g_total, __ATOMIC_SEQ_CST);
+    // Base first: it is a past value of the monotonic g_total, so the
+    // difference never wraps.
+    const u64 base = __atomic_load_n(&g_perf_base, __ATOMIC_SEQ_CST);
+    const u64 total = __atomic_load_n(&g_total, __ATOMIC_SEQ_CST);
+    return (total > base) ? (total - base) : 0;
 }
 
 u32 PerfLiveCount()
@@ -127,11 +135,14 @@ u32 PerfSnapshotSince(u64* cursor, PerfSample* out, u32 out_capacity)
     {
         return 0;
     }
-    const u64 total = PerfTotalSamples();
+    // The cursor is a raw ticket. Tickets before the last PerfReset are not
+    // returned, and one past g_total (never handed out) restarts at the base.
+    const u64 base = __atomic_load_n(&g_perf_base, __ATOMIC_SEQ_CST);
+    const u64 total = __atomic_load_n(&g_total, __ATOMIC_SEQ_CST);
     u64 from = *cursor;
-    if (from > total)
+    if (from > total || from < base)
     {
-        from = 0; // PerfReset rewound the ring under this cursor
+        from = base;
     }
     *cursor = total;
     const u64 keep = (out_capacity < kPerfRingCapacity) ? out_capacity : kPerfRingCapacity;
@@ -165,12 +176,13 @@ u32 PerfSnapshotSince(u64* cursor, PerfSample* out, u32 out_capacity)
 
 void PerfReset()
 {
-    __atomic_store_n(&g_total, 0, __ATOMIC_RELEASE);
-    for (u32 i = 0; i < kPerfRingCapacity; ++i)
-    {
-        __atomic_store_n(&g_seq[i], 0, __ATOMIC_RELEASE);
-        PublishSlotFields(&g_ring[i], 0, 0, 0, 0, nullptr, 0);
-    }
+    // Safe against a live PMU NMI writer. Rewinding g_total and zeroing the
+    // seq words raced a writer that had claimed ticket T before the reset: its
+    // late publish (2T+2) left the slot dead until g_total passed T again, the
+    // reader of post-reset ticket T took the stale sample, and the reused
+    // ticket let a before/after seq check match across the reset. Tickets now
+    // keep growing; the reset only hides everything claimed before it.
+    __atomic_store_n(&g_perf_base, __atomic_load_n(&g_total, __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST);
 }
 
 namespace

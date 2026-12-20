@@ -117,7 +117,7 @@ inline u32 PerfWalkFramePointers(u64 rbp, u64 lo, u64 hi, u64 text_lo, u64 text_
     return n;
 }
 
-/// Total samples ever captured.
+/// Samples captured since boot or the last PerfReset.
 u64 PerfTotalSamples();
 
 /// Number of samples currently observable in the ring (capped
@@ -137,14 +137,16 @@ u32 PerfSnapshot(PerfSample* out, u32 out_capacity);
 /// advances `*cursor` to the total seen at entry, so each sample is
 /// handed to one cursor at most once. When more are pending than
 /// `out_capacity` (or than the ring still holds) only the newest are
-/// copied. `*cursor` starts at 0; a cursor ahead of the total (after
-/// `PerfReset`) restarts from 0. A sample is copied only if its slot
+/// copied. `*cursor` is a raw sample ticket and starts at 0; samples
+/// from before the last `PerfReset` are never returned. A sample is copied only if its slot
 /// still holds that sample, fully published, for the whole copy (the
 /// per-slot sequence lock); slots still being written or already
 /// overwritten are skipped. Task context; lock-free, no allocation.
 u32 PerfSnapshotSince(u64* cursor, PerfSample* out, u32 out_capacity);
 
-/// Reset the ring + total counter back to fresh-boot state.
+/// Logically empty the ring (PerfTotalSamples reads 0 again). Safe
+/// while the PMU NMI writer runs: sample tickets are never reused, the
+/// reset only hides every sample claimed before it.
 /// Pairs with no-op init for fault-domain registration:
 /// `RestartDriverDomain("perf")` re-baselines the sample ring.
 void PerfReset();

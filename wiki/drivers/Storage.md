@@ -50,6 +50,31 @@ point, `NvmeReadSmartLog` included, enters the in-flight scope before it checks
 `nvme.cpp`). `ResumeController` also assumes a single caller. Host test:
 `tests/host/test_storage_nvme_cid_timeout_deep.cpp`, which pins both orders.
 
+**Crash-dump writes on a live system (DP-11, B21).** A ring-3 crash minidump
+runs the NVMe panic writer in trap context with IRQs off while every other CPU
+keeps doing I/O, so the writer only try-locks the staging, queue and admin
+locks. The writer is owned by its CPU (`g_panic_write_apic`): only that CPU
+polls for completions and, inside a real kernel panic, bypasses the queue
+locks; other CPUs keep sleeping on the MSI-X completion and taking the locks.
+Suspend still refuses while any CPU is writing a dump (between chunks the
+in-flight counter is 0). When a dump write times out and `admin.lock` is held
+elsewhere, the writer cannot send the Abort, and it no longer quiesces a disk
+the rest of the system is using: the command stays outstanding as the I/O
+queue's orphan. Until it is gone no panic writer reuses the staging buffer it
+names (the persist reports the device busy); the next task-context I/O waits
+for its completion, then Aborts it, and only then quiesces; a late completion
+consumed while another command waits clears it as well. A later real kernel
+panic loses its disk persist the same way: its writer bypasses the locks but is
+still TryOnly, so an orphan nobody reclaimed makes it report "SKIPPED (NVMe
+busy)" (the debugcon copy is still emitted). Flush and DSM trim do not use
+the staging buffer and submit without reclaiming the orphan, so `PostSqe` skips
+the orphan's CID when the 16-bit counter wraps round to it: a new command never
+takes the orphan's late completion as its own. The AHCI panic writer is owned by
+its CPU too (`g_ahci_panic_write_apic`): other CPUs' slot-0 commands keep
+sleeping on MSI and taking `p.irq_lock`, also in the panic window before the
+NMI halt. Host tests: `tests/host/test_storage_nvme_cid_timeout_deep.cpp`,
+`tests/host/test_storage_ahci_slot0_recovery_deep.cpp`.
+
 **Normal shutdown notification (L03).** Before a reboot or power-off,
 `NvmeShutdownPrepare` (a `ControllerOff` shutdown hook, see
 [Power Management](Power-Management.md#shutdown-preparation-storage-flush))

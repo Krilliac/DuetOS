@@ -249,12 +249,17 @@ inline constexpr u64 EventSlotSeqPublished(u64 ticket)
 /// both before and after the copy. That rejects a slot a writer is filling,
 /// one already overwritten by a newer lap, and a copy torn by a wrapping
 /// writer, instead of pairing one record's kind with another's payload.
+///
+/// `total` only ever grows: tickets are never reused. A reset records
+/// `base` = total instead of rewinding it (w3s-e4 reset race), so the records
+/// visible after it are tickets [base, total).
 struct alignas(64) EventTracePerCpuRing
 {
     EventRecord ring[kEventPerCpuRingCapacity];
     u64 seq[kEventPerCpuRingCapacity];
     u64 total;
-    u8 _pad[56];
+    u64 base;
+    u8 _pad[48];
 };
 static_assert(sizeof(EventTracePerCpuRing) % 64 == 0,
               "EventTracePerCpuRing must occupy whole 64-byte cache lines to prevent false sharing");
@@ -266,10 +271,32 @@ struct EventTraceRingSet
 {
     EventTracePerCpuRing cpus[kEventMaxCpus];
 
+    /// Logical reset, safe against live writers and readers (NMI tracers
+    /// included). Rewinding `total` and zeroing the seq words, as this once
+    /// did, raced a writer that had claimed ticket T before the reset: its
+    /// late publish (2T+2) left the slot dead to post-reset writers until
+    /// `total` passed T again, the reader of post-reset ticket T accepted the
+    /// stale record, and a reused ticket let a reader's before/after seq check
+    /// match across the reset. Now tickets keep growing and the reset only
+    /// moves `base` up to `total`: records claimed before it become invisible,
+    /// slots stay claimable, and no seq value is ever reused.
     void Reset()
     {
         for (u32 c = 0; c < kEventMaxCpus; ++c)
         {
+            const u64 t = detail::EventAtomicLoadAcquireU64(&cpus[c].total);
+            detail::EventAtomicStoreReleaseU64(&cpus[c].base, t);
+        }
+    }
+
+    /// Zero every ring, counter and seq word. For storage no writer or reader
+    /// can reach yet (uninitialised heap memory, a test fixture); a live ring
+    /// is reset with Reset().
+    void Clear()
+    {
+        for (u32 c = 0; c < kEventMaxCpus; ++c)
+        {
+            detail::EventAtomicStoreReleaseU64(&cpus[c].base, 0ULL);
             detail::EventAtomicStoreReleaseU64(&cpus[c].total, 0ULL);
             for (u32 i = 0; i < kEventPerCpuRingCapacity; ++i)
             {
@@ -326,10 +353,24 @@ struct EventTraceRingSet
         detail::EventAtomicStoreReleaseU64(seq, EventSlotSeqPublished(ticket));
     }
 
+    /// Records appended to `r` since its last Reset; `*out_total` gets the
+    /// raw ticket counter. `base` is read first: it is a past value of the
+    /// monotonic `total`, so the difference never wraps.
+    static u64 SinceReset(const EventTracePerCpuRing& r, u64* out_total)
+    {
+        const u64 b = detail::EventAtomicLoadAcquireU64(&r.base);
+        const u64 t = detail::EventAtomicLoadAcquireU64(&r.total);
+        *out_total = t;
+        return (t > b) ? (t - b) : 0ULL;
+    }
+
+    /// Records traced on one CPU slot since the last Reset (overwritten ones
+    /// included).
     u64 CpuTotalRecords(u32 raw_cpu_id) const
     {
         const u32 cpu = EventTraceClampCpuSlot(raw_cpu_id, kEventMaxCpus);
-        return detail::EventAtomicLoadAcquireU64(&cpus[cpu].total);
+        u64 t = 0ULL;
+        return SinceReset(cpus[cpu], &t);
     }
 
     u32 CpuLiveCount(u32 raw_cpu_id) const
@@ -343,7 +384,8 @@ struct EventTraceRingSet
         u64 sum = 0ULL;
         for (u32 c = 0; c < kEventMaxCpus; ++c)
         {
-            sum += detail::EventAtomicLoadAcquireU64(&cpus[c].total);
+            u64 t = 0ULL;
+            sum += SinceReset(cpus[c], &t);
         }
         return sum;
     }
@@ -353,7 +395,8 @@ struct EventTraceRingSet
         u32 sum = 0u;
         for (u32 c = 0; c < kEventMaxCpus; ++c)
         {
-            const u64 t = detail::EventAtomicLoadAcquireU64(&cpus[c].total);
+            u64 raw = 0ULL;
+            const u64 t = SinceReset(cpus[c], &raw);
             const u32 live = (t < kEventPerCpuRingCapacity) ? static_cast<u32>(t) : kEventPerCpuRingCapacity;
             sum += live;
         }
@@ -378,13 +421,15 @@ struct EventTraceRingSet
 
         for (u32 c = 0; c < kEventMaxCpus; ++c)
         {
-            const u64 t = detail::EventAtomicLoadAcquireU64(&cpus[c].total);
+            u64 raw_total = 0ULL;
+            const u64 t = SinceReset(cpus[c], &raw_total);
             if (t == 0ULL)
             {
                 continue;
             }
+            // Only tickets claimed since the last Reset: [raw_total - live, raw_total).
             live[c] = (t < kEventPerCpuRingCapacity) ? static_cast<u32>(t) : kEventPerCpuRingCapacity;
-            oldest[c] = (t < kEventPerCpuRingCapacity) ? 0ULL : (t - kEventPerCpuRingCapacity);
+            oldest[c] = raw_total - live[c];
             total_live += live[c];
         }
         if (total_live == 0u)
@@ -479,24 +524,27 @@ struct EventTraceRingSet
 /// CPU's ring on overflow — a steady-state writer never blocks.
 void EventTrace(u32 kind, u64 arg0, u64 arg1);
 
-/// Total events ever recorded since boot across all CPUs (including overwritten
-/// ones).
+/// Total events recorded across all CPUs since boot or the last
+/// EventTraceReset (including overwritten ones).
 u64 EventTraceTotalRecords();
 
 /// Number of events currently observable across all per-CPU rings (bounded by
 /// `kEventRingCapacity`).
 u32 EventTraceLiveCount();
 
-/// Total events ever recorded on a specific CPU slot (clamped `< kEventMaxCpus`).
+/// Total events recorded on a specific CPU slot (clamped `< kEventMaxCpus`)
+/// since boot or the last EventTraceReset.
 u64 EventTraceCpuTotalRecords(u32 cpu_id);
 
 /// Number of events currently observable in a specific CPU slot's ring
 /// (clamped `< kEventMaxCpus`, bounded by `kEventPerCpuRingCapacity`).
 u32 EventTraceCpuLiveCount(u32 cpu_id);
 
-/// Reset every CPU's ring + total counter back to fresh-boot
-/// state. Pairs with no-op init for fault-domain registration:
-/// `RestartDriverDomain("event-trace")` re-baselines the ring.
+/// Logically empty every CPU's ring (counters read 0 again). Safe while
+/// tracers run on other CPUs or in NMI context: record tickets are never
+/// reused, the reset moves each ring's base up to its counter (see
+/// EventTraceRingSet::Reset). Pairs with no-op init for fault-domain
+/// registration: `RestartDriverDomain("event-trace")` re-baselines the ring.
 void EventTraceReset();
 
 /// Merge all per-CPU rings oldest-first (sorted by `tick`) into `out`

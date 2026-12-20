@@ -18,6 +18,12 @@
 //       mid-resume), HandleDetachController refuses a suspended controller,
 //       and the resume lock bypass belongs to the resuming CPU only (a suspend
 //       rolled back with the APs live must not let their lock takers bypass).
+//   DP-11: a ring-3 dump write (TryOnly) that times out while admin.lock is
+//       held elsewhere must not quiesce the live disk: the command is left
+//       as the queue's orphan, a later TryOnly persist never reuses the
+//       staging buffer it names, and task-context I/O reclaims it first.
+//   B21 (G3): the panic writer belongs to one CPU; another CPU's live I/O on
+//       an MSI-X controller keeps sleeping on cq_wait instead of polling.
 //
 // The production functions are compiled verbatim from kernel/drivers/storage/
 // nvme.cpp via host_kernel_function (SubmitAndWait and its helpers,
@@ -68,6 +74,7 @@ std::vector<duetos::u64> g_freed_frames;
 // would sleep in the kernel: counted in g_blocked_on_held, never acquired.
 std::vector<const duetos::sched::Mutex*> g_held_elsewhere;
 int g_blocked_on_held = 0;
+int g_wait_blocks = 0; // B21: MSI-X completion sleeps (WaitForCqe)
 bool HeldElsewhere(const duetos::sched::Mutex* m)
 {
     return std::find(g_held_elsewhere.begin(), g_held_elsewhere.end(), m) != g_held_elsewhere.end();
@@ -97,6 +104,7 @@ void MutexUnlock(Mutex*)
 }
 bool WaitQueueBlockTimeout(WaitQueue*, u64)
 {
+    ++g_wait_blocks;
     return false;
 }
 } // namespace duetos::sched
@@ -284,6 +292,8 @@ struct Queue
     u32 cq_head;
     u32 expected_phase;
     u32 id;
+    bool orphan; // DP-11
+    u16 orphan_cid;
     sched::Mutex lock;
 };
 
@@ -338,11 +348,9 @@ constinit bool g_panic_last_ok = false;
 constinit u64 g_panic_last_bytes = 0;
 constinit u32 g_nvme_in_flight = 0;
 
-struct PanicWriteScope
-{
-    PanicWriteScope() { g_panic_write_active = true; }
-    ~PanicWriteScope() { g_panic_write_active = false; }
-};
+// B21: production nvme.cpp keys the panic writer on its CPU.
+[[maybe_unused]] constexpr u32 kNoPanicWriteCpu = 0xFFFFFFFFu;
+[[maybe_unused]] constinit u32 g_panic_write_apic = kNoPanicWriteCpu;
 // DP-10 state: the resuming CPU owns the lock bypass (production nvme.cpp).
 [[maybe_unused]] constexpr u32 kNoResumeCpu = 0xFFFFFFFFu;
 [[maybe_unused]] constinit u32 g_resume_polled_apic = kNoResumeCpu;
@@ -350,6 +358,17 @@ struct PanicWriteScope
 {
     return arch::LapicCurrentId();
 }
+// B21: the production owner-word updates and the suspend in-flight test.
+#include "nvc_panic_write_begin.inc"
+#include "nvc_panic_write_end.inc"
+#include "nvc_io_or_dump_in_flight.inc"
+// Mirror of the production PanicWriteScope (a struct cannot be extracted);
+// both halves are the production functions.
+struct PanicWriteScope
+{
+    PanicWriteScope() { NvmePanicWriteBegin(); }
+    ~PanicWriteScope() { NvmePanicWriteEnd(); }
+};
 // DP-10 ordering: g_ctrls[0].online as seen when the resume bypass ended.
 // The production ResumeController must end ResumePolledScope before it
 // publishes `online`, so this must read false on a successful resume.
@@ -393,6 +412,12 @@ template <int = 0> bool NvmePanicBypassLocks()
 {
     return g_panic_write_active;
 }
+// Pre-B21 there is no per-CPU owner: only the fixed tree defines this.
+template <int = 0> bool NvmePanicWriteOnThisCpu()
+{
+    return g_panic_write_active;
+}
+#include "nvc_panic_write_on_cpu.inc"
 #include "nvc_panic_bypass.inc"
 
 // Mirrored enums (production nvme.cpp, review r1).
@@ -588,6 +613,8 @@ void NvmeDmaFree(Controller&, mm::PhysAddr phys, u64)
 }
 #include "nvc_dsm_trim.inc"
 #include "nvc_build_prp.inc"
+// DP-11: absent before the fix (NvmeDoIoBounded then never calls it).
+#include "nvc_reclaim_orphan.inc"
 #include "nvc_do_io_bounded.inc"
 #include "nvc_do_io.inc"
 #include "nvc_panic_write_chunked.inc"
@@ -701,8 +728,12 @@ void HandleAbort(const SqEntry& sqe)
 
 namespace duetos::drivers::storage
 {
+// B21: the panic-writer owner the controller saw while it ran.
+u32 g_owner_seen_by_model = kNoPanicWriteCpu;
 void ModelTick()
 {
+    if (g_panic_write_apic != kNoPanicWriteCpu)
+        g_owner_seen_by_model = g_panic_write_apic;
     ++g_m.tick;
     Controller& ctrl = C();
     const u32 cc = Reg32(ctrl, kRegCc);
@@ -845,6 +876,9 @@ void Setup(u32 ss)
     g_clock_ms = 0;
     g_dsm_page_allocs = 0;
     g_panic_write_active = false;
+    g_panic_write_apic = kNoPanicWriteCpu;
+    g_owner_seen_by_model = kNoPanicWriteCpu;
+    g_wait_blocks = 0;
     g_resume_polled_active = false;
     g_resume_polled_apic = kNoResumeCpu;
     arch::g_fake_apic_id = 0;
@@ -1417,6 +1451,204 @@ void TestResumeMsixX2ApicDestination()
     EXPECT_TRUE(C().online);
     duetos::arch::g_fake_apic_id = 0u;
 }
+
+// DP-11: a ring-3 crash dump write (TryOnly, IF=0, other CPUs live) times out
+// while another task holds admin.lock. The Abort cannot be issued, but the
+// disk the rest of the system uses must not be quiesced: the command is left
+// as the I/O queue's orphan. A second TryOnly persist must not reuse the
+// staging buffer the orphan names; task-context I/O reclaims it (Abort) first.
+void TestDp11Ring3TimeoutWithAdminBusyKeepsDiskLive()
+{
+    Setup(512);
+    g_panic_in_progress = false;
+    g_m.io_mode = Mode::Hold;
+    g_held_elsewhere = {&C().admin.lock};
+    std::vector<u8> src(1024u, 0x5Au);
+    EXPECT_EQ(TPanic(100u, src.data(), src.size()), 0u);
+    EXPECT_FALSE(g_panic_last_ok);
+    EXPECT_EQ(g_blocked_on_held, 0);
+    EXPECT_EQ(Reg32(C(), kRegCc) & kCcEnable, kCcEnable);
+    EXPECT_EQ(Reg32(C(), kRegCsts) & kCstsReady, kCstsReady);
+    EXPECT_FALSE(C().faulted);
+    EXPECT_TRUE(C().online);
+    EXPECT_FALSE(C().pending_detach);
+    EXPECT_TRUE(C().io.orphan);
+    EXPECT_TRUE(g_panic_write_lock_busy);
+    EXPECT_EQ(g_mutex_depth, 0);
+    EXPECT_EQ(g_m.io_seen.size(), 1u);
+
+    // The fix-journal persist right after it: the device may still read the
+    // staging buffer, so nothing is copied into it or posted.
+    g_held_elsewhere.clear();
+    std::memset(g_io_buf, 0xEE, 512u);
+    std::vector<u8> journal(512u, 0x77u);
+    EXPECT_EQ(TPanic(100u, journal.data(), journal.size()), 0u);
+    EXPECT_EQ(g_m.io_seen.size(), 1u);
+    EXPECT_EQ(static_cast<u32>(g_io_buf[0]), 0xEEu);
+    EXPECT_TRUE(g_panic_write_lock_busy);
+    EXPECT_EQ(g_mutex_depth, 0);
+
+    // Task context: the orphan is reclaimed with Abort, then the read runs.
+    g_m.io_mode = Mode::Immediate;
+    std::vector<u8> in(512u, 0u);
+    EXPECT_EQ(TDoIo(/*write=*/false, 3u, 1u, in.data()), 0);
+    EXPECT_TRUE(BufIsLba(in.data(), 3));
+    EXPECT_FALSE(C().io.orphan);
+    EXPECT_FALSE(C().faulted);
+    EXPECT_EQ(Reg32(C(), kRegCc) & kCcEnable, kCcEnable);
+    bool abort_sent = false;
+    for (const SqEntry& e : g_m.admin_seen)
+        abort_sent = abort_sent || (e.cdw0 & 0xFFu) == kAdminOpAbort;
+    EXPECT_TRUE(abort_sent);
+    EXPECT_EQ(g_mutex_depth, 0);
+}
+
+// DP-11: the orphan completes late while another command waits on the queue.
+// Its CQE is consumed as stale and clears the orphan, so the next staging user
+// needs no Abort.
+void TestDp11OrphanClearedByLateCompletion()
+{
+    Setup(512);
+    g_panic_in_progress = false;
+    g_m.io_mode = Mode::Hold;
+    g_held_elsewhere = {&C().admin.lock};
+    std::vector<u8> src(512u, 0x5Au);
+    EXPECT_EQ(TPanic(100u, src.data(), src.size()), 0u);
+    EXPECT_TRUE(C().io.orphan);
+    EXPECT_FALSE(C().faulted);
+
+    g_held_elsewhere.clear();
+    g_m.io_mode = Mode::Immediate;
+    g_m.late_release = true; // next I/O SQE: the held command completes first
+    EXPECT_TRUE(TSubmit(C().io, ReadCmd(7, g_buf_a)));
+    EXPECT_TRUE(BufIsLba(g_buf_a, 7));
+    EXPECT_FALSE(C().io.orphan);
+
+    const size_t admin_before = g_m.admin_seen.size();
+    std::vector<u8> in(512u, 0u);
+    EXPECT_EQ(TDoIo(/*write=*/false, 4u, 1u, in.data()), 0);
+    EXPECT_TRUE(BufIsLba(in.data(), 4));
+    EXPECT_EQ(g_m.admin_seen.size(), admin_before);
+    EXPECT_FALSE(C().faulted);
+    EXPECT_EQ(g_mutex_depth, 0);
+}
+
+// DP-11 review (cycle 2): CIDs come from a wrapping 16-bit counter and flush /
+// DSM submit without reclaiming the orphan. When the counter reaches the
+// orphan's CID, PostSqe must skip it; otherwise the new command would take the
+// orphan's late CQE as its own (Matched is checked before the orphan) and leave
+// the orphan set with its own CQE still queued.
+void TestDp11NewCommandNeverReusesOrphanCid()
+{
+    Setup(512);
+    g_panic_in_progress = false;
+    g_m.io_mode = Mode::Hold;
+    g_held_elsewhere = {&C().admin.lock};
+    std::vector<u8> src(512u, 0x5Au);
+    EXPECT_EQ(TPanic(100u, src.data(), src.size()), 0u);
+    EXPECT_TRUE(C().io.orphan);
+    const u16 orphan_cid = C().io.orphan_cid;
+
+    g_held_elsewhere.clear();
+    g_m.io_mode = Mode::Immediate;
+    C().next_cid = orphan_cid; // the counter has wrapped round to the orphan
+    g_m.late_release = true;   // the orphan completes just before the new command
+    EXPECT_TRUE(TSubmit(C().io, ReadCmd(7, g_buf_a)));
+    EXPECT_TRUE(!g_m.io_seen.empty());
+    const u16 new_cid = static_cast<u16>(g_m.io_seen.back().cdw0 >> 16u);
+    EXPECT_TRUE(new_cid != orphan_cid);
+    EXPECT_FALSE(C().io.orphan);
+    EXPECT_TRUE(BufIsLba(g_buf_a, 7));
+    EXPECT_FALSE(C().faulted);
+    EXPECT_EQ(g_mutex_depth, 0);
+}
+
+// B21 (G3): a ring-3 crash dump writing on CPU 0 must not change how CPU 1's
+// live I/O waits (MSI-X sleep, not a busy poll) or locks (only the writer's
+// CPU bypasses the queue locks, and only inside a real panic).
+void TestB21PanicWriterIsPerCpu()
+{
+    Setup(512);
+    C().irq_vector = 0x52u;
+    g_m.io_mode = Mode::Delay;
+    // CPU 0 owns the panic writer (mirrored PanicWriteScope state).
+    g_panic_write_active = true;
+    g_panic_write_apic = 0u;
+
+    arch::g_fake_apic_id = 1u;
+    g_wait_blocks = 0;
+    EXPECT_TRUE(TSubmit(C().io, ReadCmd(3, g_buf_a)));
+    EXPECT_TRUE(BufIsLba(g_buf_a, 3));
+    EXPECT_TRUE(g_wait_blocks > 0);
+
+    // The writer's own CPU polls: it runs in trap context and must not sleep.
+    arch::g_fake_apic_id = 0u;
+    g_wait_blocks = 0;
+    EXPECT_TRUE(TSubmit(C().io, ReadCmd(4, g_buf_b)));
+    EXPECT_EQ(g_wait_blocks, 0);
+
+    // Real panic window (peers not halted yet): CPU 1 still takes the lock.
+    g_panic_in_progress = true;
+    arch::g_fake_apic_id = 1u;
+    g_mutex_acquires = 0;
+    EXPECT_TRUE(TSubmit(C().io, ReadCmd(5, g_buf_a)));
+    EXPECT_EQ(g_mutex_acquires, 1);
+    // ...while the writer's CPU bypasses it.
+    arch::g_fake_apic_id = 0u;
+    g_mutex_acquires = 0;
+    EXPECT_TRUE(TSubmit(C().io, ReadCmd(6, g_buf_b)));
+    EXPECT_EQ(g_mutex_acquires, 0);
+
+    g_panic_in_progress = false;
+    g_panic_write_active = false;
+    g_panic_write_apic = kNoPanicWriteCpu;
+    arch::g_fake_apic_id = 0u;
+    EXPECT_EQ(g_mutex_depth, 0);
+}
+
+// B21: the production PanicWriteChunked publishes the writing CPU as owner for
+// the whole write and clears it on every return (no stale owner keeps polling,
+// bypassing or refusing suspend afterwards).
+void TestB21PanicWriteScopeOwnsWriterCpu()
+{
+    Setup(512);
+    g_panic_in_progress = false;
+    arch::g_fake_apic_id = 3u;
+    std::vector<u8> src(1024u, 0x5Au);
+    EXPECT_EQ(TPanic(100u, src.data(), src.size()), 1024u);
+    EXPECT_EQ(g_owner_seen_by_model, 3u);
+    EXPECT_EQ(g_panic_write_apic, kNoPanicWriteCpu);
+
+    // The busy-staging skip path clears it too.
+    Setup(512);
+    arch::g_fake_apic_id = 2u;
+    g_held_elsewhere = {&C().staging_lock};
+    EXPECT_EQ(TPanic(100u, src.data(), src.size()), 0u);
+    EXPECT_EQ(g_panic_write_apic, kNoPanicWriteCpu);
+    arch::g_fake_apic_id = 0u;
+    EXPECT_EQ(g_mutex_depth, 0);
+}
+
+// B21 decision: NvmeSuspendPrepare still refuses while any CPU writes a crash
+// dump, even between its chunks (g_nvme_in_flight 0), and from another CPU.
+void TestB21SuspendRefusesWhileAnyCpuWritesDump()
+{
+    Setup(512);
+    g_nvme_in_flight = 0;
+    EXPECT_FALSE(NvmeIoOrDumpWriteInFlight());
+    arch::g_fake_apic_id = 2u;
+    NvmePanicWriteBegin(); // CPU 2 is writing a dump, between chunks
+    arch::g_fake_apic_id = 1u;
+    EXPECT_TRUE(NvmeIoOrDumpWriteInFlight());
+    arch::g_fake_apic_id = 2u;
+    EXPECT_TRUE(NvmeIoOrDumpWriteInFlight());
+    NvmePanicWriteEnd();
+    EXPECT_FALSE(NvmeIoOrDumpWriteInFlight());
+    g_nvme_in_flight = 1;
+    EXPECT_TRUE(NvmeIoOrDumpWriteInFlight());
+    g_nvme_in_flight = 0;
+    arch::g_fake_apic_id = 0u;
+}
 } // namespace
 
 int main()
@@ -1439,5 +1671,11 @@ int main()
     TestDsmTimeoutBusMasterClearedThenFrees();
     TestPanicWriterNoOverread512();
     TestPanicWriterNoOverread4096();
+    TestDp11Ring3TimeoutWithAdminBusyKeepsDiskLive();
+    TestDp11OrphanClearedByLateCompletion();
+    TestDp11NewCommandNeverReusesOrphanCid();
+    TestB21PanicWriterIsPerCpu();
+    TestB21PanicWriteScopeOwnsWriterCpu();
+    TestB21SuspendRefusesWhileAnyCpuWritesDump();
     return ::duetos_host_test::finish_main("storage_nvme_cid_timeout_deep");
 }

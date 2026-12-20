@@ -14,9 +14,16 @@
 //   Review r1: a ring-3 crash dump runs the panic writer in trap context with
 //       IF=0. It only try-locks the port lock and skips the persist when the
 //       lock is held: it must never block on it.
+//   B21 (AHCI half): the panic writer is owned by its CPU. While it writes,
+//       another CPU's IssueSlot0 on an MSI controller still sleeps on the
+//       port IRQ, and in a real kernel panic (before the NMI halt) only the
+//       writer's CPU skips p.irq_lock and the panic-only offline branch.
+//       Before the fix one global flag switched every CPU to polling and, in
+//       the panic window, to the lock bypass.
 //
 // IssueSlot0, the recovery helpers, BuildCmd, PortStart, AhciPollMmio,
-// AhciPortVanished, ClearPortSerrRw1c, VolatileZero and PanicWriteChunked are
+// AhciPortVanished, ClearPortSerrRw1c, VolatileZero, PanicWriteChunked and the
+// panic-writer owner functions (AhciPanicWriteBegin/End/OnThisCpu) are
 // compiled verbatim from kernel/drivers/storage/ahci.cpp (host_kernel_function).
 // PortComreset and DetachPortLocked are recording fakes. A fake HBA runs on
 // every CpuPause: it tracks PxCMD.ST/CR/FRE/FR, executes the slot-0 command
@@ -53,7 +60,14 @@ bool g_panic_in_progress = false;
 // (counted in g_blocked_on_held); MutexTryLock fails.
 const duetos::sched::Mutex* g_held_elsewhere = nullptr;
 int g_blocked_on_held = 0;
+// Sleeps on the port IRQ wait queue (IssueSlot0's MSI path).
+int g_wait_blocks = 0;
 } // namespace
+
+namespace duetos::drivers::storage
+{
+void HbaTick(); // fake HBA step (defined below)
+} // namespace duetos::drivers::storage
 
 namespace duetos::sched
 {
@@ -76,8 +90,11 @@ void MutexUnlock(Mutex*)
 {
     --g_mutex_depth;
 }
+// The MSI wait: time passes (the fake HBA steps) while the task sleeps.
 bool WaitQueueBlockTimeout(WaitQueue*, u64)
 {
+    ++g_wait_blocks;
+    drivers::storage::HbaTick();
     return false;
 }
 } // namespace duetos::sched
@@ -104,6 +121,12 @@ namespace duetos::arch
 {
 void Cli() {}
 void Sti() {}
+// B21: the CPU the test pretends to run on (production: arch/x86_64/lapic.cpp).
+duetos::u32 g_fake_apic_id = 0;
+u32 LapicCurrentId()
+{
+    return g_fake_apic_id;
+}
 // Production: arch/x86_64/traps.cpp, set by core::Panic / the trap panic path
 // before the NMI broadcast; never set by the ring-3 crash minidump path.
 bool PanicInProgress()
@@ -118,8 +141,6 @@ bool AhciNoDiskWriteEnabled()
 {
     return false;
 }
-
-void HbaTick(); // fake HBA step (defined below)
 
 namespace
 {
@@ -215,25 +236,34 @@ struct Port
     sched::WaitQueue io_wait;
 };
 
-constinit bool g_ahci_panic_write_active = false;
 constinit bool g_panic_last_ok = false;
 constinit u64 g_panic_last_bytes = 0;
+[[maybe_unused]] constinit bool g_panic_last_busy = false; // DP-12 (production ahci.cpp)
 constexpr u32 kPanicBounceBytes = 4096u;
 static_assert(kPanicBounceBytes == mm::kPageSize, "panic bounce buffer is one page");
 alignas(4096) constinit u8 g_panic_bounce[kPanicBounceBytes] = {};
 
+// B21: production ahci.cpp keys the panic writer on its CPU's LAPIC id.
+constexpr u32 kNoAhciPanicWriteCpu = 0xFFFFFFFFu;
+constinit u32 g_ahci_panic_write_apic = kNoAhciPanicWriteCpu;
+#include "asr_panic_write_on_cpu.inc"
+#include "asr_panic_write_begin.inc"
+#include "asr_panic_write_end.inc"
+// Mirror of the production AhciPanicWriteScope (a struct cannot be extracted);
+// both halves are the production functions.
 struct AhciPanicWriteScope
 {
-    AhciPanicWriteScope() { g_ahci_panic_write_active = true; }
-    ~AhciPanicWriteScope() { g_ahci_panic_write_active = false; }
+    AhciPanicWriteScope() { AhciPanicWriteBegin(); }
+    ~AhciPanicWriteScope() { AhciPanicWriteEnd(); }
 };
 
-// Pre-fix lock-bypass rule (HEAD: irq_lock skipped iff g_ahci_panic_write_active),
-// used only when the production AhciPanicBypassLocks is absent from the source:
-// a non-template function of the same name always wins overload resolution.
+// Pre-fix lock-bypass rule (HEAD: irq_lock skipped while any panic writer
+// runs), used only when the production AhciPanicBypassLocks is absent from the
+// source: a non-template function of the same name always wins overload
+// resolution.
 template <int = 0> bool AhciPanicBypassLocks()
 {
-    return g_ahci_panic_write_active;
+    return g_ahci_panic_write_apic != kNoAhciPanicWriteCpu;
 }
 #include "asr_panic_bypass.inc"
 
@@ -337,9 +367,10 @@ bool ControllerSupports64BitDma(u32)
 {
     return true;
 }
+bool g_msi = false; // B21 case: the controller has single-MSI active
 bool ControllerUsesMsi(u32)
 {
-    return false;
+    return g_msi;
 }
 bool AhciHpetOnline()
 {
@@ -417,6 +448,8 @@ struct Hba
 };
 
 Hba g_hba;
+// B21: the panic-writer owner the HBA saw while it executed a command.
+u32 g_owner_seen_by_hba = kNoAhciPanicWriteCpu;
 alignas(4096) u8 g_regs[0x80];
 alignas(4096) u8 g_scratch[4096];
 Port g_port;
@@ -468,6 +501,8 @@ void Execute()
 
 void HbaTick()
 {
+    if (g_ahci_panic_write_apic != kNoAhciPanicWriteCpu)
+        g_owner_seen_by_hba = g_ahci_panic_write_apic;
     volatile u8* port = g_regs;
     u32 cmd = Raw(port, kPortRegCmd);
     const bool st = (cmd & kCmdSt) != 0u;
@@ -556,7 +591,11 @@ void Setup(u32 ss, HbaMode mode)
     g_comresets = 0;
     g_detaches = 0;
     g_comreset_frees_engine = true;
-    g_ahci_panic_write_active = false;
+    g_ahci_panic_write_apic = kNoAhciPanicWriteCpu;
+    g_owner_seen_by_hba = kNoAhciPanicWriteCpu;
+    arch::g_fake_apic_id = 0;
+    g_msi = false;
+    g_wait_blocks = 0;
     g_held_elsewhere = nullptr;
     g_blocked_on_held = 0;
     std::memset(static_cast<void*>(&g_port), 0, sizeof(g_port));
@@ -739,6 +778,85 @@ void TestRing3DumpSkipsPersistWhenPortBusy()
     EXPECT_EQ(g_mutex_depth, 0);
     EXPECT_TRUE(g_port.online);
 }
+
+// B21 (AHCI half): a ring-3 crash dump writing on CPU 0 must not change how
+// CPU 1's live I/O waits (MSI sleep, not a busy poll) or, in the real-panic
+// window before the NMI halt, locks and recovers (only the writer's CPU skips
+// p.irq_lock and takes the panic-only offline branch of Slot0FailedLocked).
+void TestB21AhciPanicWriterIsPerCpu()
+{
+    Setup(512, HbaMode::Normal);
+    g_msi = true;
+    g_panic_in_progress = false;
+    arch::g_fake_apic_id = 0u;
+    AhciPanicWriteBegin(); // CPU 0 owns the panic writer
+    EXPECT_EQ(g_ahci_panic_write_apic, 0u);
+
+    arch::g_fake_apic_id = 1u;
+    g_wait_blocks = 0;
+    TBuildWrite(g_port, 10, 1, g_data, 512);
+    EXPECT_TRUE(TIssue(g_port));
+    EXPECT_TRUE(g_wait_blocks > 0); // CPU 1 still sleeps on the port IRQ
+
+    // The writer's own CPU polls: it runs in trap context and must not sleep.
+    arch::g_fake_apic_id = 0u;
+    g_wait_blocks = 0;
+    TBuildWrite(g_port, 11, 1, g_data, 512);
+    EXPECT_TRUE(TIssue(g_port));
+    EXPECT_EQ(g_wait_blocks, 0);
+
+    // Real panic window (peers not halted yet): CPU 1 still takes irq_lock...
+    g_panic_in_progress = true;
+    arch::g_fake_apic_id = 1u;
+    g_irq_lock_acquires = 0;
+    TBuildWrite(g_port, 12, 1, g_data, 512);
+    EXPECT_TRUE(TIssue(g_port));
+    EXPECT_TRUE(g_irq_lock_acquires >= 1);
+    // ...and a slot-0 failure on CPU 1 is detached through the normal path,
+    // not the panic-only "offline, no detach" branch.
+    g_hba.mode = HbaMode::TfesBusy;
+    TBuildWrite(g_port, 13, 1, g_data, 512);
+    EXPECT_FALSE(TIssue(g_port));
+    EXPECT_EQ(g_detaches, 1);
+    EXPECT_FALSE(__atomic_load_n(&g_port.online, __ATOMIC_ACQUIRE));
+
+    // ...while the writer's CPU bypasses irq_lock.
+    Setup(512, HbaMode::Normal);
+    g_msi = true;
+    g_panic_in_progress = true;
+    arch::g_fake_apic_id = 0u;
+    AhciPanicWriteBegin();
+    g_irq_lock_acquires = 0;
+    TBuildWrite(g_port, 14, 1, g_data, 512);
+    EXPECT_TRUE(TIssue(g_port));
+    EXPECT_EQ(g_irq_lock_acquires, 0);
+
+    AhciPanicWriteEnd();
+    EXPECT_EQ(g_ahci_panic_write_apic, kNoAhciPanicWriteCpu);
+    g_panic_in_progress = false;
+    EXPECT_EQ(g_mutex_depth, 0);
+}
+
+// B21: the production PanicWriteChunked publishes the writing CPU as owner for
+// the whole write and clears it on return (no stale owner keeps polling or
+// refusing anything afterwards).
+void TestB21PanicWriteScopeOwnsWriterCpu()
+{
+    Setup(512, HbaMode::Normal);
+    g_panic_in_progress = false;
+    arch::g_fake_apic_id = 3u;
+    std::vector<u8> src(1024u, 0x5Au);
+    EXPECT_EQ(TPanic(g_port, 100u, src.data(), src.size()), 1024u);
+    EXPECT_EQ(g_owner_seen_by_hba, 3u);
+    EXPECT_EQ(g_ahci_panic_write_apic, kNoAhciPanicWriteCpu);
+
+    // The busy-port skip path clears it too.
+    Setup(512, HbaMode::Normal);
+    arch::g_fake_apic_id = 2u;
+    g_held_elsewhere = &g_port.lock;
+    EXPECT_EQ(TPanic(g_port, 100u, src.data(), src.size()), 0u);
+    EXPECT_EQ(g_ahci_panic_write_apic, kNoAhciPanicWriteCpu);
+}
 } // namespace
 
 int main()
@@ -752,5 +870,7 @@ int main()
     TestRing3MinidumpWriteTakesPortLock();
     TestRealPanicWriteBypassesPortLock();
     TestRing3DumpSkipsPersistWhenPortBusy();
+    TestB21AhciPanicWriterIsPerCpu();
+    TestB21PanicWriteScopeOwnsWriterCpu();
     return ::duetos_host_test::finish_main("storage_ahci_slot0_recovery_deep");
 }

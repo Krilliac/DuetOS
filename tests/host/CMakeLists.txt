@@ -5398,6 +5398,9 @@ host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "
 host_kernel_function_optional(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "Slot0Recovery Slot0RecoverLocked" asr_slot0_recover)
 host_kernel_function_optional(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "void Slot0FailedLocked" asr_slot0_failed)
 host_kernel_function_optional(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "bool AhciPanicBypassLocks" asr_panic_bypass)
+host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "bool AhciPanicWriteOnThisCpu" asr_panic_write_on_cpu)
+host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "void AhciPanicWriteBegin" asr_panic_write_begin)
+host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "void AhciPanicWriteEnd" asr_panic_write_end)
 host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "PanicPortLock AhciPanicTakePortLock" asr_panic_take_port_lock)
 host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "bool IssueSlot0" asr_issue_slot0)
 host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "void BuildCmd" asr_build_cmd)
@@ -8376,3 +8379,38 @@ add_test(
     COMMAND Python3::Interpreter -B
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-iommu-failclosed-wiring-contract.py"
 )
+# LG-minidump-panic-write (DP-11, B21): a ring-3 dump write that times out
+# with admin.lock busy leaves an orphan instead of quiescing the live disk,
+# and only the panic writer's own CPU polls / bypasses the queue locks.
+host_kernel_function_optional(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "bool NvmePanicWriteOnThisCpu" nvc_panic_write_on_cpu)
+host_kernel_function_optional(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "bool NvmeReclaimOrphan" nvc_reclaim_orphan)
+host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "void NvmePanicWriteBegin" nvc_panic_write_begin)
+host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "void NvmePanicWriteEnd" nvc_panic_write_end)
+host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "bool NvmeIoOrDumpWriteInFlight" nvc_io_or_dump_in_flight)
+# LG-minidump-panic-write (DP-12): the last-dump read-back copies under the
+# emit claim, self-tests invalidate it, and a busy device is a skip.
+add_host_test(minidump_panic_write_lg)
+target_compile_definitions(test_minidump_panic_write_lg PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(minidump_panic_write_lg diag/minidump.cpp "bool MinidumpEmitClaim" mdl_emit_claim)
+host_kernel_function(minidump_panic_write_lg diag/minidump.cpp "void MinidumpEmitRelease" mdl_emit_release)
+host_kernel_function_optional(minidump_panic_write_lg diag/minidump.cpp "bool MinidumpReadClaim" mdl_read_claim)
+host_kernel_function(minidump_panic_write_lg diag/minidump.cpp "void PersistToDisk" mdl_persist_to_disk)
+host_kernel_function(minidump_panic_write_lg diag/minidump.cpp "void EmitMinidump" mdl_emit_minidump)
+host_kernel_function(minidump_panic_write_lg diag/minidump.cpp "void EmitMinidumpFromTrapFrame" mdl_emit_from_trap_frame)
+host_kernel_function(minidump_panic_write_lg diag/minidump.cpp "LastMinidumpRead ReadLastMinidump" mdl_read_last)
+host_kernel_function(minidump_panic_write_lg diag/minidump.cpp "void MinidumpSelfTest" mdl_self_test)
+host_kernel_function(minidump_panic_write_lg diag/minidump.cpp "void DiskPersistSelfTest" mdl_disk_self_test)
+# LG-minidump-panic-write (w3s-e4 tail): event-trace and perf ring resets are
+# safe against live writers (tickets never reused; reset moves a base).
+# Skipped under cl.exe (__atomic builtins in the perf bodies).
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    add_host_test(diag_ring_reset_lg)
+    target_compile_definitions(test_diag_ring_reset_lg PRIVATE DUETOS_HOST_TEST=1)
+    target_link_libraries(test_diag_ring_reset_lg PRIVATE Threads::Threads)
+    host_kernel_function(diag_ring_reset_lg diag/perf_profile.cpp "void PerfRecord" lgr_perf_record)
+    host_kernel_function(diag_ring_reset_lg diag/perf_profile.cpp "u64 PerfTotalSamples" lgr_perf_total)
+    host_kernel_function(diag_ring_reset_lg diag/perf_profile.cpp "u32 PerfLiveCount" lgr_perf_live)
+    host_kernel_function(diag_ring_reset_lg diag/perf_profile.cpp "u32 PerfSnapshot" lgr_perf_snapshot)
+    host_kernel_function(diag_ring_reset_lg diag/perf_profile.cpp "u32 PerfSnapshotSince" lgr_perf_since)
+    host_kernel_function(diag_ring_reset_lg diag/perf_profile.cpp "void PerfReset" lgr_perf_reset)
+endif()

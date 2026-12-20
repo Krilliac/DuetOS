@@ -873,4 +873,9 @@ bool AhciPanicWriteSucceededLast();
 /// Number of bytes the most recent AhciPanicWriteDump landed.
 u64 AhciPanicLastWriteBytes();
 
+/// True iff the most recent AhciPanicWriteDump call skipped the persist
+/// because the port lock was held elsewhere (ring-3 crash dump on a live
+/// system; DP-12). Same contract as NvmePanicLastWriteDeviceBusy.
+bool AhciPanicLastWriteDeviceBusy();
+
 } // namespace duetos::drivers::storage

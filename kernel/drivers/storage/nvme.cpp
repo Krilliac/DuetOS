@@ -162,6 +162,13 @@ struct Queue
     u32 cq_head;
     u32 expected_phase; // 1 on first pass; flips on wrap
     u32 id;             // queue id (0 = admin, >=1 = I/O)
+    // DP-11: a command that timed out here in a TryOnly panic write (ring-3
+    // crash dump, IF=0) while admin.lock was busy, so it was neither aborted
+    // nor quiesced. The controller may still complete it and read the staging
+    // buffer / PRP list it names. Guarded by `lock`. Cleared when its CQE is
+    // consumed (WaitForCqe), by NvmeReclaimOrphan, or when the queue is reset.
+    bool orphan;
+    u16 orphan_cid;
     sched::Mutex lock;
 };
 
@@ -657,17 +664,17 @@ bool QueueInit(Controller& ctrl, Queue& q, u32 entries, u32 id)
     q.cq_head = 0;
     q.expected_phase = 1;
     q.id = id;
+    q.orphan = false;
+    q.orphan_cid = 0;
     return true;
 }
-
-constinit bool g_panic_write_active = false;
 
 // Set by ResumeController while it re-creates the I/O queues on S3 resume.
 // On a real S3 resume that runs with IF=0 and every other task frozen (one may
 // be frozen holding a queue lock); on a suspend rollback IRQs are on and the
 // caller is only pinned to the BSP. Either way its admin commands are polled
 // and take no queue mutex. Kept
-// apart from g_panic_write_active: the resume bypass must not depend on
+// apart from g_panic_write_apic: the resume bypass must not depend on
 // arch::PanicInProgress().
 //
 // The bypass belongs to the resuming CPU only (DP-10): a suspend rolled back
@@ -692,15 +699,54 @@ u32 NvmeCurrentApicId()
     return arch::LapicCurrentId();
 }
 
+// The CPU running the panic writer (PanicWriteScope), or kNoPanicWriteCpu
+// (B21). Only that CPU polls for completions and, inside a real kernel panic,
+// bypasses the queue locks: a ring-3 crash dump runs the writer while every
+// other CPU keeps doing normal (MSI-X sleeping, lock-taking) I/O. The callers
+// serialise the writers (minidump emit claim / real panic), and a writer never
+// migrates (trap context with IF=0, or the panic CPU).
+constexpr u32 kNoPanicWriteCpu = 0xFFFFFFFFu;
+constinit u32 g_panic_write_apic = kNoPanicWriteCpu;
+
+bool NvmePanicWriteOnThisCpu()
+{
+    const u32 owner = __atomic_load_n(&g_panic_write_apic, __ATOMIC_ACQUIRE);
+    return owner != kNoPanicWriteCpu && owner == NvmeCurrentApicId();
+}
+
 // Set when a NvmeLockWait::TryOnly acquire in the panic writer's I/O path
 // found its staging or queue lock held. Written only by the panic writers,
 // whose callers serialise them (minidump emit flag / real panic).
 constinit bool g_panic_write_lock_busy = false;
 
+// PanicWriteScope's two halves, kept as functions so the host test compiles
+// the production owner-word updates (B21) instead of a copy.
+void NvmePanicWriteBegin()
+{
+    __atomic_store_n(&g_panic_write_apic, NvmeCurrentApicId(), __ATOMIC_RELEASE);
+}
+
+void NvmePanicWriteEnd()
+{
+    __atomic_store_n(&g_panic_write_apic, kNoPanicWriteCpu, __ATOMIC_RELEASE);
+}
+
+// NvmeSuspendPrepare's in-flight test. A crash-dump write on any CPU is
+// in-flight I/O too; between its chunks g_nvme_in_flight is 0, so the
+// writer's owner word is checked as well (B21: suspend still refuses while
+// any CPU writes a dump).
+bool NvmeIoOrDumpWriteInFlight()
+{
+    return __atomic_load_n(&g_nvme_in_flight, __ATOMIC_ACQUIRE) != 0u ||
+           __atomic_load_n(&g_panic_write_apic, __ATOMIC_ACQUIRE) != kNoPanicWriteCpu;
+}
+
 struct PanicWriteScope
 {
-    PanicWriteScope() { g_panic_write_active = true; }
-    ~PanicWriteScope() { g_panic_write_active = false; }
+    PanicWriteScope() { NvmePanicWriteBegin(); }
+    ~PanicWriteScope() { NvmePanicWriteEnd(); }
+    PanicWriteScope(const PanicWriteScope&) = delete;
+    PanicWriteScope& operator=(const PanicWriteScope&) = delete;
 };
 
 struct ResumePolledScope
@@ -712,9 +758,9 @@ struct ResumePolledScope
 };
 
 // Queue/staging locks are bypassed in two cases only:
-//   * the panic writers (g_panic_write_active) inside a real kernel panic
-//     (arch::PanicInProgress(): the panic CPU NMI-halts the others, which may
-//     have died holding a lock);
+//   * the panic writer's own CPU (g_panic_write_apic) inside a real kernel
+//     panic (arch::PanicInProgress(): the panic CPU NMI-halts the others, which
+//     may have died holding a lock);
 //   * S3 resume re-creating the queues, on the resuming CPU only
 //     (g_resume_polled_apic).
 // A ring-3 crash minidump runs the panic writers on a live system: every
@@ -723,7 +769,7 @@ struct ResumePolledScope
 // with IF=0 and must never sleep.
 bool NvmePanicBypassLocks()
 {
-    if (__atomic_load_n(&g_panic_write_active, __ATOMIC_ACQUIRE) && arch::PanicInProgress())
+    if (NvmePanicWriteOnThisCpu() && arch::PanicInProgress())
         return true;
     const u32 resume_owner = __atomic_load_n(&g_resume_polled_apic, __ATOMIC_ACQUIRE);
     return resume_owner != kNoResumeCpu && resume_owner == NvmeCurrentApicId();
@@ -867,6 +913,15 @@ CqeWait WaitForCqe(Controller& ctrl, Queue& q, u16 cid, u64 budget_ms, u32* out_
                 *out_cmd_specific = cmd_specific;
                 return CqeWait::Matched;
             }
+            if (q.orphan && (dw3 & 0xFFFFu) == q.orphan_cid && (dw2 >> 16u) == q.id)
+            {
+                // DP-11: the late completion of an orphaned panic-write command;
+                // the staging buffer it named is free again.
+                q.orphan = false;
+                core::LogWithValue(core::LogLevel::Warn, "drivers/nvme", "orphaned command completed late; cid",
+                                   static_cast<u64>(q.orphan_cid));
+                continue;
+            }
             core::LogWith2Values(core::LogLevel::Warn, "drivers/nvme", "stale CQE discarded (CID/SQID mismatch)",
                                  "cqe_cid", static_cast<u64>(dw3 & 0xFFFFu), "want_cid", static_cast<u64>(cid));
             if (++stale > q.entries)
@@ -922,7 +977,7 @@ CqeWait WaitForCqe(Controller& ctrl, Queue& q, u16 cid, u64 budget_ms, u32* out_
         // FL-04(c): MSI-X interrupt-driven wait synchronized against NvmeIrqHandler
         // via cq_irq_lock + cq_irq_seq + Cli so no completion wake is lost.
         // Never hold cq_irq_lock across WaitQueueBlockTimeout or KLOG.
-        if (ctrl.irq_vector != 0u && q.id != 0u && !g_panic_write_active)
+        if (ctrl.irq_vector != 0u && q.id != 0u && !NvmePanicWriteOnThisCpu())
         {
             u64 observed_seq = 0u;
             bool ready_now = false;
@@ -961,15 +1016,21 @@ CqeWait WaitForCqe(Controller& ctrl, Queue& q, u16 cid, u64 budget_ms, u32* out_
 
 // Copy `entry` into the next SQ slot under a fresh command identifier and ring
 // the SQ tail doorbell. Returns the CID. CID FFFFh is skipped: the Error
-// Information log uses it to mean "no command". Caller holds q.lock (or runs in
-// panic mode).
+// Information log uses it to mean "no command". The CID of this queue's DP-11
+// orphan is skipped too: the counter wraps every 65536 commands, and flush/DSM
+// submit without reclaiming the orphan, so a new command carrying the orphan's
+// CID would take the orphan's late CQE as its own (WaitForCqe matches the CID
+// before it checks for the orphan). At most two values are excluded, so the
+// loop ends within three draws of its own (the admin queue shares the counter,
+// but every draw advances it). Caller holds q.lock (or runs in panic mode),
+// which guards q.orphan / q.orphan_cid.
 u16 PostSqe(Controller& ctrl, Queue& q, SqEntry& entry)
 {
-    u16 cid = static_cast<u16>(__atomic_fetch_add(&ctrl.next_cid, 1u, __ATOMIC_RELAXED) & 0xFFFFu);
-    if (cid == 0xFFFFu)
+    u16 cid = 0u;
+    do
     {
         cid = static_cast<u16>(__atomic_fetch_add(&ctrl.next_cid, 1u, __ATOMIC_RELAXED) & 0xFFFFu);
-    }
+    } while (cid == 0xFFFFu || (q.orphan && cid == q.orphan_cid));
     entry.cdw0 = (entry.cdw0 & 0x0000FFFFu) | (static_cast<u32>(cid) << 16u);
 
     const u32 tail = q.sq_tail;
@@ -1090,7 +1151,10 @@ void QuiesceController(Controller& ctrl, const char* why)
 //      out, or the aborted command never completed): QuiesceController.
 // Caller holds q.lock; the Abort takes admin.lock, which follows io.lock in
 // the driver's lock order (it is never issued for an admin-queue timeout).
-// With NvmeLockWait::TryOnly a held admin.lock counts as a failed Abort.
+// With NvmeLockWait::TryOnly a held admin.lock is neither an Abort nor a reason
+// to quiesce a disk the rest of the system is using (DP-11): the command is
+// left outstanding as q's orphan, and NvmeReclaimOrphan recovers it in task
+// context before its staging buffer is reused.
 void RecoverTimedOutCommand(Controller& ctrl, Queue& q, u16 cid, u64 budget_ms, NvmeLockWait wait)
 {
     if (q.id != 0u && !NvmePanicBypassLocks())
@@ -1098,8 +1162,18 @@ void RecoverTimedOutCommand(Controller& ctrl, Queue& q, u16 cid, u64 budget_ms, 
         bool aborted = false;
         {
             QueueSubmitScope admin_guard(ctrl.admin.lock, wait);
-            if (admin_guard.Acquired() && !__atomic_load_n(&ctrl.faulted, __ATOMIC_ACQUIRE) &&
-                ctrl.admin.sq != nullptr && ctrl.admin.cq != nullptr && ctrl.admin.entries != 0u)
+            if (!admin_guard.Acquired())
+            {
+                q.orphan = true;
+                q.orphan_cid = cid;
+                __atomic_store_n(&g_panic_write_lock_busy, true, __ATOMIC_RELEASE);
+                core::LogWithValue(core::LogLevel::Warn, "drivers/nvme",
+                                   "timed-out panic write left for task-context recovery (admin busy); cid",
+                                   static_cast<u64>(cid));
+                return;
+            }
+            if (!__atomic_load_n(&ctrl.faulted, __ATOMIC_ACQUIRE) && ctrl.admin.sq != nullptr &&
+                ctrl.admin.cq != nullptr && ctrl.admin.entries != 0u)
             {
                 SqEntry abort_cmd{};
                 abort_cmd.cdw0 = kAdminOpAbort;
@@ -1723,6 +1797,62 @@ bool ResolveNsCookie(void* cookie, Controller** out_ctrl, NvmeNamespaceDesc* out
     return true;
 }
 
+// DP-11: before the staging buffer and PRP list are reused, make sure no
+// orphaned timed-out command on `q` (see Queue::orphan) can still read them.
+// Caller holds ctrl.staging_lock (or runs in panic mode). In task context
+// (Block) this is the recovery the TryOnly writer could not run: wait for the
+// orphan's CQE, then Abort, then quiesce. A TryOnly caller (a panic writer)
+// never waits: it returns false and reports the device busy. Returns false
+// when the orphan is still outstanding or the controller was quiesced.
+// That includes the writer of a later real kernel panic (locks bypassed, but
+// still TryOnly): a ring-3 dump's orphan that no task-context I/O reclaimed
+// before the panic makes the kernel-panic dump "SKIPPED (NVMe busy)" too.
+// Deliberate: the device may still read the staging buffer, and reusing it
+// could put a mix of two dumps on disk; the debugcon copy is still emitted.
+bool NvmeReclaimOrphan(Controller& ctrl, Queue& q, NvmeLockWait wait)
+{
+    QueueSubmitScope guard(q.lock, wait);
+    if (!guard.Acquired())
+    {
+        __atomic_store_n(&g_panic_write_lock_busy, true, __ATOMIC_RELEASE);
+        return false;
+    }
+    if (!q.orphan)
+    {
+        return true;
+    }
+    if (wait == NvmeLockWait::TryOnly)
+    {
+        __atomic_store_n(&g_panic_write_lock_busy, true, __ATOMIC_RELEASE);
+        return false;
+    }
+    const u16 cid = q.orphan_cid;
+    q.orphan = false;
+    if (q.sq == nullptr || q.cq == nullptr || q.entries == 0u || ctrl.mmio == nullptr ||
+        __atomic_load_n(&ctrl.faulted, __ATOMIC_ACQUIRE))
+    {
+        // Already quiesced (or never brought up): nothing left to reclaim.
+        return false;
+    }
+    const u64 budget_ms = NvmeEvaluateTimeoutBudget(ctrl.cap_to_ms, arch::IsEmulator());
+    u32 dw3 = 0u;
+    u32 cmd_specific = 0u;
+    const CqeWait r = WaitForCqe(ctrl, q, cid, budget_ms, &dw3, &cmd_specific);
+    if (r == CqeWait::Matched)
+    {
+        core::LogWithValue(core::LogLevel::Warn, "drivers/nvme", "orphaned command reclaimed; cid",
+                           static_cast<u64>(cid));
+        return true;
+    }
+    if (r == CqeWait::Gone)
+    {
+        QuiesceController(ctrl, "fatal-status");
+        return false;
+    }
+    RecoverTimedOutCommand(ctrl, q, cid, budget_ms, NvmeLockWait::Block);
+    return !__atomic_load_n(&ctrl.faulted, __ATOMIC_ACQUIRE);
+}
+
 // Transfer `count` sectors through the controller's staging buffer. Only
 // `user_bytes` bytes of `user_buf` are touched (1 <= user_bytes <= count * ss):
 // a write copies them and zero-fills the rest of the last sector, a read copies
@@ -1784,6 +1914,10 @@ i32 NvmeDoIoBounded(Controller& ctrl, const NvmeNamespaceDesc& ns, bool write, u
     }
     if (!__atomic_load_n(&ctrl.online, __ATOMIC_ACQUIRE) || ctrl.io_buf_virt == nullptr ||
         ctrl.prp_list_virt == nullptr)
+    {
+        return -1;
+    }
+    if (!NvmeReclaimOrphan(ctrl, ctrl.io, wait))
     {
         return -1;
     }
@@ -2069,6 +2203,8 @@ void FreeControllerDmaResources(Controller& ctrl)
         q.cq_head = 0;
         q.expected_phase = 0;
         q.id = 0;
+        q.orphan = false;
+        q.orphan_cid = 0;
     };
     reset_queue_fields(ctrl.admin);
     reset_queue_fields(ctrl.io);
@@ -2679,6 +2815,7 @@ bool ReattachController(Controller& ctrl)
             ctrl.io.cq_head = 0u;
             ctrl.io.expected_phase = 1u;
             ctrl.io.id = 1u;
+            ctrl.io.orphan = false;
         }
 
         const u32 aqs0 = (ctrl.admin_queue_entries - 1u) & 0xFFFu;
@@ -2923,6 +3060,8 @@ void ResumeController(Controller& ctrl)
     ctrl.io.sq_tail = 0;
     ctrl.io.cq_head = 0;
     ctrl.io.expected_phase = 1;
+    // The disable at suspend aborted any orphaned panic-write command (DP-11).
+    ctrl.io.orphan = false;
 
     const u32 cc_pre = Reg32(ctrl, kRegCc);
     if ((cc_pre & kCcEnable) != 0u)
@@ -3231,6 +3370,7 @@ u64 NvmeDumpReservedLba()
 
 bool NvmePanicWriteDump(const u8* bytes, u64 len)
 {
+    __atomic_store_n(&g_panic_write_lock_busy, false, __ATOMIC_RELEASE);
     if (!NvmeWriteMutationAllowed(NvmeNoDiskWriteEnabled()))
     {
         g_panic_last_ok = false;
@@ -3285,9 +3425,11 @@ bool NvmePanicWriteFixJournal(const u8* bytes, u64 len)
     const u64 capped_len = (len > reserved_bytes) ? reserved_bytes : len;
     const bool prev_ok = g_panic_last_ok;
     const u64 prev_bytes = g_panic_last_bytes;
+    const bool prev_busy = __atomic_load_n(&g_panic_write_lock_busy, __ATOMIC_ACQUIRE);
     const u64 written = PanicWriteChunked(lba, bytes, capped_len);
     g_panic_last_ok = prev_ok;
     g_panic_last_bytes = prev_bytes;
+    __atomic_store_n(&g_panic_write_lock_busy, prev_busy, __ATOMIC_RELEASE);
     return written == capped_len;
 }
 
@@ -3299,6 +3441,11 @@ bool NvmePanicWriteSucceededLast()
 u64 NvmePanicLastWriteBytes()
 {
     return g_panic_last_bytes;
+}
+
+bool NvmePanicLastWriteDeviceBusy()
+{
+    return __atomic_load_n(&g_panic_write_lock_busy, __ATOMIC_ACQUIRE);
 }
 
 void NvmeInit()
@@ -3357,7 +3504,7 @@ void NvmeTeardown()
     {
         return ::duetos::power::SuspendVerdict::Ready;
     }
-    if (__atomic_load_n(&g_nvme_in_flight, __ATOMIC_ACQUIRE) != 0u || g_panic_write_active)
+    if (NvmeIoOrDumpWriteInFlight())
     {
         return ::duetos::power::SuspendVerdict::Refuse;
     }

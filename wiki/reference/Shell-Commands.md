@@ -311,7 +311,7 @@ All write-side FAT operations are admin-gated.
 | `mkfs <handle> ERASE` | Lay down a fresh FAT32 BPB on the named handle (DESTRUCTIVE, admin) |
 | `mkfs.duetfs <handle> ERASE` | Lay down a fresh DuetFS image on the named handle (DESTRUCTIVE, admin) |
 | `install <handle> INSTALL [--duetfs]` | Run the disk-installer pipeline: GPT (ESP / system / crash-dump) + FAT32 ESP format + system format (FAT32 default, DuetFS with `--duetfs`) + ESP grub.cfg stub + BOOTX64.EFI copy + auto-mount /esp + /system (DESTRUCTIVE, admin, ≥100 MiB minimum disk) |
-| `lastdump` | Last in-RAM minidump readout (signature + size) |
+| `lastdump` | Last in-RAM minidump readout (signature + size). Copies under the minidump emit claim: while a dump is being built or persisted it prints `a minidump is being written right now; try again`, and a crash dump on another CPU during the short copy is skipped (see [Logging-And-Tracing](../kernel/Logging-And-Tracing.md), Design-Decisions DP-12) |
 | `pe-triage [pid]` | Win32 PE first-run import report — unresolved IAT entries per process (no args = every process with misses) |
 | `caplog [count]` | Newest-first dump of the cap-gate denial ring (sequence, tick, pid, syscall #, missing cap). Counts of total calls / denies / dropped-from-ring print as a header. |
 

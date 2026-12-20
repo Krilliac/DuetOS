@@ -65,6 +65,7 @@ namespace
 PerfSample g_ring[kPerfRingCapacity] = {};
 u64 g_total = 0;
 u64 g_seq[kPerfRingCapacity] = {};
+[[maybe_unused]] u64 g_perf_base = 0; // production perf_profile.cpp: PerfReset base
 } // namespace
 
 #include "w3eg3_perf_publish_slot.inc"

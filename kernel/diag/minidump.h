@@ -98,18 +98,25 @@ void MinidumpSelfTest();
 /// namespace is online.
 void DiskPersistSelfTest();
 
-/// Read-back accessor for the last successfully-built minidump's
-/// byte range inside the static buffer. Used by future panic-time
-/// persistence consumers (a reserved-LBA disk writer, a
-/// network-pushed crash report, etc.) so the same bytes the
-/// debugcon path emitted can be re-shipped without re-walking
-/// the trap state.
+/// Result of ReadLastMinidump.
+enum class LastMinidumpRead : u8
+{
+    Ok,   ///< a dump was emitted this boot; *out_len is its size
+    None, ///< no dump in the buffer (none emitted, or a self-test overwrote it)
+    Busy, ///< a dump (or another reader) holds the buffer right now; retry
+};
+
+/// Read back the last emitted minidump (DP-12). Copies its first
+/// min(dst_cap, size) bytes into `dst` and stores the full size in
+/// `*out_len`. The copy runs under the same emit claim the dump writers take
+/// (and with IRQs off for its duration), so it never sees a half-rebuilt
+/// buffer; while a dump is in progress it returns Busy and copies nothing.
+/// `dst` may be nullptr when `dst_cap` is 0 (size only).
 ///
-/// Returns false (and clears `*out_*`) if no minidump has been
-/// built yet this boot. The pointer is stable until the next
-/// `EmitMinidump` / `EmitMinidumpFromTrapFrame` call — typical
-/// callers run on the panic path between the emit and the next
-/// reboot, so the lifetime is "uptime".
-bool AccessLastMinidump(const u8** out_bytes, u64* out_len);
+/// Ownership: the caller owns `dst`; nothing inside the kernel buffer is ever
+/// handed out. Context: task context (IRQs are restored to their prior state).
+/// A crash dump on another CPU that arrives during the copy is skipped with a
+/// log line, exactly as if a second dump were in progress.
+LastMinidumpRead ReadLastMinidump(u8* dst, u64 dst_cap, u64* out_len);
 
 } // namespace duetos::diag::minidump

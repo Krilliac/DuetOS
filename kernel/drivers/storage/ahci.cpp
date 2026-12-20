@@ -254,7 +254,6 @@ u32 g_port_count = 0;
 bool g_init_done = false;
 constinit bool g_ahci_suspended = false;
 constinit bool g_ahci_no_disk_write = false;
-constinit bool g_ahci_panic_write_active = false;
 constinit u32 g_ahci_in_flight = 0;
 constinit CachedCtrl g_ctrls[kMaxControllers] = {};
 
@@ -276,22 +275,52 @@ struct AhciIoFlightScope
     AhciIoFlightScope& operator=(const AhciIoFlightScope&) = delete;
 };
 
+// The CPU running the panic writer (AhciPanicWriteScope), or
+// kNoAhciPanicWriteCpu (B21, as nvme.cpp's g_panic_write_apic). Only that CPU
+// polls for slot-0 completion and, inside a real kernel panic, bypasses
+// p.lock / p.irq_lock: a ring-3 crash dump runs the writer while every other
+// CPU keeps doing normal (MSI-sleeping, lock-taking) I/O on every port. The
+// callers serialise the writers (minidump emit claim / real panic), and a
+// writer never migrates (trap context with IF=0, or the panic CPU).
+constexpr u32 kNoAhciPanicWriteCpu = 0xFFFFFFFFu;
+constinit u32 g_ahci_panic_write_apic = kNoAhciPanicWriteCpu;
+
+bool AhciPanicWriteOnThisCpu()
+{
+    const u32 owner = __atomic_load_n(&g_ahci_panic_write_apic, __ATOMIC_ACQUIRE);
+    return owner != kNoAhciPanicWriteCpu && owner == arch::LapicCurrentId();
+}
+
+// AhciPanicWriteScope's two halves, kept as functions so the host test
+// compiles the production owner-word updates instead of a copy.
+void AhciPanicWriteBegin()
+{
+    __atomic_store_n(&g_ahci_panic_write_apic, arch::LapicCurrentId(), __ATOMIC_RELEASE);
+}
+
+void AhciPanicWriteEnd()
+{
+    __atomic_store_n(&g_ahci_panic_write_apic, kNoAhciPanicWriteCpu, __ATOMIC_RELEASE);
+}
+
 struct AhciPanicWriteScope
 {
-    AhciPanicWriteScope() { g_ahci_panic_write_active = true; }
-    ~AhciPanicWriteScope() { g_ahci_panic_write_active = false; }
+    AhciPanicWriteScope() { AhciPanicWriteBegin(); }
+    ~AhciPanicWriteScope() { AhciPanicWriteEnd(); }
     AhciPanicWriteScope(const AhciPanicWriteScope&) = delete;
     AhciPanicWriteScope& operator=(const AhciPanicWriteScope&) = delete;
 };
 
-// True only while the panic writer runs inside a real kernel panic
-// (arch::PanicInProgress(): the panic CPU NMI-halts the others, which may have
-// died holding p.lock or p.irq_lock). A ring-3 crash minidump runs the same
-// writer on a live system, so every other CPU keeps taking the locks and the
-// writer itself only try-locks p.lock (trap context, IF=0: it must not sleep).
+// True only on the panic writer's own CPU while it runs inside a real kernel
+// panic (arch::PanicInProgress(): the panic CPU NMI-halts the others, which
+// may have died holding p.lock or p.irq_lock). Peer CPUs still running before
+// the NMI halt keep taking the locks and never take the panic-only offline
+// branch of Slot0FailedLocked. A ring-3 crash minidump runs the same writer on
+// a live system, so every other CPU keeps taking the locks and the writer
+// itself only try-locks p.lock (trap context, IF=0: it must not sleep).
 bool AhciPanicBypassLocks()
 {
-    return __atomic_load_n(&g_ahci_panic_write_active, __ATOMIC_ACQUIRE) && arch::PanicInProgress();
+    return AhciPanicWriteOnThisCpu() && arch::PanicInProgress();
 }
 
 enum class PanicPortLock : u8
@@ -1042,7 +1071,7 @@ bool IssueSlot0(Port& p, bool allow_irq)
     asm volatile("sfence" ::: "memory");
     Reg(port, kPortRegCi) = 1u << 0u;
 
-    const bool use_irq = allow_irq && !g_ahci_panic_write_active && ControllerUsesMsi(p.ctrl_idx);
+    const bool use_irq = allow_irq && !AhciPanicWriteOnThisCpu() && ControllerUsesMsi(p.ctrl_idx);
     const bool have_hpet = AhciHpetOnline();
     constexpr u64 kCommandBudgetMs = 30'000;
     const u64 deadline = have_hpet ? AhciHpetDeadlineMs(kCommandBudgetMs) : 0;
@@ -2834,6 +2863,8 @@ namespace
 
 constinit bool g_panic_last_ok = false;
 constinit u64 g_panic_last_bytes = 0;
+// Set when the last panic write skipped because p.lock was busy (DP-12).
+constinit bool g_panic_last_busy = false;
 
 Port* PanicPrimaryPort()
 {
@@ -2852,6 +2883,7 @@ u64 PanicWriteChunked(Port& p, u64 base_lba, const u8* bytes, u64 len, u64 reser
     AhciPanicWriteScope panic_scope;
     g_panic_last_ok = false;
     g_panic_last_bytes = 0;
+    g_panic_last_busy = false;
     if (!AhciWriteMutationAllowed(AhciNoDiskWriteEnabled()))
     {
         return 0;
@@ -2864,6 +2896,7 @@ u64 PanicWriteChunked(Port& p, u64 base_lba, const u8* bytes, u64 len, u64 reser
     PanicPortLockScope port_guard(p.lock);
     if (!port_guard.Acquired())
     {
+        g_panic_last_busy = true;
         core::LogWithValue(core::LogLevel::Warn, "drivers/ahci", "dump persist skipped: device busy; port", p.port_idx);
         return 0;
     }
@@ -2972,6 +3005,7 @@ u64 AhciDumpReservedLba()
 
 bool AhciPanicWriteDump(const u8* bytes, u64 len)
 {
+    g_panic_last_busy = false;
     if (!AhciWriteMutationAllowed(AhciNoDiskWriteEnabled()))
     {
         g_panic_last_ok = false;
@@ -3016,6 +3050,11 @@ bool AhciPanicWriteSucceededLast()
 u64 AhciPanicLastWriteBytes()
 {
     return g_panic_last_bytes;
+}
+
+bool AhciPanicLastWriteDeviceBusy()
+{
+    return g_panic_last_busy;
 }
 
 } // namespace duetos::drivers::storage

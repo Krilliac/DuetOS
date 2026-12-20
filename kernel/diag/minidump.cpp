@@ -757,11 +757,11 @@ u64 BuildMinidumpInto(const ContextRegs& regs, u32 exception_code)
 }
 } // namespace
 
-// Last successfully-built minidump's byte count. Reset to 0 by
-// `BuildMinidumpInto` on entry; set to the final cursor on exit.
-// Read-back via `AccessLastMinidump` so a panic-time disk
-// persistence layer can grab the same bytes the debugcon path
-// already pushed without re-running the build.
+// Last successfully-built minidump's byte count. Every build into g_buf
+// (crash dumps and the self-tests) zeroes it first under the emit claim, since
+// the build overwrites the previous dump's bytes; an emitted dump then sets it
+// to the final cursor. Read back only through `ReadLastMinidump`, which copies
+// under the same claim (DP-12).
 namespace
 {
 constinit u64 g_last_dump_bytes = 0;
@@ -794,6 +794,14 @@ void MinidumpEmitRelease(bool owner)
         __atomic_store_n(&g_emit_busy, false, __ATOMIC_RELEASE);
     }
 }
+
+// Reader side of the emit claim (DP-12): never takes g_buf over (a reader is
+// never the panic CPU's dump) and logs nothing. True = the caller owns the
+// claim and must MinidumpEmitRelease(true).
+bool MinidumpReadClaim()
+{
+    return !__atomic_exchange_n(&g_emit_busy, true, __ATOMIC_ACQ_REL);
+}
 } // namespace
 
 // Persist the freshly-built minidump bytes to the reserved
@@ -819,6 +827,14 @@ void PersistToDisk(u64 bytes)
         if (ok)
         {
             arch::SerialWrite("[minidump] disk persist OK (NVMe)\n");
+        }
+        else if (stor::NvmePanicLastWriteDeviceBusy())
+        {
+            // Outside a real panic the writer only try-locks the device; a
+            // busy device skips the persist, it has not failed (DP-12).
+            arch::SerialWrite("[minidump] disk persist SKIPPED (NVMe busy) bytes_written=");
+            arch::SerialWriteHex(stor::NvmePanicLastWriteBytes());
+            arch::SerialWrite("\n");
         }
         else
         {
@@ -849,6 +865,12 @@ void PersistToDisk(u64 bytes)
         {
             arch::SerialWrite("[minidump] disk persist OK (AHCI)\n");
         }
+        else if (stor::AhciPanicLastWriteDeviceBusy())
+        {
+            arch::SerialWrite("[minidump] disk persist SKIPPED (AHCI busy) bytes_written=");
+            arch::SerialWriteHex(stor::AhciPanicLastWriteBytes());
+            arch::SerialWrite("\n");
+        }
         else
         {
             arch::SerialWrite("[minidump] disk persist PARTIAL/FAILED bytes_written=");
@@ -868,6 +890,7 @@ void EmitMinidump(u64 rip, u64 rsp, u64 rbp, u32 exception_code)
         return;
     }
     const ContextRegs regs = RegsFromSoftPanic(rip, rsp, rbp);
+    g_last_dump_bytes = 0; // the build overwrites the previous dump
     const u64 bytes = BuildMinidumpInto(regs, exception_code);
     g_last_dump_bytes = bytes;
     arch::SerialWrite("[minidump] emitting ");
@@ -896,6 +919,7 @@ void EmitMinidumpFromTrapFrame(const arch::TrapFrame* frame, u32 exception_code)
         return;
     }
     const ContextRegs regs = RegsFromTrapFrame(frame);
+    g_last_dump_bytes = 0; // the build overwrites the previous dump
     const u64 bytes = BuildMinidumpInto(regs, exception_code);
     g_last_dump_bytes = bytes;
     arch::SerialWrite("[minidump] emitting ");
@@ -907,21 +931,43 @@ void EmitMinidumpFromTrapFrame(const arch::TrapFrame* frame, u32 exception_code)
     MinidumpEmitRelease(owner);
 }
 
-bool AccessLastMinidump(const u8** out_bytes, u64* out_len)
+LastMinidumpRead ReadLastMinidump(u8* dst, u64 dst_cap, u64* out_len)
 {
-    if (out_bytes == nullptr || out_len == nullptr)
+    if (out_len == nullptr)
     {
-        return false;
+        return LastMinidumpRead::None;
     }
-    if (g_last_dump_bytes == 0)
+    *out_len = 0;
+    if (dst == nullptr && dst_cap != 0)
     {
-        *out_bytes = nullptr;
-        *out_len = 0;
-        return false;
+        return LastMinidumpRead::None;
     }
-    *out_bytes = g_buf;
-    *out_len = g_last_dump_bytes;
-    return true;
+    // Copy under the emit claim with IRQs off, so the claim is held for the
+    // copy only: a crash dump arriving on another CPU meanwhile is skipped (it
+    // logs that), and one on this CPU cannot arrive at all.
+    const bool irqs_were_on = (arch::ReadRflags() & (1ULL << 9)) != 0;
+    arch::Cli();
+    if (!MinidumpReadClaim())
+    {
+        if (irqs_were_on)
+        {
+            arch::Sti();
+        }
+        return LastMinidumpRead::Busy;
+    }
+    const u64 len = g_last_dump_bytes;
+    const u64 n = (len < dst_cap) ? len : dst_cap;
+    for (u64 i = 0; i < n; ++i)
+    {
+        dst[i] = g_buf[i];
+    }
+    MinidumpEmitRelease(/*owner=*/true);
+    if (irqs_were_on)
+    {
+        arch::Sti();
+    }
+    *out_len = len;
+    return (len == 0) ? LastMinidumpRead::None : LastMinidumpRead::Ok;
 }
 
 void MinidumpSelfTest()
@@ -930,7 +976,8 @@ void MinidumpSelfTest()
     // debugcon file stays empty for clean boots. Synthetic
     // ContextRegs covers every CONTEXT field so the writer's
     // full GPR + segment plumbing is exercised at boot.
-    // g_buf is shared with a ring-3 crash dump on another CPU.
+    // g_buf is shared with a ring-3 crash dump on another CPU, so the build
+    // runs under the emit claim (busy: SKIP, g_buf untouched).
     bool owner = false;
     if (!MinidumpEmitClaim(&owner))
     {
@@ -947,6 +994,9 @@ void MinidumpSelfTest()
     synth.cs = 0x08;
     synth.ds = 0x10;
     synth.ss = 0x10;
+    // The synthetic build overwrites g_buf: whatever dump was there is gone,
+    // and `lastdump` must not present these bytes as a crash.
+    g_last_dump_bytes = 0;
     (void)BuildMinidumpInto(synth, /*exception_code=*/0xC0000005);
 
     // Verify the magic bytes at offset 0..3.
@@ -1023,11 +1073,18 @@ void DiskPersistSelfTest()
     synth.ds = 0x10;
     synth.ss = 0x10;
     synth.rflags = 0x202;
+    g_last_dump_bytes = 0; // the build overwrites the previous dump
     const u64 disk_bytes = BuildMinidumpInto(synth, /*exception_code=*/0xC0000005);
     if (nvme_reserved)
     {
         const bool persisted = stor::NvmePanicWriteDump(g_buf, disk_bytes);
-        if (!persisted)
+        if (!persisted && stor::NvmePanicLastWriteDeviceBusy())
+        {
+            // Another task held the device (the writer only try-locks): a
+            // skip, not a regression in the panic-write path (DP-12).
+            arch::SerialWrite("[minidump] disk-persist self-test SKIP (NVMe busy)\n");
+        }
+        else if (!persisted)
         {
             arch::SerialWrite("[minidump] disk-persist self-test FAIL (NVMe) bytes_written=");
             arch::SerialWriteHex(stor::NvmePanicLastWriteBytes());
@@ -1045,7 +1102,11 @@ void DiskPersistSelfTest()
     if (ahci_reserved)
     {
         const bool persisted = stor::AhciPanicWriteDump(g_buf, disk_bytes);
-        if (!persisted)
+        if (!persisted && stor::AhciPanicLastWriteDeviceBusy())
+        {
+            arch::SerialWrite("[minidump] disk-persist self-test SKIP (AHCI busy)\n");
+        }
+        else if (!persisted)
         {
             arch::SerialWrite("[minidump] disk-persist self-test FAIL (AHCI) bytes_written=");
             arch::SerialWriteHex(stor::AhciPanicLastWriteBytes());
@@ -1060,10 +1121,8 @@ void DiskPersistSelfTest()
             arch::SerialWrite("\n");
         }
     }
-    // Clear the success flag + bytes so `lastdump` from the
-    // shell doesn't claim a real panic landed when only the
-    // self-test wrote.
-    g_last_dump_bytes = 0;
+    // `lastdump` must not claim a real panic landed when only the
+    // self-test wrote (g_last_dump_bytes was zeroed before the build).
     MinidumpEmitRelease(owner);
 }
 

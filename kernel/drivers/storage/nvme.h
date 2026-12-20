@@ -329,6 +329,13 @@ bool NvmePanicWriteSucceededLast();
 /// disk hits a write error part-way through.
 u64 NvmePanicLastWriteBytes();
 
+/// True iff the most recent `NvmePanicWriteDump` call stopped because the
+/// device was busy (DP-12): outside a real panic the writer only try-locks the
+/// staging / queue / admin locks (trap context, IF=0), and a held lock, or a
+/// command still outstanding from an earlier timed-out dump write, skips the
+/// persist. That is a skip, not a device failure.
+bool NvmePanicLastWriteDeviceBusy();
+
 /// First LBA of the reserved fix-journal region — the second
 /// half of the crash-dump reservation. The minidump owns the
 /// first half (2 MiB at v0); the fix journal owns the back half.
