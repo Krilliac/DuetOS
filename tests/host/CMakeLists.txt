@@ -8973,5 +8973,7 @@ target_sources(test_runtime_checker_ram_bootsector PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/block.cpp"
     host_stub_dma_device.cpp
 )
+host_kernel_function(runtime_checker_ram_bootsector diag/runtime_checker.cpp "u64 HashSector" rdbs_hash_sector)
 host_kernel_function(runtime_checker_ram_bootsector diag/runtime_checker.cpp "void CaptureMissingDiskBaselines" rdbs_capture_missing_disk_baselines)
+host_kernel_function(runtime_checker_ram_bootsector diag/runtime_checker.cpp "void RebaselineInstallGrantSectorsLocked" rdbs_rebaseline_install_grant_sectors_locked)
 host_kernel_function(runtime_checker_ram_bootsector diag/runtime_checker.cpp "bool CheckBootSectors" rdbs_check_boot_sectors)

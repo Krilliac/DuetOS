@@ -494,8 +494,10 @@ void TestStateMachine()
     s.NoteAuthorizedHash(1, 7, 9, 0, 42);
     s.NoteAuthorizedHash(1, 7, 9, 2, 42); // not a guarded LBA: ignored
     EXPECT_FALSE(s.TakeMark(1, 0, nullptr));
-    EXPECT_TRUE(s.TakeMark(1, 0, &out));
+    u32 out_gen = 0;
+    EXPECT_TRUE(s.TakeMark(1, 0, &out, &out_gen));
     EXPECT_EQ(out, 42u);
+    EXPECT_EQ(out_gen, 7u);
     EXPECT_FALSE(s.TakeMark(1, 0, &out)); // consumed
     EXPECT_FALSE(s.TakeMark(1, 2, &out));
     s.NoteAuthorizedHash(1, 7, 9, 1, 7);

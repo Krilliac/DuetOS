@@ -480,8 +480,10 @@ void RestoreKernelTextPatch()
 
 // Remembered state for the bootkit attack's two-phase
 // modify / restore. `g_boot_dev` is the handle whose LBA 0 got
-// the bad byte; `g_boot_saved_byte` is what was there before.
+// the bad byte (pinned to `g_boot_dev_gen`); `g_boot_saved_byte`
+// is what was there before.
 constinit u32 g_boot_dev = 0xFFFFFFFFu;
+constinit u32 g_boot_dev_gen = 0;
 constinit u8 g_boot_saved_byte = 0;
 
 // Handles CheckBootSectors can baseline (kMaxBlockDevicesForHealth in
@@ -493,6 +495,8 @@ constexpr u32 kBootTargetMaxHandles = 32;
 bool IsBootSectorTarget(u32 i)
 {
     if (i >= kBootTargetMaxHandles)
+        return false;
+    if (!drivers::storage::BlockDeviceIsAlive(i))
         return false;
     if (drivers::storage::BlockDeviceIsPartition(i) || drivers::storage::BlockDeviceIsRamBacked(i))
         return false;
@@ -518,6 +522,11 @@ bool PrecheckBootSector()
 
 void AttackBootSector()
 {
+    // Ensure any freshly reattached whole-disk slot is baselined BEFORE we
+    // corrupt its LBA 0; otherwise RuntimeCheckerScan would capture our
+    // mutated byte as the baseline (FailNoDetect) and alert after restore.
+    core::RuntimeCheckerCaptureMissingDiskBaselines();
+
     // Simulate a bootkit writing its shim to LBA 0 on a whole-disk
     // handle (skipping partition views, matching CheckBootSectors in
     // runtime_checker.cpp). If a prior run already escalated the
@@ -532,8 +541,14 @@ void AttackBootSector()
         // detected and could corrupt a live self-test disk.
         if (!IsBootSectorTarget(i))
             continue;
+        const u32 gen = drivers::storage::BlockDeviceGeneration(i);
+        if (gen == 0u)
+            continue;
         const i32 rc_read = drivers::storage::BlockDeviceRead(i, 0, 1, g_attack_scratch);
         if (rc_read != 0)
+            continue;
+        if (!drivers::storage::BlockDeviceIsAlive(i) || drivers::storage::BlockDeviceGeneration(i) != gen ||
+            drivers::storage::BlockDeviceSectorSize(i) != sizeof(g_attack_scratch))
             continue;
         g_boot_saved_byte = g_attack_scratch[0];
         g_attack_scratch[0] = u8(~g_boot_saved_byte);
@@ -546,6 +561,7 @@ void AttackBootSector()
         if (rc_write == 0)
         {
             g_boot_dev = i;
+            g_boot_dev_gen = gen;
             return;
         }
     }
@@ -554,6 +570,18 @@ void RestoreBootSector()
 {
     if (g_boot_dev == 0xFFFFFFFFu)
         return;
+    const u32 dev = g_boot_dev;
+    const u32 gen = g_boot_dev_gen;
+    g_boot_dev = 0xFFFFFFFFu;
+    g_boot_dev_gen = 0;
+    // Refuse to drop the write guard or write g_attack_scratch[512] if the
+    // attacked slot detached, rotated to another disk, or changed sector size.
+    if (gen == 0u || !drivers::storage::BlockDeviceIsAlive(dev) ||
+        drivers::storage::BlockDeviceGeneration(dev) != gen ||
+        drivers::storage::BlockDeviceSectorSize(dev) != sizeof(g_attack_scratch))
+    {
+        return;
+    }
     // The blockguard may have escalated to Deny by the time we
     // restore — but it was Advisory when the attack ran, so the
     // disk state differs from the baseline. A Deny-mode restore
@@ -565,10 +593,13 @@ void RestoreBootSector()
     if (saved_mode == drivers::storage::WriteGuardMode::Deny)
         drivers::storage::BlockWriteGuardSetMode(drivers::storage::WriteGuardMode::Advisory);
     g_attack_scratch[0] = g_boot_saved_byte;
-    (void)drivers::storage::BlockDeviceWrite(g_boot_dev, 0, 1, g_attack_scratch);
+    if (drivers::storage::BlockDeviceIsAlive(dev) && drivers::storage::BlockDeviceGeneration(dev) == gen &&
+        drivers::storage::BlockDeviceSectorSize(dev) == sizeof(g_attack_scratch))
+    {
+        (void)drivers::storage::BlockDeviceWrite(dev, 0, 1, g_attack_scratch);
+    }
     if (saved_mode == drivers::storage::WriteGuardMode::Deny)
         drivers::storage::BlockWriteGuardSetMode(drivers::storage::WriteGuardMode::Deny);
-    g_boot_dev = 0xFFFFFFFFu;
 }
 
 // ---- ransomware FS write-rate flood ----

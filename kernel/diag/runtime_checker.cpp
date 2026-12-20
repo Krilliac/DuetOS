@@ -845,13 +845,12 @@ bool CheckSyscallMsrs()
     return ok;
 }
 
-// FNV-1a over a 512-byte sector buffer. Same hash family as
-// the IDT/GDT/.text checkers so operators can cross-reference.
-u64 HashSector(const u8* p)
+// FNV-1a over a full native sector buffer (`sector_size` bytes, 512..4096).
+// Same hash family as the IDT/GDT/.text checkers so operators can cross-reference,
+// and shares InstallGrantHashBytes with 512-byte install-grant marks.
+u64 HashSector(const u8* p, u32 sector_size)
 {
-    // One definition shared with the install grant, which records the hash of
-    // the sector it authorized with the same function.
-    return drivers::storage::InstallGrantHashSector(p);
+    return drivers::storage::InstallGrantHashBytes(p, sector_size);
 }
 
 // Populate missing per-device boot-sector hashes AND arm the
@@ -886,19 +885,26 @@ void CaptureMissingDiskBaselines(bool ensure_advisory_mode)
         if (!drivers::storage::BlockDeviceIsAlive(i))
             continue;
         const u32 sector_size = drivers::storage::BlockDeviceSectorSize(i);
-        if (sector_size == 0 || sector_size > sizeof(g_health_scratch))
+        if (sector_size < 512u || sector_size > sizeof(g_health_scratch))
             continue;
         const u32 gen = drivers::storage::BlockDeviceGeneration(i);
-        if (g_baseline_disk_gen[i] != gen)
+        if (gen == 0u)
+            continue;
+        auto clear_slot = [&]()
         {
-            // Slot reused by a different device: forget the old occupant's
-            // baseline so this device is baselined (and guarded) afresh.
             for (u32 l = 0; l < 2; ++l)
             {
                 g_baseline_disk_hash[i][l] = 0;
                 g_baseline_disk_valid[i][l] = false;
                 g_baseline_disk_attempted[i][l] = false;
             }
+            g_baseline_disk_gen[i] = 0;
+        };
+        if (g_baseline_disk_gen[i] != gen)
+        {
+            // Slot reused by a different device: forget the old occupant's
+            // baseline so this device is baselined (and guarded) afresh.
+            clear_slot();
             g_baseline_disk_gen[i] = gen;
         }
         for (u32 lba = 0; lba < 2; ++lba)
@@ -907,33 +913,36 @@ void CaptureMissingDiskBaselines(bool ensure_advisory_mode)
                 continue;
             g_baseline_disk_attempted[i][lba] = true;
             const i32 rc = drivers::storage::BlockDeviceRead(i, lba, 1, g_health_scratch);
-            if (rc == 0 && drivers::storage::BlockDeviceGeneration(i) != gen)
+            if (!drivers::storage::BlockDeviceIsAlive(i) || drivers::storage::BlockDeviceGeneration(i) != gen)
             {
-                // Swapped mid-read: the sector may belong to the next
-                // occupant. Retry under the new generation next scan.
-                g_baseline_disk_attempted[i][lba] = false;
-                g_baseline_disk_gen[i] = 0;
+                // Detached or swapped mid-read (regardless of rc): drop both
+                // LBAs and reset gen to 0 so the next occupant is baselined afresh.
+                clear_slot();
                 break;
             }
             if (rc == 0)
             {
-                g_baseline_disk_hash[i][lba] = HashSector(g_health_scratch);
+                const u64 h = HashSector(g_health_scratch, sector_size);
+                // Arm the write guard atomically against `gen`. Two rules per
+                // device — LBA 0 (MBR / protective MBR) and LBA 1 (GPT primary
+                // header). If the slot detached/rotated before we took the slot
+                // lock (or the rule table is full), clear the slot so we never
+                // record an unguarded baseline or leave a stale rule behind.
+                if (!drivers::storage::BlockWriteGuardAddRuleForGeneration(
+                        i, gen, lba, 1, (lba == 0) ? "MBR / protective MBR" : "GPT primary header"))
+                {
+                    clear_slot();
+                    break;
+                }
+                g_baseline_disk_hash[i][lba] = h;
                 g_baseline_disk_valid[i][lba] = true;
-                // Arm the write guard. Two rules per device — LBA 0
-                // (MBR / protective MBR) and LBA 1 (GPT primary header).
-                // A future enhancement adds the last two LBAs (GPT
-                // backup header + backup table) once we teach the block
-                // layer how to compute a device's trailing offsets.
-                drivers::storage::BlockWriteGuardAddRule(i, lba, 1,
-                                                         (lba == 0) ? "MBR / protective MBR" : "GPT primary header");
                 any_new = true;
             }
         }
     }
-    if ((ensure_advisory_mode || any_new) &&
-        drivers::storage::BlockWriteGuardMode() == drivers::storage::WriteGuardMode::Off)
+    if (ensure_advisory_mode || any_new)
     {
-        drivers::storage::BlockWriteGuardSetMode(drivers::storage::WriteGuardMode::Advisory);
+        (void)drivers::storage::BlockWriteGuardPromoteOffToAdvisory();
     }
 }
 
@@ -947,19 +956,47 @@ void CaptureDiskBaselines()
 // holds g_boot_sector_lock. Touches only `handle`'s LBA 0/1.
 void RebaselineInstallGrantSectorsLocked(u32 handle)
 {
+    auto clear_slot = [&]()
+    {
+        for (u32 l = 0; l < 2; ++l)
+        {
+            g_baseline_disk_hash[handle][l] = 0;
+            g_baseline_disk_valid[handle][l] = false;
+            g_baseline_disk_attempted[handle][l] = false;
+        }
+        g_baseline_disk_gen[handle] = 0;
+    };
     for (u32 lba = 0; lba < 2; ++lba)
     {
         u64 written = 0;
-        if (!drivers::storage::BlockInstallAuthorizedHashTake(handle, lba, &written))
+        u32 mark_gen = 0;
+        if (!drivers::storage::BlockInstallAuthorizedHashTake(handle, lba, &written, &mark_gen))
             continue; // no authorized write landed at this LBA
         // Rules (hence grant-waived writes) exist only for baselined handles,
         // which are all below the table cap; a mark beyond it has no slot.
         if (handle >= kMaxBlockDevicesForHealth)
             continue;
+        // Verify generation identity and 512-byte sector geometry before reading:
+        // an unplug/reattach race must never stamp the new occupant's generation
+        // onto the previous occupant's sibling LBA hash.
+        if (mark_gen == 0u || !drivers::storage::BlockDeviceIsAlive(handle) ||
+            drivers::storage::BlockDeviceSectorSize(handle) != 512u ||
+            drivers::storage::BlockDeviceGeneration(handle) != mark_gen)
+        {
+            clear_slot();
+            return;
+        }
         const i32 rc = drivers::storage::BlockDeviceRead(handle, lba, 1, g_health_scratch);
+        if (!drivers::storage::BlockDeviceIsAlive(handle) ||
+            drivers::storage::BlockDeviceSectorSize(handle) != 512u ||
+            drivers::storage::BlockDeviceGeneration(handle) != mark_gen)
+        {
+            clear_slot();
+            return;
+        }
         if (rc == 0)
         {
-            const u64 now = HashSector(g_health_scratch);
+            const u64 now = drivers::storage::InstallGrantHashSector(g_health_scratch);
             if (now != written)
             {
                 arch::SerialWrite("[health] boot sector differs from the install-grant write: dev=");
@@ -975,7 +1012,21 @@ void RebaselineInstallGrantSectorsLocked(u32 handle)
                 continue;
             }
         }
-        g_baseline_disk_gen[handle] = drivers::storage::BlockDeviceGeneration(handle);
+        // Confirm the generation is still live and armed under g_slots_lock
+        // before committing the re-baselined hash (deduplicates existing rule).
+        if (!drivers::storage::BlockWriteGuardAddRuleForGeneration(
+                handle, mark_gen, lba, 1, (lba == 0) ? "MBR / protective MBR" : "GPT primary header"))
+        {
+            clear_slot();
+            return;
+        }
+        if (g_baseline_disk_gen[handle] != mark_gen)
+        {
+            // Clear both LBAs first so a single-LBA grant write can never pair
+            // mark_gen with an older occupant's sibling LBA hash.
+            clear_slot();
+            g_baseline_disk_gen[handle] = mark_gen;
+        }
         g_baseline_disk_hash[handle][lba] = written;
         g_baseline_disk_valid[handle][lba] = true;
         g_baseline_disk_attempted[handle][lba] = true;
@@ -1025,19 +1076,22 @@ bool CheckBootSectors()
         // re-baselines the new occupant.
         if (!drivers::storage::BlockDeviceIsAlive(i))
             continue;
+        const u32 sector_size = drivers::storage::BlockDeviceSectorSize(i);
+        if (sector_size < 512u || sector_size > sizeof(g_health_scratch))
+            continue;
         const u32 gen = drivers::storage::BlockDeviceGeneration(i);
-        if (g_baseline_disk_gen[i] != gen)
+        if (gen == 0u || g_baseline_disk_gen[i] != gen)
             continue;
         for (u32 lba = 0; lba < 2; ++lba)
         {
             if (!g_baseline_disk_valid[i][lba])
                 continue;
             const i32 rc = drivers::storage::BlockDeviceRead(i, lba, 1, g_health_scratch);
+            if (!drivers::storage::BlockDeviceIsAlive(i) || drivers::storage::BlockDeviceGeneration(i) != gen)
+                break; // detached or swapped mid-read; the next scan re-baselines
             if (rc != 0)
                 continue;
-            if (drivers::storage::BlockDeviceGeneration(i) != gen)
-                break; // swapped mid-read; the next scan re-baselines
-            const u64 now = HashSector(g_health_scratch);
+            const u64 now = HashSector(g_health_scratch, sector_size);
             if (now != g_baseline_disk_hash[i][lba])
             {
                 // The disk installer's own PMBR / GPT header write is
@@ -1977,6 +2031,14 @@ void RuntimeCheckerTeardown()
 void RuntimeCheckerCaptureMissingDiskBaselines()
 {
     BootSectorLockScope lock(/*wait=*/true);
+    CaptureMissingDiskBaselines(/*ensure_advisory_mode=*/false);
+}
+
+void RuntimeCheckerTryCaptureMissingDiskBaselines()
+{
+    BootSectorLockScope lock(/*wait=*/false);
+    if (!lock.ok)
+        return;
     CaptureMissingDiskBaselines(/*ensure_advisory_mode=*/false);
 }
 
