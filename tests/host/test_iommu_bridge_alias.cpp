@@ -398,6 +398,27 @@ void TestDetachRetryReleasesClaim()
     EXPECT_EQ(u32{IommuDmaAliasDomainForHostTest(0u)}, 0u);
 }
 
+// A function behind a bridge faults with its alias id; the fault is still
+// found under the function's own id (the AHCI DMA fault probe looks it up
+// that way). Pre-fix IommuLastFaultFor matched the faulting id only.
+void TestAliasFaultFoundUnderOwner()
+{
+    ASSERT_TRUE(SetUp());
+    IommuSetDmaAliasForHostTest(0x0608u, 0x0500u);
+    auto h = DmaOpsAttach(0u, 0x06u, 0x01u, 0u, "test-a");
+    ASSERT_TRUE(h.has_value());
+    IommuFaultInfo info{};
+    EXPECT_FALSE(IommuLastFaultFor(0x0608u, &info));
+
+    IommuFaultRecord(IommuVendor::Intel, 0u, 0x0500u, kBufOther, 6u, true);
+    (void)IommuFaultPoll();
+    EXPECT_TRUE(IommuLastFaultFor(0x0608u, &info));
+    EXPECT_EQ(info.addr, kBufOther);
+    EXPECT_EQ(u32{info.sid}, 0x0500u); // the record keeps the id that faulted
+    // An unrelated function does not see it.
+    EXPECT_FALSE(IommuLastFaultFor(0x0700u, &info));
+}
+
 } // namespace
 
 int main()
@@ -412,5 +433,6 @@ int main()
     TestRealResolverAliasStillAttaches();
     TestTopologyBusyRefused();
     TestDetachRetryReleasesClaim();
+    TestAliasFaultFoundUnderOwner();
     return ::duetos_host_test::finish_main("test_iommu_bridge_alias");
 }

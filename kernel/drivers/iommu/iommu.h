@@ -619,7 +619,9 @@ void IommuSetFaultTagResolver(IommuFaultTagResolver resolver);
 /// records consumed.
 u32 IommuFaultPoll();
 
-/// Most recent fault recorded from requester `bdf` (any vendor, segment 0).
+/// Most recent fault recorded from requester `bdf` (any vendor, segment 0),
+/// or from the alias id its DMA attach claimed (a function behind a bridge
+/// faults with the alias id), whichever is more recent.
 bool IommuLastFaultFor(u16 bdf, IommuFaultInfo* out);
 
 /// Ring records lost to overrun since boot.

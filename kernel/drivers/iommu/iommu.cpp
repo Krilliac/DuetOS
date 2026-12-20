@@ -2495,6 +2495,19 @@ u16 AliasOwnerSid(u16 segment, u16 sid)
     return sid;
 }
 
+// Alias id a live attach of (segment, bdf) claimed and mirrors, or `bdf`
+// itself when it has none.
+u16 ClaimedAliasOf(u16 segment, u16 bdf)
+{
+    AliasLockGuard g;
+    for (const DmaIdClaim& c : g_dma_id_claims)
+    {
+        if (c.used && c.alias_domain != 0u && c.segment == segment && c.device_bdf == bdf)
+            return c.alias_bdf;
+    }
+    return bdf;
+}
+
 // Record an id the legacy-identity walk gave identity. False when it is
 // already recorded or claimed, or the table is full (the walk then leaves an
 // alias without identity rather than share it).
@@ -3244,12 +3257,18 @@ bool IommuLastFaultFor(u16 bdf, IommuFaultInfo* out)
 {
     if (out == nullptr)
         return false;
+    // A function behind a bridge faults with its alias id: look that up first
+    // (g_alias_lock, released before g_fault_lock; never nested).
+    const u16 alias = ClaimedAliasOf(0u, bdf);
 #if defined(DUETOS_HOST_TEST)
     std::lock_guard<std::mutex> fault_guard_(g_fault_lock);
 #else
     sync::SpinLockGuard fault_guard_(g_fault_lock);
 #endif
     const FaultSource* src = FaultSourceForLocked(0u, bdf, /*create=*/false);
+    const FaultSource* alias_src = (alias != bdf) ? FaultSourceForLocked(0u, alias, /*create=*/false) : nullptr;
+    if (src == nullptr || (alias_src != nullptr && alias_src->last_use > src->last_use))
+        src = alias_src; // the more recent of the two
     if (src == nullptr)
         return false;
     *out = src->last;
