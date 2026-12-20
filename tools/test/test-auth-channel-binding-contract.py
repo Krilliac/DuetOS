@@ -716,16 +716,24 @@ class AuthChannelBindingContract(unittest.TestCase):
             owner = [name for pos, name in defs if pos < m.start()]
             self.assertTrue(owner and re.fullmatch(r"Broker\w*SelfTest|BindPromptAnswerAfterSessionSwap", owner[-1]),
                             f"broker.cpp AuthLogout() outside a Broker*SelfTest body or its prompt hook (in {owner[-1] if owner else '?'})")
-        sas = BOOT_TASKS.index("if (ctrl && alt && (ev.code == 'k' || ev.code == 'K'))")
-        # The first `continue;` is the Remote-input refusal branch; the chord's own
-        # work (logout + history wipe) ends at the second.
-        refusal_end = BOOT_TASKS.index("continue;", sas)
-        sas_body = BOOT_TASKS[sas : BOOT_TASKS.index("continue;", refusal_end + 1)]
+        # The lock body is one function with two callers: the Ctrl+Alt+K chord
+        # and "lock" on the Ctrl+Alt+Del secure screen.
+        sas = BOOT_TASKS.index("void LockScreenFromKeyboard()\n{")
+        sas_body = BOOT_TASKS[sas : BOOT_TASKS.index("\n}\n", sas)]
         self.assertIn("duetos::core::AuthLogout();", sas_body)
         self.assertIn("duetos::core::ShellHistorySecureWipe();", sas_body)
         self.assertLess(sas_body.index("duetos::core::AuthLogout();"),
                         sas_body.index("duetos::core::ShellHistorySecureWipe();"))
-        self.assertIn("secure attention sequence", BOOT_TASKS[sas - 800 : sas])
+        self.assertIn("secure attention sequence", BOOT_TASKS[sas - 1200 : sas])
+        chord = BOOT_TASKS.index("if (ctrl && alt && (ev.code == 'k' || ev.code == 'K'))")
+        # The first `continue;` is the Remote-input refusal branch (L07); the
+        # chord's own work (LockScreenFromKeyboard) ends at the second.
+        refusal_end = BOOT_TASKS.index("continue;", chord)
+        self.assertIn("SecureAttentionChordAllowed(ev.source)", BOOT_TASKS[chord:refusal_end])
+        self.assertNotIn("LockScreenFromKeyboard();", BOOT_TASKS[chord:refusal_end])
+        self.assertIn("LockScreenFromKeyboard();", BOOT_TASKS[refusal_end : BOOT_TASKS.index("continue;", refusal_end + 1)])
+        sak = BOOT_TASKS.index("if (ev.code == kKeySecureAttention)")
+        self.assertIn("LockScreenFromKeyboard();", BOOT_TASKS[sak : BOOT_TASKS.index("continue;", sak)])
         broker = (KERNEL_DIR / "security/broker.cpp").read_text(encoding="utf-8")
         tail = broker[broker.index("BrokerSetPromptHook(nullptr);") :]
         self.assertLess(tail.index("not the desktop logout rule"), tail.index("if (!had_session)"))
@@ -742,7 +750,10 @@ class AuthChannelBindingContract(unittest.TestCase):
         self.assertIn("req.origin, pw, sizeof(pw))", body(broker, "BrokerOutcome BrokerRequestElevation("))
         self.assertIn("StrCopyBounded(g_deferred.origin, origin", broker)
         self.assertIn("RunPrompt(reason_local, origin_local,", body(broker, "bool BrokerKbdReaderPumpDeferred()"))
-        self.assertIn('"FROM:"', body(broker, "bool DefaultPromptGui("))
+        # The GUI prompt paints through PaintGuiPrompt (normal panel and the
+        # Ctrl+Alt+Del secure screen share it); the origin reaches it in the view.
+        self.assertIn('"FROM:"', body(broker, "void PaintGuiPrompt("))
+        self.assertIn("view.origin = origin;", body(broker, "bool DefaultPromptGui("))
         self.assertIn('"[elevate] requested from "', body(broker, "bool DefaultPromptCli("))
 
     def test_guard_prompt_reads_one_snapshot(self) -> None:

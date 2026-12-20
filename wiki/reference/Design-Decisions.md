@@ -18295,3 +18295,45 @@ Rejected:
 
 Rejected:
 - Running encapsulation inline in the stack egress hook: it would take the UDP/ARP path under the caller's TCP/UDP locks.
+
+### Keyboard input: rollover reports carry no state, per-key PS/2 modifiers, one leaf lock for the shell's live line (2026-12-20, LG-input-keyboard)
+
+**B42.** A USB boot report whose key slots are all `0x01` (ErrorRollOver) was diffed like any other report, so every held key was released and then pressed again on the next good report. Such a report is now ignored: no events, and the previous report is kept (`HidKeyboardBootReportStep`; the Bluetooth HID path does the same).
+
+**B43.** PS/2 kept one flag per modifier, so releasing the right Shift cleared Shift while the left one was still held. Each physical modifier key has its own bit (`Ps2ModifierState`).
+
+**B3.** The keyboard reader, the COM1 pump, the Terminal app and tab completion all changed `g_input` / `g_len` with no lock, relying on x86 store ordering. Two backspaces on a one-character line could take `g_len` to `0xFFFFFFFF` and index outside the buffer. The live line now has a leaf spinlock, `g_input_lock` (order `g_history_lock` -> `g_input_lock`): every write, and every read except two `g_len` peeks that are harmless when stale, runs under it. It is never held across console output or a call that can block.
+
+Rejected:
+- Releasing all keys on a rollover report: that is the bug; the keys are still held.
+- Clearing the modifier on the release of either key and re-deriving it from a later make code: the still-held key sends no new make code, so Shift would stay off.
+- Holding `g_history_lock` over every feeder edit: it is held across history walks and the session switch; a per-character edit would contend with them, and the feeders echo to the console, which must not run under a spinlock.
+- A lock-free compare-and-swap on `g_len`: the character store and the length change must be one step for the secret-mask echo and the submit snapshot; CAS on the length alone leaves a window where the slot is claimed but not yet written.
+
+### Secure Attention Key is reserved in `Ps2KeyboardReadEvent`, and the secure screen takes over `DesktopCompose` (2026-12-20, LG-input-keyboard)
+
+Ctrl+Alt+Del becomes `kKeySecureAttention` in the last step of `Ps2KeyboardReadEvent`, the one function all key consumers read from, and the keyboard reader handles it before any overlay or hotkey. The secure screen is a painter that `DesktopCompose` calls instead of composing windows while it is registered. Inside a broker prompt the key moves the prompt onto that screen and wipes what was typed. Detail: [RBAC and Elevation](../security/RBAC-and-Elevation.md#secure-attention-key-ctrlaltdel).
+
+Rejected:
+- Detecting the chord in the PS/2 scan-code decoder only (the Roadmap's wording): USB, Bluetooth and virtio-input keyboards inject decoded events and would not raise it. The filter sits after both sources, at the PS/2 driver's read function.
+- Detecting it in each driver before injection: three more places to keep right, and the inject ring would then carry a code an injector could forge.
+- Letting remote input raise it: the key's meaning is "a person at this machine asks"; a drsh client can already paint what it likes on its own display.
+- Letting the on-screen keyboard raise it (review fix): the pointer that types on it has no provenance, and the drsh desktop channel feeds the same mouse queue, so a remote client could raise the key and then nobody without a physical keyboard could leave the keyboard-only secure screen. Its events carry `kKeySourceOnScreen`, which the filter and the secure screen do not accept. A kernel-drawn pointer exit on the secure screen was the alternative; it would let that same untracked pointer act on the screen.
+- A time limit to end the swallow window after a lost Delete release: the filter is a pure value type with no clock. A local event showing Ctrl or Alt up ends the window instead.
+- A top z-layer window for the prompt: a window is composed with the others and a full-screen surface or a later direct blit can still cover it; taking over the compose path cannot be out-ordered by a window.
+- Rewriting the secure screen's lock choice into a Ctrl+Alt+K event: overlays and the deferred-prompt pump run before the hotkey and could consume it. The lock body is a function (`LockScreenFromKeyboard`) both callers use.
+- Keeping what was typed when the prompt moves to the secure screen: those characters were entered before the user had verified the prompt.
+- Letting a remote or on-screen key cancel a prompt that is on the secure screen (review fix, cycle 2): Esc there hands the framebuffer back to the desktop, so a drsh client could take the screen down right after the user's Ctrl+Alt+Del and a full-screen window could then show a copy of the prompt. On the secure screen the prompt drops every non-local key (`SecurePromptActsOnKey`); the v0 modal prompt is unchanged, because a remote admin answering an ordinary elevation over drsh still needs it.
+- Painting the secure screen straight onto the live framebuffer and only dropping the compositor's snapshot on exit (review fix, cycle 3): the direct paint was the bug (the content diff cannot see it, so the desktop compose left the title bar on screen), and a paint that skips `FramebufferPresent` never reaches a scanout that needs a flush. Every paint is a composed and presented frame (`SecureScreenPaintComposed`); the snapshot drop on exit (`SecureScreenForceFullRepaint`) is kept as a second guard, not as the fix.
+- Reserving room in the inject ring for local keyboards (review, cycle 3): evicting from the middle of the ring reorders nothing but needs a provenance-aware eviction policy in an IRQ-context path shared by every injector. The limit (a flood can drop a USB or Bluetooth keyboard's chord press; PS/2 is not affected) is documented instead.
+- Mapping the HID keypad Del (usage `0x63`) to `kKeyDelete` in the HID usage table, with or without a look at the report's modifier byte (review fix, cycle 4): the table has no chord state. Unconditionally it would make the keypad key a Delete key, which it is not on PS/2; with the modifier byte it would miss the release when Ctrl+Alt go up first, leaving the filter owing a swallow. The HID layer injects `kKeyKeypadDelete` and the filter, which has the chord state, resolves it by the PS/2 rule. The grey Delete (usage `0x4C`) is a plain `kKeyDelete`.
+- Reading the PS/2 scan-code ring first whenever it holds bytes, or leaving the inject ring first (review fix, cycle 4): inject-first let a drsh desktop client that floods keys hold off a PS/2 Ctrl+Alt+Del for as long as it kept the ring non-empty; PS/2-first would let a chattering PS/2 device hold off a USB keyboard the same way. `Ps2KeyboardReadEvent` alternates while both hold data, so each PS/2 byte waits for at most one injected event and the reverse.
+
+### One `InputSource` for every key: on-screen keys keep their pointer line and are never a local keyboard (2026-12-20, fleet integration of L07 and LG-input-keyboard)
+
+L07 typed `KeyEvent::source` as `InputSource` (Local / Remote) and made an on-screen-keyboard key carry the line of the pointer that pressed it. LG-input-keyboard added `kKeySourceOnScreen` and `kKeySourceInternal` as `u8` values so that an on-screen Ctrl+Alt+Del cannot mint the Secure Attention Key and the broker's wake-up event is not read as a modifier edge. The integration keeps one enum, `InputSource { Local, Remote, OnScreen, Internal }`, with all four `kKeySource*` constants typed `InputSource`. `OskToKeyEvent` (the one conversion the kernel sink uses) keeps a Remote line and turns a Local line into `OnScreen`. The readers bind the Remote line only for `Remote`, so an on-screen key from the console's own pointer still types on the Local line (login gate, shell, apps). Every check that asks "was this a local keyboard" (`SakFilter`, `SakMenuKey`, `SecurePromptActsOnKey`, `SecureAttentionChordAllowed` for Ctrl+Alt+K, the broker prompts' `!= Local` drop, the idle-clock stamp) compares against `Local`, so `OnScreen` and `Internal` fail all of them.
+
+Rejected:
+- Tagging Local-line on-screen keys `Local` (L07's original output): an on-screen Ctrl+Alt+Del would then reach the SAK filter as a local keyboard chord, which is what LG ruled out.
+- Tagging every on-screen key `OnScreen` (LG's original sink): a key a drsh pointer pressed would then be dispatched on the Local line, which undoes L07's line attribution.
+- Keeping Ctrl+Alt+K and the v0 owner prompts open to Local-line on-screen keys: each side's check was the stricter one for its own path. A machine with only a pointer cannot lock the screen with the chord or type an elevation password on the on-screen keyboard; the taskbar/menu lock and a physical keyboard still work.

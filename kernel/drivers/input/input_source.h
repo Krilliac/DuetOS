@@ -9,10 +9,14 @@
  * own PS/2, USB-HID, Bluetooth-HID or virtio-input devices; note USB/BT-HID
  * keyboards reach the kernel through KeyboardInjectEvent too, so
  * "injected" is NOT "remote") or Remote (injected by the drsh desktop
- * channel, or a host-side chardev through the virtio-console RX worker).
+ * channel, the RDP listener, or a host-side chardev through the
+ * virtio-console RX worker). Two more values exist for key events only:
+ * OnScreen (the on-screen keyboard pressed from a Local pointer line) and
+ * Internal (a kernel-made reader wake-up); see the enum.
  * The value rides in KeyEvent::source and MousePacket::source. Zero is
  * Local, so a value-initialised event is local by construction; only
- * drsh_desktop.cpp and virtio_console.cpp write Remote.
+ * drsh_desktop.cpp, rdp_listener_platform.cpp, virtio_console.cpp and the
+ * on-screen keyboard (a key a Remote pointer pressed) write Remote.
  *
  * The kbd and mouse reader tasks turn a Remote event into a Remote line
  * for the duration of its dispatch (core::DesktopInputLine, which binds the
@@ -28,6 +32,13 @@ enum class InputSource : u8
 {
     Local = 0,
     Remote = 1,
+    // Keyboard events only (drivers/input/ps2kbd.h kKeySourceOnScreen /
+    // kKeySourceInternal). Neither is a local keyboard: SecureAttentionChordAllowed,
+    // the Secure Attention filter and the secure screen refuse both. The
+    // readers bind the Remote line only for Remote, so both dispatch on the
+    // Local line (OnScreen: typed with a Local pointer; Internal: carries no key).
+    OnScreen = 2,
+    Internal = 3,
 };
 
 /// The line of the desktop input the calling task is dispatching right now:

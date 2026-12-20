@@ -163,15 +163,9 @@ bool HidGamepadRumbleSink(void* ctx, const u8* report, u32 len)
     return XhciSendHidOutputReportChecked(slot_id, device_gen, interface_num, int_out_ep, report_id, report, len);
 }
 
-// Boot-protocol keyboard report diffing now lives in the
-// transport-neutral input layer (drivers/input/hid_keyboard) so the
-// USB and Bluetooth HID paths share one usage→KeyEvent table. This
-// is a thin forwarder; HidPollEntry in xhci_init.cpp is the caller.
-void HidDiffAndInject(const u8 prev[8], const u8 curr[8])
-{
-    duetos::drivers::input::HidKeyboardDiffAndInject(prev, curr);
-}
-
+// Boot-protocol keyboard report diffing lives in the transport-neutral
+// input layer (drivers/input/hid_keyboard) so the USB and Bluetooth HID
+// paths share one usage→KeyEvent table and one ErrorRollOver rule.
 void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
 {
     using namespace duetos::drivers::input;
@@ -183,9 +177,8 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
         u8 curr[8] = {};
         for (u32 b = 0u; b < 8u; ++b)
             curr[b] = report[b];
-        HidDiffAndInject(ep.prev, curr);
-        for (u32 b = 0u; b < 8u; ++b)
-            ep.prev[b] = curr[b];
+        // ErrorRollOver reports inject nothing and do not replace ep.prev.
+        HidKeyboardBootReportStep(ep.prev, curr);
         return;
     }
 

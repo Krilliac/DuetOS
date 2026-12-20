@@ -21,7 +21,9 @@
  *   - trusts user-mode to draw the prompt UI or capture keystrokes.
  *     The prompt is drawn by `BrokerPrompt`, which reads keys
  *     directly from `Ps2KeyboardReadEvent` (same input ring the
- *     login gate uses).
+ *     login gate uses). Ctrl+Alt+Del (the Secure Attention Key,
+ *     security/secure_attention.h) moves the prompt onto the
+ *     kernel's full-screen secure screen and restarts the entry.
  *   - elevates an account past the cap mask its role grants. Even
  *     "type the right password" does not grant a cap the account's
  *     role does not list. See wiki/security/RBAC-and-Elevation.md
@@ -162,5 +164,13 @@ void BrokerSetKbdReaderTid(u64 tid);
 /// was actually handled (so the caller can skip its usual routing
 /// for the synthetic wake-up event that arrived alongside).
 bool BrokerKbdReaderPumpDeferred();
+
+/// True when a deferred elevation request is waiting for the keyboard reader
+/// to run its prompt; then `reason` / `origin` (each optional, NUL-terminated,
+/// truncated to its cap) receive what the prompt will show. The Secure
+/// Attention screen (security/secure_attention.h) shows this so the user can
+/// tell a real pending request from a spoofed prompt. Any task context;
+/// takes the broker's deferred-slot spinlock briefly.
+bool BrokerPendingPromptInfo(char* reason, u32 reason_cap, char* origin, u32 origin_cap);
 
 } // namespace duetos::security

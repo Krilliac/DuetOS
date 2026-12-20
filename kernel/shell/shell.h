@@ -81,8 +81,9 @@ void ShellSubmit();
 /// a switch parks a mark taken before the ring swap with the outgoing line
 /// and marks both lines for one raised during it. Those are the
 /// interleavings the host hold-point tests cover; each leaves COM1 text
-/// marked, over-marking a local line at worst. The ordering relies on
-/// x86-64 TSO for the feeder's plain g_len stores (GAP at ShellFeedChar).
+/// marked, over-marking a local line at worst. The feeder's edits run under
+/// g_input_lock, whose release orders them before the End mark on any
+/// architecture (LOCKING at ShellFeedChar).
 /// Any task context; lock-free (seq_cst atomics).
 void ShellSerialEditBegin();
 void ShellSerialEditEnd();
@@ -182,8 +183,9 @@ u32 ShellHistoryCount();
 /// which synchronizes history ring operations, recalls, session switches,
 /// and wipes; `ShellSubmit` and `ShellInterruptLine` take or drop the line
 /// together with its serial mark under it, while live keystroke writers
-/// (`ShellFeedChar`, `ShellBackspace`) still touch `g_input`/`g_len` outside
-/// `g_history_lock` (they never clear the mark), and closed mux slots are
+/// (`ShellFeedChar`, `ShellBackspace`) edit `g_input`/`g_len` under the leaf
+/// `g_input_lock` only, outside `g_history_lock` (they never clear the
+/// mark), and closed mux slots are
 /// skipped (unreachable via recall because `ResetSlot` clears counts and
 /// first bytes, though prior bytes remain as memory residue until the slot
 /// is reused).

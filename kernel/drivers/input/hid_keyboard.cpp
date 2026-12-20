@@ -145,6 +145,8 @@ u16 HidKeyboardTranslateUsage(u8 usage, bool shift)
         return u16(kKeyF11);
     case 0x45:
         return u16(kKeyF12);
+    case 0x4C: // Delete Forward (the grey Delete key)
+        return u16(kKeyDelete);
     case 0x4F:
         return u16(kKeyArrowRight);
     case 0x50:
@@ -153,6 +155,10 @@ u16 HidKeyboardTranslateUsage(u8 usage, bool shift)
         return u16(kKeyArrowDown);
     case 0x52:
         return u16(kKeyArrowUp);
+    case 0x63: // Keypad . and Delete
+        // Not a mapped key on its own (as on PS/2). The SakFilter makes it
+        // the Delete of a Ctrl+Alt+Del chord, or drops it.
+        return u16(kKeyKeypadDelete);
     default:
         return u16(kKeyNone);
     }
@@ -172,9 +178,25 @@ u8 HidKeyboardTranslateModifiers(u8 hid_mod)
     return m;
 }
 
+bool HidKeyboardReportIsRollover(const u8 report[8])
+{
+    if (report == nullptr)
+        return false;
+    for (u32 i = 2; i < 8; ++i)
+    {
+        if (report[i] == 0x01 /* ErrorRollOver */)
+            return true;
+    }
+    return false;
+}
+
 u32 HidKeyboardDiffEvents(const u8 prev[8], const u8 curr[8], KeyEvent* out, u32 max)
 {
     if (prev == nullptr || curr == nullptr || out == nullptr || max == 0)
+        return 0;
+    // Phantom state: the keyboard cannot say which keys are down. Treating
+    // the missing usages as releases let go of every held key (B42).
+    if (HidKeyboardReportIsRollover(curr))
         return 0;
 
     const u8 prev_mod = prev[0];
@@ -247,6 +269,17 @@ void HidKeyboardDiffAndInject(const u8 prev[8], const u8 curr[8])
     }
 }
 
+void HidKeyboardBootReportStep(u8 prev[8], const u8 curr[8])
+{
+    if (prev == nullptr || curr == nullptr)
+        return;
+    if (HidKeyboardReportIsRollover(curr))
+        return; // keep the last trusted report as the diff base
+    HidKeyboardDiffAndInject(prev, curr);
+    for (u32 i = 0; i < 8; ++i)
+        prev[i] = curr[i];
+}
+
 namespace
 {
 
@@ -312,6 +345,18 @@ void HidKeyboardSelfTest()
         Expect(n == 0, "rollover report yields no events");
     }
 
+    // Rollover while a key is held: no release, and the phantom report's
+    // modifier byte is not applied either.
+    {
+        const u8 prev[8] = {0, 0, 0x04, 0, 0, 0, 0, 0};
+        const u8 curr[8] = {0x02, 0, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01};
+        KeyEvent ev[kHidKbMaxEventsPerDiff];
+        const u32 n = HidKeyboardDiffEvents(prev, curr, ev, kHidKbMaxEventsPerDiff);
+        Expect(n == 0, "rollover with a held key yields no events");
+        Expect(HidKeyboardReportIsRollover(curr), "rollover report is recognised");
+        Expect(!HidKeyboardReportIsRollover(prev), "normal report is not a rollover");
+    }
+
     // Special key: Enter (usage 0x28) → kKeyEnter.
     {
         const u8 prev[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -319,6 +364,27 @@ void HidKeyboardSelfTest()
         KeyEvent ev[kHidKbMaxEventsPerDiff];
         const u32 n = HidKeyboardDiffEvents(prev, curr, ev, kHidKbMaxEventsPerDiff);
         Expect(n == 1 && ev[0].code == u16(kKeyEnter), "Enter usage maps to kKeyEnter");
+    }
+
+    // Delete Forward (usage 0x4C) with LCtrl+LAlt: a Delete press that
+    // carries Ctrl+Alt, which is what the Secure Attention filter needs.
+    {
+        const u8 prev[8] = {0x05, 0, 0, 0, 0, 0, 0, 0};
+        const u8 curr[8] = {0x05, 0, 0x4C, 0, 0, 0, 0, 0};
+        KeyEvent ev[kHidKbMaxEventsPerDiff];
+        u32 n = HidKeyboardDiffEvents(prev, curr, ev, kHidKbMaxEventsPerDiff);
+        Expect(n == 1 && ev[0].code == u16(kKeyDelete) && !ev[0].is_release, "Delete Forward maps to kKeyDelete");
+        Expect(ev[0].modifiers == u8(kKeyModCtrl | kKeyModAlt), "Delete press carries Ctrl+Alt");
+        Expect(ev[0].source == kKeySourceLocal, "HID keys are local keys");
+        n = HidKeyboardDiffEvents(curr, prev, ev, kHidKbMaxEventsPerDiff);
+        Expect(n == 1 && ev[0].code == u16(kKeyDelete) && ev[0].is_release, "Delete Forward release");
+    }
+
+    // Keypad Del (usage 0x63) is handed to the Secure Attention filter as
+    // kKeyKeypadDelete, never as a Delete key of its own.
+    {
+        Expect(HidKeyboardTranslateUsage(0x63, false) == u16(kKeyKeypadDelete), "keypad Del maps to kKeyKeypadDelete");
+        Expect(HidKeyboardTranslateUsage(0x63, true) == u16(kKeyKeypadDelete), "keypad Del ignores shift");
     }
 
     // Null-arg guard.

@@ -309,6 +309,11 @@ enum class ShellHoldPoint : u32
     SwitchRingSwapped,
     SwitchEditsRead,
     SwitchMarkRetaken,
+    // Inside a feeder edit (ShellFeedChar / ShellBackspace), after the edit
+    // has read the line length and before it changes the line
+    // (tests/host/test_lg_shell_input_lock.cpp).
+    FeedLenRead,
+    BackspaceLenRead,
 };
 #ifndef DUETOS_HOST_TEST
 #define DUETOS_SHELL_HOLD_POINT(point) ((void)0)
@@ -399,6 +404,16 @@ void ShellWriteMaskedLine(const char* line);
 extern constinit char g_input[kInputMax];
 extern constinit u32 g_len;
 extern constinit bool g_interrupt;
+// Leaf spinlock guarding every access to g_input / g_len. Several tasks edit
+// the live line (keyboard reader, which also carries on-screen-keyboard keys;
+// COM1 pump; Terminal app), so each edit and each step of a line take / drop /
+// swap runs under it. Lock order: g_history_lock -> g_input_lock; nothing is
+// taken under g_input_lock. Never hold it across ConsoleWrite*, KLOG_*,
+// SerialWrite, a DUETOS_SHELL_HOLD_POINT in a g_history_lock holder, or any
+// call that can block. Two lock-free g_len peeks remain, both harmless when
+// stale: ShellRedrawAfterLogLine (klog path, cosmetic) and ShellSubmit's
+// "text left behind?" re-check (can only over-mark the next line as Serial).
+extern constinit duetos::sync::SpinLock g_input_lock;
 // NOLINTEND(bugprone-dynamic-static-initializers)
 
 void ReplaceLine(const char* text);

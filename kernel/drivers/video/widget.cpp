@@ -82,6 +82,7 @@
 #include "mm/kheap.h"
 #include "security/guard.h"
 #include "security/login.h"
+#include "security/secure_attention.h"
 
 namespace duetos::drivers::video
 {
@@ -3544,6 +3545,15 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     // paths drive themselves and survive this no-op.
     if (duetos::security::GuardPromptActive())
     {
+        return;
+    }
+
+    // Secure Attention screen (Ctrl+Alt+Del) owns the framebuffer while up:
+    // no window, taskbar or full-screen surface is composed over it. Repaint
+    // it from its owner's state instead (security/secure_attention.h).
+    if (duetos::security::SecureAttentionScreenActive())
+    {
+        duetos::security::SecureAttentionRepaint();
         return;
     }
 

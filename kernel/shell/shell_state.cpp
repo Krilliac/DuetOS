@@ -344,6 +344,8 @@ bool HistoryEntryFromSerial(const char* entry)
 // in shell.cpp.
 constinit char g_input[kInputMax] = {};
 constinit u32 g_len = 0;
+// Leaf lock for g_input / g_len (see shell_internal.h).
+constinit duetos::sync::SpinLock g_input_lock{};
 constinit bool g_interrupt = false;
 
 // Exit code of the most recently dispatched command. Reset to 0
@@ -468,7 +470,9 @@ namespace
 // race `g_input`/`g_len`.
 u32 SwapLiveInputLocked(const char* text, char* echo_buf, u32* echo_len)
 {
-    const u32 old_len = g_len;
+    // The whole swap is one step for a concurrent feeder edit.
+    duetos::sync::SpinLockGuard input_guard(g_input_lock);
+    const u32 old_len = (g_len < kInputMax) ? g_len : kInputMax - 1u;
     g_len = 0;
     *echo_len = 0;
     echo_buf[0] = '\0';

@@ -15,7 +15,9 @@
 //   - modifiers a Remote feed armed make the next key Remote even when a
 //     Local pointer presses it (and the other way round);
 //   - the mark goes away once no modifier is active, so the console's own
-//     OSK use stays Local.
+//     OSK use stays on the Local line;
+//   - a key from the Local line is tagged OnScreen, never Local, so it cannot
+//     form a local keyboard chord (LG Secure Attention Key).
 
 #include "drivers/input/input_source.h"
 #include "drivers/input/ps2kbd.h"
@@ -127,6 +129,8 @@ void Start(OskState& st, Queue& q)
     st.emit_ctx = &q;
 }
 
+// A Local click stays on the Local line (the kbd reader binds Remote only for
+// Remote), tagged OnScreen: never a local keyboard key (LG Secure Attention).
 void TestLocalClickStaysLocal()
 {
     OskState st{};
@@ -134,8 +138,8 @@ void TestLocalClickStaysLocal()
     Start(st, q);
     const KeyEvent ev = ClickKey(st, q, InputSource::Local, OskKeyKind::Char, 'a');
     EXPECT_EQ(ev.code, static_cast<u16>('a'));
-    EXPECT_TRUE(ev.source == InputSource::Local);
-    EXPECT_TRUE(ev.source == duetos::drivers::input::kKeySourceLocal);
+    EXPECT_TRUE(ev.source == InputSource::OnScreen);
+    EXPECT_TRUE(ev.source == duetos::drivers::input::kKeySourceOnScreen);
 }
 
 // The laundering path: a Remote click must reach the queue tagged Remote.
@@ -152,9 +156,9 @@ void TestRemoteClickIsQueuedRemote()
     ev = ClickKey(st, q, InputSource::Remote, OskKeyKind::Enter, '\0');
     EXPECT_EQ(ev.code, kOskKeyEnter);
     EXPECT_TRUE(ev.source == InputSource::Remote);
-    // No modifier was involved, so the next Local click is Local again.
+    // No modifier was involved, so the next Local click is off the Remote line again.
     ev = ClickKey(st, q, InputSource::Local, OskKeyKind::Char, 'b');
-    EXPECT_TRUE(ev.source == InputSource::Local);
+    EXPECT_TRUE(ev.source == InputSource::OnScreen);
 }
 
 // Ctrl+Alt+K (secure attention) through the sticky modifiers.
@@ -177,7 +181,7 @@ void TestRemoteArmedModifiersTaintTheChord()
     EXPECT_FALSE(st.CtrlActive() || st.AltActive());
     EXPECT_FALSE(st.modifier_remote);
     ev = ClickKey(st, q, InputSource::Local, OskKeyKind::Char, 'k');
-    EXPECT_TRUE(ev.source == InputSource::Local);
+    EXPECT_TRUE(ev.source == InputSource::OnScreen);
 
     // The other way round: Local arms, Remote presses K.
     Click(st, InputSource::Local, OskKeyKind::Ctrl, '\0');
@@ -192,13 +196,14 @@ void TestRemoteArmedModifiersTaintTheChord()
     ev = ClickKey(st, q, InputSource::Local, OskKeyKind::Char, 'k');
     EXPECT_TRUE(ev.source == InputSource::Remote);
 
-    // All Local: the console's own chord is Local and allowed.
+    // All Local: the line is Local, but the key was typed with the pointer,
+    // not on a local keyboard (LG): OnScreen, and the chord is refused.
     Click(st, InputSource::Local, OskKeyKind::Ctrl, '\0');
     Click(st, InputSource::Local, OskKeyKind::Alt, '\0');
     ev = ClickKey(st, q, InputSource::Local, OskKeyKind::Char, 'k');
     EXPECT_TRUE((ev.modifiers & kOskModCtrl) != 0u && (ev.modifiers & kOskModAlt) != 0u);
-    EXPECT_TRUE(ev.source == InputSource::Local);
-    EXPECT_TRUE(SecureAttentionChordAllowed(ev.source));
+    EXPECT_TRUE(ev.source == InputSource::OnScreen);
+    EXPECT_FALSE(SecureAttentionChordAllowed(ev.source));
 }
 
 // Locked modifiers and CapsLock outlive a key press: the mark stays until a
@@ -220,7 +225,7 @@ void TestLockedModifierKeepsTheMark()
     EXPECT_FALSE(st.CtrlActive());
     EXPECT_FALSE(st.modifier_remote);
     ev = ClickKey(st, q, InputSource::Local, OskKeyKind::Char, 'c');
-    EXPECT_TRUE(ev.source == InputSource::Local);
+    EXPECT_TRUE(ev.source == InputSource::OnScreen);
 
     // CapsLock set remotely.
     Click(st, InputSource::Remote, OskKeyKind::CapsLock, '\0');
@@ -230,7 +235,7 @@ void TestLockedModifierKeepsTheMark()
     Click(st, InputSource::Local, OskKeyKind::CapsLock, '\0');
     EXPECT_FALSE(st.caps_lock);
     ev = ClickKey(st, q, InputSource::Local, OskKeyKind::Char, 'a');
-    EXPECT_TRUE(ev.source == InputSource::Local);
+    EXPECT_TRUE(ev.source == InputSource::OnScreen);
 
     // ResetModifiers (hide / self-test teardown) drops the mark.
     Click(st, InputSource::Remote, OskKeyKind::Alt, '\0');
@@ -242,14 +247,14 @@ void TestLockedModifierKeepsTheMark()
     EXPECT_TRUE(st.EmitSource() == InputSource::Local);
 }
 
-// The conversion alone: whatever line the emitted key carries is the line of
-// the queue event, and a default-constructed emitted key is Local.
+// The conversion alone: a Remote emitted key is a Remote queue event, and a
+// Local one (the default) is OnScreen; no emitted key comes out Local.
 void TestConversionCopiesTheLine()
 {
     OskEmittedKey ev{};
     ev.keycode = static_cast<u16>('x');
     ev.from_char_key = true;
-    EXPECT_TRUE(OskToKeyEvent(ev).source == InputSource::Local);
+    EXPECT_TRUE(OskToKeyEvent(ev).source == InputSource::OnScreen);
     ev.source = InputSource::Remote;
     const KeyEvent ke = OskToKeyEvent(ev);
     EXPECT_TRUE(ke.source == InputSource::Remote);
@@ -257,6 +262,9 @@ void TestConversionCopiesTheLine()
     static_assert(OskToKeyEvent(OskEmittedKey{'\0', kOskKeyEnter, 0u, true, false, InputSource::Remote}).source ==
                       InputSource::Remote,
                   "OskToKeyEvent must carry the emitted key's line");
+    static_assert(OskToKeyEvent(OskEmittedKey{'\0', kOskKeyEnter, 0u, true, false, InputSource::Local}).source ==
+                      InputSource::OnScreen,
+                  "an OSK key from a Local line is OnScreen, never a local keyboard key");
 }
 
 } // namespace

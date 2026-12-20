@@ -314,29 +314,63 @@ void ShellRedrawRearm()
     g_redraw_suppressed = false;
 }
 
-// GAP: no atomics or barriers on g_len / g_input in this lock-free feeder
-// (ShellFeedChar, ShellBackspace); the serial-mark ordering argument in the
-// ShellSubmit / ShellInterruptLine / ShellHistorySecureWipe holds, and the
-// plain g_input / g_len accesses in ShellSwitchSession (ShellMuxSaveLive /
-// ShellMuxLoadLive), rely on x86-64 TSO, where these plain stores are not
-// reordered past the feeder's later seq_cst ShellSerialEditEnd store — the
-// ARM64 tier needs real atomics or barriers on g_len before it can use this
-// path.
+// LOCKING (B3): every write of the live line (g_input / g_len), and every read
+// except two harmless g_len peeks named in shell_internal.h, runs under the
+// leaf g_input_lock. The feeders below (and the completer's
+// ExtendLine) take only that lock; the g_history_lock holders (ShellSubmit,
+// ShellInterruptLine, ShellHistorySecureWipe, ShellSwitchSession,
+// ShellActiveSession, SwapLiveInputLocked) take it inside their hold, one
+// short scope per step, never across a DUETOS_SHELL_HOLD_POINT. So a COM1
+// edit can still land between two steps of a holder (the serial-mark ordering
+// in those functions covers that, and the host hold-point tests inject there),
+// but never inside a step or inside another edit.
+//
+// Each edit reads g_len once, re-checks it against kInputMax, and writes the
+// new length last. Before the lock, two backspaces on a one-character line
+// (keyboard + COM1), or a backspace racing a line drop, took g_len from 0 to
+// 0xFFFFFFFF, and the next ShellFeedChar wrote g_input[0xFFFFFFFF].
+//
+// The ordering the serial-mark argument needs (an edit's text is visible
+// before its ShellSerialEditEnd mark) no longer depends on x86-64 TSO: the
+// lock release orders the edit's stores before the seq_cst End store on any
+// architecture.
+//
+// Echo happens after the lock is dropped (never hold a shell spinlock across
+// ConsoleWrite*), from a private copy that is wiped afterwards.
 void ShellFeedChar(char c)
 {
     if (c < 0x20 || c > 0x7E)
     {
         return; // non-printable ignored — Enter/Backspace have dedicated entries
     }
-    if (g_len + 1 >= kInputMax)
-    {
-        return; // buffer full — silently drop trailing input
-    }
+    // Remote mark (L07): opened before the edit and closed after it, outside
+    // the leaf g_input_lock (ShellRemoteEditBegin reads the auth channel
+    // ledger under its own lock). A char dropped on a full line still opens
+    // it, which can only over-mark the line Remote.
     ShellRemoteEditScope remote_edit;
-    g_input[g_len++] = c;
+    char snapshot[kInputMax];
+    u32 new_len = 0;
+    {
+        duetos::sync::SpinLockGuard input_guard(g_input_lock);
+        const u32 len = g_len;
+        DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::FeedLenRead);
+        if (len >= kInputMax - 1u)
+        {
+            return; // buffer full — silently drop trailing input
+        }
+        g_input[len] = c;
+        new_len = len + 1u;
+        g_len = new_len;
+        for (u32 i = 0; i < new_len; ++i)
+        {
+            snapshot[i] = g_input[i];
+        }
+    }
     // Password / key arguments echo as `*`, so the plaintext never reaches
     // the console grid, the mux session scrollback or the COM1 mirror.
-    ConsoleWriteChar(g_len - 1 >= ShellSecretArgsStart(g_input, g_len, &ShellSecretLookup) ? '*' : c);
+    const bool secret = new_len - 1u >= ShellSecretArgsStart(snapshot, new_len, &ShellSecretLookup);
+    duetos::crypto::VolatileZero(snapshot, sizeof(snapshot));
+    ConsoleWriteChar(secret ? '*' : c);
     // Do NOT re-arm g_redraw_suppressed here — re-arming on every
     // keystroke caused a prompt-prefix to leak into echo whenever
     // a background klog line fires (which is continuous in DuetOS).
@@ -345,13 +379,20 @@ void ShellFeedChar(char c)
 
 void ShellBackspace()
 {
-    if (g_len == 0)
-    {
-        return;
-    }
+    // Remote mark: same placement rule as ShellFeedChar (outside the leaf
+    // lock; a backspace on an empty line can only over-mark).
     ShellRemoteEditScope remote_edit;
-    --g_len;
-    g_input[g_len] = '\0';
+    {
+        duetos::sync::SpinLockGuard input_guard(g_input_lock);
+        const u32 len = g_len;
+        DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::BackspaceLenRead);
+        if (len == 0 || len >= kInputMax)
+        {
+            return;
+        }
+        g_input[len - 1u] = '\0';
+        g_len = len - 1u;
+    }
     ConsoleWriteChar('\b');
     // Same reasoning as ShellFeedChar — no re-arm here.
 }
@@ -413,8 +454,8 @@ void ShellSubmit()
     //  - after the take, any text or open edit left in the buffer re-marks the
     //    next line; an edit whose chars land after the re-check is marked by
     //    its own End. A local keystroke racing this only over-marks.
-    // The plain g_len / g_input accesses rely on x86-64 TSO (see the GAP at
-    // ShellFeedChar).
+    // Each step below touches g_len / g_input under g_input_lock (see LOCKING
+    // at ShellFeedChar); an edit can land between two steps, not inside one.
     // The Remote mark (ShellRemoteEditScope) is taken with the same order and
     // for the same reason. Its re-mark is narrower: text left in the buffer
     // re-marks the next line as Remote only when this take consumed a mark.
@@ -429,16 +470,25 @@ void ShellSubmit()
         duetos::sync::SpinLockGuard guard(g_history_lock);
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitHoldStart);
         submit_wipe_gen = g_history_wipe_gen;
-        const u32 len = (g_len < kInputMax) ? g_len : kInputMax - 1u;
-        for (u32 i = 0; i < len; ++i)
         {
-            line[i] = g_input[i];
+            duetos::sync::SpinLockGuard input_guard(g_input_lock);
+            const u32 len = (g_len < kInputMax) ? g_len : kInputMax - 1u;
+            for (u32 i = 0; i < len; ++i)
+            {
+                line[i] = g_input[i];
+            }
+            line[len] = '\0';
         }
-        line[len] = '\0';
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitLineCopied);
-        g_len = 0;
+        {
+            duetos::sync::SpinLockGuard input_guard(g_input_lock);
+            g_len = 0;
+        }
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitLenDropped);
-        duetos::crypto::VolatileZero(g_input, kInputMax);
+        {
+            duetos::sync::SpinLockGuard input_guard(g_input_lock);
+            duetos::crypto::VolatileZero(g_input, kInputMax);
+        }
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitLineZeroed);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         const bool edit_was_open = __atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u;
@@ -449,6 +499,8 @@ void ShellSubmit()
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitMarkTaken);
         line_from_serial = exchanged || edit_was_open;
         line_from_remote = remote_exchanged || remote_edit_was_open;
+        // Lock-free peek: a feeder edit racing this read marks its own line
+        // at its End, so a stale value here can only over-mark.
         const u32 left_len = __atomic_load_n(&g_len, __ATOMIC_SEQ_CST);
         if (left_len != 0u || __atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u)
         {
@@ -588,7 +640,9 @@ void ShellRedrawAfterLogLine()
     // re-echo per active prompt lifetime.
     if (duetos::apps::terminal::TerminalIsOpen())
         return;
-    if (g_len == 0)
+    // Lock-free peek (this runs on the klog path): a stale answer only costs
+    // or skips one cosmetic redraw. ShellEchoInputMasked copies under the lock.
+    if (__atomic_load_n(&g_len, __ATOMIC_RELAXED) == 0)
         return;
     // Cap the refresh to ONCE per prompt. The input-line preservation
     // is for the occasional async log line; during a burst (e.g. a PE
@@ -606,11 +660,22 @@ void ShellRedrawAfterLogLine()
 
 void shell::internal::ShellEchoInputMasked()
 {
-    const u32 secret_from = ShellSecretArgsStart(g_input, g_len, &ShellSecretLookup);
-    for (u32 i = 0; i < g_len; ++i)
+    char snapshot[kInputMax];
+    u32 len = 0;
     {
-        ConsoleWriteChar(i >= secret_from ? '*' : g_input[i]);
+        duetos::sync::SpinLockGuard input_guard(g_input_lock);
+        len = (g_len < kInputMax) ? g_len : kInputMax - 1u;
+        for (u32 i = 0; i < len; ++i)
+        {
+            snapshot[i] = g_input[i];
+        }
     }
+    const u32 secret_from = ShellSecretArgsStart(snapshot, len, &ShellSecretLookup);
+    for (u32 i = 0; i < len; ++i)
+    {
+        ConsoleWriteChar(i >= secret_from ? '*' : snapshot[i]);
+    }
+    duetos::crypto::VolatileZero(snapshot, sizeof(snapshot));
 }
 
 void ShellConfigSealBootSeeds()
@@ -648,7 +713,10 @@ void ShellHistorySecureWipe()
         g_session_line_remote[i] = false;
     }
     DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::WipeOriginsCleared);
-    ShellMuxWipeAllHistory(LiveSessionView());
+    {
+        duetos::sync::SpinLockGuard input_guard(g_input_lock); // zeroes the live line too
+        ShellMuxWipeAllHistory(LiveSessionView());
+    }
     DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::WipeBuffersZeroed);
 }
 
@@ -752,10 +820,16 @@ void ShellInterruptLine()
         __atomic_store_n(&g_line_from_remote, false, __ATOMIC_SEQ_CST);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::InterruptMarkCleared);
-        erased = g_len;
-        g_len = 0;
+        {
+            duetos::sync::SpinLockGuard input_guard(g_input_lock);
+            erased = (g_len < kInputMax) ? g_len : kInputMax - 1u;
+            g_len = 0;
+        }
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::InterruptLenDropped);
-        duetos::crypto::VolatileZero(g_input, kInputMax);
+        {
+            duetos::sync::SpinLockGuard input_guard(g_input_lock);
+            duetos::crypto::VolatileZero(g_input, kInputMax);
+        }
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::InterruptLineZeroed);
     }
     // Erase the typed characters from the console by backspacing over each
@@ -806,7 +880,10 @@ duetos::drivers::video::ConsoleSessionId ShellActiveSession()
     {
         duetos::sync::SpinLockGuard guard(g_history_lock);
         bool fell_back = false;
-        sid = ShellMuxResolveActive(LiveSessionView(), &fell_back);
+        {
+            duetos::sync::SpinLockGuard input_guard(g_input_lock); // a fallback reloads the live line
+            sid = ShellMuxResolveActive(LiveSessionView(), &fell_back);
+        }
         if (fell_back)
             LoadFallbackOriginLocked();
     }
@@ -823,8 +900,11 @@ bool ShellSwitchSession(duetos::drivers::video::ConsoleSessionId sid)
         // Resolve the outgoing session, swap the mux ring, and switch origin
         // marks under one g_history_lock hold so neither a concurrent switch
         // nor HistoryPush can interleave between ring swap and origin switch.
-        duetos::drivers::video::ConsoleSessionId prev_sid =
-            ShellMuxResolveActive(LiveSessionView(), &resolved_fallback);
+        duetos::drivers::video::ConsoleSessionId prev_sid = duetos::drivers::video::kConsoleSessionDefault;
+        {
+            duetos::sync::SpinLockGuard input_guard(g_input_lock); // a fallback reloads the live line
+            prev_sid = ShellMuxResolveActive(LiveSessionView(), &resolved_fallback);
+        }
         if (resolved_fallback)
             LoadFallbackOriginLocked();
 
@@ -843,7 +923,10 @@ bool ShellSwitchSession(duetos::drivers::video::ConsoleSessionId sid)
         const bool remote_before = __atomic_exchange_n(&g_line_from_remote, false, __ATOMIC_SEQ_CST);
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SwitchMarkTaken);
         bool fell_back = false;
-        switched = ShellMuxSwitchLive(sid, LiveSessionView(), &fell_back);
+        {
+            duetos::sync::SpinLockGuard input_guard(g_input_lock); // parks and reloads the live line
+            switched = ShellMuxSwitchLive(sid, LiveSessionView(), &fell_back);
+        }
         if (fell_back)
         {
             LoadFallbackOriginLocked();

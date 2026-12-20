@@ -165,11 +165,19 @@ class DesktopInputWiring(unittest.TestCase):
 
     def test_secure_attention_refuses_remote(self) -> None:
         start = SRC.index("(ev.code == 'k' || ev.code == 'K'))")
-        logout = SRC.index("duetos::core::AuthLogout();", start)
+        # The lock body is LockScreenFromKeyboard (shared with the Ctrl+Alt+Del
+        # secure screen's "lock"); the refusal must come before the chord calls it.
+        logout = SRC.index("LockScreenFromKeyboard();", start)
         guard = SRC[start:logout]
         self.assertIn("SecureAttentionChordAllowed(ev.source)", guard)
         self.assertIn("DesktopInputChannel() != duetos::core::AuthChannel::Local", guard)
         self.assertIn("continue;", guard)
+        helper = SRC[SRC.index("\nvoid LockScreenFromKeyboard()\n{") :]
+        helper = helper[: helper.index("\n}\n")]
+        self.assertIn("duetos::core::AuthLogout();", helper)
+        # The chord is Local-only: OnScreen / Internal / Remote are all refused.
+        src_h = (ROOT / "kernel" / "drivers" / "input" / "input_source.h").read_text(encoding="utf-8")
+        self.assertIn("return source == InputSource::Local;", src_h)
 
     def test_gate_never_mints_remote_session(self) -> None:
         login = (ROOT / "kernel" / "security" / "login.cpp").read_text(encoding="utf-8")
@@ -212,16 +220,27 @@ class DesktopInputWiring(unittest.TestCase):
         src = (shell / "shell.cpp").read_text(encoding="utf-8")
         complete = (shell / "shell_complete.cpp").read_text(encoding="utf-8")
         for text, sig, first_write in (
-            (src, "\nvoid ShellFeedChar(char c)", "g_input[g_len++] = c;"),
-            (src, "\nvoid ShellBackspace()", "--g_len;"),
+            (src, "\nvoid ShellFeedChar(char c)", "g_input[len] = c;"),
+            (src, "\nvoid ShellBackspace()", "g_input[len - 1u] = '\\0';"),
             (src, "\nvoid ShellHistoryPrev()", "g_history_lock"),
             (src, "\nvoid ShellHistoryNext()", "g_history_lock"),
-            (complete, "\nvoid ShellTabComplete()", "g_input[g_len] ="),
+            (complete, "\nvoid ShellTabComplete()", "SpinLockGuard input_guard(g_input_lock)"),
         ):
             body = text[text.index(sig) :]
             body = body[: body.index("\n}\n")]
             scope = body.index("ShellRemoteEditScope remote_edit;")
             self.assertLess(scope, body.index(first_write), sig)
+            # The scope (it takes the auth ledger lock) opens outside the leaf g_input_lock.
+            lock = "SpinLockGuard input_guard(g_input_lock)"
+            if lock in body:
+                self.assertLess(scope, body.index(lock), sig)
+        # The completer writes the live line only in ExtendLine, which runs
+        # only under ShellTabComplete (through the two completers it calls).
+        self.assertEqual(complete.count("ExtendLine("), 3)  # definition + one call in each completer
+        for name in ("CompleteCommandName(", "CompletePath("):
+            self.assertEqual(complete.count(name), 2, name)  # definition + the call in ShellTabComplete
+            tab = complete[complete.index("\nvoid ShellTabComplete()") :]
+            self.assertIn(name, tab, name)
         # No other writer of the live line: shell.cpp (feeders and the
         # holds), shell_complete.cpp (under ShellTabComplete) and
         # shell_state.cpp (the locked swap ReplaceLine / history recall use).
@@ -406,7 +425,10 @@ class DesktopInputWiring(unittest.TestCase):
         # The conversion copies the emitted key's line.
         body = conv[conv.index("constexpr input::KeyEvent OskToKeyEvent(const OskEmittedKey& ev) noexcept") :]
         body = body[: body.index("\n}\n")]
-        self.assertIn("ke.source = ev.source;", body)
+        self.assertIn(
+            "ke.source = ev.source == input::InputSource::Local ? input::kKeySourceOnScreen : ev.source;", body
+        )
+        self.assertEqual(body.count("ke.source ="), 1)
         # The default sink injects only the converted event.
         sink = osk[osk.index("\nvoid DefaultKernelOskSink(") :]
         sink = sink[: sink.index("\n}\n")]
@@ -460,6 +482,8 @@ class DesktopInputWiring(unittest.TestCase):
         }
         carried = {  # forwards the line of the input that produced the key
             "kernel/drivers/video/osk.cpp": "OskToKeyEvent(ev)",
+            # the secure screen yielding to the login gate re-queues the event it read, unchanged
+            "kernel/security/secure_attention.cpp": "duetos::drivers::input::KeyboardInjectEvent(ev);",
         }
         internal = {  # kernel's own events: reader wake (kKeyNone), boot-time GUI fuzz / pentest
             "kernel/security/broker.cpp",
@@ -494,6 +518,7 @@ class DesktopInputWiring(unittest.TestCase):
         self.assertRegex(
             broker,
             r"wake\.code = duetos::drivers::input::kKeyNone;\s*wake\.is_release = false;\s*"
+            r"(?://[^\n]*\n\s*)*wake\.source = duetos::drivers::input::kKeySourceInternal;\s*"
             r"duetos::drivers::input::KeyboardInjectEvent\(wake\);",
         )
 

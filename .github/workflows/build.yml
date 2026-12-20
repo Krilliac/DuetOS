@@ -1340,6 +1340,8 @@ jobs:
     #   top-page-syscall-smoke.sh: va_probe=top-page; ring-3 user VA ceiling
     #     checks, a syscall ending at the ceiling, and the return-RIP gate's
     #     slow path on the Linux and native stubs (one expected kill).
+    #   sak-smoke.sh: Ctrl+Alt+Del on the PS/2 keyboard raises the kernel's
+    #     secure screen (desktop), a notice (TTY), a gate repaint (gate up).
     # installer-uefi-boot-smoke.sh needs a kernel built with
     # DUETOS_INSTALLER_KERNEL_EMBED=ON, so it has its own job below.
     # Every smoke exits 2 when a prerequisite is missing. This job installs
@@ -1370,13 +1372,14 @@ jobs:
           - shutdown-flush-smoke.sh
           - s3-veto-smoke.sh
           - top-page-syscall-smoke.sh
+          - sak-smoke.sh
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/build-cache
         with:
           key: tool-smokes
           # Only the boot-slot leg compiles (the host test below, which also
-          # installs ccache); the other twelve legs only boot QEMU.
+          # installs ccache); the other legs only boot QEMU.
           enabled: ${{ matrix.smoke == 'bootslot-grubenv-smoke.sh' }}
       - name: Download debug build
         uses: actions/download-artifact@v4

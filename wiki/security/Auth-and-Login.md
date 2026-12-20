@@ -127,15 +127,19 @@ drsh desktop channel's injection), and the reader tasks dispatch a Remote
 event on the Remote line. The login gate drops every Remote key (and a Remote sign-in click): it never mints a Remote session and a Remote key leaves no mark a later local login could inherit; a Remote client cannot lock the screen either (`LoginLock` refuses). Contract:
 `tools/test/test-l07-desktop-input-wiring-contract.py`.
 
-Two paths keep a plain `AuthLogout` on purpose. The secure attention
-sequence **Ctrl+Alt+K** ends any session, COM1 and drsh included, so a
-person at the keyboard can reclaim an unlocked desktop. Only a
+Two paths keep a plain `AuthLogout` on purpose. The lock chord
+**Ctrl+Alt+K** (and the `L` choice on the Ctrl+Alt+Del secure screen, see
+[RBAC and Elevation](RBAC-and-Elevation.md#secure-attention-key-ctrlaltdel);
+both run `LockScreenFromKeyboard`) ends any session, COM1 and drsh
+included, so a person at the keyboard can reclaim an unlocked desktop. Only a
 Local-sourced chord counts: a drsh desktop client supplies its own modifier
 bits, so a Remote chord (`KeyEvent::source`, and the reader's
 `DesktopInputLine` channel) is refused with a "lock refused: remote input"
 notice and the session survives (`SecureAttentionChordAllowed`; COM1 text
-and virtio-console cannot form the chord). It is not reached while the gate
-is up: keys go to the gate first. With a
+and virtio-console cannot form the chord). An on-screen-keyboard chord is
+tagged `InputSource::OnScreen` and is refused the same way: it is not a local
+keyboard. The secure-screen `L` choice acts on local keyboard keys only. It is
+not reached while the gate is up: keys go to the gate first. With a
 COM1 or drsh session open and the gate locked to that user, a person at
 the keyboard cannot reclaim the console (Ctrl+Alt+S is refused for a
 non-local session) without that user's password or a reboot. The broker

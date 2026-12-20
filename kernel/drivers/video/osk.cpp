@@ -472,6 +472,9 @@ void DefaultKernelOskSink(const OskEmittedKey& ev, void* /*user_ctx*/)
     // The event carries the key's desktop input line (ev.source, set by the
     // press path from OskState::EmitSource): a key a Remote pointer pressed
     // is queued Remote, so the reader dispatches it on the Remote line.
+    // Any other key is queued OnScreen (OskToKeyEvent): not a local
+    // keyboard, so Ctrl+Alt+Del typed here never becomes the Secure
+    // Attention Key and the secure screen ignores it.
     const input::KeyEvent ke = OskToKeyEvent(ev);
     if (ke.code == kOskKeyNone)
     {

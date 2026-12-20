@@ -9129,3 +9129,100 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
 )
+
+# LG-input-keyboard (triage-C B42): an ErrorRollOver boot report yields no key
+# events and does not replace the last trusted report. Real hid_keyboard.cpp
+# plus the verbatim xHCI keyboard report router.
+add_host_test(lg_hid_rollover)
+target_compile_definitions(test_lg_hid_rollover PRIVATE DUETOS_HOST_TEST=1 DUETOS_HOSTED_TEST=1)
+target_sources(test_lg_hid_rollover PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp")
+host_kernel_function(lg_hid_rollover drivers/usb/xhci_input.cpp "void HidKeyboardReportInject" lg_hid_report_inject)
+
+# LG-input-keyboard (triage-C B43): the PS/2 decoders track each physical
+# modifier key, so releasing one Shift / Ctrl / Alt / Meta while the other
+# is held keeps the modifier. Verbatim ps2kbd.cpp decoders against a
+# scripted scan-code source.
+add_host_test(lg_ps2_modifiers)
+if(NOT MSVC)
+    target_compile_options(test_lg_ps2_modifiers PRIVATE -Wno-unused-const-variable -Wno-unused-variable -Wno-unused-function)
+endif()
+fuvm_extract_span(lg_ps2_modifiers drivers/input/ps2kbd.cpp "constexpr u8 kScanExtendedPrefix = 0xE0;" "constexpr u64 kKeymapSize = 128;" lg_ps2_scan_consts_a)
+fuvm_extract_span(lg_ps2_modifiers drivers/input/ps2kbd.cpp "constexpr u8 kScanLCtrl = 0x1D;" "constexpr u8 kScanExtMetaRight = 0x5C;" lg_ps2_scan_consts_b)
+host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "u8 CurrentModifiers" lg_ps2_current_modifiers)
+host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "u16 TranslateExtendedScan" lg_ps2_translate_ext)
+host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "u16 TranslateFKey" lg_ps2_translate_fkey)
+host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "char Ps2KeyboardReadChar" lg_ps2_read_char)
+host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "char Ps2KeyboardTryReadChar" lg_ps2_try_read_char)
+host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" lg_ps2_read_event)
+
+# LG-input-keyboard (triage-E B3): feeder edits of the shell's live line are
+# serialised by g_input_lock, so a backspace racing a backspace or a line drop
+# cannot take g_len below zero. Verbatim shell.cpp feeders on real threads.
+add_host_test(lg_shell_input_lock)
+target_compile_definitions(test_lg_shell_input_lock PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_lg_shell_input_lock PRIVATE Threads::Threads)
+if(NOT MSVC)
+    target_compile_options(test_lg_shell_input_lock PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+host_kernel_function(lg_shell_input_lock shell/shell.cpp "void ShellFeedChar" lg_sil_feed_char)
+host_kernel_function(lg_shell_input_lock shell/shell.cpp "void ShellBackspace" lg_sil_backspace)
+host_kernel_function(lg_shell_input_lock shell/shell.cpp "void ShellInterruptLine" lg_sil_interrupt_line)
+
+# LG-input-keyboard (RBAC v1 Secure Attention Key): the key filter and the
+# secure screen's key policy (pure headers).
+add_host_test(lg_secure_attention)
+
+# LG-input-keyboard (RBAC v1 Secure Attention Key): Ctrl+Alt+Del during an
+# elevation prompt moves it onto the kernel's full-screen secure screen and
+# restarts the entry. Verbatim broker.cpp prompt code against test doubles.
+add_host_test(lg_broker_sak_prompt)
+target_compile_definitions(test_lg_broker_sak_prompt PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_lg_broker_sak_prompt PRIVATE -Wno-unused-function -Wno-unused-const-variable)
+endif()
+lg_shell_kernel_line(lg_broker_sak_prompt security/broker.cpp kPwBufSize lg_bsp_pw_buf_size)
+fuvm_extract_span(lg_broker_sak_prompt security/broker.cpp "struct GuiPromptView" "bool secure = false;\n};" lg_bsp_gui_prompt_view)
+host_kernel_function(lg_broker_sak_prompt security/broker.cpp "void PaintGuiPrompt" lg_bsp_paint_gui_prompt)
+host_kernel_function(lg_broker_sak_prompt security/broker.cpp "void PaintGuiPromptThunk" lg_bsp_paint_gui_prompt_thunk)
+host_kernel_function(lg_broker_sak_prompt security/broker.cpp "bool DefaultPromptGui" lg_bsp_default_prompt_gui)
+host_kernel_function(lg_broker_sak_prompt security/broker.cpp "bool DefaultPromptCli" lg_bsp_default_prompt_cli)
+
+# LG-input-keyboard (RBAC v1 Secure Attention Key, review fix): the on-screen
+# keyboard is pointer-driven (the mouse queue has no provenance), so its
+# Ctrl+Alt+Del must not become the Secure Attention Key. Real OSK state
+# machine into the verbatim kernel sink, then through the real SakFilter.
+add_host_test(lg_osk_sak)
+target_compile_definitions(test_lg_osk_sak PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_lg_osk_sak PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/osk.cpp")
+host_kernel_function(lg_osk_sak drivers/video/osk.cpp "void DefaultKernelOskSink" lg_osk_default_sink)
+add_test(NAME sak_osk_provenance_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-sak-osk-provenance-contract.py")
+
+# LG-input-keyboard (RBAC v1 Secure Attention Key, review fix): a USB or
+# Bluetooth keyboard raises the Secure Attention Key. HID usages 0x4C (Delete
+# Forward) and 0x63 (Keypad Del) through the real hid_keyboard.cpp and the
+# verbatim xHCI HidKeyboardReportInject (boot and NKRO reports), then the
+# real SakFilter: exactly one kKeySecureAttention, release swallowed.
+add_host_test(lg_hid_sak)
+target_compile_definitions(test_lg_hid_sak PRIVATE DUETOS_HOST_TEST=1 DUETOS_HOSTED_TEST=1)
+target_sources(test_lg_hid_sak PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp")
+host_kernel_function(lg_hid_sak drivers/usb/xhci_input.cpp "void HidKeyboardReportInject" lg_hid_sak_report_inject)
+
+# LG-input-keyboard (RBAC v1 Secure Attention Key, review fix): a flood of
+# injected key events cannot hold off the PS/2 keyboard's Ctrl+Alt+Del.
+# Verbatim ps2kbd.cpp rings, KeyboardInjectEvent, Ps2KeyboardRead and
+# Ps2KeyboardReadEvent: a full, constantly refilled inject ring plus a pending
+# PS/2 chord, and the key is read within one injected event per PS/2 byte.
+add_host_test(lg_ps2_inject_fairness)
+if(NOT MSVC)
+    target_compile_options(test_lg_ps2_inject_fairness PRIVATE -Wno-unused-const-variable -Wno-unused-variable -Wno-unused-function)
+endif()
+fuvm_extract_span(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "constexpr u8 kScanExtendedPrefix = 0xE0;" "constexpr u64 kKeymapSize = 128;" lg_fair_scan_consts_a)
+fuvm_extract_span(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "constexpr u8 kScanLCtrl = 0x1D;" "constexpr u8 kScanExtMetaRight = 0x5C;" lg_fair_scan_consts_b)
+fuvm_extract_span(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "constexpr u64 kRingSize = 64;" "constinit u64 g_ring_tail = 0; // read cursor (task)" lg_fair_scan_ring)
+fuvm_extract_span(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "constexpr u64 kInjectRingSize = 32;" "    ++g_inject_tail;\n    return true;\n}" lg_fair_inject_ring)
+host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u8 Ps2KeyboardRead" lg_fair_ps2_read)
+host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u8 CurrentModifiers" lg_fair_current_modifiers)
+host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u16 TranslateExtendedScan" lg_fair_translate_ext)
+host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u16 TranslateFKey" lg_fair_translate_fkey)
+host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" lg_fair_read_event)
+host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "void KeyboardInjectEvent" lg_fair_inject_event)
