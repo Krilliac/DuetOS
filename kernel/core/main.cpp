@@ -77,6 +77,7 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/smp.h"
 #include "arch/x86_64/timer.h"
+#include "arch/x86_64/va_ceiling_probe.h"
 #include "cpu/ipi_call.h"
 #include "cpu/percpu.h"
 #include "cpu/topology.h"
@@ -1027,6 +1028,12 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     // the profile completion sentinel authorize QEMU's isa-debug-exit.
     // Profile=None returns immediately and continues through the optional survey,
     // demo, and normal SchedExit tail below.
+    // Opt-in (`va_probe=top-page`) ring-3 probes of the user VA ceiling and
+    // the return-RIP gate. Synchronous and bounded, so every leg has finished
+    // before a smoke profile may print its completion sentinel. No-op by
+    // default; graded by tools/test/top-page-syscall-smoke.sh.
+    duetos::arch::VaCeilingProbeRunIfRequested();
+
     SerialWrite("[boot] >>> SmokeProfileSleepAndExit\n");
     duetos::test::SmokeProfileSleepAndExit();
     SerialWrite("[boot] <<< SmokeProfileSleepAndExit (returned, profile=None path)\n");

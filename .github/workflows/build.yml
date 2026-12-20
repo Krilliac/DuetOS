@@ -180,6 +180,7 @@ jobs:
           python3 tools/test/test-tlb-shootdown-contract.py
           python3 tools/test/test-user-tlb-reclaim-contract.py
           python3 tools/test/test-user-va-ceiling-contract.py
+          python3 tools/test/test-top-page-verdict-contract.py
           python3 tools/test/test-task-cancellation-contract.py
           python3 tools/test/test-cancellable-wait-contract.py
           python3 tools/test/test-cancellation-smp-oracle-contract.py
@@ -1275,6 +1276,9 @@ jobs:
     #     devices, NVMe CC.SHN and AHCI standby before the S5 write.
     #   s3-veto-smoke.sh: s3test=veto; with xHCI + display present S3 refuses,
     #     names the vetoing controller and never writes SLP_TYP.
+    #   top-page-syscall-smoke.sh: va_probe=top-page; ring-3 user VA ceiling
+    #     checks, a syscall ending at the ceiling, and the return-RIP gate's
+    #     slow path on the Linux and native stubs (one expected kill).
     # installer-uefi-boot-smoke.sh needs a kernel built with
     # DUETOS_INSTALLER_KERNEL_EMBED=ON, so it has its own job below.
     # Every smoke exits 2 when a prerequisite is missing. This job installs
@@ -1299,13 +1303,14 @@ jobs:
           - duet-term-live-smoke.sh
           - shutdown-flush-smoke.sh
           - s3-veto-smoke.sh
+          - top-page-syscall-smoke.sh
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/build-cache
         with:
           key: tool-smokes
           # Only the boot-slot leg compiles (the host test below, which also
-          # installs ccache); the other eleven legs only boot QEMU.
+          # installs ccache); the other twelve legs only boot QEMU.
           enabled: ${{ matrix.smoke == 'bootslot-grubenv-smoke.sh' }}
       - name: Download debug build
         uses: actions/download-artifact@v4
@@ -1394,6 +1399,7 @@ jobs:
             build/x86_64-debug/smoke-removable-media.log
             build/x86_64-debug/bootslot-early-charge.*.log
             build/x86_64-debug/iommu-smoke-*.log
+            build/x86_64-debug/smoke-top-page.log
             ${{ runner.temp }}/smoke-work/**/*.log
             ${{ runner.temp }}/smoke-work/**/*.txt
           retention-days: 7

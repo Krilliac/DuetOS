@@ -466,6 +466,15 @@ duetos_embed_blob(generated_synxtest_elf.h
     SRC     "${CMAKE_SOURCE_DIR}/userland/apps/synxtest/synxtest.c"
     COMMENT "Compiling + embedding /bin/synxtest.elf (Linux-ABI exerciser)")
 
+# top_page_probe.elf — Linux-ABI runtime probe of the user VA ceiling.
+# Spawned only with the boot cmdline `va_probe=top-page`
+# (arch/x86_64/va_ceiling_probe.cpp); graded by
+# tools/test/top-page-syscall-smoke.sh.
+duetos_embed_blob(generated_top_page_probe_elf.h
+    SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-top-page-probe.sh"
+    SRC     "${CMAKE_SOURCE_DIR}/userland/apps/top_page_probe/top_page_probe.c"
+    COMMENT "Compiling + embedding top_page_probe.elf (user VA ceiling probe)")
+
 # /bin/synfs.elf — sister of synxtest. Targets FS-mutation
 # syscalls (mkdir/rmdir/rename/chmod/truncate/unlink/copy_file_range/...)
 # and runs with kCapFsRead + kCapFsWrite so each call actually

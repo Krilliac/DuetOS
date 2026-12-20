@@ -283,10 +283,17 @@ true, preserving `PagingSelfTest` before BSP per-CPU init):
   `0x7FFFFFFFF000..0x7FFFFFFFFFFF` is never mappable: an instruction
   ending at 2^47 (`syscall` at `0x7FFFFFFFFFFE`, `int 0x80`, `int3`, a
   single-step trap) would leave a non-canonical return RIP, and `iretq`
-  would raise #GP at CPL0 after `swapgs`. `AddressSpaceMapUserPage`
-  (the single user-mapping chokepoint) refuses that page, Linux `mmap`
-  `MAP_FIXED` there returns `-ENOMEM`, and the boot self-test
-  `[mm/as] user-va-ceiling self-test OK` pins both. The hardware
+  would raise #GP at CPL0 after `swapgs`. `MapOwnedUserPage` (the
+  chokepoint that `AddressSpaceMapUserPage` and the reservation-token
+  variant wrap) refuses that page without panicking; the file-fault
+  resolver maps through its locked body only inside file VMAs, which are
+  bounded by `kUserVaTopExclusive` when they are registered. Linux `mmap`
+  `MAP_FIXED` there returns `-ENOMEM` and `mremap` onto it `-EINVAL`. The
+  boot self-test `[mm/as] user-va-ceiling self-test OK` covers only the
+  chokepoint (refusal, no PTE left, the page below still maps); the
+  syscall paths are covered at run time by the opt-in
+  `tools/test/top-page-syscall-smoke.sh` (`va_probe=top-page`, see
+  below). The hardware
   boundary `kUserCanonicalTopExclusive` (2^47) is kept only for
   "is this in the user half at all" sanity checks;
   `tools/test/test-user-va-ceiling-contract.py` rejects a re-introduced
@@ -300,8 +307,18 @@ true, preserving `PagingSelfTest` before BSP per-CPU init):
   RIP, otherwise the task is cancelled; `iretq` never sees the bad RIP.
   No unprivileged frame writer can reach it today (sigaction handlers,
   sigreturn, `SYS_THREAD_SET_CONTEXT`, fiber switch and exec entry all
-  validate first), so the slow path has no runtime test (see Known
-  Limits). The first-entry paths in `usermode.S` (`EnterUserMode*`)
+  validate first; the kernel debugger's `BpWriteRegs` refuses a RIP or
+  RSP outside the canonical user half with `BpError::InvalidAddress`).
+  The slow path is exercised by fault injection instead: with
+  `va_probe=top-page` on the cmdline, `arch/x86_64/va_ceiling_probe.cpp`
+  enters the Linux and the native syscall stubs' gates (exported as
+  `linux_syscall_return_gate` / `native_syscall_return_gate`) with
+  `frame->rip = 2^47`. The Linux leg must reach its SIGSEGV handler in
+  ring 3 (`si_code = SI_KERNEL`, `uc_mcontext.rip = 2^47`); the native leg
+  has no handler and must be cancelled (`reason=UserFault`). The same run
+  puts a `syscall` in the last two bytes below the ceiling: the CPU's
+  return RIP is `0x7FFFFFFFF000`, canonical, and the fall-through is an
+  ordinary ring-3 #PF. The first-entry paths in `usermode.S` (`EnterUserMode*`)
   have no RIP gate; their callers pass loader- or syscall-validated
   entry points (`SYS_THREAD_CREATE` checks `IsUserAddressRangeForMode`,
   the ELF/PE loaders bound images by `kUserVaTopExclusive`).
@@ -454,13 +471,25 @@ slices land.
   a frame → PTE reverse map the kernel does not have; revisit with that
   reverse map (`// GAP:` in `PageCacheNoteFileTruncate`, deep-pass
   A-B22).
-- **Ring-3 return-gate slow path is not runtime-tested.** The canonical
-  RIP check in every return stub is exercised on every return (its fast
-  path), but `UserReturnNonCanonicalRip` runs only when a frame writer
-  produces a non-canonical RIP, and none can today. Covered statically by
-  `tools/test/test-user-va-ceiling-contract.py` and the predicate host
-  test `test_uaccess_pe32_bounds`. Revisit with a boot probe in the
-  style of `kpti_bad_iret_probe.cpp` when a new RIP writer lands.
+- **Ring-3 return-gate slow path is runtime-tested only by an opt-in
+  probe, and only on two of the four stubs.** The canonical RIP check in
+  every return stub runs on every return (its fast path), but
+  `UserReturnNonCanonicalRip` runs only when a frame writer produces a
+  non-canonical RIP, and none can today. `va_probe=top-page`
+  (`tools/test/top-page-syscall-smoke.sh`, CI `tool-smokes`) injects one
+  on the Linux and the native syscall stubs; the NT stub
+  (`nt_syscall_entry.S`) and `isr_common` are covered statically only
+  (`tools/test/test-user-va-ceiling-contract.py`, the predicate host test
+  `test_uaccess_pe32_bounds`). The probe is not part of the default boot,
+  because its top-page leg ends in a deliberate `[task-kill]` that only
+  `tools/test/top-page-verdict.py` tolerates. Revisit with the NT and
+  `isr_common` legs when a new frame writer lands there.
+- **A Linux process gets no SIGSEGV for a plain ring-3 #PF.** Only the
+  return-RIP gate (SI_KERNEL) and the file-mapping SIGBUS path call
+  `LinuxSignalForceFault`; any other ring-3 #PF kills the task, so a
+  Linux program cannot catch a fall-through at the ceiling. That is why
+  the top-page probe's last leg is an expected kill, not a handled
+  signal.
 
 ## Related Pages
 

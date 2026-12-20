@@ -38,6 +38,7 @@
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "mm/uaccess_bounds.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
 #include "debug/dr.h"
@@ -1071,6 +1072,13 @@ BpError BpWriteRegs(BreakpointId id, const arch::TrapFrame* in)
     BpEntry* e = FindById(id.value);
     if (e == nullptr || e->stopped_frame == nullptr || e->stopped_task_id == 0)
         return BpError::NotInstalled;
+    // The edited frame is iretq'd to ring 3 (CS forced to the 64-bit user
+    // selector below), so RIP and RSP must lie in the canonical user half,
+    // the predicate every return stub's gate enforces (mm/uaccess_bounds.h).
+    // Refuse before touching the frame: a non-canonical RIP would otherwise
+    // reach the gate's slow path and cost the debuggee its life.
+    if (!mm::IsCanonicalUserReturnRip(in->rip) || !mm::IsCanonicalUserReturnRip(in->rsp))
+        return BpError::InvalidAddress;
     arch::TrapFrame* tf = e->stopped_frame;
 
     // GPRs transfer verbatim.

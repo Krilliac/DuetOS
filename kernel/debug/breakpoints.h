@@ -290,7 +290,9 @@ bool BpReadRegs(BreakpointId id, arch::TrapFrame* out);
 /// bits transfer verbatim. Returns BpError::None on success,
 /// BpError::NotInstalled if no task is parked on this BP. The
 /// edits land on the iretq stack image, taking effect when the
-/// task is resumed via BpResume / BpStep.
+/// task is resumed via BpResume / BpStep. A RIP or RSP outside the
+/// canonical user half (bits 63..47 set) is refused with
+/// BpError::InvalidAddress and the frame is left untouched.
 BpError BpWriteRegs(BreakpointId id, const arch::TrapFrame* in);
 
 /// Read `len` bytes of the stopped task's user memory starting at

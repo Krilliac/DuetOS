@@ -150,13 +150,16 @@ extern "C" void UserReturnNonCanonicalRip(duetos::arch::TrapFrame* frame)
 {
     using namespace duetos;
     namespace lx = ::duetos::subsystems::linux::internal;
-    arch::SerialWrite("[arch/iretq] non-canonical ring-3 return RIP refused  rip=");
-    arch::SerialWriteHex(frame->rip);
-    arch::SerialWrite("  vector=");
-    arch::SerialWriteHex(frame->vector);
-    arch::SerialWrite("  task=");
-    arch::SerialWriteHex(sched::CurrentTaskId());
-    arch::SerialWrite("\n");
+    {
+        arch::SerialLineGuard line; // one line: the top-page smoke verdict counts it
+        arch::SerialWrite("[arch/iretq] non-canonical ring-3 return RIP refused  rip=");
+        arch::SerialWriteHex(frame->rip);
+        arch::SerialWrite("  vector=");
+        arch::SerialWriteHex(frame->vector);
+        arch::SerialWrite("  task=");
+        arch::SerialWriteHex(sched::CurrentTaskId());
+        arch::SerialWrite("\n");
+    }
     if (lx::LinuxSignalForceFault(frame, lx::kLinuxSigsegv, lx::kLinuxSiKernel, 0) &&
         mm::IsCanonicalUserReturnRip(frame->rip))
     {
@@ -2446,69 +2449,77 @@ extern "C" void TrapDispatch(TrapFrame* frame)
         }
 
         const char* vec_name = (frame->vector < 32) ? kVectorNames[frame->vector] : "user-vector-oor";
-        SerialWrite("\n[task-kill] ring-3 task took ");
-        SerialWrite(vec_name);
-        SerialWrite(" — terminating\n");
-        // Category / reason label — BSOD-style one-liner that
-        // tells the operator what shape the fault has before
-        // they read hex values. Only meaningful for #PF / #GP /
-        // #UD; other vectors skip the label.
-        if (frame->vector == 14)
         {
-            const u64 cr2 = ReadCr2();
-            SerialWrite("  reason : ");
-            SerialWrite(ClassifyPageFault(frame->error_code, cr2, frame->rsp, /*from_user=*/true));
-            SerialWrite(" ");
-            DumpPageFaultFlags(frame->error_code);
+            // One serial critical section for the whole kill record (head
+            // through err): verdict tools grep these lines
+            // (tools/test/top-page-verdict.py), and another CPU's klog must
+            // not split them. Every helper below is lock-free (panic-dump
+            // safe); nested SerialWrite* calls run under the held lock.
+            SerialLineGuard kill_record_line;
+            SerialWrite("\n[task-kill] ring-3 task took ");
+            SerialWrite(vec_name);
+            SerialWrite(" — terminating\n");
+            // Category / reason label — BSOD-style one-liner that
+            // tells the operator what shape the fault has before
+            // they read hex values. Only meaningful for #PF / #GP /
+            // #UD; other vectors skip the label.
+            if (frame->vector == 14)
+            {
+                const u64 cr2 = ReadCr2();
+                SerialWrite("  reason : ");
+                SerialWrite(ClassifyPageFault(frame->error_code, cr2, frame->rsp, /*from_user=*/true));
+                SerialWrite(" ");
+                DumpPageFaultFlags(frame->error_code);
+                SerialWrite("\n");
+            }
+            else if (frame->vector == 13)
+            {
+                ++g_fault_gp;
+                SerialWrite("  reason : PROTECTION_FAULT_USER\n");
+            }
+            else if (frame->vector == 6)
+            {
+                ++g_fault_ud;
+                SerialWrite("  reason : INVALID_OPCODE\n");
+            }
+            else if (frame->vector == 21)
+            {
+                SerialWrite("  reason : CONTROL_PROTECTION (");
+                SerialWrite(duetos::arch::CetDecodeControlProtectionFault(frame->error_code));
+                SerialWrite(")\n");
+            }
+            SerialWrite("  task : ");
+            ::duetos::core::WriteCurrentTaskLabel();
+            SerialWrite("\n  pid  : ");
+            SerialWriteHex(duetos::sched::CurrentTaskId());
+            SerialWrite("\n  rip  : ");
+            // User-mode RIPs don't resolve against the kernel symbol
+            // table, but the wild-address hint still applies — a
+            // ring-3 call through a corrupted vtable lands at -1 / NULL
+            // exactly the same shape the kernel's wild classifier
+            // already names.
+            ::duetos::core::WriteAddressWithSymbol(frame->rip);
+            SerialWrite("\n  rsp  : ");
+            SerialWriteHex(frame->rsp);
+            ::duetos::core::WriteWildAddressHint(frame->rsp);
+            SerialWrite("\n  cs   : ");
+            SerialWriteHex(frame->cs);
+            ::duetos::core::WriteSegmentSelectorBits(frame->cs);
+            if (frame->vector == 14)
+            {
+                const u64 user_cr2 = ReadCr2();
+                SerialWrite("\n  cr2  : ");
+                SerialWriteHex(user_cr2);
+                // Sentinel hint on cr2 so a `[wild: u32 -1 zero-extended …]`
+                // fires when ring-3 dereferences a sentinel-shaped value
+                // it didn't recognise as "no result".
+                ::duetos::core::WriteWildAddressHint(user_cr2);
+                SerialWrite("\n  err  : ");
+                SerialWriteHex(frame->error_code);
+                ::duetos::core::WritePageFaultErrBits(frame->error_code);
+            }
             SerialWrite("\n");
         }
-        else if (frame->vector == 13)
-        {
-            ++g_fault_gp;
-            SerialWrite("  reason : PROTECTION_FAULT_USER\n");
-        }
-        else if (frame->vector == 6)
-        {
-            ++g_fault_ud;
-            SerialWrite("  reason : INVALID_OPCODE\n");
-        }
-        else if (frame->vector == 21)
-        {
-            SerialWrite("  reason : CONTROL_PROTECTION (");
-            SerialWrite(duetos::arch::CetDecodeControlProtectionFault(frame->error_code));
-            SerialWrite(")\n");
-        }
-        SerialWrite("  task : ");
-        ::duetos::core::WriteCurrentTaskLabel();
-        SerialWrite("\n  pid  : ");
-        SerialWriteHex(duetos::sched::CurrentTaskId());
-        SerialWrite("\n  rip  : ");
-        // User-mode RIPs don't resolve against the kernel symbol
-        // table, but the wild-address hint still applies — a
-        // ring-3 call through a corrupted vtable lands at -1 / NULL
-        // exactly the same shape the kernel's wild classifier
-        // already names.
-        ::duetos::core::WriteAddressWithSymbol(frame->rip);
-        SerialWrite("\n  rsp  : ");
-        SerialWriteHex(frame->rsp);
-        ::duetos::core::WriteWildAddressHint(frame->rsp);
-        SerialWrite("\n  cs   : ");
-        SerialWriteHex(frame->cs);
-        ::duetos::core::WriteSegmentSelectorBits(frame->cs);
-        if (frame->vector == 14)
-        {
-            const u64 user_cr2 = ReadCr2();
-            SerialWrite("\n  cr2  : ");
-            SerialWriteHex(user_cr2);
-            // Sentinel hint on cr2 so a `[wild: u32 -1 zero-extended …]`
-            // fires when ring-3 dereferences a sentinel-shaped value
-            // it didn't recognise as "no result".
-            ::duetos::core::WriteWildAddressHint(user_cr2);
-            SerialWrite("\n  err  : ");
-            SerialWriteHex(frame->error_code);
-            ::duetos::core::WritePageFaultErrBits(frame->error_code);
-        }
-        SerialWrite("\n");
         // Instruction-at-RIP dump. Most user-mode faults are a wild
         // jump into a garbage page or a malformed opcode the loader
         // wrote; having the actual bytes in the log tells you which

@@ -383,6 +383,32 @@ total in the existing `host-tests` CI job on **every** PR — no QEMU, no
 TCG penalty. The `selftests=full` boot path is the on-target counterpart
 for when you want to exercise the same code in the real kernel.
 
+### Opt-in fault probes with their own verdict (`va_probe=top-page`)
+
+Some checks can only be shown by a fault, and the strict boot verdict
+(`tools/test/verify-boot-verdict.py`) fails on any `[task-kill]`, `#PF ...`
+or CPU-exception line. Those probes are opt-in by cmdline and graded by a
+dedicated script:
+
+- `tools/test/top-page-syscall-smoke.sh` boots the `bringup` profile with
+  `va_probe=top-page`. Before the profile sentinel the kernel runs three
+  legs (`kernel/arch/x86_64/va_ceiling_probe.cpp`): the ring-3 ELF
+  `userland/apps/top_page_probe` checks the user VA ceiling through Linux
+  `mmap`/`mremap`, runs a `syscall` that ends exactly at the ceiling
+  (`[smoke] top-page-syscall OK`) and then falls through to
+  `0x7FFFFFFFF000` once (one expected ring-3 #PF kill); the Linux and the
+  native syscall stubs' return gates each meet an injected
+  `frame->rip = 2^47` (SIGSEGV `SI_KERNEL` to a ring-3 handler, and a
+  cancelled task). `tools/test/top-page-verdict.py` drops only the
+  announced kill record (task `top-page-probe`, `#PF`,
+  rip = cr2 = `0x7ffffffff000`), runs the unchanged strict verifier on the
+  rest, and requires every leg's evidence line. CI: the `tool-smokes`
+  matrix; `tools/test/test-top-page-verdict-contract.py` pins the
+  tolerance and the strings it keys on.
+- The KPTI bad-iret probe (`kpti_probe=bad-iret`, see
+  [KPTI](../security/KPTI.md)) is the older probe of this kind; no smoke
+  script runs it yet.
+
 ## Known Limits / GAPs
 
 - **Most battery rows are `BareMetal`.** Their counted verdicts gate only
