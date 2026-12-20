@@ -484,16 +484,31 @@ void RestoreKernelTextPatch()
 constinit u32 g_boot_dev = 0xFFFFFFFFu;
 constinit u8 g_boot_saved_byte = 0;
 
+// Handles CheckBootSectors can baseline (kMaxBlockDevicesForHealth in
+// runtime_checker.cpp) and that this scenario can attack safely: the read
+// fills one native sector into g_attack_scratch, so the sector size must
+// equal the scratch size (a 4Kn disk would overflow it; skip it instead).
+constexpr u32 kBootTargetMaxHandles = 32;
+
+bool IsBootSectorTarget(u32 i)
+{
+    if (i >= kBootTargetMaxHandles)
+        return false;
+    if (drivers::storage::BlockDeviceIsPartition(i) || drivers::storage::BlockDeviceIsRamBacked(i))
+        return false;
+    return drivers::storage::BlockDeviceSectorSize(i) == sizeof(g_attack_scratch);
+}
+
 // A real boot-sector target exists: a whole-disk (not partition-view), not
-// RAM-backed handle whose LBA 0 reads. CheckBootSectors baselines exactly
-// those handles, so with none the scenario is not applicable (a RAM-only
-// boot, for instance) and is reported as skipped instead of failed.
+// RAM-backed handle with a 512-byte sector whose LBA 0 reads. With none the
+// scenario is not applicable (a RAM-only boot, for instance) and is reported
+// as skipped instead of failed.
 bool PrecheckBootSector()
 {
     const u32 n = drivers::storage::BlockDeviceCount();
     for (u32 i = 0; i < n; ++i)
     {
-        if (drivers::storage::BlockDeviceIsPartition(i) || drivers::storage::BlockDeviceIsRamBacked(i))
+        if (!IsBootSectorTarget(i))
             continue;
         if (drivers::storage::BlockDeviceRead(i, 0, 1, g_attack_scratch) == 0)
             return true;
@@ -515,7 +530,7 @@ void AttackBootSector()
         // RAM-backed disks are volatile and carry no boot-sector baseline
         // (CheckBootSectors skips them); writing one would never be
         // detected and could corrupt a live self-test disk.
-        if (drivers::storage::BlockDeviceIsPartition(i) || drivers::storage::BlockDeviceIsRamBacked(i))
+        if (!IsBootSectorTarget(i))
             continue;
         const i32 rc_read = drivers::storage::BlockDeviceRead(i, 0, 1, g_attack_scratch);
         if (rc_read != 0)
