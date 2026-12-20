@@ -33,6 +33,7 @@
 #include "net/x509_verify.h"
 #include "tls_revocation_fixtures.h"
 
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -283,78 +284,108 @@ void TestOcspVerdicts()
 
 // Truncation + single-bit-flip sweep (fuzz-style): nothing may crash
 // (ASan/UBSan) and no mutation of the signed region may yield Good, nor turn
-// a revoked response into anything but Revoked / Invalid.
+// a revoked response into anything but Revoked / Invalid. The sweep is split
+// into parts so each can run as its own ctest entry (every part is ~hundreds
+// of full ECDSA verifies); each part checks its own iteration count so an
+// empty shard cannot pass vacuously.
+enum class SweepPart
+{
+    Trunc,
+    FlipSigned,
+    FlipCerts,
+    Random,
+};
+
 template <size_t A, size_t C>
-void MutationSweep(const unsigned char (&cert)[A], const unsigned char (&resp)[C], RevocationStatus original)
+void MutationSweep(const unsigned char (&cert)[A], const unsigned char (&resp)[C], RevocationStatus original,
+                   SweepPart part)
 {
     const size_t n = C;
     const size_t certs_off = CertsOffset(resp, n);
     EXPECT_TRUE(certs_off < n); // OpenSSL embeds the signer cert
     Bytes buf(resp, resp + n);
     u32 bad = 0;
-    for (size_t cut = 0; cut < n; ++cut)
+    size_t iters = 0;
+    if (part == SweepPart::Trunc)
     {
-        const RevocationStatus s = x509::VerifyOcspResponseEx(cert, L(cert), k_ec_ca, L(k_ec_ca), buf.data(),
-                                                              static_cast<u32>(cut), kNow, Opts(), nullptr);
-        if (s != RevocationStatus::Invalid)
-            ++bad;
-    }
-    EXPECT_EQ(bad, 0u);
-    bad = 0;
-    for (size_t i = 0; i < n; ++i)
-    {
-        // One flip per byte, alternating the low / high bit (bounded runtime:
-        // each flip that survives framing costs a full signature verify).
-        const u8 mask = (i & 1) != 0 ? 0x80 : 0x01;
-        buf[i] ^= mask;
-        const RevocationStatus s = x509::VerifyOcspResponseEx(cert, L(cert), k_ec_ca, L(k_ec_ca), buf.data(),
-                                                              static_cast<u32>(n), kNow, Opts(), nullptr);
-        buf[i] ^= mask;
-        if (i < certs_off && s != RevocationStatus::Invalid)
-            ++bad;
-        if (i >= certs_off && s != RevocationStatus::Invalid && s != original)
-            ++bad;
-    }
-    EXPECT_EQ(bad, 0u);
-    // Random multi-byte corruption, deterministic PRNG.
-    u64 rng = 0xC0FFEE1234567ull;
-    auto next = [&]()
-    {
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        return rng;
-    };
-    bad = 0;
-    for (u32 iter = 0; iter < 400; ++iter)
-    {
-        Bytes m(resp, resp + n);
-        const u32 edits = 1 + static_cast<u32>(next() % 8);
-        size_t min_off = n;
-        for (u32 e = 0; e < edits; ++e)
+        for (size_t cut = 0; cut < n; ++cut)
         {
-            const size_t off = static_cast<size_t>(next() % n);
-            m[off] = static_cast<u8>(next());
-            if (off < min_off)
-                min_off = off;
+            const RevocationStatus s = x509::VerifyOcspResponseEx(cert, L(cert), k_ec_ca, L(k_ec_ca), buf.data(),
+                                                                  static_cast<u32>(cut), kNow, Opts(), nullptr);
+            if (s != RevocationStatus::Invalid)
+                ++bad;
+            ++iters;
         }
-        const u32 len = static_cast<u32>(next() % (n + 1));
-        const RevocationStatus s =
-            x509::VerifyOcspResponseEx(cert, L(cert), k_ec_ca, L(k_ec_ca), m.data(), len, kNow, Opts(), nullptr);
-        const bool touched_signed = min_off < certs_off && std::memcmp(m.data(), resp, n) != 0;
-        if (touched_signed && s == RevocationStatus::Good)
-            ++bad;
-        if (len < n && s != RevocationStatus::Invalid)
-            ++bad;
+        EXPECT_EQ(iters, n);
+        EXPECT_EQ(bad, 0u);
     }
-    EXPECT_EQ(bad, 0u);
+    else if (part == SweepPart::FlipSigned || part == SweepPart::FlipCerts)
+    {
+        const bool signed_region = part == SweepPart::FlipSigned;
+        const size_t lo = signed_region ? 0 : certs_off;
+        const size_t hi = signed_region ? certs_off : n;
+        for (size_t i = lo; i < hi; ++i)
+        {
+            // One flip per byte, alternating the low / high bit (bounded runtime:
+            // each flip that survives framing costs a full signature verify).
+            const u8 mask = (i & 1) != 0 ? 0x80 : 0x01;
+            buf[i] ^= mask;
+            const RevocationStatus s = x509::VerifyOcspResponseEx(cert, L(cert), k_ec_ca, L(k_ec_ca), buf.data(),
+                                                                  static_cast<u32>(n), kNow, Opts(), nullptr);
+            buf[i] ^= mask;
+            if (i < certs_off && s != RevocationStatus::Invalid)
+                ++bad;
+            if (i >= certs_off && s != RevocationStatus::Invalid && s != original)
+                ++bad;
+            ++iters;
+        }
+        EXPECT_EQ(iters, hi - lo);
+        EXPECT_TRUE(iters > 0);
+        EXPECT_EQ(bad, 0u);
+    }
+    else
+    {
+        // Random multi-byte corruption, deterministic PRNG.
+        u64 rng = 0xC0FFEE1234567ull;
+        auto next = [&]()
+        {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            return rng;
+        };
+        for (u32 iter = 0; iter < 400; ++iter)
+        {
+            Bytes m(resp, resp + n);
+            const u32 edits = 1 + static_cast<u32>(next() % 8);
+            size_t min_off = n;
+            for (u32 e = 0; e < edits; ++e)
+            {
+                const size_t off = static_cast<size_t>(next() % n);
+                m[off] = static_cast<u8>(next());
+                if (off < min_off)
+                    min_off = off;
+            }
+            const u32 len = static_cast<u32>(next() % (n + 1));
+            const RevocationStatus s =
+                x509::VerifyOcspResponseEx(cert, L(cert), k_ec_ca, L(k_ec_ca), m.data(), len, kNow, Opts(), nullptr);
+            const bool touched_signed = min_off < certs_off && std::memcmp(m.data(), resp, n) != 0;
+            if (touched_signed && s == RevocationStatus::Good)
+                ++bad;
+            if (len < n && s != RevocationStatus::Invalid)
+                ++bad;
+            ++iters;
+        }
+        EXPECT_EQ(iters, size_t{400});
+        EXPECT_EQ(bad, 0u);
+    }
 }
 
 // ---------------------------------------------------------------------------
 // 2. CRL, certificate extensions, request encoding, issuer lookup
 // ---------------------------------------------------------------------------
 
-void TestCrl()
+void TestCrlVerdicts()
 {
     u64 next = 0;
     EXPECT_EQ(x509::VerifyCrlForCertEx(k_ec_revoked_leaf, L(k_ec_revoked_leaf), k_ec_ca, L(k_ec_ca), k_ec_ca_crl,
@@ -373,22 +404,38 @@ void TestCrl()
     EXPECT_EQ(x509::VerifyCrlForCert(k_ec_revoked_leaf, L(k_ec_revoked_leaf), k_ec_ca, L(k_ec_ca), k_ec_ca_crl,
                                      L(k_ec_ca_crl), kNow),
               RevocationStatus::Revoked);
+}
+
+// The CRL mutation sweeps are separate ctest shards (~200 / ~350 full ECDSA
+// verifies): flips == false runs the truncation loop, true the bit-flip loop.
+void CrlSweep(bool flips)
+{
     u32 bad = 0;
+    size_t iters = 0;
     Bytes buf(k_ec_ca_crl, k_ec_ca_crl + sizeof(k_ec_ca_crl));
-    for (u32 cut = 0; cut < L(k_ec_ca_crl); ++cut)
+    if (!flips)
     {
-        if (x509::VerifyCrlForCertEx(k_crl_leaf, L(k_crl_leaf), k_ec_ca, L(k_ec_ca), buf.data(), cut, kNow, 300,
-                                     nullptr) != RevocationStatus::Invalid)
-            ++bad;
+        for (u32 cut = 0; cut < L(k_ec_ca_crl); ++cut)
+        {
+            if (x509::VerifyCrlForCertEx(k_crl_leaf, L(k_crl_leaf), k_ec_ca, L(k_ec_ca), buf.data(), cut, kNow, 300,
+                                         nullptr) != RevocationStatus::Invalid)
+                ++bad;
+            ++iters;
+        }
     }
-    for (size_t i = 0; i < buf.size(); ++i)
+    else
     {
-        buf[i] ^= 0x01;
-        if (x509::VerifyCrlForCertEx(k_crl_leaf, L(k_crl_leaf), k_ec_ca, L(k_ec_ca), buf.data(), L(k_ec_ca_crl), kNow,
-                                     300, nullptr) == RevocationStatus::Good)
-            ++bad;
-        buf[i] ^= 0x01;
+        for (size_t i = 0; i < buf.size(); ++i)
+        {
+            buf[i] ^= 0x01;
+            if (x509::VerifyCrlForCertEx(k_crl_leaf, L(k_crl_leaf), k_ec_ca, L(k_ec_ca), buf.data(), L(k_ec_ca_crl),
+                                         kNow, 300, nullptr) == RevocationStatus::Good)
+                ++bad;
+            buf[i] ^= 0x01;
+            ++iters;
+        }
     }
+    EXPECT_EQ(iters, size_t{L(k_ec_ca_crl)});
     EXPECT_EQ(bad, 0u);
 }
 
@@ -1189,12 +1236,38 @@ void TestSocketWiring()
 
 } // namespace
 
-int main()
+namespace
+{
+
+struct Shard
+{
+    const char* name;
+    void (*run)();
+};
+
+const Shard k_shards[] = {
+    {"sweep_good_trunc", [] { MutationSweep(k_ec_leaf, k_resp_good_ca, RevocationStatus::Good, SweepPart::Trunc); }},
+    {"sweep_good_flip_signed",
+     [] { MutationSweep(k_ec_leaf, k_resp_good_ca, RevocationStatus::Good, SweepPart::FlipSigned); }},
+    {"sweep_good_flip_certs",
+     [] { MutationSweep(k_ec_leaf, k_resp_good_ca, RevocationStatus::Good, SweepPart::FlipCerts); }},
+    {"sweep_good_random", [] { MutationSweep(k_ec_leaf, k_resp_good_ca, RevocationStatus::Good, SweepPart::Random); }},
+    {"sweep_revoked_trunc",
+     [] { MutationSweep(k_ec_revoked_leaf, k_resp_revoked, RevocationStatus::Revoked, SweepPart::Trunc); }},
+    {"sweep_revoked_flip_signed",
+     [] { MutationSweep(k_ec_revoked_leaf, k_resp_revoked, RevocationStatus::Revoked, SweepPart::FlipSigned); }},
+    {"sweep_revoked_flip_certs",
+     [] { MutationSweep(k_ec_revoked_leaf, k_resp_revoked, RevocationStatus::Revoked, SweepPart::FlipCerts); }},
+    {"sweep_revoked_random",
+     [] { MutationSweep(k_ec_revoked_leaf, k_resp_revoked, RevocationStatus::Revoked, SweepPart::Random); }},
+    {"crl_trunc", [] { CrlSweep(false); }},
+    {"crl_flip", [] { CrlSweep(true); }},
+};
+
+void RunCore()
 {
     TestOcspVerdicts();
-    MutationSweep(k_ec_leaf, k_resp_good_ca, RevocationStatus::Good);
-    MutationSweep(k_ec_revoked_leaf, k_resp_revoked, RevocationStatus::Revoked);
-    TestCrl();
+    TestCrlVerdicts();
     TestCertInfo();
     TestRequestEncoding();
     TestChecker();
@@ -1202,5 +1275,47 @@ int main()
     TestTls12CertificateStatus();
     TestTls13ClientHello();
     TestSocketWiring();
-    return duetos_host_test::finish_main("tls_revocation");
+}
+
+} // namespace
+
+// No argument: the core (non-sweep) cases. A shard name runs one mutation
+// sweep. "all" runs everything in the original order (local use). An unknown
+// name is an error, never a silent pass.
+int main(int argc, char** argv)
+{
+    if (argc <= 1)
+    {
+        RunCore();
+        return duetos_host_test::finish_main("tls_revocation");
+    }
+    const std::string arg = argv[1];
+    if (arg == "all")
+    {
+        TestOcspVerdicts();
+        for (const Shard& sh : k_shards)
+            if (std::strncmp(sh.name, "sweep_", 6) == 0)
+                sh.run();
+        TestCrlVerdicts();
+        CrlSweep(false);
+        CrlSweep(true);
+        TestCertInfo();
+        TestRequestEncoding();
+        TestChecker();
+        TestCertificateStatusParse();
+        TestTls12CertificateStatus();
+        TestTls13ClientHello();
+        TestSocketWiring();
+        return duetos_host_test::finish_main("tls_revocation_all");
+    }
+    for (const Shard& sh : k_shards)
+    {
+        if (arg == sh.name)
+        {
+            sh.run();
+            return duetos_host_test::finish_main((std::string("tls_revocation_") + arg).c_str());
+        }
+    }
+    std::fprintf(stderr, "test_tls_revocation: unknown case '%s'\n", arg.c_str());
+    return 2;
 }
