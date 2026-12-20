@@ -18210,3 +18210,12 @@ Rejected:
 Rejected:
 - Moving run.sh's probe ahead of the ISO build: it widens the probe-to-QEMU-bind window by the whole build.
 - Dropping the harness pre-pick and relying on run.sh's 1234 fallback: concurrent runs that probe at nearly the same moment all see 1234 free and the later QEMUs fail to bind.
+
+### FS trust boundary: refuse oversize privileged fs content, stage the ownership registry off by default (2026-12-20, LG-fat32-trust-boundary)
+
+Privileged `fs.read`/`fs.write` refuse content over the 64 KiB bounce buffer with `E2BIG` instead of clamping and reporting ok (a clamped write stored a prefix). The ownership registry (`Fat32OwnedRegistry*`) ships with enforcement off: the boot volume is itself identified by the forgeable markers, so enforcing before an unforgeable boot-time seed exists would make it foreign.
+
+Rejected:
+- Raising the bounce size or streaming: the broker cap (16 MiB) would then need a per-call heap budget; a hard refusal is reversible and fail-closed.
+- Enforcing the registry by default: it needs a seed from a source the media cannot forge (installer record or TPM-sealed list); enforcing without one bricks the system volume.
+- Embedding a per-install GUID in the BPB as the second factor: it is read from the same media an attacker controls.

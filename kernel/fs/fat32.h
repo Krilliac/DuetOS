@@ -116,6 +116,34 @@ struct Volume
 /// (returns false).
 bool Fat32VolumeIsDuetOsOwned(const Volume* v);
 
+/// Out-of-band ownership registry (triage-B S14). The on-disk markers above
+/// are forgeable by any disk that copies them, so they are only the first
+/// factor. With enforcement ON a volume is "DuetOS owned" only if its block
+/// device is ALSO registered here: a record the kernel keeps in RAM, never
+/// read from the media. An entry is keyed by (block handle, device
+/// generation), so a handle reused by a different device after an unplug does
+/// not inherit it. One entry per `block_handle % kMaxVolumes` slot.
+///
+/// Enforcement is OFF by default: until a boot-time out-of-band seed (the
+/// installer / boot-volume selection) populates the registry, turning it on
+/// would make the boot volume itself "foreign". Adds are refused for a dead
+/// device (generation 0). Callable from any context; all state is atomic.
+///
+/// Source of a device's current generation (0 = not live); the caller wires
+/// `drivers::storage::BlockDeviceGeneration`. Until set, Add fails and
+/// Contains is false (fail closed): the registry itself never touches the block
+/// layer.
+using Fat32GenerationFn = u32 (*)(u32 block_handle);
+void Fat32OwnedRegistrySetGenerationSource(Fat32GenerationFn fn);
+void Fat32OwnedRegistrySetEnforced(bool on);
+bool Fat32OwnedRegistryEnforced();
+/// Register the CURRENT incarnation of `block_handle`. False if the device is
+/// not live.
+bool Fat32OwnedRegistryAdd(u32 block_handle);
+void Fat32OwnedRegistryRemove(u32 block_handle);
+/// True iff `block_handle` is registered at its current device generation.
+bool Fat32OwnedRegistryContains(u32 block_handle);
+
 /// True iff `v` is null or was mounted strictly read-only (e.g. via
 /// `Fat32MountForeignReadOnly`). Every mutating FAT32 entry point
 /// refuses volumes where this is true.

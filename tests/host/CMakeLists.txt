@@ -8910,3 +8910,41 @@ fuvm_extract_span(lg_apps_settings_keys apps/settings.cpp "struct PanelSlot\n{" 
 host_kernel_function(lg_apps_settings_keys apps/settings.cpp "void SettingsRegisterPanel" lg_settings_register_panel)
 host_kernel_function(lg_apps_settings_keys apps/settings.cpp "bool SettingsFeedChar" lg_settings_feed_char)
 host_kernel_function(lg_apps_settings_keys apps/settings_keyboard.cpp "bool Key" lg_settings_kbd_key)
+
+# LG-fat32-trust-boundary: S10 Fat32ReadFile re-resolves the slot identity, S14 out-of-band ownership registry,
+# S18 GPT entries checked against the usable range and for overlap, US4 privileged fs.read/write size policy.
+foreach(_lg_t lg_fat32_read_identity lg_fat32_owned_registry)
+    add_host_test(${_lg_t})
+    target_compile_definitions(test_${_lg_t} PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+    target_sources(
+        test_${_lg_t}
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+    )
+    target_link_libraries(test_${_lg_t} PRIVATE Threads::Threads)
+endforeach()
+if(NOT MSVC)
+add_host_test(lg_gpt_entry_trust)
+target_compile_definitions(test_lg_gpt_entry_trust PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1)
+target_sources(test_lg_gpt_entry_trust PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/block.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/fs/gpt.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp")
+endif()
+add_host_test(lg_priv_fs_limits)
+target_sources(test_lg_priv_fs_limits PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/lexer.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/engine.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
+)

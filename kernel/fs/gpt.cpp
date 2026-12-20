@@ -198,7 +198,8 @@ bool ValidateGptHeader(const GptHeader& h, u64 sector_count)
         core::LogWithValue(core::LogLevel::Warn, "fs/gpt", "primary my_lba != 1", h.my_lba);
         return false;
     }
-    if (h.first_usable_lba >= sector_count || h.last_usable_lba >= sector_count)
+    if (h.first_usable_lba > h.last_usable_lba || h.first_usable_lba >= sector_count ||
+        h.last_usable_lba >= sector_count)
     {
         core::Log(core::LogLevel::Warn, "fs/gpt", "usable LBA range past end of disk");
         return false;
@@ -405,6 +406,19 @@ bool GptProbe(u32 block_handle, u32* out_index)
         core::Log(core::LogLevel::Warn, "fs/gpt", "partition entry array past end of disk");
         return false;
     }
+    // The usable window comes from the (attacker-controlled) header, so it is
+    // itself checked against the structures it must exclude: the protective
+    // MBR + primary header (first_usable above my_lba), the primary entry
+    // array (partition_entry_lba >= 2, first_usable past its end) and the
+    // backup entry array + alternate header at the disk tail (triage-B S18).
+    // Overflow-safe: array_sectors <= sector_count - partition_entry_lba here.
+    if (hdr.partition_entry_lba < 2 || hdr.first_usable_lba <= hdr.my_lba ||
+        hdr.first_usable_lba < hdr.partition_entry_lba + array_sectors || sector_count < array_sectors + 1 ||
+        hdr.last_usable_lba >= sector_count - 1 - array_sectors)
+    {
+        core::Log(core::LogLevel::Warn, "fs/gpt", "usable LBA window overlaps GPT metadata");
+        return false;
+    }
     if (!ReadSectors(block_handle, sector_size, hdr.partition_entry_lba, static_cast<u32>(array_sectors), entries))
     {
         core::Log(core::LogLevel::Warn, "fs/gpt", "partition entry array read failed");
@@ -428,6 +442,44 @@ bool GptProbe(u32 block_handle, u32* out_index)
     disk.sector_size = sector_size;
     CopyBytes(disk.disk_guid, hdr.disk_guid, kGuidBytes);
 
+    // Entry-level trust checks (triage-B S18). An entry must lie inside the
+    // header's usable-LBA window (so it can never cover LBA 0/1, the entry
+    // array or the backup header) and must not overlap any other in-use
+    // entry. Both sides of an overlap are dropped: a conflicting table gives
+    // no reason to trust either claim. Computed over all 128 entries before
+    // any partition view is registered.
+    static bool entry_bad[kGptEntryCountStd];
+    for (u32 i = 0; i < kGptEntryCountStd; ++i)
+        entry_bad[i] = false;
+    for (u32 i = 0; i < kGptEntryCountStd; ++i)
+    {
+        const auto* e = reinterpret_cast<const GptEntry*>(entries + i * kGptEntrySizeStd);
+        if (IsZeroGuid(e->type_guid))
+            continue;
+        if (e->first_lba > e->last_lba || e->last_lba >= sector_count)
+            continue; // reported by the range check below
+        if (e->first_lba < hdr.first_usable_lba || e->last_lba > hdr.last_usable_lba)
+        {
+            core::LogWithValue(core::LogLevel::Warn, "fs/gpt", "partition entry outside usable range; idx", i);
+            entry_bad[i] = true;
+        }
+        for (u32 j = i + 1; j < kGptEntryCountStd; ++j)
+        {
+            const auto* o = reinterpret_cast<const GptEntry*>(entries + j * kGptEntrySizeStd);
+            if (IsZeroGuid(o->type_guid) || o->first_lba > o->last_lba || o->last_lba >= sector_count)
+                continue;
+            if (e->first_lba <= o->last_lba && o->first_lba <= e->last_lba)
+            {
+                // Log once per entry i (not per pair): hostile media with
+                // 128 mutually overlapping entries must not flood the UART.
+                if (!entry_bad[i])
+                    core::LogWithValue(core::LogLevel::Warn, "fs/gpt", "partition entries overlap; idx", i);
+                entry_bad[i] = true;
+                entry_bad[j] = true;
+            }
+        }
+    }
+
     u32 found = 0;
     for (u32 i = 0; i < kGptEntryCountStd && found < kMaxPartitionsPerDisk; ++i)
     {
@@ -439,6 +491,8 @@ bool GptProbe(u32 block_handle, u32* out_index)
             core::LogWithValue(core::LogLevel::Warn, "fs/gpt", "partition entry out of range; idx", i);
             continue;
         }
+        if (entry_bad[i])
+            continue; // outside the usable window or overlapping (logged above)
         Partition& p = disk.partitions[found];
         p.first_lba = e->first_lba;
         p.last_lba = e->last_lba;

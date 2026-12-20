@@ -296,6 +296,20 @@ volumes carrying both DuetOS ownership markers (`kDuetOsVolumeId` +
 `kDuetOsVolumeLabel`, verified via `Fat32VolumeIsDuetOsOwned`) are registered as
 writable volumes and added to `BlockOwnedRegionAdd`.
 
+The two markers live on the media, so a disk that copies them passes. The
+out-of-band second factor is `Fat32OwnedRegistry*` (`fat32.h`): a RAM-only
+registry keyed by (block handle, device generation, read through an injected
+generation source). With `Fat32OwnedRegistrySetEnforced(true)` a marked volume
+is owned only if its device is registered. **GAP:** enforcement is off by
+default and nothing seeds the registry yet. The boot volume would turn foreign
+the moment it is enabled, so the seed (installer / boot-volume selection, from
+a source the media cannot forge) is the remaining work.
+
+`Fat32ReadFile` re-resolves an entry that carries a slot identity
+(`slot_pos != 0`) under its own volume-guard hold and reads the live chain and
+size, so a snapshot whose file was deleted and whose clusters were reused fails
+with -1 instead of returning another file's bytes.
+
 For deliberate interop reads of foreign media (Windows ESP, Linux FAT, USB
 sticks), use the explicit opt-in read-only helpers:
 `Fat32MountForeignReadOnly(block_handle, &idx)` or
