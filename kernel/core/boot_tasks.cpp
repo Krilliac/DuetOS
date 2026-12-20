@@ -72,6 +72,7 @@
 #include "drivers/video/ttf_raster.h"
 #include "drivers/video/volume_flyout.h"
 #include "drivers/video/wallpaper.h"
+#include "drivers/gpu/virtio_gpu_heads.h"
 #include "drivers/video/widget.h"
 #include "log/klog.h"
 #include "log/klog_persist.h"
@@ -261,7 +262,13 @@ void UiTickerTask(void*)
         {
             duetos::sched::SchedSleepTicks(kUiTickerSliceTicks);
             duetos::drivers::video::CompositorLock();
-            const bool relaid = duetos::apps::browser::BrowserTick(duetos::time::MonotonicNs() / 1000000ULL);
+            const duetos::u64 slice_ms = duetos::time::MonotonicNs() / 1000000ULL;
+            // Display hot-plug: one MMIO read per slice; a head change (or a
+            // GPU driver restart) re-syncs the connector topology here, on
+            // the thread that owns it, and repaints so an open Settings
+            // page shows the new head list.
+            const bool heads_changed = duetos::drivers::gpu::VirtioGpuHeadsPoll(slice_ms);
+            const bool relaid = duetos::apps::browser::BrowserTick(slice_ms) || heads_changed;
             // A timer callback changed the page (or deferred images arrived):
             // repaint now rather than at the next 1 Hz compose (skipped while
             // the login panel or the TTY own the framebuffer; the 1 Hz pass

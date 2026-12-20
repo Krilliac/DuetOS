@@ -72,7 +72,10 @@ void GraphicsIcdInit()
     core::LogWithValue(core::LogLevel::Info, "subsystems/graphics", "physical devices visible to ICD", n);
     for (u64 i = 0; i < n; ++i)
     {
-        const drivers::gpu::GpuInfo& g = drivers::gpu::Gpu(i);
+        // Snapshot, not Gpu(i): a driver-domain restart may drop the table mid-walk.
+        drivers::gpu::GpuInfo g{};
+        if (!drivers::gpu::GpuSnapshot(i, &g))
+            break;
         arch::SerialWrite("  gfx-dev ");
         arch::SerialWriteHex(i);
         arch::SerialWrite("  vendor=");

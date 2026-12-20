@@ -2706,14 +2706,15 @@ enum VkOp : u64
     kVkOpGetPhysicalDeviceProperties = 53,       // rdx=phys, r10=user VkPhysicalDeviceProperties*; rax=1/0
     kVkOpGetPhysicalDeviceMemoryProperties = 54, // rdx=phys, r10=user VkPhysicalDeviceMemoryProperties*; rax=1/0
     kVkOpGetPhysicalDeviceQueueFamilyProperties =
-        55,                               // rdx=phys, r10=count*, r8=out*; rax=VkResult+1 (0=err,1=ok,6=incomp)
-    kVkOpCreateImageView = 56,            // rdx=dev, r10=image; rax=VkImageView
-    kVkOpDestroyImageView = 57,           // rdx=dev, r10=view
-    kVkOpCreateFramebuffer = 58,          // rdx=dev, r10=rp, r8=att, r9=(w<<32)|h; rax=VkFramebuffer
-    kVkOpDestroyFramebuffer = 59,         // rdx=dev, r10=fb
-    kVkOpCreateFence = 60,                // rdx=dev, r10=signalled; rax=VkFence
-    kVkOpDestroyFence = 61,               // rdx=dev, r10=fence
-    kVkOpWaitForFences = 62,              // rdx=dev, r10=count, r8=fences*, r9=timeout; rax=1/0
+        55,                       // rdx=phys, r10=count*, r8=out*; rax=VkResult+1 (0=err,1=ok,6=incomp)
+    kVkOpCreateImageView = 56,    // rdx=dev, r10=image; rax=VkImageView
+    kVkOpDestroyImageView = 57,   // rdx=dev, r10=view
+    kVkOpCreateFramebuffer = 58,  // rdx=dev, r10=rp, r8=att, r9=(w<<32)|h; rax=VkFramebuffer
+    kVkOpDestroyFramebuffer = 59, // rdx=dev, r10=fb
+    kVkOpCreateFence = 60,        // rdx=dev, r10=signalled; rax=VkFence
+    kVkOpDestroyFence = 61,       // rdx=dev, r10=fence
+    kVkOpWaitForFences =
+        62, // rdx=dev, r10=count|any<<32, r8=fences*, r9=ns; rax=0..2, (elapsed_ns<<2)|3, or <0 err (vk_fence_wait.h)
     kVkOpResetFences = 63,                // rdx=dev, r10=fence; rax=1/0
     kVkOpGetFenceStatus = 64,             // rdx=dev, r10=fence; rax=VkResult (0=signalled, 1=unsignalled, <0 err)
     kVkOpCreateSemaphore = 65,            // rdx=dev; rax=VkSemaphore

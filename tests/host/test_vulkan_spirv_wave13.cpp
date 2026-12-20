@@ -41,6 +41,7 @@
 #include "mm/page.h"
 #include "mm/paging.h"
 #include "proc/process.h"
+#include "sched/sched.h"
 #include "subsystems/graphics/graphics.h"
 #include "subsystems/graphics/graphics_vk_internal.h"
 #include "subsystems/graphics/graphics_vk_spirv.h"
@@ -48,6 +49,7 @@
 #include "time/timekeeper.h"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -275,6 +277,40 @@ u64 MonotonicNs()
 
 } // namespace duetos::time
 
+// VkWaitForFences yields between polls, and GraphicsIcdSelfTest's cross-thread
+// fence leg spawns a worker: back both with real host threads.
+namespace
+{
+thread_local void (*g_on_sched_yield)() = nullptr;
+} // namespace
+
+namespace duetos::sched
+{
+
+void SchedYield()
+{
+    if (g_on_sched_yield != nullptr)
+    {
+        auto fn = g_on_sched_yield;
+        g_on_sched_yield = nullptr;
+        fn();
+    }
+    std::this_thread::yield();
+}
+
+void SchedSleepTicks(u64)
+{
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+TaskCreateResult SchedCreate(TaskEntry entry, void* arg, const char*, TaskPriority)
+{
+    std::thread(entry, arg).detach();
+    return TaskCreateResult{true, 1};
+}
+
+} // namespace duetos::sched
+
 namespace duetos::drivers::gpu
 {
 
@@ -287,6 +323,18 @@ const GpuInfo& Gpu(u64)
 {
     static const GpuInfo kEmpty{};
     return kEmpty;
+}
+
+// GpuSnapshot is the lock-checked reader the kernel uses outside GpuInit;
+// here it reads the same fake table.
+bool GpuSnapshot(u64 index, GpuInfo* out, u64* count_out)
+{
+    if (count_out != nullptr)
+        *count_out = GpuCount();
+    if (out == nullptr || index >= GpuCount())
+        return false;
+    *out = Gpu(index);
+    return true;
 }
 
 } // namespace duetos::drivers::gpu
@@ -2133,6 +2181,222 @@ void TestDepthLeasePinnedAgainstDestroyAndSlotReuse()
     EXPECT_EQ(g_live_kmallocs.load(std::memory_order_relaxed), live_before);
 }
 
+// ---------------------------------------------------------------------------
+// 10. L17: Destroying a waited-on fence and immediately reallocating the same
+//     slot as a signalled fence must NOT satisfy the stale wait handle.
+// ---------------------------------------------------------------------------
+void TestFenceSameSlotReuseInvalidatesWait()
+{
+    const int64_t live_before = g_live_kmallocs.load(std::memory_order_relaxed);
+    VkTestEnv env;
+    env.Init();
+
+    gfx::VkFence stale = 0;
+    EXPECT_TRUE(gfx::VkCreateFence(env.dev, /*signalled=*/false, &stale) == gfx::VkResult::Success);
+    EXPECT_NE(stale, 0ull);
+
+    static gfx::VkDevice s_dev = 0;
+    static gfx::VkFence s_old = 0;
+    static gfx::VkFence s_replacement = 0;
+    s_dev = env.dev;
+    s_old = stale;
+    s_replacement = 0;
+
+    // On the first yield inside VkWaitForFences, destroy `stale` and
+    // immediately allocate a signalled fence in the same pool slot.
+    g_on_sched_yield = []()
+    {
+        gfx::VkDestroyFence(s_dev, s_old);
+        (void)gfx::VkCreateFence(s_dev, /*signalled=*/true, &s_replacement);
+    };
+
+    const gfx::VkResult wait_res =
+        gfx::VkWaitForFences(env.dev, 1, &stale, /*timeout_ns=*/100'000'000ull, /*wait_all=*/true);
+    g_on_sched_yield = nullptr;
+
+    EXPECT_NE(s_replacement, 0ull);
+    EXPECT_EQ(stale & 0xFFFFFFFFull, s_replacement & 0xFFFFFFFFull); // same slot reused
+    EXPECT_NE(stale, s_replacement);                                 // distinct generation
+    EXPECT_TRUE(wait_res == gfx::VkResult::ErrorInitializationFailed);
+    EXPECT_TRUE(gfx::VkGetFenceStatus(env.dev, stale) == gfx::VkResult::ErrorInitializationFailed);
+    EXPECT_TRUE(gfx::VkGetFenceStatus(env.dev, s_replacement) == gfx::VkResult::Success);
+
+    // Destroying the stale handle must NOT destroy the replacement fence.
+    gfx::VkDestroyFence(env.dev, stale);
+    EXPECT_TRUE(gfx::VkGetFenceStatus(env.dev, s_replacement) == gfx::VkResult::Success);
+
+    gfx::VkDestroyFence(env.dev, s_replacement);
+    env.Destroy();
+
+    EXPECT_EQ(gfx::internal::DepthSurfaceLiveCount(), 0u);
+    EXPECT_TRUE(gfx::internal::LeakCheckHandlePools());
+    EXPECT_EQ(g_live_kmallocs.load(std::memory_order_relaxed), live_before);
+}
+
+// ---------------------------------------------------------------------------
+// 11. L17 r3 (I7): Exhausting a fence slot's 31-bit generation retires that
+//     slot permanently instead of wrapping back to generation 1 and reviving
+//     a surviving stale handle.
+// ---------------------------------------------------------------------------
+void TestFenceGenerationExhaustionRetiresSlot()
+{
+    const int64_t live_before = g_live_kmallocs.load(std::memory_order_relaxed);
+    VkTestEnv env;
+    env.Init();
+
+    u32 saved_gen[gfx::internal::kPoolCapacity]{};
+    for (u32 i = 0; i < gfx::internal::kPoolCapacity; ++i)
+    {
+        saved_gen[i] = gfx::internal::g_fence_slot_gen[i];
+        gfx::internal::g_fence_slot_gen[i] = 0u;
+    }
+
+    // Create a generation-1 fence in slot 0 and destroy it, keeping its handle.
+    gfx::VkFence gen1_stale = 0;
+    EXPECT_TRUE(gfx::VkCreateFence(env.dev, /*signalled=*/false, &gen1_stale) == gfx::VkResult::Success);
+    u32 slot0 = 0u;
+    u32 gen0 = 0u;
+    EXPECT_TRUE(gfx::internal::FenceHandleDecode(gen1_stale, &slot0, &gen0));
+    EXPECT_EQ(slot0, 0u);
+    EXPECT_EQ(gen0, 1u);
+    gfx::VkDestroyFence(env.dev, gen1_stale);
+
+    // Advance slot 0 right up to its final valid generation (kFenceGenMask).
+    gfx::internal::g_fence_slot_gen[0] = gfx::internal::kFenceGenMask - 1u;
+    gfx::VkFence last_valid = 0;
+    EXPECT_TRUE(gfx::VkCreateFence(env.dev, /*signalled=*/true, &last_valid) == gfx::VkResult::Success);
+    u32 last_slot = 0u;
+    u32 last_gen = 0u;
+    EXPECT_TRUE(gfx::internal::FenceHandleDecode(last_valid, &last_slot, &last_gen));
+    EXPECT_EQ(last_slot, 0u);
+    EXPECT_EQ(last_gen, gfx::internal::kFenceGenMask);
+    gfx::VkDestroyFence(env.dev, last_valid);
+
+    // Next allocation MUST skip retired slot 0 (no wrap back to gen 1!) and
+    // land on slot 1; gen1_stale must remain invalid.
+    gfx::VkFence after_retire = 0;
+    EXPECT_TRUE(gfx::VkCreateFence(env.dev, /*signalled=*/true, &after_retire) == gfx::VkResult::Success);
+    u32 next_slot = 0u;
+    u32 next_gen = 0u;
+    EXPECT_TRUE(gfx::internal::FenceHandleDecode(after_retire, &next_slot, &next_gen));
+    EXPECT_EQ(next_slot, 1u);
+    EXPECT_NE(after_retire, gen1_stale);
+    EXPECT_TRUE(gfx::VkGetFenceStatus(env.dev, gen1_stale) == gfx::VkResult::ErrorInitializationFailed);
+    gfx::VkDestroyFence(env.dev, after_retire);
+
+    // When every slot has exhausted its generation, VkCreateFence fails cleanly
+    // with ErrorOutOfHostMemory rather than wrapping any handle.
+    for (u32 i = 0; i < gfx::internal::kPoolCapacity; ++i)
+        gfx::internal::g_fence_slot_gen[i] = gfx::internal::kFenceGenMask;
+    gfx::VkFence exhausted = 0xDEADBEEFull;
+    EXPECT_TRUE(gfx::VkCreateFence(env.dev, /*signalled=*/true, &exhausted) == gfx::VkResult::ErrorOutOfHostMemory);
+    EXPECT_EQ(exhausted, 0xDEADBEEFull);
+    EXPECT_TRUE(gfx::VkGetFenceStatus(env.dev, gen1_stale) == gfx::VkResult::ErrorInitializationFailed);
+
+    for (u32 i = 0; i < gfx::internal::kPoolCapacity; ++i)
+        gfx::internal::g_fence_slot_gen[i] = saved_gen[i];
+    env.Destroy();
+
+    EXPECT_EQ(gfx::internal::DepthSurfaceLiveCount(), 0u);
+    EXPECT_TRUE(gfx::internal::LeakCheckHandlePools());
+    EXPECT_EQ(g_live_kmallocs.load(std::memory_order_relaxed), live_before);
+}
+
+// ---------------------------------------------------------------------------
+// 12. L17 r4 (B1 + I2): VkGetDeviceQueue reuses one canonical queue per
+//     device (never exhausting the 256-slot global queue pool over >256
+//     fenced acquire cycles), and fences/swapchains enforce owning-device
+//     isolation plus unsignalled acquire-fence validation.
+// ---------------------------------------------------------------------------
+void TestCanonicalDeviceQueueBoundedAndCrossDeviceFenceIsolation()
+{
+    const int64_t live_before = g_live_kmallocs.load(std::memory_order_relaxed);
+    VkTestEnv env;
+    env.Init();
+
+    // 1. B1: >256 fenced-acquire cycles (VkGetFenceStatus -> VkGetDeviceQueue
+    //    -> zero-cb VkQueueSubmit -> VkResetFences) must reuse the exact same
+    //    canonical queue handle and keep g_queue_pool.live == 1.
+    gfx::VkFence acq_fence = 0;
+    EXPECT_TRUE(gfx::VkCreateFence(env.dev, /*signalled=*/false, &acq_fence) == gfx::VkResult::Success);
+    EXPECT_EQ(gfx::internal::g_queue_pool.live, 1u);
+
+    constexpr u32 kCycles = gfx::internal::kPoolCapacity + 64u; // 320 > 256
+    for (u32 i = 0; i < kCycles; ++i)
+    {
+        EXPECT_TRUE(gfx::VkGetFenceStatus(env.dev, acq_fence) == gfx::VkResult::NotReady);
+        gfx::VkQueue q = 0;
+        EXPECT_TRUE(gfx::VkGetDeviceQueue(env.dev, &q) == gfx::VkResult::Success);
+        EXPECT_EQ(q, env.queue);
+        EXPECT_EQ(gfx::internal::g_queue_pool.live, 1u);
+        EXPECT_TRUE(gfx::VkQueueSubmit(q, 0u, nullptr, acq_fence) == gfx::VkResult::Success);
+        EXPECT_TRUE(gfx::VkGetFenceStatus(env.dev, acq_fence) == gfx::VkResult::Success);
+        EXPECT_TRUE(gfx::VkResetFences(env.dev, 1u, &acq_fence) == gfx::VkResult::Success);
+    }
+    EXPECT_EQ(gfx::internal::g_queue_pool.live, 1u);
+
+    // 2. I2: Create a second live device on the same process; verify distinct
+    //    canonical queues and strict cross-device fence & swapchain isolation.
+    gfx::VkDevice dev2 = 0;
+    gfx::VkQueue queue2 = 0;
+    EXPECT_TRUE(gfx::VkCreateDevice(env.phys, &dev2) == gfx::VkResult::Success);
+    EXPECT_NE(dev2, env.dev);
+    EXPECT_TRUE(gfx::VkGetDeviceQueue(dev2, &queue2) == gfx::VkResult::Success);
+    EXPECT_NE(queue2, env.queue);
+    EXPECT_EQ(gfx::internal::g_queue_pool.live, 2u);
+    gfx::VkQueue queue2_again = 0;
+    EXPECT_TRUE(gfx::VkGetDeviceQueue(dev2, &queue2_again) == gfx::VkResult::Success);
+    EXPECT_EQ(queue2_again, queue2);
+    EXPECT_EQ(gfx::internal::g_queue_pool.live, 2u);
+
+    gfx::VkFence dev2_fence = 0;
+    EXPECT_TRUE(gfx::VkCreateFence(dev2, /*signalled=*/false, &dev2_fence) == gfx::VkResult::Success);
+
+    // Cross-device fence queries, waits, resets, submits, and destroys fail closed.
+    EXPECT_TRUE(gfx::VkGetFenceStatus(dev2, acq_fence) == gfx::VkResult::ErrorInitializationFailed);
+    EXPECT_TRUE(gfx::VkGetFenceStatus(env.dev, dev2_fence) == gfx::VkResult::ErrorInitializationFailed);
+    EXPECT_TRUE(gfx::VkWaitForFences(dev2, 1u, &acq_fence, 0u, true) == gfx::VkResult::ErrorInitializationFailed);
+    EXPECT_TRUE(gfx::VkQueueSubmit(queue2, 0u, nullptr, acq_fence) == gfx::VkResult::ErrorInitializationFailed);
+    EXPECT_TRUE(gfx::VkGetFenceStatus(env.dev, acq_fence) == gfx::VkResult::NotReady);
+
+    // Signal acq_fence on its owning device, then attempt cross-device reset and destroy.
+    EXPECT_TRUE(gfx::VkQueueSubmit(env.queue, 0u, nullptr, acq_fence) == gfx::VkResult::Success);
+    EXPECT_TRUE(gfx::VkResetFences(dev2, 1u, &acq_fence) == gfx::VkResult::ErrorInitializationFailed);
+    EXPECT_TRUE(gfx::VkGetFenceStatus(env.dev, acq_fence) == gfx::VkResult::Success);
+    gfx::VkDestroyFence(dev2, acq_fence); // wrong device: must NOT destroy acq_fence
+    EXPECT_TRUE(gfx::VkGetFenceStatus(env.dev, acq_fence) == gfx::VkResult::Success);
+
+    // Kernel WSI VkAcquireNextImageKHR rejects mismatched device, cross-device
+    // fence, and already-signalled fence without advancing the swapchain index.
+    gfx::VkSurfaceKHR surf = 0;
+    gfx::VkSwapchainKHR sc = 0;
+    EXPECT_TRUE(gfx::VkCreateDuetSurfaceKHR(env.inst, &surf) == gfx::VkResult::Success);
+    EXPECT_TRUE(gfx::VkCreateSwapchainKHR(env.dev, surf, 2u, gfx::VkExtent2D{8u, 8u}, &sc) == gfx::VkResult::Success);
+    u32 idx = 99u;
+    EXPECT_TRUE(gfx::VkAcquireNextImageKHR(dev2, sc, 0u, 0u, 0u, &idx) == gfx::VkResult::ErrorInitializationFailed);
+    EXPECT_TRUE(gfx::VkAcquireNextImageKHR(env.dev, sc, 0u, 0u, dev2_fence, &idx) ==
+                gfx::VkResult::ErrorInitializationFailed);
+    EXPECT_TRUE(gfx::VkAcquireNextImageKHR(env.dev, sc, 0u, 0u, acq_fence, &idx) ==
+                gfx::VkResult::ErrorInitializationFailed); // acq_fence is already signalled!
+    EXPECT_EQ(idx, 99u);
+    EXPECT_TRUE(gfx::VkResetFences(env.dev, 1u, &acq_fence) == gfx::VkResult::Success);
+    EXPECT_TRUE(gfx::VkAcquireNextImageKHR(env.dev, sc, 0u, 0u, acq_fence, &idx) == gfx::VkResult::Success);
+    EXPECT_EQ(idx, 0u);
+    EXPECT_TRUE(gfx::VkGetFenceStatus(env.dev, acq_fence) == gfx::VkResult::Success);
+
+    gfx::VkDestroySwapchainKHR(env.dev, sc);
+    gfx::VkDestroySurfaceKHR(env.inst, surf);
+    gfx::VkDestroyFence(dev2, dev2_fence);
+    gfx::VkDestroyDevice(dev2);
+    EXPECT_EQ(gfx::internal::g_queue_pool.live, 1u);
+    gfx::VkDestroyFence(env.dev, acq_fence);
+    env.Destroy();
+
+    EXPECT_EQ(gfx::internal::DepthSurfaceLiveCount(), 0u);
+    EXPECT_TRUE(gfx::internal::LeakCheckHandlePools());
+    EXPECT_EQ(g_live_kmallocs.load(std::memory_order_relaxed), live_before);
+}
+
 } // namespace
 
 int main()
@@ -2146,5 +2410,8 @@ int main()
     TestQuadDerivativesComputedExpressions();
     TestRing3CannotAllocateOrClearScanoutDepth();
     TestDepthLeasePinnedAgainstDestroyAndSlotReuse();
+    TestFenceSameSlotReuseInvalidatesWait();
+    TestFenceGenerationExhaustionRetiresSlot();
+    TestCanonicalDeviceQueueBoundedAndCrossDeviceFenceIsolation();
     return duetos_host_test::finish_main("vulkan_spirv_wave13");
 }

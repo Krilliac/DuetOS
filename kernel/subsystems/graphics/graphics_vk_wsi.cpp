@@ -158,7 +158,8 @@ VkResult VkCreateSwapchainKHR(VkDevice dev, VkSurfaceKHR surface, u32 min_image_
     if (caller != 0)
         return VkResult::ErrorInitializationFailed; // scanout swapchains are kernel-only
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller))
+    u32 dev_slot = 0u;
+    if (!DeviceSlotLiveForCallerLocked(dev, caller, &dev_slot))
     {
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
@@ -182,6 +183,7 @@ VkResult VkCreateSwapchainKHR(VkDevice dev, VkSurfaceKHR surface, u32 min_image_
     rec.extent = extent;
     rec.image_count = min_image_count;
     rec.next_image = 0;
+    rec.owning_device_slot = dev_slot;
 
     for (u32 i = 0; i < min_image_count; ++i)
     {
@@ -286,13 +288,18 @@ VkResult VkGetSwapchainImagesKHR(VkDevice dev, VkSwapchainKHR sc, u32* count, Vk
 VkResult VkAcquireNextImageKHR(VkDevice dev, VkSwapchainKHR sc, u64 timeout_ns, VkSemaphore signal_semaphore,
                                VkFence signal_fence, u32* image_index_out)
 {
-    (void)dev;
     if (image_index_out == nullptr || !HandleInRange(sc, kSwapchainBase))
         return VkResult::ErrorInitializationFailed;
     const u64 caller = CurrentOwnerPid();
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    u32 dev_slot = 0u;
+    if (!DeviceSlotLiveForCallerLocked(dev, caller, &dev_slot))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
     const u32 slot = SlotOf(sc, kSwapchainBase);
-    if (!PoolIsLiveForCaller(g_swapchain_pool, slot, caller))
+    if (!PoolIsLiveForCaller(g_swapchain_pool, slot, caller) || g_swapchain_data[slot].owning_device_slot != dev_slot)
     {
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
@@ -327,13 +334,11 @@ VkResult VkAcquireNextImageKHR(VkDevice dev, VkSwapchainKHR sc, u64 timeout_ns, 
     u32 fslot = 0u;
     if (signal_fence != 0)
     {
-        if (!HandleInRange(signal_fence, kFenceBase) ||
-            !PoolIsLiveForCaller(g_fence_pool, SlotOf(signal_fence, kFenceBase), caller))
+        if (!FenceSlotLiveForDeviceLocked(signal_fence, caller, dev_slot, &fslot) || g_fence_data[fslot].signalled)
         {
             sync::SpinLockRelease(g_vk_lock, flags);
             return VkResult::ErrorInitializationFailed;
         }
-        fslot = SlotOf(signal_fence, kFenceBase);
     }
     u32 sslot = 0u;
     if (signal_semaphore != 0)

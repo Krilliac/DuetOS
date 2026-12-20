@@ -10,11 +10,14 @@
 //     selection, SPT/BXT/CNP register decode, duty composition)
 //   - kernel/drivers/video/backlight/apple_gmux_bl.h (EISAID, _CRS parsing,
 //     PIO/indexed gmux protocol against a mock port space)
+//   - kernel/drivers/video/backlight/apple_gmux_mmio.h (MMIO gmux protocol
+//     against a fake 16-byte window)
 
 #include "host_test_helper.h"
 
 #include "drivers/video/backlight/acpi_video_bl.h"
 #include "drivers/video/backlight/apple_gmux_bl.h"
+#include "drivers/video/backlight/apple_gmux_mmio.h"
 #include "drivers/video/backlight/backlight_core.h"
 #include "drivers/video/backlight/edp_aux_bl.h"
 #include "drivers/video/backlight/intel_backlight.h"
@@ -854,6 +857,245 @@ void MockUdelay(void* ctx, u32)
     ++static_cast<MockGmux*>(ctx)->delays;
 }
 
+// Fake MMIO gmux: a 16-byte window. Writing COMMAND_SEND runs the command
+// against a 256-entry register file; the data register is big-endian (byte
+// 0 = most significant), which the fake models on its own so the port's
+// byte swap is checked against an independent encoding.
+struct FakeMmioGmux
+{
+    u8 window[16] = {};
+    u32 regs[256] = {};
+    bool absent = false; // nothing decodes the window: every read is 0xFF
+    bool stuck = false;  // COMMAND_SEND never returns to 0
+    u32 busy_polls = 0u; // busy reads after each command before it clears
+    u32 pending = 0u;    // busy reads left for the command in flight
+    u32 commands = 0u;   // commands accepted
+    u32 udelay_calls = 0u;
+    u32 udelay_us = 0u;
+};
+
+u8 FakeMmioRead8(void* ctx, u32 off)
+{
+    auto* f = static_cast<FakeMmioGmux*>(ctx);
+    if (f->absent)
+        return 0xFFu;
+    if (off == kGmuxMmioCommandSend)
+    {
+        if (f->stuck)
+            return 0x04u;
+        if (f->pending != 0u)
+        {
+            --f->pending;
+            return f->window[kGmuxMmioCommandSend];
+        }
+        return 0x00u;
+    }
+    return f->window[off & 0x0Fu];
+}
+
+u32 FakeMmioRead32(void* ctx, u32 off)
+{
+    auto* f = static_cast<FakeMmioGmux*>(ctx);
+    if (f->absent)
+        return 0xFFFFFFFFu;
+    u32 v = 0u;
+    for (u32 i = 0u; i < 4u; ++i)
+        v |= static_cast<u32>(f->window[(off + i) & 0x0Fu]) << (8u * i); // little-endian bus access
+    return v;
+}
+
+void FakeMmioWrite8(void* ctx, u32 off, u8 v)
+{
+    auto* f = static_cast<FakeMmioGmux*>(ctx);
+    if (f->absent)
+        return;
+    f->window[off & 0x0Fu] = v;
+    if (off != kGmuxMmioCommandSend)
+        return;
+    const u8 sel = f->window[kGmuxMmioPortSelect];
+    ++f->commands;
+    if (v == (kGmuxMmioRead | 4u))
+    {
+        const u32 r = f->regs[sel];
+        f->window[0] = static_cast<u8>(r >> 24u);
+        f->window[1] = static_cast<u8>(r >> 16u);
+        f->window[2] = static_cast<u8>(r >> 8u);
+        f->window[3] = static_cast<u8>(r);
+    }
+    else if (v == (kGmuxMmioWrite | 4u))
+    {
+        f->regs[sel] = (static_cast<u32>(f->window[0]) << 24u) | (static_cast<u32>(f->window[1]) << 16u) |
+                       (static_cast<u32>(f->window[2]) << 8u) | static_cast<u32>(f->window[3]);
+    }
+    f->pending = f->busy_polls;
+}
+
+void FakeMmioWrite32(void* ctx, u32 off, u32 v)
+{
+    auto* f = static_cast<FakeMmioGmux*>(ctx);
+    if (f->absent)
+        return;
+    for (u32 i = 0u; i < 4u; ++i)
+        f->window[(off + i) & 0x0Fu] = static_cast<u8>(v >> (8u * i));
+}
+
+void FakeMmioUdelay(void* ctx, u32 us)
+{
+    auto* f = static_cast<FakeMmioGmux*>(ctx);
+    ++f->udelay_calls;
+    f->udelay_us += us;
+}
+
+GmuxMmioOps FakeMmioOps(FakeMmioGmux* f)
+{
+    return GmuxMmioOps{FakeMmioRead8, FakeMmioRead32, FakeMmioWrite8, FakeMmioWrite32, FakeMmioUdelay, f};
+}
+
+void TestGmuxMmio()
+{
+    // Upstream constants (include/linux/apple-gmux.h, apple-gmux.c).
+    EXPECT_EQ(kGmuxMmioPortSelect, 0x0Eu);
+    EXPECT_EQ(kGmuxMmioCommandSend, 0x0Fu);
+    EXPECT_EQ(u32(kGmuxMmioRead), 0x00u);
+    EXPECT_EQ(u32(kGmuxMmioWrite), 0x40u);
+    EXPECT_EQ(kGmuxMmioWaitIters, 200u);
+    EXPECT_EQ(kGmuxMmioWaitUs, 100u);
+    EXPECT_EQ(kGmuxMmioMaxBrightness, 0xFFFFu);
+
+    // Map plan: page, offset, bytes; a window straddling a page maps two.
+    // Must reject undersized (< 16 B), misaligned (unaligned u32 access),
+    // null, invalid page size, and wrapping ranges.
+    u64 page = 0u;
+    u64 off = 0u;
+    u64 bytes = 0u;
+    EXPECT_TRUE(GmuxMmioMapPlan(0xFE0B0200ull, kGmuxMmioWindowLen, 4096u, &page, &off, &bytes));
+    EXPECT_EQ(page, 0xFE0B0000ull);
+    EXPECT_EQ(off, 0x200ull);
+    EXPECT_EQ(bytes, 4096ull);
+    EXPECT_TRUE(GmuxMmioMapPlan(0xFE0B0FF8ull, kGmuxMmioWindowLen, 4096u, &page, &off, &bytes));
+    EXPECT_EQ(off, 0xFF8ull);
+    EXPECT_EQ(bytes, 8192ull);
+    EXPECT_FALSE(GmuxMmioMapPlan(0xFE0B0200ull, 8u, 4096u, &page, &off, &bytes));
+    EXPECT_FALSE(GmuxMmioMapPlan(0xFE0B0200ull, 15u, 4096u, &page, &off, &bytes));
+    EXPECT_FALSE(GmuxMmioMapPlan(0xFE0B0202ull, kGmuxMmioWindowLen, 4096u, &page, &off, &bytes));
+    EXPECT_FALSE(GmuxMmioMapPlan(0xFE0B0201ull, kGmuxMmioWindowLen, 4096u, &page, &off, &bytes));
+    EXPECT_FALSE(GmuxMmioMapPlan(0u, kGmuxMmioWindowLen, 4096u, &page, &off, &bytes));
+    EXPECT_FALSE(GmuxMmioMapPlan(~0ull - 8u, kGmuxMmioWindowLen, 4096u, &page, &off, &bytes));
+    EXPECT_FALSE(GmuxMmioMapPlan(0xFE0B0200ull, kGmuxMmioWindowLen, 4095u, &page, &off, &bytes));
+    EXPECT_FALSE(GmuxMmioMapPlan(0xFE0B0200ull, kGmuxMmioWindowLen, 8u, &page, &off, &bytes));
+    // 52-bit physical-address ceiling (MapPageUnlocked panics on phys >= 1<<52):
+    // reject ranges starting at 2^52 or straddling 2^52; accept the highest
+    // 16-byte aligned window that stays strictly below 2^52.
+    EXPECT_FALSE(GmuxMmioMapPlan(1ull << 52, kGmuxMmioWindowLen, 4096u, &page, &off, &bytes));
+    EXPECT_FALSE(GmuxMmioMapPlan((1ull << 52) - 4u, kGmuxMmioWindowLen, 4096u, &page, &off, &bytes));
+    EXPECT_FALSE(GmuxMmioMapPlan((1ull << 52) - 12u, kGmuxMmioWindowLen, 4096u, &page, &off, &bytes));
+    EXPECT_TRUE(GmuxMmioMapPlan((1ull << 52) - 16u, kGmuxMmioWindowLen, 4096u, &page, &off, &bytes));
+    EXPECT_EQ(page, (1ull << 52) - 4096u);
+    EXPECT_EQ(off, 4080ull);
+    EXPECT_EQ(bytes, 4096ull);
+
+    // (1) Nothing decodes the window (0xFF): not a gmux; no access after.
+    {
+        FakeMmioGmux f{};
+        f.absent = true;
+        GmuxMmioPort p;
+        EXPECT_FALSE(p.Attach(FakeMmioOps(&f)));
+        EXPECT_FALSE(p.Ready());
+        EXPECT_EQ(p.Read32(kGmuxPortBrightness), kGmuxMmioError);
+        EXPECT_FALSE(p.Write32(kGmuxPortBrightness, 1u));
+        EXPECT_EQ(f.commands, 0u);
+    }
+    // Missing accessor: refused before any access.
+    {
+        FakeMmioGmux f{};
+        GmuxMmioOps ops = FakeMmioOps(&f);
+        ops.write32 = nullptr;
+        GmuxMmioPort p;
+        EXPECT_FALSE(p.Attach(ops));
+    }
+
+    // (2) Idle gmux: detect is read-only; read and write round-trip with
+    // the big-endian data register.
+    {
+        FakeMmioGmux f{};
+        f.regs[kGmuxPortBrightness] = 0x00012345u;
+        GmuxMmioPort p;
+        EXPECT_TRUE(p.Attach(FakeMmioOps(&f)));
+        EXPECT_EQ(f.commands, 0u); // detection issued no command
+        EXPECT_EQ(p.Read32(kGmuxPortBrightness), 0x00012345u);
+        EXPECT_EQ(u32(f.window[kGmuxMmioPortSelect]), u32(kGmuxPortBrightness));
+        EXPECT_EQ(u32(f.window[kGmuxMmioCommandSend]), 0x04u); // GMUX_MMIO_READ | sizeof(u32)
+        // The value sits most-significant-byte first in the window.
+        EXPECT_EQ(u32(f.window[0]), 0x00u);
+        EXPECT_EQ(u32(f.window[1]), 0x01u);
+        EXPECT_EQ(u32(f.window[2]), 0x23u);
+        EXPECT_EQ(u32(f.window[3]), 0x45u);
+
+        EXPECT_TRUE(p.Write32(kGmuxPortBrightness, 0x0000ABCDu));
+        EXPECT_EQ(f.regs[kGmuxPortBrightness], 0x0000ABCDu);
+        EXPECT_EQ(u32(f.window[kGmuxMmioCommandSend]), 0x44u); // GMUX_MMIO_WRITE | sizeof(u32)
+        EXPECT_EQ(u32(f.window[2]), 0xABu);
+        EXPECT_EQ(u32(f.window[3]), 0xCDu);
+        EXPECT_EQ(p.Read32(kGmuxPortBrightness), 0x0000ABCDu);
+        EXPECT_EQ(f.udelay_calls, 0u); // never busy: no delay
+    }
+
+    // (3) Busy for a few polls after each command: waits, then succeeds.
+    {
+        FakeMmioGmux f{};
+        f.busy_polls = 3u;
+        f.regs[kGmuxPortBrightness] = 0x1234u;
+        GmuxMmioPort p;
+        EXPECT_TRUE(p.Attach(FakeMmioOps(&f)));
+        EXPECT_EQ(p.Read32(kGmuxPortBrightness), 0x1234u);
+        EXPECT_EQ(f.udelay_calls, 3u);
+        EXPECT_EQ(f.udelay_us, 3u * kGmuxMmioWaitUs);
+        EXPECT_TRUE(p.Write32(kGmuxPortBrightness, 9u));
+        EXPECT_EQ(f.regs[kGmuxPortBrightness], 9u);
+    }
+
+    // (4) Mid-command at attach (COMMAND_SEND != 0xFF) still detects.
+    {
+        FakeMmioGmux f{};
+        f.window[kGmuxMmioCommandSend] = 0x44u;
+        f.pending = 2u;
+        GmuxMmioPort p;
+        EXPECT_TRUE(p.Attach(FakeMmioOps(&f)));
+    }
+
+    // (5) Stuck busy: the pre-command wait times out; nothing is written.
+    {
+        FakeMmioGmux f{};
+        f.regs[kGmuxPortBrightness] = 0x55u;
+        GmuxMmioPort p;
+        EXPECT_TRUE(p.Attach(FakeMmioOps(&f)));
+        f.stuck = true;
+        EXPECT_EQ(p.Read32(kGmuxPortBrightness), kGmuxMmioError);
+        EXPECT_EQ(f.udelay_calls, kGmuxMmioWaitIters);
+        EXPECT_FALSE(p.Write32(kGmuxPortBrightness, 7u));
+        EXPECT_EQ(f.commands, 0u);
+        EXPECT_EQ(f.regs[kGmuxPortBrightness], 0x55u);
+        EXPECT_EQ(u32(f.window[0]), 0u); // data register untouched
+    }
+
+    // (6) The device takes the command but never finishes it: the
+    // post-command wait times out in both directions.
+    {
+        FakeMmioGmux f{};
+        f.busy_polls = kGmuxMmioWaitIters + 5u;
+        f.regs[kGmuxPortBrightness] = 0x1234u;
+        GmuxMmioPort p;
+        EXPECT_TRUE(p.Attach(FakeMmioOps(&f)));
+        EXPECT_EQ(p.Read32(kGmuxPortBrightness), kGmuxMmioError);
+        EXPECT_EQ(f.udelay_calls, kGmuxMmioWaitIters);
+        f.pending = 0u; // let the next pre-wait pass
+        f.udelay_calls = 0u;
+        EXPECT_FALSE(p.Write32(kGmuxPortBrightness, 7u));
+        EXPECT_EQ(f.regs[kGmuxPortBrightness], 7u); // issued; completion never seen
+        EXPECT_EQ(f.udelay_calls, kGmuxMmioWaitIters);
+    }
+}
+
 void TestGmux()
 {
     // EISAID: cross-checked against PNP0C09 = 0x090CD041 (kernel/acpi/ec.cpp).
@@ -871,7 +1113,8 @@ void TestGmux()
     EXPECT_EQ(r.io_base, u16(0x700));
     EXPECT_EQ(r.io_len, u16(0xFF));
     EXPECT_FALSE(r.has_mem);
-    // Memory32Fixed(ReadWrite, 0xFE0B0200, 0x8) + End.
+    // Memory32Fixed(ReadWrite, 0xFE0B0200, 0x8) + End: parser reports exact
+    // firmware-declared 8-byte length; GmuxMmioMapPlan rejects it (< 16 B).
     const u8 crs_mem[] = {0x86u, 0x09u, 0x00u, 0x01u, 0x00u, 0x02u, 0x0Bu,
                           0xFEu, 0x08u, 0x00u, 0x00u, 0x00u, 0x79u, 0x00u};
     EXPECT_TRUE(GmuxParseCrs(crs_mem, sizeof(crs_mem), &r));
@@ -879,11 +1122,93 @@ void TestGmux()
     EXPECT_TRUE(r.has_mem);
     EXPECT_EQ(r.mem_base, 0xFE0B0200ull);
     EXPECT_EQ(r.mem_len, 8u);
+    EXPECT_FALSE(GmuxMmioMapPlan(r.mem_base, r.mem_len, 4096u, nullptr, nullptr, nullptr));
+    // Memory32Fixed wrapping 32-bit space is rejected.
+    const u8 crs_mem_wrap[] = {0x86u, 0x09u, 0x00u, 0x01u, 0xF8u, 0xFFu, 0xFFu,
+                               0xFFu, 0x10u, 0x00u, 0x00u, 0x00u, 0x79u, 0x00u};
+    EXPECT_FALSE(GmuxParseCrs(crs_mem_wrap, sizeof(crs_mem_wrap), &r));
     // Truncated / unterminated.
     EXPECT_FALSE(GmuxParseCrs(crs_io, 5u, &r));
     EXPECT_FALSE(GmuxParseCrs(crs_io, 8u, &r));
     const u8 crs_large_trunc[] = {0x86u, 0x09u, 0x00u, 0x01u};
     EXPECT_FALSE(GmuxParseCrs(crs_large_trunc, sizeof(crs_large_trunc), &r));
+    // DWordMemory: type 0 (memory), min 0xFE0B0200, length 0x10 + End.
+    const u8 crs_dword[] = {0x87u, 0x17u, 0x00u, 0x00u, 0x0Cu, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u,
+                            0x00u, 0x02u, 0x0Bu, 0xFEu, 0x0Fu, 0x02u, 0x0Bu, 0xFEu, 0x00u, 0x00u,
+                            0x00u, 0x00u, 0x10u, 0x00u, 0x00u, 0x00u, 0x79u, 0x00u};
+    EXPECT_TRUE(GmuxParseCrs(crs_dword, sizeof(crs_dword), &r));
+    EXPECT_FALSE(r.has_io);
+    EXPECT_TRUE(r.has_mem);
+    EXPECT_EQ(r.mem_base, 0xFE0B0200ull);
+    EXPECT_EQ(r.mem_len, 0x10u);
+    // DWordMemory with non-zero translation offset (_TRA) is rejected.
+    u8 crs_dword_tra[sizeof(crs_dword)];
+    for (u32 i = 0u; i < sizeof(crs_dword); ++i)
+        crs_dword_tra[i] = crs_dword[i];
+    crs_dword_tra[18] = 0x10u; // _TRA low byte != 0
+    EXPECT_FALSE(GmuxParseCrs(crs_dword_tra, sizeof(crs_dword_tra), &r));
+    // DWordMemory with TypeTranslation flag (bit 5) is rejected.
+    u8 crs_dword_ttrans[sizeof(crs_dword)];
+    for (u32 i = 0u; i < sizeof(crs_dword); ++i)
+        crs_dword_ttrans[i] = crs_dword[i];
+    crs_dword_ttrans[5] |= 0x20u;
+    EXPECT_FALSE(GmuxParseCrs(crs_dword_ttrans, sizeof(crs_dword_ttrans), &r));
+    // DWordMemory with mismatched max/length is rejected.
+    u8 crs_dword_badmax[sizeof(crs_dword)];
+    for (u32 i = 0u; i < sizeof(crs_dword); ++i)
+        crs_dword_badmax[i] = crs_dword[i];
+    crs_dword_badmax[14] = 0x0Eu;
+    EXPECT_FALSE(GmuxParseCrs(crs_dword_badmax, sizeof(crs_dword_badmax), &r));
+    // The same descriptor typed as an I/O range (type 1) is not memory.
+    u8 crs_dword_io[sizeof(crs_dword)];
+    for (u32 i = 0u; i < sizeof(crs_dword); ++i)
+        crs_dword_io[i] = crs_dword[i];
+    crs_dword_io[3] = 0x01u;
+    EXPECT_TRUE(GmuxParseCrs(crs_dword_io, sizeof(crs_dword_io), &r));
+    EXPECT_FALSE(r.has_mem);
+    // QWordMemory: type 0, min 0x1_FE0B_0200, length 0x10 + End.
+    const u8 crs_qword[] = {0x8Au, 0x2Bu, 0x00u, 0x00u, 0x0Cu, 0x01u,               // hdr, type, flags
+                            0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, // granularity
+                            0x00u, 0x02u, 0x0Bu, 0xFEu, 0x01u, 0x00u, 0x00u, 0x00u, // min
+                            0x0Fu, 0x02u, 0x0Bu, 0xFEu, 0x01u, 0x00u, 0x00u, 0x00u, // max
+                            0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, // translation
+                            0x10u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, // length
+                            0x79u, 0x00u};
+    EXPECT_TRUE(GmuxParseCrs(crs_qword, sizeof(crs_qword), &r));
+    EXPECT_TRUE(r.has_mem);
+    EXPECT_EQ(r.mem_base, 0x1FE0B0200ull);
+    EXPECT_EQ(r.mem_len, 0x10u);
+    // QWordMemory with non-zero translation offset (_TRA) is rejected.
+    u8 crs_qword_tra[sizeof(crs_qword)];
+    for (u32 i = 0u; i < sizeof(crs_qword); ++i)
+        crs_qword_tra[i] = crs_qword[i];
+    crs_qword_tra[30] = 0x01u;
+    EXPECT_FALSE(GmuxParseCrs(crs_qword_tra, sizeof(crs_qword_tra), &r));
+    // Valid QWordMemory at 2^52 or straddling 2^52 parses cleanly but MUST be
+    // rejected by GmuxMmioMapPlan before reaching mm::MapMmio (which panics).
+    {
+        const u8 crs_qword_hi[] = {
+            0x8Au, 0x2Bu, 0x00u, 0x00u, 0x0Cu, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+            0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x10u, 0x00u, // min = 1ULL << 52
+            0x0Fu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x10u, 0x00u,                      // max = (1ULL << 52) + 15
+            0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x10u, 0x00u, 0x00u,
+            0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x79u, 0x00u};
+        EXPECT_TRUE(GmuxParseCrs(crs_qword_hi, sizeof(crs_qword_hi), &r));
+        EXPECT_EQ(r.mem_base, 1ull << 52);
+        EXPECT_FALSE(GmuxMmioMapPlan(r.mem_base, r.mem_len, 4096u, nullptr, nullptr, nullptr));
+
+        const u8 crs_qword_straddle[] = {0x8Au, 0x2Bu, 0x00u, 0x00u, 0x0Cu, 0x01u, 0x00u, 0x00u, 0x00u,
+                                         0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0xFCu, 0xFFu, 0xFFu, 0xFFu,
+                                         0xFFu, 0xFFu, 0x0Fu, 0x00u,                             // (1ULL<<52) - 4
+                                         0x0Bu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x10u, 0x00u, // (1ULL<<52) + 11
+                                         0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x10u,
+                                         0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x79u, 0x00u};
+        EXPECT_TRUE(GmuxParseCrs(crs_qword_straddle, sizeof(crs_qword_straddle), &r));
+        EXPECT_EQ(r.mem_base, (1ull << 52) - 4u);
+        EXPECT_FALSE(GmuxMmioMapPlan(r.mem_base, r.mem_len, 4096u, nullptr, nullptr, nullptr));
+    }
+    // Truncated QWord body.
+    EXPECT_FALSE(GmuxParseCrs(crs_qword, 20u, &r));
 
     EXPECT_EQ(GmuxSanitizeMax(0u), 0u);
     EXPECT_EQ(GmuxSanitizeMax(0xFFFFFFFFu), 0u);
@@ -961,5 +1286,6 @@ int main()
     TestIntelPch();
     TestIntelRegs();
     TestGmux();
+    TestGmuxMmio();
     return finish_main("test_backlight_drivers");
 }

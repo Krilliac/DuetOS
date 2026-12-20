@@ -91,7 +91,8 @@ void GpuInit();
 /// `GpuInit` re-walks PCI. First resets virtio-gpu and drops its
 /// controlq / scanout state (`VirtioGpuShutdown`); fails with
 /// `Timeout`, keeping every record, when that device does not
-/// complete its reset. Intel / AMD / NVIDIA ring state stays live
+/// complete its reset, and with `Busy` when a flush or modeset held the
+/// drivers/gpu domain lock past the restart budget. Intel / AMD / NVIDIA ring state stays live
 /// for the boot (their Bringup is once per boot). MMIO mappings are
 /// retained (same v0 trade-off as drivers/net).
 ::duetos::core::Result<void> GpuShutdown();
@@ -100,7 +101,17 @@ void GpuInit();
 u64 GpuCount();
 
 /// Accessor for a discovered GPU record. Panics if `index >= GpuCount()`.
+/// Only for code that holds the drivers/gpu domain lock (GpuInit and the
+/// vendor probes it runs): a driver-domain restart can drop the table
+/// between a GpuCount() check and this call. Everyone else uses GpuSnapshot.
 const GpuInfo& Gpu(u64 index);
+
+/// Copy GPU record `index` under the drivers/gpu domain lock. False when
+/// `index` is past the table or a restart held the domain past the wait
+/// budget; never panics. `count_out` (optional) receives the record count
+/// read under the same lock hold (0 on a busy domain). Iterate with
+/// `for (u64 i = 0; GpuSnapshot(i, &g); ++i)`. Task context; may yield.
+bool GpuSnapshot(u64 index, GpuInfo* out, u64* count_out = nullptr);
 
 /// Toggle hardware safe mode (`nomodeset` / `hw-safe=1` boot cmdline).
 /// When enabled, `GpuInit` still performs PCI discovery and family

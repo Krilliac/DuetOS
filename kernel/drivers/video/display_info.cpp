@@ -32,13 +32,16 @@ DisplayInfo Query()
         info.fb_virt = reinterpret_cast<u64>(fb.virt);
     }
 
-    info.gpu_count = ::duetos::drivers::gpu::GpuCount();
-    if (info.gpu_count > 0)
+    // Count and record under one hold of the drivers/gpu domain lock: a
+    // driver-domain restart can drop the table between a GpuCount() check
+    // and Gpu(0), whose KASSERT would then panic. A domain busy past the
+    // wait budget reads as "no GPU" for this query.
+    ::duetos::drivers::gpu::GpuInfo g{};
+    if (::duetos::drivers::gpu::GpuSnapshot(0, &g, &info.gpu_count))
     {
-        // First display-class device. Multi-GPU boots will need a
-        // "which GPU owns which scanout" map once mode-set lands;
-        // for now the first device is the implicit primary.
-        const ::duetos::drivers::gpu::GpuInfo& g = ::duetos::drivers::gpu::Gpu(0);
+        // First display-class device: the implicit primary GPU. Which
+        // heads exist and which is primary is the display-connector
+        // topology's job (drivers/gpu/modeset.h), not this record's.
         info.gpu_present = true;
         info.gpu_vendor = g.vendor;
         info.gpu_family = g.family;
@@ -55,8 +58,13 @@ DisplayInfo Query()
     // backend is firmware passthrough or Bochs VBE — both of
     // which appear "direct" to the compositor (writes to the
     // framebuffer VA show on screen with no flush).
-    const auto& sc = ::duetos::drivers::gpu::VirtioGpuScanoutInfo();
-    if (sc.ready)
+    ::duetos::drivers::gpu::VirtioScanoutInfo sc{};
+    const bool snap_ok = ::duetos::drivers::gpu::VirtioGpuScanoutSnapshot(&sc);
+    if (!snap_ok)
+    {
+        info.backend = PresentBackend::Unknown;
+    }
+    else if (sc.ready)
     {
         info.backend = PresentBackend::VirtioGpu;
     }

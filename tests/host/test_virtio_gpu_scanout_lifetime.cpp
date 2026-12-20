@@ -1,6 +1,8 @@
 // test_virtio_gpu_scanout_lifetime.cpp -- hosted regression test for the
 // scanout-backing lifetime across a virtio-gpu mode reset
 // (kernel/drivers/gpu/virtio_gpu.cpp VirtioGpuResetScanout, C-S5), for the
+// drivers/gpu domain lock every entry point takes (L17: fail closed under a
+// foreign owner, deferred full redraw, non-recursive panic present), for the
 // scanout state after a failed teardown command (B24), and for controlq
 // bring-up feature/queue-size negotiation (B23, B46), for the driver state
 // across a device reset (driver-domain restart re-probe / VirtioGpuShutdown,
@@ -23,10 +25,17 @@
 // Linked production kernel TU (DUETOS_HOST_TEST=1, which also compiles the
 // VirtioGpuInstallTestControlq seam):
 //   - kernel/drivers/gpu/virtio_gpu.cpp
+//   - kernel/drivers/gpu/gpu_domain.cpp
 
 #include "host_test_helper.h"
 
 #include "arch/x86_64/serial.h"
+#include "core/init.h"
+#include "debug/probes.h"
+#include "drivers/gpu/bochs_vbe.h"
+#include "drivers/gpu/display_power.h"
+#include "drivers/gpu/dpms.h"
+#include "drivers/gpu/gpu_domain.h"
 #include "drivers/gpu/gpu_resources.h"
 #include "drivers/gpu/virtio_gpu.h"
 #include "drivers/pci/pci.h"
@@ -154,19 +163,45 @@ u32 g_ok_create = 0xFFFFFFFFu;
 // completes (transport timeout, controlq faults).
 u32 g_hang_attach_after = 0xFFFFFFFFu;
 
-// Teardown-command failure modes for the B24 tests.
+// Teardown-command failure modes for the B24 / L17 r4 tests.
 enum class Fault : u8
 {
     kNone,
-    kDeviceError, // RESP_ERR_UNSPEC
-    kHang,        // never completes: transport timeout, controlq faults
+    kDeviceError,  // RESP_ERR_UNSPEC
+    kHang,         // never completes: transport timeout, controlq faults
+    kHangApplied,  // host applies SET_SCANOUT, then completion times out (0 bytes)
+    kShortApplied, // host applies SET_SCANOUT, then returns a truncated (<24B) reply
 };
 Fault g_unref_fault = Fault::kNone;
 Fault g_detach_fault = Fault::kNone;
 Fault g_rebind_fault = Fault::kNone;
+Fault g_xfer_fault = Fault::kNone;
+Fault g_flush_fault = Fault::kNone;
+u32 g_fail_mirror_detach_id = 0xFFFFFFFFu;
+u32 g_fail_mirror_bind_id = 0xFFFFFFFFu;
+Fault g_mirror_fault = Fault::kNone;
 // resource_id of the last SET_SCANOUT the device ACKed (0 = detached):
 // what the host is actually scanning out.
 u32 g_host_scanout_res = 0xFFFFFFFFu;
+
+// Every command the device saw, and the rect of the last
+// TRANSFER_TO_HOST_2D (hdr 24, then x, y, width, height).
+constexpr u32 kCmdResourceFlush = 0x0104;
+constexpr u32 kCmdTransferToHost2d = 0x0105;
+u32 g_cmds = 0;
+u32 g_last_xfer_w = 0;
+u32 g_last_xfer_h = 0;
+
+// Multi-head: what each secondary scanout is bound to (resource id, rect
+// width) per the SET_SCANOUTs the device ACKed, and the GET_EDID model.
+constexpr u32 kCmdGetEdid = 0x010A;
+constexpr u32 kRespOkEdid = 0x1104;
+constexpr u32 kHeads = 16;
+u32 g_head_res[kHeads] = {};
+u32 g_head_w[kHeads] = {};
+u32 g_head_sets = 0;       // SET_SCANOUTs seen for scanouts other than 0
+bool g_edid_error = false; // GET_EDID answers RESP_ERR_UNSPEC
+u32 g_edid_size = 128;     // size field of the GET_EDID response
 
 u32 Responder(const u8* req, u32 req_len, u8* resp, u32 resp_cap)
 {
@@ -174,8 +209,66 @@ u32 Responder(const u8* req, u32 req_len, u8* resp, u32 resp_cap)
         return 0;
     u32 type = 0;
     std::memcpy(&type, req, sizeof(type));
+    ++g_cmds;
+    if (type == kCmdTransferToHost2d && req_len >= 40)
+    {
+        if (g_xfer_fault == Fault::kHang)
+            return 0;
+        if (g_xfer_fault == Fault::kDeviceError)
+        {
+            std::memset(resp, 0, 24);
+            std::memcpy(resp, &kRespErrUnspec, sizeof(kRespErrUnspec));
+            return 24;
+        }
+        std::memcpy(&g_last_xfer_w, req + 32, sizeof(g_last_xfer_w));
+        std::memcpy(&g_last_xfer_h, req + 36, sizeof(g_last_xfer_h));
+    }
+    if (type == kCmdResourceFlush && g_flush_fault != Fault::kNone)
+    {
+        if (g_flush_fault == Fault::kHang)
+            return 0;
+        std::memset(resp, 0, 24);
+        std::memcpy(resp, &kRespErrUnspec, sizeof(kRespErrUnspec));
+        return 24;
+    }
+    if (type == kCmdGetEdid && req_len >= 32 && !g_edid_error && resp_cap >= 32 + 1024)
+    {
+        u32 scanout = 0;
+        std::memcpy(&scanout, req + 24, sizeof(scanout));
+        std::memset(resp, 0, 32 + 1024);
+        std::memcpy(resp, &kRespOkEdid, sizeof(u32));
+        std::memcpy(resp + 24, &g_edid_size, sizeof(u32));
+        for (u32 i = 0; i < 1024; ++i)
+            resp[32 + i] = static_cast<u8>(scanout * 16u + (i & 0x0Fu));
+        return 32 + 1024;
+    }
     u32 reply = kRespOkNoData;
-    if (type == kCmdResourceUnref && g_unref_fault != Fault::kNone)
+    u32 set_scanout_id = 0;
+    if (type == kCmdSetScanout && req_len >= 48)
+        std::memcpy(&set_scanout_id, req + 40, sizeof(set_scanout_id)); // hdr 24 + rect 16
+    if (type == kCmdGetEdid)
+    {
+        reply = kRespErrUnspec;
+    }
+    else if (type == kCmdSetScanout && req_len >= 48 && set_scanout_id != 0 && set_scanout_id < kHeads)
+    {
+        u32 res = 0;
+        std::memcpy(&res, req + 44, sizeof(u32));
+        if ((res == 0 && set_scanout_id == g_fail_mirror_detach_id) ||
+            (res != 0 && set_scanout_id == g_fail_mirror_bind_id))
+        {
+            if (g_mirror_fault == Fault::kHang)
+                return 0;
+            reply = kRespErrUnspec;
+        }
+        else
+        {
+            g_head_res[set_scanout_id] = res;
+            std::memcpy(&g_head_w[set_scanout_id], req + 32, sizeof(u32)); // rect.width
+        }
+        ++g_head_sets;
+    }
+    else if (type == kCmdResourceUnref && g_unref_fault != Fault::kNone)
     {
         if (g_unref_fault == Fault::kHang)
             return 0;
@@ -188,6 +281,17 @@ u32 Responder(const u8* req, u32 req_len, u8* resp, u32 resp_cap)
         const Fault f = (res == 0) ? g_detach_fault : g_rebind_fault;
         if (f == Fault::kHang)
             return 0;
+        if (f == Fault::kHangApplied)
+        {
+            g_host_scanout_res = res; // host applied command before transport timeout
+            return 0;
+        }
+        if (f == Fault::kShortApplied)
+        {
+            g_host_scanout_res = res; // host applied command before truncated response
+            std::memset(resp, 0, 8);
+            return 8;
+        }
         if (f == Fault::kDeviceError)
             reply = kRespErrUnspec;
         else
@@ -219,7 +323,17 @@ void Arm()
     g_unref_fault = Fault::kNone;
     g_detach_fault = Fault::kNone;
     g_rebind_fault = Fault::kNone;
+    g_xfer_fault = Fault::kNone;
+    g_flush_fault = Fault::kNone;
+    g_fail_mirror_detach_id = 0xFFFFFFFFu;
+    g_fail_mirror_bind_id = 0xFFFFFFFFu;
+    g_mirror_fault = Fault::kNone;
     g_host_scanout_res = 0xFFFFFFFFu;
+    std::memset(g_head_res, 0, sizeof(g_head_res));
+    std::memset(g_head_w, 0, sizeof(g_head_w));
+    g_head_sets = 0;
+    g_edid_error = false;
+    g_edid_size = 128;
     EXPECT_TRUE(duetos::drivers::gpu::VirtioGpuInstallTestControlq(&Responder));
 }
 
@@ -961,6 +1075,724 @@ void TestResetRetiresBackingFramebufferDoesNotMatch()
     EXPECT_FALSE(RunLiveForVa(boot.va));
 }
 
+// L17 (virtio-restart-race): while another task owns the drivers/gpu domain
+// (a driver-domain restart, a modeset), every entry point must fail closed
+// after its bounded wait: no command reaches the shared controlq pages, the
+// device is not reset, and the scanout state is untouched. Before the fix
+// no entry point took any lock, so each of these calls drove the device
+// straight through the "restart" and the command counter moved.
+void TestDomainBusyEntryPointsFailClosed()
+{
+    using namespace duetos::drivers::gpu;
+    (void)BootFakeFunction();
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 800, 600)); // drain the post-setup full redraw
+    const u8 status_live = BarStatus();
+    const u32 cmds_before = g_cmds;
+
+    constexpr u64 kForeignOwner = 0xF0F0F0F0ull;
+    GpuDomainLockCore& lock = GpuDomainLockForTest();
+    EXPECT_TRUE(lock.TryAcquire(kForeignOwner));
+    EXPECT_FALSE(GpuDomainLockHeld());
+    GpuDomainTestSetBudgetCap(2'000'000ull); // 2 ms per entry point, not 250 ms
+
+    EXPECT_FALSE(VirtioGpuFlushScanout(0, 0, 8, 8));
+    EXPECT_FALSE(VirtioGpuSetScanoutEnabled(false));
+    EXPECT_FALSE(VirtioGpuResetScanout(1024, 768));
+    EXPECT_FALSE(VirtioGpuSetupScanout(1024, 768));
+    EXPECT_TRUE(VirtioGpuRestoreScanout() == VirtioGpuRestoreResult::kFailed);
+    EXPECT_FALSE(VirtioGpuGetDisplayInfo().valid);
+    EXPECT_FALSE(VirtioGpuBringUp());
+    EXPECT_FALSE(VirtioGpuProbe(0, 3, 0).present);
+    EXPECT_FALSE(VirtioGpuShutdown());
+
+    EXPECT_EQ(g_cmds, cmds_before);      // nothing reached the controlq
+    EXPECT_EQ(BarStatus(), status_live); // probe / shutdown did not reset the device
+    EXPECT_TRUE(VirtioGpuScanoutInfo().ready);
+    EXPECT_EQ(VirtioGpuScanoutInfo().width, 800u);
+    EXPECT_TRUE(VirtioGpuScanoutEnabled());
+
+    GpuDomainTestSetBudgetCap(0);
+    EXPECT_TRUE(lock.Release(kForeignOwner));
+
+    // The dropped flush queued a full redraw: the first flush that gets the
+    // device pushes the whole resource, whatever rect it was asked for.
+    g_last_xfer_w = 0;
+    g_last_xfer_h = 0;
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 8, 8));
+    EXPECT_EQ(g_last_xfer_w, 800u);
+    EXPECT_EQ(g_last_xfer_h, 600u);
+    // And only that one: the next flush is the asked-for rect again.
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 8, 8));
+    EXPECT_EQ(g_last_xfer_w, 8u);
+    EXPECT_EQ(g_last_xfer_h, 8u);
+    EXPECT_FALSE(lock.Held());
+}
+
+// The BSOD present reaches VirtioGpuFlushScanout with the panic flag set.
+// It must never re-enter a device the panicking task itself was driving (a
+// half-built command sits in the shared request page), and never wait.
+void TestPanicPresentDoesNotReenterOwner()
+{
+    using namespace duetos::drivers::gpu;
+    (void)BootFakeFunction();
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 800, 600));
+
+    EXPECT_TRUE(GpuDomainTryLockFor(0)); // "this task is mid-command"
+    const u32 cmds = g_cmds;
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 8, 8)); // not in panic: recursion is fine
+    EXPECT_EQ(g_cmds, cmds + 2u);                   // TRANSFER + FLUSH
+
+    GpuDomainTestSetPanic(true);
+    EXPECT_FALSE(VirtioGpuFlushScanout(0, 0, 8, 8));
+    EXPECT_EQ(g_cmds, cmds + 2u); // nothing submitted
+    GpuDomainTestSetPanic(false);
+    GpuDomainUnlock();
+
+    // A panic on an idle device still presents.
+    GpuDomainTestSetPanic(true);
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 8, 8));
+    GpuDomainTestSetPanic(false);
+    EXPECT_FALSE(GpuDomainLockForTest().Held());
+}
+
+// A completed device reset empties the host resource: the first flush on
+// the re-created scanout pushes the whole surface even for a small rect.
+void TestResetQueuesFullRedraw()
+{
+    using namespace duetos::drivers::gpu;
+    (void)BootFakeFunction();
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 800, 600));
+    g_fb_virt = nullptr; // framebuffer is elsewhere: the reset retires the backing
+
+    EXPECT_TRUE(VirtioGpuProbe(0, 3, 0).present); // driver-domain restart re-probe
+    EXPECT_TRUE(VirtioGpuBringUp());
+    EXPECT_TRUE(VirtioGpuSetupScanout(640, 480));
+    g_last_xfer_w = 0;
+    g_last_xfer_h = 0;
+    EXPECT_TRUE(VirtioGpuFlushScanout(4, 4, 8, 8));
+    EXPECT_EQ(g_last_xfer_w, 640u);
+    EXPECT_EQ(g_last_xfer_h, 480u);
+}
+
+// virtio_gpu_config stand-in: events_read @0, events_clear @4,
+// num_scanouts @8.
+alignas(4) u8 g_device_cfg[16];
+
+void SetDevCfg32(usize off, u32 v)
+{
+    std::memcpy(g_device_cfg + off, &v, sizeof(v));
+}
+
+u32 DevCfg32(usize off)
+{
+    u32 v = 0;
+    std::memcpy(&v, g_device_cfg + off, sizeof(v));
+    return v;
+}
+
+// num_scanouts and the display event come from the device-config window,
+// bounded by the window length the probe recorded.
+void TestDeviceConfigHeadsAndEvent()
+{
+    using namespace duetos::drivers::gpu;
+    Arm();
+    EXPECT_EQ(VirtioGpuNumScanouts(), 0u); // no device-config window
+    EXPECT_FALSE(VirtioGpuConsumeDisplayEvent());
+
+    std::memset(g_device_cfg, 0, sizeof(g_device_cfg));
+    SetDevCfg32(8, 3);
+    VirtioGpuTestSetDeviceConfig(g_device_cfg, 12, false);
+    EXPECT_EQ(VirtioGpuNumScanouts(), 3u);
+    SetDevCfg32(8, 99);
+    EXPECT_EQ(VirtioGpuNumScanouts(), kVirtioGpuMaxScanouts); // clamped
+    VirtioGpuTestSetDeviceConfig(g_device_cfg, 8, false);     // window ends before num_scanouts
+    EXPECT_EQ(VirtioGpuNumScanouts(), 0u);
+
+    VirtioGpuTestSetDeviceConfig(g_device_cfg, 12, false);
+    EXPECT_FALSE(VirtioGpuConsumeDisplayEvent());
+    EXPECT_EQ(DevCfg32(4), 0u); // nothing acked
+    SetDevCfg32(0, 1);          // VIRTIO_GPU_EVENT_DISPLAY
+    EXPECT_TRUE(VirtioGpuConsumeDisplayEvent());
+    EXPECT_EQ(DevCfg32(4), 1u); // acked through events_clear
+    SetDevCfg32(0, 2);          // some other event bit: not ours
+    SetDevCfg32(4, 0);
+    EXPECT_FALSE(VirtioGpuConsumeDisplayEvent());
+    EXPECT_EQ(DevCfg32(4), 0u);
+
+    // A busy domain reads as "no event" without waiting; the event stays
+    // latched for the next poll.
+    SetDevCfg32(0, 1);
+    GpuDomainLockCore& lock = GpuDomainLockForTest();
+    constexpr u64 kForeign = 0x7E57ull;
+    EXPECT_TRUE(lock.TryAcquire(kForeign));
+    EXPECT_FALSE(VirtioGpuConsumeDisplayEvent());
+    EXPECT_EQ(DevCfg32(4), 0u);
+    EXPECT_TRUE(lock.Release(kForeign));
+    EXPECT_TRUE(VirtioGpuConsumeDisplayEvent());
+}
+
+// GET_EDID: only with the feature negotiated; size bounded by the response,
+// the buffer and the caller's cap; a device error is not a transport fault.
+void TestGetEdid()
+{
+    using namespace duetos::drivers::gpu;
+    Arm();
+    u8 edid[256];
+    std::memset(edid, 0xEE, sizeof(edid));
+    const u32 cmds = g_cmds;
+    EXPECT_EQ(VirtioGpuGetEdid(1, edid, sizeof(edid)), 0u); // F_EDID not negotiated
+    EXPECT_EQ(g_cmds, cmds);                                // and no command was sent
+
+    VirtioGpuTestSetDeviceConfig(g_device_cfg, 12, true);
+    EXPECT_EQ(VirtioGpuGetEdid(2, edid, sizeof(edid)), 128u);
+    EXPECT_EQ(u32(edid[0]), 0x20u); // scanout 2's bytes
+    EXPECT_EQ(u32(edid[127]), 0x2Fu);
+    EXPECT_EQ(u32(edid[128]), 0xEEu);              // nothing past the reported size
+    EXPECT_EQ(VirtioGpuGetEdid(1, edid, 64), 64u); // caller's cap
+    g_edid_size = 5000;                            // device lies about the size
+    EXPECT_EQ(VirtioGpuGetEdid(1, edid, sizeof(edid)), 256u);
+    g_edid_size = 128;
+    EXPECT_EQ(VirtioGpuGetEdid(1, nullptr, 16), 0u);
+    EXPECT_EQ(VirtioGpuGetEdid(kVirtioGpuMaxScanouts, edid, sizeof(edid)), 0u);
+
+    g_edid_error = true;
+    EXPECT_EQ(VirtioGpuGetEdid(1, edid, sizeof(edid)), 0u);
+    g_edid_error = false;
+    EXPECT_EQ(VirtioGpuGetEdid(1, edid, sizeof(edid)), 128u); // queue still up
+}
+
+// Mirror heads: bound to the scanout-0 resource, follow DPMS, re-bound by a
+// modeset at the new extent, dropped by a completed device reset.
+void TestMirrorHeadsFollowPrimary()
+{
+    using namespace duetos::drivers::gpu;
+    Arm();
+    EXPECT_FALSE(VirtioGpuSetMirrorScanout(1, true)); // no primary scanout yet
+    (void)BootMode();                                 // 800x600, resource 1
+    EXPECT_FALSE(VirtioGpuSetMirrorScanout(0, true)); // scanout 0 is the primary
+    EXPECT_FALSE(VirtioGpuSetMirrorScanout(kVirtioGpuMaxScanouts, true));
+    EXPECT_EQ(g_head_sets, 0u);
+
+    EXPECT_TRUE(VirtioGpuSetMirrorScanout(1, true));
+    EXPECT_EQ(g_head_res[1], 1u);
+    EXPECT_EQ(g_head_w[1], 800u);
+    EXPECT_EQ(VirtioGpuMirrorMask(), 0b10u);
+    EXPECT_TRUE(VirtioGpuSetMirrorScanout(1, true)); // idempotent: no command
+    EXPECT_EQ(g_head_sets, 1u);
+
+    // DPMS off detaches the mirror with the primary; on re-binds both.
+    EXPECT_TRUE(VirtioGpuSetScanoutEnabled(false));
+    EXPECT_EQ(g_head_res[1], 0u);
+    EXPECT_EQ(g_host_scanout_res, 0u);
+    // A head plugged while the display is off is remembered, not lit.
+    EXPECT_TRUE(VirtioGpuSetMirrorScanout(2, true));
+    EXPECT_EQ(g_head_res[2], 0u);
+    EXPECT_EQ(VirtioGpuMirrorMask(), 0b110u);
+    EXPECT_TRUE(VirtioGpuSetScanoutEnabled(true));
+    EXPECT_EQ(g_head_res[1], 1u);
+    EXPECT_EQ(g_head_res[2], 1u);
+    EXPECT_TRUE(VirtioGpuSetMirrorScanout(2, false));
+    EXPECT_EQ(g_head_res[2], 0u);
+
+    // Modeset: the resource is re-created; the mirror follows at the new extent.
+    g_fb_virt = VirtioGpuScanoutInfo().backing_va;
+    EXPECT_TRUE(VirtioGpuResetScanout(1024, 768));
+    EXPECT_EQ(g_head_res[1], 1u);
+    EXPECT_EQ(g_head_w[1], 1024u);
+    EXPECT_EQ(VirtioGpuMirrorMask(), 0b10u);
+
+    EXPECT_TRUE(VirtioGpuSetMirrorScanout(1, false));
+    EXPECT_EQ(g_head_res[1], 0u);
+    EXPECT_EQ(VirtioGpuMirrorMask(), 0u);
+}
+
+// A completed device reset (driver-domain restart) drops the mirror set and
+// the negotiated EDID feature; an unconfirmed one keeps what the device has.
+void TestResetDropsMirrorsAndEdid()
+{
+    using namespace duetos::drivers::gpu;
+    (void)BootFakeFunction();
+    VirtioGpuTestSetDeviceConfig(g_device_cfg, 12, true);
+    EXPECT_TRUE(VirtioGpuSetMirrorScanout(1, true));
+    EXPECT_EQ(VirtioGpuMirrorMask(), 0b10u);
+    u8 edid[128];
+    EXPECT_EQ(VirtioGpuGetEdid(1, edid, sizeof(edid)), 128u);
+
+    EXPECT_TRUE(VirtioGpuShutdown());
+    EXPECT_EQ(VirtioGpuMirrorMask(), 0u);
+    EXPECT_EQ(VirtioGpuGetEdid(1, edid, sizeof(edid)), 0u);
+    EXPECT_EQ(VirtioGpuNumScanouts(), 0u);
+}
+
+// L17 BLOCKING #1: Once a submission times out, the device may still own both
+// DMA buffers. Every subsequent command (flush, DPMS, mirror, GET_DISPLAY_INFO,
+// GET_EDID) must fail closed WITHOUT modifying req_buf or resp_buf until a
+// confirmed device reset.
+void TestTimeoutLeavesDmaBuffersUntouched()
+{
+    using namespace duetos::drivers::gpu;
+    (void)BootFakeFunction();
+    VirtioGpuTestSetDeviceConfig(g_device_cfg, 12, true);
+    EXPECT_TRUE(VirtioGpuSetMirrorScanout(1, true));
+    EXPECT_TRUE(VirtioGpuSetMirrorScanout(2, true));
+    EXPECT_TRUE(VirtioGpuControlqHealthy());
+
+    // Timeout on mirror 1 detach during DPMS Off: mirror 2 must NOT run and
+    // DMA buffers must stay frozen byte-for-byte across subsequent calls.
+    g_fail_mirror_detach_id = 1;
+    g_mirror_fault = Fault::kHang;
+    const u32 head_sets_before = g_head_sets;
+    EXPECT_FALSE(VirtioGpuSetScanoutEnabled(false));
+    EXPECT_FALSE(VirtioGpuControlqHealthy());
+    EXPECT_EQ(g_head_sets, head_sets_before); // timed-out command never succeeded; mirror 2 never tried
+
+    u8 req_snap[256] = {};
+    u8 resp_snap[256] = {};
+    VirtioGpuTestCopyIoBuffers(req_snap, resp_snap, sizeof(req_snap));
+
+    // Subsequent calls must NOT clear or overwrite either DMA buffer.
+    EXPECT_FALSE(VirtioGpuFlushScanout(0, 0, 8, 8));
+    EXPECT_FALSE(VirtioGpuSetScanoutEnabled(false));
+    EXPECT_FALSE(VirtioGpuSetMirrorScanout(2, false));
+    EXPECT_FALSE(VirtioGpuGetDisplayInfo().valid);
+    u8 edid[128] = {};
+    EXPECT_EQ(VirtioGpuGetEdid(1, edid, sizeof(edid)), 0u);
+
+    u8 req_after[256] = {};
+    u8 resp_after[256] = {};
+    VirtioGpuTestCopyIoBuffers(req_after, resp_after, sizeof(req_after));
+    EXPECT_EQ(std::memcmp(req_snap, req_after, sizeof(req_snap)), 0);
+    EXPECT_EQ(std::memcmp(resp_snap, resp_after, sizeof(resp_snap)), 0);
+
+    // Confirmed reset recovers the queue.
+    g_fail_mirror_detach_id = 0xFFFFFFFFu;
+    g_mirror_fault = Fault::kNone;
+    EXPECT_TRUE(VirtioGpuShutdown());
+    (void)VirtioGpuProbe(0, 3, 0);
+    EXPECT_TRUE(VirtioGpuBringUp());
+    EXPECT_TRUE(VirtioGpuControlqHealthy());
+}
+
+// L17 BLOCKING #3: An idle GPU with a pending retired backing must NOT call
+// FreeContiguousFrames() (which acquires g_frame_lock) during panic mode.
+void TestPanicFlushSkipsRetiredBackingFree()
+{
+    using namespace duetos::drivers::gpu;
+    Arm();
+    const Snapshot old = BootMode();
+    EXPECT_TRUE(VirtioGpuResetScanout(1024, 768));
+    g_fb_virt = VirtioGpuScanoutInfo().backing_va;
+    g_watch_phys = old.phys;
+    g_release_calls_old = 0;
+
+    GpuDomainTestSetPanic(true);
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 8, 8));
+    GpuDomainTestSetPanic(false);
+    EXPECT_EQ(g_release_calls_old, 0u); // panic path did NOT touch frame allocator
+    EXPECT_TRUE(RunLiveForVa(old.va));  // retired backing still pending
+
+    // Normal flush reclaims it cleanly once panic mode is off.
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 8, 8));
+    EXPECT_EQ(g_release_calls_old, 1u);
+    EXPECT_FALSE(RunLiveForVa(old.va));
+    g_watch_phys = 0;
+}
+
+// L17 BLOCKING #5: A secondary mirror refusing detach during DPMS Off vetoes
+// the transition, rolls back earlier detached mirrors, and keeps primary On;
+// a mirror refusing rebind on DPMS On stays unbound for reconciliation; and
+// restoring a blanked scanout does not attach or light the display.
+void TestMirrorDetachFailureVetoesDpmsOffAndBlankRestore()
+{
+    using namespace duetos::drivers::gpu;
+    (void)BootFakeFunction();
+    EXPECT_TRUE(VirtioGpuSetMirrorScanout(1, true));
+    EXPECT_TRUE(VirtioGpuSetMirrorScanout(2, true));
+    EXPECT_EQ(VirtioGpuBoundMirrorMask(), 0b110u);
+
+    g_fail_mirror_detach_id = 2;
+    g_mirror_fault = Fault::kDeviceError;
+    EXPECT_FALSE(VirtioGpuSetScanoutEnabled(false));
+    EXPECT_TRUE(VirtioGpuScanoutEnabled());
+    EXPECT_EQ(g_host_scanout_res, 1u);
+    EXPECT_EQ(g_head_res[1], 1u); // rolled back
+    EXPECT_EQ(g_head_res[2], 1u);
+    EXPECT_EQ(VirtioGpuBoundMirrorMask(), 0b110u);
+
+    g_fail_mirror_detach_id = 0xFFFFFFFFu;
+    g_mirror_fault = Fault::kNone;
+    EXPECT_TRUE(VirtioGpuSetScanoutEnabled(false));
+    EXPECT_FALSE(VirtioGpuScanoutEnabled());
+    EXPECT_EQ(VirtioGpuBoundMirrorMask(), 0u);
+    EXPECT_EQ(VirtioGpuMirrorMask(), 0b110u);
+
+    g_fail_mirror_bind_id = 2;
+    g_mirror_fault = Fault::kDeviceError;
+    EXPECT_TRUE(VirtioGpuSetScanoutEnabled(true));
+    EXPECT_TRUE(VirtioGpuScanoutEnabled());
+    EXPECT_EQ(g_head_res[1], 1u);
+    EXPECT_EQ(g_head_res[2], 0u);
+    EXPECT_EQ(VirtioGpuBoundMirrorMask(), 0b010u);
+    EXPECT_EQ(VirtioGpuMirrorMask(), 0b010u);
+
+    g_fail_mirror_bind_id = 0xFFFFFFFFu;
+    g_mirror_fault = Fault::kNone;
+    g_fb_width = 800;
+    g_fb_height = 600;
+    EXPECT_TRUE(VirtioGpuShutdown());
+    (void)VirtioGpuProbe(0, 3, 0);
+    EXPECT_TRUE(VirtioGpuBringUp());
+    g_host_scanout_res = 0u;
+    EXPECT_TRUE(VirtioGpuRestoreScanout(/*start_enabled=*/false) == VirtioGpuRestoreResult::kRestored);
+    EXPECT_TRUE(VirtioGpuScanoutInfo().ready);
+    EXPECT_FALSE(VirtioGpuScanoutEnabled());
+    EXPECT_EQ(g_host_scanout_res, 0u);
+}
+
+// L17 IMPORTANT #10: If a flush carrying a queued full redraw fails
+// transiently, the full-redraw flag is restored so accumulated damage is not
+// lost on the next flush.
+void TestFailedFlushPreservesFullRedrawPending()
+{
+    using namespace duetos::drivers::gpu;
+    (void)BootFakeFunction();
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 800, 600));
+
+    GpuDomainLockCore& lock = GpuDomainLockForTest();
+    constexpr u64 kForeign = 0x5555ull;
+    EXPECT_TRUE(lock.TryAcquire(kForeign));
+    GpuDomainTestSetBudgetCap(1'000'000ull);
+    EXPECT_FALSE(VirtioGpuFlushScanout(0, 0, 8, 8));
+    GpuDomainTestSetBudgetCap(0);
+    EXPECT_TRUE(lock.Release(kForeign));
+
+    g_xfer_fault = Fault::kDeviceError;
+    EXPECT_FALSE(VirtioGpuFlushScanout(0, 0, 8, 8));
+    g_xfer_fault = Fault::kNone;
+
+    g_last_xfer_w = 0;
+    g_last_xfer_h = 0;
+    const u64 completed_before = VirtioGpuCompletedFlushes();
+    EXPECT_TRUE(VirtioGpuFlushScanout(4, 4, 8, 8));
+    EXPECT_EQ(g_last_xfer_w, 800u);
+    EXPECT_EQ(g_last_xfer_h, 600u);
+    EXPECT_EQ(VirtioGpuCompletedFlushes(), completed_before + 1u);
+
+    // L17 r3 (I6): Starting from NO pending full redraw, a normal partial
+    // flush that hits a TRANSFER_TO_HOST_2D error (and separately a
+    // RESOURCE_FLUSH error) must queue a full redraw for the next flush so
+    // cleared framebuffer damage is not lost.
+    g_xfer_fault = Fault::kDeviceError;
+    EXPECT_FALSE(VirtioGpuFlushScanout(4, 4, 8, 8));
+    g_xfer_fault = Fault::kNone;
+    g_last_xfer_w = 0;
+    g_last_xfer_h = 0;
+    EXPECT_TRUE(VirtioGpuFlushScanout(12, 12, 4, 4));
+    EXPECT_EQ(g_last_xfer_w, 800u);
+    EXPECT_EQ(g_last_xfer_h, 600u);
+
+    g_flush_fault = Fault::kDeviceError;
+    EXPECT_FALSE(VirtioGpuFlushScanout(4, 4, 8, 8));
+    g_flush_fault = Fault::kNone;
+    g_last_xfer_w = 0;
+    g_last_xfer_h = 0;
+    EXPECT_TRUE(VirtioGpuFlushScanout(16, 16, 4, 4));
+    EXPECT_EQ(g_last_xfer_w, 800u);
+    EXPECT_EQ(g_last_xfer_h, 600u);
+}
+
+// L17 r3 (B1 + I3): Integrated DPMS wake with mirror transport timeout leaves
+// primary illuminated on a faulted controlq: DpmsGet() must reconcile to On
+// (NOT remain Off over a lit display), and a subsequent Off request must NOT
+// silently succeed as an idempotent no-op. Also verifies rejected mirror rebind
+// raises VirtioGpuMirrorRebindNeeded and disconnecting an unbound desired head
+// clears its desired bit.
+void TestDpmsWakeMirrorTransportFailureAndRebindContract()
+{
+    using namespace duetos::drivers::gpu;
+    DpmsRegisterBackendHook();
+    (void)BootFakeFunction();
+    EXPECT_TRUE(DpmsSetState(DpmsState::On));
+
+    EXPECT_TRUE(VirtioGpuSetMirrorScanout(1, true));
+    EXPECT_TRUE(VirtioGpuSetMirrorScanout(2, true));
+    EXPECT_EQ(VirtioGpuDesiredMirrorMask(), 0b110u);
+    EXPECT_EQ(VirtioGpuBoundMirrorMask(), 0b110u);
+
+    // 1. Device-rejected mirror rebind during wake: raises retry hint, and
+    //    disconnecting the desired-but-unbound mirror clears desired mask.
+    EXPECT_TRUE(DpmsSetState(DpmsState::Off));
+    EXPECT_TRUE(DpmsGet() == DpmsState::Off);
+    EXPECT_FALSE(VirtioGpuScanoutEnabled());
+    EXPECT_EQ(VirtioGpuBoundMirrorMask(), 0u);
+
+    g_fail_mirror_bind_id = 2;
+    g_mirror_fault = Fault::kDeviceError;
+    EXPECT_TRUE(DpmsSetState(DpmsState::On));
+    EXPECT_TRUE(DpmsGet() == DpmsState::On);
+    EXPECT_TRUE(VirtioGpuScanoutEnabled());
+    EXPECT_EQ(VirtioGpuBoundMirrorMask(), 0b010u);
+    EXPECT_EQ(VirtioGpuDesiredMirrorMask(), 0b110u);
+    EXPECT_TRUE(VirtioGpuMirrorRebindNeeded());
+    VirtioGpuClearMirrorRebindNeeded();
+    EXPECT_FALSE(VirtioGpuMirrorRebindNeeded());
+
+    // Disconnect head 2 while desired=1, bound=0: must clear desired bit cleanly.
+    g_fail_mirror_bind_id = 0xFFFFFFFFu;
+    g_mirror_fault = Fault::kNone;
+    EXPECT_TRUE(VirtioGpuSetMirrorScanout(2, false));
+    EXPECT_EQ(VirtioGpuDesiredMirrorMask(), 0b010u);
+    EXPECT_EQ(VirtioGpuBoundMirrorMask(), 0b010u);
+
+    // 2. B1: Mirror transport timeout during DPMS On wake after primary enable
+    //    was already acknowledged. Controlq faults, primary + mirror 1 are lit:
+    //    DpmsGet() MUST commit On (never stay Off over an illuminated screen),
+    //    and a later DpmsSetState(Off) must attempt Off and veto (not no-op).
+    EXPECT_TRUE(VirtioGpuSetMirrorScanout(2, true));
+    EXPECT_TRUE(DpmsSetState(DpmsState::Off));
+    EXPECT_TRUE(DpmsGet() == DpmsState::Off);
+    g_fail_mirror_bind_id = 2;
+    g_mirror_fault = Fault::kHang;
+
+    EXPECT_TRUE(DpmsSetState(DpmsState::On));
+    EXPECT_TRUE(DpmsGet() == DpmsState::On);
+    EXPECT_TRUE(VirtioGpuScanoutEnabled());
+    EXPECT_EQ(g_host_scanout_res, 1u);
+    EXPECT_EQ(g_head_res[1], 1u);
+    EXPECT_FALSE(VirtioGpuControlqHealthy());
+    EXPECT_FALSE(VirtioGpuFlushScanout(0, 0, 800, 600));
+    EXPECT_FALSE(DpmsSetState(DpmsState::Off)); // vetoed on faulted queue, NOT idempotent true!
+    EXPECT_TRUE(DpmsGet() == DpmsState::On);
+
+    // 3. I3: Mirror transport failure during SetupScanoutOn propagates false.
+    (void)BootFakeFunction();
+    EXPECT_TRUE(VirtioGpuSetMirrorScanout(1, true));
+    EXPECT_TRUE(VirtioGpuSetMirrorScanout(2, true));
+    g_fail_mirror_bind_id = 2;
+    g_mirror_fault = Fault::kHang;
+    EXPECT_FALSE(VirtioGpuResetScanout(640, 480));
+    EXPECT_FALSE(VirtioGpuControlqHealthy());
+    EXPECT_TRUE(VirtioGpuScanoutInfo().ready); // primary 640x480 is live; backing kept owned
+    g_fail_mirror_bind_id = 0xFFFFFFFFu;
+    g_mirror_fault = Fault::kNone;
+}
+
+// L17 r3 (B2): Failed modeset (AbandonDetachedScanout) with bound secondary
+// mirrors detaches mirrors while controlq is usable; if a mirror refuses detach
+// (or detach times out leaving primary uncertain), DPMS Off MUST veto instead
+// of treating `!sc.ready` as Absent and committing Off over live displays.
+void TestFailedModesetWithLiveMirrorVetoesDpmsOff()
+{
+    using namespace duetos::drivers::gpu;
+    DpmsRegisterBackendHook();
+
+    // 2a: Mirror detach succeeds during AbandonDetachedScanout -> no live mirror left.
+    (void)BootFakeFunction();
+    EXPECT_TRUE(DpmsSetState(DpmsState::On));
+    EXPECT_TRUE(VirtioGpuSetMirrorScanout(1, true));
+    EXPECT_EQ(VirtioGpuBoundMirrorMask(), 0b10u);
+    g_unref_fault = Fault::kDeviceError;
+    g_rebind_fault = Fault::kDeviceError;
+    EXPECT_FALSE(VirtioGpuResetScanout(640, 480));
+    EXPECT_FALSE(VirtioGpuScanoutInfo().ready);
+    EXPECT_EQ(VirtioGpuBoundMirrorMask(), 0u);
+    EXPECT_EQ(g_head_res[1], 0u);
+
+    // 2b: Mirror detach ALSO fails during AbandonDetachedScanout -> mirror 1
+    // stays bound while primary is `!ready`. DPMS Off MUST veto (NOT commit as
+    // Absent!), and once mirror 1 accepts detach, DPMS Off detaches it and commits.
+    (void)BootFakeFunction();
+    EXPECT_TRUE(DpmsSetState(DpmsState::On));
+    EXPECT_TRUE(VirtioGpuSetMirrorScanout(1, true));
+    EXPECT_EQ(VirtioGpuBoundMirrorMask(), 0b10u);
+    g_unref_fault = Fault::kDeviceError;
+    g_rebind_fault = Fault::kDeviceError;
+    g_fail_mirror_detach_id = 1;
+    g_mirror_fault = Fault::kDeviceError;
+    EXPECT_FALSE(VirtioGpuResetScanout(640, 480));
+    EXPECT_FALSE(VirtioGpuScanoutInfo().ready);
+    EXPECT_EQ(VirtioGpuBoundMirrorMask(), 0b10u);
+    EXPECT_EQ(g_head_res[1], 1u);
+
+    EXPECT_FALSE(DpmsSetState(DpmsState::Off));
+    EXPECT_TRUE(DpmsGet() == DpmsState::On);
+    EXPECT_EQ(VirtioGpuBoundMirrorMask(), 0b10u);
+
+    g_fail_mirror_detach_id = 0xFFFFFFFFu;
+    g_mirror_fault = Fault::kNone;
+    EXPECT_TRUE(DpmsSetState(DpmsState::Off));
+    EXPECT_TRUE(DpmsGet() == DpmsState::Off);
+    EXPECT_EQ(VirtioGpuBoundMirrorMask(), 0u);
+    EXPECT_EQ(g_head_res[1], 0u);
+
+    // 2c: SET_SCANOUT(detach) transport timeout -> primary state uncertain,
+    // controlq faulted -> DPMS Off vetoes until a completed reset clears it.
+    (void)BootFakeFunction();
+    EXPECT_TRUE(DpmsSetState(DpmsState::On));
+    g_detach_fault = Fault::kHang;
+    EXPECT_FALSE(VirtioGpuResetScanout(640, 480));
+    EXPECT_FALSE(VirtioGpuScanoutInfo().ready);
+    EXPECT_TRUE(VirtioGpuScanoutUncertain());
+    EXPECT_FALSE(DpmsSetState(DpmsState::Off));
+    EXPECT_TRUE(DpmsGet() == DpmsState::On);
+    g_detach_fault = Fault::kNone;
+    EXPECT_TRUE(VirtioGpuShutdown());
+    EXPECT_FALSE(VirtioGpuScanoutUncertain());
+}
+
+// L17 r4 (B2 + B3 + I3):
+//   - Primary wake SET_SCANOUT(enable) applied-but-unacked timeout & short
+//     response set g_scanout_uncertain, prevent DPMS from staying in confirmed
+//     Off, and block idempotent VirtioGpuSetScanoutEnabled(false).
+//   - Device-rejected primary wake keeps DPMS Off and uncertain=false.
+//   - With 0 mirrors, UNREF kDeviceError + SET_SCANOUT(rebind) applied-but-
+//     unacked sets g_scanout_uncertain so ApplyVirtio vetoes Off (not Absent).
+//   - Initial SetupScanoutOn SET_SCANOUT applied-but-unacked sets
+//     g_scanout_uncertain so DPMS Off vetoes (not Absent).
+//   - Failed DPMS Off mirror rollback (both mirror-detach failure and primary-
+//     disable failure) raises VirtioGpuMirrorRebindNeeded on a usable queue.
+void TestPrimaryWakeRebindSetupTransportUncertainAndRollbackRebind()
+{
+    using namespace duetos::drivers::gpu;
+    DpmsRegisterBackendHook();
+
+    // 1a. B2 (timeout): Primary wake SET_SCANOUT(enable) applied by host, then
+    //     completion times out. Host is illuminated (g_host_scanout_res == 1),
+    //     g_scanout_uncertain becomes true, DpmsGet() MUST NOT stay confirmed
+    //     Off, and subsequent Off requests (both direct and via DpmsSetState)
+    //     MUST veto rather than returning idempotent true.
+    (void)BootFakeFunction();
+    EXPECT_TRUE(DpmsSetState(DpmsState::On));
+    EXPECT_TRUE(DpmsSetState(DpmsState::Off));
+    EXPECT_TRUE(DpmsGet() == DpmsState::Off);
+    EXPECT_EQ(g_host_scanout_res, 0u);
+    EXPECT_FALSE(VirtioGpuScanoutUncertain());
+
+    g_rebind_fault = Fault::kHangApplied;
+    EXPECT_TRUE(DpmsSetState(DpmsState::On));
+    EXPECT_EQ(g_host_scanout_res, 1u);
+    EXPECT_TRUE(VirtioGpuScanoutUncertain());
+    EXPECT_FALSE(VirtioGpuControlqHealthy());
+    EXPECT_TRUE(DpmsGet() == DpmsState::On);
+    EXPECT_FALSE(VirtioGpuSetScanoutEnabled(false)); // NOT idempotent true!
+    EXPECT_FALSE(DpmsSetState(DpmsState::Off));      // vetoed on faulted queue!
+    EXPECT_TRUE(DpmsGet() == DpmsState::On);
+    g_rebind_fault = Fault::kNone;
+    EXPECT_TRUE(VirtioGpuShutdown());
+    EXPECT_FALSE(VirtioGpuScanoutUncertain());
+
+    // 1b. B2 (short response): Same invariant on truncated (<sizeof(GpuCtrlHdr)) reply.
+    (void)BootFakeFunction();
+    EXPECT_TRUE(DpmsSetState(DpmsState::On));
+    EXPECT_TRUE(DpmsSetState(DpmsState::Off));
+    g_rebind_fault = Fault::kShortApplied;
+    EXPECT_TRUE(DpmsSetState(DpmsState::On));
+    EXPECT_EQ(g_host_scanout_res, 1u);
+    EXPECT_TRUE(VirtioGpuScanoutUncertain());
+    EXPECT_FALSE(VirtioGpuControlqHealthy());
+    EXPECT_TRUE(DpmsGet() == DpmsState::On);
+    EXPECT_FALSE(VirtioGpuSetScanoutEnabled(false));
+    EXPECT_FALSE(DpmsSetState(DpmsState::Off));
+    g_rebind_fault = Fault::kNone;
+    EXPECT_TRUE(VirtioGpuShutdown());
+    EXPECT_FALSE(VirtioGpuScanoutUncertain());
+
+    // 1c. B2 negative control: Device-rejected primary wake leaves display Off
+    //     and does NOT mark uncertain.
+    (void)BootFakeFunction();
+    EXPECT_TRUE(DpmsSetState(DpmsState::On));
+    EXPECT_TRUE(DpmsSetState(DpmsState::Off));
+    g_rebind_fault = Fault::kDeviceError;
+    EXPECT_FALSE(DpmsSetState(DpmsState::On));
+    EXPECT_TRUE(DpmsGet() == DpmsState::Off);
+    EXPECT_FALSE(VirtioGpuScanoutUncertain());
+    EXPECT_TRUE(VirtioGpuControlqHealthy());
+    g_rebind_fault = Fault::kNone;
+    EXPECT_TRUE(DpmsSetState(DpmsState::On));
+
+    // 2. B3 (RebindLiveScanoutResource): 0 mirrors, detach succeeds, UNREF gets
+    //    kDeviceError, recovery SET_SCANOUT(rebind) is applied by host and times
+    //    out -> ready=false, bound_mirrors=0, BUT uncertain=true -> DPMS Off vetoes!
+    (void)BootFakeFunction();
+    EXPECT_TRUE(DpmsSetState(DpmsState::On));
+    EXPECT_EQ(VirtioGpuBoundMirrorMask(), 0u);
+    g_unref_fault = Fault::kDeviceError;
+    g_rebind_fault = Fault::kHangApplied;
+    EXPECT_FALSE(VirtioGpuResetScanout(640, 480));
+    EXPECT_EQ(g_host_scanout_res, 1u);
+    EXPECT_FALSE(VirtioGpuScanoutInfo().ready);
+    EXPECT_EQ(VirtioGpuBoundMirrorMask(), 0u);
+    EXPECT_TRUE(VirtioGpuScanoutUncertain());
+    EXPECT_FALSE(DpmsSetState(DpmsState::Off)); // NOT Absent!
+    EXPECT_TRUE(DpmsGet() == DpmsState::On);
+    g_unref_fault = Fault::kNone;
+    g_rebind_fault = Fault::kNone;
+    EXPECT_TRUE(VirtioGpuShutdown());
+    EXPECT_FALSE(VirtioGpuScanoutUncertain());
+
+    // 3. B3 (SetupScanoutOn): Initial SET_SCANOUT applied-but-unacked ->
+    //    ready=false, bound_mirrors=0, BUT uncertain=true -> DPMS Off vetoes!
+    Arm();
+    BuildFakeFunction(0x38);
+    EXPECT_TRUE(VirtioGpuProbe(0, 3, 0).present);
+    EXPECT_TRUE(VirtioGpuBringUp());
+    EXPECT_TRUE(DpmsSetState(DpmsState::On));
+    g_rebind_fault = Fault::kHangApplied;
+    EXPECT_FALSE(VirtioGpuSetupScanout(800, 600, /*start_enabled=*/true));
+    EXPECT_EQ(g_host_scanout_res, 1u);
+    EXPECT_FALSE(VirtioGpuScanoutInfo().ready);
+    EXPECT_TRUE(VirtioGpuScanoutUncertain());
+    EXPECT_FALSE(DpmsSetState(DpmsState::Off)); // NOT Absent!
+    EXPECT_TRUE(DpmsGet() == DpmsState::On);
+    g_rebind_fault = Fault::kNone;
+    EXPECT_TRUE(VirtioGpuShutdown());
+    EXPECT_FALSE(VirtioGpuScanoutUncertain());
+
+    // 4a. I3 (mirror-detach failure rollback): Mirror 1 detaches OK, mirror 2
+    //     detach fails (kDeviceError), mirror 1 rollback rebind ALSO fails
+    //     (kDeviceError) -> DPMS stays On, desired != bound, and
+    //     VirtioGpuMirrorRebindNeeded() is raised on the still-usable queue!
+    (void)BootFakeFunction();
+    EXPECT_TRUE(DpmsSetState(DpmsState::On));
+    EXPECT_TRUE(VirtioGpuSetMirrorScanout(1, true));
+    EXPECT_TRUE(VirtioGpuSetMirrorScanout(2, true));
+    VirtioGpuClearMirrorRebindNeeded();
+    g_fail_mirror_detach_id = 2;
+    g_fail_mirror_bind_id = 1;
+    g_mirror_fault = Fault::kDeviceError;
+    EXPECT_FALSE(DpmsSetState(DpmsState::Off));
+    EXPECT_TRUE(DpmsGet() == DpmsState::On);
+    EXPECT_EQ(VirtioGpuDesiredMirrorMask(), 0b110u);
+    EXPECT_EQ(VirtioGpuBoundMirrorMask(), 0b100u);
+    EXPECT_TRUE(VirtioGpuControlqHealthy());
+    EXPECT_TRUE(VirtioGpuMirrorRebindNeeded());
+    VirtioGpuClearMirrorRebindNeeded();
+    g_fail_mirror_detach_id = 0xFFFFFFFFu;
+    g_fail_mirror_bind_id = 0xFFFFFFFFu;
+    g_mirror_fault = Fault::kNone;
+
+    // 4b. I3 (primary-disable failure rollback): Mirror 1 detaches OK, primary
+    //     SET_SCANOUT(disable) fails (kDeviceError), mirror 1 rollback rebind
+    //     fails (kDeviceError) -> VirtioGpuMirrorRebindNeeded() is raised!
+    (void)BootFakeFunction();
+    EXPECT_TRUE(DpmsSetState(DpmsState::On));
+    EXPECT_TRUE(VirtioGpuSetMirrorScanout(1, true));
+    VirtioGpuClearMirrorRebindNeeded();
+    g_detach_fault = Fault::kDeviceError;
+    g_fail_mirror_bind_id = 1;
+    g_mirror_fault = Fault::kDeviceError;
+    EXPECT_FALSE(DpmsSetState(DpmsState::Off));
+    EXPECT_TRUE(DpmsGet() == DpmsState::On);
+    EXPECT_EQ(VirtioGpuDesiredMirrorMask(), 0b10u);
+    EXPECT_EQ(VirtioGpuBoundMirrorMask(), 0u);
+    EXPECT_TRUE(VirtioGpuControlqHealthy());
+    EXPECT_TRUE(VirtioGpuMirrorRebindNeeded());
+    VirtioGpuClearMirrorRebindNeeded();
+    g_detach_fault = Fault::kNone;
+    g_fail_mirror_bind_id = 0xFFFFFFFFu;
+    g_mirror_fault = Fault::kNone;
+}
+
 } // namespace
 
 // --- Kernel services virtio_gpu.cpp links against ---------------------------
@@ -975,7 +1807,18 @@ namespace duetos::core
 {
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
 void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
+void LogWithString(LogLevel, const char*, const char*, const char*, const char*, const char*, u32) {}
+void InitcallAutoRegister(Phase, const char*, InitcallFn) {}
+[[noreturn]] void Panic(const char*, const char*)
+{
+    std::abort();
+}
 } // namespace duetos::core
+
+namespace duetos::debug
+{
+void ProbeFire(ProbeId, u64, u64) {}
+} // namespace duetos::debug
 
 namespace duetos::mm
 {
@@ -1102,6 +1945,14 @@ FramebufferInfo FramebufferGet()
 
 namespace duetos::drivers::gpu
 {
+VbeCaps VbeQuery()
+{
+    return VbeCaps{};
+}
+bool VbeSetEnabled(bool)
+{
+    return false;
+}
 GpuResourceHandle GpuSurfaceRegister(u64, u64, const char*)
 {
     return 1;
@@ -1141,6 +1992,20 @@ int main()
     TestRestartAfterModesetRestoresLiveBacking();
     TestRestoreFailureKeepsPreservedBacking();
     TestResetRetiresBackingFramebufferDoesNotMatch();
+    TestDomainBusyEntryPointsFailClosed();
+    TestPanicPresentDoesNotReenterOwner();
+    TestResetQueuesFullRedraw();
+    TestDeviceConfigHeadsAndEvent();
+    TestGetEdid();
+    TestMirrorHeadsFollowPrimary();
+    TestResetDropsMirrorsAndEdid();
+    TestTimeoutLeavesDmaBuffersUntouched();
+    TestPanicFlushSkipsRetiredBackingFree();
+    TestMirrorDetachFailureVetoesDpmsOffAndBlankRestore();
+    TestFailedFlushPreservesFullRedrawPending();
+    TestDpmsWakeMirrorTransportFailureAndRebindContract();
+    TestFailedModesetWithLiveMirrorVetoesDpmsOff();
+    TestPrimaryWakeRebindSetupTransportUncertainAndRollbackRebind();
     ReleaseAllHostMemory();
     return finish_main("virtio_gpu_scanout_lifetime");
 }

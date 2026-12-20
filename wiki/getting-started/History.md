@@ -2234,3 +2234,9 @@ Four parallel slices landed together, retiring 5 `// STUB:` markers (36 → 31):
 ### Fleet 2026-12-19 (L18)
 
 - **First real removable-media path -- SDHCI on PCI (`kernel/drivers/storage/sdhci_pci.{h,cpp}`, `sdhci.cpp`, `tests/host/test_sdhci_pci.cpp`, `tools/test/sdhci-pci-smoke.sh`):** SD host controllers (class 08h/05h) bind to the block layer as `sdN` through a bounce-only DMA window with a shadow ADMA2 table, under their own IOMMU domain. The first run against QEMU's `sdhci-pci` + `sd-card` (the driver had only seen its synthetic card) found CMD6 sent without Data Present, which left the card in its sending-data state; CMD6 is now a 64-byte PIO data command whose switch status is honoured.
+
+### GPU / display lane (2026-12-20)
+
+- **virtio-gpu multi-head and hot-plug** — first live producer for the display-connector topology: one connector per scanout, the host's display event polled on the ui-ticker, per-head `GET_EDID`, secondary heads mirror the primary, Settings -> Display lists the heads (`kernel/drivers/gpu/virtio_gpu_heads.{h,cpp}`).
+- **GPU driver restart is serialised** — one bounded, recursive drivers/gpu domain lock covers restart, flush, DPMS, modeset and record readers; DPMS is replayed after a restart or modeset.
+- **`vkWaitForFences` waits** — timeout and wait-any honoured, `VK_TIMEOUT` reaches the application. **Apple gmux MMIO backlight** implemented (host-tested).

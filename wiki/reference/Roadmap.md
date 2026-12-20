@@ -312,10 +312,9 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
   unverified on silicon. The only live BLT consumer is the compositor fill
   (`TryIntelComposeFill` in `framebuffer.cpp`, gated on the boot self-test
   verifying the BLT); GDI `FillRect`/`BitBlt` and copy blits are not
-  accelerated, and no primary-plane reprogram exists. A connector HPD
-  topology layer exists (`display_connector.cpp`) but is unwired (backlog:
-  `drivers-gpu-graphics:handoff-doc-stale`,
-  `ledger-roadmap:ddr-multimonitor-hotplug`).
+  accelerated, and no primary-plane reprogram exists. The connector HPD
+  topology layer (`display_connector.cpp`) is fed by virtio-gpu heads
+  only; no Intel display path drives it.
 - **Plan (research landed 2026-05-29 — see
   [`GPU-Implementation-Notes` §Intel](GPU-Implementation-Notes.md)):**
   five slices, in order (slices 1-3 and the slice-4 encoders are now in
@@ -350,11 +349,10 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
 
 - **Residual:** AMD native backlight (GAP in `power/backlight.h`; the DCN
   decoder offsets are UNVERIFIED), vendor WMI/EC interfaces, native ACPI
-  Fn-key scancodes, and Apple gmux MMIO backlight (refused, GAP in
-  `apple_gmux_bl.cpp`; backlog: `drivers-video:gmux-mmio-backlight-gap`) for
+  Fn-key scancodes, for
   laptops that do brightness outside ACPI `_BCM`. (Intel native panel
   backlight — Gen9+ PCH PWM + eDP DPCD AUX, `kernel/drivers/video/backlight/intel_backlight.cpp`
-  — and the Apple gmux PIO path landed, as did the ACPI `_BCL`/`_BQC`/`_BCM` path,
+  — and the Apple gmux PIO / indexed / MMIO paths landed (unverified on Apple hardware), as did the ACPI `_BCL`/`_BQC`/`_BCM` path,
   EC driver, freestanding `BacklightController`, Settings -> Display
   interactive brightness UI, `Ctrl+Alt+F5`/`F6` hotkeys, and
   `brightness` shell command all landed.)
@@ -1212,11 +1210,11 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
   hardware binding, live USB isochronous/bulk camera/printer transfers,
   bare-metal NIC/SDHCI/USB4 silicon bring-up, and fingerprint/sensors remain
   HW-gated.
-- **Multi-monitor + hotplug**, per-head modeset. Today: the topology/HPD
-  engine landed (`display_connector.cpp`, `modeset.cpp`) but is not wired to
-  virtio-gpu multi-scanout, a real HPD source, or the compositor (its only
-  caller outside its own files is the self-test) (backlog:
-  `ledger-roadmap:ddr-multimonitor-hotplug`).
+- **Multi-monitor (residual):** extended / span desktop (per-head
+  framebuffer + compositor outputs) and HPD + per-head modeset on real
+  GPUs. (virtio-gpu multi-head mirror, topology hot-plug, `GET_EDID` and
+  the Settings head list landed: see
+  [Graphics Drivers](../drivers/Graphics-Drivers.md#virtio-gpu-multi-head).)
 - **Real GPU engine-busy sampling:** periodic sampler for AMD `mmGRBM_STATUS`,
   Intel RC6/RING, and NVIDIA `NV_PGRAPH_STATUS` (virtual adapters must report
   NOT APPLICABLE, never 0%; requires bare-metal boot).

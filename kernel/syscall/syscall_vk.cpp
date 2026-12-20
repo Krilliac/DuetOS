@@ -9,9 +9,11 @@
 #include "proc/process.h"
 #include "subsystems/graphics/graphics.h"
 #include "subsystems/graphics/graphics_vk_internal.h"
+#include "subsystems/graphics/vk_fence_wait.h"
 #include "subsystems/win32/window_syscall.h"
 #include "sync/spinlock.h"
 #include "syscall/syscall.h"
+#include "time/timekeeper.h"
 
 /*
  * DuetOS — SYS_VK_CALL dispatch implementation.
@@ -689,13 +691,29 @@ u64 OpDestroyFence(arch::TrapFrame* frame)
 
 u64 OpWaitForFences(arch::TrapFrame* frame)
 {
-    const u32 count = static_cast<u32>(frame->r10);
-    if (count == 0 || count > 16 || frame->r8 == 0)
-        return 0;
-    vk::VkFence fences[16]{};
-    if (!mm::CopyFromUser(fences, reinterpret_cast<const void*>(frame->r8), count * sizeof(vk::VkFence)))
-        return 0;
-    return (vk::VkWaitForFences(frame->rdx, count, fences, frame->r9) == vk::VkResult::Success) ? 1 : 0;
+    // ABI: see subsystems/graphics/vk_fence_wait.h.
+    // GAP: at most kVkWaitMaxFences fences per call -- raise when a client needs more.
+    const vk::VkWaitArgs a = vk::VkDecodeWaitArgs(frame->r10, vk::kVkWaitMaxFences);
+    if (!a.valid || frame->r8 == 0)
+        return vk::kVkWaitRetError;
+    vk::VkFence fences[vk::kVkWaitMaxFences]{};
+    if (!mm::CopyFromUser(fences, reinterpret_cast<const void*>(frame->r8), a.count * sizeof(vk::VkFence)))
+        return vk::kVkWaitRetError;
+    // Never block longer than one slice inside a syscall: an infinite wait
+    // returns to ring 3 every slice, so kill and signal delivery stay live.
+    const u64 timeout_ns = frame->r9;
+    const u64 budget_ns = vk::VkFenceWaitSliceBudget(timeout_ns);
+    const u64 t0 = ::duetos::time::MonotonicNs();
+    u64 loop_elapsed = 0;
+    const vk::VkResult r =
+        vk::VkWaitForFencesMeasured(frame->rdx, a.count, fences, budget_ns, a.wait_all, &loop_elapsed);
+    const u64 t1 = ::duetos::time::MonotonicNs();
+    const u64 outer_elapsed = (t0 != 0 && t1 >= t0) ? (t1 - t0) : 0u;
+    const u64 elapsed = (outer_elapsed > loop_elapsed) ? outer_elapsed : loop_elapsed;
+    const vk::FenceWaitOutcome o = (r == vk::VkResult::Success)   ? vk::FenceWaitOutcome::Satisfied
+                                   : (r == vk::VkResult::Timeout) ? vk::FenceWaitOutcome::TimedOut
+                                                                  : vk::FenceWaitOutcome::Invalid;
+    return vk::VkWaitSyscallCode(o, timeout_ns, budget_ns, elapsed);
 }
 
 u64 OpResetFences(arch::TrapFrame* frame)

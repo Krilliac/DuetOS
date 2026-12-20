@@ -46,8 +46,13 @@ BackendResult ApplyVbe(bool enable)
 
 BackendResult ApplyVirtio(bool enable)
 {
-    const auto& sc = VirtioGpuScanoutInfo();
-    if (!sc.ready)
+    VirtioScanoutInfo sc{};
+    if (!VirtioGpuScanoutSnapshot(&sc))
+        return BackendResult::Failed; // domain busy past budget: never report Absent
+    // Distinguish absent hardware from an abandoned primary with live bound
+    // mirrors or uncertain primary host state (B2): any remaining live/uncertain
+    // binding must go through VirtioGpuSetScanoutEnabled (which detaches or vetoes).
+    if (!sc.ready && VirtioGpuBoundMirrorMask() == 0u && !VirtioGpuScanoutUncertain())
         return BackendResult::Absent;
     return VirtioGpuSetScanoutEnabled(enable) ? BackendResult::Applied : BackendResult::Failed;
 }
@@ -76,17 +81,45 @@ bool BackendHook(DpmsState from, DpmsState to, void* ctx)
 
     if (vbe == BackendResult::Failed || virtio == BackendResult::Failed)
     {
+        // Primary SET_SCANOUT(enable) transport failure leaves the virtio-gpu
+        // scanout in an uncertain (possibly illuminated) state on a faulted
+        // controlq that cannot be rolled back to Off. Commit On so DpmsGet()
+        // never reports confirmed Off over a potentially lit display (which
+        // would make a subsequent DpmsSetState(Off) an idempotent no-op), and
+        // keep any already-awakened VBE backend On to match.
+        if (enable && virtio == BackendResult::Failed && VirtioGpuScanoutUncertain())
+        {
+            KLOG_WARN("drivers/gpu/display-power",
+                      "virtio-gpu wake hit transport failure (scanout uncertain); committing On to avoid confirmed "
+                      "Off over a potentially lit display");
+            return true;
+        }
         // A live controller refused the toggle: veto, so the
         // bookkeeper keeps reporting the state the screen is really
         // in. Put any backend that did switch back where it was so
-        // the displays stay consistent with that state (best effort:
-        // a rollback failure is logged, the veto stands either way).
+        // the displays stay consistent with that state. If waking
+        // (Off -> On) and a lit backend refuses rollback back to Off,
+        // commit On so DpmsGet() never reports Off over an illuminated
+        // screen (making a future Off request an idempotent no-op).
+        bool rollback_failed = false;
         if (enable != was_enabled)
         {
             if (vbe == BackendResult::Applied && !VbeSetEnabled(was_enabled))
+            {
                 KLOG_WARN("drivers/gpu/display-power", "Bochs VBE rollback after a vetoed transition failed");
+                rollback_failed = true;
+            }
             if (virtio == BackendResult::Applied && !VirtioGpuSetScanoutEnabled(was_enabled))
+            {
                 KLOG_WARN("drivers/gpu/display-power", "virtio-gpu rollback after a vetoed transition failed");
+                rollback_failed = true;
+            }
+        }
+        if (enable && rollback_failed)
+        {
+            KLOG_WARN("drivers/gpu/display-power",
+                      "display remained illuminated after failed wake rollback; committing On to match hardware");
+            return true;
         }
         KLOG_WARN_S("drivers/gpu/display-power", "display backend refused DPMS transition; state kept", "target",
                     DpmsStateName(to));
@@ -137,10 +170,31 @@ void DisplayPowerSelfTest()
     if (DpmsGet() != DpmsState::Off)
         ok = false;
 
+    // Restart / modeset model: both re-create the virtio scanout enabled
+    // while the bookkeeper still reports Off. DpmsReapply must switch the
+    // live backend back off through the hook and leave the state alone.
+    // Observed on the scanout itself, so the leg fails when the backend
+    // hook is not registered or the reapply does not drive it.
+    VirtioScanoutInfo sc_off{};
+    if (VirtioGpuScanoutSnapshot(&sc_off) && sc_off.ready && DpmsGet() == DpmsState::Off)
+    {
+        if (VirtioGpuScanoutEnabled())
+            ok = false; // the Off transition never reached the backend
+        const u64 before_reapply = DpmsTransitionCount();
+        if (!VirtioGpuSetScanoutEnabled(true) || !VirtioGpuScanoutEnabled())
+            ok = false;
+        if (!DpmsReapply() || DpmsGet() != DpmsState::Off || DpmsTransitionCount() != before_reapply ||
+            VirtioGpuScanoutEnabled())
+            ok = false;
+    }
+
     if (!DpmsSetState(DpmsState::On))
         ok = false;
     if (DpmsGet() != DpmsState::On)
         ok = false;
+    VirtioScanoutInfo sc_on{};
+    if (VirtioGpuScanoutSnapshot(&sc_on) && sc_on.ready && !VirtioGpuScanoutEnabled())
+        ok = false; // On must leave the scanout bound
 
     // The counter should have bumped twice (Off, On) iff both
     // states differ from entry. If entry was already On, only the
@@ -156,7 +210,8 @@ void DisplayPowerSelfTest()
 
     if (ok)
     {
-        arch::SerialWrite("[gpu/display-power] selftest PASS (hook commits On/Off, bookkeeper bumped)\n");
+        arch::SerialWrite(
+            "[gpu/display-power] selftest PASS (hook commits On/Off, reapply re-detaches, bookkeeper bumped)\n");
         return;
     }
 

@@ -133,6 +133,29 @@ inline constexpr u64 kEventBase = 0x18'0000;
 inline constexpr u64 kPipelineCacheBase = 0x19'0000;
 inline constexpr u64 kQueryPoolBase = 0x1A'0000;
 
+inline constexpr u32 kFenceGenShift = 32u;
+inline constexpr u32 kFenceGenMask = 0x7FFFFFFFu;
+
+inline u64 FenceHandleFor(u32 slot, u32 gen)
+{
+    return (static_cast<u64>(gen & kFenceGenMask) << kFenceGenShift) | (kFenceBase + slot);
+}
+
+inline bool FenceHandleDecode(u64 h, u32* slot_out, u32* gen_out)
+{
+    if ((h & (1ull << 63)) != 0)
+        return false;
+    const u64 low = h & 0xFFFFFFFFull;
+    const u32 gen = static_cast<u32>(h >> kFenceGenShift);
+    if (gen == 0u || low < kFenceBase || low >= kFenceBase + kPoolCapacity)
+        return false;
+    if (slot_out != nullptr)
+        *slot_out = static_cast<u32>(low - kFenceBase);
+    if (gen_out != nullptr)
+        *gen_out = gen;
+    return true;
+}
+
 inline bool HandleInRange(u64 h, u64 base)
 {
     return h >= base && h < base + kPoolCapacity;
@@ -500,6 +523,7 @@ struct SwapchainRecord
     u32 image_count;
     u32 next_image;
     u32 acquired_mask; // bit i set = image i is acquired and not yet presented
+    u32 owning_device_slot;
     VkImage images[kMaxSwapchainImages];
 };
 
@@ -538,6 +562,8 @@ struct SamplerRecord
 struct FenceRecord
 {
     bool signalled;
+    u32 generation;
+    u32 owning_device_slot;
 };
 
 /// Per-semaphore state. Binary semaphores: `signalled` flips true
@@ -627,7 +653,76 @@ extern QueueRecord g_queue_data[kPoolCapacity];
 extern PipelineRecord g_pipeline_data[kPoolCapacity];
 extern SamplerRecord g_sampler_data[kPoolCapacity];
 extern FenceRecord g_fence_data[kPoolCapacity];
+extern u32 g_fence_slot_gen[kPoolCapacity];
 extern SemaphoreRecord g_semaphore_data[kPoolCapacity];
+
+inline u32 FenceNextGenerationLocked(u32 slot)
+{
+    if (slot >= kPoolCapacity || g_fence_slot_gen[slot] >= kFenceGenMask)
+        return 0u; // exhausted: retire slot permanently rather than wrap a handle
+    const u32 gen = g_fence_slot_gen[slot] + 1u;
+    g_fence_slot_gen[slot] = gen;
+    return gen;
+}
+
+inline bool FenceAllocSlotLocked(u64 caller_pid, u32* slot_out, u32* gen_out)
+{
+    for (u32 i = 0u; i < kPoolCapacity; ++i)
+    {
+        const u32 word = i >> 6;
+        const u64 bit = 1ULL << (i & 63u);
+        if ((g_fence_pool.used_bitmap[word] & bit) != 0ULL)
+            continue;
+        if (g_fence_slot_gen[i] >= kFenceGenMask)
+            continue; // generation exhausted: slot retired permanently
+        g_fence_pool.used_bitmap[word] |= bit;
+        g_fence_pool.owner_pid[i] = caller_pid;
+        ++g_fence_pool.live;
+        ++g_fence_pool.created;
+        const u32 gen = FenceNextGenerationLocked(i);
+        *slot_out = i;
+        *gen_out = gen;
+        return true;
+    }
+    return false;
+}
+
+inline bool DeviceSlotLiveForCallerLocked(VkDevice dev, u64 caller_pid, u32* dev_slot_out)
+{
+    if (!HandleInRange(dev, kDeviceBase))
+        return false;
+    const u32 dev_slot = SlotOf(dev, kDeviceBase);
+    if (!PoolIsLiveForCaller(g_device_pool, dev_slot, caller_pid))
+        return false;
+    if (dev_slot_out != nullptr)
+        *dev_slot_out = dev_slot;
+    return true;
+}
+
+inline bool FenceSlotLiveForCallerLocked(VkFence handle, u64 caller_pid, u32* slot_out)
+{
+    u32 slot = 0u;
+    u32 gen = 0u;
+    if (!FenceHandleDecode(handle, &slot, &gen))
+        return false;
+    if (!PoolIsLiveForCaller(g_fence_pool, slot, caller_pid) || g_fence_data[slot].generation != gen)
+        return false;
+    if (slot_out != nullptr)
+        *slot_out = slot;
+    return true;
+}
+
+inline bool FenceSlotLiveForDeviceLocked(VkFence handle, u64 caller_pid, u32 dev_slot, u32* slot_out)
+{
+    u32 slot = 0u;
+    if (!FenceSlotLiveForCallerLocked(handle, caller_pid, &slot))
+        return false;
+    if (g_fence_data[slot].owning_device_slot != dev_slot)
+        return false;
+    if (slot_out != nullptr)
+        *slot_out = slot;
+    return true;
+}
 
 // -------------------------------------------------------------------
 // Aggregate counters.

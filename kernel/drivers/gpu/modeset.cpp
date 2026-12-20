@@ -11,6 +11,8 @@
 #include "drivers/gpu/modeset.h"
 
 #include "arch/x86_64/serial.h"
+#include "drivers/gpu/dpms.h"
+#include "drivers/gpu/gpu_domain.h"
 #include "drivers/gpu/virtio_gpu.h"
 #include "drivers/video/framebuffer.h"
 
@@ -95,17 +97,18 @@ void SyncVirtualConnectorFromScanout()
     if (snap.registered_count != 0u)
         return;
 
-    const auto& sc = VirtioGpuScanoutInfo();
+    VirtioScanoutInfo sc{};
+    const bool sc_ready = VirtioGpuScanoutSnapshot(&sc) && sc.ready;
     const auto fb = ::duetos::drivers::video::FramebufferGet();
-    const u32 w = sc.ready ? sc.width : fb.width;
-    const u32 h = sc.ready ? sc.height : fb.height;
+    const u32 w = sc_ready ? sc.width : fb.width;
+    const u32 h = sc_ready ? sc.height : fb.height;
     if (w == 0u || h == 0u || w > 0xFFFFu || h > 0xFFFFu)
         return;
 
     const u32 prev_debounce = mgr.debounce_ms;
     mgr.debounce_ms = 0u;
     const u32 idx = DisplayTopologyRegisterConnector(&mgr, DisplayConnectorKind::Virtual, 0u,
-                                                     sc.ready ? "Virtual-1" : "Firmware-1");
+                                                     sc_ready ? "Virtual-1" : "Firmware-1");
     if (idx != kDisplayInvalidConnector)
     {
         (void)DisplayTopologyNotifyHpd(&mgr, idx, true, 0ull);
@@ -147,26 +150,41 @@ bool DisplayModesetAvailable()
     // can tear it down + rebuild at a new size. On any other backend
     // the framebuffer is a fixed firmware / BGA aperture we can't
     // re-program through this path.
-    return VirtioGpuScanoutInfo().ready;
+    VirtioScanoutInfo sc{};
+    return VirtioGpuScanoutSnapshot(&sc) && sc.ready;
 }
 
-bool DisplaySetMode(u32 width, u32 height)
+DisplaySetModeResult DisplaySetModeDetailed(u32 width, u32 height)
 {
+    // Held across the scanout reset, the framebuffer rebind and the
+    // compose-buffer drop, so a driver-domain restart cannot reset the
+    // device in the middle of this resize and end up owning the backing
+    // the resize is retiring. Waits for a running restart up to the
+    // restart budget, then fails visibly. Lock order: CompositorLock (the
+    // caller's) -> GPU domain; nothing below takes CompositorLock.
+    GpuDomainScope domain(kGpuDomainRestartBudgetNs);
+    if (!domain.Held())
+    {
+        arch::SerialWrite("[modeset] refused: GPU driver domain busy (restart in progress)\n");
+        return DisplaySetModeResult::kFailed;
+    }
     if (!DisplayModesetAvailable())
     {
         arch::SerialWrite("[modeset] no re-programmable backend (virtio-gpu scanout not live)\n");
-        return false;
+        return DisplaySetModeResult::kFailed;
     }
 
     const auto& cur = VirtioGpuScanoutInfo();
-    if (cur.width == width && cur.height == height)
+    const u32 prev_width = cur.width;
+    const u32 prev_height = cur.height;
+    if (prev_width == width && prev_height == height)
     {
         SyncVirtualConnectorFromScanout();
         DisplayTopologyManager& mgr = DisplayTopologyGlobal();
         const u32 primary = DisplayTopologyGetSnapshot(mgr).primary_index;
         if (primary != kDisplayInvalidConnector && width <= 0xFFFFu && height <= 0xFFFFu)
             RefreshConnectorSignalPlan(mgr, primary, 0ull, /*update_hpd_ms=*/false);
-        return true; // already there
+        return DisplaySetModeResult::kApplied; // already there
     }
 
     // 1) virtio-gpu: tear the old resource + backing down, build a new
@@ -194,18 +212,19 @@ bool DisplaySetMode(u32 width, u32 height)
         // the compositor's blits stay in memory the driver owns. Surface
         // the failure.
         arch::SerialWrite("[modeset] scanout down after reset (no live mode to bind)\n");
-        return false;
+        return DisplaySetModeResult::kFailed;
     }
 
     // 2) Rebind the framebuffer to the live backing (new mode on
-    //    success, or the recovered previous mode on failure). This
-    //    resets the presented-snapshot validity so the next compose
-    //    does a full first-frame blit.
+    //    success or primary-committed mirror degradation, or the
+    //    recovered previous mode on failure). This resets the
+    //    presented-snapshot validity so the next compose does a full
+    //    first-frame blit.
     if (!::duetos::drivers::video::FramebufferRebindExternal(sc.backing_va, sc.backing_phys, sc.width, sc.height,
                                                              sc.pitch, 32))
     {
         arch::SerialWrite("[modeset] framebuffer rebind failed after scanout reset\n");
-        return false;
+        return DisplaySetModeResult::kFailed;
     }
 
     // 3) Drop the compose shadow + snapshot — they were sized to the
@@ -215,35 +234,73 @@ bool DisplaySetMode(u32 width, u32 height)
     //    compose is mid-flight.
     ::duetos::drivers::video::FramebufferDropComposeBuffers();
 
-    if (!applied)
+    // The reset preserves the prior enabled state (requested or recovered
+    // mode alike); DpmsReapply reconciles the backend with the DPMS state
+    // dpms.cpp reports. No-op when On.
+    if (!DpmsReapply())
+        arch::SerialWrite("[modeset] DPMS low-power state refused after modeset; bookkeeper reset to On\n");
+
+    const bool geometry_changed = (sc.width != prev_width || sc.height != prev_height);
+    if (!applied && !geometry_changed)
     {
-        // Display is alive at the recovered previous geometry, but the
+        // Display is alive at the recovered previous geometry, and the
         // mode the user asked for was not applied.
         arch::SerialWrite("[modeset] requested mode not applied; display recovered at prior geometry\n");
-        return false;
+        return DisplaySetModeResult::kRecoveredPrior;
     }
 
     // The window manager reads FramebufferGet() fresh on every
     // DesktopCompose pass, so the ui-ticker's next frame relays out
     // the taskbar / wallpaper / window clamps at the new geometry and
-    // repaints in full (snapshot was invalidated). No explicit
-    // recompose call needed — the periodic compose handles it.
+    // repaints in full (snapshot was invalidated). Update topology whenever
+    // the live primary geometry actually changed (including when secondary
+    // mirror rebind hit a transport failure after primary commit).
     SyncVirtualConnectorFromScanout();
     DisplayTopologyManager& mgr = DisplayTopologyGlobal();
-    const u32 primary = DisplayTopologyGetSnapshot(mgr).primary_index;
-    if (primary != kDisplayInvalidConnector && width <= 0xFFFFu && height <= 0xFFFFu)
+    const DisplayTopologySnapshot snap = DisplayTopologyGetSnapshot(mgr);
+    const u32 primary = snap.primary_index;
+    if (primary != kDisplayInvalidConnector && sc.width <= 0xFFFFu && sc.height <= 0xFFFFu)
     {
-        (void)DisplayTopologySetConnectorMode(&mgr, primary, static_cast<u16>(width), static_cast<u16>(height),
+        (void)DisplayTopologySetConnectorMode(&mgr, primary, static_cast<u16>(sc.width), static_cast<u16>(sc.height),
                                               kDisplayFallbackRefreshMhz);
         RefreshConnectorSignalPlan(mgr, primary, 0ull, /*update_hpd_ms=*/false);
+        // Mirrored secondary virtual heads display the same primary scanout
+        // resource: update their active geometry when mirror rebind succeeded,
+        // keeping each head's EDID preferred_mode intact.
+        if (applied && snap.layout_mode == DisplayLayoutMode::Mirror)
+        {
+            for (u32 i = 0u; i < kDisplayMaxConnectors; ++i)
+            {
+                if (i == primary)
+                    continue;
+                const DisplayConnector* c = DisplayTopologyGetConnector(mgr, i);
+                if (c != nullptr && c->registered && c->kind == DisplayConnectorKind::Virtual &&
+                    c->state == DisplayConnectionState::Connected)
+                {
+                    (void)DisplayTopologySetConnectorMode(&mgr, i, static_cast<u16>(sc.width),
+                                                          static_cast<u16>(sc.height), kDisplayFallbackRefreshMhz);
+                }
+            }
+        }
     }
 
     arch::SerialWrite("[modeset] resolution changed to ");
-    arch::SerialWriteHex(width);
+    arch::SerialWriteHex(sc.width);
     arch::SerialWrite("x");
-    arch::SerialWriteHex(height);
+    arch::SerialWriteHex(sc.height);
+    if (!applied)
+    {
+        arch::SerialWrite(" (secondary mirror rebind degraded: controlq faulted)\n");
+        return DisplaySetModeResult::kAppliedDegradedMirrors;
+    }
     arch::SerialWrite("\n");
-    return true;
+    return DisplaySetModeResult::kApplied;
+}
+
+bool DisplaySetMode(u32 width, u32 height)
+{
+    const DisplaySetModeResult res = DisplaySetModeDetailed(width, height);
+    return res == DisplaySetModeResult::kApplied || res == DisplaySetModeResult::kAppliedDegradedMirrors;
 }
 
 DisplayTopologySnapshot DisplayGetTopologySnapshot()

@@ -305,7 +305,10 @@ bool IntelBacklightProbe(BacklightDeviceDesc* out_pwm, BacklightDeviceDesc* out_
     const u64 count = gpu::GpuCount();
     for (u64 i = 0u; i < count; ++i)
     {
-        const gpu::GpuInfo& g = gpu::Gpu(i);
+        // Snapshot, not Gpu(i): a driver-domain restart may drop the table mid-walk.
+        gpu::GpuInfo g{};
+        if (!gpu::GpuSnapshot(i, &g))
+            break;
         if (g.vendor_id != gpu::kVendorIntel || g.mmio_virt == nullptr || !g.mmio_live)
             continue;
         if (!igpu::IntelForcewakeProfile(g.device_id).verified_gen || igpu::IntelIsDiscreteDevice(g.device_id))

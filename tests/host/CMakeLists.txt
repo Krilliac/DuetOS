@@ -5647,7 +5647,10 @@ add_host_test(virtio_gpu_scanout_lifetime)
 target_compile_definitions(test_virtio_gpu_scanout_lifetime PRIVATE DUETOS_HOST_TEST=1)
 target_sources(
     test_virtio_gpu_scanout_lifetime
-    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/virtio_gpu.cpp"
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/virtio_gpu.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/display_power.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/dpms.cpp"
 )
 
 # w2d (C-S4): virtio-balloon PFN batches the device never acknowledged keep
@@ -6812,6 +6815,7 @@ target_sources(
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/display_power.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/dpms.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/display_info.cpp"
 )
 # w3d-h8: web rendering/parsing - cascade keeps every matching rule + wide order key (BS40), raw-text close needs a delimiter (BS52), PNG 16-bit tRNS (BS54), APNG ancillary chunk after fcTL (BS55), fixed/sticky scroll anchors (US7), viewport height into layout (US8), iterative browser DOM walks (BS39 source contract).
 add_host_test(web_render_h8)
@@ -9332,3 +9336,112 @@ target_sources(
 if(NOT MSVC)
     target_compile_options(test_web_lg_dom_css PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
+
+# L17-gpu-display: Vulkan ICD fence-wait core (kernel/subsystems/graphics/
+# vk_fence_wait.h): poll/yield loop with timeout and wait-any, per-syscall
+# slice budget, SYS_VK_CALL WaitForFences r10 decode and return codes, plus
+# direct execution of the verbatim ring-3 vkWaitForFences thunk extracted from
+# userland/libs/vulkan_1/vulkan_1.c against a recording vk_syscall5 stub.
+set(VK_WAIT_THUNK_INC "${CMAKE_BINARY_DIR}/gen_vk_wait_thunk.inc")
+execute_process(
+    COMMAND "${Python3_EXECUTABLE}" -c
+            "import re, pathlib, sys
+src = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')
+defs = re.findall(r'^#define\\s+DUET_VK_WAIT_\\w+\\s+.+$', src, re.M)
+ops = []
+for name in ('VkOp_GetDeviceQueue', 'VkOp_WaitForFences', 'VkOp_GetFenceStatus', 'VkOp_QueueSubmitWithFence'):
+    m_op = re.search(rf'^\\s*({name}\\s*=\\s*[^,]+),', src, re.M)
+    assert m_op, f'missing {name} in vulkan_1.c'
+    ops.append(m_op.group(1))
+def extract_fn(sig_re):
+    m = re.search(sig_re, src)
+    assert m, f'missing {sig_re} in vulkan_1.c'
+    start = m.start()
+    brace = src.index('{', m.end())
+    depth = 0
+    for i in range(brace, len(src)):
+        if src[i] == '{': depth += 1
+        elif src[i] == '}':
+            depth -= 1
+            if depth == 0:
+                return src[start:i + 1]
+    raise AssertionError('unterminated function')
+assert defs, 'failed to extract DUET_VK_WAIT_* from vulkan_1.c'
+out = (
+    '\\n'.join(defs)
+    + '\\nenum { ' + ', '.join(ops) + ' };\\n'
+    + extract_fn(r'\\bVkResult\\s+vkWaitForFences\\s*\\(') + '\\n'
+    + extract_fn(r'\\bVkResult\\s+vkAcquireNextImageKHR\\s*\\(') + '\\n'
+)
+pathlib.Path(sys.argv[2]).write_text(out, encoding='utf-8')"
+            "${CMAKE_SOURCE_DIR}/../../userland/libs/vulkan_1/vulkan_1.c"
+            "${VK_WAIT_THUNK_INC}"
+    RESULT_VARIABLE VK_WAIT_THUNK_RC
+)
+if(NOT VK_WAIT_THUNK_RC EQUAL 0)
+    message(FATAL_ERROR "Failed to extract vkWaitForFences from vulkan_1.c")
+endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/../../userland/libs/vulkan_1/vulkan_1.c")
+add_host_test(vk_fence_wait)
+target_include_directories(test_vk_fence_wait PRIVATE "${CMAKE_BINARY_DIR}")
+# L17-gpu-display: the kernel and vulkan-1.dll copies of the WaitForFences ABI
+# agree, and the thunk maps a timeout to VK_TIMEOUT and re-issues slices.
+add_test(
+    NAME vk_wait_fences_abi_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-vk-wait-fences-abi.py"
+            --root "${CMAKE_SOURCE_DIR}/../.."
+)
+
+# L17-gpu-display: drivers/gpu domain ownership word
+# (kernel/drivers/gpu/gpu_domain_lock.h): recursion, the non-recursive panic
+# acquire, the bounded wait, and a restart thread vs flush threads on the
+# real core (also under TSan).
+add_host_test(gpu_domain_lock)
+target_link_libraries(test_gpu_domain_lock PRIVATE Threads::Threads)
+# L17-gpu-display: the tests below link TUs that now take the drivers/gpu
+# domain lock (virtio_gpu.cpp, gpu.cpp, modeset.cpp); gpu_domain.cpp is its
+# one instance (host branch: thread tokens, steady clock).
+foreach(_l17_domain_user IN ITEMS
+        virtio_gpu_scanout_lifetime
+        display_power_veto
+        gpu_safety_wave23
+        amd_ip_pm4_sdma_wave24
+        amd_pm4_sdma_live_wave25
+        intel_guc_modeset_live_wave25)
+    target_sources(
+        test_${_l17_domain_user}
+        PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/gpu_domain.cpp"
+    )
+    target_link_libraries(test_${_l17_domain_user} PRIVATE Threads::Threads)
+endforeach()
+
+# L17-gpu-display: virtio-gpu multi-head -> display-connector topology
+# bridge. Real virtio_gpu_heads.cpp + display_connector.cpp + modeset.cpp
+# against a fake virtio-gpu device (num_scanouts, enabled bits, display
+# event, GET_EDID, mirror SET_SCANOUT).
+add_host_test(virtio_gpu_heads)
+target_compile_definitions(test_virtio_gpu_heads PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_virtio_gpu_heads
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/virtio_gpu_heads.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/display_connector.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/modeset.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/gpu_domain.cpp"
+)
+target_link_libraries(test_virtio_gpu_heads PRIVATE Threads::Threads)
+
+# L17-gpu-display: FaultDomain + Module lifecycle contracts (stop precedence
+# over pending watchdog restart, init-Busy requeue, and seqlock-synchronized
+# lifecycle status snapshots + ModuleRestart probe capture under concurrency).
+add_host_test(fault_domain_lifecycle)
+target_compile_definitions(test_fault_domain_lifecycle PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_fault_domain_lifecycle
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/fault_domain.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/module.cpp"
+)
+target_link_libraries(test_fault_domain_lifecycle PRIVATE Threads::Threads)

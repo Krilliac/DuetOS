@@ -28,6 +28,7 @@
 #include "crypto_host_shims.h"
 #include "core/boot_cmdline.h"
 #include "drivers/gpu/display_connector.h"
+#include "drivers/gpu/dpms.h"
 #include "drivers/gpu/gpu.h"
 #include "drivers/gpu/intel_display.h"
 #include "drivers/gpu/intel_forcewake.h"
@@ -68,6 +69,8 @@ std::vector<duetos::drivers::gpu::GpuInfo> g_mock_gpus;
 duetos::drivers::gpu::VirtioScanoutInfo g_mock_scanout{};
 duetos::drivers::video::FramebufferInfo g_mock_fb{};
 bool g_mock_reset_should_succeed = true;
+bool g_mock_reset_degraded_mirrors = false;
+duetos::u32 g_dpms_reapply_calls = 0u;
 u32 g_fb_rebind_calls = 0u;
 u32 g_fb_drop_compose_calls = 0u;
 u32 g_mock_backing_pixels[4]{};
@@ -238,6 +241,18 @@ const GpuInfo& Gpu(u64 index)
     return g_mock_gpus[static_cast<usize>(index)];
 }
 
+// GpuSnapshot is the lock-checked reader the kernel uses outside GpuInit;
+// here it reads the same fake table.
+bool GpuSnapshot(u64 index, GpuInfo* out, u64* count_out)
+{
+    if (count_out != nullptr)
+        *count_out = GpuCount();
+    if (out == nullptr || index >= GpuCount())
+        return false;
+    *out = Gpu(index);
+    return true;
+}
+
 void ProbeFirmwareBlob(const char*, const char*, const char*) {}
 
 const VirtioScanoutInfo& VirtioGpuScanoutInfo()
@@ -245,9 +260,31 @@ const VirtioScanoutInfo& VirtioGpuScanoutInfo()
     return g_mock_scanout;
 }
 
+bool VirtioGpuScanoutSnapshot(VirtioScanoutInfo* out)
+{
+    if (out == nullptr)
+        return false;
+    *out = g_mock_scanout;
+    return true;
+}
+
 bool VirtioGpuResetScanout(u32 width, u32 height)
 {
-    if (!g_mock_scanout.ready || !g_mock_reset_should_succeed)
+    if (!g_mock_scanout.ready)
+        return false;
+    if (g_mock_reset_degraded_mirrors)
+    {
+        // Primary scanout committed at the requested geometry, then secondary
+        // mirror rebind hit a transport failure (controlq faulted -> returns false).
+        g_mock_scanout.width = width;
+        g_mock_scanout.height = height;
+        g_mock_scanout.pitch = width * 4u;
+        g_mock_scanout.backing_phys = 0x20000000ull;
+        g_mock_scanout.backing_bytes = static_cast<u64>(g_mock_scanout.pitch) * static_cast<u64>(height);
+        g_mock_scanout.backing_va = g_mock_backing_pixels;
+        return false;
+    }
+    if (!g_mock_reset_should_succeed)
         return false;
     g_mock_scanout.width = width;
     g_mock_scanout.height = height;
@@ -255,6 +292,14 @@ bool VirtioGpuResetScanout(u32 width, u32 height)
     g_mock_scanout.backing_phys = 0x20000000ull;
     g_mock_scanout.backing_bytes = static_cast<u64>(g_mock_scanout.pitch) * static_cast<u64>(height);
     g_mock_scanout.backing_va = g_mock_backing_pixels;
+    return true;
+}
+
+// modeset.cpp replays the DPMS state after it re-creates the scanout
+// (the real bookkeeper is covered by test_display_power_veto).
+bool DpmsReapply()
+{
+    ++g_dpms_reapply_calls;
     return true;
 }
 
@@ -792,6 +837,7 @@ void TestVirtioGpuDisplaySetModeRegression()
     using namespace duetos::drivers::gpu;
 
     DisplayResetTopology(50u);
+    g_dpms_reapply_calls = 0u;
     g_fb_rebind_calls = 0u;
     g_fb_drop_compose_calls = 0u;
     g_mock_reset_should_succeed = true;
@@ -824,6 +870,8 @@ void TestVirtioGpuDisplaySetModeRegression()
     EXPECT_EQ(g_mock_fb.width, 1280u);
     EXPECT_EQ(g_mock_fb.height, 720u);
     EXPECT_EQ(DisplayCurrentModeIndex(), 2u); // 1280 x 720
+    // The reset re-created the scanout enabled: the DPMS state is replayed.
+    EXPECT_EQ(g_dpms_reapply_calls, 1u);
 
     EXPECT_EQ(DisplayPrimaryConnectorIndex(), 0u);
     DisplayConnectorSignalPlan vplan{};
@@ -837,11 +885,51 @@ void TestVirtioGpuDisplaySetModeRegression()
     EXPECT_TRUE(DisplaySetMode(1280u, 720u));
     EXPECT_EQ(g_fb_rebind_calls, 1u);
     EXPECT_EQ(g_fb_drop_compose_calls, 1u);
+    EXPECT_EQ(g_dpms_reapply_calls, 1u); // nothing re-created, nothing replayed
 
     // Non-virtio backend returns false cleanly.
     g_mock_scanout.ready = false;
     EXPECT_FALSE(DisplayModesetAvailable());
     EXPECT_FALSE(DisplaySetMode(800u, 600u));
+
+    // L17 r4 (I1): Primary geometry committed with degraded secondary mirrors
+    // (VirtioGpuResetScanout leaves new geometry live and returns false) MUST
+    // return kAppliedDegradedMirrors, update topology + signal plan, and return
+    // true from DisplaySetMode so callers (Settings) arm the revert timer.
+    // A true prior-geometry recovery MUST return kRecoveredPrior and keep topology.
+    DisplayResetTopology(50u);
+    g_mock_scanout.ready = true;
+    g_mock_scanout.width = 1024u;
+    g_mock_scanout.height = 768u;
+    g_mock_scanout.pitch = 1024u * 4u;
+    g_mock_scanout.backing_va = g_mock_backing_pixels;
+    g_mock_fb.width = 1024u;
+    g_mock_fb.height = 768u;
+    g_mock_fb.pitch = 1024u * 4u;
+    g_mock_reset_should_succeed = true;
+    g_mock_reset_degraded_mirrors = true;
+
+    EXPECT_TRUE(DisplaySetModeDetailed(1280u, 720u) == DisplaySetModeResult::kAppliedDegradedMirrors);
+    EXPECT_EQ(g_mock_fb.width, 1280u);
+    EXPECT_EQ(g_mock_fb.height, 720u);
+    DisplayConnectorSignalPlan degraded_plan{};
+    EXPECT_TRUE(DisplayGetConnectorSignalPlan(0u, &degraded_plan));
+    EXPECT_EQ(degraded_plan.timing.width, u16(1280u));
+    EXPECT_EQ(degraded_plan.timing.height, u16(720u));
+    EXPECT_TRUE(DisplaySetMode(800u, 600u));
+    EXPECT_EQ(g_mock_fb.width, 800u);
+    EXPECT_EQ(g_mock_fb.height, 600u);
+
+    g_mock_reset_degraded_mirrors = false;
+    g_mock_reset_should_succeed = false;
+    EXPECT_TRUE(DisplaySetModeDetailed(1280u, 720u) == DisplaySetModeResult::kRecoveredPrior);
+    EXPECT_EQ(g_mock_fb.width, 800u);
+    EXPECT_EQ(g_mock_fb.height, 600u);
+    DisplayConnectorSignalPlan recovered_plan{};
+    EXPECT_TRUE(DisplayGetConnectorSignalPlan(0u, &recovered_plan));
+    EXPECT_EQ(recovered_plan.timing.width, u16(800u));
+    EXPECT_EQ(recovered_plan.timing.height, u16(600u));
+    g_mock_reset_should_succeed = true;
 }
 
 } // namespace

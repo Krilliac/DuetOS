@@ -58,14 +58,30 @@ u32 DisplayCurrentModeIndex();
 /// i.e. a live virtio-gpu scanout owns the framebuffer.
 bool DisplayModesetAvailable();
 
+/// Outcome of a runtime resolution change attempt. Distinguishes a committed
+/// primary geometry change with degraded secondary mirrors from a true
+/// prior-geometry recovery or outright failure so callers (Settings revert
+/// timer, topology updates) always match the live framebuffer geometry.
+enum class DisplaySetModeResult : u8
+{
+    kApplied,                // primary and mirrors committed at requested geometry
+    kAppliedDegradedMirrors, // primary committed at requested geometry, mirror rebind degraded
+    kRecoveredPrior,         // requested mode failed; display recovered at prior geometry
+    kFailed,                 // busy, unavailable, or scanout/framebuffer down
+};
+
+/// Change the live display resolution to (width, height) and return the
+/// detailed outcome (see `DisplaySetModeResult`).
+DisplaySetModeResult DisplaySetModeDetailed(u32 width, u32 height);
+
 /// Change the live display resolution to (width, height).
 ///   1. virtio-gpu reset-scanout (new resource + backing)
 ///   2. rebind the framebuffer to the new backing
 ///   3. drop the old-sized compose shadow + snapshot
 ///   4. force a full recompose so the desktop relayouts + repaints
-/// Returns true on success; false (with the OLD mode left fully
-/// live and on screen) if the backend can't modeset, the size is
-/// out of range, or the new backing can't be allocated.
+/// Returns true whenever the live primary geometry moved to (width, height)
+/// (`kApplied` or `kAppliedDegradedMirrors`), or false when the prior mode was
+/// kept/recovered or modeset failed.
 bool DisplaySetMode(u32 width, u32 height);
 
 // ---- Connector-aware multi-monitor mode queries -------------------
@@ -190,5 +206,63 @@ bool DisplayGetConnectorSignalPlan(u32 connector_idx, DisplayConnectorSignalPlan
 
 /// Reset `DisplayTopologyGlobal()` and all cached connector signal plans.
 void DisplayResetTopology(u32 debounce_ms = kDisplayDefaultHpdDebounceMs);
+
+/// One row of a head list, e.g. "Display 2: 1280 x 800 (primary)" or
+/// "Display 3: disconnected". Pure: the caller supplies the three words (so
+/// UI text stays with the UI) and the numbers; `ordinal` is 1-based. Always
+/// NUL-terminates when `cap != 0`; returns the length written, truncating
+/// at `cap - 1`. No allocation.
+constexpr u32 DisplayFormatHeadLine(char* out, u32 cap, u32 ordinal, bool connected, bool primary, u32 width,
+                                    u32 height, const char* word_display, const char* word_disconnected,
+                                    const char* word_primary)
+{
+    if (out == nullptr || cap == 0u)
+        return 0u;
+    u32 o = 0u;
+    const auto put = [&](char c)
+    {
+        if (o + 1u < cap)
+            out[o++] = c;
+    };
+    const auto puts = [&](const char* s)
+    {
+        for (u32 i = 0u; s != nullptr && s[i] != '\0'; ++i)
+            put(s[i]);
+    };
+    const auto putu = [&](u32 v)
+    {
+        char tmp[10] = {};
+        u32 n = 0u;
+        do
+        {
+            tmp[n++] = static_cast<char>('0' + (v % 10u));
+            v /= 10u;
+        } while (v != 0u && n < 10u);
+        while (n != 0u)
+            put(tmp[--n]);
+    };
+    puts(word_display);
+    put(' ');
+    putu(ordinal);
+    puts(": ");
+    if (!connected)
+    {
+        puts(word_disconnected);
+    }
+    else
+    {
+        putu(width);
+        puts(" x ");
+        putu(height);
+        if (primary)
+        {
+            puts(" (");
+            puts(word_primary);
+            put(')');
+        }
+    }
+    out[o] = '\0';
+    return o;
+}
 
 } // namespace duetos::drivers::gpu

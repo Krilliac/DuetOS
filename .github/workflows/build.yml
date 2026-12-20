@@ -1343,6 +1343,10 @@ jobs:
     #     (one expected kill).
     #   sak-smoke.sh: Ctrl+Alt+Del on the PS/2 keyboard raises the kernel's
     #     secure screen (desktop), a notice (TTY), a gate repaint (gate up).
+    #   gpu-restart-stress-smoke.sh: gpu-restart-stress=1; drivers/gpu domain
+    #     restarts raced against scanout flush, modeset and DPMS (-smp 4).
+    #   virtio-gpu-multihead-smoke.sh: virtio-vga,max_outputs=2; both scanouts
+    #     reach the display-connector topology.
     # installer-uefi-boot-smoke.sh needs a kernel built with
     # DUETOS_INSTALLER_KERNEL_EMBED=ON, so it has its own job below.
     # Every smoke exits 2 when a prerequisite is missing. This job installs
@@ -1374,6 +1378,8 @@ jobs:
           - s3-veto-smoke.sh
           - top-page-syscall-smoke.sh
           - sak-smoke.sh
+          - gpu-restart-stress-smoke.sh
+          - virtio-gpu-multihead-smoke.sh
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/build-cache

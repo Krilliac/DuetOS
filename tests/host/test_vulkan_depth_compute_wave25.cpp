@@ -37,6 +37,7 @@
 #include "mm/page.h"
 #include "mm/paging.h"
 #include "proc/process.h"
+#include "sched/sched.h"
 #include "subsystems/graphics/graphics.h"
 #include "subsystems/graphics/graphics_vk_internal.h"
 #include "subsystems/graphics/graphics_vk_spirv.h"
@@ -53,6 +54,7 @@
 #include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace
@@ -266,6 +268,17 @@ u64 MonotonicNs()
 
 } // namespace duetos::time
 
+// VkWaitForFences yields between polls.
+namespace duetos::sched
+{
+
+void SchedYield()
+{
+    std::this_thread::yield();
+}
+
+} // namespace duetos::sched
+
 namespace duetos::drivers::gpu
 {
 
@@ -278,6 +291,18 @@ const GpuInfo& Gpu(u64)
 {
     static const GpuInfo kEmpty{};
     return kEmpty;
+}
+
+// GpuSnapshot is the lock-checked reader the kernel uses outside GpuInit;
+// here it reads the same fake table.
+bool GpuSnapshot(u64 index, GpuInfo* out, u64* count_out)
+{
+    if (count_out != nullptr)
+        *count_out = GpuCount();
+    if (out == nullptr || index >= GpuCount())
+        return false;
+    *out = Gpu(index);
+    return true;
 }
 
 } // namespace duetos::drivers::gpu

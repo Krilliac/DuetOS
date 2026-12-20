@@ -70,9 +70,13 @@ VirtioGpuLayout VirtioGpuProbe(u8 bus, u8 device, u8 function);
 
 /// Layout of the function the driver is bound to (the last adopted
 /// probe, see VirtioGpuProbe), for the shell `gpu` command to surface.
-/// `present == false` before VirtioGpuProbe runs and after a completed
-/// VirtioGpuShutdown.
+/// `present == false` before VirtioGpuProbe runs, after a completed
+/// VirtioGpuShutdown, or when the drivers/gpu domain is busy past budget.
 VirtioGpuLayout VirtioGpuLastLayout();
+
+/// Synchronized copy of the bound device layout taken under the drivers/gpu
+/// domain lock (false when the domain is busy past budget).
+bool VirtioGpuLastLayoutSnapshot(VirtioGpuLayout* out);
 
 // virtio-gpu v1: controlq + GET_DISPLAY_INFO
 //
@@ -130,6 +134,10 @@ const VirtioDisplayInfo& VirtioGpuGetDisplayInfo();
 /// to surface). `valid == false` before GetDisplayInfo has run.
 const VirtioDisplayInfo& VirtioGpuLastDisplayInfo();
 
+/// Synchronized copy of the last GET_DISPLAY_INFO result taken under the
+/// drivers/gpu domain lock (false when the domain is busy past budget).
+bool VirtioGpuLastDisplayInfoSnapshot(VirtioDisplayInfo* out);
+
 // virtio-gpu v2: RESOURCE_CREATE_2D + ATTACH_BACKING + SET_SCANOUT +
 // TRANSFER_TO_HOST_2D + RESOURCE_FLUSH
 //
@@ -172,7 +180,7 @@ struct VirtioScanoutInfo
 /// acknowledgement, it retains the backing and poisons the queue so
 /// the device cannot DMA into recycled frames; callers stay on the CPU
 /// framebuffer fallback.
-bool VirtioGpuSetupScanout(u32 width, u32 height);
+bool VirtioGpuSetupScanout(u32 width, u32 height, bool start_enabled = true);
 
 /// Re-establish the scanout at a NEW resolution. Unlike
 /// `VirtioGpuSetupScanout` (which refuses a different size once a
@@ -192,10 +200,29 @@ bool VirtioGpuResetScanout(u32 width, u32 height);
 /// `ready == false` before `VirtioGpuSetupScanout` has run.
 const VirtioScanoutInfo& VirtioGpuScanoutInfo();
 
+/// Synchronized copy of the current scanout info taken under the
+/// drivers/gpu domain lock (false when the domain is busy past budget).
+bool VirtioGpuScanoutSnapshot(VirtioScanoutInfo* out);
+
+/// Monotonic count of TRANSFER_TO_HOST_2D + RESOURCE_FLUSH pairs actually
+/// acknowledged by the host (does not count DPMS-detached no-op flushes).
+u64 VirtioGpuCompletedFlushes();
+
+/// True iff the controlq is up and not faulted (atomic snapshot).
+bool VirtioGpuControlqHealthy();
+
 /// Issue TRANSFER_TO_HOST_2D + RESOURCE_FLUSH for the scanout
 /// resource. `x`,`y`,`w`,`h` is the dirty rect in pixel coords; the
 /// full resource is `(0,0,width,height)`. Returns false if the
 /// scanout isn't set up or either command timed out.
+///
+/// Takes the drivers/gpu domain lock (gpu_domain.h): blocks while a
+/// driver-domain restart or a modeset owns the device, for at most the
+/// wait budget. Past it the frame is dropped (false, one WARN per busy
+/// episode) and the next flush that gets the device pushes the whole
+/// resource, so no damage is lost. Once a kernel panic is in progress the
+/// acquire is immediate and non-recursive: the BSOD present is skipped
+/// when any task was driving the device.
 bool VirtioGpuFlushScanout(u32 x, u32 y, u32 w, u32 h);
 
 /// Toggle the scanout's host-side visibility via SET_SCANOUT.
@@ -213,7 +240,62 @@ bool VirtioGpuFlushScanout(u32 x, u32 y, u32 w, u32 h);
 /// drive the QEMU -vga virtio path through Off / Standby / Suspend
 /// transitions; virtio-gpu has only one "scanout off" state so all
 /// three low-power DPMS targets map to the same disable command.
+///
+/// Waits for the drivers/gpu domain lock up to the wait budget, so a
+/// routine compositor flush on another CPU does not veto a DPMS request;
+/// false when a restart or modeset held the device past the budget.
 bool VirtioGpuSetScanoutEnabled(bool enable);
+
+/// Whether the scanout is bound to its resource (true, also before any
+/// scanout exists) or detached for a low-power DPMS state (false). An
+/// unlocked hint, like `VirtioGpuScanoutInfo()`.
+bool VirtioGpuScanoutEnabled();
+
+// ---- Multi-head primitives (driven by virtio_gpu_heads.cpp) ----
+// All take the drivers/gpu domain lock and fail closed (0 / false) when it
+// is busy past the wait budget. Process context.
+
+/// virtio_gpu_config.num_scanouts (virtio 1.1 5.7.4) clamped to
+/// kVirtioGpuMaxScanouts; 0 when no device config window was probed.
+u32 VirtioGpuNumScanouts();
+
+/// Poll-and-ack VIRTIO_GPU_EVENT_DISPLAY: true iff the host flagged a
+/// display-configuration change since the last call (events_clear is
+/// written before returning). One MMIO read when nothing changed; never
+/// waits (a busy domain reads as "no event", retried next call).
+bool VirtioGpuConsumeDisplayEvent();
+
+/// VIRTIO_GPU_CMD_GET_EDID for `scanout_id`: copies up to `cap` bytes and
+/// returns the count. 0 when VIRTIO_GPU_F_EDID was not negotiated, the
+/// queue is down, or the host did not answer RESP_OK_EDID.
+u32 VirtioGpuGetEdid(u32 scanout_id, u8* out, u32 cap);
+
+/// Mirror the scanout-0 resource onto secondary head `scanout_id` (enable)
+/// or detach it. Remembered across modesets and DPMS cycles (the head
+/// follows the primary); dropped by a completed device reset. False for
+/// scanout 0, an out-of-range id, or a refused / failed SET_SCANOUT.
+bool VirtioGpuSetMirrorScanout(u32 scanout_id, bool enable);
+
+/// Bitmask of secondary scanouts currently active (when enabled) or queued to
+/// mirror when DPMS returns On.
+u32 VirtioGpuMirrorMask();
+
+/// Bitmask of secondary scanouts desired to mirror scanout 0 while enabled.
+u32 VirtioGpuDesiredMirrorMask();
+
+/// Bitmask of secondary scanouts with a currently bound host SET_SCANOUT.
+u32 VirtioGpuBoundMirrorMask();
+
+/// True iff an abandoned detach/reset left the primary scanout in an unknown
+/// host state (vetoes DPMS Off until a completed reset or fresh setup).
+bool VirtioGpuScanoutUncertain();
+
+/// True iff a wake or modeset mirror rebind had a retryable device rejection
+/// that the multi-head poller should reconcile.
+bool VirtioGpuMirrorRebindNeeded();
+
+/// Clear the mirror-rebind retry hint once the multi-head poller consumes it.
+void VirtioGpuClearMirrorRebindNeeded();
 
 /// Driver-domain teardown (called by GpuShutdown). Resets the device and,
 /// once the reset completes, drops the controlq and scanout state: the
@@ -224,10 +306,11 @@ bool VirtioGpuSetScanoutEnabled(bool enable);
 /// later scanout call). True when no device was probed or the reset
 /// completed; false when the device never reported the reset done, in
 /// which case nothing the device may still own is freed and the controlq
-/// is poisoned. Process context; callers serialise it with GpuInit. It is
-/// not serialised against a compositor flush or a modeset on another CPU:
-/// see the GAP at HandleDeviceReset in virtio_gpu.cpp for what that race
-/// can do.
+/// is poisoned. Process context; called under GpuShutdown's hold of the
+/// drivers/gpu domain lock, which also excludes a compositor flush, a DPMS
+/// toggle and a modeset on another CPU (see HandleDeviceReset in
+/// virtio_gpu.cpp). False, with the device untouched, when a bare caller
+/// cannot get that lock within the wait budget.
 bool VirtioGpuShutdown();
 
 enum class VirtioGpuRestoreResult : u8
@@ -246,7 +329,7 @@ enum class VirtioGpuRestoreResult : u8
 /// preserved and allocated (the framebuffer keeps drawing into it) and the
 /// caller must not set up a scanout at any other geometry. Process
 /// context, same serialisation as VirtioGpuSetupScanout.
-VirtioGpuRestoreResult VirtioGpuRestoreScanout();
+VirtioGpuRestoreResult VirtioGpuRestoreScanout(bool start_enabled = true);
 
 #if defined(DUETOS_HOST_TEST)
 /// Host-test seam only (never built into the kernel). A synchronous fake
@@ -270,6 +353,10 @@ bool VirtioGpuInstallTestControlq(VirtioGpuTestResponder responder);
 void VirtioGpuInstallTestDevice(volatile u8* common_cfg, volatile u8* notify, u32 notify_len,
                                 VirtioGpuTestResponder responder);
 
+/// Install `device_cfg` (host memory standing in for virtio_gpu_config,
+/// `length` bytes) and the negotiated-EDID flag. Call after an install seam.
+void VirtioGpuTestSetDeviceConfig(volatile u8* device_cfg, u32 length, bool edid_negotiated);
+
 /// The controlq ring size the driver wraps its avail/used indices at.
 u16 VirtioGpuTestControlqSize();
 
@@ -277,6 +364,10 @@ u16 VirtioGpuTestControlqSize();
 /// to device_status it reads back `status` (0 = the reset completes).
 /// Cleared by both install seams.
 void VirtioGpuTestSetResetStuck(u8 status);
+
+/// Copy `bytes` from the live controlq request and response DMA buffers
+/// (for timeout tests proving a faulted queue's DMA buffers stay untouched).
+void VirtioGpuTestCopyIoBuffers(u8* req_out, u8* resp_out, u32 bytes);
 #endif
 
 } // namespace duetos::drivers::gpu

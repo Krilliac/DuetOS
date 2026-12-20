@@ -157,9 +157,11 @@ bool GpuNvidiaDecodeThermTempC(u32 therm_raw, u32* out_temp_c)
 GpuTelemetryReading GpuTelemetryRead(u64 index)
 {
     GpuTelemetryReading r = {};
-    if (index >= GpuCount())
+    // Snapshot, not GpuCount() + Gpu(): a driver-domain restart may drop
+    // the table between the two.
+    GpuInfo g{};
+    if (!GpuSnapshot(index, &g))
         return r;
-    const GpuInfo& g = Gpu(index);
     r.valid = true;
     r.vendor_id = g.vendor_id;
     r.device_id = g.device_id;

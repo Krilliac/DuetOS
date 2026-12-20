@@ -102,11 +102,6 @@ void DumpEmitDec(u64 v)
     DumpEmit(out);
 }
 
-const char* StateNameOf(::duetos::core::FaultDomainId id)
-{
-    return ModuleStateName(ModuleStateOf(id));
-}
-
 void EmitTrapFrame(const ::duetos::arch::TrapFrame* f)
 {
     if (f == nullptr)
@@ -167,19 +162,31 @@ void BeginDomainDump(::duetos::core::FaultDomainId id, const DomainDumpEvidence&
     g_active = &rec;
     g_active_truncated = false;
 
+    ::duetos::core::FaultDomainStatusSnapshot snap{};
+    if (!::duetos::core::FaultDomainReadStatus(id, &snap))
+    {
+        // Bounded fallback under sustained writer contention: sample each live
+        // field atomically so BeginDomainDump never performs mixed non-atomic
+        // reads against concurrent lifecycle writers.
+        snap.name = d->name;
+        __atomic_load(&d->state, &snap.state, __ATOMIC_ACQUIRE);
+        snap.restart_count = __atomic_load_n(&d->restart_count.value, __ATOMIC_ACQUIRE);
+        snap.alive = __atomic_load_n(&d->alive, __ATOMIC_ACQUIRE);
+    }
+
     DumpEmit("\n=== DUETOS DOMAIN DUMP BEGIN ===\n");
     DumpEmit("  version       : ");
     DumpEmitHex(kSchemaVersion);
     DumpEmit("\n  domain        : ");
-    DumpEmit(d->name);
+    DumpEmit(snap.name != nullptr ? snap.name : d->name);
     DumpEmit("\n  state         : ");
-    DumpEmit(StateNameOf(id));
+    DumpEmit(ModuleStateName(snap.state));
     DumpEmit("\n  restart_count : ");
-    DumpEmitHex(d->restart_count);
+    DumpEmitHex(snap.restart_count);
     DumpEmit(" (");
-    DumpEmitDec(d->restart_count);
+    DumpEmitDec(snap.restart_count);
     DumpEmit(")\n  alive         : ");
-    DumpEmit(d->alive ? "true" : "false");
+    DumpEmit(snap.alive ? "true" : "false");
     DumpEmit("\n  fault_kind    : ");
     DumpEmit(::duetos::diag::FaultKindName(ev.kind));
     if (ev.faulting_rip != 0)

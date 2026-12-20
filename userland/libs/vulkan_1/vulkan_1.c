@@ -60,12 +60,26 @@ typedef int BOOL;
 typedef int VkResult;
 #define VK_SUCCESS 0
 #define VK_NOT_READY 1
+#define VK_TIMEOUT 2
 #define VK_INCOMPLETE 5
 #define VK_ERROR_OUT_OF_HOST_MEMORY (-1)
 #define VK_ERROR_OUT_OF_DEVICE_MEMORY (-2)
 #define VK_ERROR_INITIALIZATION_FAILED (-3)
 #define VK_ERROR_EXTENSION_NOT_PRESENT (-7)
 #define VK_ERROR_OUT_OF_DATE_KHR (-1000001004)
+
+/* SYS_VK_CALL VkOp_WaitForFences ABI. Mirrors
+ * kernel/subsystems/graphics/vk_fence_wait.h (userland must not include
+ * kernel headers); tools/test/test-vk-wait-fences-abi.py pins both copies.
+ * r10 = count | DUET_VK_WAIT_ANY_FLAG. One syscall blocks at most one
+ * slice; DUET_VK_WAIT_RET_SLICE means "a full slice passed, re-issue". */
+#define DUET_VK_WAIT_ANY_FLAG (1ULL << 32)
+#define DUET_VK_WAIT_SLICE_NS 10000000ULL
+#define DUET_VK_WAIT_RET_SUCCESS 1
+#define DUET_VK_WAIT_RET_TIMEOUT 2
+#define DUET_VK_WAIT_RET_SLICE 3
+#define DUET_VK_WAIT_RET_CODE_MASK 3ULL
+#define DUET_VK_WAIT_RET_ELAPSED_SHIFT 2U
 
 /* Handles are 64-bit dispatchable per Vulkan spec; we use the same
  * id values the kernel ICD hands out, so a userland VkInstance is a
@@ -1970,7 +1984,6 @@ VkResult vkGetSwapchainImagesKHR(VkDevice device, VkSwapchainKHR swapchain, UINT
 VkResult vkAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, UINT64 timeout, VkSemaphore semaphore,
                                VkFence fence, UINT32* pImageIndex)
 {
-    (void)device;
     /* GAP: no acquired-image tracking here. next_index is handed out
      * round-robin even when the app still holds that image, timeout is
      * ignored, and NotReady/Timeout are never returned; vkQueuePresentKHR
@@ -1979,10 +1992,25 @@ VkResult vkAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, UINT64
      * acquired mask in dv_swapchain_rec (Roadmap, LG-vulkan-d2d section). */
     (void)timeout;
     (void)semaphore;
-    (void)fence;
     struct dv_swapchain_rec* sc = dv_resolve_swapchain(swapchain);
-    if (sc == NULL || pImageIndex == NULL || sc->image_count == 0u)
+    if (sc == NULL || sc->device != device || pImageIndex == NULL || sc->image_count == 0u)
         return VK_ERROR_INITIALIZATION_FAILED;
+    if (fence != 0)
+    {
+        /* Require an unsignalled fence belonging to `device` (VK_NOT_READY),
+         * then signal it through a zero-cb submit on the device's canonical
+         * queue so a subsequent vkWaitForFences(..., UINT64_MAX) observes it
+         * signalled instead of hanging indefinitely. Fail closed on bad,
+         * cross-device, or already-signalled fences. */
+        const long long st = vk_syscall3(VkOp_GetFenceStatus, 0, (long long)device, (long long)fence);
+        if (st != VK_NOT_READY)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        VkQueue q = 0;
+        if (vk_syscall3(VkOp_GetDeviceQueue, 0, (long long)device, (long long)(SIZE_T)&q) != 1 || q == 0)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        if (vk_syscall5(VkOp_QueueSubmitWithFence, 0, (long long)q, 0, 0, (long long)fence) != 1)
+            return VK_ERROR_INITIALIZATION_FAILED;
+    }
     *pImageIndex = sc->next_index;
     sc->next_index = (sc->next_index + 1u) % sc->image_count;
     return VK_SUCCESS;
@@ -2082,7 +2110,7 @@ VkResult vkCreateFence(VkDevice device, const void* pCreateInfo, const void* pAl
         return VK_ERROR_INITIALIZATION_FAILED;
     const UINT32 flags = (pCreateInfo != NULL) ? *(const UINT32*)((const BYTE*)pCreateInfo + 16) : 0u;
     const long long h = vk_syscall3(VkOp_CreateFence, 0, (long long)device, (long long)(flags & 1u));
-    if (h == 0)
+    if (h <= 0)
         return VK_ERROR_INITIALIZATION_FAILED;
     *pFence = (VkFence)h;
     return VK_SUCCESS;
@@ -2096,12 +2124,31 @@ void vkDestroyFence(VkDevice device, VkFence fence, const void* pAllocator)
 
 VkResult vkWaitForFences(VkDevice device, UINT32 fenceCount, const VkFence* pFences, UINT32 waitAll, UINT64 timeout)
 {
-    (void)waitAll;
     if (fenceCount == 0u || pFences == NULL)
         return VK_ERROR_INITIALIZATION_FAILED;
-    const long long ok = vk_syscall5(VkOp_WaitForFences, 0, (long long)device, (long long)fenceCount,
-                                     (long long)(SIZE_T)pFences, (long long)timeout);
-    return (ok == 1) ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
+    const UINT64 count_arg = (UINT64)fenceCount | (waitAll ? 0ULL : DUET_VK_WAIT_ANY_FLAG);
+    UINT64 remaining = timeout;
+    for (;;)
+    {
+        const long long r = vk_syscall5(VkOp_WaitForFences, 0, (long long)device, (long long)count_arg,
+                                        (long long)(SIZE_T)pFences, (long long)remaining);
+        if (r == DUET_VK_WAIT_RET_SUCCESS)
+            return VK_SUCCESS;
+        if (r == DUET_VK_WAIT_RET_TIMEOUT)
+            return VK_TIMEOUT;
+        if (r < 0 || (((UINT64)r) & DUET_VK_WAIT_RET_CODE_MASK) != DUET_VK_WAIT_RET_SLICE)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        /* The kernel returned SliceExpired with actual elapsed ns packed in
+         * r >> DUET_VK_WAIT_RET_ELAPSED_SHIFT (0 for a zero-charge infinite
+         * wait retry across clock stalls). */
+        if (remaining != ~0ULL)
+        {
+            const UINT64 spent = ((UINT64)r) >> DUET_VK_WAIT_RET_ELAPSED_SHIFT;
+            if (spent == 0ULL || spent >= remaining)
+                return VK_TIMEOUT;
+            remaining -= spent;
+        }
+    }
 }
 
 VkResult vkResetFences(VkDevice device, UINT32 fenceCount, const VkFence* pFences)

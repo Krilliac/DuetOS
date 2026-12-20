@@ -1052,7 +1052,10 @@ void AmdCpRingSelfTest()
     const char* last_gated_family = nullptr;
     for (u64 i = 0; i < n; ++i)
     {
-        const GpuInfo& info = Gpu(i);
+        // Snapshot, not Gpu(i): a driver-domain restart may drop the table mid-walk.
+        GpuInfo info{};
+        if (!GpuSnapshot(i, &info))
+            break;
         if (info.vendor_id != kVendorAmd)
             continue;
         ++amd_count;

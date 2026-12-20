@@ -48,7 +48,6 @@
  * implemented; NVIDIA laptops use ACPI video only.
  * GAP: vendor WMI/EC backlight interfaces (nvidia_wmi_ec, dell_uart,
  * pre-Win8 `acpi_backlight=vendor` drivers) are not implemented.
- * GAP: MMIO Apple gmux (T2-era) is detected and refused.
  */
 
 namespace duetos::drivers::power

@@ -27,6 +27,8 @@
 #include "core/panic.h"
 #include "drivers/gpu/amd_gpu.h"
 #include "drivers/gpu/bochs_vbe.h"
+#include "drivers/gpu/dpms.h"
+#include "drivers/gpu/gpu_domain.h"
 #include "drivers/gpu/intel_gpu.h"
 #include "drivers/gpu/nvidia_gpu.h"
 #include "drivers/gpu/virtio_gpu.h"
@@ -36,6 +38,7 @@
 #include "log/klog.h"
 #include "mm/paging.h"
 #if !defined(DUETOS_HOST_TEST)
+#include "drivers/gpu/virtio_gpu_heads.h"
 #include "security/driver_domain.h"
 #endif
 
@@ -192,8 +195,8 @@ void PaintVirtioTestPattern(const VirtioScanoutInfo& sc)
 // size. The framebuffer is then (re)bound to the backing and a present
 // hook pushes each compose's damage to the host (TRANSFER_TO_HOST_2D +
 // RESOURCE_FLUSH; a clean frame skips the round-trip and the host replays
-// its cached scanout). Process context, no CompositorLock (see the GAP at
-// HandleDeviceReset in virtio_gpu.cpp).
+// its cached scanout). Process context, under GpuInit's drivers/gpu domain
+// lock and without CompositorLock (lock order: gpu_domain_lock.h).
 void BindVirtioGpuDisplay()
 {
     // GET_DISPLAY_INFO also refreshes VirtioGpuLastDisplayInfo for the
@@ -202,7 +205,12 @@ void BindVirtioGpuDisplay()
     u32 h = 0;
     const bool have_geometry = PickVirtioScanoutGeometry(&w, &h);
 
-    const VirtioGpuRestoreResult restore = VirtioGpuRestoreScanout();
+    // Respect the recorded DPMS state when restoring or creating the scanout:
+    // if the display is currently blanked (Standby/Suspend/Off), restore the
+    // backing without attaching or flushing visible pixels to the host display
+    // before DpmsReapply() runs.
+    const bool want_enabled = (DpmsGet() == DpmsState::On);
+    const VirtioGpuRestoreResult restore = VirtioGpuRestoreScanout(want_enabled);
     if (restore == VirtioGpuRestoreResult::kFailed)
     {
         // A scanout at any other geometry would move the framebuffer off
@@ -212,7 +220,7 @@ void BindVirtioGpuDisplay()
         return;
     }
     const bool fresh = (restore == VirtioGpuRestoreResult::kNothingPreserved);
-    if (fresh && (!have_geometry || !VirtioGpuSetupScanout(w, h)))
+    if (fresh && (!have_geometry || !VirtioGpuSetupScanout(w, h, want_enabled)))
         return;
 
     const auto& sc = VirtioGpuScanoutInfo();
@@ -225,11 +233,13 @@ void BindVirtioGpuDisplay()
                 return;
             (void)VirtioGpuFlushScanout(damage.x, damage.y, damage.w, damage.h);
         });
-    // A restored backing already holds the live desktop; the new host
-    // resource only needs one full upload of it.
+    // A restored backing already holds the live desktop; only upload pixels
+    // when the display is actually powered On (otherwise the screen stays
+    // dark until DPMS returns On).
     if (fresh)
         PaintVirtioTestPattern(sc);
-    (void)VirtioGpuFlushScanout(0, 0, sc.width, sc.height);
+    if (want_enabled)
+        (void)VirtioGpuFlushScanout(0, 0, sc.width, sc.height);
 }
 
 // Run the vendor probe for a device. No-op for unknown vendors.
@@ -409,6 +419,11 @@ void RunVendorProbe(GpuInfo& g)
         // leaves us with the probe data still visible.
         if (VirtioGpuBringUp())
             BindVirtioGpuDisplay();
+#if !defined(DUETOS_HOST_TEST)
+        // Heads (connectors, EDID, mirrors) are reconciled by the ui-ticker,
+        // which owns the display topology; a restart only asks for it.
+        VirtioGpuHeadsRequestResync();
+#endif
     }
 }
 
@@ -516,6 +531,17 @@ void LogGpu(const GpuInfo& g)
 void GpuInit()
 {
     KLOG_TRACE_SCOPE("drivers/gpu", "GpuInit");
+    // Held for the whole (re)init: the virtio probe resets the device and
+    // rebuilds the controlq / scanout state that flush, DPMS and modeset
+    // drive, and readers must not see `g_init_done` over a half-filled
+    // table. Uncontended at boot; a restart waits out an in-flight flush
+    // or modeset and gives up past its budget instead of hanging.
+    GpuDomainScope domain(kGpuDomainRestartBudgetNs);
+    if (!domain.Held())
+    {
+        KLOG_WARN("drivers/gpu", "init: GPU domain busy past budget; init skipped");
+        return;
+    }
     if (g_init_done)
         return;
     g_init_done = true;
@@ -560,16 +586,19 @@ void GpuInit()
         }
 
         RunVendorProbe(g);
-        g_gpus[g_gpu_count++] = g;
+        const u64 idx = __atomic_load_n(&g_gpu_count, __ATOMIC_RELAXED);
+        g_gpus[idx] = g;
+        __atomic_store_n(&g_gpu_count, idx + 1u, __ATOMIC_RELEASE);
     }
 
-    core::LogWithValue(core::LogLevel::Info, "drivers/gpu", "discovered GPUs", g_gpu_count);
-    for (u64 i = 0; i < g_gpu_count; ++i)
+    const u64 found = __atomic_load_n(&g_gpu_count, __ATOMIC_ACQUIRE);
+    core::LogWithValue(core::LogLevel::Info, "drivers/gpu", "discovered GPUs", found);
+    for (u64 i = 0; i < found; ++i)
     {
         LogGpu(g_gpus[i]);
         LogBarLayout(g_gpus[i]);
     }
-    if (g_gpu_count == 0)
+    if (found == 0)
     {
         core::Log(core::LogLevel::Warn, "drivers/gpu",
                   "no PCI display controllers found (headless or unsupported board)");
@@ -579,6 +608,14 @@ void GpuInit()
 ::duetos::core::Result<void> GpuShutdown()
 {
     KLOG_TRACE_SCOPE("drivers/gpu", "GpuShutdown");
+    // No flush, DPMS toggle, modeset or record reader may be mid-flight
+    // while the device is reset and the GPU records are dropped.
+    GpuDomainScope domain(kGpuDomainRestartBudgetNs);
+    if (!domain.Held())
+    {
+        KLOG_WARN("drivers/gpu", "shutdown: GPU domain busy past budget; restart refused");
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Busy};
+    }
     // Quiesce the backends that keep live device state before the records
     // go. virtio-gpu: the restart's re-probe resets the device, so its
     // controlq and scanout state must be dropped with a completed reset;
@@ -589,6 +626,11 @@ void GpuInit()
         KLOG_WARN("drivers/gpu", "shutdown: virtio-gpu did not complete its reset; GPU records kept");
         return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
     }
+#if !defined(DUETOS_HOST_TEST)
+    // If the device does not come back, the next head sync drops its
+    // connectors from the topology instead of advertising dead outputs.
+    VirtioGpuHeadsRequestResync();
+#endif
     // GAP: Intel RCS ring, GGTT window and forcewake (intel::Bringup) and
     // the AMD / NVIDIA backends stay live across a restart; their Bringup
     // is once per boot (AlreadyExists / BDF guard) and the next GpuInit
@@ -596,8 +638,8 @@ void GpuInit()
     // GpuInit gets the same window back from mm::MapMmioShared, so a
     // restart costs no MMIO arena. Revisit when a backend gains a
     // teardown path.
-    const u64 dropped = g_gpu_count;
-    g_gpu_count = 0;
+    const u64 dropped = __atomic_load_n(&g_gpu_count, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&g_gpu_count, 0u, __ATOMIC_RELEASE);
     g_init_done = false;
     arch::SerialWrite("[drivers/gpu] shutdown: dropped ");
     arch::SerialWriteHex(dropped);
@@ -607,23 +649,48 @@ void GpuInit()
 
 u64 GpuCount()
 {
-    return g_gpu_count;
+    return __atomic_load_n(&g_gpu_count, __ATOMIC_ACQUIRE);
 }
 
 const GpuInfo& Gpu(u64 index)
 {
-    KASSERT_WITH_VALUE(index < g_gpu_count, "drivers/gpu", "Gpu index out of range", index);
+#if !defined(DUETOS_HOST_TEST)
+    // A driver-domain restart can zero g_gpu_count between a GpuCount()
+    // check and this call. Callers outside the domain lock use GpuSnapshot;
+    // one that does not fails here on its first call, not intermittently.
+    KASSERT(GpuDomainLockHeld(), "drivers/gpu", "Gpu() read without the GPU domain lock; use GpuSnapshot");
+#endif
+    const u64 count = __atomic_load_n(&g_gpu_count, __ATOMIC_ACQUIRE);
+    KASSERT_WITH_VALUE(index < count, "drivers/gpu", "Gpu index out of range", index);
     return g_gpus[index];
+}
+
+bool GpuSnapshot(u64 index, GpuInfo* out, u64* count_out)
+{
+    if (count_out != nullptr)
+        *count_out = 0;
+    if (out == nullptr)
+        return false;
+    GpuDomainScope domain;
+    if (!domain.Held())
+        return false;
+    const u64 count = __atomic_load_n(&g_gpu_count, __ATOMIC_ACQUIRE);
+    if (count_out != nullptr)
+        *count_out = count;
+    if (index >= count)
+        return false;
+    *out = g_gpus[index];
+    return true;
 }
 
 void SetSafeMode(bool enabled)
 {
-    g_safe_mode = enabled;
+    __atomic_store_n(&g_safe_mode, enabled, __ATOMIC_RELEASE);
 }
 
 bool IsSafeMode()
 {
-    return g_safe_mode;
+    return __atomic_load_n(&g_safe_mode, __ATOMIC_ACQUIRE);
 }
 
 // -------------------------------------------------------------------
@@ -805,7 +872,21 @@ namespace
         "drivers/gpu",
         []() -> ::duetos::core::Result<void>
         {
+            // GpuInit takes the domain lock itself and only logs when it
+            // is busy; the restart needs that failure as a Result, so hold
+            // the lock here and let GpuInit re-enter.
+            ::duetos::drivers::gpu::GpuDomainScope domain(::duetos::drivers::gpu::kGpuDomainRestartBudgetNs);
+            if (!domain.Held())
+                return ::duetos::core::Err{::duetos::core::ErrorCode::Busy};
             ::duetos::drivers::gpu::GpuInit();
+            // A restart re-creates the virtio-gpu scanout enabled
+            // (HandleDeviceReset, then restore/setup inside GpuInit). Put
+            // the screen back in the DPMS state the bookkeeper reports, so
+            // a restart while the display is Off neither lights it nor
+            // turns the next Off request into an idempotent no-op. No-op
+            // when On (first boot included).
+            if (!::duetos::drivers::gpu::DpmsReapply())
+                KLOG_WARN("drivers/gpu", "DPMS low-power state refused after GPU init; bookkeeper reset to On");
             return {};
         },
         []() -> ::duetos::core::Result<void> { return ::duetos::drivers::gpu::GpuShutdown(); });

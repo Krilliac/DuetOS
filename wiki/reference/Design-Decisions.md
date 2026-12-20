@@ -18385,3 +18385,57 @@ Rejected:
 - The ledger's plan, "stop matching author selectors and fall back to UA styles, then log once": it would also drop the cheap simple rules that cost nothing, and css.cpp has no log channel, so exhaustion carries a `GAP:` marker instead of a log line.
 - A per-element budget: cost scales with the page's element count, which the page chooses.
 - A wall-clock limit: the style pass has no monotonic clock in host tests and a timer makes results nondeterministic.
+
+### vkWaitForFences polls with a timeout; the syscall waits in 10 ms slices (2026-12-20, L17-gpu-display)
+
+`VkWaitForFences` ignored its timeout and returned `Timeout` at once for an unsignalled fence, and `vulkan-1.dll` turned that into `VK_ERROR_INITIALIZATION_FAILED`. It now polls the fence bits under the ICD lock and yields between polls until the timeout, honours wait-all / wait-any, and the DLL returns `VK_TIMEOUT`. The syscall (op 62: `r10 = count | any << 32`, `rax = 0 error / 1 success / 2 timeout / 3 slice expired`) waits at most 10 ms per call and the DLL re-issues it, so a ring-3 waiter passes through the syscall return path (where a kill is delivered) at least every 10 ms.
+
+Rejected:
+- One kernel wait for the whole timeout: a `UINT64_MAX` wait would hold a task in the kernel where a kill cannot reach it.
+- A KEvent / timeline primitive now: it is the right end state (see GPU Implementation Notes, Vulkan WSI) but touches every signal site; submit is synchronous today, so a poll only matters across threads. Left as a GAP marker.
+- Keeping `Timeout` at once and fixing only the DLL mapping: a cross-thread waiter would spin in ring 3.
+
+### drivers/gpu restart serialisation: one bounded, recursive domain lock (2026-12-20, L17-gpu-display; owner decision #11)
+
+A driver-domain restart (`GpuShutdown` + `GpuInit`) ran with no lock while a compositor flush, a DPMS toggle or a modeset on another CPU drove the same controlq pages and scanout state. One owner-tracked recursive lock (`gpu_domain.{h,cpp}`) now covers the domain. Every acquire is bounded: the restart and `DisplaySetMode` wait up to 1 s (`kGpuDomainRestartBudgetNs`) and fail visibly; flush, DPMS and `GpuSnapshot` wait up to 250 ms (`kGpuDomainWaitBudgetNs`) and then fail visibly. Lock order is `CompositorLock` -> domain lock; nothing waits without a bound, so no deadlock is possible. In a panic the acquire is a single non-recursive attempt, and panic presentation skips retired-backing reclamation so halted peers cannot deadlock `g_frame_lock`. `Gpu(i)` must not be used after boot without the lock: readers use `GpuSnapshot`.
+
+Rejected:
+- Try-lock only on the compositor side (the first plan): a routine flush that loses the race by microseconds would drop a frame or veto a DPMS request; the owner asked for a bounded block instead.
+- A shared/exclusive rwlock with blocking readers: readers could starve the restart, and the restart would still need a bound.
+- Making the restart take `CompositorLock`: the heartbeat's restart would depend on the UI thread, and the shell's `domain restart` already holds it.
+- A per-call epoch counter: it cannot cover the modeset's multi-step teardown.
+- Letting the panic path steal the lock: the BSOD present would run over a half-written command; skipping the host present keeps serial output and loses only the on-screen copy.
+
+### DPMS is replayed after a restart or a modeset, not reset to On (2026-12-20, L17-gpu-display)
+
+A restart and a virtio-gpu modeset re-create the scanout enabled. `DpmsReapply()` pushes the bookkeeper's current low-power state back into the backends, so a display the user blanked stays blank. Only when a backend refuses does the bookkeeper move to On, because that is what the screen shows.
+
+Rejected:
+- Resetting the bookkeeper to On after every restart: the screen would light up on a background driver restart, and an idle-blanked display would silently wake.
+- Leaving the mismatch and special-casing "Off again" in `DpmsSetState`: every caller that reads `DpmsGet()` would still see a state the screen is not in.
+
+### Apple gmux MMIO backlight follows Linux, enabled by default (2026-12-20, L17-gpu-display; owner decision #20)
+
+The MMIO gmux (T2-era Macs) is implemented from Linux's `apple-gmux.c`: PORT_SELECT 0x0e, COMMAND_SEND 0x0f, big-endian data register, wait 200 x 100 us, and the fixed maximum 0xffff (Linux forces it for every MMIO gmux because some iMacs report a wrong value). Detection only reads; a write happens only through the clamped, floor-protected backlight set path. Host-tested against a fake window; not verified on Apple hardware.
+
+Rejected:
+- Reading the maximum from `GMUX_PORT_MAX_BRIGHTNESS` (the first plan): Linux documents that value as wrong on some machines.
+- A cmdline opt-in (`gmux.mmio=1`): the PIO and indexed flavours have none, and the probe writes nothing.
+- Requiring the `_CRS` memory length to be at least 16: Linux maps 16 bytes at the resource start whatever length the firmware declared, and a stricter check could refuse real machines.
+
+### Multi-head v0 is mirror-only, hot-plug is polled on the ui-ticker (2026-12-20, L17-gpu-display)
+
+Secondary virtio-gpu scanouts are bound to the primary's resource, so one flush presents to every head and the compositor is unchanged. The existing display-connector topology is the only head table. Topology changes run on the ui-ticker under `CompositorLock` (the topology has no lock of its own); a driver restart only raises a resync request. The host's display event is polled every 50 ms slice (one MMIO read).
+
+Rejected:
+- Extended / span desktop now: it needs a per-head framebuffer or one wide resource with per-head rects, plus window-to-head placement in the compositor. Kept as a Roadmap residual and a GAP marker at the mirror bind.
+- The config-change interrupt instead of a poll: virtio-gpu has no IRQ path in this driver yet (completion is polled too), and an IRQ handler must not take the domain lock.
+- A virtio-only head list beside the topology: two sources of truth for Settings and for primary election.
+- Syncing heads directly from `GpuInit` on a restart: the heartbeat thread would mutate the topology while the ui thread reads it.
+
+### GPU next-session handoff prompts retired (2026-12-20, L17-gpu-display)
+
+`docs/handoff/gpu-driver-next-session.md` is deleted. The next-gate list lives in the "Open gates (index)" section of GPU Implementation Notes, beside the prior art it refers to, and is edited when a gate lands.
+
+Rejected:
+- Keeping a refreshed handoff file: it had already gone stale once (a not-started driver, a dead branch), and a second copy of the gate list drifts from the wiki.
