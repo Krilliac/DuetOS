@@ -500,6 +500,14 @@ void NotifyCenterOnWheel(duetos::i32 dz, duetos::u8 modifiers)
     g_selection = duetos::apps::ux::WheelStepSelection(g_selection, n, dz, step_rows);
 }
 
+void NotifyCenterResetForLogout()
+{
+    duetos::drivers::video::NotifyScrubAll();
+    g_selection = 0;
+    g_scroll = 0;
+    g_hover_row_1 = 0;
+}
+
 void NotifyCenterSelfTest()
 {
     using arch::SerialWrite;

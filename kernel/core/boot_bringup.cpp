@@ -4682,6 +4682,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     duetos::drivers::video::WindowSetVisible(calendar_handle, false);
     DUETOS_BOOT_SELFTEST(duetos::apps::calendar::CalendarSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::apps::calendar::CalendarPersistSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::core::LoginDesktopScrubSelfTest());
 
     // NOTIFICATION CENTER — windowed reader over the toast
     // history ring kept in drivers/video/notify.cpp. Same

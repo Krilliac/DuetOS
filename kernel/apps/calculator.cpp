@@ -1974,6 +1974,24 @@ void CalculatorSelfTest()
         all_pass = false;
     HandleClear();
 
+    // Desktop handover scrub: memory register, pending expression and the
+    // tape line all go; the live memory register is restored afterwards.
+    const i64 saved_memory = g_state.memory;
+    const bool saved_memory_set = g_state.memory_set;
+    g_state.memory = 5 * kScale;
+    g_state.memory_set = true;
+    g_state.accumulator = 7 * kScale;
+    g_state.has_pending = true;
+    g_state.pending_op = '+';
+    BuildExpr();
+    CalculatorResetForLogout();
+    if (g_state.memory_set || g_state.memory != 0 || g_state.has_pending || g_state.accumulator != 0 ||
+        g_state.pending_op != 0 || g_state.expr[0] != '\0' || g_state.tape_expr[0] != '\0' ||
+        g_state.display[0] != '0' || g_state.display[1] != '\0')
+        all_pass = false;
+    g_state.memory = saved_memory;
+    g_state.memory_set = saved_memory_set;
+
     g_self_test_passed = all_pass;
     SerialWrite(all_pass ? "[calculator-selftest] PASS\n" : "[calculator-selftest] FAIL\n");
 }
@@ -1987,6 +2005,28 @@ i64 CalculatorMemoryValue()
 {
     return g_state.memory;
 }
+void CalculatorResetForLogout()
+{
+    HandleClear();
+    g_state.memory = 0;
+    g_state.memory_set = false;
+    // Volatile stores: the previous user's entry/expression text must not
+    // linger in the buffers HandleClear only terminates.
+    volatile char* display = g_state.display;
+    for (u32 i = 0; i < sizeof(g_state.display); ++i)
+        display[i] = '\0';
+    volatile char* view = g_state.display_view;
+    for (u32 i = 0; i < sizeof(g_state.display_view); ++i)
+        view[i] = '\0';
+    volatile char* expr = g_state.expr;
+    for (u32 i = 0; i < sizeof(g_state.expr); ++i)
+        expr[i] = '\0';
+    volatile char* tape = g_state.tape_expr;
+    for (u32 i = 0; i < sizeof(g_state.tape_expr); ++i)
+        tape[i] = '\0';
+    SetDisplayLiteral("0");
+}
+
 bool CalculatorMemorySet()
 {
     return g_state.memory_set;

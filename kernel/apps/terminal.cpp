@@ -1625,6 +1625,26 @@ void TerminalReset()
     ResetSessionState(Active());
 }
 
+void TerminalResetForLogout()
+{
+    // GAP: only the visible state is scrubbed. The shell task behind the
+    // desktop Terminal keeps its cwd, environment and command history across
+    // a user switch - revisit with a per-session shell task.
+    for (u32 i = 0; i < kMaxTerminalSessions; ++i)
+    {
+        SessionState& s = g_sessions[i];
+        // Volatile byte stores: the compiler may not drop the scrub as dead,
+        // and the ring contents (not only its counters) are wiped.
+        volatile u8* grid = reinterpret_cast<volatile u8*>(s.grid);
+        for (u32 b = 0; b < sizeof(s.grid); ++b)
+            grid[b] = 0;
+        volatile u8* ring = reinterpret_cast<volatile u8*>(s.scrollback);
+        for (u32 b = 0; b < sizeof(s.scrollback); ++b)
+            ring[b] = 0;
+        ResetSessionState(s);
+    }
+}
+
 // --- Self-test --------------------------------------------------
 
 namespace

@@ -123,6 +123,12 @@ void TerminalFeedBytes(const duetos::u8* bytes, duetos::u32 len);
 /// re-launch). Currently exposed for the self-test only.
 void TerminalReset();
 
+/// Desktop handover scrub: wipe every session's cell grid and scrollback
+/// ring (every byte), reset cursor, attributes and the VT parser. The shell
+/// task behind the Terminal keeps its cwd/env/history (GAP in terminal.cpp).
+/// Caller holds the compositor lock.
+void TerminalResetForLogout();
+
 /// Clear the visible terminal grid, home the cursor to (0, 0), and
 /// snap any scrollback offset back to the live prompt without
 /// discarding scrollback history or pending shell input (Ctrl+L).

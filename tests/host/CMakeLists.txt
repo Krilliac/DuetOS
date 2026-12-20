@@ -8089,3 +8089,19 @@ target_sources(
 # L07-user-isolation: per-user FAT document path scheme shared by Notes, Calendar and Browser bookmarks
 # (kernel/apps/user_scope.h); pins the Notes on-disk names across the refactor.
 add_host_test(user_scope)
+
+# L07-user-isolation: desktop Terminal logout scrub (TerminalResetForLogout wipes grid + scrollback bytes).
+# terminal.cpp is #included by the test (it reads the session rings), so it is not listed in target_sources.
+add_host_test(terminal_logout_scrub)
+target_compile_definitions(test_terminal_logout_scrub PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_terminal_logout_scrub
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/ime.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tty/devpts.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tty/pty.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_mux.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/i18n/locale_table.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/screen_reader.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/a11y_compositor.cpp"
+)

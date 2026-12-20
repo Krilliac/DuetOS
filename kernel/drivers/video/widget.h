@@ -1021,6 +1021,11 @@ constexpr u32 kWindowClipboardHistoryDepth = 8;
 /// twice in a row leaves the ring unchanged).
 void WindowClipboardSetText(const char* text);
 
+/// Wipe the active clipboard and the whole history ring (every byte, not
+/// only the lengths). Desktop handover scrub; unlike SetText("") it pushes
+/// nothing onto the history. Caller holds the compositor lock.
+void WindowClipboardClear();
+
 /// Copy current clipboard text into `dst` (cap = buffer size
 /// including NUL). Returns the stored length (bytes without
 /// NUL), always ≤ cap - 1 once the call returns.

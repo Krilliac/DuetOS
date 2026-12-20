@@ -68,6 +68,12 @@ bool LoginIsActive();
 /// I/O (the cookie jar rewrite).
 bool LoginDesktopFollowSession();
 
+/// Boot self-test: the desktop handover scrub table has a hook for every
+/// app that keeps session state (notes, files, calendar, terminal,
+/// calculator, notify, clipboard). Emits `[login-scrub-selftest] PASS|FAIL`;
+/// FAIL fires kBootSelftestFail. Non-destructive; any task context.
+void LoginDesktopScrubSelfTest();
+
 /// Which UI flavour is currently active. Meaningless when
 /// !LoginIsActive().
 LoginMode LoginCurrentMode();

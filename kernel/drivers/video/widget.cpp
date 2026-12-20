@@ -5119,6 +5119,26 @@ void WindowClipboardSetText(const char* text)
     }
 }
 
+void WindowClipboardClear()
+{
+    // Volatile byte stores: the active buffer and every history slot are
+    // wiped, not just their lengths, and the compiler may not drop the
+    // scrub as a dead store. SetText("") is not enough: it would push the
+    // old payload onto the history ring.
+    volatile char* clip = g_clipboard;
+    for (u32 i = 0; i < kWindowClipboardMax; ++i)
+        clip[i] = '\0';
+    g_clipboard_len = 0;
+    for (u32 s = 0; s < kWindowClipboardHistoryDepth; ++s)
+    {
+        volatile char* text = g_clipboard_hist[s].text;
+        for (u32 i = 0; i < kWindowClipboardMax; ++i)
+            text[i] = '\0';
+        g_clipboard_hist[s].used = false;
+        g_clipboard_hist[s].len = 0;
+    }
+}
+
 u32 WindowClipboardGetText(char* dst, u32 cap)
 {
     if (dst == nullptr || cap == 0)

@@ -25,9 +25,12 @@
 #include "security/login.h"
 
 #include "apps/browser.h"
+#include "apps/calculator.h"
 #include "apps/calendar.h"
 #include "apps/files.h"
 #include "apps/notes.h"
+#include "apps/notify_center.h"
+#include "apps/terminal.h"
 #include "arch/x86_64/rtc.h"
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
@@ -307,7 +310,8 @@ void CopyName(char* dst, const char* src, u32 cap)
 // screen lock on the very session that owns it, and the same account
 // unlocks. A logout and a login, even by the same account, starts empty.
 // GAP: the browser's tabs, history, bookmarks (FAT root) and live page,
-// and the desktop clipboard, still pass to the next user; a pre-per-user
+// still pass to the next user; the desktop Terminal's shell task keeps its
+// cwd/env/history; a pre-per-user
 // CALENDAR.TXT at the FAT root stays on disk, unowned and never loaded; the cookie jar
 // file is one shared file, so clearing it also ends cookie persistence
 // across boots and across logout - revisit with per-user browser profiles
@@ -329,6 +333,10 @@ constexpr DesktopScrubHook kDesktopScrubHooks[] = {
     {"notes", &duetos::apps::notes::NotesResetForLogout},
     {"files", &duetos::apps::files::FilesResetForLogout},
     {"calendar", &duetos::apps::calendar::CalendarResetForLogout},
+    {"terminal", &duetos::apps::terminal::TerminalResetForLogout},
+    {"calculator", &duetos::apps::calculator::CalculatorResetForLogout},
+    {"notify", &duetos::apps::notify_center::NotifyCenterResetForLogout},
+    {"clipboard", &duetos::drivers::video::WindowClipboardClear},
 };
 
 // In-RAM desktop app state of one session. No I/O.
@@ -1079,6 +1087,41 @@ bool GuiFeedKey(u16 code)
 }
 
 } // namespace
+
+void LoginDesktopScrubSelfTest()
+{
+    // Non-destructive: it only checks that the handover scrub table still
+    // carries a hook for every desktop app that keeps session state. Each
+    // hook's behaviour is covered by its own app test.
+    constexpr const char* kRequired[] = {"notes",      "files",  "calendar", "terminal",
+                                         "calculator", "notify", "clipboard"};
+    u32 fail = 0;
+    u32 bit = 1;
+    for (const char* name : kRequired)
+    {
+        bool found = false;
+        for (const DesktopScrubHook& hook : kDesktopScrubHooks)
+        {
+            if (hook.reset != nullptr && StrEqual(hook.name, name))
+            {
+                found = true;
+            }
+        }
+        if (!found)
+        {
+            fail |= bit;
+        }
+        bit <<= 1;
+    }
+    if (fail == 0)
+    {
+        duetos::arch::SerialWrite("[login-scrub-selftest] PASS (handover scrub table complete)\n");
+        return;
+    }
+    KLOG_WARN("login", "desktop scrub self-test FAILED: a desktop app's logout hook is missing");
+    duetos::arch::SerialWrite("[login-scrub-selftest] FAIL\n");
+    KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0x5C0B0000u | fail);
+}
 
 void LoginStart(LoginMode mode)
 {
