@@ -39,7 +39,7 @@ inline constexpr u32 kMaxWidgetsPerWindow = 16u;
 
 // Every window binding owns one tree node, so the node pool must be able to
 // hold a root for every window slot. Child widgets share the remainder
-// (64 - 40 = 24 nodes; the kernel apps that register widgets use 8).
+// (64 - 40 = 24 nodes; the kernel apps that register widgets use 10).
 static_assert(kMaxA11yNodes >= kMaxCompositorWindows, "a11y node pool cannot hold one root per window slot");
 inline constexpr u32 kInvalidWindowId = 0u;
 inline constexpr u32 kInvalidWidgetId = 0u;

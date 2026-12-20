@@ -119,6 +119,7 @@ inline bool RegisterNotesA11y(u32 a11y_win_id, u32 locale_session_id = 0u)
 #include "drivers/video/notify.h"
 #include "drivers/video/theme.h"
 #include "fs/fat32.h"
+#include "i18n/live_ui_hooks.h"
 #include "security/login.h"
 
 namespace duetos::apps::notes
@@ -397,6 +398,20 @@ constinit bool g_notes_bound = false;
 constinit bool g_prev_left_down = false;
 constinit bool g_self_test_passed = false;
 constinit u32 g_notes_a11y_window_id = duetos::accessibility::kInvalidWindowId;
+
+// Tell the screen reader that typing now goes to the find box. A no-op while
+// narrator output is off or before the window is bound to the a11y tree.
+// The widget is registered by RegisterNotesA11y with its localized label, and
+// the hook never renames it. Runs under CompositorLock on the caller's
+// thread; leaf spinlocks only, never blocks.
+void ReportFindBarFocusToNarrator()
+{
+    if (g_notes_a11y_window_id == duetos::accessibility::kInvalidWindowId)
+        return;
+    (void)duetos::i18n::UiNotifyWidgetFocused(g_notes_a11y_window_id, detail::kNotesA11yWidgetFind,
+                                              duetos::accessibility::A11yRole::TextField,
+                                              detail::NotesFindPlaceholderLabel(0u));
+}
 
 void RefreshToolbarLocalizedLabels()
 {
@@ -1426,11 +1441,15 @@ void NotesMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
             }
             else if (cx >= fbg.next_x && cx < fbg.next_x + fbg.next_w)
             {
+                if (!g_find_bar_focused)
+                    ReportFindBarFocusToNarrator();
                 g_find_bar_focused = true;
                 NotesFindNext();
             }
             else if (cx >= fbg.box_x && cx < fbg.box_x + fbg.box_w)
             {
+                if (!g_find_bar_focused)
+                    ReportFindBarFocusToNarrator();
                 g_find_bar_focused = true;
             }
             return;
@@ -2236,6 +2255,7 @@ void NotesOpenFindBar()
 {
     g_find_bar_open = true;
     g_find_bar_focused = true;
+    ReportFindBarFocusToNarrator();
 }
 
 void NotesToggleFindBar()
@@ -2248,6 +2268,7 @@ void NotesToggleFindBar()
     if (!g_find_bar_focused)
     {
         g_find_bar_focused = true;
+        ReportFindBarFocusToNarrator();
         return;
     }
     NotesCloseFindBar();

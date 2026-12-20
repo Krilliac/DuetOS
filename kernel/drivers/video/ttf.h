@@ -176,4 +176,47 @@ void TtfChromeBoldSet(const TtfFont* font);
 /// Regular for TTF when the bold font failed to load).
 const TtfFont* TtfChromeBoldGet();
 
+// ---- Fallback fonts ------------------------------------------------------
+//
+// The chrome font does not cover every script (no kana or kanji), and its
+// accented Latin letters are composite glyphs, which this parser refuses.
+// Fonts registered here are consulted, in order, for any code point the
+// primary face cannot draw. The embedded set is the two Noto subsets under
+// userland/assets/fonts (Latin Extended / Greek / Cyrillic, and kana plus a
+// small kanji set).
+//
+// Ownership: the registry stores borrowed pointers; the caller keeps the
+// `TtfFont` and its bytes alive for the life of the kernel.
+// Thread affinity: `TtfChromeFallbackAdd` / `Clear` run at boot (the
+// single-threaded Drivers initcall phase) or in tests. Readers take no lock,
+// exactly like `TtfChromeFontGet`, so nothing may add or clear once paint
+// has started.
+
+/// Most fallback fonts the registry holds.
+inline constexpr u32 kTtfMaxFallbackFonts = 4;
+
+/// Append `font` to the fallback chain. Returns false (and registers
+/// nothing) when `font` is null or the chain is full.
+bool TtfChromeFallbackAdd(const TtfFont* font);
+
+/// Number of registered fallback fonts, and the one at `index`
+/// (nullptr when `index` is out of range).
+u32 TtfChromeFallbackCount();
+const TtfFont* TtfChromeFallbackGet(u32 index);
+
+/// Empty the fallback chain.
+void TtfChromeFallbackClear();
+
+/// True iff `font` maps `codepoint` to a real glyph (not .notdef) whose
+/// outline this parser can decode: a simple glyph or an empty one (space).
+/// A composite glyph is "cannot draw". Reads only the cmap, `loca` and the
+/// 10-byte glyph header; no scratch buffers, safe from any context.
+bool TtfFontCanDraw(const TtfFont& font, u32 codepoint);
+
+/// The face that should draw `codepoint` when the text asked for `primary`:
+/// `primary` itself if it can draw it, else the first fallback font that
+/// can, else `primary` (which then draws .notdef or nothing, as before).
+/// Measure and draw both resolve through this, so they agree.
+const TtfFont& TtfResolveFace(const TtfFont& primary, u32 codepoint);
+
 } // namespace duetos::drivers::video

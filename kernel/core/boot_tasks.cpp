@@ -1267,6 +1267,8 @@ void ExecuteAeroStartAction(const duetos::drivers::video::AeroStartAction& act)
                 duetos::core::DesktopLogoutRefusalText(duetos::core::LoginDesktopLogout(duetos::core::LoginMode::Gui));
             if (refusal != nullptr)
                 NotifyShowKind(refusal, NotifyKind::Warning);
+            else
+                duetos::i18n::UiClearNarrationCaption();
         }
         CompositorUnlock();
         SerialWrite("[ui] aero-start lock\n");
@@ -2903,6 +2905,8 @@ void KbdReaderTask(void*)
             duetos::core::SessionRestoreSave();
             duetos::drivers::video::CompositorLock();
             duetos::core::AuthLogout();
+            // The narrator caption may hold this user's file names or text.
+            duetos::i18n::UiClearNarrationCaption();
             // E-S4: clear the ended session's shell history before the next user logs in.
             duetos::core::ShellHistorySecureWipe();
             duetos::core::LoginStart(duetos::core::LoginMode::Gui);
@@ -2924,38 +2928,53 @@ void KbdReaderTask(void*)
             SerialWrite(on ? "[ui] magnifier on\n" : "[ui] magnifier off\n");
             continue;
         }
+        // Ctrl+Alt+O: toggle the on-screen keyboard (accessibility
+        // sibling of the magnifier chord above). The OSK paints in
+        // DesktopCompose and its clicks route through OskHandleMouse
+        // in the mouse reader; both read the visibility flag this
+        // flips. OskToggleWithNotice raises the toast and logs
+        // `[ui] osk on|off`. Written as a plain chord so
+        // tools/test/test-hotkey-shadow-contract.py sees it.
+        if (ctrl && alt && !shift && !meta && (ev.code == 'o' || ev.code == 'O'))
+        {
+            duetos::drivers::video::CompositorLock();
+            (void)duetos::drivers::video::OskToggleWithNotice();
+            duetos::drivers::video::CursorHide();
+            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+            duetos::drivers::video::CursorShow();
+            duetos::drivers::video::CompositorUnlock();
+            continue;
+        }
         // Ctrl+Alt+P captures the framebuffer to the next
         // SHOTNNNN.BMP slot on the FAT32 root volume. Holds
         // the compositor lock across the capture so a draw
-        // doesn't race the row copy. Toast surfaces the
-        // outcome; failure modes (no FAT32, no FB, disk
-        // full) all log a one-line reason to COM1.
-        if (ctrl && alt && (ev.code == 'p' || ev.code == 'P'))
+        // doesn't race the row copy. ScreenshotCapture raises
+        // its own toast (filename on success, reason on failure)
+        // and logs a one-line reason to COM1. `!shift` keeps this
+        // chord disjoint from Ctrl+Alt+Shift+P (TGA) below.
+        if (ctrl && alt && !shift && (ev.code == 'p' || ev.code == 'P'))
         {
             duetos::drivers::video::CompositorLock();
             const bool ok = duetos::apps::screenshot::ScreenshotCapture();
             duetos::drivers::video::CompositorUnlock();
-            duetos::drivers::video::NotifyShowKind(ok ? "screenshot saved" : "screenshot failed",
-                                                   ok ? duetos::drivers::video::NotifyKind::Success
-                                                      : duetos::drivers::video::NotifyKind::Error);
             SerialWrite(ok ? "[ui] ^Alt+P screenshot saved\n" : "[ui] ^Alt+P screenshot FAILED\n");
             continue;
         }
-        // Ctrl+Alt+T captures the framebuffer to the next
+        // Ctrl+Alt+Shift+P captures the framebuffer to the next
         // SHOTNNNN.TGA slot. Same pixel layout as the BMP path
-        // (BGRA8888, top-down) — only the 18-byte header
-        // differs. The shared filename counter means BMP and
-        // TGA captures interleave with strictly-increasing
-        // numbers.
-        if (ctrl && alt && (ev.code == 't' || ev.code == 'T'))
+        // (BGRA8888, top-down); only the 18-byte header differs.
+        // The shared filename counter means BMP and TGA captures
+        // interleave with strictly-increasing numbers. Formerly
+        // bound to Ctrl+Alt+T, which the TTY flip above always
+        // claimed first (tools/test/test-hotkey-shadow-contract.py).
+        // ScreenshotCaptureTga raises its own toast.
+        if (ctrl && alt && shift && (ev.code == 'p' || ev.code == 'P'))
         {
             duetos::drivers::video::CompositorLock();
             const bool ok_tga = duetos::apps::screenshot::ScreenshotCaptureTga();
             duetos::drivers::video::CompositorUnlock();
-            duetos::drivers::video::NotifyShowKind(ok_tga ? "screenshot (TGA) saved" : "screenshot (TGA) failed",
-                                                   ok_tga ? duetos::drivers::video::NotifyKind::Success
-                                                          : duetos::drivers::video::NotifyKind::Error);
-            SerialWrite(ok_tga ? "[ui] ^Alt+T screenshot (TGA) saved\n" : "[ui] ^Alt+T screenshot (TGA) FAILED\n");
+            SerialWrite(ok_tga ? "[ui] ^Alt+Shift+P screenshot (TGA) saved\n"
+                               : "[ui] ^Alt+Shift+P screenshot (TGA) FAILED\n");
             continue;
         }
         // Ctrl+Space opens Quick-Search; Alt+Space opens the Universal Command Palette.
@@ -3492,6 +3511,11 @@ void KbdReaderTask(void*)
                     return static_cast<duetos::u16>(ev.code);
                 return kImeKeyNone;
             };
+            // The narrator may quote IME text only for a plain text editor.
+            // Every other target can hold a secret (a password argument in
+            // the terminal, a browser form), so it hears a character count.
+            duetos::i18n::UiSetImeTextNarrationAllowed(active != duetos::drivers::video::kWindowInvalid &&
+                                                       active == duetos::apps::notes::NotesWindow());
             if (active != duetos::drivers::video::kWindowInvalid)
             {
                 if (!ctrl && !alt && !meta && duetos::i18n::GlobalImeInputBridge().IsSessionComposing(0u))
@@ -3504,9 +3528,12 @@ void KbdReaderTask(void*)
                         bool fed_any = false;
                         if (ime_res.consumed && ime_res.outcome == duetos::drivers::input::ime::ImeOutcome::Committed)
                         {
-                            for (duetos::u32 bi = 0u; bi < ime_res.committed_len; ++bi)
+                            duetos::u32 dropped = 0u;
+                            fed_any = duetos::i18n::UiFeedImeCommitAscii(ime_res.committed, ime_res.committed_len,
+                                                                         feed_char_to_active, &dropped);
+                            if (dropped != 0u)
                             {
-                                fed_any |= feed_char_to_active(ime_res.committed[bi]);
+                                KLOG_DEBUG_V("ui/ime", "non-ascii ime commit code points dropped", dropped);
                             }
                         }
                         if (duetos::i18n::UiShouldConsumeAppKeyAfterIme(ime_mode_before, true, ime_key, ime_res,
@@ -3632,9 +3659,12 @@ void KbdReaderTask(void*)
                             bool fed_any = false;
                             if (ime_res.outcome == duetos::drivers::input::ime::ImeOutcome::Committed)
                             {
-                                for (duetos::u32 bi = 0u; bi < ime_res.committed_len; ++bi)
+                                duetos::u32 dropped = 0u;
+                                fed_any = duetos::i18n::UiFeedImeCommitAscii(ime_res.committed, ime_res.committed_len,
+                                                                             feed_char_to_active, &dropped);
+                                if (dropped != 0u)
                                 {
-                                    fed_any |= feed_char_to_active(ime_res.committed[bi]);
+                                    KLOG_DEBUG_V("ui/ime", "non-ascii ime commit code points dropped", dropped);
                                 }
                             }
                             app_consumed = duetos::i18n::UiShouldConsumeAppKeyAfterIme(
@@ -3871,7 +3901,7 @@ const duetos::drivers::video::MenuItem kStartMenuPowerItems[] = {
 
 constexpr duetos::u32 kStartMenuUserAppsCap = 12;
 duetos::drivers::video::MenuItem g_start_menu_user_apps[kStartMenuUserAppsCap] = {};
-duetos::drivers::video::MenuItem g_start_menu_root[7] = {};
+duetos::drivers::video::MenuItem g_start_menu_root[8] = {};
 
 // Rebuild the root from the current /APPS scan + open the menu
 // anchored above the START button. Closing-on-toggle is the
@@ -3893,7 +3923,11 @@ void StartMenuRebuildAndOpen()
                             g_start_menu_user_apps, user_apps_count};
     g_start_menu_root[4] = {nullptr, 0, kMenuItemFlagSeparator, nullptr, 0};
     g_start_menu_root[5] = {"SCREENSHOT", 50, 0, nullptr, 0};
-    g_start_menu_root[6] = {"POWER", 0, kMenuItemFlagSubmenu, kStartMenuPowerItems,
+    // Mouse / touch entry point for the on-screen keyboard: a user with
+    // no physical keyboard cannot press Ctrl+Alt+O. Root level because the
+    // SYSTEM submenu is at the renderer's 12-row cap.
+    g_start_menu_root[6] = {"ON-SCREEN KEYBOARD", duetos::core::kMenuActionToggleOsk, 0, nullptr, 0};
+    g_start_menu_root[7] = {"POWER", 0, kMenuItemFlagSubmenu, kStartMenuPowerItems,
                             sizeof(kStartMenuPowerItems) / sizeof(kStartMenuPowerItems[0])};
 
     duetos::u32 sx = 0, sy = 0, sw = 0, sh = 0;
@@ -4032,6 +4066,7 @@ void MouseReaderTask(void*)
         {"CYCLE THEME", kMenuActionCycleTheme, 0, nullptr, 0},
         {"SHOW DESKTOP", 9, 0, nullptr, 0},
         {"SCREENSHOT", 50, 0, nullptr, 0},
+        {"ON-SCREEN KEYBOARD", duetos::core::kMenuActionToggleOsk, 0, nullptr, 0},
     };
     // Taskbar tab right-click menu — explicit Restore / Minimize / Maximize / Close
     // scoped to the hovered tab's public window identity.

@@ -1,15 +1,14 @@
 #include "drivers/video/osk.h"
 
 #ifndef DUETOS_HOST_TEST
-#include "apps/terminal.h"
 #include "arch/x86_64/serial.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/framebuffer.h"
+#include "drivers/video/notify.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/taskbar.h"
 #include "drivers/video/theme.h"
-#include "shell/shell.h"
 #endif
 
 namespace duetos::drivers::video
@@ -442,88 +441,40 @@ constinit bool g_osk_self_test_passed = false;
 #ifndef DUETOS_HOST_TEST
 void DefaultKernelOskSink(const OskEmittedKey& ev, void* /*user_ctx*/)
 {
-    // Act on press events only so each virtual key tap delivers one keystroke.
-    if (ev.is_release)
+    // Esc with a sticky modifier armed cancels the modifier instead of
+    // reaching the focused app; the matching release is swallowed too.
+    static constinit bool s_esc_cancelled_sticky = false;
+    if (ev.keycode == kOskKeyEsc && !ev.from_char_key)
     {
-        return;
-    }
-    if (ev.keycode == kOskKeyArrowUp || ev.keycode == kOskKeyArrowDown || ev.keycode == kOskKeyArrowLeft ||
-        ev.keycode == kOskKeyArrowRight || ev.keycode == kOskKeyHome || ev.keycode == kOskKeyEnd)
-    {
-        if (duetos::apps::terminal::TerminalIsOpen())
-        {
-            (void)duetos::apps::terminal::TerminalFeedArrow(ev.keycode);
-        }
-        else if (ev.keycode == kOskKeyArrowUp)
-        {
-            duetos::core::ShellHistoryPrev();
-        }
-        else if (ev.keycode == kOskKeyArrowDown)
-        {
-            duetos::core::ShellHistoryNext();
-        }
-        return;
-    }
-    if (ev.keycode == kOskKeyTab)
-    {
-        duetos::core::ShellTabComplete();
-        return;
-    }
-    if (ev.keycode == kOskKeyBackspace || ev.keycode == kOskKeyDelete)
-    {
-        if (duetos::apps::terminal::TerminalIsOpen())
-        {
-            (void)duetos::apps::terminal::TerminalFeedChar('\b');
-        }
-        else
-        {
-            duetos::core::ShellBackspace();
-        }
-        return;
-    }
-    if (ev.keycode == kOskKeyEnter)
-    {
-        if (duetos::apps::terminal::TerminalIsOpen())
-        {
-            (void)duetos::apps::terminal::TerminalFeedChar('\n');
-        }
-        else
-        {
-            duetos::core::ShellSubmit();
-        }
-        return;
-    }
-    if (ev.keycode == kOskKeyEsc)
-    {
-        // Escape cancels any sticky modifiers or hides the OSK if none were active.
-        if (g_osk.ShiftActive() || g_osk.CtrlActive() || g_osk.AltActive())
+        if (!ev.is_release && (g_osk.ShiftActive() || g_osk.CtrlActive() || g_osk.AltActive()))
         {
             g_osk.shift_state = OskModState::Off;
             g_osk.ctrl_state = OskModState::Off;
             g_osk.alt_state = OskModState::Off;
+            s_esc_cancelled_sticky = true;
+            return;
         }
-        else
+        if (ev.is_release && s_esc_cancelled_sticky)
         {
-            OskHide();
+            s_esc_cancelled_sticky = false;
+            return;
         }
+    }
+    // Everything else goes into the kernel keyboard queue, the same one the
+    // PS/2 and USB HID keyboards feed. KbdReaderTask drains it, so the login
+    // gate, the hotkey chain, the IME and per-app routing all see OSK keys
+    // exactly like physical ones. KeyboardInjectEvent is IRQ-safe and does
+    // not block, so calling it under CompositorLock is fine.
+    const u16 code = OskKeyEventCode(ev);
+    if (code == kOskKeyNone)
+    {
         return;
     }
-    if (ev.ch == 0x03) // Ctrl+C
-    {
-        duetos::core::ShellInterruptLine();
-        return;
-    }
-    if (ev.ch != '\0')
-    {
-        if (duetos::apps::terminal::TerminalIsOpen())
-        {
-            (void)duetos::apps::terminal::TerminalFeedChar(ev.ch);
-        }
-        else
-        {
-            duetos::core::ShellFeedChar(ev.ch);
-        }
-    }
+    input::KeyEvent ke = {};
+    ke.code = code;
+    ke.modifiers = ev.modifiers;
+    ke.is_release = ev.is_release;
+    input::KeyboardInjectEvent(ke);
 }
 
 u32 StrLenBounded(const char* s, u32 max_len)
@@ -768,6 +719,7 @@ bool OskPressKey(OskState& state, u32 row, u32 col) noexcept
         const bool apply_caps = (state.base_layer == OskLayer::Normal) && state.caps_lock;
         ev.ch = ApplyCapsAndCtrl(key.ch, apply_caps, state.ShiftActive(), state.CtrlActive());
         ev.keycode = static_cast<u16>(static_cast<u8>(ev.ch));
+        ev.from_char_key = true;
     }
     else
     {
@@ -1051,6 +1003,20 @@ bool OskIsVisible()
     return g_osk.visible;
 }
 
+#ifndef DUETOS_HOST_TEST
+bool OskToggleWithNotice(bool announce)
+{
+    OskToggle();
+    const bool on = g_osk.visible;
+    if (announce)
+    {
+        NotifyShow(on ? "on-screen keyboard on" : "on-screen keyboard off");
+        arch::SerialWrite(on ? "[ui] osk on\n" : "[ui] osk off\n");
+    }
+    return on;
+}
+#endif
+
 void OskSetEmitSink(OskKeyEmitFn fn, void* user_ctx)
 {
     g_osk.emit_fn = fn;
@@ -1090,6 +1056,16 @@ bool OskHandleMouse(u32 x, u32 y, bool press_edge, bool release_edge)
         FramebufferDropSnapshot();
     }
     return consumed;
+}
+
+OskRect OskPanelRect()
+{
+    if (!g_osk.visible || !FramebufferAvailable())
+    {
+        return OskRect{};
+    }
+    const FramebufferInfo fb = FramebufferGet();
+    return ComputeOskRect(fb.width, fb.height, CurrentTaskbarReserveH());
 }
 
 void OskPaint()
@@ -1308,6 +1284,11 @@ bool OskContains(u32 x, u32 y)
 bool OskHandleMouse(u32 x, u32 y, bool press_edge, bool release_edge)
 {
     return OskFeedMouse(g_osk, x, y, press_edge, release_edge, 1024u, 768u, 44u);
+}
+
+OskRect OskPanelRect()
+{
+    return g_osk.visible ? ComputeOskRect(1024u, 768u, 44u) : OskRect{};
 }
 
 void OskPaint() {}

@@ -6,8 +6,9 @@
  * DuetOS Screenshot — v0.
  *
  * One-shot framebuffer capture to a 32-bit top-down BMP file on
- * the FAT32 root volume. Triggered via Ctrl+Alt+P (wired in
- * kernel/core/main.cpp); also exposed via the boot self-test and
+ * the FAT32 root volume. Triggered via Ctrl+Alt+P (BMP) /
+ * Ctrl+Alt+Shift+P (TGA), wired in kernel/core/boot_tasks.cpp
+ * KbdReaderTask; also exposed via the boot self-test and
  * shell command for headless verification.
  *
  * The output filename is the next available `SHOTNNNN.BMP` slot
@@ -54,7 +55,8 @@ bool ScreenshotCapture();
 /// Same as `ScreenshotCapture` but writes a Truevision TGA 2.0
 /// uncompressed 32-bpp top-down image to `SHOTNNNN.TGA`. The
 /// pixel data is identical to the BMP path (BGRA8888 native);
-/// only the 18-byte header differs. Bound to Ctrl+Alt+T.
+/// only the 18-byte header differs. Bound to Ctrl+Alt+Shift+P
+/// (Ctrl+Alt+T is the desktop/TTY flip).
 bool ScreenshotCaptureTga();
 
 /// Boot self-test. Drives a synthetic CAPTURE-button hover via

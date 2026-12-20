@@ -15,8 +15,14 @@
  *   - `osk.cpp`: implements the layout tables, state transitions, kernel
  *     compositor renderer (`OskPaint` respecting `ShellStyleConfig`/`Theme`
  *     tokens, keycap bevels, sticky modifier LED highlights, high-contrast
- *     hover/press state, and close grip), default Terminal/Shell emit sink,
- *     and `OskSelfTest()` (which always leaves OSK hidden afterwards).
+ *     hover/press state, and close grip), the default emit sink (injects
+ *     into the kernel keyboard queue, so OSK keys take the same route as
+ *     physical ones), and `OskSelfTest()` (always leaves OSK hidden).
+ *
+ * How users reach it: Ctrl+Alt+O, the ON-SCREEN KEYBOARD entry of the Start
+ * and desktop menus (menu action 51), and the Settings > Display toggle. All
+ * three call `OskToggleWithNotice`. Visibility persists as `a11y.osk` in
+ * SESSION.CFG.
  */
 
 namespace duetos::drivers::video
@@ -135,7 +141,26 @@ struct OskEmittedKey
     u16 keycode = 0u;  // Logical keycode (ASCII or kOskKey*)
     u8 modifiers = 0u; // Active kOskMod* bitmask
     bool is_release = false;
+    // True for a character key. With Ctrl latched a character key resolves
+    // `ch` / `keycode` to a C0 control byte (Ctrl+H -> 0x08), which collides
+    // with the named Backspace / Tab / Enter keycodes; this tells them apart.
+    bool from_char_key = false;
 };
+
+/// Logical key code the kernel keyboard queue (`input::KeyEvent::code`)
+/// carries for an emitted OSK key. Named keys pass through. A character key
+/// pressed with Ctrl latched goes back from its C0 control byte to the letter
+/// (Ctrl+C: 0x03 -> 'c', or 'C' with Shift), because the hotkey chain in
+/// core/boot_tasks.cpp matches the letter plus the Ctrl modifier bit.
+[[nodiscard]] constexpr u16 OskKeyEventCode(const OskEmittedKey& ev) noexcept
+{
+    if (ev.from_char_key && (ev.modifiers & kOskModCtrl) != 0u && ev.keycode >= 0x01u && ev.keycode <= 0x1Au)
+    {
+        const u16 base = ((ev.modifiers & kOskModShift) != 0u) ? static_cast<u16>('A') : static_cast<u16>('a');
+        return static_cast<u16>(base + ev.keycode - 1u);
+    }
+    return ev.keycode;
+}
 
 /// Injected key-emission sink invoked on virtual key press and release.
 using OskKeyEmitFn = void (*)(const OskEmittedKey& ev, void* user_ctx);
@@ -320,7 +345,18 @@ void OskShow();
 void OskHide();
 void OskToggle();
 bool OskIsVisible();
+#ifndef DUETOS_HOST_TEST
+/// The one user-facing toggle: flips visibility and, when `announce` is set,
+/// raises the on/off toast and logs `[ui] osk on|off`. The Ctrl+Alt+O hotkey,
+/// the menu action and the Settings toggle all call this, so their wording
+/// cannot drift. Caller holds CompositorLock. Returns the new visibility.
+bool OskToggleWithNotice(bool announce = true);
+#endif
 bool OskContains(u32 x, u32 y);
+/// Panel rectangle the global OSK currently paints, or an empty rect while
+/// it is hidden (or the framebuffer is too small for it). Lets other
+/// bottom-docked overlays (the narrator caption strip) stay clear of it.
+[[nodiscard]] OskRect OskPanelRect();
 bool OskHandleMouse(u32 x, u32 y, bool press_edge, bool release_edge);
 void OskSetEmitSink(OskKeyEmitFn fn, void* user_ctx = nullptr);
 void OskPaint();

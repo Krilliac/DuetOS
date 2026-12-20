@@ -40,7 +40,7 @@ using duetos::drivers::video::app_widgets::Rect;
 
 // ---------------------------------------------------------------
 // Pass D chrome: Screenshot has no windowed surface today —
-// captures fire from Ctrl+Alt+P (BMP) / Ctrl+Alt+T (TGA) bound in
+// captures fire from Ctrl+Alt+P (BMP) / Ctrl+Alt+Shift+P (TGA) bound in
 // boot_tasks.cpp and from the boot self-test. The migration still
 // stands the canonical capture/preview/filename/status chrome up
 // behind the existing capture path so a future windowed "Capture &

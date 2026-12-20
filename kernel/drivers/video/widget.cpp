@@ -3734,6 +3734,16 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     {
         const auto fb = FramebufferGet();
         (void)duetos::i18n::UiRenderCachedImeOverlay(fb.width, fb.height);
+        // Narrator caption strip: sits just above whatever is docked at the
+        // bottom edge - the OSK when it is up (an a11y user may have both),
+        // else the taskbar unless that is docked at the top.
+        u32 caption_reserve = (TaskbarGetDock() == TaskbarDock::Top) ? 0u : TaskbarHeight();
+        const OskRect osk_panel = OskPanelRect();
+        if (!osk_panel.IsEmpty() && osk_panel.y < fb.height && fb.height - osk_panel.y > caption_reserve)
+        {
+            caption_reserve = fb.height - osk_panel.y;
+        }
+        (void)duetos::i18n::UiRenderNarrationCaption(fb.width, fb.height, caption_reserve);
     }
     // Overlay the cursor sprite into the offscreen compose buffer
     // BEFORE EndCompose blits. The blit then publishes cursor pixels

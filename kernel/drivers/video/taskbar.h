@@ -1,6 +1,7 @@
 #pragma once
 
 #include "util/types.h"
+#include "util/utf8.h"
 
 /*
  * Taskbar — v0.
@@ -10,19 +11,23 @@
  *   - A "START" label anchored to the left edge.
  *   - A row of per-window tabs listing every live window's
  *     title, in registration order.
- *   - An "UP NNNNs" uptime counter anchored to the right edge.
+ *   - Tray cells (network, volume, chevron) and a clock / date
+ *     widget anchored to the right edge, plus the "Show Desktop"
+ *     sliver at the very edge.
  *
- * Not a widget — purely painted chrome. Tabs don't respond to
- * clicks yet; activating a window via the taskbar lands with
- * focus + minimise in a follow-up slice.
+ * Not a widget: purely painted chrome. Input is routed by the
+ * mouse reader in core/boot_tasks.cpp, which hit-tests against
+ * the bounds accessors below (`TaskbarTabAt`, `TaskbarStartBounds`,
+ * `TaskbarClockBounds`, `TaskbarShowDesktopBounds`, ...).
  *
  * Scope limits:
- *   - One taskbar per framebuffer. Placement fixed at init.
- *   - No clock (real wall time): uptime counter only, derived
- *     from the scheduler tick count (100 Hz).
- *   - Tabs never wrap — if window count * tab width exceeds
+ *   - One taskbar per framebuffer, docked to the bottom or top
+ *     edge (`TaskbarSetDock`, Ctrl+Alt+B, or a drag when unlocked);
+ *     left / right docking is not supported.
+ *   - Tabs never wrap: if window count * tab width exceeds
  *     the middle area, the overflow is clipped off the right.
- *   - No icons. Text-only tabs.
+ *   - Tabs are text slots, except in the island style where they
+ *     are fixed square icon buttons.
  *
  * Context: kernel. Init after FramebufferInit and the font
  * module. Redraw is called from DesktopCompose — no thread
@@ -113,11 +118,15 @@ void TaskbarChevronBounds(u32* x, u32* y, u32* w, u32* h);
 void TaskbarChevronSetHover(bool hovered);
 bool TaskbarChevronHovered();
 
-/// Bounds of the "Show Desktop" sliver — a thin accent rail at
-/// the very right edge of the taskbar. Spec calls for a Win10-
-/// style minimize-all click target; v0 paints it but the click
-/// dispatcher hasn't been wired yet (STUB). Returns `w == 0` if
-/// the sliver hasn't been laid out yet.
+/// Bounds of the "Show Desktop" sliver: a thin accent rail at
+/// the very right edge of the taskbar (Win10-style hide-all target).
+/// A press inside these bounds is handled by the mouse reader in
+/// core/boot_tasks.cpp, which calls `WindowShowDesktopToggle()`:
+/// the first toggle hides every live window and snapshots their
+/// visibility, the next restores the snapshot. The same toggle is
+/// also reachable from launcher/menu actions (core/boot_tasks.cpp,
+/// core/menu_dispatch.cpp). Returns `w == 0` if the sliver hasn't
+/// been laid out yet (`TaskbarRedraw` must have run at least once).
 void TaskbarShowDesktopBounds(u32* x, u32* y, u32* w, u32* h);
 
 /// Where the taskbar is anchored on the framebuffer. v0 supports
@@ -224,6 +233,9 @@ inline void FormatTaskbarTooltipText(const char* title, TaskbarTabState state, c
         out[pos] = safe_title[pos];
         ++pos;
     }
+    // Truncated mid-sequence: drop the incomplete UTF-8 code point so its
+    // lead byte is not drawn as a stray Latin-1 glyph.
+    pos = ::duetos::util::Utf8BackOffToBoundary(safe_title, pos);
     for (u32 i = 0; suffix[i] != '\0' && pos + 1U < cap; ++i)
     {
         out[pos++] = suffix[i];

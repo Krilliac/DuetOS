@@ -290,6 +290,8 @@
 #include "drivers/video/wallpaper.h"
 #include "generated_chrome_font.h"
 #include "generated_chrome_font_bold.h"
+#include "generated_fallback_font_cjk.h"
+#include "generated_fallback_font_latin.h"
 #include "drivers/video/calendar.h"
 #include "drivers/video/desktop_gadgets.h"
 #include "drivers/video/desktop_icons.h"
@@ -489,6 +491,11 @@ constinit duetos::drivers::video::TtfFont g_chrome_font_storage{};
 // lifetime. When ChromeTextDraw is called with ChromeTextWeight::Bold,
 // the TTF dispatch path picks this face up.
 constinit duetos::drivers::video::TtfFont g_chrome_bold_font_storage{};
+// Parsed handles of the two chrome fallback fonts (Noto subsets). Written
+// once by the chrome-font-fallback-load initcall; the TTF registry keeps
+// borrowed pointers to them for the life of the kernel.
+constinit duetos::drivers::video::TtfFont g_fallback_latin_font_storage{};
+constinit duetos::drivers::video::TtfFont g_fallback_cjk_font_storage{};
 
 // Expensive boot self-tests (heavy asymmetric crypto: RSA, RSA-4096 +
 // ECDSA P-256/P-384 X.509 chain verify, Argon2id password hashing, TLS
@@ -4032,6 +4039,64 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
             {
                 duetos::arch::SerialWrite(
                     "[boot] chrome font bold load FAILED — Bold weight will degrade to Regular\n");
+            }
+            return duetos::core::Result<void>{};
+        });
+    // Fallback fonts for what the chrome font cannot draw: Noto Sans
+    // (accented Latin, Greek, Cyrillic) and Noto Sans JP (kana, a small
+    // kanji set). Registered after the chrome fonts, in this order. A
+    // failure is not fatal: those code points keep drawing as before.
+    duetos::core::InitcallRegisterOrPanic(
+        duetos::core::Phase::Drivers, "chrome-font-fallback-load",
+        []()
+        {
+            namespace v = duetos::drivers::video;
+            const char* failed = nullptr;
+            auto latin = v::TtfLoad(v::generated::kBinFallbackFontLatinBytes,
+                                    static_cast<duetos::u32>(sizeof(v::generated::kBinFallbackFontLatinBytes)));
+            auto cjk = v::TtfLoad(v::generated::kBinFallbackFontCjkBytes,
+                                  static_cast<duetos::u32>(sizeof(v::generated::kBinFallbackFontCjkBytes)));
+            if (!latin.has_value())
+            {
+                failed = "latin-load";
+            }
+            else if (!cjk.has_value())
+            {
+                failed = "cjk-load";
+            }
+            else
+            {
+                g_fallback_latin_font_storage = latin.value();
+                g_fallback_cjk_font_storage = cjk.value();
+                if (!v::TtfChromeFallbackAdd(&g_fallback_latin_font_storage) ||
+                    !v::TtfChromeFallbackAdd(&g_fallback_cjk_font_storage))
+                {
+                    failed = "register";
+                }
+                // o-acute (composite in the chrome font), Greek alpha,
+                // hiragana A and the first kanji of the ja-JP "Settings".
+                else if (!v::TtfFontCanDraw(g_fallback_latin_font_storage, 0x00F3u) ||
+                         !v::TtfFontCanDraw(g_fallback_latin_font_storage, 0x03B1u) ||
+                         !v::TtfFontCanDraw(g_fallback_cjk_font_storage, 0x3042u) ||
+                         !v::TtfFontCanDraw(g_fallback_cjk_font_storage, 0x8A2Du))
+                {
+                    failed = "coverage";
+                }
+                else if (!v::TtfAnyFontCanDraw(0x00F3u) || !v::TtfAnyFontCanDraw(0x30ABu) ||
+                         v::TtfAnyFontCanDraw(0xE000u))
+                {
+                    failed = "chain";
+                }
+            }
+            if (failed == nullptr)
+            {
+                duetos::arch::SerialWrite("[chrome-fallback-selftest] PASS (latin+cjk fallback fonts registered)\n");
+            }
+            else
+            {
+                duetos::arch::SerialWrite("[chrome-fallback-selftest] FAIL (");
+                duetos::arch::SerialWrite(failed);
+                duetos::arch::SerialWrite(")\n");
             }
             return duetos::core::Result<void>{};
         });

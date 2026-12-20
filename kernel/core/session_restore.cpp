@@ -1,5 +1,6 @@
 #include "core/session_restore.h"
 
+#include "accessibility/a11y_compositor.h"
 #include "apps/calculator.h"
 #include "apps/imageview.h"
 #include "apps/settings.h"
@@ -7,10 +8,15 @@
 #include "debug/probes.h"
 #include "drivers/power/backlight.h"
 #include "drivers/input/ps2kbd.h"
+#include "drivers/video/magnifier.h"
+#include "drivers/video/osk.h"
 #include "drivers/video/sound_cue.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
 #include "fs/fat32.h"
+#include "i18n/ime_input_bridge.h"
+#include "i18n/live_ui_hooks.h"
+#include "i18n/locale_table.h"
 #include "log/klog.h"
 #include "sched/sched.h"
 #include "subsystems/audio/audio_backend.h"
@@ -56,11 +62,11 @@ namespace
 
 constexpr const char kCfgPath[] = "SESSION.CFG";
 constexpr const char kStagingPath[] = "SESSION.TMP";
-// Sized for: theme + every role window (two lines each) + the
-// system-knob keys (mouse / kbd / sound / tz / calc / imageview).
-// The 12-role window block alone is ~600 bytes; the knob block
-// adds ~250. 2 KiB leaves headroom for new keys without forcing
-// a per-add bump.
+// Sized for: theme + every role window (four lines each) + the
+// system-knob keys (mouse / kbd / sound / tz / calc / imageview) +
+// the locale / accessibility keys. Append drops what does not fit,
+// so a payload that reaches the cap has lost its tail keys: the
+// boot self-test asserts the live payload stays below it.
 constexpr u64 kPayloadCap = 2048;
 
 constinit char g_last_payload[kPayloadCap] = {};
@@ -388,6 +394,31 @@ void FormatPayload(char* dst, u64 cap, u64* len_out)
     AppendU32(dst, &pos, cap, apps::settings::DateTimeNtpEnabled() ? 1u : 0u);
     Append(dst, &pos, cap, "\n");
 
+    // Locale: only when session 0 carries an explicit choice, so a
+    // machine that never left the default keeps following it. The IME
+    // mode is not a key of its own: the only thing that changes it is
+    // the locale switch, which re-derives it on apply.
+    if (i18n::HasSessionLocale(0u))
+    {
+        Append(dst, &pos, cap, "i18n.locale=");
+        Append(dst, &pos, cap, i18n::LocaleTag(i18n::GetSessionLocale(0u)));
+        Append(dst, &pos, cap, "\n");
+    }
+
+    // Accessibility: screen reader, on-screen keyboard, magnifier.
+    Append(dst, &pos, cap, "a11y.screen_reader=");
+    // The user-facing state: narrator output (caption strip), which is what
+    // the Settings toggle drives. The compositor's own utterance-queue flag
+    // is on by default and is not a user setting.
+    AppendU32(dst, &pos, cap, i18n::UiNarratorOutputEnabled() ? 1u : 0u);
+    Append(dst, &pos, cap, "\n");
+    Append(dst, &pos, cap, "a11y.osk=");
+    AppendU32(dst, &pos, cap, v::OskIsVisible() ? 1u : 0u);
+    Append(dst, &pos, cap, "\n");
+    Append(dst, &pos, cap, "a11y.magnifier=");
+    AppendU32(dst, &pos, cap, v::MagnifierIsActive() ? 1u : 0u);
+    Append(dst, &pos, cap, "\n");
+
     // Calculator memory register — only emit when the user has
     // an active stash. The `memset` flag is what drives the M
     // indicator; on a fresh boot with no stash we don't bother
@@ -545,6 +576,59 @@ bool ApplyOne(const char* key, const char* val)
         }
         return true;
     }
+    if (StrEqual(key, "i18n.locale"))
+    {
+        // Exact canonical tags only. ParseLocaleTag maps anything it does
+        // not know to en-US, so a damaged value would otherwise force an
+        // en-US override instead of being ignored.
+        for (u32 i = 0; i < i18n::kLocaleCount; ++i)
+        {
+            if (StrEqual(val, i18n::LocaleTag(static_cast<i18n::LocaleId>(i))))
+            {
+                // Same call the Settings locale button makes: sets the
+                // session locale, re-derives the IME mode, refreshes the
+                // bound a11y labels and announces the switch.
+                (void)i18n::ApplySettingsLocaleSelection(0u, val, true);
+                break;
+            }
+        }
+        return true;
+    }
+    if (StrEqual(key, "a11y.screen_reader"))
+    {
+        u32 num = 0;
+        if (ParseU32(val, static_cast<u32>(StrLen(val)), &num) && num <= 1u)
+        {
+            if (num != 0u)
+            {
+                // Captions need utterances: make sure the queue is on too.
+                accessibility::GlobalA11yCompositor().SetScreenReaderEnabled(true);
+            }
+            i18n::UiSetNarratorOutputEnabled(num != 0u);
+        }
+        return true;
+    }
+    if (StrEqual(key, "a11y.osk"))
+    {
+        // Show only. Hidden is the boot default, and OskHide drops a
+        // framebuffer snapshot, which this path (no CompositorLock) must
+        // not do under a running compositor.
+        u32 num = 0;
+        if (ParseU32(val, static_cast<u32>(StrLen(val)), &num) && num == 1u)
+        {
+            v::OskShow();
+        }
+        return true;
+    }
+    if (StrEqual(key, "a11y.magnifier"))
+    {
+        u32 num = 0;
+        if (ParseU32(val, static_cast<u32>(StrLen(val)), &num) && num == 1u && !v::MagnifierIsActive())
+        {
+            (void)v::MagnifierToggle();
+        }
+        return true;
+    }
     if (StrEqual(key, "calc.mem"))
     {
         i64 num = 0;
@@ -653,6 +737,113 @@ bool BytewiseEqual(const char* a, u64 la, const char* b, u64 lb)
         }
     }
     return true;
+}
+
+bool PayloadHasLine(const char* buf, u64 len, const char* line)
+{
+    const u64 n = StrLen(line);
+    for (u64 i = 0; n != 0 && i + n <= len; ++i)
+    {
+        if ((i == 0 || buf[i - 1] == '\n') && BytewiseEqual(buf + i, n, line, n))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Locale / accessibility keys: apply through ApplyOne, read back the live
+// state, check the keys are emitted, then put everything back. Needs no disk.
+// Holds CompositorLock (OSK / magnifier are compositor state) and the session
+// mutex, so neither a compose nor the 1 Hz autosave can observe the temporary
+// values and write them to the user's SESSION.CFG.
+bool I18nA11yKnobSelfCheck()
+{
+    namespace v = drivers::video;
+    const bool have_task = sched::CurrentTask() != nullptr;
+    if (have_task)
+    {
+        v::CompositorLock();
+    }
+    bool ok = true;
+    {
+        SessionGuard guard;
+        auto& a11y = accessibility::GlobalA11yCompositor();
+        auto& ime = i18n::GlobalImeInputBridge();
+        const bool had_override = i18n::HasSessionLocale(0u);
+        const i18n::LocaleId saved_loc = i18n::GetSessionLocale(0u);
+        const auto saved_ime = ime.GetSessionImeMode(0u);
+        const bool saved_sr = i18n::UiNarratorOutputEnabled();
+        const bool saved_sr_queue = a11y.IsScreenReaderEnabled();
+        const bool saved_osk = v::OskIsVisible();
+        const bool saved_mag = v::MagnifierIsActive();
+
+        // A locale other than the current one, so the apply is observable.
+        const bool cur_is_de = saved_loc == i18n::LocaleId::DeDe;
+        const i18n::LocaleId want_loc = cur_is_de ? i18n::LocaleId::FrFr : i18n::LocaleId::DeDe;
+        const char* want_tag = i18n::LocaleTag(want_loc);
+
+        ok = ok && ApplyOne("i18n.locale", want_tag) && i18n::GetSessionLocale(0u) == want_loc;
+        ok = ok && ime.GetSessionImeMode(0u) == i18n::DefaultImeModeForLocale(want_loc);
+        // Unknown and non-canonical tags are ignored, not mapped to en-US.
+        ok = ok && ApplyOne("i18n.locale", "xx-YY") && i18n::GetSessionLocale(0u) == want_loc;
+        ok = ok && ApplyOne("i18n.locale", "") && i18n::GetSessionLocale(0u) == want_loc;
+
+        ok = ok && ApplyOne("a11y.screen_reader", saved_sr ? "0" : "1") && i18n::UiNarratorOutputEnabled() == !saved_sr;
+        ok = ok && ApplyOne("a11y.screen_reader", "7") && i18n::UiNarratorOutputEnabled() == !saved_sr;
+        // Turning the narrator on also turns the utterance queue on.
+        ok = ok && (saved_sr || a11y.IsScreenReaderEnabled());
+
+        ok = ok && ApplyOne("a11y.osk", "1") && v::OskIsVisible();
+        ok = ok && ApplyOne("a11y.osk", "0") && v::OskIsVisible(); // show only, never hides
+        ok = ok && ApplyOne("a11y.magnifier", "1") && v::MagnifierIsActive();
+
+        char buf[kPayloadCap];
+        u64 len = 0;
+        FormatPayload(buf, kPayloadCap, &len);
+        // Below the cap: Append drops what does not fit, so a payload that
+        // reached the cap has lost its tail keys.
+        ok = ok && (len + 1 < kPayloadCap);
+        char want_line[32];
+        u64 wl = 0;
+        Append(want_line, &wl, sizeof(want_line), "i18n.locale=");
+        Append(want_line, &wl, sizeof(want_line), want_tag);
+        Append(want_line, &wl, sizeof(want_line), "\n");
+        want_line[wl] = '\0';
+        ok = ok && PayloadHasLine(buf, len, want_line);
+        ok = ok && PayloadHasLine(buf, len, saved_sr ? "a11y.screen_reader=0\n" : "a11y.screen_reader=1\n");
+        ok = ok && PayloadHasLine(buf, len, "a11y.osk=1\n");
+        ok = ok && PayloadHasLine(buf, len, "a11y.magnifier=1\n");
+
+        // Put the live state back.
+        if (!saved_mag && v::MagnifierIsActive())
+        {
+            (void)v::MagnifierToggle();
+        }
+        if (!saved_osk)
+        {
+            v::OskHide();
+        }
+        i18n::UiSetNarratorOutputEnabled(saved_sr);
+        a11y.SetScreenReaderEnabled(saved_sr_queue);
+        (void)i18n::ApplySettingsLocaleSelection(0u, i18n::LocaleTag(saved_loc), false);
+        if (!had_override)
+        {
+            (void)i18n::ClearSessionLocale(0u);
+        }
+        (void)ime.SetSessionImeMode(0u, saved_ime);
+        // Drop the locale announcements this leg queued; nothing here is
+        // news to the user.
+        (void)i18n::UiDrainNarrationsToCue(false);
+        ok = ok && i18n::GetSessionLocale(0u) == saved_loc && i18n::HasSessionLocale(0u) == had_override &&
+             i18n::UiNarratorOutputEnabled() == saved_sr && a11y.IsScreenReaderEnabled() == saved_sr_queue &&
+             v::OskIsVisible() == saved_osk && v::MagnifierIsActive() == saved_mag;
+    }
+    if (have_task)
+    {
+        v::CompositorUnlock();
+    }
+    return ok;
 }
 
 } // namespace
@@ -774,6 +965,17 @@ void SessionRestoreSelfTest()
     namespace v = drivers::video;
     using arch::SerialWrite;
     SerialWrite("[session-selftest] enter\n");
+    // Locale / accessibility keys first: this leg needs no disk, so it
+    // must not sit behind the no-volume SKIP below.
+    if (I18nA11yKnobSelfCheck())
+    {
+        SerialWrite("[session] a11y/locale self-test OK (locale + reader + osk + magnifier round-trip)\n");
+    }
+    else
+    {
+        SerialWrite("[session] a11y/locale self-test FAILED\n");
+        KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x08u);
+    }
     const fat::Volume* vol = fat::Fat32Volume(0);
     if (vol == nullptr)
     {

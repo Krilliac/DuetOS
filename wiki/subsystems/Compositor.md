@@ -1036,7 +1036,7 @@ Action-id allocation:
 | 40–43 | Power / session (40 REBOOT / 41 SHUTDOWN require local admin via `AuthLocalConsoleIsAdmin`; 42 LOCK / 43 LOGOUT) |
 | 44–47 | Files app Trash + ramfs row menus (44 OPEN trash / 45 RESTORE / 46 DELETE FOREVER / 47 ramfs DELETE — disabled placeholder) |
 | 48–49 | Files app disk view: 48 COPY (row) / PASTE (empty space, ctx = `kFilesNoRow`), 49 CUT. These exhaust the Files band. |
-| 50–59 | System shortcuts (50 SCREENSHOT, …) |
+| 50–59 | System shortcuts (50 SCREENSHOT, 51 ON-SCREEN KEYBOARD toggle) |
 | 60–69 | Bespoke viewer windows (Net Status / Device Manager / Firewall) |
 | 100–199 | ThemeRole launchers (Calculator, Notes, …) |
 | 200+ | `/APPS/*.MNF` shortcuts |
@@ -1223,6 +1223,56 @@ the caller owns. In-kernel native apps are trusted code and call the compositor 
   narration drainer (`kernel/i18n/live_ui_hooks.{h,cpp}`,
   `[ime-a11y-hooks-selftest] PASS`, gated off during pre-HPET boot
   self-tests); full spoken TTS and HDA PCM system chimes remain pending.
+- **Accessibility output and entry points (2026-12-19)**:
+  - *On-screen keyboard*: opened with Ctrl+Alt+O, menu action 51
+    (`kMenuActionToggleOsk`: Start menu root, desktop right-click menu,
+    Aero Start all-apps) or Settings > Display (toggle / O key), all through
+    `OskToggleWithNotice`. Its keys are injected into the kernel keyboard
+    queue (`KeyboardInjectEvent`), so they reach hotkeys, the IME and the
+    active app like physical keys. Not available while the GUI login gate
+    is up.
+  - *Narrator caption strip*: with the screen reader on (Settings >
+    Display, R), each narration drain publishes a caption that
+    `DesktopCompose` paints for 5 s (`UiRenderNarrationCaption`) above the
+    OSK when it is up, else above the taskbar. Off by default; cleared on
+    lock / logout. Narration text never reaches klog or COM1: the drain
+    logs the utterance's byte count only (Debug level). Apps report through
+    `UiNotifyWidgetFocused` / `UiNotifyWidgetValueChanged`: Settings (the
+    toggle), Calculator (the display after every key), Files (the selected
+    row, "<name>, i of n", `apps/files_a11y.h`) and Notes (focus entering
+    the find box).
+  - *Secret text is not spoken*: IME narration (preedit, candidate,
+    commit) quotes the composed text only while the key loop has declared
+    the focused window a plain text editor (`UiSetImeTextNarrationAllowed`,
+    Notes only); everywhere else, and by default, it says "N characters
+    hidden". A widget marked `kA11yStateProtected` is announced as
+    "password field" with a character count, and its value is stored
+    masked. The GUI login gate is not in the a11y tree.
+  - *Persistence* (`SESSION.CFG`, `core/session_restore.cpp`):
+    `i18n.locale=<tag>`, `a11y.screen_reader=0|1` (narrator output),
+    `a11y.osk=0|1` (restore shows only), `a11y.magnifier=0|1`.
+  - *Text*: strings are UTF-8. The 8x8 path walks code points with
+    `Font8x8NextCell` (one cell each), the TTF path looks glyphs up by
+    code point, and byte-bounded label copies stop on a code-point
+    boundary (`util/utf8.h`).
+  - *Fallback fonts*: two Noto subsets are embedded next to the chrome
+    font and registered at boot (`TtfChromeFallbackAdd`,
+    `[chrome-fallback-selftest] PASS`): `duet-fallback-latin.ttf` (Noto
+    Sans: Latin-1 Supplement, Latin Extended, Greek, Cyrillic,
+    punctuation) and `duet-fallback-cjk.ttf` (Noto Sans JP: kana, CJK
+    punctuation, full-width forms and 115 kanji - the ones the kernel
+    sources use plus the 80 first-grade kanji). `TtfResolveFace` picks,
+    per code point, the first face that can draw it; this is also what
+    draws accented Latin in TTF themes, because Liberation Sans stores
+    those letters as composite glyphs the parser refuses. The 8x8 string
+    draws ask the same fonts for one glyph per cell
+    (`TtfDrawGlyphInCell`) when the ROM font has none, and keep the box
+    only when no font has the code point. The IME overlay and the
+    narrator caption draw kana and kanji two cells wide (12 / 16 px).
+    Fonts, licences and the subsetting tool:
+    `userland/assets/fonts/README.md`.
+  - *Shortcut reference*: F1 Help and the console quick reference both
+    render `kernel/apps/shortcut_table.h`.
 - **IME / Accessibility / App i18n (Wave 22)**: live PS/2 + xHCI
   keyboard events feed `ImeInputBridge`, widget/window focus updates
   `A11yCompositorBridge` (`live_ui_hooks.{h,cpp}`, `hid_keyboard.cpp`,

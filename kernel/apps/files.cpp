@@ -1,5 +1,6 @@
 #include "apps/files.h"
 
+#include "apps/files_a11y.h"
 #include "apps/files_filter.h"
 #include "apps/files_job.h"
 #include "apps/files_path.h"
@@ -33,6 +34,7 @@
 #include "fs/duetfs.h"
 #include "fs/fat32.h"
 #include "fs/ramfs.h"
+#include "i18n/live_ui_hooks.h"
 #include "mm/address_space.h"
 #include "mm/kheap.h"
 #include "proc/process.h"
@@ -1583,6 +1585,61 @@ void ModeSelectionSet(u32 v)
     else
         g_state.ramfs_selection = v;
 }
+
+// ---- Screen reader: speak the selected row ---------------------------
+//
+// Every input entry point (keys, characters, wheel, mouse, double-click)
+// opens an A11ySelectionScope. When the outermost one closes, the selected
+// row is reported to the narrator if its spoken line changed. A no-op while
+// narrator output is off. All of it runs on the caller's thread under
+// CompositorLock; the hook takes leaf spinlocks only and never blocks.
+
+// Accessible id of the list inside the Files window.
+constexpr u32 kFilesA11yWidgetList = 1u;
+constinit a11y::SelectionAnnouncer g_a11y_selection{};
+
+void AnnounceSelectionToNarrator()
+{
+    if (g_state.handle == duetos::drivers::video::kWindowInvalid)
+        return;
+    if (!duetos::i18n::UiNarratorOutputEnabled())
+    {
+        // Nothing was spoken, so the next enable starts from scratch.
+        g_a11y_selection.Forget();
+        return;
+    }
+    const u32 n = ModeCount();
+    const u32 sel = ModeSelection();
+    char scratch[65];
+    const char* name = (sel < n) ? RawModeEntryName(FilteredToRaw(sel), scratch) : nullptr;
+    char text[a11y::kSelectionTextCap];
+    a11y::FormatSelectionAnnouncement(name, sel, n, text, static_cast<u32>(sizeof(text)));
+    u32 depth = g_state.ramfs_depth;
+    if (g_state.mode == Mode::Fat32)
+        depth = g_state.fat_depth;
+    else if (g_state.mode == Mode::DuetFs)
+        depth = g_state.duet_depth;
+    else if (g_state.mode == Mode::Trash)
+        depth = 0;
+    const u32 view = (static_cast<u32>(g_state.mode) << 8) | (depth & 0xFFu);
+    if (!g_a11y_selection.ShouldSpeak(view, text))
+        return;
+    (void)duetos::i18n::UiNotifyWidgetValueChanged(duetos::drivers::video::WindowPublicHandle(g_state.handle),
+                                                   kFilesA11yWidgetList, duetos::accessibility::A11yRole::ListItem,
+                                                   "Files", text);
+}
+
+struct A11ySelectionScope
+{
+    A11ySelectionScope() { g_a11y_selection.Enter(); }
+    ~A11ySelectionScope()
+    {
+        if (g_a11y_selection.Leave())
+            AnnounceSelectionToNarrator();
+    }
+    A11ySelectionScope(const A11ySelectionScope&) = delete;
+    A11ySelectionScope& operator=(const A11ySelectionScope&) = delete;
+};
 
 bool EndsWithCi(const char* name, const char* ext)
 {
@@ -4882,6 +4939,7 @@ void FilesOnWheel(duetos::i32 dz, duetos::u8 modifiers)
 {
     if (dz == 0)
         return;
+    const A11ySelectionScope a11y_scope;
     ClearPending();
     TypeaheadReset();
     const u32 n = ModeCount();
@@ -5106,6 +5164,7 @@ void FilesCloseQuickLook()
 
 bool FilesFeedKey(duetos::u16 code)
 {
+    const A11ySelectionScope a11y_scope;
     if (code == duetos::drivers::input::kKeyEsc)
     {
         if (FilesClearSearch())
@@ -5135,6 +5194,7 @@ bool FilesFeedKey(duetos::u16 code)
 
 bool FilesFeedChar(char c)
 {
+    const A11ySelectionScope a11y_scope;
     // Pending two-step prompts. 'Y' confirms whatever was armed,
     // anything else cancels. This branch comes first so a stale
     // arm followed by an unrelated key cleanly disarms. The
@@ -6259,6 +6319,7 @@ void FilesMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
     using duetos::drivers::input::kMouseButtonLeft;
     if (g_state.handle == duetos::drivers::video::kWindowInvalid)
         return;
+    const A11ySelectionScope a11y_scope;
     duetos::u32 client_x = 0, client_y = 0, client_w = 0, client_h = 0;
     if (!duetos::drivers::video::WindowGetClientRect(g_state.handle, &client_x, &client_y, &client_w, &client_h))
         return;
@@ -6562,6 +6623,7 @@ bool FilesOnDoubleClick(duetos::u32 sx, duetos::u32 sy)
     const duetos::i32 row = FilesRowAt(sx, sy);
     if (row < 0)
         return false;
+    const A11ySelectionScope a11y_scope;
     ModeSelectionSet(static_cast<duetos::u32>(row));
     FilesFeedChar('\n');
     duetos::arch::SerialWrite("[files] double-click open row=");

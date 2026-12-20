@@ -1,0 +1,14 @@
+# Common kanji shipped in duet-fallback-cjk.ttf on top of the code points
+# the kernel sources use (see tools/build/subset-fallback-fonts.py).
+# The 80 first-grade kyoiku kanji, one code point per entry, sorted.
+# ASCII only: add a kanji by adding its U+XXXX here and re-running the tool.
+U+4E00 U+4E03 U+4E09 U+4E0A U+4E0B U+4E2D U+4E5D U+4E8C
+U+4E94 U+4EBA U+4F11 U+5148 U+5165 U+516B U+516D U+5186
+U+51FA U+529B U+5341 U+5343 U+53E3 U+53F3 U+540D U+56DB
+U+571F U+5915 U+5927 U+5929 U+5973 U+5B50 U+5B57 U+5B66
+U+5C0F U+5C71 U+5DDD U+5DE6 U+5E74 U+624B U+6587 U+65E5
+U+65E9 U+6708 U+6728 U+672C U+6751 U+6797 U+6821 U+68EE
+U+6B63 U+6C17 U+6C34 U+706B U+72AC U+7389 U+738B U+751F
+U+7530 U+7537 U+753A U+767D U+767E U+76EE U+77F3 U+7A7A
+U+7ACB U+7AF9 U+7CF8 U+8033 U+82B1 U+8349 U+866B U+898B
+U+8C9D U+8D64 U+8DB3 U+8ECA U+91D1 U+96E8 U+9752 U+97F3

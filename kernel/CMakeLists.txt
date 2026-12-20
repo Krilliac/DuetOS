@@ -1348,6 +1348,30 @@ add_custom_command(
     VERBATIM)
 list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${DUETOS_CHROME_FONT_BOLD_HEADER}")
 
+# Chrome fallback fonts - Noto Sans / Noto Sans JP subsets (SIL OFL 1.1),
+# built by tools/build/subset-fallback-fonts.py and checked in. The boot
+# path registers them with TtfChromeFallbackAdd, so a code point the
+# chrome font cannot draw (its accented letters are composite glyphs; it
+# has no kana or kanji) comes from one of these instead of a blank or box.
+foreach(_fb_font latin cjk)
+    set(_fb_src    "${CMAKE_SOURCE_DIR}/userland/assets/fonts/duet-fallback-${_fb_font}.ttf")
+    set(_fb_header "${CMAKE_CURRENT_BINARY_DIR}/generated_fallback_font_${_fb_font}.h")
+    if(_fb_font STREQUAL "latin")
+        set(_fb_symbol kBinFallbackFontLatinBytes)
+    else()
+        set(_fb_symbol kBinFallbackFontCjkBytes)
+    endif()
+    add_custom_command(
+        OUTPUT "${_fb_header}"
+        COMMAND python3 "${DUETOS_EMBED_BLOB_SCRIPT}"
+                "${_fb_src}" "${_fb_header}"
+                ${_fb_symbol} --namespace "duetos::drivers::video::generated"
+        DEPENDS "${_fb_src}" "${DUETOS_EMBED_BLOB_SCRIPT}"
+        COMMENT "Embedding chrome fallback font ${_fb_font} (Noto subset, SIL OFL 1.1)"
+        VERBATIM)
+    list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${_fb_header}")
+endforeach()
+
 # Wallpaper SVG assets — DuetMark, topo backdrop, syscalls grid.
 # Hand-authored under userland/assets/wallpapers/. Each gets its
 # own embed entry so the wallpaper paint dispatch can walk them

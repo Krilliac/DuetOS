@@ -3,6 +3,7 @@
 #include "accessibility/screen_reader.h"
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
+#include "drivers/video/font8x8.h"
 #include "drivers/video/widget.h"
 #include "sync/spinlock.h"
 
@@ -10,6 +11,7 @@
 #include "arch/x86_64/timer.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/sound_cue.h"
+#include "drivers/video/ttf_raster.h"
 #include "log/klog.h"
 #endif
 
@@ -71,6 +73,40 @@ constinit HwAudioCueArmMode g_hw_audio_arm_mode = HwAudioCueArmMode::Auto;
 constinit u32 g_audio_cue_defer_depth = 0u;
 constinit bool g_pending_audio_cue = false;
 constinit bool g_pending_audio_cue_assertive = false;
+
+// Narrator caption (guarded by g_live_hooks_lock).
+constexpr u32 kCaptionPadX = 8u;
+constexpr u32 kCaptionPadY = 6u;
+constexpr u32 kCaptionMargin = 12u;
+constexpr u32 kCaptionGlyph = 8u;
+constexpr u32 kCaptionH = kCaptionGlyph + 2u * kCaptionPadY; // 20 px
+constexpr u32 kCaptionMinFbW = 160u;
+#if !defined(DUETOS_HOST_TEST)
+// Fixed high-contrast colours, independent of the theme: black strip,
+// yellow border, white text.
+constexpr u32 kCaptionBgRgb = 0x00000000u;
+constexpr u32 kCaptionBorderRgb = 0x00FFD400u;
+constexpr u32 kCaptionFgRgb = 0x00FFFFFFu;
+#endif
+constinit bool g_narrator_output_enabled = false;
+// IME narration may quote the composed text only while the focused text
+// target has been declared non-secret (see UiSetImeTextNarrationAllowed).
+constinit bool g_ime_text_narration_allowed = false;
+constinit char g_caption_text[accessibility::kUtteranceTextCap] = {};
+constinit u64 g_caption_deadline = 0u;
+constinit u32 g_caption_seq = 0u;
+#if defined(DUETOS_HOST_TEST)
+constinit u64 g_host_narration_clock = 0u;
+#endif
+
+u64 NarrationNowTicks() noexcept
+{
+#if defined(DUETOS_HOST_TEST)
+    return g_host_narration_clock;
+#else
+    return arch::TimerTicks();
+#endif
+}
 
 bool IsHardwareAudioCueArmedLocked() noexcept
 {
@@ -149,12 +185,16 @@ bool EmitAudioCueUnlocked(bool assertive)
 }
 
 void CopyStrBounded(char* dst, u32 cap, const char* src) noexcept;
+void AppendStrBounded(char* dst, u32 cap, u32& pos, const char* src) noexcept;
 
 u32 DrainNarrationsCore(bool emit_audio_cue, bool force_defer)
 {
     auto& comp = accessibility::GlobalA11yCompositor();
     char buf[accessibility::kUtteranceTextCap] = {};
     char last_buf[accessibility::kUtteranceTextCap] = {};
+    // Every utterance of this drain, in order, for the caption strip.
+    char joined[accessibility::kUtteranceTextCap] = {};
+    u32 joined_pos = 0u;
     u32 drained = 0u;
     bool any_assertive = false;
     bool last_assertive = false;
@@ -168,6 +208,24 @@ u32 DrainNarrationsCore(bool emit_audio_cue, bool force_defer)
         }
         ++drained;
         CopyStrBounded(last_buf, accessibility::kUtteranceTextCap, buf);
+        if (joined_pos != 0u)
+        {
+            AppendStrBounded(joined, accessibility::kUtteranceTextCap, joined_pos, "; ");
+        }
+        AppendStrBounded(joined, accessibility::kUtteranceTextCap, joined_pos, buf);
+#if !defined(DUETOS_HOST_TEST)
+        // Log the size only, never the text: narration carries file names
+        // and typed text, and the klog ring is readable by other sessions
+        // (dmesg, COM1) once the level is lowered to Debug.
+        {
+            u32 utterance_bytes = 0u;
+            while (utterance_bytes < accessibility::kUtteranceTextCap && buf[utterance_bytes] != '\0')
+            {
+                ++utterance_bytes;
+            }
+            KLOG_DEBUG_V("a11y/narrator", "utterance bytes", utterance_bytes);
+        }
+#endif
         if (is_assertive)
         {
             any_assertive = true;
@@ -181,11 +239,19 @@ u32 DrainNarrationsCore(bool emit_audio_cue, bool force_defer)
     }
 
     bool deferred = false;
+    const u64 now_ticks = NarrationNowTicks();
     {
         sync::SpinLockGuard guard(g_live_hooks_lock);
         CopyStrBounded(g_last_narration, accessibility::kUtteranceTextCap, last_buf);
         g_last_narration_assertive = last_assertive;
         g_stats.narrations_drained += drained;
+        if (g_narrator_output_enabled && joined[0] != '\0')
+        {
+            CopyStrBounded(g_caption_text, accessibility::kUtteranceTextCap, joined);
+            g_caption_deadline = now_ticks + kNarrationCaptionHoldTicks;
+            ++g_caption_seq;
+            ++g_stats.captions_posted;
+        }
         if (force_defer || (emit_audio_cue && g_audio_cue_defer_depth > 0u))
         {
             g_pending_audio_cue = true;
@@ -222,6 +288,8 @@ void CopyStrBounded(char* dst, u32 cap, const char* src) noexcept
             dst[i] = src[i];
             ++i;
         }
+        // Cut by the cap: do not leave half a UTF-8 sequence behind.
+        i = util::Utf8BackOffToBoundary(src, i);
     }
     dst[i] = '\0';
 }
@@ -237,6 +305,8 @@ void AppendStrBounded(char* dst, u32 cap, u32& pos, const char* src) noexcept
     {
         dst[pos++] = src[i++];
     }
+    // Cut by the cap: do not leave half a UTF-8 sequence behind.
+    pos -= i - util::Utf8BackOffToBoundary(src, i);
     dst[pos] = '\0';
 }
 
@@ -272,19 +342,89 @@ u32 Utf8DisplayCells(const char* s) noexcept
     {
         return 0u;
     }
+    // Code points up to U+07FF (ASCII, Latin-1, dead-key accents) are one
+    // 8-px cell, matching the 8x8 string walk. Longer sequences (kana,
+    // kanji) reserve two cells for double-width CJK glyphs even though the
+    // 8x8 font currently draws each as a single box.
     u32 cells = 0u;
-    for (u32 i = 0u; s[i] != '\0' && i < 128u; ++i)
+    for (u32 i = 0u; s[i] != '\0' && i < 128u;)
     {
-        const u8 b = static_cast<u8>(s[i]);
-        // Skip UTF-8 continuation bytes (10xxxxxx).
-        if ((b & 0xC0u) == 0x80u)
-        {
-            continue;
-        }
-        cells += (b < 0x80u) ? 1u : 2u;
+        u32 used = 1u;
+        const u32 cp = util::Utf8DecodeNext(s + i, util::kUtf8NulTerminated, &used);
+        cells += (cp < 0x800u) ? 1u : 2u;
+        i += used;
     }
     return cells;
 }
+
+// IME narration body: the composed text itself when the focused target is
+// declared non-secret, otherwise only how many characters it holds. The
+// hidden form is what a password or masked field must get.
+void AppendImeTextOrCount(char* dst, u32 cap, u32& pos, const char* text, bool speak_text) noexcept
+{
+    if (speak_text)
+    {
+        AppendStrBounded(dst, cap, pos, text);
+        return;
+    }
+    u32 chars = 0u;
+    for (u32 i = 0u; text != nullptr && text[i] != '\0' && i < 128u;)
+    {
+        u32 used = 1u;
+        (void)util::Utf8DecodeNext(text + i, util::kUtf8NulTerminated, &used);
+        i += used;
+        ++chars;
+    }
+    AppendDecBounded(dst, cap, pos, chars);
+    AppendStrBounded(dst, cap, pos, chars == 1u ? " character hidden" : " characters hidden");
+}
+
+#if !defined(DUETOS_HOST_TEST)
+// Draw `text` on the 8-px cell grid, first cell at (x, y), using the cell
+// widths `Utf8DisplayCells` reserves. A code point below U+0800 is one cell
+// and goes through the 8x8 string draw (ROM glyph, or a fallback-font glyph
+// for Greek / Cyrillic). Anything above is two cells wide: kana and kanji
+// are drawn from the TTF fallback fonts across both cells, as tall as the
+// band [band_y, band_y + band_h) allows up to 16 px, because an 8-px kanji
+// cannot be read. A code point no font has keeps the placeholder box.
+// Paint path only (CompositorLock held), like every TTF draw.
+void DrawCellText(u32 x, u32 y, const char* text, u32 fg, u32 bg, u32 band_y, u32 band_h)
+{
+    using namespace drivers::video;
+    const u32 wide_w = 2u * kOverlayGlyphW;
+    const u32 wide_px = (band_h < 16u) ? band_h : 16u;
+    const u32 wide_y = band_y + (band_h - wide_px) / 2u;
+    while (*text != '\0')
+    {
+        u32 used = 1u;
+        const u32 cp = util::Utf8DecodeNext(text, util::kUtf8NulTerminated, &used);
+        if (cp >= 0x800u)
+        {
+            if (wide_px >= 8u && TtfAnyFontCanDraw(cp))
+            {
+                FramebufferFillRect(x, wide_y, wide_w, wide_px, bg);
+                (void)TtfDrawGlyphInCell(x, wide_y, wide_w, wide_px, cp, fg);
+            }
+            else
+            {
+                FramebufferDrawChar(x, y, Font8x8CellChar(cp), fg, bg);
+            }
+            x += wide_w;
+        }
+        else
+        {
+            char one[5] = {};
+            for (u32 i = 0u; i < used && i < 4u; ++i)
+            {
+                one[i] = text[i];
+            }
+            FramebufferDrawString(x, y, one, fg, bg);
+            x += kOverlayGlyphW;
+        }
+        text += used;
+    }
+}
+#endif
 
 const char* ModeBadgeText(drivers::input::ime::ImeMode mode) noexcept
 {
@@ -404,6 +544,10 @@ IME_LIVE_NOINLINE bool SelfTestImeKeyHookAndOverlayLayout()
     using namespace duetos::drivers::input::ime;
 
     UiResetLiveHooks(true, true);
+    // The commit narration checked below quotes the kana, which is only
+    // spoken for a target declared non-secret. The reset that follows this
+    // sub-test puts the flag back to hidden.
+    UiSetImeTextNarrationAllowed(true);
     UiNotifyWindowOpened(401u, "Editor", 20, 20, 600, 400, 0u);
     UiNotifyWindowFocused(401u, 120, 200, 16u, 0u);
 
@@ -497,8 +641,10 @@ drivers::input::ime::ImeResult UiProcessKeyThroughIme(u32 session_id, u16 keycod
         *out_overlay = snap;
     }
 
+    bool speak_text = false;
     {
         sync::SpinLockGuard guard(g_live_hooks_lock);
+        speak_text = g_ime_text_narration_allowed;
         ++g_stats.keys_routed;
         if (session_id < kMaxLocaleSessions)
         {
@@ -535,21 +681,25 @@ drivers::input::ime::ImeResult UiProcessKeyThroughIme(u32 session_id, u16 keycod
                 AppendDecBounded(msg, accessibility::kUtteranceTextCap, pos, snap.selected_candidate + 1u);
                 AppendStrBounded(msg, accessibility::kUtteranceTextCap, pos, "/");
                 AppendDecBounded(msg, accessibility::kUtteranceTextCap, pos, snap.candidate_count);
-                AppendStrBounded(msg, accessibility::kUtteranceTextCap, pos, ": ");
-                AppendStrBounded(msg, accessibility::kUtteranceTextCap, pos, snap.candidates[snap.selected_candidate]);
+                if (speak_text)
+                {
+                    AppendStrBounded(msg, accessibility::kUtteranceTextCap, pos, ": ");
+                    AppendStrBounded(msg, accessibility::kUtteranceTextCap, pos,
+                                     snap.candidates[snap.selected_candidate]);
+                }
                 should_announce = true;
             }
             else if (snap.preedit_len > 0u)
             {
                 AppendStrBounded(msg, accessibility::kUtteranceTextCap, pos, "IME preedit: ");
-                AppendStrBounded(msg, accessibility::kUtteranceTextCap, pos, snap.preedit);
+                AppendImeTextOrCount(msg, accessibility::kUtteranceTextCap, pos, snap.preedit, speak_text);
                 should_announce = true;
             }
         }
         else if (res.outcome == ImeOutcome::Committed && was_composing && res.committed_len > 0u)
         {
             AppendStrBounded(msg, accessibility::kUtteranceTextCap, pos, "IME commit: ");
-            AppendStrBounded(msg, accessibility::kUtteranceTextCap, pos, res.committed);
+            AppendImeTextOrCount(msg, accessibility::kUtteranceTextCap, pos, res.committed, speak_text);
             should_announce = true;
         }
         else if (res.outcome == ImeOutcome::Cancelled)
@@ -816,7 +966,8 @@ bool UiRenderImeCandidateOverlay(u32 fb_w, u32 fb_h, const ImeOverlayState& over
             u32 pos = 0u;
             AppendStrBounded(line, buf_cap, pos, ModeBadgeText(overlay.mode));
             AppendStrBounded(line, buf_cap, pos, overlay.preedit);
-            FramebufferDrawString(r.x + kOverlayPadX, r.y + kOverlayPadY, line, kOverlayFgRgb, kOverlayHeaderBgRgb);
+            DrawCellText(r.x + kOverlayPadX, r.y + kOverlayPadY, line, kOverlayFgRgb, kOverlayHeaderBgRgb, r.y + 1u,
+                         (r.header_h + 2u <= r.h) ? r.header_h : 8u);
 
             for (u32 i = 0u; i < r.visible_candidates; ++i)
             {
@@ -838,7 +989,8 @@ bool UiRenderImeCandidateOverlay(u32 fb_w, u32 fb_h, const ImeOverlayState& over
                 AppendDecBounded(line, buf_cap, pos, i + 1u);
                 AppendStrBounded(line, buf_cap, pos, ". ");
                 AppendStrBounded(line, buf_cap, pos, overlay.candidates[i]);
-                FramebufferDrawString(r.x + kOverlayPadX, row_y + 2u, line, row_fg, row_bg);
+                DrawCellText(r.x + kOverlayPadX, row_y + 2u, line, row_fg, row_bg, row_y,
+                             (row_y + r.row_h <= r.y + r.h) ? r.row_h : 8u);
             }
         }
     }
@@ -879,6 +1031,199 @@ u32 UiDrainNarrationsDeferred()
 {
     return DrainNarrationsCore(false, true);
 }
+
+void UiSetNarratorOutputEnabled(bool enabled)
+{
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    g_narrator_output_enabled = enabled;
+    if (!enabled)
+    {
+        g_caption_text[0] = '\0';
+        g_caption_deadline = 0u;
+    }
+}
+
+bool UiNarratorOutputEnabled()
+{
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    return g_narrator_output_enabled;
+}
+
+bool UiGetNarrationCaption(char* out, u32 cap, u32* out_seq)
+{
+    if (out == nullptr || cap == 0u)
+    {
+        return false;
+    }
+    out[0] = '\0';
+    const u64 now_ticks = NarrationNowTicks();
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    if (!g_narrator_output_enabled || g_caption_text[0] == '\0' || now_ticks >= g_caption_deadline)
+    {
+        return false;
+    }
+    CopyStrBounded(out, cap, g_caption_text);
+    if (out_seq != nullptr)
+    {
+        *out_seq = g_caption_seq;
+    }
+    return out[0] != '\0';
+}
+
+void UiClearNarrationCaption()
+{
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    g_caption_text[0] = '\0';
+    g_caption_deadline = 0u;
+}
+
+NarrationCaptionRect ComputeNarrationCaptionRect(u32 fb_w, u32 fb_h, u32 bottom_reserve, u32 text_cells) noexcept
+{
+    NarrationCaptionRect r{};
+    if (text_cells == 0u || fb_w < kCaptionMinFbW || bottom_reserve >= fb_h ||
+        fb_h - bottom_reserve < kCaptionH + 2u * kCaptionMargin)
+    {
+        return r;
+    }
+    const u32 max_cells = (fb_w - 2u * kCaptionMargin - 2u * kCaptionPadX) / kCaptionGlyph;
+    r.cells = (text_cells < max_cells) ? text_cells : max_cells;
+    r.w = r.cells * kCaptionGlyph + 2u * kCaptionPadX;
+    r.h = kCaptionH;
+    r.x = (fb_w - r.w) / 2u;
+    r.y = fb_h - bottom_reserve - kCaptionMargin - kCaptionH;
+    r.valid = true;
+    return r;
+}
+
+u32 UiNarrationCaptionCells(const char* text) noexcept
+{
+    return Utf8DisplayCells(text);
+}
+
+u32 UiNarrationCaptionFitBytes(const char* text, u32 max_cells) noexcept
+{
+    if (text == nullptr)
+    {
+        return 0u;
+    }
+    u32 bytes = 0u;
+    u32 cells = 0u;
+    while (text[bytes] != '\0')
+    {
+        u32 used = 1u;
+        const u32 cp = util::Utf8DecodeNext(text + bytes, util::kUtf8NulTerminated, &used);
+        const u32 width = (cp < 0x800u) ? 1u : 2u;
+        if (cells + width > max_cells)
+        {
+            break;
+        }
+        cells += width;
+        bytes += used;
+    }
+    return bytes;
+}
+
+bool UiRenderNarrationCaption(u32 fb_w, u32 fb_h, u32 bottom_reserve)
+{
+    char text[accessibility::kUtteranceTextCap] = {};
+    if (!UiGetNarrationCaption(text, accessibility::kUtteranceTextCap))
+    {
+        return false;
+    }
+    const NarrationCaptionRect r =
+        ComputeNarrationCaptionRect(fb_w, fb_h, bottom_reserve, UiNarrationCaptionCells(text));
+    if (!r.valid)
+    {
+        return false;
+    }
+    // Cut the text to the cells that fit, on a code-point boundary.
+    text[UiNarrationCaptionFitBytes(text, r.cells)] = '\0';
+#if !defined(DUETOS_HOST_TEST)
+    if (drivers::video::FramebufferAvailable())
+    {
+        drivers::video::FramebufferFillRect(r.x, r.y, r.w, r.h, kCaptionBgRgb);
+        drivers::video::FramebufferDrawRect(r.x, r.y, r.w, r.h, kCaptionBorderRgb, 1u);
+        // Wide glyphs (kana, kanji) use the 16 px between the borders.
+        DrawCellText(r.x + kCaptionPadX, r.y + kCaptionPadY, text, kCaptionFgRgb, kCaptionBgRgb, r.y + 2u,
+                     kCaptionH - 4u);
+    }
+#endif
+    {
+        sync::SpinLockGuard guard(g_live_hooks_lock);
+        ++g_stats.captions_rendered;
+    }
+    return true;
+}
+
+namespace
+{
+
+// Register-only: an existing widget keeps its name (and any localized label
+// binding), and no rename utterance is queued.
+bool EnsureWidgetRegistered(accessibility::A11yCompositorBridge& comp, u32 window_id, u32 widget_id,
+                            accessibility::A11yRole role, const char* name)
+{
+    if (comp.ResolveNode(window_id, widget_id) != accessibility::kInvalidNodeId)
+    {
+        return true;
+    }
+    return comp.RegisterWidget(window_id, widget_id, role, name) != accessibility::kInvalidNodeId;
+}
+
+} // namespace
+
+void UiSetImeTextNarrationAllowed(bool allowed)
+{
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    g_ime_text_narration_allowed = allowed;
+}
+
+bool UiImeTextNarrationAllowed()
+{
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    return g_ime_text_narration_allowed;
+}
+
+bool UiNotifyWidgetFocused(u32 window_id, u32 widget_id, accessibility::A11yRole role, const char* name)
+{
+    if (!UiNarratorOutputEnabled())
+    {
+        return false;
+    }
+    auto& comp = accessibility::GlobalA11yCompositor();
+    if (!EnsureWidgetRegistered(comp, window_id, widget_id, role, name))
+    {
+        return false;
+    }
+    const bool ok = comp.FocusWidget(window_id, widget_id);
+    (void)UiDrainNarrationsDeferred();
+    return ok;
+}
+
+bool UiNotifyWidgetValueChanged(u32 window_id, u32 widget_id, accessibility::A11yRole role, const char* name,
+                                const char* value)
+{
+    if (!UiNarratorOutputEnabled())
+    {
+        return false;
+    }
+    auto& comp = accessibility::GlobalA11yCompositor();
+    if (!EnsureWidgetRegistered(comp, window_id, widget_id, role, name))
+    {
+        return false;
+    }
+    const bool ok = comp.UpdateWidgetValue(window_id, widget_id, value);
+    (void)UiDrainNarrationsDeferred();
+    return ok;
+}
+
+#if defined(DUETOS_HOST_TEST)
+void UiTestSetNarrationClock(u64 ticks)
+{
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    g_host_narration_clock = ticks;
+}
+#endif
 
 void UiArmHardwareAudioCues(bool armed)
 {
@@ -967,6 +1312,10 @@ void UiResetLiveHooks(bool reset_bridges, bool screen_reader_enabled)
         g_cached_overlay = ImeOverlayState{};
         g_last_narration[0] = '\0';
         g_last_narration_assertive = false;
+        g_narrator_output_enabled = false;
+        g_ime_text_narration_allowed = false;
+        g_caption_text[0] = '\0';
+        g_caption_deadline = 0u;
         g_stats = UiLiveHookStats{};
         g_hw_audio_arm_mode = HwAudioCueArmMode::Auto;
         g_audio_cue_defer_depth = 0u;

@@ -21,7 +21,8 @@
  * Static reference data — no live state, but keyboard input
  * appends to a live filter buffer (case-insensitive substring
  * search over the row text). The windowed surface complements
- * the console form in `kernel/core/menu_dispatch.cpp::PrintShortcutHelp`.
+ * the console form in `kernel/core/menu_dispatch.cpp::PrintShortcutHelp`;
+ * both render the one table in `apps/shortcut_table.h`.
  *
  * Context: kernel. DrawFn runs under the compositor lock.
  */

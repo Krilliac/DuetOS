@@ -3,6 +3,7 @@
 #include "accessibility/a11y_compositor.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
+#include "core/menu_dispatch.h"
 #include "drivers/gpu/dpms.h"
 #include "drivers/gpu/modeset.h"
 #include "drivers/power/backlight.h"
@@ -12,6 +13,7 @@
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/osk.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
 #include "i18n/ime_input_bridge.h"
@@ -89,12 +91,23 @@ constinit u32 g_pressed_aero_toggle = kAeroToggleCount;
 // Scrollable Language & Accessibility quick-toggle section (strictly below
 // kAeroStudioSectionH so all legacy theme-swatch / brightness / modeset /
 // Aero Studio geometry stays unchanged).
-constexpr u32 kLangA11yToggleCount = 2U;
+// Toggles sit two per row: 0 locale, 1 screen reader, 2 on-screen keyboard.
+// The OSK toggle is a button (not only the O key) because the users who need
+// the OSK cannot press a key to get it.
+constexpr u32 kLangA11yToggleCount = 3U;
+constexpr u32 kLangA11yToggleCols = 2U;
+constexpr u32 kLangA11yToggleRows = (kLangA11yToggleCount + kLangA11yToggleCols - 1U) / kLangA11yToggleCols;
+constexpr u32 kLangA11yToggleLocale = 0U;
+constexpr u32 kLangA11yToggleReader = 1U;
+constexpr u32 kLangA11yToggleOsk = 2U;
 constexpr u32 kLangA11yToggleH = 20U;
 constexpr u32 kLangA11yToggleGap = 6U;
-constexpr u32 kLangA11ySectionH = 56U;
+// Section title (16) + toggle rows + hint line (4 + 12).
+constexpr u32 kLangA11ySectionH =
+    16U + kLangA11yToggleRows * kLangA11yToggleH + (kLangA11yToggleRows - 1U) * kLangA11yToggleGap + 4U + 12U + 4U;
 constexpr u32 kSettingsA11yFallbackWindowId = 0x5E77U;
 constexpr u32 kSettingsScreenReaderWidgetId = 0x2090U;
+constexpr u32 kSettingsOskWidgetId = 0x2091U;
 
 constexpr const char* kSettingsLocaleTags[duetos::i18n::kLocaleCount] = {
     "en-US", "es-ES", "fr-FR", "de-DE", "ja-JP",
@@ -205,11 +218,15 @@ SwatchCardPlacement ComputeLangA11yToggleRect(u32 x, u32 body_y0, u32 w, u32 idx
     if (idx >= kLangA11yToggleCount || w <= kThemeSwatchScrollBarReserve + kLangA11yToggleGap + 16U)
         return SwatchCardPlacement{0, 0, 0U, 0U, false};
     const u32 usable_w = w - kThemeSwatchScrollBarReserve;
-    const u32 btn_w = (usable_w - kLangA11yToggleGap) / kLangA11yToggleCount;
+    const u32 btn_w = (usable_w - kLangA11yToggleGap) / kLangA11yToggleCols;
     if (btn_w < 16U)
         return SwatchCardPlacement{0, 0, 0U, 0U, false};
-    const i64 sx = static_cast<i64>(x) + static_cast<i64>(idx * (btn_w + kLangA11yToggleGap));
-    const i64 sy = static_cast<i64>(body_y0) + static_cast<i64>(LangA11yVirtualY() + 16U) - static_cast<i64>(scroll_y);
+    const u32 col = idx % kLangA11yToggleCols;
+    const u32 row = idx / kLangA11yToggleCols;
+    const i64 sx = static_cast<i64>(x) + static_cast<i64>(col * (btn_w + kLangA11yToggleGap));
+    const i64 sy = static_cast<i64>(body_y0) +
+                   static_cast<i64>(LangA11yVirtualY() + 16U + row * (kLangA11yToggleH + kLangA11yToggleGap)) -
+                   static_cast<i64>(scroll_y);
     return SwatchCardPlacement{static_cast<i32>(sx), static_cast<i32>(sy), btn_w, kLangA11yToggleH, true};
 }
 
@@ -344,7 +361,10 @@ void RefreshLocalizedChromeLabels()
     AppendStr(g_disp_footer, static_cast<u32>(sizeof(g_disp_footer)), &fo, ": L  ");
     AppendStr(g_disp_footer, static_cast<u32>(sizeof(g_disp_footer)), &fo,
               duetos::i18n::LookupString(loc, duetos::i18n::MsgId::AccessScreenReader));
-    AppendStr(g_disp_footer, static_cast<u32>(sizeof(g_disp_footer)), &fo, ": R  [-/+]: bright");
+    AppendStr(g_disp_footer, static_cast<u32>(sizeof(g_disp_footer)), &fo, ": R  ");
+    AppendStr(g_disp_footer, static_cast<u32>(sizeof(g_disp_footer)), &fo,
+              duetos::i18n::LookupString(loc, duetos::i18n::MsgId::AccessOnScreenKeyboard));
+    AppendStr(g_disp_footer, static_cast<u32>(sizeof(g_disp_footer)), &fo, ": O  [-/+]: bright");
     g_disp_footer[fo] = '\0';
 }
 
@@ -376,7 +396,7 @@ u32 EnsureSettingsA11yCheckboxRegistered(bool* out_created_window = nullptr)
     }
     if (a11y.ResolveNode(win_id, kSettingsScreenReaderWidgetId) == kInvalidNodeId)
     {
-        const u32 states = a11y.IsScreenReaderEnabled() ? kA11yStateChecked : kA11yStateNone;
+        const u32 states = duetos::i18n::UiNarratorOutputEnabled() ? kA11yStateChecked : kA11yStateNone;
         const char* sr_lbl =
             duetos::i18n::LookupString(duetos::i18n::GetSessionLocale(0U), duetos::i18n::MsgId::AccessScreenReader);
         if (a11y.RegisterWidget(win_id, kSettingsScreenReaderWidgetId, A11yRole::CheckBox, sr_lbl,
@@ -384,6 +404,18 @@ u32 EnsureSettingsA11yCheckboxRegistered(bool* out_created_window = nullptr)
         {
             (void)a11y.BindLocalizedLabel(win_id, kSettingsScreenReaderWidgetId, 0U,
                                           duetos::i18n::MsgId::AccessScreenReader);
+        }
+    }
+    if (a11y.ResolveNode(win_id, kSettingsOskWidgetId) == kInvalidNodeId)
+    {
+        const u32 states = duetos::drivers::video::OskIsVisible() ? kA11yStateChecked : kA11yStateNone;
+        const char* osk_lbl =
+            duetos::i18n::LookupString(duetos::i18n::GetSessionLocale(0U), duetos::i18n::MsgId::AccessOnScreenKeyboard);
+        if (a11y.RegisterWidget(win_id, kSettingsOskWidgetId, A11yRole::CheckBox, osk_lbl, A11yRect{0, 26, 180U, 20U},
+                                states) != kInvalidNodeId)
+        {
+            (void)a11y.BindLocalizedLabel(win_id, kSettingsOskWidgetId, 0U,
+                                          duetos::i18n::MsgId::AccessOnScreenKeyboard);
         }
     }
     if (out_created_window != nullptr)
@@ -396,7 +428,7 @@ u32 EnsureSettingsA11yCheckboxRegistered(bool* out_created_window = nullptr)
 void CycleSettingsDisplayLocale(bool emit_cue = true)
 {
     const duetos::i18n::LocaleId cur = duetos::i18n::GetSessionLocale(0U);
-    const u32 next_idx = (static_cast<u32>(cur) + 1U) % duetos::i18n::kLocaleCount;
+    const u32 next_idx = static_cast<u32>(duetos::i18n::NextUiSelectableLocale(cur));
     (void)EnsureSettingsA11yCheckboxRegistered();
     (void)duetos::i18n::ApplySettingsLocaleSelection(0U, kSettingsLocaleTags[next_idx], true);
     (void)duetos::i18n::UiDrainNarrationsToCue(emit_cue);
@@ -415,19 +447,52 @@ void CycleSettingsDisplayLocale(bool emit_cue = true)
 
 void ToggleSettingsDisplayScreenReader(bool emit_cue = true)
 {
+    // "Screen reader" as the user sees it is narrator output: the caption
+    // strip. The compositor's utterance queue is on from boot, so keying the
+    // toggle off that flag made the first press turn everything OFF. On now
+    // means queue on + captions on; Off turns captions off and leaves the
+    // queue (and its audio cues) at the boot default.
     auto& a11y = duetos::accessibility::GlobalA11yCompositor();
-    const bool next_enabled = !a11y.IsScreenReaderEnabled();
+    const bool next_enabled = !duetos::i18n::UiNarratorOutputEnabled();
     const u32 win_id = EnsureSettingsA11yCheckboxRegistered();
-    (void)a11y.SyncScreenReaderToggle(win_id, kSettingsScreenReaderWidgetId, next_enabled);
     if (next_enabled)
     {
+        duetos::i18n::UiSetNarratorOutputEnabled(true);
+        // Forces the queue on, checks the box and queues the announcement,
+        // which the drain below publishes as the first caption.
+        (void)a11y.SyncScreenReaderToggle(win_id, kSettingsScreenReaderWidgetId, true);
+        (void)duetos::i18n::UiNotifyWidgetFocused(win_id, kSettingsScreenReaderWidgetId,
+                                                  duetos::accessibility::A11yRole::CheckBox, "Screen reader");
         (void)duetos::i18n::UiDrainNarrationsToCue(emit_cue);
+    }
+    else
+    {
+        duetos::i18n::UiSetNarratorOutputEnabled(false);
+        (void)a11y.SetWidgetStates(win_id, kSettingsScreenReaderWidgetId, duetos::accessibility::kA11yStateNone);
+        (void)duetos::i18n::UiDrainNarrationsToCue(false);
     }
     RefreshLocalizedChromeLabels();
     if (emit_cue)
     {
         duetos::drivers::video::NotifyShow(next_enabled ? "Screen Reader: On" : "Screen Reader: Off");
     }
+}
+
+// Settings entry point for the on-screen keyboard: the O key and the
+// clickable toggle both land here. The toggle itself (toast + serial line) is
+// OskToggleWithNotice, shared with Ctrl+Alt+O and the menu action. The caller
+// (SettingsFeedChar / the mouse reader) holds CompositorLock.
+void ToggleSettingsDisplayOsk(bool emit_cue = true)
+{
+    using duetos::accessibility::kA11yStateChecked;
+    using duetos::accessibility::kA11yStateNone;
+    const u32 win_id = EnsureSettingsA11yCheckboxRegistered();
+    const bool on = duetos::drivers::video::OskToggleWithNotice(emit_cue);
+    (void)duetos::accessibility::GlobalA11yCompositor().SetWidgetStates(win_id, kSettingsOskWidgetId,
+                                                                        on ? kA11yStateChecked : kA11yStateNone);
+    // Publish the state change as a caption (non-blocking: the caller holds
+    // CompositorLock).
+    (void)duetos::i18n::UiDrainNarrationsDeferred();
 }
 
 void BindSettingsDisplayOnce()
@@ -486,10 +551,14 @@ void AppendDec(char* out, u32 cap, u32* o, u64 v)
 
 void AppendStr(char* out, u32 cap, u32* o, const char* s)
 {
+    const char* const src = s;
     while (*s != '\0' && *o + 1 < cap)
     {
         out[(*o)++] = *s++;
     }
+    // Cut by the cap: do not leave half a UTF-8 sequence in the label.
+    const u32 copied = static_cast<u32>(s - src);
+    *o -= copied - duetos::util::Utf8BackOffToBoundary(src, copied);
 }
 
 void DrawSwatchCard(const ThemeSwatchCard& card, const SwatchCardPlacement& r, const AppThemeSurface& surf, u32 clip_y0,
@@ -973,7 +1042,7 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
         using duetos::drivers::video::FramebufferFillRoundRect;
 
         const duetos::i18n::LocaleId loc = duetos::i18n::GetSessionLocale(0U);
-        const bool sr_on = duetos::accessibility::GlobalA11yCompositor().IsScreenReaderEnabled();
+        const bool sr_on = duetos::i18n::UiNarratorOutputEnabled();
         const ImeMode ime_mode = duetos::i18n::GlobalImeInputBridge().GetSessionImeMode(0U);
         const u32 lang_vy = LangA11yVirtualY();
 
@@ -993,13 +1062,27 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
         AppendStr(loc_btn_lbl, static_cast<u32>(sizeof(loc_btn_lbl)), &lo, duetos::i18n::LocaleTag(loc));
         loc_btn_lbl[lo] = '\0';
 
+        // OSK toggle: localized label when it fits the button, else "OSK".
+        const bool osk_on = duetos::drivers::video::OskIsVisible();
+        char osk_btn_lbl[64];
+        u32 ko = 0U;
+        AppendStr(osk_btn_lbl, static_cast<u32>(sizeof(osk_btn_lbl)), &ko,
+                  duetos::i18n::LookupString(loc, duetos::i18n::MsgId::AccessOnScreenKeyboard));
+        AppendStr(osk_btn_lbl, static_cast<u32>(sizeof(osk_btn_lbl)), &ko, osk_on ? ": On" : ": Off");
+        osk_btn_lbl[ko] = '\0';
+        const SwatchCardPlacement osk_rect = ComputeLangA11yToggleRect(x, body_y0, w, kLangA11yToggleOsk, scroll_y);
+        const bool osk_lbl_fits =
+            osk_rect.valid && ChromeTextMeasure(ChromeTextRole::Caption, osk_btn_lbl) + 8U <= osk_rect.w;
+
         const char* lang_labels[kLangA11yToggleCount] = {
             loc_btn_lbl,
             sr_on ? "Reader: On" : "Reader: Off",
+            osk_lbl_fits ? osk_btn_lbl : (osk_on ? "OSK: On" : "OSK: Off"),
         };
         const bool lang_on[kLangA11yToggleCount] = {
             loc != duetos::i18n::LocaleId::EnUs,
             sr_on,
+            osk_on,
         };
 
         for (u32 i = 0U; i < kLangA11yToggleCount; ++i)
@@ -1049,9 +1132,11 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
         o = 0U;
         AppendStr(line, static_cast<u32>(sizeof(line)), &o, "IME: ");
         AppendStr(line, static_cast<u32>(sizeof(line)), &o, mode_name);
-        AppendStr(line, static_cast<u32>(sizeof(line)), &o, "  L: cycle locale  R: screen reader");
+        AppendStr(line, static_cast<u32>(sizeof(line)), &o, "  L: locale  R: reader  O: keyboard");
         line[o] = '\0';
-        draw_scrolled_line(lang_vy + 16U + kLangA11yToggleH + 4U, ChromeTextRole::Caption, x, line, dim);
+        draw_scrolled_line(lang_vy + 16U + kLangA11yToggleRows * kLangA11yToggleH +
+                               (kLangA11yToggleRows - 1U) * kLangA11yToggleGap + 4U,
+                           ChromeTextRole::Caption, x, line, dim);
     }
 
     // Vertical scroll indicator when Display content overflows the viewport.
@@ -1355,13 +1440,17 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
         g_pressed_lang_a11y_toggle = kLangA11yToggleCount;
         if (was_lang_tg < kLangA11yToggleCount && hit_lang_a11y_toggle == was_lang_tg)
         {
-            if (hit_lang_a11y_toggle == 0U)
+            if (hit_lang_a11y_toggle == kLangA11yToggleLocale)
             {
                 CycleSettingsDisplayLocale(true);
             }
-            else if (hit_lang_a11y_toggle == 1U)
+            else if (hit_lang_a11y_toggle == kLangA11yToggleReader)
             {
                 ToggleSettingsDisplayScreenReader(true);
+            }
+            else if (hit_lang_a11y_toggle == kLangA11yToggleOsk)
+            {
+                ToggleSettingsDisplayOsk(true);
             }
             changed = true;
         }
@@ -1499,6 +1588,11 @@ bool Key(char c)
         ToggleSettingsDisplayScreenReader(true);
         return true;
     }
+    if (c == 'o' || c == 'O')
+    {
+        ToggleSettingsDisplayOsk(true);
+        return true;
+    }
     return false;
 }
 
@@ -1553,16 +1647,80 @@ void SettingsDisplaySelfTest()
         const duetos::i18n::LocaleId saved_locale = duetos::i18n::GetSessionLocale(0U);
         const bool had_session_override = duetos::i18n::HasSessionLocale(0U);
         const auto saved_ime_mode = duetos::i18n::GlobalImeInputBridge().GetSessionImeMode(0U);
-        const bool saved_sr = duetos::accessibility::GlobalA11yCompositor().IsScreenReaderEnabled();
+        const bool saved_sr = duetos::i18n::UiNarratorOutputEnabled();
+        const bool saved_sr_queue = duetos::accessibility::GlobalA11yCompositor().IsScreenReaderEnabled();
         bool created_a11y_win = false;
         const u32 a11y_win_id = EnsureSettingsA11yCheckboxRegistered(&created_a11y_win);
 
         if (LangA11yVirtualY() < AeroStudioVirtualY() + kAeroStudioSectionH)
             ok = false;
-        const SwatchCardPlacement loc_btn = ComputeLangA11yToggleRect(0U, body_y0, 264U, 0U, 0U);
-        const SwatchCardPlacement sr_btn = ComputeLangA11yToggleRect(0U, body_y0, 264U, 1U, 0U);
+        const SwatchCardPlacement loc_btn = ComputeLangA11yToggleRect(0U, body_y0, 264U, kLangA11yToggleLocale, 0U);
+        const SwatchCardPlacement sr_btn = ComputeLangA11yToggleRect(0U, body_y0, 264U, kLangA11yToggleReader, 0U);
         if (!loc_btn.valid || !sr_btn.valid || loc_btn.x + static_cast<i32>(loc_btn.w) >= sr_btn.x)
             ok = false;
+
+        // On-screen keyboard reachability. Every entry point a user has
+        // besides Ctrl+Alt+O must flip the OSK: the clickable Settings
+        // toggle (driven through the real mouse handler at a scroll offset
+        // that puts the button inside the 264x270 body), the O key, and
+        // menu action kMenuActionToggleOsk through the real dispatcher.
+        // The a11y CheckBox must follow. Leaves the OSK as it found it.
+        {
+            using duetos::accessibility::kA11yStateChecked;
+            using duetos::accessibility::kInvalidNodeId;
+            using duetos::drivers::video::OskIsVisible;
+            auto& a11y = duetos::accessibility::GlobalA11yCompositor();
+            const bool osk_was = OskIsVisible();
+            bool osk_ok = true;
+
+            u32 total_h = 0, metrics_view_h = 0;
+            Metrics(264U, 270U, &total_h, &metrics_view_h);
+            const u32 osk_scroll = (total_h > view_h) ? (total_h - view_h) : 0U;
+            SettingsSetPanelScrollY(Panel::Display, osk_scroll);
+            const SwatchCardPlacement osk_btn =
+                ComputeLangA11yToggleRect(0U, body_y0, 264U, kLangA11yToggleOsk, osk_scroll);
+            const SwatchCardPlacement osk_btn0 = ComputeLangA11yToggleRect(0U, body_y0, 264U, kLangA11yToggleOsk, 0U);
+            if (!osk_btn.valid || !osk_btn0.valid || osk_btn.y < static_cast<i32>(body_y0) ||
+                static_cast<i64>(osk_btn.y) + static_cast<i64>(osk_btn.h) > static_cast<i64>(body_y1) ||
+                osk_btn0.y < sr_btn.y + static_cast<i32>(sr_btn.h))
+            {
+                osk_ok = false;
+            }
+            else
+            {
+                const u32 ocx = static_cast<u32>(osk_btn.x) + osk_btn.w / 2U;
+                const u32 ocy = static_cast<u32>(osk_btn.y) + osk_btn.h / 2U;
+                Mouse(0U, 0U, 264U, 270U, ocx, ocy, true, false, true);
+                Mouse(0U, 0U, 264U, 270U, ocx, ocy, false, true, false);
+                if (OskIsVisible() == osk_was)
+                    osk_ok = false;
+                duetos::accessibility::A11yNode osk_node{};
+                const u32 osk_node_id = a11y.ResolveNode(a11y_win_id, kSettingsOskWidgetId);
+                if (osk_node_id == kInvalidNodeId || !duetos::accessibility::GetNode(osk_node_id, &osk_node) ||
+                    ((osk_node.states & kA11yStateChecked) != 0U) != OskIsVisible())
+                    osk_ok = false;
+            }
+            SettingsSetPanelScrollY(Panel::Display, 0U);
+
+            if (!Key('o') || OskIsVisible() != osk_was)
+                osk_ok = false;
+
+            duetos::core::DispatchMenuAction(duetos::core::kMenuActionToggleOsk, 0U, 0U);
+            if (OskIsVisible() == osk_was)
+                osk_ok = false;
+            duetos::core::DispatchMenuAction(duetos::core::kMenuActionToggleOsk, 0U, 0U);
+            if (OskIsVisible() != osk_was)
+                osk_ok = false;
+
+            if (OskIsVisible() != osk_was)
+                (void)duetos::drivers::video::OskToggleWithNotice(false);
+            duetos::drivers::video::NotifyShow(nullptr);
+            if (!osk_ok)
+            {
+                ok = false;
+                SerialWrite("[settings-display-selftest] osk reachability leg FAILED\n");
+            }
+        }
 
         if (ok)
         {
@@ -1570,13 +1728,28 @@ void SettingsDisplaySelfTest()
             if (duetos::i18n::GetSessionLocale(0U) == saved_locale)
                 ok = false;
             ToggleSettingsDisplayScreenReader(false);
-            if (duetos::accessibility::GlobalA11yCompositor().IsScreenReaderEnabled() == saved_sr)
+            if (duetos::i18n::UiNarratorOutputEnabled() == saved_sr)
                 ok = false;
+            // Turning it on must publish a caption: the toggle's own
+            // announcement is the first thing a screen-reader user gets.
+            if (!saved_sr)
+            {
+                char cap_text[duetos::accessibility::kUtteranceTextCap] = {};
+                if (!duetos::i18n::UiGetNarrationCaption(cap_text, sizeof(cap_text)))
+                {
+                    ok = false;
+                    SerialWrite("[settings-display-selftest] narrator caption leg FAILED\n");
+                }
+            }
         }
 
         // Restore saved locale, IME mode, screen reader toggle, and temporary a11y window.
         (void)duetos::accessibility::GlobalA11yCompositor().SyncScreenReaderToggle(
-            a11y_win_id, kSettingsScreenReaderWidgetId, saved_sr);
+            a11y_win_id, kSettingsScreenReaderWidgetId, saved_sr_queue);
+        duetos::i18n::UiSetNarratorOutputEnabled(saved_sr);
+        (void)duetos::accessibility::GlobalA11yCompositor().SetWidgetStates(
+            a11y_win_id, kSettingsScreenReaderWidgetId,
+            saved_sr ? duetos::accessibility::kA11yStateChecked : duetos::accessibility::kA11yStateNone);
         if (had_session_override)
         {
             (void)duetos::i18n::SetSessionLocale(0U, saved_locale);

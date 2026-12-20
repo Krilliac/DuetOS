@@ -17694,3 +17694,97 @@ Rejected:
 Rejected:
 - Deleting the HMAC helpers: eight host and boot self-tests exercise the parser through them.
 - An SystemUpdate key doubling as package key: separate domains so one key compromise does not cross.
+## 2026-12-19 - Accessibility, i18n and shortcuts (L06-a11y-i18n-shortcuts)
+
+### Screenshot chords: Ctrl+Alt+P is BMP, Ctrl+Alt+Shift+P is TGA
+
+Ctrl+Alt+T stays the desktop/TTY flip. The TGA capture was bound to the same chord later in the `KbdReaderTask` first-match chain, so it never ran; it now lives on Ctrl+Alt+Shift+P and the BMP chord requires `!shift`. Both handlers leave the toast to `ScreenshotCapture` / `ScreenshotCaptureTga`, which already name the file or the failure reason (the handler's generic toast used to overwrite it). `tools/test/test-hotkey-shadow-contract.py` (ctest `hotkey_chord_shadow`) fails when a later pure modifier+key chord in the same block is implied by an earlier one whose handler exits, and when it parses fewer than 15 chords.
+
+Rejected:
+- Exposing TGA only through a new menu action id: a new action-band entry for one caller, and the keyboard chord would stay dead.
+- Comparing every chord in the file against every earlier one: the same chord is legitimately reused inside different window-gated blocks (Ctrl+S in Notes and Calendar).
+
+### On-screen keyboard: Ctrl+Alt+O, menu action 51, and keys go through the keyboard queue
+
+The OSK had paint and mouse routing but no caller of `OskShow` / `OskToggle`. It now opens from Ctrl+Alt+O, menu action 51 (`kMenuActionToggleOsk`: Start menu root, desktop menu, Aero Start all-apps) and Settings > Display (clickable toggle and the O key). All paths call `OskToggleWithNotice`, so the toast and the `[ui] osk on|off` line cannot drift.
+
+The default sink injects `input::KeyEvent`s with `KeyboardInjectEvent` instead of calling the shell and terminal directly. OSK keys therefore reach the hotkey chain, the IME and whichever app is active, exactly like a physical key. Consequence: Esc on the OSK is delivered as Esc (it used to hide the OSK); with a sticky modifier armed it only cancels the modifier.
+
+Rejected:
+- Keeping the direct shell/terminal sink and adding per-app feeds: every new app would need its own OSK branch, and chords would never work.
+- A Start > SYSTEM submenu row: that submenu is at the renderer's 12-row cap.
+- Hiding the OSK from `a11y.osk=0` on restore: hidden is the boot default, and `OskHide` drops a framebuffer snapshot, which the restore path (no CompositorLock) must not do.
+
+GAP: while the GUI login gate is up the compositor paints only the login screen, so the OSK cannot be used to type a password.
+
+### Locale and accessibility state persist in SESSION.CFG; no `ime.mode` key
+
+`i18n.locale` (written only when the session has an explicit locale; applied only for an exact canonical tag), `a11y.screen_reader`, `a11y.osk` (show only) and `a11y.magnifier` ride the existing 1 Hz payload-compare autosave. The Settings toggles do not save directly: they run under CompositorLock and a FAT32 write must not.
+
+`a11y.screen_reader` stores narrator output (what the Settings toggle shows), not the compositor's utterance-queue flag, which is on from boot and is not a user setting.
+
+Rejected:
+- An `ime.mode` key: the IME mode changes only through `ApplySettingsLocaleSelection(..., sync_ime_mode=true)`, so the locale key already restores it; a second key could only disagree with the first.
+- Mapping an unknown locale tag to en-US: a newer build's tag would silently reset the user's locale on a downgrade.
+
+### One shortcut table for F1 Help and the console quick reference
+
+`kernel/apps/shortcut_table.h` is the only list. `help.cpp` and `PrintShortcutHelp` render it. The two hand-written lists had drifted from each other and from the handlers.
+
+Rejected:
+- Generating the table from the handlers: chords are open-coded predicates in `KbdReaderTask` and per-app `FeedKey`s; there is no registry to generate from, and building one is a redesign of input routing.
+
+### UTF-8 in the text path: decode at draw time, Latin-1 fallback per byte
+
+Every 8x8 string draw and measure steps through `Font8x8NextCell` / `Font8x8CellCount`; the TTF measure and draw decode with the same `util::Utf8DecodeNext`. One code point is one glyph. A byte that is not part of a well-formed sequence is drawn as its Latin-1 glyph, so callers that pass raw Latin-1 bytes (CharMap cells) are unchanged. Byte-bounded copies that feed the renderer back off to a code-point boundary (`Utf8BackOffToBoundary`).
+
+`util/utf8.h` is separate from `util/unicode.h` on purpose: `Utf8Decode` there is strict (returns 0 on malformed input, used by filesystem and Win32 conversion) and lives in a .cpp; drawing needs "always advance, always draw something", constexpr, header-only.
+
+IME commits reach app buffers by code point (`UiFeedImeCommitAscii`): ASCII is fed, a non-ASCII code point is dropped whole. Before, its bytes were fed one at a time into ASCII-only buffers.
+
+`ja-JP` is not offered by the Settings locale cycle (`NextUiSelectableLocale`): see "Fallback fonts" below for why it stays out even with kana and kanji glyphs in the tree.
+
+Rejected:
+- Refactoring the framebuffer blit to take code points: every code point that has an 8x8 glyph is below U+0100, so mapping it back to the byte the existing per-char draw takes changes only the loops' character source.
+- Folding UTF-8 to Latin-1 in each caller (captions, tooltips): the renderer is the one place every string passes through.
+- Making Notes UTF-8-aware now: code-point cursor and persist filter in a file another lane owns, with no glyphs to show for kana yet.
+
+### Screen reader output is an on-screen caption strip, off by default
+
+With narrator output on, each drain publishes the drained utterances as one caption; `DesktopCompose` paints it for 5 s as a fixed high-contrast strip above the OSK when that is up, else above the taskbar (no reserve when the taskbar is docked at the top). The Settings toggle now means "queue on + captions on"; keyed off the compositor flag (on from boot) its first press used to turn everything off. Lock and logout clear the caption.
+
+Apps report through `UiNotifyWidgetFocused` / `UiNotifyWidgetValueChanged`, which register a widget on demand, never rename an existing one, use the non-blocking deferred drain (callers hold CompositorLock) and do nothing while narrator output is off.
+
+Rejected:
+- Mirroring narration to COM1: COM1 is another session's line, and narration carries file names and typed text. Nothing mirrors the text: the drain logs the byte count only (see below).
+- Speech now: there is no TTS engine in the tree, and the candidates that are easy to drop in are GPL.
+- Using the compositor's screen-reader flag as the single switch with a default of off: it changes the audio-cue behaviour of every default boot and the restore contract of `ImeA11yLiveHooksSelfTest`.
+
+### Fallback fonts: Noto subsets behind one face-resolution rule
+
+Owner decision 17. Two subsets are embedded and registered at boot as fallback faces: Noto Sans (Latin-1 Supplement, Latin Extended, Greek, Cyrillic, punctuation; 143 KiB) and Noto Sans JP at weight 400 (kana, CJK punctuation, full-width forms, 115 kanji; 92 KiB). `TtfResolveFace(primary, cp)` returns the first face that can draw the code point, and both `TtfMeasureString` and `TtfDrawStringFont` go through it, so measure and paint use the same advance.
+
+"Can draw" means the cmap maps the code point to a real glyph whose outline is simple or empty. That rule found a bug that predates this work: Liberation Sans stores accented Latin letters as composite glyphs, the parser refuses composites, and TTF themes drew a blank em where the letter belongs. They now come from the Noto Sans subset.
+
+The 8x8 string draws ask the same fonts for one glyph per cell when the ROM font has none; a box is left only for code points no font has. Layout is unchanged (still one cell per code point). The IME overlay and the narrator caption draw kana and kanji two cells wide, 12 / 16 px tall, which is the width they already reserved.
+
+The fonts are built by `tools/build/subset-fallback-fonts.py` and checked in; the build does not need the tool. The tool decomposes composites, merges overlapping contours (the rasteriser fills even-odd, so an overlap becomes a hole; a variable-font instance is full of them), renames the family (the Noto Sans JP licence reserves a font name), and refuses to write a glyph beyond the rasteriser's point / contour / edge scratch. The kanji set is derived, not hand-kept: every kanji in a kernel source string plus `cjk-common.txt`.
+
+`ja-JP` still stays out of the Settings locale cycle. Most app text is the 8x8 path at scale 1, where a kanji gets 8 px; the host test prints that glyph and it cannot be read. Offering the locale would trade boxes for smudges.
+
+Rejected:
+- A fallback branch in `chrome_text.cpp` only: the bitmap themes and every app that draws 8x8 strings would still show boxes, and measure would need its own copy of the rule.
+- A composite-glyph decoder in the parser instead of a Latin fallback: it fixes the accents but needs component transforms and a recursion bound in the kernel, and the fallback font is needed for coverage anyway.
+- `pyftsubset` output as is: composites and overlaps are both things this rasteriser draws wrongly.
+- An 8x8 kana bitmap block: no licence-clean source in the tree, and it does nothing for kanji.
+- Shipping the full Noto Sans JP: 9.1 MiB in the kernel image when the kernel sources use 51 kanji.
+
+### Narration is not logged, and secret text is not spoken
+
+From the security review of 59303f698. The drain logged each utterance's text at Debug level. Narration carries file names and typed text, a debug preset starts at Debug, and the klog ring is readable from other sessions, so the drain now logs the byte count only. A contract test forbids any string-valued `KLOG_*` in the three a11y sources.
+
+The only path that speaks typed characters is the IME hook. It quotes the composed text only while the key loop has declared the focused window a plain text editor (Notes). The default, and the state after any reset, is "N characters hidden": a window that is not declared can hold a secret (the terminal at a `passwd` argument, a browser form). `kA11yStateProtected` gives apps a password-field role whose value is stored as `*` and spoken as a count; nothing uses it yet, the GUI login gate is not in the a11y tree and its keys never reach the IME.
+
+Rejected:
+- Asking the shell whether the line being typed has a secret argument: the terminal window talks to a ring-3 shell through a PTY, so the kernel key loop cannot see the line; an allow-list of plain editors fails closed instead.
+- Keeping the text in the log at a new "Trace" level: any level that can be turned on at runtime has the same reader.

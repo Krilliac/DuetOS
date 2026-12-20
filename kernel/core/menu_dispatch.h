@@ -48,6 +48,11 @@
 namespace duetos::core
 {
 
+// System-shortcut band (50..59): toggle the on-screen keyboard. Named because
+// three tables carry it (Start menu root, desktop menu, Aero Start "all apps")
+// and the Settings self-test dispatches it.
+inline constexpr duetos::u32 kMenuActionToggleOsk = 51;
+
 // Print the F1 / "HELP" menu-item quick-reference text to the
 // framebuffer console. ASCII only because the bitmap font maps
 // lowercase to uppercase. Called from F1 and from the Start

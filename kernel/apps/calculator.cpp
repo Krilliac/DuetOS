@@ -12,6 +12,7 @@
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/theme.h"
+#include "i18n/live_ui_hooks.h"
 
 namespace duetos::apps::calculator
 {
@@ -915,7 +916,23 @@ void HandleReciprocal()
         RecordUnaryTape("1/", cur);
 }
 
-void DispatchKey(char k)
+// Accessible id of the display line inside the calculator window.
+constexpr u32 kCalcA11yWidgetDisplay = 1u;
+
+// Tell the screen reader what the display now shows. A no-op while
+// narrator output is off or before the window exists. Runs on the caller's
+// thread (the key loop or the mouse loop, both under CompositorLock); the
+// hook only takes leaf spinlocks and drains without blocking.
+void ReportDisplayToNarrator()
+{
+    if (g_state.handle == duetos::drivers::video::kWindowInvalid)
+        return;
+    (void)duetos::i18n::UiNotifyWidgetValueChanged(duetos::drivers::video::WindowPublicHandle(g_state.handle),
+                                                   kCalcA11yWidgetDisplay, duetos::accessibility::A11yRole::Label,
+                                                   "Display", g_state.display);
+}
+
+void DispatchKeyCore(char k)
 {
     if (k >= '0' && k <= '9')
         HandleDigit(k);
@@ -959,6 +976,13 @@ void DispatchKey(char k)
         HandleFactorial();
     else if (k == 'r' || k == 'R')
         HandleReciprocal();
+}
+
+// Every key, typed or clicked, comes through here.
+void DispatchKey(char k)
+{
+    DispatchKeyCore(k);
+    ReportDisplayToNarrator();
 }
 
 // One free-function per on-screen button. AppButton::on_click is a

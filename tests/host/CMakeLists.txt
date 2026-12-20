@@ -8283,3 +8283,56 @@ add_test(NAME linux_ipc_scope_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_
 add_host_test(local_presence_l19)
 add_test(NAME seal_floor_registration_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-seal-floor-registration-contract.py")
 add_test(NAME presence_remote_input_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-presence-remote-input-contract.py")
+
+# L06-a11y-i18n-shortcuts: a desktop hotkey chord that an earlier chord in the
+# same first-match chain always claims is dead (Ctrl+Alt+T was bound twice).
+# The script runs its fixture self-test before the real scan.
+add_test(
+    NAME hotkey_chord_shadow
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-hotkey-shadow-contract.py"
+            "${CMAKE_SOURCE_DIR}/../../kernel/core/boot_tasks.cpp"
+)
+
+# L06: the one shortcut reference table (F1 Help + console quick reference).
+add_host_test(shortcut_table_l06)
+
+# L06: OSK keys reach the kernel keyboard queue as letter + modifier bits.
+add_host_test(osk_reachability_l06)
+target_compile_definitions(test_osk_reachability_l06 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_osk_reachability_l06 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/osk.cpp")
+
+# L06: Help surfaces share one table; screenshot chords are disjoint; the OSK
+# has callers outside osk.cpp; locale / accessibility keys are persisted.
+add_test(
+    NAME a11y_shortcut_wiring_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-a11y-shortcut-wiring-contract.py"
+)
+
+# L06: UTF-8 in the 8x8 text path (decoder, shared string walk, catalog
+# coverage, truncation boundaries, Settings locale cycle).
+add_host_test(font8x8_utf8)
+target_compile_definitions(test_font8x8_utf8 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_font8x8_utf8
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/font8x8.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/i18n/locale_table.cpp"
+)
+
+# L06: the line Files speaks for the selected row, and the speak-once rule
+# (kernel/apps/files_a11y.h).
+add_host_test(files_a11y_l06)
+
+# L06: chrome fallback fonts (Noto subsets): coverage, face resolution,
+# measure / draw agreement and the one-glyph-per-cell draw the 8x8 text path
+# uses, against the real font files.
+add_host_test(ttf_fallback_l06)
+target_sources(test_ttf_fallback_l06 PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf_raster.cpp"
+)
+target_compile_definitions(test_ttf_fallback_l06 PRIVATE
+    DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
+)

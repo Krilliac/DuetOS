@@ -45,6 +45,11 @@ inline constexpr u32 kA11yStateFocused = 1u << 0;
 inline constexpr u32 kA11yStateChecked = 1u << 1;
 inline constexpr u32 kA11yStateDisabled = 1u << 2;
 inline constexpr u32 kA11yStateExpanded = 1u << 3;
+// Password / masked field. The node's value is stored as one `*` per
+// character from the moment the bit is set, and the narrator says "password
+// field" and the character count, never the characters. Clearing the bit
+// does not bring the text back.
+inline constexpr u32 kA11yStateProtected = 1u << 4;
 
 struct A11yRect
 {

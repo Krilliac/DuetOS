@@ -712,20 +712,18 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md); the wiki's KDF
   display; HDA audio output + capture (Wave 13) are live, and UAC 1.0/2.0
   descriptor parsing / class driver landed (Wave 19) but audio does not flow
   over USB because xHCI has no isochronous transfer path (open; backlog:
-  `drivers-net-usb:usb-audio-no-isoch`). The TGA screenshot handler is
-  unreachable: Ctrl+Alt+T is bound twice and the second binding never fires
-  (backlog: `apps-shell-ux:ctrl-alt-t-tga-dead`).
+  `drivers-net-usb:usb-audio-no-isoch`).
 - **Residual:** PDF and video container/codec viewers remain out of scope for v0.
 
 ### IME / non-Latin input
 
 - **Landed (Waves 20–22 — engine + overlay bridge + live keyboard hooks):** `kernel/drivers/input/ime.{h,cpp}` implements `DirectAscii`, `DeadKeyLatin`, and `RomajiKana` preedit + bounded candidate selection (`[i18n-ime-a11y-selftest] PASS`, Wave 20), Wave 21 adds per-session `ImeInputBridge` focus/overlay routing (`kernel/i18n/ime_input_bridge.{h,cpp}`, `[i18n-a11y-bridge-selftest] PASS`), and Wave 22 wires live PS/2 + xHCI keyboard events and compositor candidate overlay geometry via `kernel/i18n/live_ui_hooks.{h,cpp}`, `kernel/drivers/input/hid_keyboard.cpp`, and `kernel/core/boot_tasks.cpp` (`[ime-a11y-hooks-selftest] PASS`, `tests/host/test_ime_a11y_live_hooks_wave22.cpp`).
-- **Residual:** rich CJK/Hangul dictionary tables and ring-3 IME candidate window rendering. The glyph renderer is Latin-1 only (no UTF-8/CJK rendering, `font8x8.h`), so IME kana output does not display, and the IME mode is not persisted across reboot (backlog: `apps-shell-ux:utf8-not-rendered`, `apps-shell-ux:a11y-locale-not-persisted`).
+- **Residual:** rich CJK/Hangul dictionary tables and ring-3 IME candidate window rendering. Kana and kanji now have glyphs (Noto Sans JP subset behind the TTF fallback chain, 115 kanji; `userland/assets/fonts/README.md`) and are drawn 12-16 px tall in TTF chrome text, the IME overlay and the narrator caption. Still open: the 8x8 app text path gives a code point one 8-px cell, which is too small to read a kanji, so `ja-JP` is left out of the Settings locale cycle until that text gets a taller / double-width cell; non-ASCII IME commits are dropped before they reach the ASCII-only app buffers (next: a UTF-8 Notes buffer); the kanji set grows by adding code points to `cjk-common.txt` and re-running `tools/build/subset-fallback-fonts.py`.
 
 ### Locale / language switching
 
 - **Landed (Waves 20–22 — string catalog + live switcher + app migration):** `kernel/i18n/locale_table.{h,cpp}` provides a 5-locale (`en-US`/`es-ES`/`fr-FR`/`de-DE`/`ja-JP`) UTF-8 string catalog with BCP-47 fallback and per-session overrides (Wave 20), Wave 21 adds `ApplySettingsLocaleSelection` syncing per-session IME mode + `A11yCompositorBridge` localized label refresh (`kernel/i18n/ime_input_bridge.{h,cpp}`), and Wave 22 migrates core desktop apps (`notes.cpp`, `settings_display.cpp`, `devicemgr.cpp`, `terminal.cpp`, `tests/host/test_apps_i18n_terminal_wave22.cpp`) onto `i18n::LookupString`.
-- **Residual:** migrate remaining niche/utility app strings and add full RTL shaping. UTF-8 glyph rendering is missing (non-ASCII locale strings mis-render) and the selected locale is not persisted across reboot (backlog: `apps-shell-ux:utf8-not-rendered`, `apps-shell-ux:a11y-locale-not-persisted`).
+- **Residual:** migrate remaining niche/utility app strings and add full RTL shaping. `ja-JP` is not offered by the Settings locale cycle until 8x8 app text can draw kanji at a readable size (see the IME residual above; shell / programmatic setters still accept it).
 
 ### Disk installer — real-hardware boot verification
 
@@ -784,12 +782,7 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md); the wiki's KDF
 ### Accessibility — screen reader + on-screen keyboard
 
 - **Landed:** Magnifier, docked 4-layer On-Screen Keyboard (`kernel/drivers/video/osk.{h,cpp}`, `[osk-selftest] PASS`, Wave 19), AT-SPI-equivalent 64-node accessibility tree + screen-reader narrator queue (`kernel/accessibility/screen_reader.{h,cpp}`, `[i18n-ime-a11y-selftest] PASS`, Wave 20), Wave 21 `A11yCompositorBridge` (`kernel/accessibility/a11y_compositor.{h,cpp}`, `[i18n-a11y-bridge-selftest] PASS`), and Wave 22 live widget/window focus hooks + audio-cue narration draining (`kernel/i18n/live_ui_hooks.{h,cpp}`, `kernel/drivers/video/widget.cpp`, `[ime-a11y-hooks-selftest] PASS`, `tests/host/test_ime_a11y_live_hooks_wave22.cpp`).
-- **Built but not reachable/audible (2026-12-19):** `OskShow`/`OskToggle` have no
-  caller outside `osk.cpp`, so the OSK has no show trigger and cannot be used;
-  screen-reader narration produces only a chime (no speech or visible text) and
-  apps do not report focus/value (backlog: `apps-shell-ux:osk-unreachable`,
-  `apps-shell-ux:screen-reader-no-output`).
-- **Residual:** spoken phoneme/TTS synthesis engine over HDA/USB audio beyond tone cues.
+- **Residual:** spoken phoneme/TTS synthesis engine over HDA/USB audio beyond tone cues (the engine must not be GPL); until then narrator output is the on-screen caption strip only, with no serial / braille sink. App reports are per app and still thin: Calculator reports its display, Files the selected row, Notes focus entering the find box, Settings its toggle; other apps and other widgets report nothing yet. The OSK is not painted or clickable while the GUI login gate is up.
 
 ---
 
