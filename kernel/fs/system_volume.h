@@ -27,8 +27,10 @@
  * GAP: no hot-plug notification exists (no block-registration callback;
  * AHCI / NVMe / SD reattach and future USB storage never call Fat32Probe),
  * so a device registered after the settle window is only considered when
- * something (shell `mount`, the installer) probes it. The installer's GptProbe
- * holds the storage-pass mutex (fs/installer.cpp).
+ * something (shell `mount`, the installer) probes it. The installer holds the
+ * storage-pass mutex from before its GPT write until it returns, and works
+ * on the partition views its GptProbe registered (fs/installer.cpp), so no
+ * pass probes or selects over a half-built install.
  * Any other marker-carrying volume is never the system volume or ESP: it
  * stays mountable and writable for ordinary files, its reserved paths stay
  * gated (fs/system_reserved.h), and nothing is ever read from them.
@@ -214,7 +216,8 @@ void SystemVolumeLateStoragePass();
 void SystemVolumeStorageProbeAll();
 
 /// RAII hold of the storage-pass mutex for a caller that runs its own GPT /
-/// FAT32 probe-all (the boot thread's first storage probe). Not recursive:
+/// FAT32 probe-all (the boot thread's first storage probe) or must exclude
+/// every pass for a while (the installer, for the whole install). Not recursive:
 /// never call the two passes above inside it. Task context (sleeping lock).
 class SystemVolumeStoragePassScope
 {

@@ -805,6 +805,17 @@ bool CallerMaySpendInstallGrant()
     return core::AuthSnapshotAdminOnLine(session, line) && session.channel != core::AuthChannel::Remote;
 }
 
+// True when `view` is a live partition view of `disk` covering exactly the
+// inclusive range [first_lba, last_lba]: the GptProbe view the install takes
+// for a partition it just laid down.
+bool IsPartitionViewOf(u32 view, u32 disk, u64 first_lba, u64 last_lba)
+{
+    u32 parent = storage::kBlockHandleInvalid;
+    u64 first = 0;
+    return storage::BlockDevicePartitionOf(view, &parent, &first) && parent == disk && first == first_lba &&
+           storage::BlockDeviceSectorCount(view) == last_lba - first_lba + 1;
+}
+
 } // namespace
 
 Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const BootArtifacts* artifacts,
@@ -900,6 +911,26 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
 
     storage::BlockOwnedRegionAdd(block_handle, 0, disk_sectors, "installer-target");
 
+    // The install is a storage pass of its own: hold the storage-pass mutex
+    // (fs/system_volume.h) from before the GPT write until Install() returns.
+    // While it is held no other pass (the "sysvol-settle" task's late pass,
+    // a probe-all, the peexec / boot-exec volume waits) can GPT-probe the
+    // target, FAT32-probe its half-built partitions, or run a full-pass
+    // system-volume selection over volumes that carry no install record yet.
+    // Such a selection took the legacy (trust-on-first-use) migration and
+    // wrote SYSVOL.DAT into the new volumes mid-install, and the installer's
+    // later records then revoked it. The installer's own Fat32Probe runs only
+    // the single-device selection, which defers and never writes; the first
+    // full pass after release sees the install records and selects them.
+    // Destroyed after part_guard (declared later), so a failed install's
+    // partitions and volumes are torn down before any other pass can see
+    // them. Lock order: mutex -> install grant (a flag) / block spinlock,
+    // never the reverse; the grant is taken, and dropped, inside this hold.
+    // Nothing from here to the return takes the mutex again (it is not
+    // recursive): the GPT, FAT32, DuetFS, record and mount calls below never
+    // start a storage pass.
+    SystemVolumeStoragePassScope storage_pass;
+
     // Scoped, kernel-owned install grant, held across the GPT write ONLY (the
     // PMBR + GPT header are the writes the Production guard refuses). It is
     // bound to this disk, the generation validated above and THIS task (a
@@ -931,39 +962,49 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
         return Status::GptInitFailed;
     }
 
-    // Re-probe to refresh the in-memory Disk record + register
-    // partitions in the block layer for FAT32 to format. Without
-    // this, the next Fat32Format call would touch raw whole-disk
-    // LBAs instead of partition-relative LBAs.
-    // GptProbe uses static scratch: hold the storage-pass mutex so it cannot
-    // race the boot-time "sysvol-settle" task. The mutex is a sleeping lock
-    // held only across this probe; the install grant and the block layer's
-    // spinlock are never taken while it is waited on, so the order is
-    // mutex -> (block spinlock, briefly) with the grant only a flag in it.
+    // Re-probe to refresh the in-memory Disk record and register a
+    // partition view per entry in the block layer for FAT32 to format.
+    // Without this, the next Fat32Format call would touch raw whole-disk
+    // LBAs instead of partition-relative LBAs. (GptProbe's static scratch is
+    // covered by the storage-pass hold above.)
     u32 gpt_idx = 0;
-    bool probed = false;
-    {
-        SystemVolumeStoragePassScope storage_pass;
-        probed = gpt::GptProbe(block_handle, &gpt_idx);
-    }
-    if (!probed)
+    if (!gpt::GptProbe(block_handle, &gpt_idx))
     {
         core::Log(core::LogLevel::Error, "fs/installer", "Install: re-probe of fresh GPT failed");
         return Status::GptInitFailed;
     }
 
-    const u32 esp_handle = storage::PartitionBlockDeviceCreate("install_esp", block_handle, esp_first, esp_last);
-    const u32 sys_handle = storage::PartitionBlockDeviceCreate("install_sys", block_handle, sys_first, sys_last);
-    const u32 crash_handle =
-        storage::PartitionBlockDeviceCreate("install_crash", block_handle, crash_first, crash_last);
-    // From here every early return unregisters whatever was created (devices,
-    // probed FAT32 volumes, mounts). Declared after owned_guard, so it is
-    // destroyed first: the devices go before their owned-region rows.
+    // The install works on the partition views GptProbe just registered
+    // (table order: ESP, system, crash dump, as GptInitDisk laid them) and
+    // never registers views of its own. A second set over the same LBAs gave
+    // each partition two block devices; once a storage pass probed the
+    // GptProbe ones too, FAT32 adopted two Volumes per partition (two locks,
+    // two FAT caches, two allocation rovers) writing the same sectors, which
+    // corrupted the new ESP ("FAT link invalid", then the boot-skeleton
+    // write failure).
+    u32 views[3] = {storage::kBlockHandleInvalid, storage::kBlockHandleInvalid, storage::kBlockHandleInvalid};
+    for (u32 i = 0; i < 3; ++i)
+        (void)gpt::GptPartitionBlockHandle(gpt_idx, i, &views[i]);
+    const u32 esp_handle = views[0];
+    const u32 sys_handle = views[1];
+    const u32 crash_handle = views[2];
+    // From here every early return unregisters the views (devices, probed
+    // FAT32 volumes, mounts): they belong to this install's fresh table.
+    // Declared after owned_guard and storage_pass, so it is destroyed first:
+    // the devices go while the storage-pass mutex is still held and before
+    // their owned-region rows.
     InstallPartitionRollback part_guard(esp_handle, sys_handle, crash_handle);
     if (esp_handle == storage::kBlockHandleInvalid || sys_handle == storage::kBlockHandleInvalid ||
         crash_handle == storage::kBlockHandleInvalid)
     {
-        core::Log(core::LogLevel::Error, "fs/installer", "Install: PartitionBlockDeviceCreate failed");
+        core::Log(core::LogLevel::Error, "fs/installer", "Install: fresh GPT partition view missing");
+        return Status::PartitionRegisterFailed;
+    }
+    if (!IsPartitionViewOf(esp_handle, block_handle, esp_first, esp_last) ||
+        !IsPartitionViewOf(sys_handle, block_handle, sys_first, sys_last) ||
+        !IsPartitionViewOf(crash_handle, block_handle, crash_first, crash_last))
+    {
+        core::Log(core::LogLevel::Error, "fs/installer", "Install: fresh GPT partition views do not match the layout");
         return Status::PartitionRegisterFailed;
     }
 

@@ -93,6 +93,13 @@ struct Disk
     u32 sector_size;
     u8 disk_guid[kGuidBytes];
     Partition partitions[kMaxPartitionsPerDisk];
+    // The partition-view block device `GptProbe` registered for each entry
+    // and that view's BlockDeviceGeneration at registration. A failed
+    // register leaves kBlockHandleInvalid (drivers/storage/block.h) and
+    // generation 0. Read through `GptPartitionBlockHandle`, which also
+    // rejects a view that was unregistered (or its slot reused) since.
+    u32 partition_block_handles[kMaxPartitionsPerDisk];
+    u32 partition_block_generations[kMaxPartitionsPerDisk];
 };
 
 /// Parse the GPT on `block_handle`. On success, `*out_index` receives
@@ -119,6 +126,21 @@ u32 GptDiskCount();
 /// never trusts a partition table the handle no longer carries. Task context
 /// (reads the block registry under its spinlock).
 const Disk* GptDisk(u32 index);
+
+/// The partition-view block handle `GptProbe` registered for partition
+/// `part_index` (0-based, table order) of record `disk_index`. Returns true
+/// and writes `*out_handle` only while the record is live (`GptDisk`), the
+/// view registered, and the view still carries the block generation it was
+/// registered at (never unregistered, slot not reused). False otherwise,
+/// with `*out_handle` untouched.
+///
+/// A caller that needs a block device for a partition takes this view
+/// instead of registering a second one over the same LBAs: two devices over
+/// one range let the FAT32 layer adopt two `Volume`s (two locks, two FAT
+/// caches, two allocation rovers) that both write the same sectors.
+/// Serialised like `GptProbe` (the storage-pass mutex, fs/system_volume.h);
+/// task context (reads the block registry under its spinlock).
+bool GptPartitionBlockHandle(u32 disk_index, u32 part_index, u32* out_handle);
 
 /// Probe every currently-registered block device (captured up front so
 /// registered `<parent>p<N>` partitions are not recursively probed) for
