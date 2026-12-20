@@ -805,6 +805,8 @@ void TestConcurrentVolumeGuardVsForgetShutdownStress()
     std::atomic<bool> stop{false};
     std::atomic<u64> errors{0};
     std::atomic<u64> guarded_ops{0};
+    std::atomic<u64> reader_ops{0};
+    std::atomic<u64> writer_ops{0};
 
     auto reader_worker = [&](u32 wid)
     {
@@ -859,6 +861,7 @@ void TestConcurrentVolumeGuardVsForgetShutdownStress()
                 return;
             }
             (void)wid;
+            reader_ops.fetch_add(1u, std::memory_order_relaxed);
             guarded_ops.fetch_add(1u, std::memory_order_relaxed);
         }
     };
@@ -898,6 +901,7 @@ void TestConcurrentVolumeGuardVsForgetShutdownStress()
                 return;
             }
             ++iter;
+            writer_ops.fetch_add(1u, std::memory_order_relaxed);
             guarded_ops.fetch_add(1u, std::memory_order_relaxed);
         }
     };
@@ -908,8 +912,24 @@ void TestConcurrentVolumeGuardVsForgetShutdownStress()
     workers.emplace_back(writer_worker, 0u);
     workers.emplace_back(writer_worker, 1u);
 
-    for (int round = 0; round < 30; ++round)
+    // Keep the forget/shutdown/probe churn running until BOTH the minimum
+    // round count is done AND the workers have each completed guarded ops
+    // DURING that churn. A fixed round count alone assumes the workers get
+    // scheduled before the main thread finishes (false on a loaded CI box).
+    // The steady_clock deadline bounds the loop so a genuine starvation
+    // fails the progress EXPECTs below instead of hanging.
+    constexpr int kMinRounds = 30;
+    constexpr u64 kMinGuardedOps = 8u;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (int round = 0;; ++round)
     {
+        if (round >= kMinRounds && guarded_ops.load(std::memory_order_relaxed) >= kMinGuardedOps &&
+            reader_ops.load(std::memory_order_relaxed) > 0u && writer_ops.load(std::memory_order_relaxed) > 0u)
+        {
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline)
+            break;
         if ((round & 1) == 0)
         {
             EXPECT_TRUE(Fat32ForgetVolume(0u));
@@ -930,6 +950,8 @@ void TestConcurrentVolumeGuardVsForgetShutdownStress()
 
     EXPECT_EQ(errors.load(std::memory_order_relaxed), 0u);
     EXPECT_TRUE(guarded_ops.load(std::memory_order_relaxed) > 0u);
+    EXPECT_TRUE(reader_ops.load(std::memory_order_relaxed) > 0u);
+    EXPECT_TRUE(writer_ops.load(std::memory_order_relaxed) > 0u);
 
     (void)Fat32Shutdown();
     u64 tid = 0;
