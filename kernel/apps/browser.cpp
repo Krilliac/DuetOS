@@ -310,8 +310,7 @@ constinit u32 g_fetch_epoch = 0;
 // Caller holds CompositorLock.
 bool FetchEpochCurrentLocked(u32 epoch)
 {
-    (void)epoch;
-    return true;
+    return epoch == g_reset_epoch;
 }
 
 // SameSite initiator StartFetchFromPage hands to StartFetch (D-S8). Set and
@@ -9291,6 +9290,7 @@ void BrowserResetForLogout()
     ++g_reset_epoch;
     // Drop queued image misses and invalidate any image batch still running,
     // so a job cut for the previous user's page cannot publish after this.
+    ImageFetchCancelLocked();
     // All tabs down to one start-page tab. Every per-tab runtime is wiped
     // (URL, status and history strings, link table), not only released.
     for (u32 i = 0; i < kMaxTabs; ++i)
@@ -9346,7 +9346,18 @@ void BrowserResetForLogout()
     // image arena, so scrub the used extent and re-initialise it exactly as
     // RenderPage does, then empty every entry and the queued miss URLs.
     for (u32 i = 0; i < kImageCacheCap; ++i)
-        ScrubBytes(g_images.entries[i].url, sizeof(g_images.entries[i].url));
+    {
+        ScrubBytes(&g_images.entries[i], sizeof(g_images.entries[i]));
+        g_images.entries[i].used = false;
+        ScrubBytes(g_img_queue.urls[i], sizeof(g_img_queue.urls[i]));
+    }
+    g_images.count = 0;
+    g_img_queue.count = 0;
+    {
+        const u32 used = (g_images.arena.used <= kImageArenaBytes) ? g_images.arena.used : kImageArenaBytes;
+        ScrubBytes(g_image_arena_buf, used);
+        g_images.arena = duetos::web::PngArena(g_image_arena_buf, kImageArenaBytes);
+    }
     ScrubBytes(g_images.page_url, sizeof(g_images.page_url));
 }
 
