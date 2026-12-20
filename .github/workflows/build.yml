@@ -1045,6 +1045,8 @@ jobs:
     #     timer IRQs still delivered afterwards.
     #   virtio-console-klog-smoke.sh: klog mirrored to a virtconsole host file,
     #     plus a virtcon=off negative control.
+    #   sdhci-pci-smoke.sh: sdhci-pci + sd-card bound as sd0; LBA 0 reads the
+    #     stamped magic, plain and under intel-iommu iommu=strict.
     #   s3-cycle-smoke.sh: one ACPI S3 suspend, QMP system_wakeup, resume, and
     #     post-resume liveness (SeaBIOS, s3test=smp).
     # installer-uefi-boot-smoke.sh needs a kernel built with
@@ -1068,6 +1070,7 @@ jobs:
           - usb-profiles-smoke.sh
           - iommu-smoke.sh
           - virtio-console-klog-smoke.sh
+          - sdhci-pci-smoke.sh
           - s3-cycle-smoke.sh
     steps:
       - uses: actions/checkout@v4

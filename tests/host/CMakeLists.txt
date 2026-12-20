@@ -7883,3 +7883,19 @@ add_test(
     NAME pci_cycle_lock_contract
     COMMAND Python3::Interpreter -B "${CMAKE_SOURCE_DIR}/../../tools/test/test-pci-cycle-lock-contract.py"
 )
+# L18 (ledger-deep-pass:raid-sdhci-unwired, SDHCI): the PCI SD-host glue's
+# class / Slot Information / ADMA2 gates, its bounce-only virt_to_phys with the
+# shadow ADMA2 table, and the bounce read/write loops over the real sdhci_blk
+# transfer path against the synthetic controller and a fake ADMA2 engine.
+# GNU __atomic builtins in sdhci_pci.cpp, so not under cl.exe.
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    add_host_test(sdhci_pci)
+    target_compile_definitions(test_sdhci_pci PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(
+        test_sdhci_pci
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/sdhci.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/sdhci_blk.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/sdhci_pci.cpp"
+    )
+endif()
