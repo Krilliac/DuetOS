@@ -28,6 +28,7 @@
 #include "core/panic.h"
 #include "drivers/iommu/amdvi.h"
 #include "drivers/iommu/amdvi_regs.h"
+#include "drivers/iommu/ivrs_rust/include/ivrs_rust.h"
 
 #include <array>
 #include <cstdlib>
@@ -221,6 +222,30 @@ void TestDuplicateIvhdBlocksAreOneUnit()
     const AmdViIvhdUnitKey many[] = {{0x1000ULL, 0x10u}, {0x2000ULL, 0x10u}, {0x3000ULL, 0x10u}};
     EXPECT_EQ(AmdViSelectIvhdUnits(many, 3u, sel, 2u), 2u);
     EXPECT_EQ(AmdViSelectIvhdUnits(nullptr, 3u, sel, 2u), 0u);
+
+    // FL-l18-ivrs-ivhd-cap: IVRS/AMD-Vi capacity holds >= 24 units (currently 32),
+    // and AmdViSelectIvhdUnits handles >8 IOMMUs with 3 interleaved IVHD block
+    // types (10h/11h/40h = 36 raw blocks -> 12 distinct units, each picking 40h
+    // in order of first appearance).
+    static_assert(ivrs::kIvrsMaxIvhds >= 24u, "IVRS IVHD capacity must hold at least 3 block types x 8 IOMMUs");
+    constexpr u32 kUnits = 12u;
+    AmdViIvhdUnitKey interleaved[kUnits * 3u]{};
+    for (u32 i = 0u; i < kUnits; ++i)
+    {
+        const u64 base = 0xFEA00000ULL + static_cast<u64>(i) * 0x10000ULL;
+        interleaved[i] = {base, 0x10u};
+        interleaved[kUnits + (kUnits - 1u - i)] = {base, 0x40u};
+        interleaved[2u * kUnits + i] = {base, 0x11u};
+    }
+    u32 wide_sel[ivrs::kIvrsMaxIvhds]{};
+    EXPECT_EQ(AmdViSelectIvhdUnits(interleaved, kUnits * 3u, wide_sel, ivrs::kIvrsMaxIvhds), kUnits);
+    for (u32 i = 0u; i < kUnits; ++i)
+    {
+        const u32 expected_40_idx = kUnits + (kUnits - 1u - i);
+        EXPECT_EQ(wide_sel[i], expected_40_idx);
+        EXPECT_EQ(interleaved[wide_sel[i]].base, 0xFEA00000ULL + static_cast<u64>(i) * 0x10000ULL);
+        EXPECT_EQ(interleaved[wide_sel[i]].type, 0x40u);
+    }
 }
 
 // One IO_PAGE_FAULT record, then the event-log MSI. Slot/tail follow `seq`.

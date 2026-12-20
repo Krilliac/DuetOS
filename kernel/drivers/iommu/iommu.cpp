@@ -132,9 +132,15 @@ inline u16 EncodeBdf(u8 bus, u8 dev, u8 func)
                             static_cast<u16>(func & 0x7u));
 }
 
+// True when any active or detach-pending DMA alias claim still names
+// `candidate` (as a live handle, live alias domain, or pending retry_handle).
+// Caller holds g_alias_lock. Defined in the DP-20 alias block below.
+bool AliasClaimReservesDomainIdLocked(u16 candidate);
+
 // Allocate the next monotonic non-passthrough unified domain handle under
-// g_domain_registry_lock so immediate slot reuse cannot cause handle-ID ABA
-// against a racing stale destroyer.
+// g_alias_lock -> g_domain_registry_lock so immediate slot reuse cannot cause
+// handle-ID ABA against a racing stale destroyer or collide with a pending
+// DmaIdClaim::retry_handle (FL-l18-alias-retry-handle-ambiguous).
 u16 AllocUnifiedDomainIdLocked()
 {
     constexpr u16 kMaxUnifiedDomainId = 0xFFFEu;
@@ -146,8 +152,8 @@ u16 AllocUnifiedDomainIdLocked()
         const u16 candidate = g_next_unified_domain_id;
         g_next_unified_domain_id =
             (candidate >= kMaxUnifiedDomainId) ? kFirstUnifiedDomainId : static_cast<u16>(candidate + 1u);
-        bool in_use = false;
-        for (u32 i = 0u; i < kIommuMaxDeviceDomains; ++i)
+        bool in_use = AliasClaimReservesDomainIdLocked(candidate);
+        for (u32 i = 0u; i < kIommuMaxDeviceDomains && !in_use; ++i)
         {
             if ((g_unified_domains[i].active || g_unified_domains[i].destroying || g_unified_domains[i].creating) &&
                 g_unified_domains[i].domain_id == candidate)
@@ -1286,9 +1292,14 @@ void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dt
     bool rollback_backend = true;
     ::duetos::core::ErrorCode fail_code = ::duetos::core::ErrorCode::OutOfMemory;
     {
+        // Lock order: g_alias_lock -> g_domain_registry_lock (needed so
+        // AllocUnifiedDomainIdLocked skips pending DmaIdClaim::retry_handle
+        // values atomically without inverting lock order).
 #if defined(DUETOS_HOST_TEST)
+        std::lock_guard<std::mutex> alias_guard(g_alias_lock);
         std::lock_guard<std::mutex> guard(g_domain_registry_lock);
 #else
+        sync::SpinLockGuard alias_guard(g_alias_lock);
         sync::SpinLockGuard guard(g_domain_registry_lock);
 #endif
         bool conflict = false;
@@ -2488,6 +2499,19 @@ bool IdClaimedLocked(u16 segment, u16 id)
     return false;
 }
 
+// Caller holds g_alias_lock.
+bool AliasClaimReservesDomainIdLocked(u16 candidate)
+{
+    for (const DmaIdClaim& c : g_dma_id_claims)
+    {
+        if (!c.used)
+            continue;
+        if (c.handle == candidate || c.alias_domain == candidate || (c.detach_pending && c.retry_handle == candidate))
+            return true;
+    }
+    return false;
+}
+
 // Caller holds g_alias_lock (lock order alias -> registry).
 bool RegistryHasDomainAt(u16 segment, u16 bdf)
 {
@@ -2795,11 +2819,12 @@ bool DestroyClean(const ::duetos::core::Result<void>& r)
     return r.has_value() || r.error() == ::duetos::core::ErrorCode::NotFound;
 }
 
-// A domain id the claim must stop naming: its unified slot is no longer
-// this claim's. Decided from the slot, not only from the result code: a
-// destroy whose post-detach flush failed returns that error but has released
-// the slot (the backend id is quarantined), and AllocUnifiedDomainIdLocked
-// may hand the unified id to another function.
+// A domain id the claim must stop naming as a live handle: its unified slot is
+// no longer this claim's. Decided from the slot, not only from the result code:
+// a destroy whose post-detach flush failed returns that error but has released
+// the slot (the backend id is quarantined). Moving the caller's handle to
+// retry_handle keeps it reserved in AllocUnifiedDomainIdLocked until the
+// pending claim is retired, while stopping live map/unmap mirroring on it.
 bool DomainGone(const ::duetos::core::Result<void>& r, bool slot_released)
 {
     return slot_released || DestroyClean(r);
@@ -2815,11 +2840,11 @@ bool DomainGone(const ::duetos::core::Result<void>& r, bool slot_released)
     if (domain != 0u)
     {
         AliasLockGuard g;
-        // A claim whose own domain is live owns the handle. Only when there
-        // is none is this the retry of a detach that already destroyed its
-        // own domain (handle zeroed, the caller's value kept in retry_handle):
-        // the domain id may have been handed out again since, and the retry
-        // must not tear down the new holder's claim.
+        // A claim whose own domain is live owns the handle. When a prior
+        // detach already destroyed the own domain (handle zeroed, caller's
+        // value kept in retry_handle), AllocUnifiedDomainIdLocked keeps
+        // retry_handle out of rotation until this pending claim is retired,
+        // so the second loop matches unambiguously.
         DmaIdClaim* found = nullptr;
         for (DmaIdClaim& c : g_dma_id_claims)
         {
@@ -2896,8 +2921,9 @@ bool DomainGone(const ::duetos::core::Result<void>& r, bool slot_released)
                         c.alias_domain = 0u;
                     if (own_gone && !own_already_gone)
                     {
-                        // The id is free for the allocator again: stop
-                        // answering to it as a live handle.
+                        // Stop answering to the destroyed id as a live handle
+                        // (AliasDomainOf returns 0), while keeping retry_handle
+                        // reserved in AllocUnifiedDomainIdLocked until retired.
                         c.handle = 0u;
                         c.retry_handle = domain;
                     }

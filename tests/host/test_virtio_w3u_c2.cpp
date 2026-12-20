@@ -647,7 +647,7 @@ DeviceState& AttachedBlk()
 void TestBlkDetachUnregisters()
 {
     AttachedBlk();
-    EXPECT_TRUE(VirtioBlkDetach(pci::DeviceAddress{0, 3, 0, 0}));
+    EXPECT_TRUE(VirtioBlkDetach(pci::DeviceAddress{0, 3, 0, 0}) == VirtioDetachResult::Detached);
     EXPECT_EQ(drivers::storage::g_unregistered, 7u);
     EXPECT_EQ(g_blk.block_handle, drivers::storage::kBlockHandleInvalid);
     const int unreg = IndexOf("block-unregister");
@@ -665,7 +665,7 @@ void TestBlkDetachUnregisters()
     // A second detach (nothing attached) unregisters nothing.
     g_log.clear();
     drivers::storage::g_unregistered = drivers::storage::kBlockHandleInvalid;
-    EXPECT_FALSE(VirtioBlkDetach(pci::DeviceAddress{0, 3, 0, 0}));
+    EXPECT_TRUE(VirtioBlkDetach(pci::DeviceAddress{0, 3, 0, 0}) == VirtioDetachResult::NotMine);
     EXPECT_EQ(IndexOf("block-unregister"), -1);
 }
 
@@ -675,7 +675,7 @@ void TestBlkDetachUnconfirmedParkKeepsDma()
 {
     AttachedBlk();
     g_park_ok = false;
-    EXPECT_TRUE(VirtioBlkDetach(pci::DeviceAddress{0, 3, 0, 0}));
+    EXPECT_TRUE(VirtioBlkDetach(pci::DeviceAddress{0, 3, 0, 0}) == VirtioDetachResult::Detached);
     EXPECT_TRUE(g_blk.reset_unconfirmed);
     EXPECT_EQ(IndexOf("free-vector-64"), -1);
     EXPECT_EQ(IndexOf("free-vector-65"), -1);
@@ -696,15 +696,14 @@ void TestBlkDetachUnconfirmedParkKeepsDma()
     g_blk.quiesce_started = true;
     g_blk.quiesced = true;
     g_blk.reset_unconfirmed = true;
-    EXPECT_TRUE(VirtioBlkDetach(pci::DeviceAddress{0, 3, 0, 0}));
+    EXPECT_TRUE(VirtioBlkDetach(pci::DeviceAddress{0, 3, 0, 0}) == VirtioDetachResult::Detached);
     EXPECT_EQ(IndexOf("park"), -1);
     EXPECT_EQ(IndexOf("free-vector-64"), -1);
     EXPECT_EQ(IndexOf("queue-teardown"), -1);
     EXPECT_EQ(IndexOf("free-page"), -1);
 }
 
-// A failing request won the quiesce election and is still parking when the
-// detach arrives; its park comes back unconfirmed while detach waits.
+// A failing request won the quiesce election and finished parking unconfirmed.
 void PublishUnconfirmedQuiesce()
 {
     Log("concurrent-quiesce-published");
@@ -712,25 +711,55 @@ void PublishUnconfirmedQuiesce()
     __atomic_store_n(&g_blk.quiesced, true, __ATOMIC_RELEASE);
 }
 
-// C-U4 at detach, concurrent: detach must wait for the in-flight quiesce and
-// read the latch only after it is published, never free on a stale false.
-void TestBlkDetachWaitsForInFlightQuiesce()
+// FL-l18-virtio-blk-eject-blocks + C-U4: VirtioBlkDetach runs in UI dispatch,
+// so it must NEVER sleep on WaitQueueBlockTimeout when I/O, a quiesce, or a
+// re-init is in flight. Instead it returns VirtioDetachResult::Busy leaving
+// the device untouched, and a retry after completion detaches cleanly while
+// honouring any unconfirmed-reset latch.
+void TestBlkDetachReturnsBusyWithoutSleeping()
 {
+    const pci::DeviceAddress blk_addr{0, 3, 0, 0};
+    const pci::DeviceAddress other_addr{0, 9, 0, 0};
+
+    // 1. In-flight quiesce (quiesce_started && !quiesced): returns Busy without
+    //    sleeping for both idle and active slots, tears down nothing, and once
+    //    quiesced + slots idle the retry detaches honouring reset_unconfirmed.
     for (u8 slot_in_use = 0; slot_in_use <= 1; ++slot_in_use)
     {
         AttachedBlk();
         g_blk.up = false;
-        g_blk.quiesce_started = true; // the failing request's exchange won
-        g_blk.quiesced = false;       // ... and its park has not returned yet
+        g_blk.quiesce_started = true;
+        g_blk.quiesced = false;
         g_blk.slots[0].in_use = slot_in_use;
         duetos::sched::g_block_calls = 0;
         duetos::sched::g_block_hook = &PublishUnconfirmedQuiesce;
-        EXPECT_TRUE(VirtioBlkDetach(pci::DeviceAddress{0, 3, 0, 0}));
+        EXPECT_TRUE(VirtioBlkDetach(blk_addr) == VirtioDetachResult::Busy);
         duetos::sched::g_block_hook = nullptr;
-        EXPECT_TRUE(duetos::sched::g_block_calls >= 1u); // detach waited
-        EXPECT_EQ(IndexOf("park"), -1);                  // and did not park again
-        const int published = IndexOf("concurrent-quiesce-published");
-        EXPECT_TRUE(published >= 0 && published < IndexOf("block-unregister"));
+        EXPECT_EQ(duetos::sched::g_block_calls, 0u); // never slept
+        EXPECT_EQ(IndexOf("park"), -1);
+        EXPECT_EQ(IndexOf("block-unregister"), -1);
+        EXPECT_EQ(IndexOf("dma-detach"), -1);
+        EXPECT_TRUE(g_blk.attached);
+        EXPECT_EQ(g_blk.reinit_busy, 0u);
+        EXPECT_EQ(g_blk.block_handle, 7u);
+        EXPECT_EQ(g_blk.irq_vector, 0x40u);
+
+        // Once the failing request finishes parking unconfirmed:
+        PublishUnconfirmedQuiesce();
+        if (slot_in_use != 0u)
+        {
+            // Slot is still owned by the unwinding waiter -> still Busy, no sleep.
+            EXPECT_TRUE(VirtioBlkDetach(blk_addr) == VirtioDetachResult::Busy);
+            EXPECT_EQ(duetos::sched::g_block_calls, 0u);
+            EXPECT_TRUE(g_blk.attached);
+            g_blk.slots[0].in_use = 0u;
+        }
+
+        // Now idle and quiesced -> retry detaches without sleeping or re-parking,
+        // and keeps vectors/rings/hdr page because reset_unconfirmed is set.
+        EXPECT_TRUE(VirtioBlkDetach(blk_addr) == VirtioDetachResult::Detached);
+        EXPECT_EQ(duetos::sched::g_block_calls, 0u);
+        EXPECT_EQ(IndexOf("park"), -1);
         EXPECT_EQ(IndexOf("free-vector-64"), -1);
         EXPECT_EQ(IndexOf("free-vector-65"), -1);
         EXPECT_EQ(IndexOf("queue-teardown"), -1);
@@ -739,6 +768,48 @@ void TestBlkDetachWaitsForInFlightQuiesce()
         EXPECT_EQ(g_blk.hdr_phys, 0x5000u);
         EXPECT_TRUE(IndexOf("dma-detach") >= 0);
         EXPECT_EQ(drivers::storage::g_unregistered, 7u);
+        EXPECT_FALSE(g_blk.attached);
+        EXPECT_EQ(g_blk.reinit_busy, 0u);
+    }
+
+    // 2. Normal in-flight I/O (up == true, slot in use): Busy with zero sleep,
+    //    device stays up and attached; retry after slot release detaches cleanly.
+    {
+        AttachedBlk();
+        g_blk.slots[1].in_use = 1u;
+        duetos::sched::g_block_calls = 0;
+        EXPECT_TRUE(VirtioBlkDetach(blk_addr) == VirtioDetachResult::Busy);
+        EXPECT_EQ(duetos::sched::g_block_calls, 0u);
+        EXPECT_TRUE(g_blk.attached);
+        EXPECT_TRUE(g_blk.up);
+        EXPECT_EQ(g_blk.reinit_busy, 0u);
+        EXPECT_EQ(IndexOf("park"), -1);
+        EXPECT_EQ(IndexOf("block-unregister"), -1);
+
+        g_blk.slots[1].in_use = 0u;
+        EXPECT_TRUE(VirtioBlkDetach(blk_addr) == VirtioDetachResult::Detached);
+        EXPECT_EQ(duetos::sched::g_block_calls, 0u);
+        EXPECT_FALSE(g_blk.attached);
+        EXPECT_EQ(drivers::storage::g_unregistered, 7u);
+    }
+
+    // 3. Concurrent VirtioBlkTryReinit / detach holding reinit_busy: own BDF
+    //    returns Busy without sleeping, unrelated BDF returns NotMine.
+    //    Install a block hook so a regressing blocking loop terminates fast
+    //    while still failing g_block_calls == 0 and reinit_busy == 1.
+    {
+        AttachedBlk();
+        g_blk.reinit_busy = 1u;
+        duetos::sched::g_block_calls = 0;
+        duetos::sched::g_block_hook = []() { __atomic_store_n(&g_blk.reinit_busy, 0u, __ATOMIC_RELEASE); };
+        EXPECT_TRUE(VirtioBlkDetach(blk_addr) == VirtioDetachResult::Busy);
+        EXPECT_TRUE(VirtioBlkDetach(other_addr) == VirtioDetachResult::NotMine);
+        duetos::sched::g_block_hook = nullptr;
+        EXPECT_EQ(duetos::sched::g_block_calls, 0u);
+        EXPECT_TRUE(g_blk.attached);
+        EXPECT_EQ(g_blk.reinit_busy, 1u);
+        EXPECT_EQ(IndexOf("park"), -1);
+        g_blk.reinit_busy = 0u;
     }
 }
 
@@ -951,6 +1022,25 @@ void TestSingleDetachKeepsModuleGeneration()
     EXPECT_TRUE(VirtioPciDetachDevice(pci::DeviceAddress{0, 7, 0, 0}) == VirtioDetachResult::Busy);
     EXPECT_EQ(VirtioModuleGeneration(), before);
 
+    // FL-l18-virtio-blk-eject-blocks: a busy virtio-blk function likewise
+    // reports Busy through VirtioPciDetachDevice without sleeping or bumping
+    // the module generation, and Device Manager surfaces EJECT BUSY.
+    AttachedBlk();
+    g_blk.slots[0].in_use = 1u;
+    duetos::sched::g_block_calls = 0;
+    EXPECT_TRUE(VirtioPciDetachDevice(pci::DeviceAddress{0, 3, 0, 0}) == VirtioDetachResult::Busy);
+    EXPECT_EQ(duetos::sched::g_block_calls, 0u);
+    EXPECT_EQ(VirtioModuleGeneration(), before);
+    EXPECT_TRUE(g_blk.attached);
+    g_blk.slots[0].in_use = 0u;
+    EXPECT_TRUE(VirtioPciDetachDevice(pci::DeviceAddress{0, 3, 0, 0}) == VirtioDetachResult::Detached);
+    EXPECT_EQ(VirtioModuleGeneration(), before);
+    EXPECT_FALSE(g_blk.attached);
+
+    const std::string dm = ReadKernel("apps/devicemgr.cpp");
+    EXPECT_TRUE(Contains(dm, "VirtioDetachResult::Busy"));
+    EXPECT_TRUE(Contains(dm, "\"EJECT BUSY \""));
+
     // Whole-module shutdown is the one exit signal.
     g_quiesces = 0;
     (void)VirtioShutdown();
@@ -1000,7 +1090,7 @@ int main()
     TestProbeResetMustBeConfirmed();
     TestBlkDetachUnregisters();
     TestBlkDetachUnconfirmedParkKeepsDma();
-    TestBlkDetachWaitsForInFlightQuiesce();
+    TestBlkDetachReturnsBusyWithoutSleeping();
     TestBalloonQuiesceQuarantinesVector();
     TestVsockUnconfirmedQuiesceResetsState();
     TestRngUnconfirmedQuiesceRetainsResources();

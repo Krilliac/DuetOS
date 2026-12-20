@@ -11,6 +11,10 @@
 //   3. IRQs that find no fault record never mask.
 //   4. A unit whose FECTL.IM was already set is not unmasked by the poll.
 //   5. VtdArmFaultIrqOnMmio voids a pending rate-limit mask.
+//   6. VtdArmFaultIrqOnMmio holds g_fectl_lock across its whole arm sequence,
+//      so a concurrent VtdFaultPoll -> RearmFaultIrq cannot unmask FECTL.IM
+//      while FEADDR/FEUADDR/FEDATA are being reprogrammed
+//      (FL-l18-vtd-arm-fectl-window).
 //
 // The fake register window keeps a fault record valid for ever (a store to
 // the F bit does not clear it), which is exactly a device that faults again
@@ -38,8 +42,11 @@
 #include "drivers/iommu/vtd_regs.h"
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 namespace duetos::core
 {
@@ -188,6 +195,118 @@ void TestPollDoesNotUnmaskAnUnarmedUnit()
     EXPECT_EQ(Rd32(kRegFectl) & kFectlIm, kFectlIm);
 }
 
+// FL-l18-vtd-arm-fectl-window: VtdArmFaultIrqOnMmio must hold g_fectl_lock for
+// the whole arm sequence (step 1 mask -> step 2 FEADDR/FEUADDR/FEDATA -> step 3
+// drain -> step 4 clear throttle state & unmask). Pre-fix g_fectl_lock was only
+// acquired at step 4, so a concurrent VtdFaultPoll -> RearmFaultIrq could write
+// FECTL=0 while MSI address/data registers were still half-programmed.
+struct ConcurrentArmState
+{
+    std::thread::id arm_tid{};
+    std::thread poll_thread{};
+    std::atomic<bool> in_arm_window{false};
+    std::atomic<bool> poll_started{false};
+    std::atomic<bool> poll_finished{false};
+    std::atomic<bool> poll_finished_mid_arm{false};
+    std::atomic<bool> spawned{false};
+    std::atomic<u32> total_unmask_writes{0u};
+    std::atomic<u32> foreign_unmask_writes{0u};
+    std::atomic<u32> unmask_during_arm_window{0u};
+};
+
+ConcurrentArmState* g_concurrent_arm = nullptr;
+
+void ConcurrentArmMmioHook(void*, u32 offset, u64 value, u32)
+{
+    ConcurrentArmState* st = g_concurrent_arm;
+    if (st == nullptr)
+        return;
+
+    const bool is_arm_thread = (std::this_thread::get_id() == st->arm_tid);
+    if (offset == kRegFectl)
+    {
+        if (is_arm_thread && (value & kFectlIm) != 0ULL)
+        {
+            st->in_arm_window.store(true, std::memory_order_release);
+        }
+        else if ((value & kFectlIm) == 0ULL)
+        {
+            st->total_unmask_writes.fetch_add(1u, std::memory_order_acq_rel);
+            if (!is_arm_thread)
+            {
+                st->foreign_unmask_writes.fetch_add(1u, std::memory_order_acq_rel);
+                if (st->in_arm_window.load(std::memory_order_acquire))
+                    st->unmask_during_arm_window.fetch_add(1u, std::memory_order_acq_rel);
+            }
+            else
+            {
+                st->in_arm_window.store(false, std::memory_order_release);
+            }
+        }
+    }
+    else if (is_arm_thread && offset == kRegFeaddr && !st->spawned.exchange(true, std::memory_order_acq_rel))
+    {
+        // Mid-arm (after FECTL.IM=1 and FEADDR write, before FEUADDR/FEDATA and
+        // drain): launch a concurrent VtdFaultPoll -> RearmFaultIrq on another
+        // thread and give it ample time to race FECTL.
+        st->poll_thread = std::thread(
+            [st]()
+            {
+                st->poll_started.store(true, std::memory_order_release);
+                VtdFaultPoll();
+                st->poll_finished.store(true, std::memory_order_release);
+            });
+        while (!st->poll_started.load(std::memory_order_acquire))
+            std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        if (st->poll_finished.load(std::memory_order_acquire))
+            st->poll_finished_mid_arm.store(true, std::memory_order_release);
+    }
+}
+
+void TestConcurrentPollDoesNotUnmaskDuringArm()
+{
+    const VtdIommuInfo info = Setup(/*faulting=*/true);
+    ASSERT_TRUE(VtdRegisterFakeIommuForHostTest(info));
+    Wr32(kRegFectl, 0u); // armed: unmasked
+
+    // Exhaust burst so g_fault_irq_masked[0] == true and g_fault_irq_unmask[0] == true.
+    for (u32 i = 0u; i <= kVtdFaultIrqBurstPerPoll; ++i)
+        VtdHandleFaultIrq();
+    ASSERT_TRUE((Rd32(kRegFectl) & kFectlIm) == kFectlIm);
+    ASSERT_TRUE(VtdFaultIrqThrottleCount() == 1ULL);
+
+    ConcurrentArmState st{};
+    st.arm_tid = std::this_thread::get_id();
+    g_concurrent_arm = &st;
+    VtdSetHostMmioWriteHookForHostTest(&ConcurrentArmMmioHook);
+
+    VtdArmFaultIrqOnMmio(info, 0x05u, kVtdFaultIrqVector);
+
+    if (st.poll_thread.joinable())
+        st.poll_thread.join();
+    VtdSetHostMmioWriteHookForHostTest(nullptr);
+    g_concurrent_arm = nullptr;
+
+    EXPECT_TRUE(st.spawned.load(std::memory_order_acquire));
+    EXPECT_TRUE(st.poll_finished.load(std::memory_order_acquire));
+    EXPECT_FALSE(st.poll_finished_mid_arm.load(std::memory_order_acquire));
+    EXPECT_EQ(st.foreign_unmask_writes.load(std::memory_order_acquire), 0u);
+    EXPECT_EQ(st.unmask_during_arm_window.load(std::memory_order_acquire), 0u);
+    EXPECT_EQ(st.total_unmask_writes.load(std::memory_order_acquire), 1u);
+
+    // Final register state is properly armed and unmasked.
+    EXPECT_EQ(Rd32(kRegFeaddr), MakeFeaddr(0x05u));
+    EXPECT_EQ(Rd32(kRegFeuaddr), MakeFeuaddr(0x05u));
+    EXPECT_EQ(Rd32(kRegFedata), MakeFedata(kVtdFaultIrqVector));
+    EXPECT_EQ(Rd32(kRegFectl) & kFectlIm, 0u);
+
+    // Rate-limit mask was voided cleanly: a subsequent fault IRQ drains.
+    const u32 before = g_sink_count;
+    VtdHandleFaultIrq();
+    EXPECT_EQ(g_sink_count, before + 1u);
+}
+
 } // namespace
 
 int main()
@@ -195,5 +314,6 @@ int main()
     TestFaultStormIsMaskedUntilPoll();
     TestEmptyIrqsNeverMask();
     TestPollDoesNotUnmaskAnUnarmedUnit();
+    TestConcurrentPollDoesNotUnmaskDuringArm();
     return ::duetos_host_test::finish_main("test_vtd_fault_irq_ratelimit");
 }
