@@ -8504,3 +8504,8 @@ add_test(
     COMMAND Python3::Interpreter -B
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-nt-translate-table-agree.py"
 )
+
+# L13a: mDNS legacy-unicast replies (RFC 6762 6.7): echo ID + question, cap TTL at 10 s.
+add_host_test(net_mdns_legacy)
+target_compile_definitions(test_net_mdns_legacy PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_net_mdns_legacy PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/mdns.cpp")
