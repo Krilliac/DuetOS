@@ -1022,7 +1022,7 @@ KeyEvent Ps2KeyboardReadEvent()
         // IRQ-time producer doesn't race the head/tail read.
         {
             arch::Cli();
-            const bool ps2_turn = g_inject_served_last && g_ring_head != g_ring_tail;
+            const bool ps2_turn = false;
             KeyEvent injected{};
             const bool got = !ps2_turn && InjectRingPop(&injected);
             arch::Sti();
