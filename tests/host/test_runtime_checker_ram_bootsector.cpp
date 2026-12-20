@@ -35,19 +35,35 @@
 #include "sync/spinlock.h"
 #include "util/saturating.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
 
+namespace
+{
+std::vector<void*> g_host_kmalloc_ptrs;
+}
+
 namespace duetos::mm
 {
 void* KMalloc(u64 bytes)
 {
-    return bytes == 0 ? nullptr : std::malloc(static_cast<std::size_t>(bytes));
+    if (bytes == 0)
+        return nullptr;
+    void* p = std::malloc(static_cast<std::size_t>(bytes));
+    if (p != nullptr)
+        g_host_kmalloc_ptrs.push_back(p);
+    return p;
 }
 void KFree(void* ptr)
 {
+    if (ptr == nullptr)
+        return;
+    auto it = std::find(g_host_kmalloc_ptrs.begin(), g_host_kmalloc_ptrs.end(), ptr);
+    if (it != g_host_kmalloc_ptrs.end())
+        g_host_kmalloc_ptrs.erase(it);
     std::free(ptr);
 }
 bool TryVirtToPhys(uptr, PhysAddr*)
@@ -759,5 +775,9 @@ int main()
     TestSlotReuseRealDiskToRamDiskUnderDeny();
     TestRegisterDeadSlotReclaimAtMaxDevices();
     Test4KnFullSectorHash();
+    RetireAllAlive();
+    for (void* p : g_host_kmalloc_ptrs)
+        std::free(p);
+    g_host_kmalloc_ptrs.clear();
     return ::duetos_host_test::finish_main("runtime_checker_ram_bootsector");
 }
