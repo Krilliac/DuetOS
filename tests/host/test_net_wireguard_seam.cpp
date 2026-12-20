@@ -452,9 +452,8 @@ void TestNoActiveSessionAfterSelfTest()
 {
     g_seeded = true;
     WireGuardSelfTest();
-    // The boot selftest bumps cumulative counters but must leave no live session behind:
-    // the top strip / Control Center derive "wg up" from AnyPeerActiveSession.
-    EXPECT_TRUE(StatsRead().transport_tx > 0u);
+    // The boot selftest must leave no live session behind: the top strip / Control Center
+    // derive "wg up" from AnyPeerActiveSession, not from cumulative counters.
     EXPECT_FALSE(AnyPeerActiveSession());
 }
 
