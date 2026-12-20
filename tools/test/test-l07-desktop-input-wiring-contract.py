@@ -55,6 +55,19 @@ class DesktopInputWiring(unittest.TestCase):
         self.assertIn("DesktopInputChannel() != duetos::core::AuthChannel::Local", guard)
         self.assertIn("continue;", guard)
 
+    def test_gate_never_mints_remote_session(self) -> None:
+        login = (ROOT / "kernel" / "security" / "login.cpp").read_text(encoding="utf-8")
+        self.assertNotIn("kChannelRemote", login)
+        self.assertNotIn("GateInputChannel", login)
+        self.assertNotIn("AuthLoginOn(g_login.username, g_login.password, AuthChannel::Remote", login)
+        feed = login[login.index("\nbool LoginFeedKey(u16 code)"):]
+        feed = feed[: feed.index("\n}\n")]
+        self.assertIn("DesktopInputChannel() == AuthChannel::Remote", feed)
+        self.assertLess(feed.index("return true;"), feed.index("FeedKeyImpl(code)"))
+        lock = login[login.index("\nvoid LoginLock()"):]
+        lock = lock[: lock.index("g_login.locked")]
+        self.assertIn("DesktopInputChannel() != AuthChannel::Local", lock)
+
 
 if __name__ == "__main__":
     unittest.main()

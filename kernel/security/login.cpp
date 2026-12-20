@@ -152,7 +152,6 @@ struct State
 
 constexpr u8 kChannelKeyboard = 0x01u;
 constexpr u8 kChannelSerial = 0x02u;
-constexpr u8 kChannelRemote = 0x04u; // a drsh desktop client typed at least one key
 
 constinit State g_login = {};
 
@@ -207,27 +206,6 @@ enum class SubmitOutcome : u8
     Failed,          // wrong credentials, or the change was refused
 };
 
-// The line a gate login opens its session on. One Remote key anywhere in the
-// attempt (username, password or the submit) makes it a Remote session, so a
-// drsh client cannot type the credentials and let a local Enter turn it into
-// a Local one. Mixed Remote + COM1 input is Remote too.
-AuthChannel GateInputChannel()
-{
-    if ((g_login.input_channels & kChannelRemote) != 0u)
-    {
-        return AuthChannel::Remote;
-    }
-    return DesktopInputChannel();
-}
-
-// A failed attempt clears every field, so the Remote mark of the keys that
-// typed it goes with them: one stray drsh key while the gate is up must not
-// turn the next person's login at the physical keyboard into a Remote session.
-void ClearRemoteAttribution()
-{
-    g_login.input_channels = static_cast<u8>(g_login.input_channels & ~kChannelRemote);
-}
-
 // Shared by the TTY and GUI submit paths. Runs KDFs (task context).
 SubmitOutcome SubmitCredentialsOrChange()
 {
@@ -240,7 +218,7 @@ SubmitOutcome SubmitCredentialsOrChange()
             return SubmitOutcome::NewPasswordWeak;
         }
         const bool ok = AuthChangePassword(g_login.username, g_login.old_password, g_login.password) &&
-                        AuthLoginOn(g_login.username, g_login.password, GateInputChannel());
+                        AuthLoginOn(g_login.username, g_login.password, AuthChannel::Local);
         EndChangeStage();
         if (ok)
         {
@@ -263,11 +241,11 @@ SubmitOutcome SubmitCredentialsOrChange()
         g_login.changing = true;
         return SubmitOutcome::NeedNewPassword;
     }
-    // The session opens on the line the submitting input arrived on: a gate
-    // login typed over the drsh desktop channel is a Remote session, which
-    // no Local-only desktop authority honours.
-    return AuthLoginOn(g_login.username, g_login.password, GateInputChannel()) ? SubmitOutcome::Opened
-                                                                                  : SubmitOutcome::Failed;
+    // The gate only ever opens a Local session: Remote (drsh desktop) input is
+    // dropped in LoginFeedKey before it reaches the form, so no session the
+    // drsh shell line could act for is minted here.
+    return AuthLoginOn(g_login.username, g_login.password, AuthChannel::Local) ? SubmitOutcome::Opened
+                                                                               : SubmitOutcome::Failed;
 }
 
 // The session is open: drop the one-time password from the console grid
@@ -588,7 +566,6 @@ bool TtySubmit()
     }
     ++g_login.attempts;
     ConsoleWriteln("LOGIN FAILED.");
-    ClearRemoteAttribution();
     ConsoleWriteln("");
     ClearField(g_login.username, &g_login.username_len);
     ClearField(g_login.password, &g_login.password_len);
@@ -1051,7 +1028,6 @@ bool GuiTrySubmit()
     }
     ++g_login.attempts;
     g_login.status = "LOGIN FAILED - CHECK USERNAME / PASSWORD";
-    ClearRemoteAttribution();
     // Clear BOTH fields and reset focus to Username on a failed
     // attempt (never log submitted username or password_len to serial).
     ClearField(g_login.username, &g_login.username_len);
@@ -1440,11 +1416,14 @@ bool LoginFeedKey(u16 code)
     {
         return false;
     }
-    g_login.input_channels |= kChannelKeyboard;
     if (DesktopInputChannel() == AuthChannel::Remote)
     {
-        g_login.input_channels |= kChannelRemote;
+        // Fail closed: a drsh desktop client holds only the drsh password, not
+        // an account password, and must not type into (or mark) the local
+        // gate. The key is consumed and the gate stays up.
+        return true;
     }
+    g_login.input_channels |= kChannelKeyboard;
     return FeedKeyImpl(code);
 }
 
@@ -1667,6 +1646,12 @@ void LoginSwitchUser()
 
 void LoginLock()
 {
+    // A drsh desktop client must not lock the local user's screen (it could
+    // not unlock it: the gate drops Remote input). Fail closed.
+    if (DesktopInputChannel() != AuthChannel::Local)
+    {
+        return;
+    }
     // Like LoginReopenGate but WITHOUT ending anything — the session
     // stays valid under the hood, the gate just intercepts kbd
     // until credentials are re-entered. Capture the active user

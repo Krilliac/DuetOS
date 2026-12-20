@@ -124,8 +124,7 @@ failed `CookieJarSave` returns `false` and logs a warning from
 Input provenance: every key event and mouse packet carries a source (Local
 for the machine's PS/2, USB, Bluetooth and virtio devices; Remote for the
 drsh desktop channel's injection), and the reader tasks dispatch a Remote
-event on the Remote line. A gate login is Remote as soon as one Remote key
-fed the attempt, even when a local Enter submits it. Contract:
+event on the Remote line. The login gate drops every Remote key (and a Remote sign-in click): it never mints a Remote session and a Remote key leaves no mark a later local login could inherit; a Remote client cannot lock the screen either (`LoginLock` refuses). Contract:
 `tools/test/test-l07-desktop-input-wiring-contract.py`.
 
 Two paths keep a plain `AuthLogout` on purpose. The secure attention
@@ -427,8 +426,8 @@ a Remote event binds the task to the Remote line in the per-task channel ledger
 (before any lock is taken; a failed bind drops the event, fail closed) and
 unbinds on scope exit. Everything that asks which line the desktop input came
 from then sees it: `DesktopInputChannel()`, `AuthLocalConsoleIsAdmin`, the GUI
-login gate (a gate login typed over drsh opens a Remote session, so Notes,
-Calendar and bookmark save/load refuse for it and every Local-only desktop
+login gate (Remote keys are dropped there, so a gate login is always Local and no Remote session is minted; Notes,
+Calendar and bookmark save/load stay with the Local session, and every Local-only desktop
 gate refuses it), and the desktop logout, which a drsh client cannot use to end
 the console's session (nor a Remote one a drsh shell opened). The elevation
 prompts ignore Remote keys. Coalescing of mouse packets never folds a Remote

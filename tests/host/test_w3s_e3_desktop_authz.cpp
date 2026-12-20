@@ -2691,11 +2691,20 @@ void AuthMarkSessionSerialConsole()
 #include "w3s_e3_login_submit_hand_over.inc"
 #include "w3s_e3_login_follow.inc"
 // The serial-pump key feed; the fake FeedKeyImpl submits the form.
+int g_feed_key_impl_calls = 0;
+// The line the dispatching task is bound to (Remote = drsh desktop reader).
+AuthChannel g_dispatch_channel = AuthChannel::Local;
+AuthChannel DesktopInputChannel()
+{
+    return g_dispatch_channel;
+}
 bool FeedKeyImpl(u16)
 {
+    ++g_feed_key_impl_calls;
     return SubmitAndHandOver() != SubmitOutcome::Opened;
 }
 #include "w3s_e3_login_feed_serial.inc"
+#include "w3s_e3_login_feed_key.inc"
 } // namespace duetos::core
 
 namespace
@@ -2714,6 +2723,8 @@ void ResetGate()
     g_scrub_hook_calls = 0;
     duetos::core::g_history_wipes = 0;
     duetos::core::g_next_open_channel = duetos::core::AuthChannel::Local;
+    duetos::core::g_dispatch_channel = duetos::core::AuthChannel::Local;
+    duetos::core::g_feed_key_impl_calls = 0;
     duetos::apps::browser::g_browser_resets = 0;
     g_calendar_loads = 0;
     g_klog_warns = 0;
@@ -2930,6 +2941,34 @@ void TestFollowBindsQuietlyBeforeAnyAdmission()
     EXPECT_TRUE(LoginDesktopFollowSession());
     EXPECT_EQ(duetos::net::g_jar_clears, 1);
     EXPECT_TRUE(NotesEmpty());
+}
+
+// A drsh desktop client (Remote line) must not reach the gate form at all:
+// not even a no-op key may leave a mark that a later local login inherits, and
+// a Remote submit must not open any session. Local input still works.
+void TestGateDropsRemoteInput()
+{
+    using duetos::core::AuthChannel;
+    using duetos::core::SubmitOutcome;
+    ResetGate();
+    RaiseGate(true);
+    std::strncpy(duetos::core::g_login.username, "frank", duetos::core::kUsernameFieldMax - 1);
+    duetos::core::g_next_outcome = SubmitOutcome::Opened;
+
+    // Remote key (a no-op Backspace) and a Remote submit: dropped, gate stays up.
+    duetos::core::g_dispatch_channel = AuthChannel::Remote;
+    EXPECT_TRUE(duetos::core::LoginFeedKey(0x08));
+    EXPECT_TRUE(duetos::core::LoginFeedKey('\n'));
+    EXPECT_EQ(duetos::core::g_feed_key_impl_calls, 0);
+    EXPECT_FALSE(duetos::core::g_session.active);
+    EXPECT_TRUE(duetos::core::g_gate_active);
+
+    // The local user then logs in at the physical keyboard: Local session.
+    duetos::core::g_dispatch_channel = AuthChannel::Local;
+    EXPECT_FALSE(duetos::core::LoginFeedKey('\n'));
+    EXPECT_EQ(duetos::core::g_feed_key_impl_calls, 1);
+    EXPECT_TRUE(duetos::core::g_session.active);
+    EXPECT_TRUE(duetos::core::g_session.channel == AuthChannel::Local);
 }
 
 void TestSerialAdmissionKeepsBinding()
@@ -3244,6 +3283,7 @@ int main()
     TestLogoutScrubsFilesClip();
     TestFollowBindsQuietlyBeforeAnyAdmission();
     TestSerialAdmissionKeepsBinding();
+    TestGateDropsRemoteInput();
     TestScrubWarnsOnCookieJarSaveFailure();
     TestLateSetCookieIsDropped();
     TestSpkiRecordIsPerTask();

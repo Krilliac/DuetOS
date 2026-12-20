@@ -7214,6 +7214,7 @@ host_kernel_function(w3s_e3_desktop_authz security/login.cpp "void HandDesktopTo
 host_kernel_function(w3s_e3_desktop_authz security/login.cpp "SubmitOutcome SubmitAndHandOver" w3s_e3_login_submit_hand_over)
 host_kernel_function(w3s_e3_desktop_authz security/login.cpp "bool LoginDesktopFollowSession" w3s_e3_login_follow)
 host_kernel_function(w3s_e3_desktop_authz security/login.cpp "bool LoginFeedKeyFromSerial" w3s_e3_login_feed_serial)
+host_kernel_function(w3s_e3_desktop_authz security/login.cpp "bool LoginFeedKey" w3s_e3_login_feed_key)
 host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "bool StrEqI" w3s_e3_browser_str_eqi)
 host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "void StrCopyCap" w3s_e3_browser_str_copy_cap)
 host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "bool BrowserCertVerify" w3s_e3_browser_cert_verify)

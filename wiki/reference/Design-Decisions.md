@@ -17517,21 +17517,21 @@ Calendar events and browser bookmarks persist per user, `CALENDAR/<8 hex>.TXT` a
 
 The elevation broker binds a request to the session it resolved: a session change while the prompt is up is `NoSession` before the password is verified, so another user's typed password does not count as a failed attempt on the original account. No new outcome code (token syscall mapping unchanged).
 
-Desktop input provenance rides in `KeyEvent::source` / `MousePacket::source` (zero = Local; only drsh writes Remote) and the reader tasks bind the dispatching task to the Remote line for the event's duration (the per-task channel ledger, not a new global "last input source"). A gate login typed over drsh opens a Remote session; Notes/Calendar/bookmark documents and Local-only admin gates refuse it.
+Desktop input provenance rides in `KeyEvent::source` / `MousePacket::source` (zero = Local; only drsh writes Remote) and the reader tasks bind the dispatching task to the Remote line for the event's duration (the per-task channel ledger, not a new global "last input source"). The login gate drops Remote (drsh) input entirely and always opens a Local session (fix cycle 2); Notes/Calendar/bookmark documents and Local-only admin gates therefore never see a gate-minted Remote session.
 
 Rejected:
 - Per-app ad-hoc path schemes or a shared root file per app: the shared files are what crossed users.
 - Scrub only the RAM and keep shared root files with a GAP marker: still lets the next user save over the previous user's file.
 - "All injected events are Remote": USB and Bluetooth HID keyboards use `KeyboardInjectEvent` too.
 - Two "last consumed source" latches read by the authority checks: a drsh viewer moving its pointer would poison every local gate login (the latch ORs devices) and the provenance would not follow deferred dialog callbacks; the per-task line follows the event that triggered the action.
-- Refusing gate logins typed over drsh outright: it blocks a legitimate remote-desktop user from unlocking their own screen; the Remote session is already kept out of every Local-only authority.
+- Opening gate logins typed over drsh as Remote sessions (the cycle 1 design): a drsh client holds only the drsh password, and one no-op Remote key (sticky mark) turned the local admin's own correct login into a Remote session that every drsh shell line and desktop click could act for, i.e. privilege escalation. Superseded: Remote input is refused at the gate (fail closed); a remote-desktop user unlocks through the drsh shell commands, not the console gate.
 - A new `BrokerOutcome` for "session changed": the token syscall maps outcomes to NTSTATUS, and `NoSession` already means the session the request named is gone.
 
 ### Ctrl+Alt+K refuses Remote input; gate attribution is sticky (2026-12-19, L07-user-isolation fix cycle 1)
 
 The secure attention chord used to end any session because input provenance was not tracked, so it was left unconditional (the earlier entry "Applying the desktop rule to Ctrl+Alt+K as well" rejected the Local-session-only rule because it would remove the only keyboard path that reclaims an unlocked desktop from a remote session, and no provenance existed to tell a keyboard from a remote client). Provenance now exists (`KeyEvent::source` plus the reader's `DesktopInputLine` channel), and a drsh desktop client supplies its own modifier bits, so an unconditional chord let a remote client end the local console's session. The Ctrl+Alt+K branch now refuses unless the event source is Local and the dispatching line is Local (`SecureAttentionChordAllowed`, fail closed), shows a notice and continues; a physical keyboard still ends any session, so the console can be reclaimed. That rejection is superseded: the provenance check keeps the reclaim path (Local chord ends any session) and removes the remote one.
 
-A gate login opens a Remote session as soon as any key of the attempt came from a drsh client (`kChannelRemote` in the gate's input-channel mask), not only when the submitting key did: typed-by-remote plus local Enter, and mixed drsh + COM1, are Remote.
+Superseded by fix cycle 2: the sticky `kChannelRemote` mark and `GateInputChannel` are removed. `LoginFeedKey` returns without feeding the form when `DesktopInputChannel()` is Remote (so a Remote sign-in click is inert too), the gate always opens a Local session, and `LoginLock` refuses a Remote line so a drsh client cannot lock the screen. Test: `TestGateDropsRemoteInput` (host, w3s_e3) plus the wiring contract.
 
 Rejected:
 - Keeping the chord unconditional with a warning: it is the exact defect this lane exists to close.
