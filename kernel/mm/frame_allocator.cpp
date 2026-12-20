@@ -1784,27 +1784,6 @@ static void FreeContiguousFramesUnaccounted(PhysAddr base, u64 count)
     }
 }
 
-// RED-PROOF (temporary, reverted): park one armed task right after its
-// allocation returns from the body and BEFORE the wrapper charges it --
-// the window a timer tick delivered at SpinLockRelease's sti opens.
-constinit sched::Task* g_red_gap_task = nullptr;
-constinit bool g_red_gap_parked = false;
-constinit bool g_red_gap_release = false;
-static void RedGapPark()
-{
-    sched::Task* const self = sched::CurrentTask();
-    if (self == nullptr || __atomic_load_n(&g_red_gap_task, __ATOMIC_ACQUIRE) != self)
-    {
-        return;
-    }
-    __atomic_store_n(&g_red_gap_task, static_cast<sched::Task*>(nullptr), __ATOMIC_RELAXED);
-    __atomic_store_n(&g_red_gap_parked, true, __ATOMIC_RELEASE);
-    while (!__atomic_load_n(&g_red_gap_release, __ATOMIC_ACQUIRE))
-    {
-        sched::SchedSleepTicks(1);
-    }
-}
-
 // ---- Public Allocate*/Free* entry points ------------------------------
 // Thin wrappers over the *Unaccounted bodies above. The bodies call each
 // other (AllocateFrame -> AllocateFrameNode, AllocateContiguousFrames(1)
@@ -1856,7 +1835,6 @@ core::Result<PhysAddr> AllocateContiguousFrames(u64 count)
     auto r = AllocateContiguousFramesUnaccounted(count);
     if (r)
     {
-        RedGapPark(); // RED-PROOF: between the g_free_count drop and the charge
         AccountFrames(count, /*allocated=*/true);
     }
     return r;
