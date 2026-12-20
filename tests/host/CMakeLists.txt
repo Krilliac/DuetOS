@@ -3166,6 +3166,7 @@ add_host_test(palette_cc_quake_ql_wave17)
 
 # Wave 18: B2-followup Steps 3b/4 SMP scheduler lock-splitting, per-CPU event_trace, & SMP sync stress.
 add_host_test(sched_b2_steps3b4_wave18)
+set_tests_properties(sched_b2_steps3b4_wave18 PROPERTIES TIMEOUT 60) # 4d phase waits are unbounded; fail fast on a deadlock
 target_link_libraries(test_sched_b2_steps3b4_wave18 PRIVATE Threads::Threads)
 
 # Wave 18: Hardware Security Phase 2 (AMD-Vi IOMMU, Intel CET token priming/#CP, & Per-Image Exploit Guard Matrix).
