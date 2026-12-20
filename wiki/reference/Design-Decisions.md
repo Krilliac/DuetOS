@@ -17510,3 +17510,44 @@ Rejected:
 Rejected:
 - A harness marker on the kernel cmdline (`harness=1`): whoever can write `peexec=` on the cmdline (a GRUB entry, an edited `grub.cfg` on the ESP) can write the marker too, so it adds no barrier.
 - `kBootSelfTests` as the switch: `x86_64-release-audit` turns self-tests on, which would re-arm the runners in a Release kernel.
+
+### RBAC writes are held in RAM while the auth table is blocked (2026-12-19, LSEC-authz-gaps)
+
+While `AUTH.DUE` is attached but unusable (`AuthAccountTableBlocked()`), the account table is the RAM-only seeded one, yet `RBAC.DUE` may be restored and its rows are keyed by name. An offline byte flip in `AUTH.DUE`, the seeded admin's one-time password (shown on the local login) and `roleadd guest root` used to be saved and give the durable `guest` root at the next good boot; `userdel guest` purged the durable guest's rows the same way. Now `RbacSavePersisted` refuses every write in that state, which covers every saver (`SaveTracked`, `RbacSyncPersisted`, the orphan prune, the `NoStore` migration in `RbacAttachSealedStore`). Membership and role changes apply to the live table for the boot only; the shell prints `NOT SAVED` for `roleadd`, `roledel` and `userdel`. Purge-pending marks are still set: a refused purge or role removal leaves `RBAC.DUE` holding rows the live table dropped, and once an admin replaces the auth store a create of that name would otherwise skip the save and get the stored rows back after a reboot. `AuthReplaceUnreadableStore` then writes the live RBAC table (`RbacSyncPersisted`, now a tracked save that retires the marks it covers), so a `roledel` held in RAM is not undone by the next boot.
+
+Rejected:
+- Refusing the RBAC mutations outright (no RAM change): the broker self-test and a local admin investigating a blocked boot need working roles, and the live table is not what leaks; the write is.
+- Gating only `RbacAddMembership` / `RbacRemoveMembership` / `RbacRemoveAllMemberships` / `RbacRegisterRole`: misses the prune, explicit syncs and the attach migration. The single write path is the gate.
+- Not setting purge marks in this mode (creates are refused for the boot anyway): after the replace, the first create of a purged name would find no live row, skip the save, and inherit the durable rows at the next boot.
+
+Follow-up (re-audit): when the RBAC write after the replace fails (`RBAC.DUE` blocked or unavailable, or an I/O error), `AuthReplaceUnreadableStore` returns `AuthReplaceResult::ReplacedRbacUnsaved` and the shell prints `RBAC NOT SAVED` with the next step; before, it returned `Replaced` and the shell said `CHANGES ARE SAVED AGAIN`, although `roledel` had promised the RBAC store would be rewritten. `RbacSnapshotSelfTest` skips its sync and simulated-reboot leg while the auth table is blocked (the sync is refused and its `KASSERT` would panic; the wipe would drop the held changes).
+
+Rejected:
+- Failing the replace (`SaveFailed`) when only the RBAC write fails: `AUTH.DUE` is already written and the block lifted, so "failed" would be false, and a retry would find nothing to replace.
+- Pruning orphan memberships before that RBAC write: after the replace the durable accounts missing from the RAM table become orphans, but their rows are dropped by `RbacInit` at the next boot and purged by any create of the name, and pruning here would change which rows the store keeps after a replace (`TestBlockedAuthStoreHoldsRbacWritesInRam` pins that the durable `carl`'s row survives).
+
+### Grants are bound to account identity, pending until checked (2026-12-19, LSEC-authz-gaps)
+
+`RbacAddMembership` checked `AuthAccountExists` before and after the add, so a `userdel` plus `useradd` of the same name that both finished between the first check and the add put the grant meant for the old account on the new one. Each account now has an in-RAM identity (`Account::account_id`, `AuthAccountIdentity`): a 64-bit counter value assigned whenever a slot becomes an account (seed, create, snapshot import), never sealed and never reused within a boot. `RbacAddMembership` captures it, adds the role as a pending bit (`PendingGrant`, at most eight at once), re-reads the identity and undoes the bit when it changed. A pending bit is not exported and not resolved (`VisibleMaskLocked`), so the undo is RAM-only: an unrelated save that runs while the bit is pending writes a store without it, and no cleanup save exists that could fail after such an export. A purge, role removal or table import cancels the pending entries it overrides.
+
+Rejected:
+- `password_gen` as the identity: every password change, hash upgrade and OTP rotation moves it, so a concurrent `passwd` would fail grants; and a snapshot import reassigns it like any other change.
+- A persisted per-row account id in `AUTH.DUE` / `RBAC.DUE`: a sealed-format change for a property that only has to hold within a boot.
+- Undo through `RbacRemoveAllMemberships` (a save): if an unrelated save exported the row first and the undo's save then failed, the store kept the grant for the live recreated account, and its purge-pending mark blocks nothing because the account exists.
+- Nesting `g_auth_lock` inside `g_rbac_lock` to make the check and the add atomic: both locks document "never nested", and the lock-free design above needs no ordering rule.
+
+Follow-up (re-audit): two grants of one role to one name could both be pending when the name was recreated between them: a stale call A (captured the old account, added first) and a fresh call B (captured the new account; the role was hidden by A's bit, so B took a pending entry too). If B confirmed first, its save omitted the still-hidden bit and it reported success; A then failed its re-check, found no other pending entry and cleared the bit, so the new account lost a grant `roleadd` had reported. Now a confirming call marks the other entries for the same name and bit `keep_bit`: they stop hiding the bit (B's save writes it; a later grant sees it as held) and their owners never clear it. The other order (A resolves first) was already safe: B's pending entry claims the bit, A leaves it, and B's save writes it. `TestConfirmedGrantSurvivesStaleGrant` covers both orders.
+
+Rejected:
+- Cancelling the other entries on confirmation: a concurrent grant for the same (current) account would then report failure although its role landed.
+- Keeping the bit hidden until the last pending entry resolves and having that call save: correct, but the confirming call's save would still omit a grant it reported, and the later save could fail.
+
+### Published images build without the boot runners (2026-12-19, LSEC-authz-gaps)
+
+The `peexec=` / `elfexec=` gate needed a Debug kernel, but the debug ISOs `release.yml` publishes (`duetos-debug.iso`, `duetos-debug-fast.iso`) are Debug kernels, and `IsEmulator()` holds in any VM they get installed in. The CMake option `DUETOS_BOOT_RUNNERS` (default ON for Debug builds, the harnesses' `x86_64-debug` and every local and CI debug preset; `core::kBootRunners`) is now part of `BootExecRunContext`, and every `cmake --preset` in `release.yml` passes `-DDUETOS_BOOT_RUNNERS=OFF`. `tools/test/check-pe-compat-disk-row.sh` pins the gate field, the call site and the release.yml flags. Debug images are for debugging, not deployment; the release notes say so.
+
+Rejected:
+- A new `x86_64-debug-published` preset: `tools/test/test-ci-preset-coverage-contract.py` requires every preset cache flag to be compiled by a `build.yml` job, so it would cost another CI build for a flag that changes one constexpr bool.
+- Making `ON` imply Debug in CMake (`FATAL_ERROR` otherwise): the gate keeps `kIsDebugBuild`, so `-DDUETOS_BOOT_RUNNERS=ON` on a Release build is inert rather than an error.
+
+Fixed: `build.yml` `publish-rolling` publishes `latest-debug` from the `build-debug-publish` job (`x86_64-debug` with `-DDUETOS_BOOT_RUNNERS=OFF`), not the CI `build-debug` artifact that `tool-smokes` (`linux-dyn-smoke.sh`) needs with the runners on; one extra debug build per push to `main`.

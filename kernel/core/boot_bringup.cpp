@@ -5196,11 +5196,13 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
             return nullptr;
         };
         // Both runners spawn an image read off a volume (possibly removable
-        // media) before login: only in a Debug kernel (folded out of Release
-        // at compile time), under an emulator, on the harnesses' desktop boot
-        // (no smoke=), never on bare metal (core/boot_exec_gate.h).
+        // media) before login: only in a Debug kernel built with the runners
+        // (DUETOS_BOOT_RUNNERS; folded out of Release and of published debug
+        // images at compile time), under an emulator, on the harnesses'
+        // desktop boot (no smoke=), never on bare metal (core/boot_exec_gate.h).
         const duetos::core::BootExecRunContext boot_exec_ctx{
             .debug_build = duetos::core::kIsDebugBuild,
+            .runners_built = duetos::core::kBootRunners,
             .emulator = duetos::arch::IsEmulator(),
             .profile_none = duetos::test::SmokeProfileGet() == duetos::test::SmokeProfile::None,
         };
@@ -5208,8 +5210,8 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
         const char* hit = find_param("peexec=");
         if (hit != nullptr && !boot_exec_allowed)
         {
-            SerialWrite("[peexec] refused: boot runners run only in a debug kernel under an emulator with no "
-                        "smoke= profile (the image is unauthenticated volume content)\n");
+            SerialWrite("[peexec] refused: boot runners run only in a debug kernel built with them, under an "
+                        "emulator with no smoke= profile (the image is unauthenticated volume content)\n");
             hit = nullptr;
         }
         if (hit != nullptr)
@@ -5301,8 +5303,8 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
         const char* ehit = find_param("elfexec=");
         if (ehit != nullptr && !boot_exec_allowed)
         {
-            SerialWrite("[elfexec] refused: boot runners run only in a debug kernel under an emulator with no "
-                        "smoke= profile (the image is unauthenticated volume content)\n");
+            SerialWrite("[elfexec] refused: boot runners run only in a debug kernel built with them, under an "
+                        "emulator with no smoke= profile (the image is unauthenticated volume content)\n");
             ehit = nullptr;
         }
         if (ehit != nullptr)

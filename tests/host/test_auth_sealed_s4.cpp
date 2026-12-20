@@ -409,7 +409,9 @@ void TestReplayBlocksThenAdminReplaces()
     const std::string otp = AdminOtp();
     REQUIRE(AuthChangePassword("admin", otp.c_str(), "Recover-Pass-9"));
     REQUIRE(AuthLoginOn("admin", "Recover-Pass-9", AuthChannel::Local));
-    EXPECT_EQ(AuthReplaceUnreadableStore(AuthChannel::Local, "Recover-Pass-9"), AuthReplaceResult::Replaced);
+    // This fixture runs no RBAC store (no RbacInit, no RBAC backend), so the RBAC
+    // resync after the replace cannot write, and the replace says so.
+    EXPECT_EQ(AuthReplaceUnreadableStore(AuthChannel::Local, "Recover-Pass-9"), AuthReplaceResult::ReplacedRbacUnsaved);
     EXPECT_FALSE(AuthPersistenceBlocked());
     EXPECT_EQ(g_disk.counter, counter + 1);
     AuthLogout();

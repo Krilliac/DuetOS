@@ -70,6 +70,7 @@ class ReleasePublisherSingletonContract(unittest.TestCase):
                 "check-format",
                 "check-rust",
                 "build-debug",
+                "build-debug-publish",
                 "build-release",
                 "build-aarch64",
                 "build-flavor-matrix",

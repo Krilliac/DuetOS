@@ -53,6 +53,7 @@ build host (Ubuntu 24.04 baseline, `tools/dev/doctor.sh --live`) - setup in
 | `check-format` | `clang-format` | yes | — | `find kernel userland \( -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' \) \| xargs clang-format-18 --dry-run --Werror` |
 | `check-rust` | `cargo fmt + clippy` | yes | — | `cargo fmt --check --all` then `cargo clippy --workspace --release --locked -- -D warnings` (toolchain auto-pinned by `/rust-toolchain.toml`) |
 | `build-debug` | `build debug` | yes | `duetos-kernel-debug` (ISO + ELF) | `cmake --preset x86_64-debug && cmake --build build/x86_64-debug --parallel $(nproc)` |
+| `build-debug-publish` | `build debug (publish, runners off)` | main-push only | `duetos-kernel-debug-publish` (the ISO + ELF `publish-rolling` ships as `latest-debug`) | `cmake --preset x86_64-debug -DDUETOS_BOOT_RUNNERS=OFF && cmake --build build/x86_64-debug --parallel $(nproc)` |
 | `build-release` | `build release` | yes | `duetos-kernel-release` | same, preset `x86_64-release` |
 | `fuzz` | `fuzz-all` | yes | `fuzz-crashes` (on failure) | `FUZZ_SECONDS=90 tools/test/fuzz-all.sh` (45-min job budget) |
 | `build-aarch64` | `aarch64 build + QEMU virt smoke` | yes | `aarch64-smoke-logs` (always) | `DUETOS_PRESET=aarch64-debug tools/test/qemu-aarch64-smoke.sh` |
@@ -97,7 +98,7 @@ behaves differently from your local run.
 ### What actually gates the rolling publish
 
 `publish-rolling` runs only on push to `main` and `needs: [check-format, check-rust,
-build-debug, build-release, build-aarch64, build-flavor-matrix, fuzz, qemu-smoke, host-tests,
+build-debug, build-debug-publish, build-release, build-aarch64, build-flavor-matrix, fuzz, qemu-smoke, host-tests,
 ci-guards, rust-host-tests, msvc-configure, pkg-host-tests,
 pre-publish-lifetime-snapshot]`.
 Note what is NOT in that list: `gfx-clean-smoke` (not gated until it has green main runs), and

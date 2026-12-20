@@ -426,7 +426,12 @@ CI is wired in `.github/workflows/`:
   gates `publish-rolling`.
 - `release.yml` is the intentional promotion path. It runs only for `v*` tag
   pushes or manual dispatch, builds and smoke-gates the release assets, and can
-  refresh `latest-debug`, `latest-release`, and `latest-flavors`. A push to
+  refresh `latest-debug`, `latest-release`, and `latest-flavors`. Every image it
+  publishes is configured with `-DDUETOS_BOOT_RUNNERS=OFF` (the `peexec=` /
+  `elfexec=` test runners, on by default in Debug builds, spawn unauthenticated
+  volume content); debug images are for debugging, not deployment. The rolling
+  `latest-debug` from `build.yml` is built by `build-debug-publish` with the
+  same flag (CI's own `build-debug` keeps the runners for `tool-smokes`). A push to
   `main` cannot enter this workflow, so it cannot race `build.yml`'s rolling
   publisher.
 - `lifetime-downloads.yml` maintains a cumulative download tally on

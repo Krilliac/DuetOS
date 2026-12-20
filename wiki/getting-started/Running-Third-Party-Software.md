@@ -33,7 +33,9 @@ Read this before porting a program or when asking "will X run?".
   [Win32 Surface Status](../reference/Win32-Surface-Status.md).
 - Test hook: the `peexec=<FATPATH>` kernel command-line option runs a PE from
   the FAT volume at boot (`kernel/core/boot_bringup.cpp`). It runs only in a
-  Debug-flavour kernel (the `x86_64-debug` presets every harness uses), under
+  Debug-flavour kernel built with the runners (`DUETOS_BOOT_RUNNERS`, on by
+  default in the `x86_64-debug` presets every harness uses, off in the debug
+  ISOs `release.yml` publishes), under
   an emulator, on a boot with no `smoke=` profile (`kernel/core/boot_exec_gate.h`;
   a Release kernel, in a VM or not, and bare metal print `[peexec] refused`),
   and the image gets the user-launch
@@ -64,7 +66,7 @@ What PE programs need beyond today:
 - To try any ELF (static or dynamic), use `tools/test/run-elf.sh <host-elf>`:
   it stages the binary, the interpreter and the `ldd` closure onto the FAT32
   image at their exact guest paths and boots QEMU with `elfexec=`. Like
-  `peexec=`, `elfexec=` runs only in a Debug kernel under an emulator with no
+  `peexec=`, `elfexec=` runs only in a Debug kernel built with the runners, under an emulator with no
   `smoke=` profile and spawns with the user-launch capability set (no `kCapFsWrite`); it keeps
   the boot namespace so the loader and libraries on `/disk/0` resolve.
 - File routing: opens are process-root aware and dispatch across the visible

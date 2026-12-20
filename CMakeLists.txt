@@ -327,6 +327,20 @@ if(DUETOS_ASSERTS)
     add_compile_definitions(DUETOS_ASSERTS=1)
 endif()
 
+# peexec= / elfexec= boot runners (kernel/core/boot_exec_gate.h): spawn an
+# unauthenticated image named on the kernel cmdline off a FAT32 volume before
+# login. ON by default for Debug builds, which every harness boots (run-exe.sh,
+# run-elf.sh, linux-dyn-smoke.sh, CI tool-smokes); the kernel also requires a
+# Debug flavour, so ON in a Release build changes nothing. Published images
+# (.github/workflows/release.yml) build with -DDUETOS_BOOT_RUNNERS=OFF: a debug
+# ISO installed in any VM must not honour the runners.
+option(DUETOS_BOOT_RUNNERS
+    "Compile the peexec= / elfexec= boot runners in (Debug kernels only)"
+    ${_duetos_is_debug})
+if(DUETOS_BOOT_RUNNERS)
+    add_compile_definitions(DUETOS_BOOT_RUNNERS=1)
+endif()
+
 # Lock-order auditor. When ON, every spinlock/mutex acquire records the
 # (lock, owner_cpu) pair into a per-CPU stack; releases pop it. A
 # subsequent acquire that would create a back-edge in the lock-order
@@ -462,6 +476,7 @@ endif()
 message(STATUS "DuetOS build flavor    : ${CMAKE_BUILD_TYPE}")
 message(STATUS "  boot self-tests      : ${DUETOS_BOOT_SELFTESTS}")
 message(STATUS "  KASSERT              : ${DUETOS_ASSERTS}")
+message(STATUS "  boot runners         : ${DUETOS_BOOT_RUNNERS}")
 message(STATUS "  lock-order audit     : ${DUETOS_LOCK_ORDER_AUDIT}")
 message(STATUS "  cap-gate audit       : ${DUETOS_CAP_AUDIT}")
 message(STATUS "  klog default level   : ${DUETOS_KLOG_DEFAULT}")

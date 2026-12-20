@@ -664,19 +664,6 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md); the wiki's KDF
   full-screen surface. (v0 broker + role table + grace cache +
   CLI/GUI prompt + `NtAdjustPrivilegesToken` facade routing
   landed.)
-- **Memberships bound to an account, not a name (residual).** RBAC rows are
-  keyed by name. (1) `RbacAddMembership` checks `AuthAccountExists` before and
-  after the add; a `userdel` plus a new `useradd` of the same name that both
-  finish between the first check and the add put the grant meant for the old
-  account on the new one (all three are admin actions). (2) While `AUTH.DUE` is
-  attached but blocked, `AuthAddUser` refuses, but `roleadd` / `roledel` /
-  `userdel` on the seeded `admin` / `guest` still write `RBAC.DUE` rows that
-  apply to the durable accounts of those names. Work: (1) an in-RAM account
-  incarnation number set at insert (no sealed-format change; a persisted
-  per-row id was rejected in Design-Decisions), read by `RbacAddMembership`
-  before the add and compared after it; (2) refuse RBAC membership writes while
-  the auth table is attached but blocked, like `AuthAddUser`. Acceptance: host
-  tests for both interleavings in `tests/host/test_auth_persist_wave22.cpp`.
 
 ### Network Status — real RF scan
 
@@ -966,12 +953,26 @@ not done.
 - **Depends on:** Linux dynamic runtime + CPython; IOMMU; the Intel/AMD driver
   entries.
 
+### Rolling `latest-debug` ISO carries no boot runners (fixed)
+
+- **Fixed:** `build.yml` `publish-rolling` no longer re-publishes the CI
+  `build-debug` artifact. The `build-debug-publish` job (same toolchain, cache
+  key and preset as `build-debug`) configures `x86_64-debug` with
+  `-DDUETOS_BOOT_RUNNERS=OFF`, and `publish-rolling` stages that image as
+  `duetos-debug.iso` / `duetos-kernel-debug.elf`. `build-debug` and every
+  smoke keep the runners on, because `tool-smokes` (`linux-dyn-smoke.sh`)
+  needs them. Cost: one extra debug build per push to `main`.
+- **Pinned by:** `tools/test/check-pe-compat-disk-row.sh` (the publish job's
+  configure line must carry the flag, and `publish-rolling` must take its
+  debug image from that job's artifact).
+
 ### `elfexec=` boot runner — confined namespace for dynamic ELFs
 
 - **Today (GAP, deliberate):** `ElfexecDeferredTask`
   (`kernel/core/boot_bringup.cpp`) spawns the volume image with
   `CapSetUserLaunch()` but in `RamfsTrustedRoot()`, so the image can read the
-  whole boot namespace (no `kCapFsWrite`; debug-kernel, emulator-only gate in
+  whole boot namespace (no `kCapFsWrite`; debug-kernel (`DUETOS_BOOT_RUNNERS`, off in
+  published images), emulator-only gate in
   `kernel/core/boot_exec_gate.h`). With `RamfsSandboxRoot()` every dynamic ELF
   fails to spawn: `SpawnElfLinux` loads `PT_INTERP` through the `RamfsNode*`
   root before the Process exists, and the sandbox root does not graft

@@ -258,6 +258,17 @@ bool DefaultBackendWrite(const char* path, const u8* data, u32 len)
 
 bool SavePersistedHeld()
 {
+    // While the attached AUTH.DUE is unusable this boot, the account table is
+    // RAM-only seeded defaults, but RBAC.DUE rows are keyed by name: a grant or
+    // purge made for the seeded `guest` here would land on the durable `guest`
+    // at the next good boot. RBAC changes then stay in RAM; nothing is written
+    // (attach migration included) until an admin replaces the auth store
+    // (AuthReplaceUnreadableStore), whose RBAC sync then writes the live table.
+    // Takes g_auth_lock under g_rbac_persist_mutex: auth never takes this mutex
+    // and never calls RBAC with g_auth_lock held.
+    if (duetos::core::AuthAccountTableBlocked())
+        return false;
+
     SealedMode sealed_mode = SealedMode::None;
     RbacSealedStore sealed_store{};
     bool persist_blocked = false;
@@ -419,11 +430,6 @@ bool RbacSavePersisted()
 {
     RbacPersistMutexGuard persist_guard;
     return SavePersistedHeld();
-}
-
-bool RbacSyncPersisted()
-{
-    return RbacSavePersisted();
 }
 
 bool RbacLoadPersisted()

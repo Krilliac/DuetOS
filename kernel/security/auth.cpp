@@ -50,6 +50,11 @@ struct Account
     u32 failed_attempts;
     u32 total_logins;
     u32 password_gen;
+    // In-RAM identity (AuthAccountIdentity), never sealed: a fresh value from
+    // g_next_account_id each time a slot becomes an account (seed, create,
+    // snapshot import), so a recreated name never shares it. password_gen is
+    // not an identity: every password change and hash upgrade moves it.
+    u64 account_id;
     u8 flags; // kAccountFlag*; sealed into the snapshot record
 };
 
@@ -165,6 +170,10 @@ bool g_persist_suspended = false;
 // Guarded by g_auth_lock.
 bool g_persist_blocked = false;
 u32 g_next_password_gen = 1u;
+// Next Account::account_id. 64-bit and never reset (not even by AuthInit), so
+// it does not wrap and an id is never reused within a boot. Guarded by
+// g_auth_lock.
+u64 g_next_account_id = 1u;
 
 // Serializes snapshot-capture + Argon2id/AEAD sealing + storage I/O strictly
 // OUTSIDE g_auth_lock so older snapshots can never overwrite newer ones and
@@ -203,6 +212,11 @@ u32 NextPasswordGenLocked()
         g_next_password_gen = 1u;
     }
     return gen;
+}
+
+u64 NextAccountIdLocked()
+{
+    return g_next_account_id++;
 }
 
 constexpr u32 kAuthPersistedEnvelopeCap = 4096;
@@ -1063,8 +1077,10 @@ void AuthInit()
         SessionChangedLocked();
         g_accounts[0] = default_admin;
         g_accounts[0].password_gen = NextPasswordGenLocked();
+        g_accounts[0].account_id = NextAccountIdLocked();
         g_accounts[1] = default_guest;
         g_accounts[1].password_gen = NextPasswordGenLocked();
+        g_accounts[1].account_id = NextAccountIdLocked();
         g_initialized = true;
         g_persist_suspended = true;
         g_persist_blocked = false;
@@ -1753,6 +1769,22 @@ bool AuthAccountExists(const char* username)
     return FindAccountLocked(username) != nullptr;
 }
 
+bool AuthAccountIdentity(const char* username, u64* out_id)
+{
+    if (username == nullptr || username[0] == '\0' || out_id == nullptr)
+    {
+        return false;
+    }
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    const Account* a = FindAccountLocked(username);
+    if (a == nullptr)
+    {
+        return false;
+    }
+    *out_id = a->account_id;
+    return true;
+}
+
 bool AuthAddUser(const char* username, const char* password, AuthRole role)
 {
     if (static_cast<u8>(role) > static_cast<u8>(AuthRole::Admin))
@@ -1831,6 +1863,7 @@ bool AuthAddUser(const char* username, const char* password, AuthRole role)
             {
                 *a = staged;
                 a->password_gen = NextPasswordGenLocked();
+                a->account_id = NextAccountIdLocked();
                 inserted = true;
                 should_persist = g_initialized && !g_persist_suspended;
             }
@@ -2742,6 +2775,8 @@ bool ImportPlainPayload(const u8* plain, u32 record_size)
             if (g_accounts[i].in_use)
             {
                 g_accounts[i].password_gen = NextPasswordGenLocked();
+                // The table was replaced: a name may now be another account.
+                g_accounts[i].account_id = NextAccountIdLocked();
             }
         }
         SecureZero(&g_session, sizeof(Session));
@@ -3012,10 +3047,12 @@ bool AuthAccountTableBlocked()
 AuthReplaceResult AuthReplaceUnreadableStore(AuthChannel from, const char* password)
 {
     char admin_name[kAuthNameMax] = {};
+    bool table_was_blocked = false;
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);
         if (!g_persist_blocked)
             return AuthReplaceResult::NotBlocked;
+        table_was_blocked = DurableAccountTableBlockedLocked();
         if (!g_session.active || g_session.role != AuthRole::Admin)
             return AuthReplaceResult::NotAdmin;
         // A network shell never destroys the kept store, whoever is logged in.
@@ -3050,6 +3087,17 @@ AuthReplaceResult AuthReplaceUnreadableStore(AuthChannel from, const char* passw
     // aux1 = 1: auth store replaced and persistence resumed (tag = admin).
     duetos::security::EventRingPublishKind(duetos::security::EventKind::PersistenceModeChanged, 0u, 1ULL, 0ULL,
                                            admin_name);
+    // RBAC saves were refused while the account table was blocked, so RBAC.DUE
+    // lacks this boot's role changes (a roledel / userdel would be undone by the
+    // next boot). The RAM tables are now the durable ones: write the live RBAC
+    // table, which also retires the purge marks it covers. On failure the marks
+    // stay, and the next RBAC change or create of a marked name retries; the
+    // caller is told, since RBAC.DUE still holds the pre-block roles.
+    if (table_was_blocked && !duetos::security::RbacSyncPersisted())
+    {
+        KLOG_WARN("auth", "auth store replaced but the RBAC store could not be rewritten; retried on the next change");
+        return AuthReplaceResult::ReplacedRbacUnsaved;
+    }
     return AuthReplaceResult::Replaced;
 }
 

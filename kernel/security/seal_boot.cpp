@@ -721,7 +721,9 @@ void SealBootAttach()
         auth_table_durable = true;
         break;
     case AuthSealedAttach::Blocked:
-        arch::SerialWrite("[seal] auth store present but unusable: accounts RAM-only, store kept\n");
+        // RBAC.DUE may still restore below, but nothing RBAC changes this boot
+        // is saved until an admin replaces the auth store (RbacSavePersisted).
+        arch::SerialWrite("[seal] auth store present but unusable: accounts and RBAC changes RAM-only, store kept\n");
         break;
     case AuthSealedAttach::MigrationFailed:
         arch::SerialWrite("[seal] auth store could not be created: accounts RAM-only\n");

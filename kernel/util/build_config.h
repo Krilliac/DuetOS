@@ -101,6 +101,20 @@ inline constexpr bool kAssertsEnabled = false;
 #endif
 
 // -----------------------------------------------------------------
+// peexec= / elfexec= boot runners (kernel/core/boot_exec_gate.h).
+//
+// ON by default in Debug builds (every harness boots x86_64-debug); the
+// published debug ISOs build with -DDUETOS_BOOT_RUNNERS=OFF so an image
+// installed in a VM never spawns cmdline-named volume content. The gate
+// also requires kIsDebugBuild. Missing define = OFF (fail closed).
+// -----------------------------------------------------------------
+#ifdef DUETOS_BOOT_RUNNERS
+inline constexpr bool kBootRunners = (DUETOS_BOOT_RUNNERS != 0);
+#else
+inline constexpr bool kBootRunners = false;
+#endif
+
+// -----------------------------------------------------------------
 // Lock-order auditor.
 //
 // When enabled, every spinlock/mutex acquire records the lock pointer

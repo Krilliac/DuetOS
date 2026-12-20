@@ -400,8 +400,33 @@ legitimately and "foreground" would couple `security/` to the compositor.
 ## Memberships follow accounts
 
 Memberships are keyed by account name, but the account table owns the name.
-`RbacAddMembership` refuses a name with no account (`AuthAccountExists`, checked
-again after the add so a racing `userdel` cannot leave an orphan row).
+`RbacAddMembership` grants to an account, not a name: it reads the account's
+identity (`AuthAccountIdentity`: an in-RAM id, unique for the boot, assigned
+whenever a slot becomes an account by seed, create or snapshot import, never
+sealed; `password_gen` is not one, since every password change moves it),
+refuses a name with no account, and adds the role as a *pending* bit. It then
+reads the identity again (outside `g_rbac_lock`: lock order) and keeps the bit
+only if the name is still the same account; a `userdel` plus `useradd` of the
+name that finished in between makes it undo the add and fail. A pending bit is
+invisible: `ExportPlainPayload` leaves it out (so no save, by any caller, writes
+it), and `RbacResolveElevation`, `RbacIsMember` and `RbacAccountRoleMask` skip
+it. The undo is therefore a RAM-only change: a store exported while the bit was
+pending does not hold it, and no cleanup save can fail and leave it there for the
+recreated account. A purge, role removal or table import cancels the pending
+entries it overrides, and their owner then fails without touching the table. At
+most eight grants can be pending at once (more fail).
+A call whose re-check passes marks every other pending entry for the same name
+and role `keep_bit`: the bit is now the current account's grant. A `keep_bit`
+entry no longer hides the bit (the confirming call's save writes it, and a later
+grant of that role sees it as held), and its owner never clears it, even when its
+own re-check fails. Without that, a stale grant (captured the old account, added
+first) and a fresh one (captured the recreated account, added while the stale
+bit hid the role) could end with the fresh call reporting success and saving a
+store without the bit, then the stale call's undo clearing it.
+`tests/host/test_auth_persist_wave22.cpp` `TestGrantBoundToAccountIdentity`
+races both orderings through `RbacSetGrantRaceHookForTest`;
+`TestConfirmedGrantSurvivesStaleGrant` races a stale and a confirmed grant in
+both resolve orders.
 `AuthDeleteUser` and `AuthAddUser` both drop every membership row for the name
 after releasing `g_auth_lock` (lock order: never auth -> rbac), so a new account
 always starts with no roles whatever an older sealed `RBAC.DUE`, a crash or the
@@ -447,10 +472,36 @@ with it. Neither is `MigrationFailed` (no `AUTH.DUE` yet, so no durable account
 shares a name with a RAM one). Boot self-tests that create accounts skip those
 legs in this state instead of panicking. Attaching `RBAC.DUE` read-only instead was ruled out (see
 Design-Decisions): it drops the durable role policies for the boot and could not
-purge stale rows after the auth store is replaced. GAP: role grants and
-`userdel` on the seeded `admin` / `guest` in that state still write `RBAC.DUE`
-rows for the durable accounts of those names; the local-console admin who can do
-that can also replace the auth store, so it is no wider authority.
+purge stale rows after the auth store is replaced.
+
+RBAC writes are held in RAM in the same state. `RbacSavePersisted` (the one
+write path: `SaveTracked`, `RbacSyncPersisted`, the prune and the `NoStore`
+migration in `RbacAttachSealedStore` all go through it) refuses while
+`AuthAccountTableBlocked()`, so `roleadd`, `roledel`, `userdel`, a new role or
+any explicit sync on the seeded `admin` / `guest` change the live table for the
+boot only, and `RBAC.DUE` keeps the durable accounts' rows. Without that, an
+offline byte flip in `AUTH.DUE` plus the seeded admin's one-time password (shown
+on the local login) let `roleadd guest root` be saved and hand root to the
+durable `guest` at the next good boot. The shell says so (`ROLEADD: NOT SAVED`,
+`ROLEDEL: NOT SAVED`, `USERDEL: NOT SAVED`; `[seal] auth store present but
+unusable: accounts and RBAC changes RAM-only`), and `SaveTracked` logs a warning.
+Purge-pending marks are still set in this mode: a refused purge or role removal
+leaves `RBAC.DUE` holding rows the live table dropped (`userdel guest` drops the
+durable guest's rows only from RAM). Creates are refused for the boot anyway,
+but after an admin replaces the auth store a `useradd guest` would otherwise
+find no live row, skip the save and get the stored rows back at the next boot;
+the mark makes that create rewrite the store first. `AuthReplaceUnreadableStore`
+then writes the live RBAC table (`RbacSyncPersisted`, which retires the marks the
+write covers), so a `roledel` held in RAM is not undone by the next boot. If that
+write fails (`RBAC.DUE` blocked or unavailable this boot, or a write error) the
+replace still resumes account persistence but returns
+`AuthReplaceResult::ReplacedRbacUnsaved`, not `Replaced`: the marks stay, and
+`UNLOCK --AUTH-STORE` prints `RBAC NOT SAVED` with what to do (a write error is
+retried by the next `roleadd` / `roledel`; with an unusable `RBAC.DUE`, check
+`roles` after the next boot and redo the changes) instead of `CHANGES ARE SAVED
+AGAIN`. The RBAC snapshot boot self-test skips its sync and simulated-reboot leg
+in this state: the sync is refused, and the wipe would drop the changes held in
+RAM.
 
 While `RBAC.DUE` is attached but blocked for the boot (it does not
 authenticate, is rolled back, or the counter / volume errors), the live table
@@ -487,7 +538,9 @@ intentional grant): review with `roles` and `roledel`.
 (`TestRbacMembershipsFollowAccounts`, `TestRbacBlockedStoreRefusesNewAccounts`,
 `TestRbacRoleRemovalThatCannotPersistIsReported`,
 `TestAuthAddUserPurgeWindowHidesAccount`, `TestBlockedAuthStoreRefusesNewAccounts`,
-`TestConcurrentFailedPurgeMarkSurvivesSave`), `tests/host/test_auth_sealed_s4.cpp`,
+`TestConcurrentFailedPurgeMarkSurvivesSave`, `TestBlockedAuthStoreHoldsRbacWritesInRam`,
+`TestReplaceReportsUnsavedRbacStore`, `TestGrantBoundToAccountIdentity`,
+`TestConfirmedGrantSurvivesStaleGrant`), `tests/host/test_auth_sealed_s4.cpp`,
 `tools/test/check-shell-authz-lines.sh`.
 
 ## Related pages

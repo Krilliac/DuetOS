@@ -19,6 +19,8 @@
 #include "util/random.h"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1563,6 +1565,7 @@ struct PlainSealedBlob
 {
     std::vector<u8> blob;
     u32 saves = 0;
+    bool refuse = false; // models a write error on the system volume
 };
 
 duetos::security::RbacSealedLoad PlainRbacLoad(void* ctx, u8* plain, u32 cap, u32* out_len)
@@ -1580,6 +1583,8 @@ duetos::security::RbacSealedLoad PlainRbacLoad(void* ctx, u8* plain, u32 cap, u3
 bool PlainSealedSave(void* ctx, const u8* plain, u32 len)
 {
     auto* s = static_cast<PlainSealedBlob*>(ctx);
+    if (s->refuse)
+        return false;
     ++s->saves;
     s->blob.assign(plain, plain + len);
     return true;
@@ -1843,6 +1848,442 @@ void TestAuthAddUserPurgeWindowHidesAccount()
     AuthClearPersistedForTest();
 }
 
+// LSEC-authz-gaps 1: while AUTH.DUE is attached but blocked, the account table
+// is the RAM-only seeded one, and RBAC.DUE rows are keyed by name. An offline
+// byte flip in AUTH.DUE plus the seeded admin's one-time password must not let
+// `roleadd guest root`, `roledel` or `userdel guest` reach RBAC.DUE, where they
+// would apply to the durable guest at the next good boot. The changes stay in
+// RAM; once an admin replaces the auth store they are written.
+void TestBlockedAuthStoreHoldsRbacWritesInRam()
+{
+    using namespace duetos::core;
+    using namespace duetos::security;
+
+    // Boot 1: the durable carl holds developer, the durable guest sandbox.
+    ResetCleanAuth();
+    AuthSealedResetForTest();
+    RbacSetPersistenceBackend(nullptr);
+    RbacSealedResetForTest();
+    RbacInit();
+    const RoleId dev = RbacFindRole("developer");
+    const RoleId root = RbacFindRole("root");
+    const RoleId sandbox = RbacFindRole("sandbox");
+    EXPECT_NE(dev, kRbacRoleInvalid);
+    EXPECT_NE(root, kRbacRoleInvalid);
+    EXPECT_NE(sandbox, kRbacRoleInvalid);
+    EXPECT_TRUE(AuthAddUser("carl", "carl-pw-1234", AuthRole::User));
+    PlainSealedBlob rbac_due{};
+    const RbacSealedStore rbac_store{&PlainRbacLoad, &PlainSealedSave, &rbac_due};
+    EXPECT_TRUE(RbacAttachSealedStore(rbac_store) == RbacSealedAttach::Migrated);
+    EXPECT_TRUE(RbacAddMembership("carl", dev));
+    const std::vector<u8> stored = rbac_due.blob;
+
+    // Boot 2: AUTH.DUE is blocked (seeded RAM table), RBAC.DUE restores.
+    ResetCleanAuth();
+    PlainSealedBlob auth_due{};
+    const AuthSealedStore auth_store{&UnreadableAuthLoad, &PlainSealedSave, &auth_due};
+    EXPECT_TRUE(AuthAttachSealedStore(auth_store) == AuthSealedAttach::Blocked);
+    EXPECT_TRUE(AuthAccountTableBlocked());
+    RbacSealedResetForTest();
+    RbacInit();
+    EXPECT_TRUE(RbacAttachSealedStore(rbac_store) == RbacSealedAttach::Restored);
+    const u32 saves = rbac_due.saves;
+
+    // roleadd guest root: live for this boot only.
+    EXPECT_TRUE(RbacAddMembership("guest", root));
+    EXPECT_TRUE(RbacIsMember("guest", root));
+    // roledel: removed for this boot, reported unsaved, name marked.
+    EXPECT_TRUE(RbacRemoveMembership("guest", sandbox) == RbacRemoveResult::PersistFailed);
+    EXPECT_TRUE(RbacPurgePending("guest"));
+    // A new role and explicit saves are held as well.
+    RolePolicy policy{};
+    for (u32 c = 0; c < kCapCount; ++c)
+        policy.grace_seconds[c] = RolePolicy::kUseDefault;
+    EXPECT_NE(RbacRegisterRole("held-role", policy), kRbacRoleInvalid);
+    EXPECT_FALSE(RbacSavePersisted());
+    EXPECT_FALSE(RbacSyncPersisted());
+    // The RBAC snapshot boot self-test neither panics on the refused sync nor
+    // wipes the held changes with its simulated-reboot leg.
+    g_crypto_serial.clear();
+    RbacSnapshotSelfTest();
+    EXPECT_NE(g_crypto_serial.find("[rbac-snapshot] self-test: reboot leg SKIP ("), std::string::npos);
+    EXPECT_NE(g_crypto_serial.find("[rbac-snapshot] self-test: PASS"), std::string::npos);
+    EXPECT_TRUE(RbacIsMember("guest", root));
+    EXPECT_FALSE(RbacIsMember("guest", dev));
+    EXPECT_NE(RbacFindRole("held-role"), kRbacRoleInvalid);
+    // userdel guest: the account is gone for this boot, the durable guest's
+    // stored rows stay, and the name stays marked.
+    EXPECT_TRUE(AuthDeleteUser("guest"));
+    EXPECT_TRUE(RbacPurgePending("guest"));
+    // Nothing reached RBAC.DUE: the next good boot restores boot 1's table.
+    EXPECT_EQ(rbac_due.saves, saves);
+    EXPECT_TRUE(rbac_due.blob == stored);
+
+    // An admin replaces the blocked store: saves resume, the held changes are
+    // written and the marks they cover retire.
+    const std::string otp = AdminOtp();
+    EXPECT_TRUE(AuthChangePassword("admin", otp.c_str(), "held-admin-pw-1"));
+    EXPECT_TRUE(AuthLogin("admin", "held-admin-pw-1"));
+    EXPECT_TRUE(AuthReplaceUnreadableStore(AuthChannel::Local, "held-admin-pw-1") == AuthReplaceResult::Replaced);
+    AuthLogout();
+    EXPECT_FALSE(AuthAccountTableBlocked());
+    EXPECT_TRUE(rbac_due.saves > saves);
+    EXPECT_FALSE(RbacPurgePending("guest"));
+    RbacSealedResetForTest();
+    RbacInit();
+    EXPECT_TRUE(RbacAttachSealedStore(rbac_store) == RbacSealedAttach::Restored);
+    EXPECT_NE(RbacFindRole("held-role"), kRbacRoleInvalid);
+    EXPECT_EQ(RbacAccountRoleMask("guest"), 0u);
+    EXPECT_TRUE(RbacIsMember("carl", dev));
+
+    AuthSealedResetForTest();
+    RbacSealedResetForTest();
+    RbacClearPersistedForTest();
+    RbacInit();
+    AuthSetPersistenceBackend(nullptr);
+    AuthClearPersistedForTest();
+}
+
+// AuthReplaceUnreadableStore writes the RBAC changes held in RAM while the
+// account table was blocked. When that write fails, the replace has still
+// resumed account persistence, but it must not report plain Replaced (the shell
+// would print "CHANGES ARE SAVED AGAIN"): RBAC.DUE still holds the pre-block
+// roles. Leg 1: an RBAC.DUE write error, retried by the next role change.
+// Leg 2: RBAC.DUE itself is unusable this boot.
+void TestReplaceReportsUnsavedRbacStore()
+{
+    using namespace duetos::core;
+    using namespace duetos::security;
+
+    // Boot 1: RBAC.DUE holds the seeded table (guest: sandbox).
+    ResetCleanAuth();
+    AuthSealedResetForTest();
+    RbacSetPersistenceBackend(nullptr);
+    RbacSealedResetForTest();
+    RbacInit();
+    const RoleId root = RbacFindRole("root");
+    const RoleId sandbox = RbacFindRole("sandbox");
+    const RoleId dev = RbacFindRole("developer");
+    EXPECT_NE(root, kRbacRoleInvalid);
+    EXPECT_NE(sandbox, kRbacRoleInvalid);
+    EXPECT_NE(dev, kRbacRoleInvalid);
+    PlainSealedBlob rbac_due{};
+    const RbacSealedStore rbac_store{&PlainRbacLoad, &PlainSealedSave, &rbac_due};
+    EXPECT_TRUE(RbacAttachSealedStore(rbac_store) == RbacSealedAttach::Migrated);
+    const std::vector<u8> stored = rbac_due.blob;
+
+    // Leg 1, boot 2: AUTH.DUE is blocked, RBAC.DUE restores; role changes are
+    // held in RAM.
+    ResetCleanAuth();
+    PlainSealedBlob auth_due{};
+    const AuthSealedStore auth_store{&UnreadableAuthLoad, &PlainSealedSave, &auth_due};
+    EXPECT_TRUE(AuthAttachSealedStore(auth_store) == AuthSealedAttach::Blocked);
+    RbacSealedResetForTest();
+    RbacInit();
+    EXPECT_TRUE(RbacAttachSealedStore(rbac_store) == RbacSealedAttach::Restored);
+    EXPECT_TRUE(RbacAddMembership("guest", root));
+    EXPECT_TRUE(RbacRemoveMembership("guest", sandbox) == RbacRemoveResult::PersistFailed);
+    EXPECT_TRUE(RbacPurgePending("guest"));
+    // The admin replaces the auth store while RBAC.DUE writes fail.
+    rbac_due.refuse = true;
+    {
+        const std::string otp = AdminOtp();
+        EXPECT_TRUE(AuthChangePassword("admin", otp.c_str(), "unsaved-admin-pw-1"));
+        EXPECT_TRUE(AuthLogin("admin", "unsaved-admin-pw-1"));
+        EXPECT_TRUE(AuthReplaceUnreadableStore(AuthChannel::Local, "unsaved-admin-pw-1") ==
+                    AuthReplaceResult::ReplacedRbacUnsaved);
+        AuthLogout();
+    }
+    EXPECT_FALSE(AuthPersistenceBlocked()); // the accounts are saved again
+    EXPECT_FALSE(AuthAccountTableBlocked());
+    EXPECT_FALSE(RbacPersistenceBlocked()); // a write error, not an unusable store
+    EXPECT_TRUE(RbacPurgePending("guest")); // the mark stays for the retry
+    EXPECT_TRUE(rbac_due.blob == stored);
+    // The next role change retries the save and retires the mark.
+    rbac_due.refuse = false;
+    EXPECT_TRUE(RbacAddMembership("guest", root)); // already granted: saves the table
+    EXPECT_FALSE(RbacPurgePending("guest"));
+    EXPECT_FALSE(rbac_due.blob == stored);
+
+    // Leg 2, boot 3: AUTH.DUE is blocked and RBAC.DUE does not authenticate.
+    const u32 saves = rbac_due.saves;
+    AuthSealedResetForTest();
+    ResetCleanAuth();
+    EXPECT_TRUE(AuthAttachSealedStore(auth_store) == AuthSealedAttach::Blocked);
+    RbacSealedResetForTest();
+    RbacInit();
+    const RbacSealedStore unreadable_rbac{&UnreadableRbacLoad, &PlainSealedSave, &rbac_due};
+    EXPECT_TRUE(RbacAttachSealedStore(unreadable_rbac) == RbacSealedAttach::Blocked);
+    EXPECT_TRUE(RbacAddMembership("guest", dev));
+    {
+        const std::string otp = AdminOtp();
+        EXPECT_TRUE(AuthChangePassword("admin", otp.c_str(), "unsaved-admin-pw-2"));
+        EXPECT_TRUE(AuthLogin("admin", "unsaved-admin-pw-2"));
+        EXPECT_TRUE(AuthReplaceUnreadableStore(AuthChannel::Local, "unsaved-admin-pw-2") ==
+                    AuthReplaceResult::ReplacedRbacUnsaved);
+        AuthLogout();
+    }
+    EXPECT_FALSE(AuthPersistenceBlocked());
+    EXPECT_TRUE(RbacPersistenceBlocked()); // the shell says: redo after the next boot
+    EXPECT_EQ(rbac_due.saves, saves);
+
+    AuthSealedResetForTest();
+    RbacSealedResetForTest();
+    RbacClearPersistedForTest();
+    RbacInit();
+    AuthSetPersistenceBackend(nullptr);
+    AuthClearPersistedForTest();
+}
+
+// LSEC-authz-gaps 2: a grant lands on the account the caller saw, not on a name.
+// RbacAddMembership captures the account's identity, adds the role as a pending
+// (invisible, unexported) bit, re-reads the identity and undoes the add if the
+// name is now another account. Leg 1: userdel + useradd of bob finish between
+// the capture and the add. Leg 2: the same, plus an unrelated save that exports
+// the table while the bit is pending, after which every save fails: an undo
+// that needed its own save would leave the grant in the store for the new bob.
+struct GrantRace
+{
+    bool recreate = false;
+    SwitchableRbacStore* save_in_window = nullptr;
+    duetos::security::RoleId role = duetos::security::kRbacRoleInvalid;
+    bool ran_capture = false;
+    bool ran_window = false;
+    bool visible_in_window = false;
+    bool window_save_ok = false;
+};
+GrantRace g_grant_race;
+
+void GrantRaceHook(u32 stage)
+{
+    using namespace duetos::core;
+    using namespace duetos::security;
+    GrantRace& r = g_grant_race;
+    if (stage == 0 && r.recreate)
+    {
+        r.ran_capture = true;
+        EXPECT_TRUE(AuthDeleteUser("bob"));
+        EXPECT_TRUE(AuthAddUser("bob", "bob-new-pw-1234", AuthRole::User));
+    }
+    if (stage == 1 && r.save_in_window != nullptr)
+    {
+        r.ran_window = true;
+        r.visible_in_window = RbacIsMember("bob", r.role) || RbacAccountRoleMask("bob") != 0 ||
+                              RbacResolveElevation("bob", kCapFsWrite, nullptr, nullptr);
+        r.window_save_ok = RbacSyncPersisted(); // another admin's change saves now
+        r.save_in_window->refuse_writes = true; // and every later save fails
+    }
+}
+
+void TestGrantBoundToAccountIdentity()
+{
+    using namespace duetos::core;
+    using namespace duetos::security;
+
+    ResetCleanAuth();
+    RbacSealedResetForTest();
+    SwitchableRbacStore store{};
+    RbacPersistenceBackend backend{&SwitchableRbacRead, &SwitchableRbacWrite, &SwitchableRbacSealKey, &store};
+    RbacSetPersistenceBackend(&backend);
+    RbacInit();
+    const RoleId root = RbacFindRole("root");
+    EXPECT_NE(root, kRbacRoleInvalid);
+    EXPECT_TRUE(AuthAddUser("bob", "bob-old-pw-1234", AuthRole::User));
+
+    // Leg 1: the grant meant for the old bob does not reach the new one.
+    g_grant_race = GrantRace{};
+    g_grant_race.recreate = true;
+    g_grant_race.role = root;
+    RbacSetGrantRaceHookForTest(&GrantRaceHook);
+    EXPECT_FALSE(RbacAddMembership("bob", root));
+    RbacSetGrantRaceHookForTest(nullptr);
+    EXPECT_TRUE(g_grant_race.ran_capture);
+    EXPECT_TRUE(AuthAccountExists("bob"));
+    EXPECT_FALSE(RbacIsMember("bob", root));
+    EXPECT_EQ(RbacAccountRoleMask("bob"), 0u);
+    RbacInit(); // reboot
+    EXPECT_FALSE(RbacIsMember("bob", root));
+
+    // An undisturbed grant still lands, and is saved.
+    EXPECT_TRUE(RbacAddMembership("bob", root));
+    RbacInit();
+    EXPECT_TRUE(RbacIsMember("bob", root));
+    EXPECT_TRUE(RbacRemoveMembership("bob", root) == RbacRemoveResult::Removed);
+
+    // Leg 2: a save exports the table while the grant is pending; the store
+    // then refuses writes until after the reboot.
+    g_grant_race = GrantRace{};
+    g_grant_race.recreate = true;
+    g_grant_race.save_in_window = &store;
+    g_grant_race.role = root;
+    RbacSetGrantRaceHookForTest(&GrantRaceHook);
+    EXPECT_FALSE(RbacAddMembership("bob", root));
+    RbacSetGrantRaceHookForTest(nullptr);
+    EXPECT_TRUE(g_grant_race.ran_window);
+    EXPECT_TRUE(g_grant_race.window_save_ok);
+    EXPECT_FALSE(g_grant_race.visible_in_window); // pending: no elevation, no query
+    EXPECT_FALSE(RbacIsMember("bob", root));
+    RbacInit(); // reboot before any later save could succeed
+    EXPECT_TRUE(AuthAccountExists("bob"));
+    EXPECT_FALSE(RbacIsMember("bob", root));
+    EXPECT_EQ(RbacAccountRoleMask("bob"), 0u);
+
+    store.refuse_writes = false;
+    g_grant_race = GrantRace{};
+    RbacSetPersistenceBackend(nullptr);
+    RbacClearPersistedForTest();
+    RbacInit();
+}
+
+// A grant confirmed for the current account survives a stale grant of the same
+// role to the same name. Call A captures bob (account X); userdel + useradd make
+// bob account Y; A adds its pending bit; call B (for Y) adds while A's bit hides
+// the role, confirms and saves; then A's re-check fails. Order 1 (B resolves
+// first, nested through the race hook): A's undo must not clear the bit B
+// confirmed, and B's save must have written it. Order 2 (threads, A resolves
+// first): A leaves the bit to B's pending grant, and B's save writes it.
+struct ConfirmRace
+{
+    u32 depth = 0; // only the outermost call (depth 1) acts in the hook
+    duetos::security::RoleId role = duetos::security::kRbacRoleInvalid;
+    bool ran = false;
+    bool recreated = false;
+    bool inner_ok = false;
+};
+ConfirmRace g_confirm_race;
+
+void RecreateBob(bool* ok)
+{
+    using namespace duetos::core;
+    *ok = AuthDeleteUser("bob") && AuthAddUser("bob", "bob-next-pw-1234", AuthRole::User);
+}
+
+void ConfirmRaceHook(u32 stage)
+{
+    ConfirmRace& r = g_confirm_race;
+    if (r.depth != 1)
+        return;
+    if (stage == 0)
+        RecreateBob(&r.recreated);
+    if (stage == 1)
+    {
+        r.ran = true;
+        ++r.depth;
+        r.inner_ok = duetos::security::RbacAddMembership("bob", r.role);
+        --r.depth;
+    }
+}
+
+struct ConfirmOrder2
+{
+    std::mutex mu;
+    std::condition_variable cv;
+    u32 step = 0; // 1: A added, 2: B added, 3: A resolved
+    bool timed_out = false;
+    bool recreated = false;
+};
+ConfirmOrder2* g_order2 = nullptr;
+thread_local char g_order2_who = 0;
+
+void Order2Set(u32 step)
+{
+    {
+        std::lock_guard<std::mutex> lock(g_order2->mu);
+        g_order2->step = step;
+    }
+    g_order2->cv.notify_all();
+}
+
+void Order2Wait(u32 step)
+{
+    std::unique_lock<std::mutex> lock(g_order2->mu);
+    if (!g_order2->cv.wait_for(lock, std::chrono::seconds(120), [step] { return g_order2->step >= step; }))
+        g_order2->timed_out = true;
+}
+
+void ConfirmOrder2Hook(u32 stage)
+{
+    if (g_order2_who == 'A')
+    {
+        if (stage == 0)
+            RecreateBob(&g_order2->recreated);
+        if (stage == 1)
+        {
+            Order2Set(1);
+            Order2Wait(2);
+        }
+    }
+    else if (g_order2_who == 'B' && stage == 1)
+    {
+        Order2Set(2);
+        Order2Wait(3);
+    }
+}
+
+void TestConfirmedGrantSurvivesStaleGrant()
+{
+    using namespace duetos::core;
+    using namespace duetos::security;
+
+    ResetCleanAuth();
+    RbacSealedResetForTest();
+    SwitchableRbacStore store{};
+    RbacPersistenceBackend backend{&SwitchableRbacRead, &SwitchableRbacWrite, &SwitchableRbacSealKey, &store};
+    RbacSetPersistenceBackend(&backend);
+    RbacInit();
+    const RoleId root = RbacFindRole("root");
+    EXPECT_NE(root, kRbacRoleInvalid);
+    EXPECT_TRUE(AuthAddUser("bob", "bob-old-pw-1234", AuthRole::User));
+
+    // Order 1: B confirms and saves while A is pending; A then fails its re-check.
+    g_confirm_race = ConfirmRace{};
+    g_confirm_race.role = root;
+    g_confirm_race.depth = 1;
+    RbacSetGrantRaceHookForTest(&ConfirmRaceHook);
+    EXPECT_FALSE(RbacAddMembership("bob", root)); // A: meant for the deleted bob
+    RbacSetGrantRaceHookForTest(nullptr);
+    g_confirm_race.depth = 0;
+    EXPECT_TRUE(g_confirm_race.recreated);
+    EXPECT_TRUE(g_confirm_race.ran);
+    EXPECT_TRUE(g_confirm_race.inner_ok); // B: roleadd reported success for the new bob
+    EXPECT_TRUE(RbacIsMember("bob", root));
+    RbacInit(); // reboot: B's grant was saved
+    EXPECT_TRUE(RbacIsMember("bob", root));
+    EXPECT_TRUE(RbacRemoveMembership("bob", root) == RbacRemoveResult::Removed);
+
+    // Order 2: A and B both pending; A resolves first, then B confirms.
+    ConfirmOrder2 order2{};
+    g_order2 = &order2;
+    RbacSetGrantRaceHookForTest(&ConfirmOrder2Hook);
+    bool a_ok = true;
+    std::thread a(
+        [&a_ok, root]
+        {
+            g_order2_who = 'A';
+            a_ok = RbacAddMembership("bob", root);
+            g_order2_who = 0;
+            Order2Set(3);
+        });
+    Order2Wait(1); // A captured the old bob, recreated it and added its bit
+    g_order2_who = 'B';
+    const bool b_ok = RbacAddMembership("bob", root);
+    g_order2_who = 0;
+    a.join();
+    RbacSetGrantRaceHookForTest(nullptr);
+    g_order2 = nullptr;
+    EXPECT_FALSE(order2.timed_out);
+    EXPECT_TRUE(order2.recreated);
+    EXPECT_FALSE(a_ok);
+    EXPECT_TRUE(b_ok);
+    EXPECT_TRUE(RbacIsMember("bob", root));
+    RbacInit(); // reboot
+    EXPECT_TRUE(RbacIsMember("bob", root));
+
+    RbacSetPersistenceBackend(nullptr);
+    RbacClearPersistedForTest();
+    RbacInit();
+}
+
 // opus-sec-authz:3: every write to the session slot is delivered to the
 // session-change hook, outside the auth lock, with the current generation.
 std::vector<u64> g_hook_generations;
@@ -1982,9 +2423,13 @@ int main()
     TestRbacInitDropsStoredRowsOfMissingAccounts();
     TestRbacBlockedStoreRefusesNewAccounts();
     TestBlockedAuthStoreRefusesNewAccounts();
+    TestBlockedAuthStoreHoldsRbacWritesInRam();
+    TestReplaceReportsUnsavedRbacStore();
     TestRbacRoleRemovalThatCannotPersistIsReported();
     TestConcurrentFailedPurgeMarkSurvivesSave();
     TestAuthAddUserPurgeWindowHidesAccount();
+    TestGrantBoundToAccountIdentity();
+    TestConfirmedGrantSurvivesStaleGrant();
     TestSessionChangeHook();
     TestSelfTestsAndLockContract();
     return ::duetos_host_test::finish_main("tests/host/test_auth_persist_wave22.cpp");

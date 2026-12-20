@@ -220,6 +220,19 @@ bool AuthAccountExists(const char* username)
 {
     return username != nullptr && username[0] != '\0';
 }
+// ...and each such account keeps one identity for the whole test.
+bool AuthAccountIdentity(const char* username, u64* out_id)
+{
+    if (!AuthAccountExists(username) || out_id == nullptr)
+        return false;
+    *out_id = 1;
+    return true;
+}
+// No durable auth table in this fixture, so it is never blocked.
+bool AuthAccountTableBlocked()
+{
+    return false;
+}
 void RandomFillBytes(void* buf, u64 len)
 {
     auto* p = static_cast<u8*>(buf);

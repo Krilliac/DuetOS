@@ -360,6 +360,15 @@ bool AuthAddUser(const char* username, const char* password, AuthRole role);
 /// it so role memberships only ever name current accounts.
 bool AuthAccountExists(const char* username);
 
+/// Identity of the account named `username`: a non-zero in-RAM id, unique for
+/// the boot, assigned each time a slot becomes an account (seed, create,
+/// snapshot import) and never sealed. A name that is deleted and created again
+/// gets a new id, so a caller that captures it, works outside g_auth_lock and
+/// reads it again can tell "still the same account" from "same name". Returns
+/// false (and leaves `*out_id`) when no such account exists. Same locking as
+/// AuthAccountExists.
+bool AuthAccountIdentity(const char* username, u64* out_id);
+
 /// Delete an account by name. Returns false if the user doesn't
 /// exist or is the last admin. Deleting the currently-logged-in
 /// user succeeds but also clears the session.
@@ -517,9 +526,11 @@ bool AuthPersistenceBlocked();
 /// True while the attached sealed AUTH.DUE exists but is unusable this boot
 /// (AuthSealedAttach::Blocked: unreadable, rolled back, counter or I/O error)
 /// and no admin has replaced it: the account table is RAM-only seeded defaults
-/// while durable accounts exist, so AuthAddUser refuses every create (their
-/// RBAC.DUE rows are keyed by name). False for a locked (Unavailable) store and
-/// for MigrationFailed (no AUTH.DUE yet). Boot self-tests skip account legs.
+/// while durable accounts exist, so AuthAddUser refuses every create and
+/// RbacSavePersisted refuses every write (RBAC.DUE rows are keyed by name; RBAC
+/// changes stay in RAM). False for a locked (Unavailable) store and for
+/// MigrationFailed (no AUTH.DUE yet). Boot self-tests skip account legs.
+/// Takes g_auth_lock; never call it with g_auth_lock or g_rbac_lock held.
 bool AuthAccountTableBlocked();
 
 /// Outcome of AuthReplaceUnreadableStore.
@@ -533,6 +544,11 @@ enum class AuthReplaceResult : u8
     BadPassword,    // the admin's password re-entry failed (counts toward lockout)
     SessionChanged, // the session ended / changed while the password was checked
     SaveFailed,     // the write failed; persistence stays blocked, store intact
+    // Store overwritten and persistence resumed, but the RBAC changes held in
+    // RAM while the account table was blocked could not be written (RBAC.DUE
+    // blocked or unavailable this boot, or a write error): RBAC.DUE still holds
+    // the pre-block roles, and the purge marks stay set for the next save.
+    ReplacedRbacUnsaved,
 };
 
 /// Admin recovery for an unreadable store: overwrite it with the current
@@ -543,7 +559,10 @@ enum class AuthReplaceResult : u8
 /// session's channel (the GuardPromptAcceptsChannel rule: a serial line can
 /// never act for a local admin, nor the reverse). Then the session's admin
 /// must re-enter `password`. The session is re-checked unchanged under the
-/// persist mutex, in the same locked step that commits to the write.
+/// persist mutex, in the same locked step that commits to the write. When the
+/// replaced store was an unusable attached AUTH.DUE (AuthAccountTableBlocked),
+/// the RBAC changes held in RAM meanwhile are then written (RbacSyncPersisted);
+/// when that write fails the result is ReplacedRbacUnsaved, not Replaced.
 AuthReplaceResult AuthReplaceUnreadableStore(AuthChannel from, const char* password);
 
 // ---------------------------------------------------------------------

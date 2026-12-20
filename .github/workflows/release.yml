@@ -73,14 +73,18 @@ jobs:
             --component rust-src \
             --target x86_64-unknown-none
 
+      # Every published image is configured with the peexec= / elfexec= boot
+      # runners off (kernel/core/boot_exec_gate.h): they spawn unauthenticated
+      # volume content and are for the test harnesses, which build locally.
+      # Pinned by tools/test/check-pe-compat-disk-row.sh.
       - name: Build debug image
         run: |
-          cmake --preset x86_64-debug
+          cmake --preset x86_64-debug -DDUETOS_BOOT_RUNNERS=OFF
           cmake --build build/x86_64-debug --parallel $(nproc)
 
       - name: Build release image
         run: |
-          cmake --preset x86_64-release
+          cmake --preset x86_64-release -DDUETOS_BOOT_RUNNERS=OFF
           cmake --build build/x86_64-release --parallel $(nproc)
 
       - name: Package assets
@@ -162,7 +166,7 @@ jobs:
             --target x86_64-unknown-none
       - name: Build ${{ matrix.preset }}
         run: |
-          cmake --preset ${{ matrix.preset }}
+          cmake --preset ${{ matrix.preset }} -DDUETOS_BOOT_RUNNERS=OFF
           cmake --build build/${{ matrix.preset }} --parallel $(nproc)
       - name: Package
         run: |
@@ -342,6 +346,13 @@ jobs:
             `loglevel t` at the shell). Useful when chasing a bug or
             developing against the kernel's debug surface.
 
+            **Not for deployment.** Debug images trade hardening for
+            diagnostics (cheap self-test KDF profiles under a hypervisor,
+            verbose logs); install `latest-release` on anything you keep.
+            The `peexec=` / `elfexec=` test runners are compiled out of
+            this image (`DUETOS_BOOT_RUNNERS=OFF`); the harnesses that use
+            them build `x86_64-debug` locally.
+
             Boot contract: this hybrid ISO runs GRUB + Multiboot2 on BIOS
             or UEFI firmware. It does not use the experimental direct
             `BOOTX64.EFI` loader.
@@ -508,7 +519,9 @@ jobs:
             compiled in, KASSERT on) with sample-only cap-audit
             instead of Full and lock-order audit off. Boots faster
             than `latest-debug` while preserving most of the
-            debugger-friendly properties.
+            debugger-friendly properties. Like `latest-debug` it is
+            not for deployment, and every image here is built with
+            the `peexec=` / `elfexec=` test runners compiled out.
 
             ## Reading the boot banner
 

@@ -21,6 +21,11 @@
  *     is true whenever CPUID reports any hypervisor, i.e. in every VM a
  *     release kernel may be deployed in, and a cmdline marker would be no
  *     better (whoever writes peexec= on the cmdline can write the marker too);
+ *   - and only when the build compiled them in (core::kBootRunners, CMake
+ *     option DUETOS_BOOT_RUNNERS: ON by default for Debug builds, OFF for the
+ *     debug ISOs .github/workflows/release.yml publishes). A published debug
+ *     image is for debugging, not deployment, but whoever installs one in a VM
+ *     still gets no runner;
  *   - they run only under an emulator, never on bare metal;
  *   - they run only on the boot their harnesses use: the full desktop boot
  *     with no smoke= profile (SmokeProfile::None). Every caller
@@ -41,14 +46,15 @@ namespace duetos::core
 
 struct BootExecRunContext
 {
-    bool debug_build;  // core::kIsDebugBuild (compile-time: folds the runners out of Release)
-    bool emulator;     // arch::IsEmulator(): any CPUID hypervisor bit, so true in every VM
-    bool profile_none; // test::SmokeProfileGet() == test::SmokeProfile::None
+    bool debug_build;   // core::kIsDebugBuild (compile-time: folds the runners out of Release)
+    bool runners_built; // core::kBootRunners (DUETOS_BOOT_RUNNERS; OFF in published images)
+    bool emulator;      // arch::IsEmulator(): any CPUID hypervisor bit, so true in every VM
+    bool profile_none;  // test::SmokeProfileGet() == test::SmokeProfile::None
 };
 
 constexpr bool BootExecRunnerEnabled(const BootExecRunContext& ctx)
 {
-    return ctx.debug_build && ctx.emulator && ctx.profile_none;
+    return ctx.debug_build && ctx.runners_built && ctx.emulator && ctx.profile_none;
 }
 
 } // namespace duetos::core

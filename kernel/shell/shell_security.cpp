@@ -401,6 +401,22 @@ void CmdUnlock(u32 argc, char** argv)
         case AuthReplaceResult::Replaced:
             ConsoleWriteln("UNLOCK: UNREADABLE AUTH STORE REPLACED; CHANGES ARE SAVED AGAIN");
             return;
+        case AuthReplaceResult::ReplacedRbacUnsaved:
+            ConsoleWriteln("UNLOCK: UNREADABLE AUTH STORE REPLACED; ACCOUNT CHANGES ARE SAVED AGAIN");
+            ConsoleWriteln("UNLOCK: RBAC NOT SAVED: this boot's ROLEADD / ROLEDEL / USERDEL role changes are in RAM");
+            ConsoleWriteln("  only; the RBAC store still holds the old roles, and a deleted name cannot be created");
+            ConsoleWriteln("  again until it is saved");
+            if (duetos::security::RbacPersistenceBlocked())
+            {
+                ConsoleWriteln("  The RBAC store is unusable this boot, so no account can be created either. After");
+                ConsoleWriteln("  the next boot, check ROLES and redo the role changes");
+            }
+            else
+            {
+                ConsoleWriteln("  The save failed and is retried on the next role change: run ROLEADD or ROLEDEL. If");
+                ConsoleWriteln("  it keeps failing, check the system volume, then ROLES after the next boot");
+            }
+            return;
         case AuthReplaceResult::WrongChannel:
             ConsoleWriteln("UNLOCK: REFUSED: RUN IT FROM THE CONSOLE THAT OWNS THE ADMIN SESSION");
             return;
@@ -477,6 +493,11 @@ void CmdUserdel(u32 argc, char** argv)
     }
     ConsoleWrite("USERDEL: REMOVED ");
     ConsoleWriteln(argv[1]);
+    if (duetos::core::AuthAccountTableBlocked())
+    {
+        // Neither the account table nor RBAC.DUE is written in this state.
+        ConsoleWriteln("USERDEL: NOT SAVED: AUTH STORE UNREADABLE; THIS BOOT ONLY (ADMIN: UNLOCK --AUTH-STORE)");
+    }
 }
 
 void CmdPasswd(u32 argc, char** argv)
@@ -1304,13 +1325,18 @@ void CmdRoleAdd(u32 argc, char** argv)
     }
     if (!duetos::security::RbacAddMembership(argv[1], rid))
     {
-        ConsoleWriteln("ROLEADD: FAILED (no such account, or membership table full)");
+        ConsoleWriteln("ROLEADD: FAILED (no such account, membership table full, or the account was replaced)");
         return;
     }
     ConsoleWrite("ROLEADD: ");
     ConsoleWrite(argv[1]);
     ConsoleWrite(" now a member of ");
     ConsoleWriteln(argv[2]);
+    if (duetos::core::AuthAccountTableBlocked())
+    {
+        // RbacSavePersisted refuses while the auth table is blocked.
+        ConsoleWriteln("ROLEADD: NOT SAVED: AUTH STORE UNREADABLE; THIS BOOT ONLY (ADMIN: UNLOCK --AUTH-STORE)");
+    }
 }
 
 void CmdRoleDel(u32 argc, char** argv)
@@ -1334,6 +1360,12 @@ void CmdRoleDel(u32 argc, char** argv)
     if (removed == duetos::security::RbacRemoveResult::NotMember)
     {
         ConsoleWriteln("ROLEDEL: not a member (or unknown user)");
+        return;
+    }
+    if (removed == duetos::security::RbacRemoveResult::PersistFailed && duetos::core::AuthAccountTableBlocked())
+    {
+        ConsoleWriteln("ROLEDEL: NOT SAVED: AUTH STORE UNREADABLE; the role is removed for this boot only. The");
+        ConsoleWriteln("  RBAC store still holds it and is rewritten once an admin runs UNLOCK --AUTH-STORE");
         return;
     }
     if (removed == duetos::security::RbacRemoveResult::PersistFailed)

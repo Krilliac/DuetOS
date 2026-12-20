@@ -114,6 +114,77 @@ u32 FindMembershipLocked(const char* username)
     return ~0u;
 }
 
+// Role bits RbacAddMembership has set in the live table but not yet tied to the
+// account it checked: the account-identity re-check runs after the add, outside
+// g_rbac_lock (lock order). A pending bit is invisible: no export (so no save,
+// by any caller, can write it), no elevation, no membership query. Undoing one
+// therefore changes RAM only: a failed undo save cannot leave a grant meant for
+// a deleted account in the store for a recreated one. A purge, a role removal or
+// a table import cancels the entries it overrides (the owner then leaves the
+// table alone and fails).
+//
+// A call that confirms its grant (the name is still the account it captured)
+// marks every other entry for the same name and bit keep_bit: the bit now
+// belongs to the current account, so a stale call (one that captured an earlier
+// account of the name and lost the race to a userdel + useradd) must not undo
+// it. A keep_bit entry no longer hides the bit, so the confirming call's save
+// writes it, and a later call sees the bit as already granted. Guarded by
+// g_rbac_lock.
+struct PendingGrant
+{
+    char username[duetos::core::kAuthNameMax];
+    u32 role_bit;
+    u64 ticket; // identifies the owning call; a cancelled entry is !in_use
+    bool in_use;
+    bool keep_bit; // another call confirmed the bit for the current account
+};
+constexpr u32 kRbacMaxPendingGrants = 8;
+PendingGrant g_pending_grants[kRbacMaxPendingGrants];
+u64 g_pending_grant_ticket = 0;
+
+// Bits still hidden for `username`: pending entries no call has confirmed yet.
+u32 PendingGrantMaskLocked(const char* username)
+{
+    u32 mask = 0;
+    for (u32 i = 0; i < kRbacMaxPendingGrants; ++i)
+    {
+        const PendingGrant& g = g_pending_grants[i];
+        if (g.in_use && !g.keep_bit && StrEqual(g.username, username))
+            mask |= g.role_bit;
+    }
+    return mask;
+}
+
+// A call confirmed `bit` for the account that now holds `username`: the other
+// entries for that bit stop hiding it and their owners never clear it.
+void KeepPendingGrantsLocked(const char* username, u32 bit)
+{
+    for (u32 i = 0; i < kRbacMaxPendingGrants; ++i)
+    {
+        PendingGrant& g = g_pending_grants[i];
+        if (g.in_use && (g.role_bit & bit) != 0 && StrEqual(g.username, username))
+            g.keep_bit = true;
+    }
+}
+
+// The roles a row grants: its mask without bits still pending.
+u32 VisibleMaskLocked(const AccountMembership& m)
+{
+    return m.role_mask & ~PendingGrantMaskLocked(m.username);
+}
+
+// Drop the pending entries for `username` (every name when nullptr) whose bit is
+// in `bits`: the live bits they stand for were just overridden.
+void CancelPendingGrantsLocked(const char* username, u32 bits)
+{
+    for (u32 i = 0; i < kRbacMaxPendingGrants; ++i)
+    {
+        PendingGrant& g = g_pending_grants[i];
+        if (g.in_use && (g.role_bit & bits) != 0 && (username == nullptr || StrEqual(g.username, username)))
+            g = PendingGrant{};
+    }
+}
+
 RoleId RegisterRoleLocked(const char* name, const RolePolicy& policy, bool* out_should_persist)
 {
     if (out_should_persist != nullptr)
@@ -168,6 +239,7 @@ bool RemoveAllMembershipsLocked(const char* username, bool* out_should_persist)
     const u32 idx = FindMembershipLocked(username);
     if (idx == ~0u)
         return false;
+    CancelPendingGrantsLocked(username, ~0u);
     g_memberships[idx] = AccountMembership{};
     if (out_should_persist != nullptr)
         *out_should_persist = g_initialized && !g_persist_suspended;
@@ -190,6 +262,7 @@ u64 g_purge_mark_seq = 0;
 
 #if defined(DUETOS_HOST_TEST)
 void (*g_after_tracked_save_hook)() = nullptr;
+void (*g_grant_race_hook)(u32 stage) = nullptr;
 #endif
 
 bool PurgePendingLocked(const char* username)
@@ -243,6 +316,13 @@ bool SaveTracked()
     if (g_after_tracked_save_hook != nullptr)
         g_after_tracked_save_hook();
 #endif
+    if (!ok && duetos::core::AuthAccountTableBlocked())
+    {
+        // Not a store failure: RbacSavePersisted refuses every write while the
+        // auth table is blocked. The caller's marks stay set for the RBAC sync
+        // that AuthReplaceUnreadableStore runs.
+        KLOG_WARN("security", "rbac: change kept for this boot only: the auth store is unusable, RBAC.DUE not written");
+    }
     if (ok)
     {
         sync::SpinLockGuard guard(g_rbac_lock);
@@ -375,25 +455,94 @@ bool RbacAddMembership(const char* username, RoleId role)
     // never fires under the spinlock.
     KASSERT_WITH_VALUE(role < 32, "security/rbac", "role shift width overflow", static_cast<u64>(role));
     // Roles are granted to accounts, not to names: a row for a name with no
-    // account would pass to whoever later creates it.
-    if (!duetos::core::AuthAccountExists(username))
+    // account would pass to whoever later creates it. Capture which account
+    // the name is now; the add below must land on that same account.
+    u64 account_id = 0;
+    if (!duetos::core::AuthAccountIdentity(username, &account_id))
         return false;
+#if defined(DUETOS_HOST_TEST)
+    if (g_grant_race_hook != nullptr)
+        g_grant_race_hook(0);
+#endif
 
+    const u32 bit = 1u << role;
     bool ok = false;
     bool should_persist = false;
+    u32 slot = ~0u;
+    u64 ticket = 0;
     {
         sync::SpinLockGuard guard(g_rbac_lock);
-        ok = AddMembershipLocked(username, role, &should_persist);
+        const u32 idx = FindMembershipLocked(username);
+        const bool already = idx != ~0u && (VisibleMaskLocked(g_memberships[idx]) & bit) != 0;
+        if (!already)
+        {
+            for (u32 i = 0; i < kRbacMaxPendingGrants && slot == ~0u; ++i)
+            {
+                if (!g_pending_grants[i].in_use)
+                    slot = i;
+            }
+        }
+        if (already || slot != ~0u)
+            ok = AddMembershipLocked(username, role, &should_persist);
+        if (ok && slot != ~0u)
+        {
+            PendingGrant& g = g_pending_grants[slot];
+            StrCopy(g.username, username, duetos::core::kAuthNameMax);
+            g.role_bit = bit;
+            g.ticket = ++g_pending_grant_ticket;
+            g.in_use = true;
+            g.keep_bit = false;
+            ticket = g.ticket;
+        }
     }
     if (!ok)
         return false;
-    // AuthDeleteUser purges after its commit; if it ran between the check
-    // above and the add, the account is gone now and the row is ours to undo.
-    if (!duetos::core::AuthAccountExists(username))
+#if defined(DUETOS_HOST_TEST)
+    if (g_grant_race_hook != nullptr)
+        g_grant_race_hook(1);
+#endif
+
+    // userdel + useradd of the same name may both have finished between the
+    // capture and the add: the name is then another account, which must not
+    // get this grant. A pending bit was never visible or exported, so undoing
+    // it is a RAM-only change.
+    u64 now_id = 0;
+    const bool same_account = duetos::core::AuthAccountIdentity(username, &now_id) && now_id == account_id;
+    bool landed = same_account;
+    if (slot != ~0u)
     {
-        (void)RbacRemoveAllMemberships(username);
-        return false;
+        sync::SpinLockGuard guard(g_rbac_lock);
+        PendingGrant& g = g_pending_grants[slot];
+        if (!g.in_use || g.ticket != ticket)
+        {
+            // A purge, role removal or import overrode the bit: leave the
+            // table as that change left it.
+            landed = false;
+        }
+        else
+        {
+            const bool kept = g.keep_bit;
+            g = PendingGrant{};
+            const u32 idx = FindMembershipLocked(username);
+            if (same_account)
+            {
+                // The bit is now this account's grant: a stale call still
+                // pending on it must not clear it when its own re-check fails.
+                KeepPendingGrantsLocked(username, bit);
+            }
+            else if (!kept && idx != ~0u && (PendingGrantMaskLocked(username) & bit) == 0)
+            {
+                // Clear the bit unless another call's pending grant still
+                // claims it, or another call confirmed it (kept): that call
+                // already saved it for the account that holds the name now.
+                g_memberships[idx].role_mask &= ~bit;
+                if (g_memberships[idx].role_mask == 0)
+                    g_memberships[idx] = AccountMembership{};
+            }
+        }
     }
+    if (!landed)
+        return false;
     if (should_persist)
         (void)SaveTracked();
     return true;
@@ -409,6 +558,11 @@ bool RbacInjectStaleMembershipForTest(const char* username, RoleId role)
 void RbacSetAfterTrackedSaveHookForTest(void (*hook)())
 {
     g_after_tracked_save_hook = hook;
+}
+
+void RbacSetGrantRaceHookForTest(void (*hook)(u32 stage))
+{
+    g_grant_race_hook = hook;
 }
 #endif
 
@@ -512,6 +666,11 @@ u32 RbacPruneOrphanMemberships()
     return pruned;
 }
 
+bool RbacSyncPersisted()
+{
+    return SaveTracked();
+}
+
 bool RbacPurgePending(const char* username)
 {
     if (username == nullptr || username[0] == '\0')
@@ -536,6 +695,7 @@ RbacRemoveResult RbacRemoveMembership(const char* username, RoleId role)
         if (idx == ~0u)
             return RbacRemoveResult::NotMember;
         const u32 before = g_memberships[idx].role_mask;
+        CancelPendingGrantsLocked(username, 1u << role);
         g_memberships[idx].role_mask &= ~(1u << role);
         if (g_memberships[idx].role_mask == 0)
         {
@@ -581,6 +741,7 @@ bool RbacSelfTestDropRoleNoRevoke(const char* username, RoleId role)
     if (idx == ~0u)
         return false;
     const u32 before = g_memberships[idx].role_mask;
+    CancelPendingGrantsLocked(username, 1u << role);
     g_memberships[idx].role_mask &= ~(1u << role);
     if (g_memberships[idx].role_mask == 0)
         g_memberships[idx].in_use = false;
@@ -595,7 +756,7 @@ bool RbacIsMember(const char* username, RoleId role)
     const u32 idx = FindMembershipLocked(username);
     if (idx == ~0u)
         return false;
-    return (g_memberships[idx].role_mask & (1u << role)) != 0;
+    return (VisibleMaskLocked(g_memberships[idx]) & (1u << role)) != 0;
 }
 
 u32 RbacAccountRoleMask(const char* username)
@@ -604,7 +765,7 @@ u32 RbacAccountRoleMask(const char* username)
         return 0u;
     sync::SpinLockGuard guard(g_rbac_lock);
     const u32 idx = FindMembershipLocked(username);
-    return (idx == ~0u) ? 0u : g_memberships[idx].role_mask;
+    return (idx == ~0u) ? 0u : VisibleMaskLocked(g_memberships[idx]);
 }
 
 bool RbacResolveElevation(const char* username, Cap cap, RoleId* out_role, u32* out_grace_seconds)
@@ -615,7 +776,7 @@ bool RbacResolveElevation(const char* username, Cap cap, RoleId* out_role, u32* 
     const u32 idx = FindMembershipLocked(username);
     if (idx == ~0u)
         return false;
-    const u32 mask = g_memberships[idx].role_mask;
+    const u32 mask = VisibleMaskLocked(g_memberships[idx]);
     if (mask == 0)
         return false;
     const u64 cap_bit = 1ULL << static_cast<u32>(cap);
@@ -753,11 +914,25 @@ u32 ActiveRoleCountLocked()
     return n;
 }
 
+// A row is exported with its visible mask only (pending grants are not written);
+// a row that holds nothing but pending bits is not exported at all.
+bool ExportableMembershipLocked(const AccountMembership& m, u32* out_mask)
+{
+    if (!m.in_use)
+        return false;
+    const u32 visible = VisibleMaskLocked(m);
+    if (visible == 0 && m.role_mask != 0)
+        return false;
+    if (out_mask != nullptr)
+        *out_mask = visible;
+    return true;
+}
+
 u32 ActiveMembershipCountLocked()
 {
     u32 n = 0;
     for (u32 i = 0; i < kRbacMaxMemberships; ++i)
-        if (g_memberships[i].in_use)
+        if (ExportableMembershipLocked(g_memberships[i], nullptr))
             ++n;
     return n;
 }
@@ -858,9 +1033,12 @@ bool ExportPlainPayload(u8* payload, u32 cap, u32* out_len)
         }
         for (u32 i = 0; i < kRbacMaxMemberships; ++i)
         {
-            if (!g_memberships[i].in_use)
+            u32 visible = 0;
+            if (!ExportableMembershipLocked(g_memberships[i], &visible))
                 continue;
-            EncodeMembership(g_memberships[i], payload + off);
+            AccountMembership row = g_memberships[i];
+            row.role_mask = visible;
+            EncodeMembership(row, payload + off);
             off += kMembershipRecordBytes;
         }
     }
@@ -912,6 +1090,7 @@ bool ImportPlainPayload(const u8* payload, u32 payload_len)
             g_roles[i] = scratch_roles[i];
         for (u32 i = 0; i < kRbacMaxMemberships; ++i)
             g_memberships[i] = scratch_memberships[i];
+        CancelPendingGrantsLocked(nullptr, ~0u);
     }
 #if !defined(DUETOS_HOST_TEST)
     // The role table was replaced wholesale: every lease granted under the old
@@ -972,6 +1151,7 @@ void RbacInit()
             g_roles[i].in_use = false;
         for (u32 i = 0; i < kRbacMaxMemberships; ++i)
             g_memberships[i].in_use = false;
+        CancelPendingGrantsLocked(nullptr, ~0u);
 
         g_persist_suspended = true;
         root_id = SeedRootLocked();
@@ -1272,18 +1452,29 @@ void RbacSnapshotSelfTest()
 
     // Simulated reboot persistence test: add probe membership (auto-persisted
     // to sealed store), wipe live tables, call RbacInit(), and verify the
-    // persisted sealed snapshot reloads intact.
-    KASSERT(RbacSyncPersisted(), "rbac/snapshot", "self-test: persisted sync failed");
+    // persisted sealed snapshot reloads intact. While the auth table is blocked
+    // RbacSavePersisted refuses every write, so the store does not hold the live
+    // table: the sync cannot succeed, and the wipe would drop the RBAC changes
+    // held in RAM for AuthReplaceUnreadableStore. Skip the leg then.
+    if (duetos::core::AuthAccountTableBlocked())
     {
-        sync::SpinLockGuard guard(g_rbac_lock);
-        for (u32 i = 0; i < kRbacMaxRoles; ++i)
-            g_roles[i].in_use = false;
-        for (u32 i = 0; i < kRbacMaxMemberships; ++i)
-            g_memberships[i].in_use = false;
+        arch::SerialWrite("[rbac-snapshot] self-test: reboot leg SKIP (auth store unusable: RBAC writes held in "
+                          "RAM)\n");
     }
-    RbacInit();
-    KASSERT(RbacIsMember("guest", dev), "rbac/snapshot",
-            "self-test: persisted membership lost across simulated reboot");
+    else
+    {
+        KASSERT(RbacSyncPersisted(), "rbac/snapshot", "self-test: persisted sync failed");
+        {
+            sync::SpinLockGuard guard(g_rbac_lock);
+            for (u32 i = 0; i < kRbacMaxRoles; ++i)
+                g_roles[i].in_use = false;
+            for (u32 i = 0; i < kRbacMaxMemberships; ++i)
+                g_memberships[i].in_use = false;
+        }
+        RbacInit();
+        KASSERT(RbacIsMember("guest", dev), "rbac/snapshot",
+                "self-test: persisted membership lost across simulated reboot");
+    }
 
     // Cleanup: if the probe membership wasn't there pre-export,
     // tear it down post-test so the canonical seeded state (and persisted
