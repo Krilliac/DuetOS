@@ -181,8 +181,7 @@ bool EgressOwns(const u8* ip, u64 len)
     // flag must not claim carrier traffic no peer owns (that would black-hole the link). Once the
     // interface is gone, fail closed: the worker's release turns into a hold of every non-exempt
     // destination anyway, so claiming them now only closes the window before it.
-    (void)wg_gen;
-    return hold_all;
+    return hold_all && wireguard::InterfaceGeneration(wg_iface) != wg_gen;
 }
 
 // Queue a packet `EgressOwns` accepted (the stack has already run the egress firewall on it).
