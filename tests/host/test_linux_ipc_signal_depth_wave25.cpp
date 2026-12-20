@@ -763,7 +763,7 @@ void TestTimerClockAndSigeventRules()
     EXPECT_EQ(LinuxTimerClassifyClock(1, &c), 0);
     EXPECT_TRUE(c.kind == LinuxClockKind::Monotonic);
     EXPECT_EQ(LinuxTimerClassifyClock(7, &c), 0);
-    EXPECT_TRUE(c.kind == LinuxClockKind::Monotonic);
+    EXPECT_TRUE(c.kind == LinuxClockKind::Boottime); // L21a: own kind (ABSTIME minus S3 sleep)
     // Upper 32 bits are ignored (clockid_t is an int).
     EXPECT_EQ(LinuxTimerClassifyClock(0xFFFFFFFF00000001ULL, &c), 0);
     EXPECT_TRUE(c.kind == LinuxClockKind::Monotonic);

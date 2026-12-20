@@ -261,6 +261,26 @@ DT_HASH + DT_GNU_HASH, symbol version `LINUX_2.6`) built by
 `__kernel_rt_sigreturn`, `__vdso_clock_gettime`, `__vdso_gettimeofday`,
 `__vdso_time` and `__vdso_getcpu`.
 
+`__vdso_clock_gettime` answers CLOCK_REALTIME(_COARSE) and
+CLOCK_MONOTONIC(_RAW/_COARSE) from the vvar page; **CLOCK_BOOTTIME (7) is a
+real syscall** (mask `0x52`; GAP: no BOOTTIME fast path because the vvar
+page carries no S3 sleep offset). The syscall composes it as the coherent
+MONOTONIC read plus `time::BoottimeOffsetNs()` (the RTC-measured S3 sleep),
+so BOOTTIME is never behind MONOTONIC. The Linux `NowNs()` is
+`time::MonotonicNs()` (it read the raw HPET counter, which restarts at 0 on S3
+and reads 0 without an HPET), and `mm::VvarResumeRebase` re-anchors the vvar
+page after S3 so vDSO CLOCK_MONOTONIC continues (from the larger of the
+pre-sleep vvar reading, `mm::VvarSuspendSample`, and the kernel clock, so it
+never steps back) and CLOCK_REALTIME advances by the time asleep. POSIX timers
+on CLOCK_BOOTTIME keep their own kind (`kLinuxTimerClockBoottime`): their
+deadlines live on the monotonic axis and a `TIMER_ABSTIME` value (read from
+`clock_gettime(CLOCK_BOOTTIME)`) has `BoottimeOffsetNs()` subtracted
+(`LinuxTimerAbsBoottimeToMono`), so `clock_gettime(7) + X` fires X later.
+GAP: a BOOTTIME timer still pending across an S3 sleep is not pulled earlier
+by that sleep (relative arms, and absolute arms converted before it).
+`clock_nanosleep(CLOCK_BOOTTIME, TIMER_ABSTIME)` re-reads the BOOTTIME clock
+on every wake and is not affected.
+
 ## Key Difference from Win32 Path
 
 - **No DLL preload set.** Linux ELFs use `glibc` / `musl` statically

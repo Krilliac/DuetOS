@@ -7,6 +7,8 @@
 #include "acpi/acpi_power.h"
 #include "acpi/aml.h"
 #include "acpi/aml_eval.h"
+#include "acpi/acpi_sci.h"
+#include "arch/x86_64/rtc.h"
 #include "log/klog.h"
 #include "time/timekeeper.h"
 #endif
@@ -191,31 +193,68 @@ bool KernelLps0DsmHook(const Lps0DsmCall& call, void*)
     return true;
 }
 
+// Effective idle budget of the running cycle (0 = unbounded), published by
+// PowerEnterS0ix before RunCycle. RunCycle only checks the budget between
+// hook calls, so the hook sizes its own window from it
+// (S0ixDeepIdleWindowNs): one call covers the whole budget, and the CMOS
+// alarm armed for it, instead of spending RunCycle's spurious retries on
+// 1 s windows. A window that ends with no armed cause is one spurious wake.
+constinit u32 g_deep_idle_budget_ms = 0u;
+
+// True only while PowerEnterS0ix actually armed the CMOS alarm for this cycle.
+// The CMOS sets AF whenever the time matches the alarm registers, whatever AIE
+// says, so registers left over from an earlier cycle could otherwise be read
+// as an RTC wake the cycle never armed.
+constinit bool g_deep_idle_rtc_alarm_armed = false;
+
 S0ixIdleWakeResult KernelDeepIdleHook(const MwaitPlan& plan, u32 armed_wake_mask, u32 /*retry_idx*/, void*)
 {
+    const u32 armed = S0ixSanitizeWakeMask(armed_wake_mask);
+    const bool want_pwr = (armed & kS0ixWakePowerButton) != 0u;
+    const bool want_rtc =
+        (armed & kS0ixWakeRtc) != 0u && __atomic_load_n(&g_deep_idle_rtc_alarm_armed, __ATOMIC_RELAXED);
     const u64 t0 = time::MonotonicNs();
-    if (plan.supported)
-    {
-        asm volatile("monitor" : : "a"(&g_mwait_monitor_line), "c"(0u), "d"(0u) : "memory");
-        asm volatile("sti; mwait" : : "a"(plan.eax_hint), "c"(plan.ecx_extensions) : "memory");
-    }
-    else
-    {
-        asm volatile("sti; hlt" : : : "memory");
-    }
-    const u64 t1 = time::MonotonicNs();
-    // The only wake cause this hook can decode is an EC `_Qxx` event
-    // (lid, hotkey, AC, battery, thermal). Anything else that ended
-    // MWAIT/HLT is reported as no cause, i.e. a spurious wake.
-    // GAP: no PM1 fixed-event attribution. PWRBTN_STS is consumed by the
-    // SCI handler and env-monitor treats it as a shutdown request, and
-    // the kernel programs no RTC alarm, so kS0ixWakeRtc / PowerButton are
-    // never reported here; the LAPIC tick still ends each idle period, so
-    // an S0ix cycle with only those armed ends SpuriousWakeExhausted.
-    // Revisit with a tickless S0ix idle and an RTC alarm driver.
+
+    // While capture is on, a power-button press is a wake cause (it does not
+    // reach env-monitor as a shutdown request) and RTC_STS raises the SCI.
+    acpi::AcpiSciBeginWakeCapture(want_pwr, want_rtc);
+    const u32 budget_ms = __atomic_load_n(&g_deep_idle_budget_ms, __ATOMIC_RELAXED);
+    const time::SpinDeadline window = time::SpinDeadlineAfterNs(S0ixDeepIdleWindowNs(budget_ms, want_rtc));
+    u32 decoded = kS0ixWakeNone;
     u8 ec_code = 0u;
-    const u32 ec_wake = acpi::AcpiPowerDrainEcWakeSources(16u, &ec_code);
-    return S0ixCompleteIdleWake(plan, armed_wake_mask, (t1 >= t0) ? (t1 - t0) : 0ULL, ec_wake, ec_code);
+    // The LAPIC tick still ends every MWAIT/HLT, so idle again until an
+    // armed cause is decoded or the window ends. The window is bounded by a
+    // TSC backstop (SpinDeadline), so a frozen clocksource cannot hang it.
+    // GAP: PM1 fixed-feature power button and RTC only; HW-reduced ACPI and control-method (FADT PWR_BUTTON) power buttons are not attributed -- revisit with PNP0C0C Notify(0x80) routing (AcpiSciInit leaves the SCI inactive there, so Begin/End capture do nothing).
+    // GAP: the LAPIC tick still wakes MWAIT every 10 ms; ticks are re-idled inside the window (1 s, or the whole idle budget) instead of each counting as a spurious wake -- revisit with tickless S0ix idle.
+    do
+    {
+        if (plan.supported)
+        {
+            asm volatile("monitor" : : "a"(&g_mwait_monitor_line), "c"(0u), "d"(0u) : "memory");
+            asm volatile("sti; mwait" : : "a"(plan.eax_hint), "c"(plan.ecx_extensions) : "memory");
+        }
+        else
+        {
+            asm volatile("sti; hlt" : : : "memory");
+        }
+        u8 code = 0u;
+        const u32 ec_wake = acpi::AcpiPowerDrainEcWakeSources(16u, &code);
+        if (code != 0u)
+        {
+            ec_code = code;
+        }
+        // RTC_STS (SCI) or the CMOS alarm flag: QEMU ich9 sets RTC_STS only on
+        // an S3 wake, real chipsets set it in S0, so poll the flag as well.
+        const acpi::SciWakeEvents fx = acpi::AcpiSciTakeWakeEvents();
+        const bool rtc_fired = want_rtc && (fx.rtc || arch::RtcAlarmTakeFired());
+        decoded |= S0ixDecodeWakeCause(ec_wake, fx.power_button, rtc_fired);
+    } while ((decoded & armed) == 0u && !time::SpinDeadlineExpired(window));
+
+    const acpi::SciWakeEvents tail = acpi::AcpiSciEndWakeCapture();
+    decoded |= S0ixDecodeWakeCause(kS0ixWakeNone, tail.power_button, want_rtc && tail.rtc);
+    const u64 t1 = time::MonotonicNs();
+    return S0ixCompleteIdleWake(plan, armed, (t1 >= t0) ? (t1 - t0) : 0ULL, decoded, ec_code);
 }
 
 u32 KernelPollWakeCauseHook(u8* out_ec_query_code, void*)
@@ -374,6 +413,18 @@ S0ixIdleWakeResult S0ixCompleteIdleWake(const MwaitPlan& plan, u32 armed_wake_ma
     return out;
 }
 
+#if !defined(DUETOS_HOST_TEST)
+void S0ixSetDeepIdleBudgetMs(u32 budget_ms)
+{
+    __atomic_store_n(&g_deep_idle_budget_ms, budget_ms, __ATOMIC_RELAXED);
+}
+
+void S0ixSetDeepIdleRtcAlarmArmed(bool armed)
+{
+    __atomic_store_n(&g_deep_idle_rtc_alarm_armed, armed, __ATOMIC_RELAXED);
+}
+#endif
+
 const S0ixPlatformHooks& S0ixDefaultKernelHooks()
 {
     return g_default_kernel_hooks;
@@ -448,6 +499,21 @@ void S0ixSelfTest()
         S0ixCompleteIdleWake(mwait, kS0ixWakeRtc, 1000ULL, kS0ixWakeLid, 0x40u).wake_sources != kS0ixWakeNone)
     {
         PanicWithValue("power/s0ix", "selftest: deep-idle wake attribution reported an unobserved cause", no_cause);
+    }
+
+    // 6. Wake-cause decode: the PM1 power button and the RTC alarm are
+    //    attributed, but only when armed (S0ixCompleteIdleWake masks them).
+    if (S0ixDecodeWakeCause(kS0ixWakeNone, true, false) != kS0ixWakePowerButton ||
+        S0ixDecodeWakeCause(kS0ixWakeNone, false, true) != kS0ixWakeRtc ||
+        S0ixDecodeWakeCause(kS0ixWakeLid, true, true) != (kS0ixWakeLid | kS0ixWakePowerButton | kS0ixWakeRtc) ||
+        S0ixDecodeWakeCause(kS0ixWakeNone, false, false) != kS0ixWakeNone ||
+        S0ixCompleteIdleWake(mwait, kS0ixWakeLid, 1000ULL, S0ixDecodeWakeCause(kS0ixWakeNone, true, true), 0u)
+                .wake_sources != kS0ixWakeNone ||
+        S0ixCompleteIdleWake(mwait, kS0ixWakePowerButton | kS0ixWakeRtc, 1000ULL,
+                             S0ixDecodeWakeCause(kS0ixWakeNone, true, true), 0u)
+                .wake_sources != (kS0ixWakePowerButton | kS0ixWakeRtc))
+    {
+        PanicWithValue("power/s0ix", "selftest: wake-cause decode failed", 0ULL);
     }
 
     arch::SerialWrite("[s0ix-selftest] PASS (lps0-dsm, mwait-pc10, state-machine, veto-rollback, wake-attribution)\n");

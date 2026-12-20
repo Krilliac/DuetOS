@@ -1,6 +1,7 @@
 #include "power/suspend.h"
 
 #include "acpi/acpi.h"
+#include "acpi/acpi_sci.h"
 #if defined(DUETOS_HOST_TEST) && defined(_MSC_VER) && !defined(__clang__)
 namespace duetos::arch
 {
@@ -24,9 +25,12 @@ u64 TssCurrentRsp0();
 #include "arch/x86_64/serial.h"
 #if !defined(DUETOS_HOST_TEST)
 #include "arch/x86_64/fpu.h"
+#include "arch/x86_64/rtc.h"
 #include "arch/x86_64/timer.h"
 #include "cpu/percpu.h"
+#include "mm/vdso_vvar.h"
 #include "sched/sched.h"
+#include "time/timekeeper.h"
 #endif
 #include "core/panic.h"
 #include "drivers/input/ps2kbd.h"
@@ -193,6 +197,11 @@ void ResumePlatform()
     arch::IoApicResume();
     arch::HpetResume();
 #if !defined(DUETOS_HOST_TEST)
+    // HpetResume ran TimekeeperResume (clocks rebased, sleep credited). The
+    // Linux vDSO TSC page still holds the pre-sleep tsc_base, which the
+    // restarted TSC never reaches: re-anchor it so vDSO CLOCK_MONOTONIC
+    // continues and CLOCK_REALTIME advances by the time asleep.
+    mm::VvarResumeRebase(time::MonotonicNs(), time::BoottimeLastSleepNs());
     arch::TimerInit();
     arch::LapicTimerStartOnCurrent();
 #else
@@ -523,6 +532,15 @@ SuspendOutcome PowerSuspendToRam()
     // not honour S3 without them.
     acpi::AcpiRunSleepPrep(3);
 
+#if !defined(DUETOS_HOST_TEST)
+    // CLOCK_BOOTTIME: sample the RTC now (APs parked); the TimekeeperResume
+    // inside ResumePlatform credits the difference.
+    time::TimekeeperSuspend();
+    // A power-button press that wakes S3 stays latched in PM1 STS until the
+    // SCI is serviced after popfq. Capture it as the wake cause so env-monitor
+    // does not turn it into a shutdown (End below acks it on both paths).
+    acpi::AcpiSciBeginWakeCapture(/*capture_pwrbtn=*/true, /*arm_rtc=*/false);
+#endif
     const u32 resumes_before = ResumeCount();
 
     // Structural sentinel: the harness greps for this to know when to
@@ -534,6 +552,9 @@ SuspendOutcome PowerSuspendToRam()
     u64 flags = 0;
 #if !defined(DUETOS_HOST_TEST)
     asm volatile("pushfq; pop %0; cli" : "=r"(flags)::"memory");
+    // Last vDSO MONOTONIC value user space can have seen (IRQs off, APs
+    // parked): ResumePlatform's VvarResumeRebase never re-anchors below it.
+    mm::VvarSuspendSample();
 #else
     (void)flags;
 #endif
@@ -549,6 +570,7 @@ SuspendOutcome PowerSuspendToRam()
         RollbackPreparedParticipants();
 #if !defined(DUETOS_HOST_TEST)
         asm volatile("push %0; popfq" ::"r"(flags) : "memory", "cc");
+        (void)acpi::AcpiSciEndWakeCapture();
 #endif
         const u32 resumed_aps = ResumeApsAfterS3();
         RecordSmpWakeCycle(parked_aps, resumed_aps);
@@ -567,6 +589,7 @@ SuspendOutcome PowerSuspendToRam()
 
 #if !defined(DUETOS_HOST_TEST)
     asm volatile("push %0; popfq" ::"r"(flags) : "memory", "cc");
+    (void)acpi::AcpiSciEndWakeCapture();
 #endif
 
     // Bring every AP that was parked before S3 back online via INIT-SIPI-SIPI
@@ -583,6 +606,9 @@ SuspendOutcome PowerSuspendToRam()
         arch::SerialWriteHex(resumes_after);
         arch::SerialWrite("\n");
     }
+#if !defined(DUETOS_HOST_TEST)
+    KLOG_DEBUG_V("power/suspend", "S3 sleep credited to CLOCK_BOOTTIME, ns", time::BoottimeLastSleepNs());
+#endif
 
     // The resume counter is incremented by the wake trampoline itself.
     // If it did not move we did not come back the way we think we did,
@@ -713,7 +739,24 @@ S0ixOutcome PowerEnterS0ix(u32 wake_mask, const S0ixPlatformHooks* hooks, u32 id
         ++prepared_count;
     }
 
+#if !defined(DUETOS_HOST_TEST)
+    // The idle budget becomes a real wake deadline: when RTC wake is armed,
+    // program the CMOS alarm to fire when the budget ends (the alarm is
+    // whole-second and under 24 h; a shorter or longer budget runs without).
+    const u32 budget_ms = (idle_budget_ms != 0u) ? idle_budget_ms : g_s0ix_machine.Config().idle_budget_ms;
+    S0ixSetDeepIdleBudgetMs(budget_ms);
+    const bool rtc_alarm = (effective_mask & kS0ixWakeRtc) != 0u && budget_ms >= 1000u &&
+                           arch::RtcAlarmArmAfterSeconds((budget_ms + 999u) / 1000u);
+    S0ixSetDeepIdleRtcAlarmArmed(rtc_alarm);
+#endif
     const S0ixOutcome out = g_s0ix_machine.RunCycle(true, effective_mask, active_hooks, idle_budget_ms);
+#if !defined(DUETOS_HOST_TEST)
+    if (rtc_alarm)
+    {
+        arch::RtcAlarmDisarm();
+    }
+    S0ixSetDeepIdleRtcAlarmArmed(false);
+#endif
 
     // Resume all prepared PowerSuspendRegister participants in strict reverse order
     // on every exit path (normal wake, spurious exhaustion, S0ix device veto, or DSM error).

@@ -642,6 +642,8 @@ i64 DoRtSigtimedwait(u64 user_mask, u64 user_info, u64 user_ts, u64 sigsetsize);
 // clock currently bottoms out in (CLOCK_REALTIME ≈ boot in v0).
 // LinuxNowNs in the public wrapper layer forwards to it.
 u64 NowNs();
+// NowNs() + the S3 sleep total (CLOCK_BOOTTIME); sysinfo uptime and /proc/uptime.
+u64 BoottimeNowNs();
 i64 DoClockGetTime(u64 clk_id, u64 user_ts);
 i64 DoGettimeofday(u64 user_tv, u64 user_tz);
 i64 DoTime(u64 user_tloc);

@@ -1795,6 +1795,7 @@ struct Process
     static constexpr u8 kLinuxTimerClockRealtime = 1;
     static constexpr u8 kLinuxTimerClockProcessCpu = 2;
     static constexpr u8 kLinuxTimerClockThreadCpu = 3;
+    static constexpr u8 kLinuxTimerClockBoottime = 4; // monotonic axis; ABSTIME arms minus the S3 sleep total
     static constexpr u32 kLinuxTimerCap = 8;
     LinuxPosixTimer linux_posix_timers[kLinuxTimerCap];
     // Lock-free summary of every timer above for the scheduler tick and the

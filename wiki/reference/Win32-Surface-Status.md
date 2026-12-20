@@ -4551,3 +4551,7 @@ and adds a smoke / dx_demo coverage probe.
 ## Correction 2026-12-19: path API
 
 The 'no path API' statement in the GDI section above is out of date: the per-DC path bracket (BeginPath/EndPath, FillPath/StrokePath) is REAL; see the FillPath/StrokePath rows.
+
+## L21a: S3 sleep in Win32 tick and performance counters (2026-12-19)
+
+`SYS_PERF_COUNTER` (GetTickCount, GetTickCount64, the 32-bit QPC shim and NtQueryPerformanceCounter) adds the S3 sleep total (`time::BoottimeOffsetNs`, 1 s RTC grain), as Windows does: Microsoft Learn ("Acquiring high-resolution time stamps") says QueryPerformanceCounter counts time in standby, hibernate and connected standby. The KUSD `TickCountQuad` and `InterruptTime` include it too. GAP: 64-bit kernel32 `QueryPerformanceCounter` reads `SYS_NOW_NS` = `MonotonicNs`, which leaves S3 sleep out; see wiki/kernel/Time.md "Known Limits".

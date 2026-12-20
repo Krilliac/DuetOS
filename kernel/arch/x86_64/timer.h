@@ -68,6 +68,16 @@ enum class TimerCalibSource : u8
     FallbackSynthetic,
 };
 
+/// True iff `src` is a TSC rate taken from a completed, bounded measurement
+/// window against a hardware reference (HPET, ACPI PM timer, PIT ch2), not
+/// from CPUID or a synthetic fallback. Only a measured rate may back a
+/// clocksource (time::TimekeeperAdoptLateTscRate).
+inline constexpr bool TimerCalibSourceIsMeasured(TimerCalibSource src)
+{
+    return src == TimerCalibSource::Hpet || src == TimerCalibSource::AcpiPmTimer ||
+           src == TimerCalibSource::PitChannel2;
+}
+
 inline constexpr const char* TimerCalibSourceName(TimerCalibSource src)
 {
     switch (src)
@@ -100,6 +110,10 @@ struct TimerCalibrationResult
     bool tsc_deadline_rate_valid;
     bool cross_check_agreed;
     u8 _pad;
+    /// TSC rate from a completed HPET / PM-timer / PIT ch2 window (first that
+    /// succeeded), 0 if none. Independent of tsc_source: the CPUID 0x15 crystal
+    /// rate may win selection while a PIT window was still measured.
+    u64 measured_tsc_hz;
 };
 
 struct TscDeadlineValidation

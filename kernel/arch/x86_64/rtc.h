@@ -56,6 +56,31 @@ void RtcRead(RtcTime* out);
 /// on success.
 bool RtcWrite(const RtcTime* in);
 
+/// Encode one RTC field (seconds, minutes, day, month, year-of-century) for
+/// the chip's data mode: binary when Status-B bit 2 is set, BCD otherwise.
+u8 RtcEncodeField(u8 v, u8 status_b);
+
+/// Encode a 24-hour `hour24` (0..23) for the chip's mode: binary or BCD, and
+/// in 12-hour mode (Status-B bit 1 clear) 12 AM / 1..11 / 12 PM / 1..11 PM
+/// with the PM flag in bit 7 (0 -> 12 AM, 12 -> 12 PM, 13 -> 1 PM).
+u8 RtcEncodeHour(u8 hour24, u8 status_b);
+
+/// Program the CMOS alarm to `seconds` from now (time of day only; 1 to
+/// 86399) and enable the alarm interrupt (Status-B AIE). A stale alarm flag is
+/// dropped first. The alarm sets AF in Status-C (and RTC_STS on the chipset);
+/// it does not raise an interrupt on its own here: wake attribution polls
+/// RtcAlarmTakeFired and the ACPI PM1 RTC_STS bit. False for 0 or >= 24 h.
+/// Context: any except NMI (takes the leaf CMOS lock; one RtcRead, which
+/// may spin up to ~2 ms on UIP).
+bool RtcAlarmArmAfterSeconds(u32 seconds);
+
+/// Clear AIE so the alarm cannot fire again. Any context except NMI.
+void RtcAlarmDisarm();
+
+/// True once if the alarm fired since the last arm / take. Reads Status-C,
+/// which clears AF (and the other flags in it). Any context except NMI.
+bool RtcAlarmTakeFired();
+
 /// Read a single CMOS RAM byte via the 0x70 / 0x71 index/data
 /// port pair. `index` is a 7-bit address (0..127); bit 7 of the
 /// index port controls NMI disable — we always leave it clear.

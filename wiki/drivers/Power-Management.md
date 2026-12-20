@@ -591,15 +591,42 @@ S3-only rows above do not block Sleep. Host test:
 `tests/host/test_power_suspend_gating.cpp`.
 
 S0ix wake attribution: the kernel deep-idle hook reports only causes it
-observed and that were armed (`S0ixCompleteIdleWake`). Today the only
-decodable cause is an EC `_Qxx` event (lid, hotkey, AC, battery,
-thermal); a scheduler tick or any other interrupt is a spurious wake, so a
-lid-only request is no longer satisfied by the next timer tick. GAP: no
-PM1 fixed-event attribution (PWRBTN is consumed as a shutdown request; no
-RTC alarm is programmed) and the LAPIC tick still ends every idle period,
-so a cycle with no EC wake ends `spurious-wake-exhausted` after
-`max_spurious_wakes` ticks. Revisit with a tickless S0ix idle and an RTC
-alarm driver.
+observed and that were armed (`S0ixCompleteIdleWake`). It decodes EC `_Qxx`
+events (lid, hotkey, AC, battery, thermal), the PM1 fixed-feature **power
+button** (not a HW-reduced-ACPI or control-method one, see the GAP below) and
+the **RTC alarm** (`S0ixDecodeWakeCause`). A scheduler tick or any other
+interrupt is not a cause, so the hook re-idles inside a 1 s window
+(`SpinDeadline`, TSC-bounded) and reports no cause only when the window ends
+(one spurious wake for `RunCycle`). While the hook holds the SCI wake
+capture (`AcpiSciBeginWakeCapture` .. `EndWakeCapture`, when the power
+button is armed) a PWRBTN press is a wake, not a shutdown request:
+`AcpiSciRouteFixedEvents` sends it to the wake latch instead of
+`SciPending::power_button`. A press in the microseconds between hook calls
+still reaches env-monitor as a shutdown request. RTC wake = the idle budget
+as an alarm: `PowerEnterS0ix` arms the CMOS alarm
+(`arch::RtcAlarmArmAfterSeconds`, whole seconds, under 24 h) when
+`kS0ixWakeRtc` is armed and `idle_budget_ms >= 1000`, and disarms it after the
+cycle; attribution reads PM1 RTC_STS (RTC_EN armed during capture) and polls
+the CMOS Status-C alarm flag, because QEMU ich9 sets RTC_STS only on a wake
+from S3 while real chipsets set it in S0. A cycle with no wake now lasts
+about (`max_spurious_wakes` + 1) x 1 s when no idle budget is set. With a
+budget (`PowerEnterS0ix` publishes it via `S0ixSetDeepIdleBudgetMs`) one hook
+call covers all of it (`S0ixDeepIdleWindowNs`): the budget itself, or, with
+RTC wake armed and a budget of at least 1 s, the alarm's whole seconds plus
+250 ms of slack, so the CMOS alarm lands inside the call however long the
+budget is. Before, fixed 1 s windows used up the 16 spurious retries at about
+17 s and a longer budget's RTC wake was never attributed (pinned by
+`test_s0ix_wake_attr_l21a` `TestLongBudgetRtcWakeAttributed`). A sub-second
+budget is not rounded up to 1 s. With RTC wake armed, a cycle that times out
+can run up to about 1.25 s past a fractional-second budget.
+GAP: the LAPIC tick still wakes MWAIT every 10 ms (re-idled, not tickless).
+GAP: PM1 fixed-feature power button and RTC only; HW-reduced ACPI and control-method (FADT PWR_BUTTON) power buttons are not attributed -- revisit with PNP0C0C Notify(0x80) routing. On those platforms `AcpiSciInit` leaves the SCI inactive, so `AcpiSciBeginWakeCapture` does nothing.
+RTC wake is attributed only when `PowerEnterS0ix` really armed the alarm (`S0ixSetDeepIdleRtcAlarmArmed`): alarm registers left over from an earlier cycle set the CMOS AF flag too, and must not read as a wake. S3 (`PowerSuspendToRam`) brackets its sleep with the same capture and `AcpiSciEndWakeCapture` acks a PWRBTN_STS still latched, so the press that wakes S3 is the wake cause and not a shutdown request. A press captured as a wake prints `[env/sci] PWRBTN_STS wake` (a shutdown-bound press still prints `latched`).
+There is no QEMU S0ix path (the q35 FADT lacks `LOW_POWER_S0_IDLE_CAPABLE`),
+so this is covered by host tests (`test_s0ix_wake_attr_l21a`,
+`test_rtc_alarm_l21a`) and the boot self-tests. Known race: AML SystemIO
+operation regions over ports 0x70/0x71 bypass the CMOS lock (deep-pass
+w3u-a5), so an AML write can corrupt an alarm programming.
 
 ### Proving it
 

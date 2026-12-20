@@ -7434,6 +7434,7 @@ add_host_test(linux_time_sig_w3ubh)
 target_compile_definitions(test_linux_time_sig_w3ubh PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_time.cpp "i64 LinuxCpuClockNowNs" bh_cpu_clock_now)
 host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_time.cpp "u64 ClockAxisNowNs" bh_clock_axis_now)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_time.cpp "u64 BoottimeNowNs" bh_boottime_now)
 host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_time.cpp "i64 SleepRelativeNs" bh_sleep_relative)
 host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_time.cpp "i64 ReadSleepRequestNs" bh_read_sleep_request)
 host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_time.cpp "i64 SleepRelativeWithRem" bh_sleep_relative_rem)
@@ -8124,3 +8125,54 @@ endif()
 
 # L23: Win32 READONLY <-> DuetFS mode bits (kernel/fs/win32_attrs.h + kernel32_fattr.h).
 add_host_test(l23_win32_attr_mode)
+
+# L21a: timekeeping (no-clocksource TSC adoption, RTC-measured CLOCK_BOOTTIME).
+# Real timekeeper.cpp + clocksource.cpp + realtime.cpp against scripted TSC/RTC
+# fakes (l21a_time_fakes.h); timekeeper.cpp uses GCC-style inline asm.
+if(NOT MSVC)
+    add_host_test(timekeeper_late_tsc_l21a)
+    target_compile_definitions(test_timekeeper_late_tsc_l21a PRIVATE DUETOS_HOST_TEST=1)
+    add_host_test(timekeeper_boottime_l21a)
+    target_compile_definitions(test_timekeeper_boottime_l21a PRIVATE DUETOS_HOST_TEST=1)
+    add_host_test(timekeeper_zero_sources_l21a)
+    target_compile_definitions(test_timekeeper_zero_sources_l21a PRIVATE DUETOS_HOST_TEST=1)
+endif()
+# L21a: vDSO vvar page re-anchor after S3 (pure helper in mm/vdso_vvar.h).
+add_host_test(vvar_resume_l21a)
+target_compile_definitions(test_vvar_resume_l21a PRIVATE DUETOS_HOST_TEST=1)
+# L21a: boottime / late-TSC / suspend-wiring contracts (each also self-checks mutants).
+add_test(
+    NAME linux_boottime_contract_l21a
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-linux-boottime-contract.py"
+)
+add_test(
+    NAME timekeeper_late_tsc_contract_l21a
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-timekeeper-late-tsc-contract.py"
+)
+add_test(
+    NAME s0ix_wake_capture_contract_l21a
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-s0ix-wake-capture-contract.py"
+)
+# L21a: CMOS RTC alarm driver + shared field/hour encoders (real rtc.cpp on a fake CMOS).
+add_host_test(rtc_alarm_l21a)
+target_compile_definitions(test_rtc_alarm_l21a PRIVATE DUETOS_HOST_TEST=1)
+target_include_directories(test_rtc_alarm_l21a BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/w3u_a5_cmos_shim")
+target_sources(test_rtc_alarm_l21a PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/arch/x86_64/rtc.cpp")
+# L21a: S0ix wake attribution (decode, armed mask, SCI fixed-event router, state machine).
+add_host_test(s0ix_wake_attr_l21a)
+target_compile_definitions(test_s0ix_wake_attr_l21a PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_s0ix_wake_attr_l21a PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/power/s0ix_state.cpp")
+# L21a: timer_settime(TIMER_ABSTIME) on CLOCK_BOOTTIME subtracts the S3 sleep total
+# (syscall_timer.cpp TimerAbsDeadlineToMono, compiled into linux_time_sig_w3ubh).
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_timer.cpp "u64 TimerAbsDeadlineToMono" bh_timer_abs_deadline)
+# L21a: KUSER_SHARED_DATA TickCountQuad / InterruptTime include the S3 sleep
+# total (Windows tick count counts sleep; real proc_env.cpp).
+add_host_test(win32_kusd_boottime_l21a)
+target_sources(test_win32_kusd_boottime_l21a PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/proc_env.cpp")
+# L21a: SYS_PERF_COUNTER (GetTickCount*, 32-bit QPC, NtQueryPerformanceCounter)
+# includes the S3 sleep total, as Windows does (real DoPerfCounter body).
+add_host_test(win32_perf_counter_boottime_l21a)
+host_kernel_function(win32_perf_counter_boottime_l21a syscall/time_syscall.cpp "void DoPerfCounter" l21a_do_perf_counter)

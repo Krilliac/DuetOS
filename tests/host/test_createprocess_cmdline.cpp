@@ -21,6 +21,10 @@ u64 TickCount()
 {
     return 0;
 }
+u64 BoottimeOffsetNs() // the KUSD tick count includes S3 sleep (L21a)
+{
+    return 0;
+}
 } // namespace duetos::time
 
 namespace

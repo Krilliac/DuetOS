@@ -449,7 +449,7 @@ u64 RenderVirtualProcBytes(const core::Process* p, u8 subkind, char* buf, u64 ca
     }
     case kProcUptime:
     {
-        const u64 ns = NowNs();
+        const u64 ns = BoottimeNowNs();
         const u64 secs = ns / 1000000000ull;
         const u64 centis = (ns / 10000000ull) % 100ull;
         sb.PutU64(secs);

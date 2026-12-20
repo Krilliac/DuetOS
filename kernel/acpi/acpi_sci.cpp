@@ -21,6 +21,8 @@ namespace
 
 // PM1 status/enable bit 8 — power or sleep button. ACPI §4.8.3.1.
 constexpr u16 kPwrBtnBit = 1U << 8;
+// PM1 status/enable bit 10 -- RTC alarm (RTC_STS / RTC_EN). ACPI §4.8.3.1.
+constexpr u16 kRtcBit = 1U << 10;
 // PM1 control bit 0 — SCI_EN: 1 ⇒ OS owns ACPI, SCI routed to the
 // OS instead of an SMI. ACPI §4.8.3.2.1.
 constexpr u16 kSciEnBit = 1U << 0;
@@ -34,6 +36,15 @@ constinit bool g_active = false;
 // does no FADT accessor calls — just port I/O).
 constinit u16 g_pm1a_sts = 0;
 constinit u16 g_pm1b_sts = 0;
+constinit u16 g_pm1a_en = 0;
+constinit u16 g_pm1b_en = 0;
+
+// S0ix wake capture (AcpiSciBeginWakeCapture). The flags are read in IRQ
+// context and written in process context: atomic relaxed accesses. The latch
+// is guarded by g_sci_lock like g_pending.
+constinit bool g_wake_capture_pwrbtn = false;
+constinit bool g_capture_rtc = false;
+SciWakeEvents g_wake_events{};
 constinit u16 g_gpe0_base = 0;
 constinit u8 g_gpe0_half = 0; // status bytes (== enable bytes)
 constinit u16 g_gpe1_base = 0;
@@ -63,14 +74,21 @@ void SciHandler()
     }
 
     bool pwrbtn = false;
+    bool rtc = false;
     u32 gpe0 = 0;
     u32 gpe1 = 0;
+    const bool capture_rtc = __atomic_load_n(&g_capture_rtc, __ATOMIC_RELAXED);
 
     const u16 a = arch::Inw(g_pm1a_sts);
     if ((a & kPwrBtnBit) != 0)
     {
         pwrbtn = true;
         arch::Outw(g_pm1a_sts, kPwrBtnBit); // write-1-clear
+    }
+    if (capture_rtc && (a & kRtcBit) != 0)
+    {
+        rtc = true;
+        arch::Outw(g_pm1a_sts, kRtcBit);
     }
     if (g_pm1b_sts != 0)
     {
@@ -79,6 +97,11 @@ void SciHandler()
         {
             pwrbtn = true;
             arch::Outw(g_pm1b_sts, kPwrBtnBit);
+        }
+        if (capture_rtc && (b & kRtcBit) != 0)
+        {
+            rtc = true;
+            arch::Outw(g_pm1b_sts, kRtcBit);
         }
     }
 
@@ -111,19 +134,24 @@ void SciHandler()
         }
     }
 
-    if (pwrbtn)
-    {
-        // Terminal-significance structural sentinel (IRQ-safe raw
-        // serial): a power-button SCI is rare and leads to
-        // shutdown — boot-log-analyze wants the breadcrumb, and it
-        // is the audit point if the button ever fires unexpectedly.
-        arch::SerialWrite("[env/sci] PWRBTN_STS latched\n");
-    }
+    bool press_is_wake = false;
     {
         sync::SpinLockGuard g(g_sci_lock);
-        g_pending.power_button |= pwrbtn;
+        // Read under the lock so an AcpiSciEndWakeCapture that drained the
+        // latch cannot be followed by a press routed as a (lost) wake event.
+        const bool capture_pwrbtn = __atomic_load_n(&g_wake_capture_pwrbtn, __ATOMIC_RELAXED);
+        press_is_wake = pwrbtn && capture_pwrbtn;
+        AcpiSciRouteFixedEvents(capture_pwrbtn, pwrbtn, rtc, &g_pending, &g_wake_events);
         g_pending.gpe0_status |= gpe0;
         g_pending.gpe1_status |= gpe1;
+    }
+    if (pwrbtn)
+    {
+        // Structural sentinel (IRQ-safe raw serial). A press that ends an S0ix
+        // idle or S3 sleep is a wake cause, not a shutdown request, so it gets
+        // its own line; only the other presses lead to shutdown, and
+        // boot-log-analyze / the power-button smoke gate on "latched".
+        arch::SerialWrite(press_is_wake ? "[env/sci] PWRBTN_STS wake\n" : "[env/sci] PWRBTN_STS latched\n");
     }
     if (g_wake != nullptr)
     {
@@ -152,12 +180,14 @@ void AcpiSciInit(sched::WaitQueue* wake)
     const u16 half = static_cast<u16>(evt_len / 2);
     g_pm1a_sts = static_cast<u16>(pm1a_evt);
     const u16 pm1a_en = static_cast<u16>(pm1a_evt + half);
+    g_pm1a_en = pm1a_en;
     const u32 pm1b_evt = Pm1bEventPort();
     u16 pm1b_en = 0;
     if (pm1b_evt != 0)
     {
         g_pm1b_sts = static_cast<u16>(pm1b_evt);
         pm1b_en = static_cast<u16>(pm1b_evt + half);
+        g_pm1b_en = pm1b_en;
     }
 
     const u32 gpe0 = Gpe0Block();
@@ -319,6 +349,90 @@ SciPending AcpiSciTakePending()
     return out;
 }
 
+void AcpiSciBeginWakeCapture(bool capture_pwrbtn, bool arm_rtc)
+{
+    if (!g_active)
+        return;
+    {
+        // Capture flags first: the SCI handler only write-1-clears RTC_STS
+        // while g_capture_rtc is set, so RTC_EN must never be on without it
+        // (a level-triggered SCI nobody acks would livelock the CPU).
+        sync::SpinLockGuard g(g_sci_lock);
+        g_wake_events = SciWakeEvents{};
+        __atomic_store_n(&g_capture_rtc, arm_rtc, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_wake_capture_pwrbtn, capture_pwrbtn, __ATOMIC_RELAXED);
+    }
+    if (arm_rtc)
+    {
+        // Drop a stale RTC_STS (real chipsets latch it in S0) before RTC_EN
+        // lets the alarm raise the SCI.
+        arch::Outw(g_pm1a_sts, kRtcBit);
+        arch::Outw(g_pm1a_en, static_cast<u16>(arch::Inw(g_pm1a_en) | kRtcBit));
+        if (g_pm1b_sts != 0)
+        {
+            arch::Outw(g_pm1b_sts, kRtcBit);
+            arch::Outw(g_pm1b_en, static_cast<u16>(arch::Inw(g_pm1b_en) | kRtcBit));
+        }
+    }
+}
+
+SciWakeEvents AcpiSciTakeWakeEvents()
+{
+    sync::SpinLockGuard g(g_sci_lock);
+    const SciWakeEvents out = g_wake_events;
+    g_wake_events = SciWakeEvents{};
+    return out;
+}
+
+SciWakeEvents AcpiSciEndWakeCapture()
+{
+    if (!g_active)
+        return SciWakeEvents{};
+    // A press whose SCI has not been serviced yet (an S3 wake press is latched
+    // while interrupts are still off) is still in PM1 STS: take it as a wake
+    // cause and ack it here, so it can never surface later as a shutdown
+    // request (ACPICA clears PWRBTN_STS on wake for the same reason).
+    bool sts_press = false;
+    if (__atomic_load_n(&g_wake_capture_pwrbtn, __ATOMIC_RELAXED))
+    {
+        if ((arch::Inw(g_pm1a_sts) & kPwrBtnBit) != 0)
+        {
+            sts_press = true;
+            arch::Outw(g_pm1a_sts, kPwrBtnBit);
+        }
+        if (g_pm1b_sts != 0 && (arch::Inw(g_pm1b_sts) & kPwrBtnBit) != 0)
+        {
+            sts_press = true;
+            arch::Outw(g_pm1b_sts, kPwrBtnBit);
+        }
+    }
+    const bool had_rtc = __atomic_load_n(&g_capture_rtc, __ATOMIC_RELAXED);
+    if (had_rtc)
+    {
+        // RTC_EN off and RTC_STS acked while g_capture_rtc is still set, so
+        // the handler keeps de-asserting the SCI until the source is gone.
+        arch::Outw(g_pm1a_en, static_cast<u16>(arch::Inw(g_pm1a_en) & ~kRtcBit));
+        arch::Outw(g_pm1a_sts, kRtcBit);
+        if (g_pm1b_sts != 0)
+        {
+            arch::Outw(g_pm1b_en, static_cast<u16>(arch::Inw(g_pm1b_en) & ~kRtcBit));
+            arch::Outw(g_pm1b_sts, kRtcBit);
+        }
+    }
+    SciWakeEvents out{};
+    {
+        // Capture off: a press after this point is a shutdown request.
+        sync::SpinLockGuard g(g_sci_lock);
+        __atomic_store_n(&g_wake_capture_pwrbtn, false, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_capture_rtc, false, __ATOMIC_RELAXED);
+        out = g_wake_events;
+        g_wake_events = SciWakeEvents{};
+    }
+    if (sts_press)
+        out.power_button = true;
+    return out;
+}
+
 void AcpiSciReenableGpes(u32 gpe0_bits, u32 gpe1_bits)
 {
     if (!g_active)
@@ -393,7 +507,23 @@ void AcpiSciSelfTest()
         KASSERT(blk.status == 0x01u && blk.enable == 0x03u, "acpi/sci", "GPE re-arm dropped an edge or kept a level");
     }
 
-    arch::SerialWrite("[acpi/sci-selftest] PASS (pm1 decode, latch, gpe parse, gpe re-arm)\n");
+    // Wake routing: a power button during a capture is a wake cause, not a
+    // shutdown request; outside a capture it stays a shutdown request; RTC_STS
+    // is always a wake cause.
+    {
+        SciPending pend{};
+        SciWakeEvents wake{};
+        AcpiSciRouteFixedEvents(/*capture_pwrbtn=*/true, /*pwrbtn=*/true, /*rtc=*/false, &pend, &wake);
+        KASSERT(!pend.power_button && wake.power_button && !wake.rtc, "acpi/sci",
+                "captured pwrbtn reached the shutdown latch");
+        pend = SciPending{};
+        wake = SciWakeEvents{};
+        AcpiSciRouteFixedEvents(/*capture_pwrbtn=*/false, /*pwrbtn=*/true, /*rtc=*/true, &pend, &wake);
+        KASSERT(pend.power_button && !wake.power_button && wake.rtc, "acpi/sci",
+                "uncaptured pwrbtn lost its shutdown path");
+    }
+
+    arch::SerialWrite("[acpi/sci-selftest] PASS (pm1 decode, latch, gpe parse, gpe re-arm, wake routing)\n");
 }
 
 } // namespace duetos::acpi

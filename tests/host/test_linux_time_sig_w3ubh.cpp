@@ -474,6 +474,16 @@ void SerialWrite(const char*) {}
 void SerialWriteHex(u64) {}
 } // namespace duetos::arch
 
+// ---- fakes: time::BoottimeOffsetNs (L21a: CLOCK_BOOTTIME = MONOTONIC + S3 sleep) ----
+namespace duetos::time
+{
+u64 g_boot_offset_ns = 0;
+u64 BoottimeOffsetNs()
+{
+    return g_boot_offset_ns;
+}
+} // namespace duetos::time
+
 // ---- fakes: Linux layer neighbours ----
 namespace duetos::subsystems::linux::internal
 {
@@ -482,6 +492,10 @@ i32 g_ntp_tai = 0;
 u64 VdsoCoherentNs(bool realtime)
 {
     return realtime ? g_wall_ns : g_mono_ns;
+}
+u64 NowNs()
+{
+    return g_mono_ns;
 }
 bool ClockHonorsOffset(u64 clk_id)
 {
@@ -586,6 +600,7 @@ void LinuxAlarmCheckAndRaise(core::Process*)
 // ---- the kernel code under test (verbatim) ----
 #include "bh_cpu_clock_now.inc"
 #include "bh_clock_axis_now.inc"
+#include "bh_boottime_now.inc"
 #include "bh_sleep_relative.inc"
 #include "bh_read_sleep_request.inc"
 #include "bh_sleep_relative_rem.inc"
@@ -624,6 +639,13 @@ constexpr u64 kSaRestorer = 0x04000000; // signal_deliver.cpp
 #include "bh_pick_eligible.inc"
 #include "bh_wait_interrupted.inc"
 } // namespace verbatim_pick
+
+// syscall_timer.cpp's TIMER_ABSTIME deadline mapping, verbatim (L21a).
+namespace verbatim_timer
+{
+using ::duetos::core::Process;
+#include "bh_timer_abs_deadline.inc"
+} // namespace verbatim_timer
 } // namespace duetos::subsystems::linux::internal
 
 using namespace duetos::subsystems::linux::internal;
@@ -660,7 +682,7 @@ void TestTimeRules()
         {4, LinuxClockAxis::Monotonic, 0, kEOPNOTSUPP},
         {5, LinuxClockAxis::Wall, 0, kEOPNOTSUPP},
         {6, LinuxClockAxis::Monotonic, 0, kEOPNOTSUPP},
-        {7, LinuxClockAxis::Monotonic, 0, 0},
+        {7, LinuxClockAxis::Boottime, 0, 0},
         {8, LinuxClockAxis::Alarm, kEINVAL, kEOPNOTSUPP},
         {9, LinuxClockAxis::Alarm, kEINVAL, kEOPNOTSUPP},
         {10, LinuxClockAxis::Invalid, kEINVAL, kEINVAL},
@@ -819,6 +841,55 @@ void TestClockGetres()
     EXPECT_EQ(DoClockGetres(static_cast<u64>(static_cast<i64>(LinuxMakeCpuClockId(1234, true, 2))), 0), kEINVAL);
 }
 
+// sysinfo(2).uptime and /proc/uptime read BoottimeNowNs: MONOTONIC plus S3 sleep.
+void TestBoottimeNowNs()
+{
+    ResetAll();
+    duetos::time::g_boot_offset_ns = 0;
+    EXPECT_EQ(BoottimeNowNs(), 100 * kSec);
+    duetos::time::g_boot_offset_ns = 330ULL * 1'000'000'000ULL;
+    EXPECT_EQ(BoottimeNowNs(), 430 * kSec);
+    duetos::time::g_boot_offset_ns = ~0ULL;
+    EXPECT_EQ(BoottimeNowNs(), ~0ULL);
+    duetos::time::g_boot_offset_ns = 0;
+}
+
+// L21a: timer_settime(TIMER_ABSTIME) on a CLOCK_BOOTTIME timer. The value
+// comes from clock_gettime(CLOCK_BOOTTIME), which includes the S3 sleep total,
+// while the timer table runs on the monotonic axis: the deadline must be the
+// value minus the sleep, not the raw value (which fires late by every sleep).
+void TestBoottimeTimerAbstime()
+{
+    ResetAll();
+    using verbatim_timer::TimerAbsDeadlineToMono;
+    using P = duetos::core::Process;
+    LinuxCpuClockId c{};
+    EXPECT_EQ(LinuxTimerClassifyClock(7, &c), 0);
+    EXPECT_TRUE(c.kind == LinuxClockKind::Boottime);
+    EXPECT_EQ(LinuxTimerClassifyClock(1, &c), 0);
+    EXPECT_TRUE(c.kind == LinuxClockKind::Monotonic);
+
+    duetos::time::g_boot_offset_ns = 330ULL * kSec; // 330 s asleep so far
+    const u64 boot_now = ClockAxisNowNs(LinuxClockAxis::Boottime);
+    EXPECT_EQ(boot_now, g_mono_ns + 330ULL * kSec);
+    const u64 off = duetos::time::BoottimeOffsetNs();
+    // clock_gettime(CLOCK_BOOTTIME) + 1 s, armed absolute: fires in 1 s.
+    EXPECT_EQ(TimerAbsDeadlineToMono(P::kLinuxTimerClockBoottime, boot_now + kSec, 0, off, g_mono_ns),
+              g_mono_ns + kSec);
+    // A BOOTTIME value already in the past (or below the offset) fires now, never 0.
+    EXPECT_EQ(TimerAbsDeadlineToMono(P::kLinuxTimerClockBoottime, boot_now - kSec, 0, off, g_mono_ns), g_mono_ns);
+    EXPECT_EQ(TimerAbsDeadlineToMono(P::kLinuxTimerClockBoottime, 5, 0, off, 0), 1u);
+    // MONOTONIC values are already on the axis; REALTIME goes through the wall pair.
+    EXPECT_EQ(TimerAbsDeadlineToMono(P::kLinuxTimerClockMonotonic, g_mono_ns + kSec, 0, off, g_mono_ns),
+              g_mono_ns + kSec);
+    EXPECT_EQ(TimerAbsDeadlineToMono(P::kLinuxTimerClockRealtime, g_wall_ns + 2 * kSec, g_wall_ns, off, g_mono_ns),
+              g_mono_ns + 2 * kSec);
+    // The helper saturates instead of wrapping.
+    EXPECT_EQ(LinuxTimerAbsBoottimeToMono(~0ULL, 0, 10), ~0ULL);
+    EXPECT_EQ(LinuxTimerAbsBoottimeToMono(~0ULL, ~0ULL, 10), 10u);
+    duetos::time::g_boot_offset_ns = 0;
+}
+
 void TestClockGettime()
 {
     ResetAll();
@@ -827,6 +898,18 @@ void TestClockGettime()
     EXPECT_EQ(ts.sec, 1000);
     EXPECT_EQ(DoClockGetTime(1, U(&ts)), 0);
     EXPECT_EQ(ts.sec, 100);
+    // CLOCK_BOOTTIME (7) is the coherent MONOTONIC read plus the S3 sleep total.
+    EXPECT_EQ(DoClockGetTime(7, U(&ts)), 0);
+    EXPECT_EQ(ts.sec, 100); // nothing slept: BOOTTIME == MONOTONIC
+    duetos::time::g_boot_offset_ns = 330ULL * 1'000'000'000ULL;
+    EXPECT_EQ(DoClockGetTime(7, U(&ts)), 0);
+    EXPECT_EQ(ts.sec, 430); // MONOTONIC (100 s) + 330 s asleep
+    EXPECT_EQ(DoClockGetTime(1, U(&ts)), 0);
+    EXPECT_EQ(ts.sec, 100); // MONOTONIC does not count the sleep
+    duetos::time::g_boot_offset_ns = ~0ULL;
+    EXPECT_EQ(DoClockGetTime(7, U(&ts)), 0);
+    EXPECT_EQ(static_cast<u64>(ts.sec), ~0ULL / 1'000'000'000ULL); // saturates
+    duetos::time::g_boot_offset_ns = 0;
     g_ntp_tai = 37;
     EXPECT_EQ(DoClockGetTime(11, U(&ts)), 0);
     EXPECT_EQ(ts.sec, 1037);
@@ -1395,6 +1478,8 @@ int main()
     TestClockNanosleep();
     TestClockGetres();
     TestClockGettime();
+    TestBoottimeNowNs();
+    TestBoottimeTimerAbstime();
     TestSigsetsize();
     TestSigtimedwait();
     TestSharedClaim();

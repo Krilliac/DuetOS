@@ -1997,6 +1997,22 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     SerialWrite("[boot] Bringing up periodic timer.\n");
     duetos::time::TimerInit();
 
+    // TimekeeperInit found no TSC rate on a box with no HPET and no PM timer:
+    // adopt the rate the timer bring-up just measured (PIT ch2 / PM / HPET),
+    // so MonotonicNs() stops reading 0. No-op when a clocksource exists.
+    {
+        const duetos::arch::TimerCalibrationResult& cal = duetos::arch::TimerCalibrationGet();
+        const bool sel_measured = duetos::arch::TimerCalibSourceIsMeasured(cal.tsc_source);
+        const u64 adopt_hz = sel_measured ? cal.tsc_hz : cal.measured_tsc_hz;
+        if (duetos::time::TimekeeperAdoptLateTscRate(adopt_hz, adopt_hz != 0ULL))
+        {
+            if constexpr (duetos::core::kBootSelfTests)
+            {
+                duetos::time::TimekeeperSelfTest();
+            }
+        }
+    }
+
     // Arm the NMI watchdog as soon as the timer IRQ is firing so
     // any subsequent driver-bring-up wedge (xHCI reset wait, audio
     // controller hang, stuck MMIO poll, IRQ-disabled spinlock

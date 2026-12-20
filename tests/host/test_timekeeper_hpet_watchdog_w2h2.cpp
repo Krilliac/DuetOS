@@ -202,6 +202,7 @@ CyclicId CyclicRegister(CyclicLevel level, u64 interval_ticks, CyclicFn fn, void
 // The timekeeper and the clocksource registry under test, verbatim.
 #include "../../kernel/time/clocksource.cpp"
 #include "../../kernel/time/timekeeper.cpp"
+#include "../../kernel/time/realtime.cpp"
 
 namespace
 {

@@ -38,15 +38,22 @@ u64 RtcToFileTime(const arch::RtcTime& t)
 
 void DoPerfCounter(arch::TrapFrame* frame)
 {
-    // No args. Return the kernel tick counter — monotonically
-    // increasing u64 at 100 Hz. Drives QPC + GetTickCount stubs.
+    // No args. Return the kernel tick counter (100 Hz) plus the S3 sleep
+    // total in ticks, saturating. Windows counts time asleep in both
+    // GetTickCount* and QueryPerformanceCounter (Microsoft Learn, "Acquiring
+    // high-resolution time stamps": QPC includes standby / hibernate time),
+    // and this one handler serves GetTickCount*, the 32-bit QPC and
+    // NtQueryPerformanceCounter, so all of them include the sleep.
+    // GAP: sleep is added at 1 s RTC grain (BoottimeOffsetNs), and 64-bit kernel32 QueryPerformanceCounter reads SYS_NOW_NS = MonotonicNs, which leaves S3 sleep out (Windows includes it) -- revisit by adding BoottimeOffsetNs to the SYS_NOW_NS QPC path. See wiki/kernel/Time.md "Known Limits".
     if (frame == nullptr)
     {
         KLOG_ONCE_WARN("syscall/time", "DoPerfCounter: null trap frame");
         return;
     }
     KLOG_TRACE("syscall/time", "DoPerfCounter: read kernel tick counter");
-    frame->rax = ::duetos::time::TickCount();
+    const u64 ticks = ::duetos::time::TickCount();
+    const u64 sleep_ticks = ::duetos::time::NsToTicks(::duetos::time::BoottimeOffsetNs());
+    frame->rax = (sleep_ticks > ~u64{0} - ticks) ? ~u64{0} : ticks + sleep_ticks;
 }
 
 void DoNowNs(arch::TrapFrame* frame)

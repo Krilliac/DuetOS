@@ -1,11 +1,12 @@
 /*
- * DuetOS — high-level time API implementation, v0 (plan A2).
+ * DuetOS — high-level time API implementation.
  *
- * Registers HPET as the default monotonic clocksource and exposes
- * a one-line `MonotonicNs()` accessor. Existing inline
- * `HpetReadCounter() * period_fs / 1e6` call sites are NOT
- * migrated here — that's a follow-up. The new accessor is
- * additive.
+ * Clocksource glue (HPET, TSC, scheduler tick), TSC rate sources and
+ * calibration, the runtime HPET watchdog and the S3 resume rebase. The
+ * wall-clock half (RealtimeFiletime and friends) lives in realtime.cpp.
+ * MonotonicNs() is the one monotonic source of truth; a few legacy inline
+ * `HpetReadCounter() * period_fs / 1e6` call sites outside kernel/time may
+ * remain; new code must call MonotonicNs().
  */
 
 #include "time/timekeeper.h"
@@ -42,6 +43,14 @@ namespace
 // concurrently with the store.
 constinit u64 g_hpet_base_ns = 0;
 constinit u64 g_hpet_origin_ticks = 0;
+
+// CLOCK_BOOTTIME sleep ledger. TimekeeperSuspend samples the RTC just before
+// the SLP_TYP write; TimekeeperResume consumes the sample once and adds the
+// measured sleep to g_boot_sleep_ns. Both run on the BSP with the APs parked
+// and no reader of the offset in flight (readers load it atomically).
+constinit u64 g_suspend_rtc_ft = 0;
+constinit u64 g_boot_sleep_ns = 0;
+constinit u64 g_boot_last_sleep_ns = 0;
 
 // HPET-backed clocksource glue. The math (counter * period_fs /
 // 1e6) lives here, not in DoNowNs's syscall handler, so any
@@ -114,7 +123,11 @@ u64 TscClocksourceReadNs()
     {
         return 0;
     }
-    const u64 delta = ReadTsc() - g_tsc_boot;
+    // A CPU whose TSC lags the origin sample (a non-invariant or
+    // unsynchronised TSC, an AP after S3) reports the base instead of a
+    // u64-wrapped jump (mirrors HpetClocksourceReadNs).
+    const u64 now = ReadTsc();
+    const u64 delta = (now >= g_tsc_boot) ? now - g_tsc_boot : 0;
     // Divmod form to avoid u64 overflow on `delta * 1e9`. quot
     // counts whole seconds; rem * 1e9 / freq is the sub-second
     // fraction in ns. At any plausible TSC frequency, the
@@ -223,6 +236,11 @@ bool HpetReferenceBroken(TscCalibrationStatus st)
            st == TscCalibrationStatus::ReferenceJumped || st == TscCalibrationStatus::Timeout;
 }
 
+// Plausible TSC rates for a rate taken on trust rather than measured here
+// against the HPET (hypervisor leaf, timer bring-up measurement).
+constexpr u64 kMinPlausibleTscHz = 100'000'000ULL;
+constexpr u64 kMaxPlausibleTscHz = 20'000'000'000ULL;
+
 // TSC rate a hypervisor publishes in CPUID 0x40000010 EAX (kHz): the leaf
 // VMware defined and KVM / QEMU (`vmware-cpuid-freq`) expose. Only trusted
 // for those vendor signatures; 0 when absent or implausible.
@@ -243,9 +261,28 @@ u64 HypervisorTscHz()
     }
     asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x40000010U), "c"(0U));
     const u64 hz = static_cast<u64>(a) * 1000ULL;
-    constexpr u64 kMinHz = 100'000'000ULL;
-    constexpr u64 kMaxHz = 20'000'000'000ULL;
-    return (hz >= kMinHz && hz <= kMaxHz) ? hz : 0;
+    return (hz >= kMinPlausibleTscHz && hz <= kMaxPlausibleTscHz) ? hz : 0;
+}
+
+// Publish the TSC clocksource parameters, then register it, so a reader that
+// finds the source also sees its rate. g_tsc_freq_hz stays set even when the
+// registry refuses (TscToNanos / SpinDeadline can still use it). The caller
+// runs ClocksourceRefreshCurrent. Returns false on a registry refusal.
+bool RegisterTscClocksource(u64 freq_hz)
+{
+    g_tsc_freq_hz = freq_hz;
+    g_tsc_boot = ReadTsc();
+    // Resolution: one tick in ns, rounded up. At 4 GHz this is 0 ns + 1 = 1 ns;
+    // at slower frequencies it grows correspondingly.
+    g_tsc_resolution_ns = (1'000'000'000ULL / freq_hz) + 1;
+    auto tr = ClocksourceRegister(&g_tsc_clocksource);
+    if (!tr.has_value())
+    {
+        KLOG_ERROR_V("time", "ClocksourceRegister(tsc) failed", static_cast<u64>(tr.error()));
+        return false;
+    }
+    KLOG_INFO_V("time", "tsc clocksource registered, freq_hz", freq_hz);
+    return true;
 }
 
 // Probe value: which reference failed in bits 8+, the status in bits 0-7.
@@ -480,9 +517,12 @@ void TimekeeperInit()
     // Rate sources, in order: bounded HPET calibration, CPUID 0x15/0x16
     // (Intel; AMD parts report neither), hypervisor leaf 0x40000010
     // (VMware / KVM), bounded ACPI PM timer calibration.
-    // GAP: a box with no HPET, no PM timer (HW-reduced ACPI) and no CPUID /
-    // hypervisor rate still gets no clocksource — revisit with a PIT ch2
-    // calibration; SpinDeadline keeps busy-waits bounded meanwhile.
+    // If all four fail (no HPET, HW-reduced ACPI without a PM timer, no CPUID
+    // or hypervisor rate), TimekeeperAdoptLateTscRate registers the TSC after
+    // the timer bring-up with the rate it measured (HPET / PM timer / PIT ch2).
+    // GAP: until then MonotonicNs() reads 0 on such a box -- revisit only if
+    // an early-boot caller needs a clock before the timer bring-up;
+    // SpinDeadline keeps busy-waits bounded meanwhile.
     const bool invariant_tsc = arch::CpuHasInvariantTsc();
     if (invariant_tsc || !hpet_ok)
     {
@@ -525,25 +565,11 @@ void TimekeeperInit()
         }
         if (freq_hz > 0)
         {
-            g_tsc_freq_hz = freq_hz;
-            g_tsc_boot = ReadTsc();
-            // Resolution: one tick in ns, rounded up. At 4 GHz
-            // this is 0 ns + 1 = 1 ns; at slower frequencies it
-            // grows correspondingly.
-            g_tsc_resolution_ns = (1'000'000'000ULL / freq_hz) + 1;
-            auto tr = ClocksourceRegister(&g_tsc_clocksource);
-            if (!tr.has_value())
-            {
-                KLOG_ERROR_V("time", "ClocksourceRegister(tsc) failed", static_cast<u64>(tr.error()));
-            }
-            else
-            {
-                KLOG_INFO_V("time", "tsc clocksource registered, freq_hz", freq_hz);
-            }
+            (void)RegisterTscClocksource(freq_hz);
         }
         else
         {
-            KLOG_WARN("time", "no TSC frequency available; TSC clocksource not registered");
+            KLOG_WARN("time", "no TSC frequency available yet; deferring to the timer bring-up rate");
         }
     }
     else
@@ -554,10 +580,10 @@ void TimekeeperInit()
     if (!hpet_ok && g_tsc_freq_hz == 0)
     {
         // Neither HPET (no ACPI table, or disabled by HpetInit /
-        // HpetSelfTest) nor a known TSC rate. Don't register a stub
-        // source: MonotonicNs() returning 0 is the "not available"
-        // signal.
-        KLOG_WARN("time", "TimekeeperInit: HPET not available, no clocksource registered");
+        // HpetSelfTest) nor a known TSC rate yet. Don't register a stub
+        // source: MonotonicNs() returning 0 is the "not available" signal
+        // until TimekeeperAdoptLateTscRate runs.
+        KLOG_WARN("time", "TimekeeperInit: no HPET and no TSC rate; clocksource deferred to the timer bring-up");
         return;
     }
 
@@ -582,8 +608,38 @@ void TimekeeperWatchdogInstall()
     }
 }
 
+bool TimekeeperAdoptLateTscRate(u64 freq_hz, bool measured)
+{
+    if (ClocksourceCurrent() != nullptr || g_tsc_freq_hz != 0)
+    {
+        return false; // TimekeeperInit already found a rate source
+    }
+    if (!measured || freq_hz < kMinPlausibleTscHz || freq_hz > kMaxPlausibleTscHz)
+    {
+        KLOG_WARN_V("time", "timer bring-up TSC rate unusable (not measured or implausible); still no clocksource",
+                    freq_hz);
+        return false;
+    }
+    KLOG_WARN_V("time", "TSC rate taken from the timer bring-up measurement, freq_hz", freq_hz);
+    if (!arch::CpuHasInvariantTsc())
+    {
+        KLOG_WARN("time", "no HPET: using a non-invariant TSC clocksource (rate may drift)");
+    }
+    // No reader has seen a non-zero MonotonicNs() (high-water mark 0), so
+    // starting the clock at 0 keeps it monotonic; g_tsc_base_ns stays 0.
+    if (!RegisterTscClocksource(freq_hz))
+    {
+        return false;
+    }
+    ClocksourceRefreshCurrent();
+    const Clocksource* picked = ClocksourceCurrent();
+    KLOG_INFO_S("time", "clocksource selected", "name", (picked != nullptr) ? picked->name : "<none>");
+    return picked == &g_tsc_clocksource;
+}
+
 void TimekeeperResume()
 {
+
     // Continue above everything a reader may have seen: every value
     // MonotonicNs() returned is below the high-water mark plus one step, a
     // reader of a demoted source got at most the floor, and the watchdog's
@@ -619,6 +675,25 @@ void TimekeeperResume()
     // post-resume window is not judged against them. Its last clock sample
     // is already folded into resume_ns above.
     g_hpet_watchdog = ClockWatchdog{};
+
+    // CLOCK_BOOTTIME: credit the sleep the RTC measured (the only clock that
+    // ran through S3). The sample is consumed, so a repeated resume adds
+    // nothing and a resume without a suspend sample credits nothing. No
+    // logging here: the UART is re-initialised after ResumePlatform.
+    // GAP: RTC has 1 s resolution, so each S3 cycle is counted to within +/-1 s;
+    // a DST or manual RTC step while asleep skews it -- revisit with an
+    // RTC-alarm-period or ACPI wake-timer measurement.
+    const u64 before = g_suspend_rtc_ft;
+    g_suspend_rtc_ft = 0;
+    const u64 slept = BoottimeSleepDeltaNs(before, RealtimeFiletime());
+    const u64 cur = g_boot_sleep_ns;
+    __atomic_store_n(&g_boot_sleep_ns, (slept > ~u64{0} - cur) ? ~u64{0} : cur + slept, __ATOMIC_RELEASE);
+    g_boot_last_sleep_ns = slept;
+}
+
+void TimekeeperSuspend()
+{
+    g_suspend_rtc_ft = RealtimeFiletime();
 }
 
 u64 MonotonicNs()
@@ -661,94 +736,25 @@ u64 ResolutionNs()
     return cs->resolution_ns();
 }
 
+u64 BoottimeOffsetNs()
+{
+    return __atomic_load_n(&g_boot_sleep_ns, __ATOMIC_ACQUIRE);
+}
+
+u64 BoottimeLastSleepNs()
+{
+    return g_boot_last_sleep_ns;
+}
+
 u64 BoottimeNs()
 {
-    // GAP: alias for MonotonicNs, so time spent in S3 is not counted
-    // (TimekeeperResume continues the clock where it stopped) — revisit
-    // with an RTC-measured sleep delta when a CLOCK_BOOTTIME caller needs it.
-    return MonotonicNs();
-}
-
-u64 RealtimeFiletime()
-{
-    // Sample CMOS RTC, convert to Windows FILETIME (100-ns ticks
-    // since 1601-01-01 UTC). The RTC only reports 2000-2099, so the
-    // count from 1970 is exact here; syscall/time_syscall.cpp's
-    // RtcToFileTime serves SYSTEMTIME's full 1601-9999 range (DoStToFt)
-    // through util::JulianDayFromYmd.
-    arch::RtcTime t = {};
-    arch::RtcRead(&t);
-
-    auto is_leap = [](u32 y) { return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0); };
-    constexpr u32 kDaysBeforeMonth[12] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
-
-    u64 days = 0;
-    for (u32 y = 1970; y < t.year; ++y)
-        days += is_leap(y) ? 366u : 365u;
-    const u32 m = (t.month >= 1 && t.month <= 12) ? (t.month - 1) : 0;
-    days += kDaysBeforeMonth[m];
-    if (m >= 2 && is_leap(t.year))
-        days += 1;
-    days += (t.day >= 1) ? (t.day - 1) : 0;
-
-    constexpr u64 k1970To1601Days = 134774;
-    const u64 total_days = days + k1970To1601Days;
-
-    const u64 seconds = total_days * 86400ULL + u64(t.hour) * 3600 + u64(t.minute) * 60 + u64(t.second);
-    return seconds * 10'000'000ULL;
-}
-
-u64 RealtimeUnixFloored()
-{
-    const u64 raw = FiletimeToUnixSeconds(RealtimeFiletime());
-    if (raw < kRealtimeFloorUnix)
+    const u64 m = MonotonicNs();
+    if (m == 0)
     {
-        KLOG_ONCE_WARN("time", "RTC reads before the release floor; trust decisions use the floor (set the clock)");
+        return 0; // no clocksource: same "not available" signal as MonotonicNs
     }
-    return ClampToRealtimeFloor(raw);
-}
-
-namespace
-{
-
-// Zeller's congruence, normal form: dow 0=Sun..6=Sat. Same formula
-// the taskbar date widget + AML calendar popup use; previously
-// lived in syscall/time_syscall.cpp.
-u16 ComputeDayOfWeek(u16 year, u8 month, u8 day)
-{
-    if (month < 1 || month > 12)
-        return 0;
-    u32 wy = year;
-    u32 wm = month;
-    if (wm < 3)
-    {
-        wm += 12;
-        --wy;
-    }
-    const u32 K = wy % 100;
-    const u32 J = wy / 100;
-    const u32 h = (u32(day) + (13 * (wm + 1)) / 5 + K + K / 4 + J / 4 + 5 * J) % 7;
-    return u16((h + 6) % 7);
-}
-
-} // namespace
-
-void RealtimeBrokenDown(BrokenDownTime* out)
-{
-    if (out == nullptr)
-    {
-        return;
-    }
-    arch::RtcTime t = {};
-    arch::RtcRead(&t);
-    out->year = t.year;
-    out->month = t.month;
-    out->day = t.day;
-    out->hour = t.hour;
-    out->minute = t.minute;
-    out->second = t.second;
-    out->milliseconds = 0;
-    out->day_of_week = ComputeDayOfWeek(t.year, t.month, t.day);
+    const u64 off = BoottimeOffsetNs();
+    return off > ~u64{0} - m ? ~u64{0} : m + off;
 }
 
 void TimekeeperSelfTest()

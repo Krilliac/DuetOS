@@ -249,6 +249,20 @@ constexpr u32 S0ixSanitizeWakeMask(u32 mask)
     return mask & kS0ixWakeAllKnown;
 }
 
+/// Wake causes the deep-idle hook observed: the EC `_Qxx` wake sources it
+/// drained, the PM1 power-button fixed event it captured and the RTC alarm
+/// (PM1 RTC_STS or the CMOS alarm flag). Sanitized to known bits. The
+/// caller still masks with the armed set (S0ixCompleteIdleWake). Pure.
+constexpr u32 S0ixDecodeWakeCause(u32 ec_wake_sources, bool pm1_power_button, bool rtc_alarm)
+{
+    u32 w = ec_wake_sources;
+    if (pm1_power_button)
+        w |= kS0ixWakePowerButton;
+    if (rtc_alarm)
+        w |= kS0ixWakeRtc;
+    return S0ixSanitizeWakeMask(w);
+}
+
 constexpr bool S0ixWakeEventMatchesMask(u32 armed_mask, u32 observed_sources)
 {
     return (S0ixSanitizeWakeMask(armed_mask) & S0ixSanitizeWakeMask(observed_sources)) != 0u;
@@ -746,9 +760,47 @@ bool S0ixProbeCpuMwait(MwaitPlan* out_plan, bool prefer_pc10 = true);
 S0ixIdleWakeResult S0ixCompleteIdleWake(const MwaitPlan& plan, u32 armed_wake_mask, u64 elapsed_ns, u32 ec_wake_sources,
                                         u8 ec_query_code);
 
+/// Re-idle window of one default deep-idle hook call when no idle budget is
+/// set: RunCycle's spurious retries then bound the cycle at about
+/// (max_spurious_wakes + 1) windows.
+inline constexpr u64 kS0ixDeepIdleWindowNs = 1'000'000'000ULL;
+/// Slack past the whole-second CMOS alarm time (RTC update cycle, RTC vs TSC
+/// rate) so the alarm lands inside the window that waits for it.
+inline constexpr u64 kS0ixRtcAlarmSlackNs = 250'000'000ULL;
+
+/// Re-idle window of one default deep-idle hook call for an effective idle
+/// budget of `budget_ms` (0 = none). With a budget one call covers all of it,
+/// so RunCycle never spends its spurious retries on 1 s windows before a long
+/// budget's wake: with `rtc_alarm` (RTC wake armed, budget >= 1 s,
+/// PowerEnterS0ix's CMOS alarm fires within ceil(budget / 1 s) s of arming)
+/// the window is that many whole seconds plus kS0ixRtcAlarmSlackNs; otherwise
+/// it is the budget itself. Pure.
+constexpr u64 S0ixDeepIdleWindowNs(u32 budget_ms, bool rtc_alarm)
+{
+    if (budget_ms == 0u)
+    {
+        return kS0ixDeepIdleWindowNs;
+    }
+    if (rtc_alarm && budget_ms >= 1000u)
+    {
+        const u64 alarm_s = (static_cast<u64>(budget_ms) + 999u) / 1000u;
+        return alarm_s * 1'000'000'000ULL + kS0ixRtcAlarmSlackNs;
+    }
+    return static_cast<u64>(budget_ms) * 1'000'000ULL;
+}
+
 /// Default kernel platform hooks wiring ACPI LPS0 `_DSM` AML evaluation and
 /// bounded MWAIT/HLT idle residency measurement.
 const S0ixPlatformHooks& S0ixDefaultKernelHooks();
+
+/// Kernel build only: publishes the effective idle budget (ms, 0 = none) the
+/// default deep-idle hook sizes its window from (S0ixDeepIdleWindowNs).
+void S0ixSetDeepIdleBudgetMs(u32 budget_ms);
+
+/// Kernel build only: publishes whether PowerEnterS0ix armed the CMOS alarm
+/// for this cycle. RTC wake is attributed only when it did (stale alarm
+/// registers from an earlier cycle must not read as a wake).
+void S0ixSetDeepIdleRtcAlarmArmed(bool armed);
 
 /// Boot/host self-test validating LPS0 UUID codecs, MWAIT hint planning,
 /// full S0ix transition trace, veto rollback, and spurious-wake recovery.

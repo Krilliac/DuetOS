@@ -3,33 +3,40 @@
 #include "util/types.h"
 
 /*
- * DuetOS — high-level time API, v0 (plan A2).
+ * DuetOS — high-level time API.
  *
  * Wraps the currently-selected `Clocksource` so consumers get a
  * one-line monotonic read instead of repeating the
  * `arch::HpetReadCounter() * HpetPeriodFemtoseconds() / 1e6`
  * incantation inline.
  *
- * v0 surface:
+ * Surface:
  *
  *   `time::TimekeeperInit()`
- *       Registers HPET as a clocksource (rating 250, monotonic).
- *       Calls `ClocksourceRefreshCurrent`. Must be called after
- *       `arch::HpetInit`.
+ *       Registers the HPET clocksource (rating 250) and, when the CPU has
+ *       an invariant TSC or there is no HPET, the TSC clocksource
+ *       (rating 300) with a rate from HPET calibration, CPUID 0x15/0x16,
+ *       the hypervisor leaf or the ACPI PM timer. Calls
+ *       `ClocksourceRefreshCurrent`. Must be called after `arch::HpetInit`.
  *
  *   `time::MonotonicNs()`
  *       Nanoseconds since boot from the active clocksource.
  *       Returns 0 if no monotonic clocksource is registered (the
  *       caller should treat this as "time is not yet available").
  *
- * Out of scope for v0:
- *   - CLOCK_REALTIME / CLOCK_BOOTTIME (wall-clock conversion stays
- *     in time_syscall.cpp until a follow-up migrates it).
- *   - Hot-swap from one clocksource to another at runtime
- *     (`RefreshCurrent` is callable but the typical use is
- *     "register all providers at boot, pick once").
- *   - Per-CPU time-stamp counters (TSC) — calibration story is
- *     its own slice.
+ *   `time::TimekeeperWatchdogInstall()` / `time::TimekeeperResume()`
+ *       The runtime HPET watchdog (demotes a dead HPET to the scheduler
+ *       tick clocksource) and the S3 rebase of the HPET and TSC sources.
+ *
+ *   `time::RealtimeFiletime()` and friends (time/realtime.cpp)
+ *       Wall clock from the CMOS RTC.
+ *
+ * Out of scope:
+ *   - Hot-swap from one clocksource to another at runtime other than the
+ *     watchdog's one-way HPET demotion.
+ *   - Per-CPU time-stamp counter offsets: the TSC clocksource assumes a
+ *     cross-CPU synchronized counter (invariant TSC, or the only source
+ *     left).
  */
 
 namespace duetos::time
@@ -39,6 +46,19 @@ namespace duetos::time
 /// available source. Safe to call before HPET is up — it logs a
 /// warning and returns; a later call after HPET init can succeed.
 void TimekeeperInit();
+
+/// Late boot step, called once right after the timer bring-up (before SMP).
+/// When TimekeeperInit found no TSC rate (no HPET, no PM timer, no CPUID
+/// 0x15/0x16, no hypervisor leaf) and registered no clocksource, registers
+/// the TSC clocksource with `freq_hz`, the rate the timer bring-up measured
+/// against a hardware reference. `measured` must be true only for a rate
+/// from a completed bounded measurement window (arch::TimerCalibSourceIsMeasured);
+/// a CPUID-derived or synthetic rate is refused. Returns false (and changes
+/// nothing) when a clocksource or TSC rate already exists, `measured` is
+/// false or `freq_hz` is outside [100 MHz, 20 GHz]. Returns true when the TSC
+/// became the current clocksource. The clock starts at 0 ns: no reader can
+/// have seen a non-zero value, so monotonicity holds. BSP, before SMP.
+bool TimekeeperAdoptLateTscRate(u64 freq_hz, bool measured);
 
 /// Nanoseconds since boot from the currently-active monotonic
 /// clocksource. Returns 0 if `TimekeeperInit` has not yet
@@ -51,11 +71,36 @@ u64 MonotonicNs();
 /// no source is active.
 u64 ResolutionNs();
 
-/// Boot-time elapsed in nanoseconds. v0: alias for `MonotonicNs`,
-/// so it does NOT count time spent in S3 (see TimekeeperResume).
-/// Kept as a separate accessor so callers that mean "boot time"
-/// don't have to be rewritten when a real CLOCK_BOOTTIME lands.
+/// CLOCK_BOOTTIME: MonotonicNs() plus every S3 sleep measured on the CMOS RTC
+/// (whole-second resolution, see BoottimeOffsetNs). 0 when no clocksource is
+/// active. Saturates instead of overflowing. Any context. S0ix needs no
+/// credit: the clocksources keep counting through it (unlike Linux s2idle,
+/// which freezes timekeeping).
 u64 BoottimeNs();
+
+/// Total S3 sleep credited so far, in ns (BoottimeNs() - MonotonicNs()).
+/// Acquire load of a value written only by TimekeeperResume. Any context.
+u64 BoottimeOffsetNs();
+
+/// Sleep credited by the most recent TimekeeperResume, in ns (0 when the RTC
+/// did not advance, or no TimekeeperSuspend sample was armed). For the
+/// post-resume log line: TimekeeperResume itself does not log, because it
+/// runs before the serial participant re-initialises the UART.
+u64 BoottimeLastSleepNs();
+
+/// RTC-measured S3 sleep in ns from two RTC FILETIME samples (100 ns ticks,
+/// whole-second grain). 0 when there was no pre-sleep sample (0), or the RTC
+/// did not advance (it was set backwards while asleep, or the sleep was
+/// under a second); saturates at ~0. Pure.
+constexpr u64 BoottimeSleepDeltaNs(u64 ft_before, u64 ft_after)
+{
+    if (ft_before == 0 || ft_after <= ft_before)
+    {
+        return 0;
+    }
+    const u64 d = ft_after - ft_before;
+    return d > ~u64{0} / 100 ? ~u64{0} : d * 100;
+}
 
 /// S3 resume: the HPET counter and the TSC restarted near zero, so
 /// rebase the HPET and TSC clocksources to continue just above every
@@ -66,9 +111,11 @@ u64 BoottimeNs();
 /// Idempotent apart from a forward step of at most one high-water step.
 void TimekeeperResume();
 
-// Feature-test macro for host tests that also build against the earlier
-// timekeeper without an S3 rebase (their RED run).
-#define DUETOS_TIMEKEEPER_S3_RESUME 1
+/// S3 entry: sample the CMOS RTC for the CLOCK_BOOTTIME sleep credit that the
+/// next TimekeeperResume consumes (once). Called by PowerSuspendToRam on the
+/// BSP, APs parked, just before AcpiSuspendEnter. A declined sleep leaves the
+/// sample armed; the next suspend overwrites it before any resume consumes it.
+void TimekeeperSuspend();
 
 /// Wall-clock time in Windows FILETIME units — 100-nanosecond
 /// ticks since 1601-01-01 00:00:00 UTC. Samples the CMOS RTC and
@@ -184,9 +231,9 @@ void SpinDelayNs(u64 ns);
 /// Start the runtime clocksource watchdog: a Lock-level cyclic (time/
 /// cyclic.h) that samples the active HPET once a second against the TSC
 /// and the scheduler tick (time/clock_watchdog.h) and, if it stalls or runs
-/// backwards, demotes it -- the TSC (boot-calibrated rate) or the tick
-/// clocksource takes over without MonotonicNs() stepping back -- with a
-/// KLOG_WARN and probe kTscCalibrationFailed (reference 3). Called once by
+/// backwards, demotes it -- the scheduler-tick clocksource takes over (never
+/// the TSC: see DemoteHpetClocksource) without MonotonicNs() stepping back --
+/// with a KLOG_WARN and probe kTscCalibrationFailed (reference 3). Called once by
 /// CyclicInstall. Idle while another source (invariant TSC) keeps time.
 void TimekeeperWatchdogInstall();
 
