@@ -456,10 +456,23 @@ WriteGuardMode BlockWriteGuardMode();
 /// Flip the guard mode. Logs the transition.
 void BlockWriteGuardSetMode(WriteGuardMode m);
 
+/// Atomically promote write-guard mode from Off to Advisory under the block
+/// slot lock. No-op when already Advisory or Deny (never downgrades). Returns
+/// true iff the transition Off -> Advisory occurred.
+bool BlockWriteGuardPromoteOffToAdvisory();
+
 /// Arm a rule: writes to [first_lba, first_lba + count) on
 /// `handle` (or kBlockHandleInvalid for "every device") are
-/// subject to the current guard mode. Up to 32 rules cached.
+/// subject to the current guard mode. Up to 64 rules cached.
 void BlockWriteGuardAddRule(u32 handle, u64 first_lba, u32 count, const char* tag);
+
+/// Arm a rule atomically against a specific live slot generation (under the
+/// block slot lock). Returns false without installing a rule if `handle` is
+/// invalid, detached, or its generation no longer matches `expected_gen`, or
+/// if the 64-entry rule table is full. Deduplicates an already active rule
+/// matching `(handle, first_lba, count)`.
+[[nodiscard]] bool BlockWriteGuardAddRuleForGeneration(u32 handle, u32 expected_gen, u64 first_lba, u32 count,
+                                                       const char* tag);
 
 /// How many writes have been refused since boot.
 u64 BlockWriteGuardDenyCount();
@@ -496,13 +509,15 @@ class BlockInstallGrant
 
 /// Consume the install-grant mark for guarded LBA `lba` (0 or 1) of
 /// whole-disk `handle`: true and `*out_hash` = the FNV-1a hash of the sector
-/// a SUCCESSFUL grant write by the grant's owner task put there. False when
-/// no such write landed at that LBA during the live grant (a failed write, a
-/// write by another task, or a grant that has since ended leave no mark).
-/// The disk-health checker's install window (diag/runtime_checker.h
-/// BootSectorInstallWindow) is the one consumer; it re-baselines only to
-/// this hash. Any context; takes the block slot lock.
-bool BlockInstallAuthorizedHashTake(u32 handle, u32 lba, u64* out_hash);
+/// a SUCCESSFUL grant write by the grant's owner task put there (plus
+/// `*out_generation` = the slot generation bound when the mark was recorded,
+/// if non-null). False when no such write landed at that LBA during the live
+/// grant (a failed write, a write by another task, or a grant that has since
+/// ended leave no mark). The disk-health checker's install window
+/// (diag/runtime_checker.h BootSectorInstallWindow) is the one consumer; it
+/// re-baselines only to this hash and generation. Any context; takes the block
+/// slot lock.
+bool BlockInstallAuthorizedHashTake(u32 handle, u32 lba, u64* out_hash, u32* out_generation = nullptr);
 
 /// Overflow-safe interval overlap check for [a_start, a_start + a_len) and
 /// [b_start, b_start + b_len). Returns false if either range is empty; clamps

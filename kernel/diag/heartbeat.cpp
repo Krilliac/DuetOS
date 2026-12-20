@@ -603,6 +603,11 @@ void RegisterHeartbeatKstats()
         ::duetos::drivers::storage::AhciHotplugPoll();
         ::duetos::drivers::storage::NvmeHotplugPoll();
         ::duetos::drivers::usb::xhci::XhciHotplugPoll();
+        // Baseline and arm boot-sector write-guard rules immediately for any
+        // newly hot-attached / reattached whole disks instead of leaving them
+        // unguarded until the next 5s RuntimeCheckerTick. Non-blocking try-lock
+        // avoids stalling kheartbeat behind an open installer window.
+        RuntimeCheckerTryCaptureMissingDiskBaselines();
 
         // FMA diagnosis pass. Runs AFTER FaultReactDrainPending +
         // FaultDomainTick so the engine sees the full picture of

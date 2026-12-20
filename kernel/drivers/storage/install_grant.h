@@ -48,19 +48,27 @@ inline constexpr u32 kInstallGrantGuardedLbas = 2;
 // Matches kBlockMaxDevices (block.h); static_assert'd in block.cpp.
 inline constexpr u32 kInstallGrantMaxDevices = 64;
 
-/// FNV-1a over one 512-byte sector: the same function the disk health checker
-/// baselines boot sectors with (diag/runtime_checker.cpp HashSector).
-[[nodiscard]] DUETOS_NO_SANITIZE_WRAP constexpr u64 InstallGrantHashSector(const u8* sector)
+/// FNV-1a over `bytes` bytes of a sector buffer: shared by the disk health
+/// checker (full native sector size, 512..4096 B) and the 512-byte install
+/// grant marks (`InstallGrantHashSector`).
+[[nodiscard]] DUETOS_NO_SANITIZE_WRAP constexpr u64 InstallGrantHashBytes(const u8* buf, u32 bytes)
 {
     constexpr u64 kFnvOffset = 0xcbf29ce484222325ULL;
     constexpr u64 kFnvPrime = 0x100000001b3ULL;
     u64 h = kFnvOffset;
-    for (u64 i = 0; i < 512; ++i)
+    for (u32 i = 0; i < bytes; ++i)
     {
-        h ^= sector[i];
+        h ^= buf[i];
         h *= kFnvPrime;
     }
     return h;
+}
+
+/// FNV-1a over one 512-byte sector: the same function the disk health checker
+/// baselines 512-byte boot sectors with (diag/runtime_checker.cpp HashSector).
+[[nodiscard]] DUETOS_NO_SANITIZE_WRAP constexpr u64 InstallGrantHashSector(const u8* sector)
+{
+    return InstallGrantHashBytes(sector, 512u);
 }
 
 struct InstallGrantState
@@ -69,15 +77,20 @@ struct InstallGrantState
     u32 handle = kInstallGrantNoHandle;
     u32 generation = 0;
     u64 owner_task = kInstallGrantNoTask;
-    // Hash of the sector a grant-authorized write put at (handle, LBA n),
-    // valid only while `have[handle]` bit n is set.
+    // Hash and slot generation of the sector a grant-authorized write put at
+    // (handle, LBA n), valid only while `have[handle]` bit n is set.
     u64 hash[kInstallGrantMaxDevices][kInstallGrantGuardedLbas] = {};
+    u32 mark_gen[kInstallGrantMaxDevices][kInstallGrantGuardedLbas] = {};
     u8 have[kInstallGrantMaxDevices] = {};
 
     constexpr void ClearMarks()
     {
         for (u32 h = 0; h < kInstallGrantMaxDevices; ++h)
+        {
             have[h] = 0;
+            for (u32 l = 0; l < kInstallGrantGuardedLbas; ++l)
+                mark_gen[h][l] = 0;
+        }
     }
 
     /// `expected_generation` is the slot generation the caller validated the
@@ -116,7 +129,11 @@ struct InstallGrantState
     constexpr bool InvalidateHandle(u32 h)
     {
         if (h < kInstallGrantMaxDevices)
+        {
             have[h] = 0;
+            for (u32 l = 0; l < kInstallGrantGuardedLbas; ++l)
+                mark_gen[h][l] = 0;
+        }
         if (active && handle == h)
         {
             Release();
@@ -133,13 +150,15 @@ struct InstallGrantState
         if (!Covers(h, gen, task) || lba >= kInstallGrantGuardedLbas)
             return;
         hash[h][lba] = sector_hash;
+        mark_gen[h][lba] = gen;
         have[h] = static_cast<u8>(have[h] | (1u << lba));
     }
 
     /// Consume the mark for (h, lba): true and `*out_hash` = the hash the
-    /// authorized write left there, or false when no authorized write landed
-    /// at that LBA since the grant was taken.
-    constexpr bool TakeMark(u32 h, u32 lba, u64* out_hash)
+    /// authorized write left there (plus `*out_generation` = the slot
+    /// generation bound when the mark was recorded, if requested), or false
+    /// when no authorized write landed at that LBA since the grant was taken.
+    constexpr bool TakeMark(u32 h, u32 lba, u64* out_hash, u32* out_generation = nullptr)
     {
         if (h >= kInstallGrantMaxDevices || lba >= kInstallGrantGuardedLbas || out_hash == nullptr)
             return false;
@@ -148,6 +167,9 @@ struct InstallGrantState
             return false;
         have[h] = static_cast<u8>(have[h] & ~bit);
         *out_hash = hash[h][lba];
+        if (out_generation != nullptr)
+            *out_generation = mark_gen[h][lba];
+        mark_gen[h][lba] = 0;
         return true;
     }
 };
