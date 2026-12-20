@@ -208,6 +208,10 @@ void RunBounceIo(bool v4_64bit)
     {
         return;
     }
+    // Mount ran CMD6 (high speed): its status block was drained, so the card
+    // is back in the transfer state and takes data commands.
+    EXPECT_EQ(card.cmd6_count, 1u);
+    EXPECT_FALSE(card.sending_data);
 
     // 200 sectors = 64 + 64 + 64 + 8 bounce chunks, each one CMD18.
     std::vector<u8> out(200u * kSdhciSectorSize, 0xA5u);
@@ -239,6 +243,7 @@ void RunBounceIo(bool v4_64bit)
     EXPECT_EQ(g_fake.bad_desc_addr, 0u);
     EXPECT_EQ(g_fake.bad_host_buf, 0u);
     EXPECT_EQ(win.refusals, 0u);
+    EXPECT_EQ(card.illegal_cmd_count, 0u);
 
     // no-disk-write: refused before the bounce buffer or the card is touched.
     std::memset(g_bounce, 0x11, sizeof(g_bounce));

@@ -229,6 +229,17 @@ struct SdhciSyntheticCard
     u32 csd_resp[4];
     bool app_cmd_pending;
 
+    // CMD6 switch-status data phase. Like a real card (and QEMU's sd-card),
+    // CMD6 leaves the card owing a 64-byte status block; until the host has
+    // read all of it through the Buffer Data Port (PIO), data commands are
+    // illegal (no response, Command Timeout). CMD0 / CMD12 also end it.
+    bool sending_data;
+    u32 data_port_reads;
+    u32 cmd6_arg;
+    u32 cmd6_count;
+    u8 cmd6_fg1_result_override; // 0 = echo the requested function; 0xF = switch failed
+    u32 illegal_cmd_count;
+
     // Command telemetry for assertions.
     u8 last_data_cmd;
     u32 last_data_arg;
