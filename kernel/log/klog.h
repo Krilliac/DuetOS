@@ -466,6 +466,18 @@ using LogLineSink = void (*)(LogLevel level, LogArea area, const char* line, u32
 void SetLogLineSink(LogLineSink sink);
 void SetLogLineSinkMinLevel(LogLevel min_level);
 
+/// Optional text mirror (today: the virtio-console klog mirror). Called once
+/// per emitted line, after the line passed the runtime level/area filter and
+/// after the serial write, with the same assembled record the tee and line
+/// sink get (no timestamp prefix, no colour, trailing '\n', at most 383
+/// bytes). It runs on the logging CPU in whatever context logged: task, IRQ,
+/// NMI or panic, with arbitrary locks held. The callee MUST NOT block, spin,
+/// take a lock or log; it may only copy into its own bounded buffer. `line`
+/// is valid only for the call. Single slot; pass `nullptr` to remove it.
+/// Install / remove from task context.
+using LogMirror = void (*)(const char* line, u32 line_len);
+void SetLogMirror(LogMirror mirror);
+
 /// Variant of DumpLogRing that writes to an arbitrary string
 /// sink instead of COM1 directly. Useful for surfacing the ring
 /// to a shell `dmesg` command without also echoing to serial.
