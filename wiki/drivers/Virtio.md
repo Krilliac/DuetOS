@@ -279,9 +279,27 @@ PORT_ADD / PORT_REMOVE, PORT_READY, CONSOLE_PORT, PORT_OPEN and PORT_NAME
 `VirtioConsolePortCount`, `VirtioConsolePortOpen`); port 0 keeps the
 single-port defaults above.
 
-GAP: no in-kernel consumer of the TX side (`VirtioConsoleWrite` has no
-caller outside the driver; RX feeds the keyboard). Routing klog or a
-`ConsoleMux` session to it is an open design choice.
+- **klog mirror (port 0)**: once a console attaches with its RX worker
+  running, the driver installs `core::SetLogMirror`. klog calls the hook
+  with every assembled line that passed the runtime level filter, from any
+  context. The hook only copies the line into a static 8 KiB FIFO
+  ([`virtio_console_mirror.h`](../../kernel/drivers/virtio/virtio_console_mirror.h)):
+  producers exclude each other with a try-flag and drop whole lines,
+  counted, when it is busy or full. The RX worker drains up to 4 x 256-byte
+  chunks per wakeup to port 0 with peek/commit, so a failed TX loses
+  nothing. A port that is not routable yet (multiport PORT_ADD still
+  pending) is neither a failure nor a consumption. Three TX failures in a
+  row uninstall the mirror (`klog mirror disabled after repeated TX
+  failures`). Drops are reported in-band as `[virtcon] klog mirror dropped
+  N lines`. On by default; `virtcon=off` on the cmdline keeps it off.
+  Install logs `klog mirror active on port 0`, which
+  `tools/test/virtio-console-klog-smoke.sh` expects in the host-side
+  chardev file (with a `virtcon=off` negative control). Quiesce unhooks klog
+  first. Lines queued before a detach are sent after the next attach.
+
+GAP: lines logged before the console attaches, and panic output (the
+worker never runs after a panic), are not mirrored; no `ConsoleMux` session
+is routed to the console yet (RX still feeds the keyboard).
 
 ### virtio-balloon — Memory Pressure
 

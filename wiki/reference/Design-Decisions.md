@@ -17339,3 +17339,14 @@ Rejected:
 - Resetting and re-initialising the adapter in place. That belongs to the future virtio-scsi block adapter's error handler; until then there is no caller that needs the adapter back without a re-probe.
 - A hand-rolled busy flag plus `SchedSleepTicks(1)`. It is unfair, adds a tick of latency per contention and is invisible to lockdep; a sleeping mutex already exists.
 - A constant outcome table (`EvaluateExecOutcome`) shared with a host test. Every call site passed a literal, so it tested nothing; the host test links the real driver instead.
+
+### virtio-console klog mirror: a non-blocking FIFO drained by the console worker, on by default (2026-12-20, claude/fl-l18-pci-iommu-virtio)
+klog gets one text-mirror slot (`core::SetLogMirror`) whose hook only copies the line into a static multi-producer / single-consumer FIFO; the virtio-console RX worker drains it to port 0 with peek/commit. The mirror is on whenever a console attaches with a worker, klog only, at the runtime level; `virtcon=off` keeps it off. On by default because the same text already goes to COM1, nothing listens on a network, and the choice is reversible from the cmdline; headless CI gets a log channel with no configuration.
+
+Rejected:
+- Registering `VirtioConsoleWrite` as a synchronous sink. The TX path takes `vq_lock`, spins up to 2,000,000 iterations for completion and logs on timeout, so from klog it would recurse, spin with arbitrary locks held and run in IRQ or panic context.
+- Reusing the tee or line-sink slot. Both are taken (the framebuffer console and the per-area log files), and a sink list is more than one consumer needs.
+- One try-lock shared by producers and the consumer. Every line from any CPU would drop while the worker copied a chunk; the consumer owns `head` and never takes the producers' flag.
+- Pop-then-send. A failed TX (including "multiport port not routable yet") would lose the chunk and trip the kill switch during the PORT_ADD handshake.
+- Opt-in (`virtcon=klog`). It leaves the device input-only by default for no safety gain over COM1.
+- Routing a ConsoleMux session instead. That needs a mux output policy and input/output pairing; it can follow on top of this mirror.

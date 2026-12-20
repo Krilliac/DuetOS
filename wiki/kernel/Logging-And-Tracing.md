@@ -45,6 +45,14 @@ shell can adjust at runtime (`klog scope mm trace`, etc.).
   non-destructive.
 - **Window sink** — once the compositor is up, a Kernel Log window
   (rendered through `kernel/apps/`) tails the ring into a window.
+- **Text mirror** (`core::SetLogMirror`) — one optional hook, called from
+  `EmitTeeLine` with the same assembled record as the tee and the line
+  sink (no timestamp, no colour, trailing newline, at most 383 bytes),
+  after the runtime level/area filter and the serial write, with no level
+  floor of its own. It runs in whatever context logged (task, IRQ, NMI,
+  panic) with arbitrary locks held, so the callee may only copy into its
+  own bounded buffer. Today the virtio-console klog mirror is the only
+  user (see [Virtio](../drivers/Virtio.md)).
 
 ## Log Persistence
 
