@@ -192,6 +192,49 @@ bool ParseDecUsize(const u8* buf, usize len, usize* out)
     return true;
 }
 
+// True once the header block is complete and Content-Length body bytes are present.
+// Chunked / close-delimited responses return false: keep reading to EOF.
+bool ResponseCompleteByLength(const u8* buf, usize len)
+{
+    usize hdr_end = 0;
+    bool found = false;
+    for (usize i = 0; i + 3u < len; ++i)
+    {
+        if (buf[i] == '\r' && buf[i + 1u] == '\n' && buf[i + 2u] == '\r' && buf[i + 3u] == '\n')
+        {
+            hdr_end = i;
+            found = true;
+            break;
+        }
+    }
+    if (!found)
+        return false;
+    usize cur = 0;
+    while (cur < hdr_end)
+    {
+        usize next = cur;
+        while (next + 1u < hdr_end && !(buf[next] == '\r' && buf[next + 1u] == '\n'))
+            ++next;
+        const usize line_len = (next + 1u < hdr_end) ? (next - cur) : (hdr_end - cur);
+        const u8* line = buf + cur;
+        usize colon = 0;
+        while (colon < line_len && line[colon] != ':')
+            ++colon;
+        if (colon < line_len && HeaderNameEqCi(line, colon, "Content-Length"))
+        {
+            const u8* v = line + colon + 1u;
+            usize vlen = line_len - (colon + 1u);
+            TrimOws(&v, &vlen);
+            usize cl = 0;
+            if (!ParseDecUsize(v, vlen, &cl))
+                return false;
+            return (len - (hdr_end + 4u)) >= cl;
+        }
+        cur = (next + 1u < hdr_end) ? (next + 2u) : hdr_end;
+    }
+    return false;
+}
+
 // In-place chunked transfer decoder: `buf` holds the raw chunked stream of length
 // `raw_len`. Since each chunk header + CRLF strictly precedes its payload bytes,
 // `written <= off` holds throughout, making in-place compaction completely safe.
@@ -718,6 +761,10 @@ DohStatus DohResolve(const DohRequestConfig& cfg, const char* hostname, DohRecor
         if (static_cast<usize>(n) > sizeof(io_buf) - resp_len)
             return DohStatus::TransportReadError;
         resp_len += static_cast<usize>(n);
+        // A complete Content-Length body ends the read: a keep-alive server never sends EOF and a
+        // TLS bare FIN after the body must not turn a complete answer into a transport error.
+        if (ResponseCompleteByLength(resp_buf, resp_len))
+            break;
     }
 
     // Locate end of HTTP header block ("\r\n\r\n").
