@@ -139,6 +139,17 @@ u64 FrameAllocatorGetFailAfter()
 {
     return 0;
 }
+// ElfLoaderUnwindSelfTest brackets its cases in a per-task accounting window.
+// The fuzz harness never runs that self-test, so report the window as
+// unavailable and return empty counts instead of linking the real allocator.
+bool FrameAllocatorTaskAccountingBegin()
+{
+    return false;
+}
+FrameTaskAccounting FrameAllocatorTaskAccountingEnd()
+{
+    return FrameTaskAccounting{};
+}
 // ElfLoaderUnwindSelfTest asserts the unwind invariant per-address-space
 // rather than against a global frame count (which is not a valid oracle once
 // APs are online). Report "no summary available" so the fuzz harness — which
