@@ -124,6 +124,10 @@ constinit LogTee g_tee = nullptr;
 constinit LogLineSink g_line_sink = nullptr;
 constinit u8 g_line_sink_min_level = static_cast<u8>(LogLevel::Info);
 
+// Non-blocking text mirror (set via SetLogMirror). Receives the same
+// assembled record as the line sink, with no level floor of its own.
+constinit LogMirror g_log_mirror = nullptr;
+
 // Build every secondary-sink record in caller-owned stack storage. The old
 // chunk-at-a-time path used global current-level/current-area fields and one
 // global accumulator; concurrent CPUs could splice two records and route the
@@ -136,7 +140,8 @@ void EmitTeeLine(LogLevel level, LogArea area, const char* const* parts, u32 par
     const LogLineSink line_sink = __atomic_load_n(&g_line_sink, __ATOMIC_ACQUIRE);
     const u8 line_sink_min_level = __atomic_load_n(&g_line_sink_min_level, __ATOMIC_ACQUIRE);
     const bool line_sink_enabled = line_sink != nullptr && static_cast<u8>(level) >= line_sink_min_level;
-    if (tee == nullptr && !line_sink_enabled)
+    const LogMirror mirror = __atomic_load_n(&g_log_mirror, __ATOMIC_ACQUIRE);
+    if (tee == nullptr && !line_sink_enabled && mirror == nullptr)
     {
         return;
     }
@@ -177,6 +182,10 @@ void EmitTeeLine(LogLevel level, LogArea area, const char* const* parts, u32 par
     if (line_sink_enabled && used != 0)
     {
         line_sink(level, area, line, used);
+    }
+    if (mirror != nullptr && used != 0)
+    {
+        mirror(line, used);
     }
 }
 
@@ -808,6 +817,11 @@ void SetLogLineSink(LogLineSink sink)
         const LogArea area = AreaFromSubsystemImpl(e.subsystem);
         sink(e.level, area, line, len);
     }
+}
+
+void SetLogMirror(LogMirror mirror)
+{
+    __atomic_store_n(&g_log_mirror, mirror, __ATOMIC_RELEASE);
 }
 
 void SetLogLineSinkMinLevel(LogLevel min_level)

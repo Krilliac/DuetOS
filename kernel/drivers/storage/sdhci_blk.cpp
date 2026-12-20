@@ -473,10 +473,32 @@ u16 SynthRead16(void* ctx, u32 off)
 
 u32 SynthRead32(void* ctx, u32 off)
 {
-    const auto* c = static_cast<const SdhciSyntheticCard*>(ctx);
+    auto* c = static_cast<SdhciSyntheticCard*>(ctx);
     if (c == nullptr || c->device_absent)
     {
         return 0xFFFFFFFFu;
+    }
+    if (off == reg::kBufferDataPort)
+    {
+        // CMD6 switch status: all zero except byte 16 (function group 1 result).
+        if (!c->sending_data || c->data_port_reads >= kSdSwitchStatusBytes / 4u)
+        {
+            return 0u;
+        }
+        const u32 word = c->data_port_reads++;
+        u32 v = 0u;
+        if (word == kSdSwitchStatusFg1Byte / 4u)
+        {
+            const u32 result =
+                (c->cmd6_fg1_result_override != 0u) ? c->cmd6_fg1_result_override : (c->cmd6_arg & 0x0Fu);
+            v = result << (8u * (kSdSwitchStatusFg1Byte % 4u));
+        }
+        if (c->data_port_reads == kSdSwitchStatusBytes / 4u)
+        {
+            c->sending_data = false;
+            c->normal_int = static_cast<u16>(c->normal_int | normal_int::kTransferComplete);
+        }
+        return v;
     }
     switch (off)
     {
@@ -622,9 +644,21 @@ void SynthWrite16(void* ctx, u32 off, u16 val)
         return;
     }
 
+    const bool is_data_cmd = idx == kCmdReadSingleBlock || idx == kCmdReadMultipleBlock || idx == kCmdWriteBlock ||
+                             idx == kCmdWriteMultipleBlock;
+    if (c->sending_data && is_data_cmd)
+    {
+        // The card still owes the CMD6 status block: illegal in this state.
+        ++c->illegal_cmd_count;
+        c->error_int = error_int::kCmdTimeout;
+        c->normal_int = normal_int::kErrorInterrupt;
+        return;
+    }
+
     switch (idx)
     {
     case kCmdGoIdleState:
+        c->sending_data = false;
         break;
     case kCmdSendIfCond:
         if (!c->is_sdhc)
@@ -654,9 +688,22 @@ void SynthWrite16(void* ctx, u32 off, u16 val)
             c->resp[i] = c->csd_resp[i];
         }
         break;
-    case kCmdSelectCard:
     case kCmdSwitchFunc:
+        ++c->cmd6_count;
+        c->cmd6_arg = c->argument;
+        c->sending_data = true;
+        c->data_port_reads = 0u;
+        c->resp[0] = 0x00000900u;
+        if ((val & cmd_reg::kDataPresent) != 0u)
+        {
+            c->normal_int = static_cast<u16>(c->normal_int | normal_int::kBufferReadReady);
+        }
+        break;
     case kCmdStopTransmission:
+        c->sending_data = false;
+        c->resp[0] = 0x00000900u;
+        break;
+    case kCmdSelectCard:
     case kCmdSetBlockLen:
         c->resp[0] = 0x00000900u;
         break;

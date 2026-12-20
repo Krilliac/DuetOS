@@ -148,14 +148,23 @@ void VirtioInit()
 // virtio-console worker polls, so bumping it on one eject would stop the
 // workers of every other attached function. Each class Detach retires only
 // the matched function's worker through its own DriverWorkerLease.
-bool VirtioPciDetachDevice(pci::DeviceAddress addr)
+//
+// Called from the Device Manager's UI dispatch, so it should not sleep on a
+// driver's command gate: virtio-scsi try-acquires its gate and reports Busy
+// while a command is in flight (PciTryRescan's rule). Busy is returned only
+// when no class detached the function; nothing was torn down then.
+// GAP: VirtioBlkDetach still waits (in-flight request, quiesce ack), so an
+// eject of a virtio-blk function can sleep UI dispatch
+// (FL-l18-virtio-blk-eject-blocks).
+VirtioDetachResult VirtioPciDetachDevice(pci::DeviceAddress addr)
 {
     bool detached = false;
     detached = VirtioConsoleDetach(addr) || detached;
     detached = VirtioInputDetach(addr) || detached;
     detached = VirtioBalloonDetach(addr) || detached;
     detached = VirtioRngDetach(addr) || detached;
-    detached = VirtioScsiDetach(addr) || detached;
+    const VirtioDetachResult scsi = VirtioScsiDetach(addr);
+    detached = scsi == VirtioDetachResult::Detached || detached;
     detached = VirtioVsockDetach(addr) || detached;
     detached = VirtioBlkDetach(addr) || detached;
     detached = VirtioNetDetach(addr) || detached;
@@ -164,8 +173,9 @@ bool VirtioPciDetachDevice(pci::DeviceAddress addr)
         KLOG_INFO_V("drivers/virtio", "detached PCI function; bdf",
                     (static_cast<u64>(addr.bus) << 8) | (static_cast<u64>(addr.device) << 3) |
                         static_cast<u64>(addr.function));
+        return VirtioDetachResult::Detached;
     }
-    return detached;
+    return scsi == VirtioDetachResult::Busy ? VirtioDetachResult::Busy : VirtioDetachResult::NotMine;
 }
 
 void VirtioSelfTest()

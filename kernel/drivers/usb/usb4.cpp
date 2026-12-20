@@ -1222,6 +1222,11 @@ struct SelfTestSdhciMock
     u8 power_ctrl;
     bool app_cmd_pending;
     bool absent;
+    // CMD6 switch status served by PIO (Buffer Data Port), echoing the
+    // requested function as function group 1's result.
+    u32 cmd6_arg;
+    u32 data_port_reads;
+    bool sending_data;
 };
 
 u8 MockRead8(void* ctx, u32 off)
@@ -1268,10 +1273,28 @@ u16 MockRead16(void* ctx, u32 off)
 
 u32 MockRead32(void* ctx, u32 off)
 {
-    const auto* m = static_cast<const SelfTestSdhciMock*>(ctx);
+    auto* m = static_cast<SelfTestSdhciMock*>(ctx);
     if (m->absent)
     {
         return 0xFFFFFFFFu;
+    }
+    if (off == storage::sdhci::reg::kBufferDataPort)
+    {
+        using namespace storage::sdhci;
+        if (!m->sending_data || m->data_port_reads >= kSdSwitchStatusBytes / 4u)
+        {
+            return 0u;
+        }
+        const u32 word = m->data_port_reads++;
+        const u32 v = (word == kSdSwitchStatusFg1Byte / 4u)
+                          ? ((m->cmd6_arg & 0x0Fu) << (8u * (kSdSwitchStatusFg1Byte % 4u)))
+                          : 0u;
+        if (m->data_port_reads == kSdSwitchStatusBytes / 4u)
+        {
+            m->sending_data = false;
+            m->normal_int = static_cast<u16>(m->normal_int | normal_int::kTransferComplete);
+        }
+        return v;
     }
     switch (off)
     {
@@ -1381,6 +1404,13 @@ void MockWrite16(void* ctx, u32 off, u16 val)
             m->resp[0] = 0x00000900u;
         }
         m->normal_int = normal_int::kCmdComplete;
+        if (idx == kCmdSwitchFunc && (val & cmd_reg::kDataPresent) != 0u)
+        {
+            m->cmd6_arg = m->argument;
+            m->data_port_reads = 0u;
+            m->sending_data = true;
+            m->normal_int = static_cast<u16>(m->normal_int | normal_int::kBufferReadReady);
+        }
     }
 }
 

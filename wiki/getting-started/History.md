@@ -2230,3 +2230,7 @@ Four parallel slices landed together, retiring 5 `// STUB:` markers (36 → 31):
 ### Deep pass wave 2 (2026-12-12)
 
 - **Sealing slice 4 — durable sealed auth store (`kernel/security/seal_{key,store,boot,console}.{h,cpp}`, `kernel/fs/system_volume.cpp`, `tests/host/test_seal_{key,lookup,boot}_s4.cpp`, `tests/host/test_auth_sealed_s4.cpp`, `tools/test/seal-passphrase-smoke.sh`):** Accounts persist across boots on the install-recorded system volume (`AUTH.DUE`), sealed under a per-install root key (`SEALKEY.DAT`: TPM PolicyPCR, or a boot passphrase on TPM-less machines) with a TPM NV rollback counter. The design is fail-closed (RAM-only, never the public-key store). Seal files are read through a strict tri-state root lookup, and an operator re-provision (`sealkey=reprovision` + REPROVISION on the local keyboard) is the only way to start over.
+
+### Fleet 2026-12-19 (L18)
+
+- **First real removable-media path -- SDHCI on PCI (`kernel/drivers/storage/sdhci_pci.{h,cpp}`, `sdhci.cpp`, `tests/host/test_sdhci_pci.cpp`, `tools/test/sdhci-pci-smoke.sh`):** SD host controllers (class 08h/05h) bind to the block layer as `sdN` through a bounce-only DMA window with a shadow ADMA2 table, under their own IOMMU domain. The first run against QEMU's `sdhci-pci` + `sd-card` (the driver had only seen its synthetic card) found CMD6 sent without Data Present, which left the card in its sending-data state; CMD6 is now a 64-byte PIO data command whose switch status is honoured.

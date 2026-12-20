@@ -1777,7 +1777,9 @@ void BringUpController(const pci::Device& dev, u32 ctrl_idx)
     }
     else
     {
-        void* mapped = mm::MapMmio(bar5.address, bar5.size);
+        // Shared arena window: a re-bind whose cached slot no longer matches
+        // (controller order changed by a rescan) costs no new arena.
+        void* mapped = mm::MapMmioShared(bar5.address, bar5.size);
         if (mapped == nullptr)
         {
             core::DebugPanicOrWarn("drivers/ahci", "MapMmio failed for HBA window");

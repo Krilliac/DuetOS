@@ -58,6 +58,16 @@ struct FakeSdhci
     u8 cmd_log[32] = {};
     bool cmd_log_is_app[32] = {};
     u32 last_cmd6_arg = 0u;
+
+    // CMD6 switch-status data phase (PIO through the Buffer Data Port).
+    u16 block_size = 0u;
+    u16 transfer_mode = 0u;
+    u16 last_cmd6_flags = 0u;
+    u16 last_cmd6_block_size = 0u;
+    u16 last_cmd6_xfer_mode = 0u;
+    bool sending_data = false;
+    u32 data_port_reads = 0u;
+    u8 cmd6_fg1_result_override = 0u; // 0 = echo the requested function; 0xF = switch failed
 };
 
 u8 FakeRead8(void* ctx, u32 off)
@@ -104,10 +114,32 @@ u16 FakeRead16(void* ctx, u32 off)
 
 u32 FakeRead32(void* ctx, u32 off)
 {
-    const auto* f = static_cast<const FakeSdhci*>(ctx);
+    auto* f = static_cast<FakeSdhci*>(ctx);
     if (f->absent)
     {
         return 0xFFFFFFFFu;
+    }
+    if (off == reg::kBufferDataPort)
+    {
+        // 64-byte switch status, all zero except byte 16 (function group 1 result).
+        if (!f->sending_data || f->data_port_reads >= kSdSwitchStatusBytes / 4u)
+        {
+            return 0u;
+        }
+        const u32 word = f->data_port_reads++;
+        u32 v = 0u;
+        if (word == kSdSwitchStatusFg1Byte / 4u)
+        {
+            const u32 result =
+                (f->cmd6_fg1_result_override != 0u) ? f->cmd6_fg1_result_override : (f->last_cmd6_arg & 0x0Fu);
+            v = result << (8u * (kSdSwitchStatusFg1Byte % 4u));
+        }
+        if (f->data_port_reads == kSdSwitchStatusBytes / 4u)
+        {
+            f->sending_data = false;
+            f->normal_int = static_cast<u16>(f->normal_int | normal_int::kTransferComplete);
+        }
+        return v;
     }
     switch (off)
     {
@@ -158,6 +190,16 @@ void FakeWrite16(void* ctx, u32 off, u16 val)
     if (off == reg::kHostControl2)
     {
         f->host_ctrl2 = val;
+        return;
+    }
+    if (off == reg::kBlockSize)
+    {
+        f->block_size = val;
+        return;
+    }
+    if (off == reg::kTransferMode)
+    {
+        f->transfer_mode = val;
         return;
     }
     if (off == reg::kNormalIntStatus)
@@ -268,10 +310,19 @@ void FakeWrite16(void* ctx, u32 off, u16 val)
     else if (idx == kCmdSwitchFunc)
     {
         f->last_cmd6_arg = f->argument;
+        f->last_cmd6_flags = static_cast<u16>(val & 0x00FFu);
+        f->last_cmd6_block_size = f->block_size;
+        f->last_cmd6_xfer_mode = f->transfer_mode;
+        f->sending_data = true;
+        f->data_port_reads = 0u;
         f->resp[0] = 0x00000900u;
     }
 
     f->normal_int = normal_int::kCmdComplete;
+    if (!is_app && idx == kCmdSwitchFunc && (val & cmd_reg::kDataPresent) != 0u)
+    {
+        f->normal_int = static_cast<u16>(f->normal_int | normal_int::kBufferReadReady);
+    }
 }
 
 void FakeWrite32(void* ctx, u32 off, u32 val)
@@ -454,6 +505,13 @@ void TestSdhciInitFsmAndCsdDecode()
         EXPECT_TRUE((f.host_ctrl2 & host_ctrl2::kSignaling1v8En) != 0u);
         EXPECT_EQ(static_cast<u16>(f.host_ctrl2 & host_ctrl2::kUhsModeMask), host_ctrl2::kUhsSdr104);
         EXPECT_EQ(f.last_cmd6_arg, 0x80FFFFF3u);
+        // CMD6 is a data command: the 64-byte switch status is read by PIO,
+        // so the card leaves its sending-data state.
+        EXPECT_TRUE((f.last_cmd6_flags & cmd_reg::kDataPresent) != 0u);
+        EXPECT_EQ(f.last_cmd6_block_size, static_cast<u16>(kSdSwitchStatusBytes));
+        EXPECT_EQ(f.last_cmd6_xfer_mode, xfer_mode::kDataRead);
+        EXPECT_EQ(f.data_port_reads, kSdSwitchStatusBytes / 4u);
+        EXPECT_FALSE(f.sending_data);
 
         // Verify exact FSM command order: CMD0, CMD8, 3x(CMD55+ACMD41), CMD2, CMD3, CMD9, CMD7, CMD55+ACMD6, CMD6.
         EXPECT_EQ(f.cmd_log_len, 15u);
@@ -495,6 +553,30 @@ void TestSdhciInitFsmAndCsdDecode()
         EXPECT_EQ(ctrl.card.speed_mode, SdhciSpeedMode::HighSpeed);
         EXPECT_EQ(ctrl.card.capacity_blocks_512, kSdhcMaxBlocks512);
         EXPECT_EQ(ctrl.active_clock_khz, 50000u);
+        EXPECT_FALSE(f.sending_data);
+    }
+
+    // The card's switch status says function group 1 failed (0xF): no
+    // high-speed timing, clock stays at the 25 MHz default.
+    {
+        FakeSdhci f{};
+        f.cap0 = (100u << cap0::kBaseClkShift) | cap0::kAdma2Support | cap0::kHighSpeedSupport | cap0::kVoltage3v3;
+        f.host_ver = spec_ver::kV300;
+        f.present_state = present_state::kCardInserted | present_state::kCardStateStable;
+        f.card_accepts_1v8 = false;
+        f.acmd41_busy_polls = 0u;
+        f.cmd6_fg1_result_override = 0x0Fu;
+        PackCsdV2(65535u, f.csd_resp);
+
+        const SdhciRegOps ops = MakeFakeOps(&f);
+        SdhciController ctrl{};
+        EXPECT_EQ(ProbeController(&ctrl, &ops), SdhciStatus::Ok);
+        EXPECT_EQ(InitCard(&ctrl), SdhciStatus::Ok);
+        EXPECT_EQ(f.last_cmd6_arg, 0x80FFFFF1u);
+        EXPECT_EQ(ctrl.card.speed_mode, SdhciSpeedMode::DefaultSpeed);
+        EXPECT_TRUE((f.host_ctrl1 & host_ctrl1::kHighSpeedEn) == 0u);
+        EXPECT_EQ(ctrl.active_clock_khz, 25000u);
+        EXPECT_FALSE(f.sending_data);
     }
 
     // SD v1.x SDSC fallback when CMD8 times out, plus error paths (bad CMD8 pattern, RCA=0).

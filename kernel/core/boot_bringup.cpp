@@ -208,6 +208,7 @@
 #include "drivers/storage/block.h"
 #include "drivers/storage/nvme.h"
 #include "drivers/storage/raid.h"
+#include "drivers/storage/sdhci_pci.h"
 #include "fs/boot_slot.h"
 #include "fs/duetfs.h"
 #include "fs/exfat.h"
@@ -231,6 +232,7 @@
 #include "apps/browser/assistant_backend.h"
 #include "apps/browser/dock_surface.h"
 #include "apps/browser/omnibox.h"
+#include "security/mmio_restart_probe.h"
 #include "security/privilege/arm_state.h"
 #include "security/privilege/audit.h"
 #include "security/privilege/broker.h"
@@ -1178,19 +1180,18 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     // PCIe slot) and wants the device table re-walked without
     // rebooting; downstream drivers (nvme / ahci / xhci /
     // e1000 / gpu) need their own restarts to pick up the new
-    // BAR / MSI-X assignments.
+    // BAR / MSI-X assignments. The init hook is the whole atomic
+    // cycle (PciRescan: teardown + enumerate under one PCI cycle
+    // ownership), so a restart never leaves readers an empty table
+    // between two hooks; the teardown hook is a deliberate no-op.
     duetos::security::RegisterDriverDomain(
         "pci",
         []() -> ::duetos::core::Result<void>
         {
-            duetos::drivers::pci::PciEnumerate();
+            duetos::drivers::pci::PciRescan();
             return {};
         },
-        []() -> ::duetos::core::Result<void>
-        {
-            duetos::drivers::pci::PciTeardown();
-            return {};
-        });
+        []() -> ::duetos::core::Result<void> { return {}; });
     // AHCI / SATA — the storage controller for every
     // pre-NVMe drive in the supported HW matrix. Restart
     // frees per-port DMA scratch buffers + re-walks PCI for
@@ -1800,6 +1801,12 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
 
     SerialWrite("[boot] Bringing up IOAPIC.\n");
     IoApicInit();
+
+    // AMD-Vi event-log MSI: needs the BSP APIC id and the IRQ vector pool.
+    // Faults are captured at IRQ time instead of waiting for the heartbeat
+    // poll, which stays the fallback (and the reporter). Silent when no AMD
+    // unit is enabled.
+    (void)duetos::drivers::iommu::AmdViArmEventIrq();
 
     SerialWrite("[boot] Bringing up HPET (if present).\n");
     HpetInit();
@@ -2952,6 +2959,27 @@ void BootBringupDevices(bool force_net_smoke)
     duetos::drivers::storage::AhciInit();
     DUETOS_BOOT_SELFTEST(duetos::drivers::storage::AhciSelfTest());
 
+    // SD host controllers (PCI 08h/05h). Before the GPT probe below so an SD
+    // card's partitions are probed and mounted like any other disk. The
+    // "sdhci" fault domain re-runs the bind after a teardown that resets
+    // each slot and frees its DMA window only once DMA is proven stopped.
+    // GAP: no S3 quiesce/resume for SD hosts (PowerSuspendRegister) -- revisit
+    // when S3 runs on a laptop with a card reader.
+    SerialWrite("[boot] Bringing up SD host controller(s).\n");
+    duetos::drivers::storage::sdhci::SdhciPciInit();
+    duetos::security::RegisterDriverDomain(
+        "sdhci",
+        []() -> ::duetos::core::Result<void>
+        {
+            duetos::drivers::storage::sdhci::SdhciPciInit();
+            return {};
+        },
+        []() -> ::duetos::core::Result<void>
+        {
+            duetos::drivers::storage::sdhci::SdhciPciTeardown();
+            return {};
+        });
+
     // Register S3 quiesce/resume callbacks for NVMe, AHCI, and NIC
     // backends. Each prepare hook refuses cleanly if I/O or a NIC
     // operation is in flight, otherwise quiesces hardware/BME; each
@@ -3029,6 +3057,11 @@ void BootBringupDevices(bool force_net_smoke)
     // both long since up. Quiet no-op without a virtio-blk device
     // or in polling mode.
     DUETOS_BOOT_SELFTEST(duetos::drivers::virtio::VirtioBlkSelfTest());
+
+    // MSI-X table windows of every routed device must be reusable
+    // (mm::MapMmioShared). Runs once net, xHCI, NVMe and virtio have all
+    // bound, so it checks routed functions only and maps nothing new.
+    DUETOS_BOOT_SELFTEST(duetos::drivers::pci::PciMsixMapSelfTest());
 
     // Crash-dump disk-persist self-test runs HERE — after NvmeInit,
     // AhciInit, AND GptSelfTest. It needs all three: the NVMe/AHCI
@@ -3513,6 +3546,13 @@ void BootBringupDevices(bool force_net_smoke)
             duetos::core::Log(duetos::core::LogLevel::Warn, "core/klog", "/tmp/boot.log not present");
         }
     }
+
+    // `mmio-restart-probe=1` (QEMU smoke only): restart every BAR-owning
+    // driver domain and require a flat MMIO arena cursor. Last in device
+    // bring-up: every driver has run its first init, the framebuffer is
+    // up, and this thread is a scheduler task (the storage drivers take
+    // sleeping mutexes).
+    duetos::security::MmioRestartProbe();
 }
 
 // Deferred runner for the `peexec=<FATPATH>` test cmdline. Storage

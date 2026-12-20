@@ -1,8 +1,10 @@
 #include "drivers/virtio/virtio.h"
 #include "drivers/virtio/virtio_console_contract.h"
+#include "drivers/virtio/virtio_console_mirror.h"
 #include "drivers/virtio/virtio_pci.h"
 
 #include "arch/x86_64/traps.h"
+#include "core/boot_cmdline.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/net/wireless_watch.h"
 #include "log/klog.h"
@@ -79,6 +81,79 @@ struct ConsoleState
 };
 
 constinit ConsoleState g_console = {};
+
+// klog mirror (virtio_console_mirror.h). klog's hook only copies a line into
+// g_klog_mirror (any context, never blocks); the RX worker drains it to port
+// 0 in task context. On by default once a console attaches with a worker;
+// `virtcon=off` on the boot cmdline keeps it off. Not reset on re-attach: a
+// producer may still be inside TryPush on another CPU, so lines queued before
+// a detach are sent after the next attach (harmless; counted, never torn).
+namespace mirror = virtio_console_mirror;
+constinit mirror::Fifo g_klog_mirror = {};
+bool g_klog_mirror_on = false;      // atomic; gates the producer hook
+u32 g_klog_mirror_tx_failures = 0u; // RX worker only
+
+// klog's LogMirror hook: any context, arbitrary locks held. Copy or drop.
+void KlogMirrorPush(const char* line, u32 len)
+{
+    if (!__atomic_load_n(&g_klog_mirror_on, __ATOMIC_ACQUIRE))
+        return;
+    (void)mirror::TryPush(g_klog_mirror, line, len);
+}
+
+// Task context. Unhooks klog first, so no new line is queued.
+void KlogMirrorUninstall()
+{
+    if (!__atomic_exchange_n(&g_klog_mirror_on, false, __ATOMIC_ACQ_REL))
+        return;
+    ::duetos::core::SetLogMirror(nullptr);
+}
+
+// Task context, after the RX worker (the only drainer) is running.
+void KlogMirrorInstall()
+{
+    if (::duetos::core::CmdlineMatches(::duetos::core::FindBootCmdline(0), "virtcon", "off"))
+    {
+        KLOG_INFO("drivers/virtio/console", "klog mirror off (virtcon=off)");
+        return;
+    }
+    g_klog_mirror_tx_failures = 0u;
+    __atomic_store_n(&g_klog_mirror_on, true, __ATOMIC_RELEASE);
+    ::duetos::core::SetLogMirror(&KlogMirrorPush);
+    // Deterministic marker the virtio-console klog smoke looks for on the
+    // host side of the virtconsole chardev.
+    KLOG_INFO("drivers/virtio/console", "klog mirror active on port 0");
+}
+
+bool KlogMirrorPort0Routable()
+{
+    auto flags = sync::SpinLockAcquire(g_console.vq_lock);
+    const bool ok = g_console.up && g_console.ports[0].tx_up && g_console.ports[0].txq.up &&
+                    g_console.tx_buf_virt != nullptr && contract::CanRoutePortIo(g_console.port_table, 0u);
+    sync::SpinLockRelease(g_console.vq_lock, flags);
+    return ok;
+}
+
+bool KlogMirrorWrite(void* /*ctx*/, const char* buf, u32 len)
+{
+    return VirtioConsoleWritePort(/*port_id=*/0u, buf, len);
+}
+
+// RX worker only (task context, no console lock held). A port that is not
+// routable yet (multiport PORT_ADD still pending) neither consumes data nor
+// counts as a failure. A TX timeout warning re-enters only the FIFO.
+void KlogMirrorDrain()
+{
+    if (!__atomic_load_n(&g_klog_mirror_on, __ATOMIC_ACQUIRE))
+        return;
+    const mirror::DrainResult r = mirror::DrainStep(g_klog_mirror, KlogMirrorPort0Routable(), &KlogMirrorWrite, nullptr,
+                                                    &g_klog_mirror_tx_failures);
+    if (r == mirror::DrainResult::KillSwitch)
+    {
+        KlogMirrorUninstall();
+        KLOG_WARN("drivers/virtio/console", "klog mirror disabled after repeated TX failures");
+    }
+}
 
 void PostPortRxLocked(u32 port_id)
 {
@@ -289,6 +364,7 @@ void VirtioConsoleRxEntry(void*)
                 duetos::drivers::input::KeyboardInjectEvent(ev);
             }
         }
+        KlogMirrorDrain();
         if (!driver_lifetime::DriverWorkerLeaseShouldRun(&g_console.rx_worker, generation) ||
             VirtioModuleGeneration() != my_gen)
             break;
@@ -471,10 +547,13 @@ bool VirtioConsoleProbe(const VirtioPciLayout& L)
         sync::SpinLockRelease(g_console.vq_lock, flags);
     }
 
+    bool worker_running = false;
     if (g_console.ports[0].rx_up || multiport)
     {
         const u64 rx_gen = driver_lifetime::DriverWorkerLeasePrepare(&g_console.rx_worker);
-        if (rx_gen == 0u || duetos::sched::SchedCreate(VirtioConsoleRxEntry, nullptr, "virtio-console-rx") == nullptr)
+        worker_running =
+            rx_gen != 0u && duetos::sched::SchedCreate(VirtioConsoleRxEntry, nullptr, "virtio-console-rx") != nullptr;
+        if (!worker_running)
         {
             if (rx_gen != 0u)
             {
@@ -490,11 +569,16 @@ bool VirtioConsoleProbe(const VirtioPciLayout& L)
                  static_cast<u64>(layout.num_queues), "ports", static_cast<u64>(g_console.port_table.active_count));
     static const char kHello[] = "[duetos] virtio-console online\n";
     VirtioConsoleWrite(kHello, sizeof(kHello) - 1u);
+    // The worker is the mirror's only drainer: without it the mirror stays off.
+    if (worker_running)
+        KlogMirrorInstall();
     return true;
 }
 
 void VirtioConsoleQuiesce()
 {
+    // Unhook klog before anything is torn down; the FIFO itself is static.
+    KlogMirrorUninstall();
     {
         auto flags = sync::SpinLockAcquire(g_console.vq_lock);
         if (!g_console.attached)
@@ -690,9 +774,11 @@ bool VirtioConsolePollBytePort(u32 port_id, u8* out)
     return true;
 }
 
-// GAP: no in-kernel caller yet (RX feeds the keyboard; nothing routes klog
-// or a ConsoleMux session out here) — revisit when the console mux picks an
-// output policy for the paravirtual console.
+// Port 0 output: the attach banner, and klog through the mirror (klog's hook
+// queues each line into g_klog_mirror; the RX worker drains it here).
+// GAP: lines logged before attach, and panic output (the worker never runs
+// again after a panic), are not mirrored; no ConsoleMux session is routed to
+// the paravirtual console yet.
 bool VirtioConsoleWrite(const char* buf, u32 len)
 {
     return VirtioConsoleWritePort(/*port_id=*/0u, buf, len);

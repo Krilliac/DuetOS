@@ -37,6 +37,7 @@
 #include "mm/paging.h"
 
 #include "mm/frame_allocator.h"
+#include "mm/mmio_map_cache.h"
 #include "mm/page.h"
 #include "mm/user_pte_walk.h"
 
@@ -1027,6 +1028,38 @@ void KernelTlbReclaimBarrier(uptr virt, u64 len)
     }
 }
 
+namespace
+{
+
+// Windows handed out by MapMmioShared. Guarded by g_paging_lock; entries
+// are never removed (the arena never reclaims VA).
+constinit MmioMapCache g_mmio_shared_cache{};
+
+// Intel ME / AMD PSP MMIO fence. The MEI and PSP drivers each
+// register their own BAR with the guard once, immediately
+// after their own (successful) probe-time mapping. Every
+// later mapping attempt at the same physical range — by any
+// driver, subsystem, or diagnostic path — is refused. The
+// refusal is logged loudly because attempted re-mapping of
+// a coprocessor host interface is by definition a security-
+// relevant event.
+bool MmioMapRefusedByMePsp(PhysAddr phys, u64 bytes)
+{
+    if (!::duetos::security::MePspGuardIsForbiddenMmio(phys, bytes))
+    {
+        return false;
+    }
+    arch::SerialWrite("[me-psp] WARN MapMmio refused phys=");
+    arch::SerialWriteHex(phys);
+    arch::SerialWrite(" bytes=");
+    arch::SerialWriteHex(bytes);
+    arch::SerialWrite("\n");
+    KLOG_WARN("security/me-psp", "MapMmio refused — caller attempted to remap fenced coprocessor MMIO");
+    return true;
+}
+
+} // namespace
+
 void* MapMmio(PhysAddr phys, u64 bytes)
 {
     KLOG_TRACE_SCOPE("mm/paging", "MapMmio");
@@ -1045,22 +1078,8 @@ void* MapMmio(PhysAddr phys, u64 bytes)
     {
         return nullptr;
     }
-    // Intel ME / AMD PSP MMIO fence. The MEI and PSP drivers each
-    // register their own BAR with the guard once, immediately
-    // after their own (successful) probe-time mapping. Every
-    // later mapping attempt at the same physical range — by any
-    // driver, subsystem, or diagnostic path — is refused. The
-    // refusal is logged loudly because attempted re-mapping of
-    // a coprocessor host interface is by definition a security-
-    // relevant event.
-    if (::duetos::security::MePspGuardIsForbiddenMmio(phys, bytes))
+    if (MmioMapRefusedByMePsp(phys, bytes))
     {
-        arch::SerialWrite("[me-psp] WARN MapMmio refused phys=");
-        arch::SerialWriteHex(phys);
-        arch::SerialWrite(" bytes=");
-        arch::SerialWriteHex(bytes);
-        arch::SerialWrite("\n");
-        KLOG_WARN("security/me-psp", "MapMmio refused — caller attempted to remap fenced coprocessor MMIO");
         return nullptr;
     }
     const u64 page_offset = phys & kPageMask;
@@ -1090,6 +1109,57 @@ void* MapMmio(PhysAddr phys, u64 bytes)
     return reinterpret_cast<void*>(base_virt + page_offset);
 }
 
+void* MapMmioShared(PhysAddr phys, u64 bytes)
+{
+    KLOG_TRACE_SCOPE("mm/paging", "MapMmioShared");
+    // Same bounds as MapMmio: also keeps the page round-up from overflowing.
+    if (bytes == 0 || bytes > kMmioArenaBytes)
+    {
+        return nullptr;
+    }
+    // Fence check before the lookup, so a fenced range is refused even if a
+    // window covering it was recorded before the fence went up.
+    if (MmioMapRefusedByMePsp(phys, bytes))
+    {
+        return nullptr;
+    }
+    const u64 page_offset = phys & kPageMask;
+    const PhysAddr base_phys = phys & ~kPageMask;
+    const u64 total = (page_offset + bytes + kPageMask) & ~kPageMask;
+    const u64 frames = total >> kPageSizeLog2;
+
+    uptr virt = 0;
+    bool recorded = false;
+    {
+        // One critical section for lookup, bump and map: two first-time
+        // callers of the same window can never both allocate.
+        sync::SpinLockGuard guard(g_paging_lock);
+        virt = MmioMapCacheLookup(g_mmio_shared_cache, phys, bytes);
+        if (virt != 0)
+        {
+            return reinterpret_cast<void*>(virt);
+        }
+        if (g_mmio_cursor + total > kMmioArenaBytes)
+        {
+            return nullptr; // arena exhausted
+        }
+        const uptr base_virt = kMmioArenaBase + g_mmio_cursor;
+        g_mmio_cursor += total;
+        for (u64 i = 0; i < frames; ++i)
+        {
+            MapPageUnlocked(base_virt + i * kPageSize, base_phys + i * kPageSize, kKernelMmio);
+        }
+        recorded = MmioMapCacheInsert(g_mmio_shared_cache, base_phys, total, base_virt);
+        virt = base_virt + page_offset;
+    }
+    if (!recorded)
+    {
+        // Still a correct fresh mapping, just not reusable (the old cost).
+        KLOG_ONCE_WARN_V("mm/paging", "shared MMIO map table full; mapping not recorded (slots)", kMmioMapCacheSlots);
+    }
+    return reinterpret_cast<void*>(virt);
+}
+
 void UnmapMmio(void* virt, u64 bytes)
 {
     if (virt == nullptr || bytes == 0)
@@ -1102,10 +1172,22 @@ void UnmapMmio(void* virt, u64 bytes)
     const u64 total = (page_offset + bytes + kPageMask) & ~kPageMask;
     const u64 frames = total >> kPageSizeLog2;
 
-    sync::SpinLockGuard guard(g_paging_lock);
-    for (u64 i = 0; i < frames; ++i)
+    bool shared = false;
     {
-        UnmapPageUnlocked(base_virt + i * kPageSize);
+        sync::SpinLockGuard guard(g_paging_lock);
+        // A MapMmioShared window stays mapped for its other users.
+        shared = MmioMapCacheOverlapsVirt(g_mmio_shared_cache, base_virt, total);
+        if (!shared)
+        {
+            for (u64 i = 0; i < frames; ++i)
+            {
+                UnmapPageUnlocked(base_virt + i * kPageSize);
+            }
+        }
+    }
+    if (shared)
+    {
+        KLOG_WARN_V("mm/paging", "UnmapMmio refused: range overlaps a shared MMIO mapping, va", base_virt);
     }
 }
 

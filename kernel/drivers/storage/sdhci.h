@@ -255,6 +255,11 @@ inline constexpr u8 kCmdAppCmd = 55u;          // CMD55
 inline constexpr u8 kAcmdSetBusWidth = 6u;     // ACMD6
 inline constexpr u8 kAcmdSdSendOpCond = 41u;   // ACMD41
 
+// CMD6 SWITCH_FUNC status block: 512 bits on DAT, most significant byte first.
+// Function group 1 (access mode) result sits in bits 379:376 = byte 16 low nibble.
+inline constexpr u32 kSdSwitchStatusBytes = 64u;
+inline constexpr u32 kSdSwitchStatusFg1Byte = 16u;
+
 // OCR Bits (ACMD41)
 inline constexpr u32 kOcrVoltage3v2To3v4 = 0x00300000u;
 inline constexpr u32 kOcrVoltageWindow = 0x00FF8000u; // 2.7V..3.6V

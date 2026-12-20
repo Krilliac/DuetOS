@@ -418,7 +418,11 @@ void FramebufferInit(uptr multiboot_info_phys)
         }
     }
 
-    void* virt = mm::MapMmio(tag->addr, geom.total_bytes);
+    // Shared arena window: FramebufferReinit (the "framebuffer" domain
+    // restart) gets the boot mapping back instead of bump-allocating the
+    // whole surface again. A reused window keeps the PAT type the last
+    // bind programmed on it; the WC enable below re-applies it.
+    void* virt = mm::MapMmioShared(tag->addr, geom.total_bytes);
     if (virt == nullptr)
     {
         SerialWrite("[video/fb] MapMmio failed for framebuffer — disabled\n");
@@ -468,11 +472,9 @@ void FramebufferTeardown()
     // Mark the surface unavailable first so any draw call racing
     // with the teardown bails out at the !Available() guard.
     g_available = false;
-    // Drop every cached parameter. The MMIO arena is a bump
-    // allocator so the previous mapping leaks — documented as
-    // "cheap" (a 1024x768x32 buffer is 3 MiB out of a 512 MiB
-    // arena). A future slice that adds an actual unmap path can
-    // wire it in here.
+    // Drop every cached parameter. The mapping itself stays (the MMIO
+    // arena never reclaims VA): it is a mm::MapMmioShared window, so
+    // the next FramebufferInit of the same surface gets it back.
     g_info = FramebufferInfo{};
     g_color_layout = FramebufferDefaultBgrxLayout();
     g_wc_enabled = false;
@@ -570,7 +572,10 @@ bool FramebufferRebind(u64 phys, u32 width, u32 height, u32 pitch, u8 bpp)
         SerialWrite("\n");
         return false;
     }
-    void* virt = mm::MapMmio(phys, geom.total_bytes);
+    // Shared arena window: re-binding a surface that is already mapped
+    // (same aperture, same or smaller size) costs no arena. Such a window
+    // keeps the PAT type an earlier bind programmed on its pages.
+    void* virt = mm::MapMmioShared(phys, geom.total_bytes);
     if (virt == nullptr)
     {
         // MMIO arena (the kernel's MapMmio reservation pool) is

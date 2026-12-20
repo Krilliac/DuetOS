@@ -1318,6 +1318,17 @@ jobs:
     #   usb-profiles-smoke.sh: the four USB profile images + OVMF recon boot.
     #   iommu-smoke.sh: intel-iommu exposed; DMAR/VT-d decode + selftest, and
     #     timer IRQs still delivered afterwards.
+    #   iommu-bridge-alias-smoke.sh: iommu-smoke.sh under iommu=strict with
+    #     virtio-rng behind a pcie-pci-bridge; the alias domain line, no
+    #     refusal, no DMA fault, MSI-X re-map self-test with tables > 0.
+    #   virtio-console-klog-smoke.sh: klog mirrored to a virtconsole host file,
+    #     plus a virtcon=off negative control.
+    #   sdhci-pci-smoke.sh: sdhci-pci + sd-card bound as sd0; LBA 0 reads the
+    #     stamped magic, plain and under intel-iommu iommu=strict.
+    #   iommu-fault-probe-smoke.sh: iommu-smoke.sh under intel-iommu
+    #     iommu=strict with the out-of-domain AHCI write probe (PASS + fault).
+    #   mmio-restart-smoke.sh: every BAR-owning driver domain restarted with
+    #     mmio-restart-probe=1; the MMIO arena cursor must not move.
     #   duet-term-live-smoke.sh: ring-3 terminal window, keyboard -> PTY -> shell, Ctrl+C.
     #   s3-cycle-smoke.sh: one ACPI S3 suspend, QMP system_wakeup, resume, and
     #     post-resume liveness (SeaBIOS, s3test=smp).
@@ -1348,6 +1359,11 @@ jobs:
           - env-powerbtn-smoke.sh
           - usb-profiles-smoke.sh
           - iommu-smoke.sh
+          - iommu-bridge-alias-smoke.sh
+          - virtio-console-klog-smoke.sh
+          - sdhci-pci-smoke.sh
+          - iommu-fault-probe-smoke.sh
+          - mmio-restart-smoke.sh
           - s3-cycle-smoke.sh
           - duet-term-live-smoke.sh
           - shutdown-flush-smoke.sh
@@ -1429,6 +1445,7 @@ jobs:
             # Strict per-device domains + fault probe + the extra devices (igb,
             # virtio-serial, virtio-keyboard) so their domain checks guard CI
             iommu-smoke.sh) export DUETOS_TIMEOUT=180 IOMMU_STRICT=1 IOMMU_FAULT_PROBE=1 IOMMU_EXTRA_DEVICES=1 ;;
+            iommu-bridge-alias-smoke.sh|iommu-fault-probe-smoke.sh) export DUETOS_TIMEOUT=180 ;;
             *) export DUETOS_TIMEOUT=600 ;;
           esac
           set +e
@@ -1451,6 +1468,7 @@ jobs:
             build/x86_64-debug/bootslot-early-charge.*.log
             build/x86_64-debug/iommu-smoke-*.log
             build/x86_64-debug/smoke-top-page.log
+            build/x86_64-debug/mmio-restart-smoke.log
             ${{ runner.temp }}/smoke-work/**/*.log
             ${{ runner.temp }}/smoke-work/**/*.txt
           retention-days: 7

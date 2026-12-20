@@ -560,6 +560,10 @@ void RebuildTreeGroups()
     for (u64 i = 0; i < n; ++i)
     {
         const auto& d = duetos::drivers::pci::PciDevice(i);
+        // A raced "pci" fault-domain restart can hand back an absent or
+        // zeroed record; never render it as a ghost row.
+        if (d.vendor_id == 0xFFFF || d.vendor_id == 0x0000)
+            continue;
         const u8 cls = d.class_code;
 
         // Find existing group or create new one.
@@ -1299,16 +1303,18 @@ void RefreshDevicemgrFooter()
 
 // ----- Pass D click trampolines --------------------------------
 // AppButton::on_click is a plain `void (*)()`; BindDevicemgrOnce
-// installs these from its kClicks table. RSCN drops the cached PCI
-// device list (the ECAM windows are kept and reused), then re-walks
-// the bus so the in-window list reflects any hot-plug state since
-// boot. XHCI port records are refreshed on the
-// next XhciControllerAt() read so no explicit re-probe is needed.
+// installs these from its kClicks table. RSCN runs PciTryRescan: drop
+// the cached PCI device list and re-walk the bus under one PCI cycle
+// (ECAM windows reused) so the in-window list reflects any hot-plug state
+// since boot. It never sleeps in UI dispatch: when a "pci" fault-domain
+// restart owns the cycle it returns false and RSCN reports BUSY. XHCI port
+// records are refreshed on the next XhciControllerAt() read so no explicit
+// re-probe is needed.
 
-void RescanPciBus()
+bool RescanPciBus()
 {
-    duetos::drivers::pci::PciTeardown();
-    duetos::drivers::pci::PciEnumerate();
+    if (!duetos::drivers::pci::PciTryRescan())
+        return false;
     // Rebuild tree groups from fresh device list; reset collapse state
     // and cursor so the view starts clean after a rescan.
     RebuildTreeGroups();
@@ -1317,6 +1323,7 @@ void RescanPciBus()
     g_cursor = -1;
     g_pci_scroll = 0;
     g_hover_row_1 = 0;
+    return true;
 }
 
 // Rescan is an administrator action, like Eject: the re-walk rebuilds the
@@ -1332,7 +1339,11 @@ void ClickRescan()
         SetStatusText("RESCAN: ADMINISTRATOR REQUIRED");
         return;
     }
-    RescanPciBus();
+    if (!RescanPciBus())
+    {
+        SetStatusText("RESCAN: BUSY, RETRY");
+        return;
+    }
     SetStatusText("RESCANNED PCI/USB BUS");
     duetos::drivers::video::NotifyShow("devicemgr: rescanned");
 }
@@ -1474,7 +1485,23 @@ void ClickEject()
         return;
     }
 
-    if (!duetos::drivers::virtio::VirtioPciDetachDevice(d.addr))
+    // Never sleeps in UI dispatch: a driver in the middle of a command
+    // reports Busy (nothing torn down) and the user retries, like RSCN.
+    const duetos::drivers::virtio::VirtioDetachResult detach = duetos::drivers::virtio::VirtioPciDetachDevice(d.addr);
+    if (detach == duetos::drivers::virtio::VirtioDetachResult::Busy)
+    {
+        char msg[96];
+        u32 o = 0;
+        o = AppendStr(msg, o, sizeof(msg), "EJECT BUSY ");
+        o = AppendStr(msg, o, sizeof(msg), bdf);
+        o = AppendStr(msg, o, sizeof(msg), ": DRIVER BUSY, RETRY");
+        msg[o] = '\0';
+        SetStatusText(msg);
+        KLOG_WARN_V("apps/devicemgr", "eject deferred: driver busy", static_cast<u64>(d.device_id));
+        duetos::drivers::video::NotifyShow(msg);
+        return;
+    }
+    if (detach != duetos::drivers::virtio::VirtioDetachResult::Detached)
     {
         char msg[96];
         u32 o = 0;

@@ -7614,7 +7614,7 @@ host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_blk.cpp "void QuiesceDe
 host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_blk.cpp "bool UnwindFailedProbe" w3uc2_unwind_failed_probe)
 host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_blk.cpp "bool VirtioBlkIsAttached" w3uc2_blk_is_attached)
 host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_blk.cpp "bool VirtioBlkDetach" w3uc2_blk_detach)
-host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio.cpp "bool VirtioPciDetachDevice" w3uc2_pci_detach_device)
+host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio.cpp "VirtioDetachResult VirtioPciDetachDevice" w3uc2_pci_detach_device)
 host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio.cpp "::duetos::core::Result<void> VirtioShutdown" w3uc2_virtio_shutdown)
 host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_balloon.cpp "void VirtioBalloonQuiesce" w3uc2_balloon_quiesce)
 host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_vsock.cpp "void VirtioVsockQuiesce" w3uc2_vsock_quiesce)
@@ -8621,3 +8621,104 @@ host_kernel_function(l07_overlay_line drivers/video/menu.cpp "void MenuMoveHover
 host_kernel_function(l07_overlay_line drivers/video/menu.cpp "u32 MenuActivateHover" l07_menu_activate_hover)
 host_kernel_function(l07_overlay_line drivers/video/menu.cpp "u32 MenuFeedKey" l07_menu_feed_key)
 host_kernel_function(l07_overlay_line core/boot_tasks.cpp "void DispatchBootMenuActionOnItsLine" l07_dispatch_menu_on_its_line)
+
+# L18 (drivers-misc:pci-rescan-unlocked): the PCI device-table seqcount never
+# hands a reader a torn record, and the real PciDevice / PciDeviceSnapshot
+# return an absent record for a stale index instead of asserting.
+add_host_test(pci_rescan_gate)
+target_compile_definitions(test_pci_rescan_gate PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_pci_rescan_gate PRIVATE Threads::Threads)
+host_kernel_function(pci_rescan_gate drivers/pci/pci.cpp "const Device& PciDevice" pcirg_pci_device)
+host_kernel_function_optional(pci_rescan_gate drivers/pci/pci.cpp "bool PciDeviceSnapshot" pcirg_snapshot)
+host_kernel_function(pci_rescan_gate drivers/pci/pci.cpp "PciDmaAliasResult PciDmaAlias" pcirg_dma_alias)
+# L18 (msix-table-remap-per-route): PciMsixRouteSimple, extracted verbatim,
+# reuses one MSI-X table mapping across rebinds; the shared MMIO arena table
+# behind mm::MapMmioShared matches only contained ranges.
+add_host_test(pci_msix_table_reuse)
+target_compile_definitions(test_pci_msix_table_reuse PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function_optional(pci_msix_table_reuse drivers/pci/pci.cpp "::duetos::core::Result<MsixTableMap> MapMsixTable" pmtr_map_msix_table)
+host_kernel_function(pci_msix_table_reuse drivers/pci/pci.cpp "::duetos::core::Result<MsixRoute> PciMsixRouteSimple" pmtr_route_simple)
+add_host_test(mmio_map_cache)
+# L18 (drivers-misc:iommu-bridge-alias): the pure requester-id alias resolver,
+# and DmaOpsAttach giving a bridge alias id a mirrored domain while refusing
+# every shared-requester-id attach (real iommu.cpp, #included, over the host
+# VT-d backend and the real SLPT walker).
+add_host_test(pci_dma_alias)
+add_host_test(iommu_bridge_alias)
+target_compile_definitions(test_iommu_bridge_alias PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_iommu_bridge_alias
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd_paging.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/amdvi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/dmar.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/ivrs.cpp"
+)
+target_link_libraries(test_iommu_bridge_alias PRIVATE Threads::Threads)
+# L18 (drivers-misc:amdvi-event-irq): the AMD-Vi event-log IRQ drain is
+# serialised against the heartbeat poll (no lost or replayed records), defers
+# non-fault events to process context, and disable clears EventIntEn.
+add_host_test(amdvi_event_irq)
+target_compile_definitions(test_amdvi_event_irq PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_amdvi_event_irq PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/amdvi.cpp")
+# L18 (FL-l18-amd-event-irq-ratelimit, VT-d side): the fault IRQ masks a unit
+# that keeps faulting after a burst and VtdFaultPoll unmasks it.
+add_host_test(vtd_fault_irq_ratelimit)
+target_compile_definitions(test_vtd_fault_irq_ratelimit PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_vtd_fault_irq_ratelimit
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/iommu.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd_paging.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/amdvi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/dmar.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/ivrs.cpp"
+)
+target_link_libraries(test_vtd_fault_irq_ratelimit PRIVATE Threads::Threads)
+# L18 (drivers-misc:virtio-scsi-serialisation): VirtioScsiExecute owns the one
+# request slot for the whole command; a timed-out command quiesces the adapter
+# instead of being republished over; Detach never frees under an in-flight
+# command (it reports Busy without sleeping, FL-l18-virtio-scsi-eject-blocks).
+# Links the real virtio_scsi.cpp (GNU inline asm and __atomic builtins, so not
+# under cl.exe) against a fake transport and real host threads.
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    add_host_test(virtio_scsi_exec)
+    target_compile_definitions(test_virtio_scsi_exec PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(test_virtio_scsi_exec PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/virtio/virtio_scsi.cpp")
+    target_link_libraries(test_virtio_scsi_exec PRIVATE Threads::Threads)
+endif()
+# L18 (drivers-misc:virtio-console-klog): klog's real EmitTeeLine hands the
+# SetLogMirror hook one assembled line per record, and source pins for the
+# virtio-console install / drain / uninstall wiring.
+add_host_test(klog_mirror)
+target_compile_definitions(test_klog_mirror PRIVATE DUETOS_HOST_TEST=1 DUETOS_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../kernel")
+host_kernel_function(klog_mirror log/klog.cpp "void EmitTeeLine" klm_emit_tee_line)
+# L18 (drivers-misc:virtio-console-klog): the klog mirror FIFO (whole lines or
+# counted drops, peek/commit drain, not-ready is not a failure, kill switch)
+# under four producer threads and one consumer.
+add_host_test(virtio_console_mirror)
+target_link_libraries(test_virtio_console_mirror PRIVATE Threads::Threads)
+# L18 (drivers-misc:pci-rescan-unlocked): every PCI device-table writer holds
+# the cycle mutex, the UI rescan never sleeps, readers go through the seqcount.
+add_test(
+    NAME pci_cycle_lock_contract
+    COMMAND Python3::Interpreter -B "${CMAKE_SOURCE_DIR}/../../tools/test/test-pci-cycle-lock-contract.py"
+)
+# L18 (ledger-deep-pass:raid-sdhci-unwired, SDHCI): the PCI SD-host glue's
+# class / Slot Information / ADMA2 gates, its bounce-only virt_to_phys with the
+# shadow ADMA2 table, and the bounce read/write loops over the real sdhci_blk
+# transfer path against the synthetic controller and a fake ADMA2 engine.
+# GNU __atomic builtins in sdhci_pci.cpp, so not under cl.exe.
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    add_host_test(sdhci_pci)
+    target_compile_definitions(test_sdhci_pci PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(
+        test_sdhci_pci
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/sdhci.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/sdhci_blk.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/sdhci_pci.cpp"
+    )
+endif()

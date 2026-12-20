@@ -30,9 +30,9 @@
  *     manipulation under a spinlock would be too much for v0; the heap
  *     thread-safety story will set the precedent.
  *   - Bump-allocator MMIO arena. UnmapMmio frees the page tables but does
- *     NOT reclaim the virtual range. Fragmentation is bounded by total
- *     driver lifetime, which is "forever" for the boot devices we care
- *     about — fine until proven otherwise.
+ *     NOT reclaim the virtual range. Paths that map the same firmware-fixed
+ *     window repeatedly (MSI-X tables, virtio capability regions, driver
+ *     restarts, rescans) use MapMmioShared, so a re-map costs no arena.
  *
  * Context: kernel. Init runs once after KernelHeapInit. MapPage/UnmapPage
  * are then safe from any kernel code that is NOT in IRQ context.
@@ -144,9 +144,22 @@ inline ::duetos::core::Result<void*> TryMapMmio(PhysAddr phys, u64 bytes)
     return p;
 }
 
+/// Map (or reuse) a kKernelMmio mapping covering [phys, phys + bytes). The
+/// first call bump-allocates arena VA exactly like MapMmio and records the
+/// page-aligned window (lookup, bump and map all run under the paging lock,
+/// so two first-time callers never double-map); every later call whose range
+/// lies inside a recorded window returns the existing VA and consumes no
+/// arena. Same refusals as MapMmio (bytes == 0, oversize, ME/PSP fence,
+/// arena exhausted -> nullptr). When the 128-slot record table is full the
+/// mapping is still made, unrecorded. The VA is shared: UnmapMmio refuses
+/// it. Kernel task context; not for IRQ context.
+void* MapMmioShared(PhysAddr phys, u64 bytes);
+
 /// Tear down a previous MapMmio allocation. The caller passes back the
 /// virtual address MapMmio returned and the same byte count. Page tables
 /// are left in place (see UnmapPage); the virtual range is not recycled.
+/// A range that overlaps a MapMmioShared window is refused (logged): other
+/// users still hold that VA.
 void UnmapMmio(void* virt, u64 bytes);
 
 /// Diagnostics counters; cheap (a couple of loads).

@@ -17996,3 +17996,117 @@ Rejected:
 - Clearing the mark when the local user navigates afterwards: the open panel, the context (Files row, window) and the submenu may still be the client's choice. Only a fresh Local open clears it.
 - Dropping a marked `TrackPopupMenu` pick without completing it: the ring-3 caller waits on the completion. Its result is not a kernel authority decision, so it is delivered, or cancelled when the bind fails.
 - Taking the bind outside the compositor lock (as the overlay helpers do): the menu dispatch has always run under the lock, and moving it out changes the compose and TrackPopup ordering in another lane's reader code. The bind takes the auth lock and then the scheduler lock (spinlocks, in turn) under the compositor mutex, the same nesting as the `ShellSubmit` bind and the Terminal paste.
+
+### PCI rescan: a sleeping cycle mutex for writers, a seqcount for readers (2026-12-19, claude/fl-l18-pci-iommu-virtio)
+Every PCI device-table writer holds `g_pci_cycle_mutex` (`sync::AdaptiveMutex`, through `PciCycleGuard` in `kernel/drivers/pci/pci.cpp`). Readers use `PciDeviceSnapshot`, a lock-free seqcount copy (`kernel/drivers/pci/pci_cycle.h`). A "pci" fault-domain restart is one `PciRescan` in the init hook, with a no-op teardown hook. Device Manager RSCN uses the non-blocking `PciTryRescan` and reports BUSY.
+
+Rejected:
+- A spinlock or `sync::SeqLock` for the writers. Enumeration maps MMIO, sizes BARs and logs to serial, which is far too long to hold with IRQs off.
+- A hand-rolled test-and-set flag with tick sleeps. `sync::AdaptiveMutex` already exists, wakes waiters directly, and is a no-op before `SchedInit`.
+- Blocking RSCN on the mutex. RSCN runs from UI input dispatch; a fault-domain restart in flight would stall the UI, so it reports `RESCAN: BUSY, RETRY` instead.
+- Separate teardown and enumerate fault-domain hooks. Between the two hooks a snapshot reader would see an empty table.
+- A double-buffered table publish. References from `PciDevice` would still be overwritten one cycle later. A generation counter that validates old references is deferred until hot-plug removes a device under a bound driver; no reader needs it yet.
+
+### MMIO arena reuse is one kernel-owned table, not per-driver caches (2026-12-19, claude/fl-l18-pci-iommu-virtio)
+`mm::MapMmioShared` records each page-aligned window it maps in a 128-slot table under the paging lock and hands back the existing VA for any range inside a recorded window. `PciMsixRouteSimple` maps MSI-X tables through it (one map per bind used to burn at least a page of the 512 MiB bump arena for good), and virtio's private capability cache was deleted in favour of it. `UnmapMmio` refuses a range that overlaps a shared window.
+
+Rejected:
+- A VA free list in `UnmapMmio`. No caller unmaps a firmware-fixed window, and a free list needs size-class fragmentation handling plus cross-CPU TLB-reclaim barriers for an arena the shared table already keeps flat.
+- A private MSI-X cache in pci.cpp. It would be a third copy of the virtio/virtio-gpu pattern, with its own lock outside the paging lock, so two first-time callers could still double-map.
+- Checking reuse in `PciRescanSelfTest` before drivers bind. That maps every MSI-X function, including unclaimed and ME/PSP-fenced coprocessor functions, and proves nothing about the route path. The check runs after the binds and only on functions a driver already MSI-X-enabled.
+
+### IOMMU requester-id aliases: a mirrored second domain, first claimant wins (2026-12-19, claude/fl-l18-pci-iommu-virtio)
+A function behind a PCIe-to-PCI or conventional bridge gets a second unified domain for its alias requester id, and `DmaOpsMap`/`DmaOpsUnmap` mirror every range into it. Every attach claims its own id and its alias id under `g_alias_lock`; an attach whose ids collide with another function's, with a legacy-identity id, or with an existing domain is refused fail-closed (`BadState`), and the driver does not bind.
+
+Rejected:
+- Pointing the alias id's context entry / DTE at the device's own domain in the backends (`VtdAttachAlias`, `AmdViSetAliasDte`). It touches both vendor backends and the VT-d context-change flush path for the same effect; the mirror uses only the public domain API, so both vendors are covered at once.
+- Shared group domains for functions behind one bridge. They cannot be isolated from each other anyway; refusing the second claimant matches the pre-alias behaviour (it was blocked) and keeps isolation fail-closed. Revisit with iommu groups when a supported board needs both bound.
+- Trusting `IommuCreateDeviceDomain` to refuse a second user of an id. It is idempotent per id by design and would hand back the other function's domain.
+
+### IOMMU requester-id aliases: refuse the attach over a forged or unreadable bridge topology (2026-12-20, claude/fl-l18-pci-iommu-virtio)
+The alias resolver accepts a parent bridge only when it is the one type-1 function claiming the bus, has class 06h/04h, and its bus window lies above its own bus and nests inside its parent's window. Any other topology, a device table being rewritten by a rescan, or a full device table refuses the attach (the driver does not bind), and the legacy walk gives no alias identity.
+
+Rejected:
+- First claimant in table order wins (the first cut). A hot-plugged or compromised function sets header type 1 and a bus-number register naming the victim's bus; DFS order puts it before the real parent, and the victim's buffers were mirrored into a domain at the hostile id.
+- Preferring the claimant with a PCIe capability, or the one with the narrowest window. Both are device-controlled config space; a hostile function can present either. Refusing on any ambiguity costs the victim its binding (a denial of service the hostile device could cause anyway by not answering), never its isolation.
+- Attaching the own id only when the topology cannot be read. That leaves the real alias id unclaimed, so the function that owns it could attach later and receive the first function's DMA.
+
+### AMD-Vi: one unit per IOMMU register file (2026-12-20, claude/fl-l18-pci-iommu-virtio)
+Of the IVHD blocks (10h/11h/40h) that share a register base, only the highest type becomes a `g_iommus[]` unit.
+
+Rejected:
+- Keying the event-drain busy/pending pair on the register base and keeping both units. The two units would still program one CmdBase/EventBase twice with different buffers, so completion waits and event heads would stay wrong.
+- Using only IVHD 10h. It carries no EFR image, so a unit whose MMIO EFR reads 0 would lose the IVHD fallback that 11h/40h provide.
+
+### AMD-Vi event-log IRQ: busy/pending drain serialisation, report from process context (2026-12-19, claude/fl-l18-pci-iommu-virtio)
+The event-log MSI drains every unit from IRQ context through a per-unit busy/pending pair shared with `AmdViPollEvents`; the IRQ writes no serial and only captures (page faults into the fault ring, the last other event into a stash), and the heartbeat poll stays the single reporter.
+
+Rejected:
+- A spinlock around the drain. The IRQ handler would spin on a process-context drainer on another CPU, and on the same CPU it would deadlock unless every poll disabled interrupts for a whole ring walk; busy/pending never waits.
+- Printing `[amdvi] EVENT` lines from the IRQ. Serial output from interrupt context can take milliseconds per line; the VT-d fault IRQ already follows capture-now, report-later.
+- Polling faster instead of an interrupt. It costs a timer wakeup per tick and still lets a fault burst overflow the 256-entry hardware log between polls.
+
+### virtio-scsi request slot: one sleeping owner per command, quiesce on timeout (2026-12-20, claude/fl-l18-pci-iommu-virtio)
+`VirtioScsiExecute` holds `g_scsi_exec` (`sync::AdaptiveMutex`, the same primitive as the PCI cycle) from building the request to copying the response out. Quiesce and Detach take it first. A command that never completes, or whose device vanishes mid-wait, quiesces the adapter before the mutex is released, and later calls fail closed until a re-probe.
+
+Rejected:
+- A TMF ABORT TASK on the controlq after a timeout. The device may ignore it, and the bounce page would still need proof that the device is done with it, so it adds a path without making aliasing impossible.
+- Resetting and re-initialising the adapter in place. That belongs to the future virtio-scsi block adapter's error handler; until then there is no caller that needs the adapter back without a re-probe.
+- A hand-rolled busy flag plus `SchedSleepTicks(1)`. It is unfair, adds a tick of latency per contention and is invisible to lockdep; a sleeping mutex already exists.
+- A constant outcome table (`EvaluateExecOutcome`) shared with a host test. Every call site passed a literal, so it tested nothing; the host test links the real driver instead.
+
+### virtio-console klog mirror: a non-blocking FIFO drained by the console worker, on by default (2026-12-20, claude/fl-l18-pci-iommu-virtio)
+klog gets one text-mirror slot (`core::SetLogMirror`) whose hook only copies the line into a static multi-producer / single-consumer FIFO; the virtio-console RX worker drains it to port 0 with peek/commit. The mirror is on whenever a console attaches with a worker, klog only, at the runtime level; `virtcon=off` keeps it off. On by default because the same text already goes to COM1, nothing listens on a network, and the choice is reversible from the cmdline; headless CI gets a log channel with no configuration.
+
+Rejected:
+- Registering `VirtioConsoleWrite` as a synchronous sink. The TX path takes `vq_lock`, spins up to 2,000,000 iterations for completion and logs on timeout, so from klog it would recurse, spin with arbitrary locks held and run in IRQ or panic context.
+- Reusing the tee or line-sink slot. Both are taken (the framebuffer console and the per-area log files), and a sink list is more than one consumer needs.
+- One try-lock shared by producers and the consumer. Every line from any CPU would drop while the worker copied a chunk; the consumer owns `head` and never takes the producers' flag.
+- Pop-then-send. A failed TX (including "multiport port not routable yet") would lose the chunk and trip the kill switch during the PORT_ADD handshake.
+- Opt-in (`virtcon=klog`). It leaves the device input-only by default for no safety gain over COM1.
+- Routing a ConsoleMux session instead. That needs a mux output policy and input/output pairing; it can follow on top of this mirror.
+
+### SDHCI PCI binding: a bounce-only DMA window with a shadow ADMA2 table (2026-12-20, claude/fl-l18-pci-iommu-virtio)
+`sdhci_pci` binds class 08h/05h SD hosts. sdhci_blk moves data only by ADMA2 and builds its descriptor table inside `SdhciBlockDevice`, asking `SdhciDmaOps::virt_to_phys` for the address of both the data buffer and the table. Each slot gets one DMA-coherent window below 4 GiB in its device's domain (32 KiB bounce + one shadow-table page). `virt_to_phys` translates only bounce addresses; for the embedded table it copies the just-built table into the shadow page and returns that address (sdhci_blk builds the table before asking and programs the address only after). Everything else is refused, so the device can reach nothing but its window. Slots without ADMA2 are refused.
+
+Rejected:
+- The brief's SDMA plan (a bounce page as the only device-visible memory). sdhci_blk has no SDMA path; ADMA2 needs a descriptor table the device reads.
+- Allocating the whole `SdhciBlockDevice` in DMA-coherent memory so the embedded tables are device-visible. The struct holds `ctrl.ops` and `dma_ops` pointers to function tables; a device that can write them (its own domain) could redirect kernel calls.
+- Moving the ADMA2 tables out of `SdhciBlockDevice` (an external table pointer). It grows two already-oversized TUs and every synthetic-card user for the same effect the shadow copy gets in the glue.
+- Translating caller buffers directly (`VirtToPhys` plus a per-I/O `DmaMapRange`). It costs an IOMMU map and IOTLB flush per transfer and exposes whole caller pages; the 32 KiB copy is cheaper for SD speeds.
+- Accepting a CMD6 switch on its R1 alone. The status block has to be clocked out anyway (QEMU's card otherwise stays in sending-data and rejects the next read), and only its function-group-1 result says whether the switch took.
+
+### Restartable driver init paths map BARs through MapMmioShared; one-shot and probe-and-unmap sites stay on MapMmio (2026-12-20, claude/fl-l18-pci-iommu-virtio)
+Every `MapMmio(` site was classified by whether a fault-domain restart re-runs it. Re-run and never unmapped: AHCI ABAR, NVMe BAR0, NIC BARs, audio BAR0, GPU BAR0, virtio-gpu capability windows, the framebuffer (`FramebufferInit`, `FramebufferRebind`); these now call `mm::MapMmioShared`. The audio and virtio-gpu private `(phys, bytes, virt)` caches were deleted. `tools/test/mmio-restart-smoke.sh` (`mmio-restart-probe=1`) restarts ten driver domains and requires a flat arena cursor; before the change the GPU restart cost 16 MiB and the framebuffer restart 3 MiB of the 512 MiB arena each time.
+
+Ruled out:
+
+- Deleting the NIC BDF/BAR cache in `net.cpp`. It is bounded, fails closed (probe-only) when full and is pinned by `test-wireless-watch-lifecycle-contract.py`; only its miss path moved to the shared table.
+- Deleting the AHCI / NVMe cached-controller records. They also hold the BAR values the S3 resume path restores; only their miss path moved.
+- Keeping the framebuffer out of the shared table because `FramebufferEnableWriteCombining` rewrites its PTEs to WC. Only a display BAR0 that is itself the framebuffer aperture (Bochs/std-VGA, AMD VRAM) can share that window, `gpu.cpp` only reads it, and a private framebuffer cache would be the per-driver duplicate the earlier entry removed. A reused window keeps the PAT type the last bind programmed.
+- Moving probe-and-unmap sites (AMD BAR5 / VRAM-tail probes, SMBus/I2C, TPM event log) to the shared table. They unmap on purpose (a safety-gated ASIC's registers must not stay mapped) and a shared window can never be unmapped. They still spend VA per call; the callers run once per boot except the AMD probes on a `drivers/gpu` restart (4 KiB plus at most one BAR5 window per restart).
+- Reclaiming VA in `UnmapMmio` (cursor roll-back or a free list). Same reasons as the earlier entry.
+- Restarting domains from the boot thread before `BootBringupDevices` for the probe. The storage drivers take sleeping mutexes, so the probe runs at the end of device bring-up in task context.
+
+### Fault-interrupt rate limit, partial-detach handles and a non-sleeping virtio-scsi eject (2026-12-20, claude/fl-l18-pci-iommu-virtio)
+Three review findings on the lane. (1) The AMD-Vi event-log MSI and the VT-d fault MSI are pinned to the BSP; each unit now gets 32 record-carrying IRQ drains per poll interval, then its interrupt enable is cleared (Control.EventIntEn / FECTL.IM) and the heartbeat poll drains and re-arms. (2) After a detach that destroyed the own domain but not the alias domain, the DMA-id claim no longer answers to the destroyed handle; the value is kept only so the caller's retry finds the claim. (3) `VirtioPciDetachDevice` returns `NotMine` / `Busy` / `Detached`; virtio-scsi try-acquires its command gate.
+
+Ruled out:
+
+- Counting every event-log interrupt against the burst. QEMU's amd-iommu raises the MSI for every `COMPLETION_WAIT` the kernel issues, so a busy strict boot would mask the interrupt with no device at fault. Only interrupts whose drain took a record count; an empty one costs four register reads and no device can cause it.
+- Keeping the drain after the mask. An interrupt source that does not honour EventIntEn (an emulator, or another unit on the shared vector) would still cost a full drain per interrupt; a throttled unit is skipped until the poll.
+- Masking at the PCI MSI capability or the LAPIC. Config-space writes from IRQ context take the PCI lock, and an MSI vector has no LAPIC mask.
+- Skipping every `detach_pending` claim in `AliasDomainOf`. A pending claim whose own domain survived still has live mappings in both domains; an unmap that stopped mirroring would report success with the frame still mapped at the alias id. Zeroing the handle once the own domain is gone removes exactly the stale case.
+- Reserving the destroyed id in the unified-id allocator until the retry. `mm/dma` quarantines a device whose detach failed and never retries with the old handle, so the reservation would only pin ids; the claim-side change needs no allocator state.
+- A blocking eject with a timeout. UI dispatch would still sleep for it; the caller already has a BUSY path for the PCI rescan.
+- Making `VirtioScsiQuiesce` try-only as well. The `drivers/virtio` fault-domain restart must not leave the adapter up; it runs in task context and waits at most one command poll budget.
+- Closing the root-bus alias gap (FL-l18-alias-rootbus-crs) from config space. A forged secondary bus on a second root bus is indistinguishable from a real conventional bridge without the host bridges' bus ranges; the fix needs an ACPI namespace walk for PNP0A03/PNP0A08 `_BBN` / `_CRS`, which is outside this lane.
+
+### A DMA-id claim drops a domain id when its unified slot is released, not when the destroy succeeds (2026-12-20, claude/fl-l18-pci-iommu-virtio)
+`IommuDestroyDeviceDomain` can detach the backend domain, fail the IOTLB flush, quarantine the backend id and release the unified slot, all while returning the flush error. `DmaOpsDetach` now learns from the destroy itself whether the slot was released (`DestroyDeviceDomainReportSlot`) and zeroes `handle` (kept in `retry_handle`) or `alias_domain` for a released slot. The claim stays pending while any destroy reported a failure, so both requester ids stay reserved and the caller sees the error; a retry with nothing left to destroy releases it. Host seam `IommuFailDomainDestroyFlushForHostTest`.
+
+Ruled out:
+
+- Deciding "gone" from the result code (success or NotFound). That was the previous rule; the flush-failure path returns another error with the slot released, so the claim kept an id the allocator could reissue.
+- Looking the id up in the registry after the failed destroy. Another attach could be handed the id between the release and the lookup, and the claim would then keep naming the new holder's domain.
+- Releasing the claim at once when both slots are gone after a failed flush. The hardware may still hold translations for the detached tables; the ids stay reserved until the caller retries, as before this change.

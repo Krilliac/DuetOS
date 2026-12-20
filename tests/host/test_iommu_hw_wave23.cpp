@@ -1335,6 +1335,10 @@ void TestLegacyIdentityAllowList()
     EXPECT_FALSE(IommuLegacyIdentityCandidate(0xDEADu, 0x02u, 0x80u, 0x00u)); // unknown Wi-Fi vendor
     EXPECT_FALSE(IommuLegacyIdentityCandidate(0x8086u, 0x02u, 0x00u, 0x00u)); // wired NIC: converted
     EXPECT_FALSE(IommuLegacyIdentityCandidate(0x8086u, 0x01u, 0x06u, 0x01u)); // AHCI: converted
+    // SD hosts (sdhci_pci) attach their own isolated domain: never legacy identity.
+    EXPECT_FALSE(IommuLegacyIdentityCandidate(0x1B36u, 0x08u, 0x05u, 0x01u)); // QEMU sdhci-pci
+    EXPECT_FALSE(IommuLegacyIdentityCandidate(0x8086u, 0x08u, 0x05u, 0x00u));
+    EXPECT_FALSE(IommuLegacyIdentityCandidate(0x10ECu, 0x08u, 0x05u, 0x01u)); // Realtek card reader
 }
 
 int main()

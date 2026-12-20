@@ -3,6 +3,10 @@
 #include "util/result.h"
 #include "util/types.h"
 
+#if defined(DUETOS_HOST_TEST)
+#include "drivers/pci/pci_dma_alias.h"
+#endif
+
 /*
  * DuetOS — vendor-neutral IOMMU facade.
  *
@@ -622,7 +626,9 @@ void IommuSetFaultTagResolver(IommuFaultTagResolver resolver);
 /// records consumed.
 u32 IommuFaultPoll();
 
-/// Most recent fault recorded from requester `bdf` (any vendor, segment 0).
+/// Most recent fault recorded from requester `bdf` (any vendor, segment 0),
+/// or from the alias id its DMA attach claimed (a function behind a bridge
+/// faults with the alias id), whichever is more recent.
 bool IommuLastFaultFor(u16 bdf, IommuFaultInfo* out);
 
 /// Ring records lost to overrun since boot.
@@ -661,7 +667,28 @@ void IommuSetEnableResultForHostTest(bool ok);
 void IommuSetIntrRemapWaitHwForHostTest(bool wait_hw_ready);
 /// Position the monotonic unified domain-id cursor (wrap tests at 0xFFFE).
 void IommuSetNextUnifiedDomainIdForHostTest(u16 next);
+/// Host test: IommuDestroyDeviceDomain(`domain_id`) fails with IoError and
+/// leaves the domain active, until cleared with 0 (or IommuResetForHostTest).
+void IommuFailDomainDestroyForHostTest(u16 domain_id);
+/// Host test: IommuDestroyDeviceDomain(`domain_id`) detaches the backend
+/// domain and then fails the post-detach flush with Timeout, so the backend
+/// id is quarantined and the unified slot is released while the call returns
+/// an error. Up to four ids; 0 (or IommuResetForHostTest) clears them all.
+void IommuFailDomainDestroyFlushForHostTest(u16 domain_id);
 u64 IommuHostBackendDestroyCountForTest();
+/// Host test: DMA from `bdf` reaches the IOMMU as `alias_bdf` (same id
+/// clears). IommuResetForHostTest drops every injected alias and claim.
+void IommuSetDmaAliasForHostTest(u16 bdf, u16 alias_bdf);
+/// Host test: with no IommuSetDmaAliasForHostTest override for a function,
+/// resolve its alias with the real pci::DmaAliasResolve over `bridges`
+/// (copied, at most 16; count 0 = every function uses its own id).
+void IommuSetDmaAliasBridgesForHostTest(const pci::DmaAliasBridge* bridges, u32 count);
+/// Host test: the PCI device table reads as "rescan in flight" (attach Busy).
+void IommuSetDmaAliasTopologyBusyForHostTest(bool busy);
+/// Host test: alias domain mirrored for DMA handle `handle` (0 = none).
+u16 IommuDmaAliasDomainForHostTest(u16 handle);
+/// Host test: reserve `id` (segment 0) as the legacy-identity walk does.
+bool IommuRecordLegacyIdForHostTest(u16 id);
 void IommuAttachVtdHostBackend(const PageTableMemOps& ops, vtd_paging::VtdPagingState* state,
                                const UnityRange* extra_unity = nullptr, u32 extra_unity_count = 0u);
 void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dte_table, u32 dte_entries,

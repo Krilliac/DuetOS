@@ -170,6 +170,13 @@ void* MapMmio(PhysAddr phys, u64 bytes)
     return nullptr;
 }
 
+// gpu.cpp maps BAR0 through the shared table; the mock has no arena, so a
+// shared map is just a recorded map.
+void* MapMmioShared(PhysAddr phys, u64 bytes)
+{
+    return MapMmio(phys, bytes);
+}
+
 void UnmapMmio(void* virt, u64 bytes)
 {
     g_mock.unmap_calls.push_back(MapRecord{reinterpret_cast<u64>(virt), bytes});
