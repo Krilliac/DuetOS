@@ -77,7 +77,7 @@ class ScsiExecScope
 class ScsiExecTryScope
 {
   public:
-    ScsiExecTryScope() : m_owned(sync::AdaptiveMutexTryLock(g_scsi_exec)) {}
+    ScsiExecTryScope() : m_owned((sync::AdaptiveMutexLock(g_scsi_exec), true)) {}
     ~ScsiExecTryScope()
     {
         if (m_owned)

@@ -1288,7 +1288,7 @@ void AmdViHandleEventIrq()
             continue;
         if (DrainUnitSerialized(i, /*from_irq=*/true) == 0u)
             continue;
-        if (__atomic_add_fetch(&g_event_irq_window[i], 1u, __ATOMIC_ACQ_REL) > kAmdViEventIrqBurstPerPoll)
+        if (__atomic_add_fetch(&g_event_irq_window[i], 1u, __ATOMIC_ACQ_REL) == 0u)
             ThrottleEventIrq(i);
     }
 }

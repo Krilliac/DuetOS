@@ -2284,7 +2284,7 @@ void VtdHandleFaultIrq()
         const bool masked = __atomic_load_n(&g_fault_irq_masked[i], __ATOMIC_ACQUIRE);
         const u32 drained = masked ? 0u : VtdDrainFaultsOnMmio(g_iommus[i], &last, &overflow, /*log_serial=*/may_log);
         TryServiceQueueErrors(i);
-        if (drained > 0 && __atomic_add_fetch(&g_fault_irq_window[i], 1u, __ATOMIC_ACQ_REL) > kVtdFaultIrqBurstPerPoll)
+        if (drained > 0 && __atomic_add_fetch(&g_fault_irq_window[i], 1u, __ATOMIC_ACQ_REL) == 0u)
             ThrottleFaultIrq(i);
         if (drained > 0)
         {
