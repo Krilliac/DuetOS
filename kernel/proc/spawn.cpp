@@ -1283,6 +1283,8 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
             SerialWrite("\" reason=");
             SerialWrite(PeStatusName(vs));
             SerialWrite("\n");
+            if (vs == PeStatus::ManagedClrImage)
+                SerialWrite("[ring3] managed .NET image (CLR header, directory 14): no CLR is hosted\n");
         }
         return 0;
     }

@@ -130,13 +130,21 @@ layer does not expose yet.
 
 ## Load Sequence
 
-1. **Validate**: DOS magic `MZ`, e_lfanew bounds, NT magic `PE\0\0`,
-   PE32+ optional-header size, machine = `0x8664`.
-2. **`PeReport`**: walks every data directory, prints section table,
-   lists every imported DLL and function, counts base-relocation
-   blocks, counts TLS callbacks. Run for *every* spawn including ones
-   that will be rejected — this is the diagnostic that drove the
-   loader's evolution.
+1. **`PeReport`** (non-streaming / non-emulator spawns): walks every data
+   directory, prints section table, lists every imported DLL and function,
+   counts base-relocation blocks, counts TLS callbacks. Runs before
+   `PeValidate` on those spawns, including images that will be rejected —
+   this is the diagnostic that drove the loader's evolution.
+2. **Validate**: DOS magic `MZ`, e_lfanew bounds, NT magic `PE\0\0`,
+   PE32+ (`0x8664`) or PE32 (`0x014C`) optional-header size and machine.
+   A non-empty COM descriptor (data directory 14 with both RVA and size
+   non-zero, the CLR header of a managed .NET image) is refused, on the
+   executable path only, as `PeStatus::ManagedClrImage`, checked before the
+   import/TLS classification so it wins over the `mscoree` import such
+   images carry. Only `PeValidate`/`PeStreamValidate` callers see it: spawn
+   prints `[ring3] pe reject ... reason=ManagedClrImage` plus a "managed
+   .NET image ... no CLR is hosted" line, and the shell `PEEXEC` paths print
+   `PEEXEC: NOT A VALID PE: ManagedClrImage`.
 3. **Address space**: allocate `mm::AddressSpace`, mirror kernel half.
 4. **Preload set**: register every userland DLL into the per-process
    DLL table (`Process::dll_images[]`). All 44 production DLLs in
@@ -346,6 +354,21 @@ false` because it dies by design).
 
 ## Known Limits / GAPs
 
+- **GAP: managed (.NET) images are refused, not run.** Directory 14 is
+  only checked on the executable-validation path (`PeValidate` /
+  `PeStreamValidate`, via `ClassifyPeDataDirs(..., reject_managed=true)`).
+  Every other helper (`PeResolveImportsForLoadedImage`, `PeEnumImportDlls`,
+  TLS setup, `PeIsPe32` and friends) deliberately keeps the native
+  classification, and `DllLoad` does not check directory 14 either, so a
+  mixed-mode (C++/CLI) DLL keeps native mapping and import-binding behavior
+  on the `LoadLibrary`, side-by-side and preload paths: unresolved CLR
+  imports hit generic miss handling returning `0` (logging `[win32-miss]`,
+  which may show `<unnamed>` for runtime-loaded DLLs) or fail during
+  load/init — neither a dedicated CLR diagnostic nor a fault is guaranteed.
+  The check is only "RVA and size both non-zero"; a
+  directory 14 with a zero field, or an image declaring fewer than 15
+  directories, is treated as native. No CLR is hosted (see Roadmap: .NET /
+  CLR hosting).
 - **Only the main thread's stack grows on demand.** Win32
   `CreateThread` stacks still come off the fixed-size thread-stack
   arena (`Process::thread_stack_cursor`, 0x68000000,

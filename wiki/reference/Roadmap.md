@@ -531,13 +531,13 @@ bounded by "implement these functions"; this one is bounded by "implement
 another language runtime", and is a multi-session project of its own.
 
 Nothing else in the backlog depends on it, so deferring costs no ordering.
-A managed binary today should fail with a clear diagnostic naming the CLR
-header rather than a confusing loader error. Confirmed absent (2026-12-19):
-`pe_loader` ignores data directory 14 (`pe_loader.h` lists the COM descriptor
-under "Not handled") and there is no CLR-header diagnostic; add one (check
-`IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR != 0` and refuse with a named message)
-and a test when this is picked up.
 
+Diagnostics today: a managed executable (non-empty data directory 14) is
+refused by name at spawn / `PEEXEC` (`PeStatus::ManagedClrImage`). Mixed-mode
+DLLs on the `LoadLibrary` / side-by-side / preload paths keep native mapping
+and import-binding behavior (unresolved CLR imports hit generic miss handling
+returning `0` or load/init failure; neither a dedicated CLR diagnostic nor a
+fault is guaranteed — see the PE-Loader GAP).
 
 ### Run a real 32-bit application — PE32 game executable (failure ladder)
 
@@ -899,12 +899,6 @@ not done.
   `msvcp140` item above (the CLR is C++) and the registry item (the CLR reads
   `HKLM\SOFTWARE\Microsoft\.NET*`). COM (LANDED 2026-07-29) and SxS manifests
   (LANDED 2026-07-30) are no longer dependencies; see the Win32 backlog.
-- **Open check carried from that section:** a managed PE should fail with a
-  diagnostic naming the CLR header. Confirmed absent in code (2026-12-19):
-  `kernel/loader/pe_loader.h` notes data directory 14 as unhandled, and a
-  search of `kernel/loader/` and `kernel/subsystems/win32/` for a
-  COM-descriptor / CLR check finds none (static search, not a runtime test);
-  add the check and a test when this is picked up.
 
 ### GPU compute — real GPU driver, Vulkan compute, then PyTorch Vulkan
 

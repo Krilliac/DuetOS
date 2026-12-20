@@ -122,6 +122,7 @@ constexpr u64 kDirEntryBaseReloc = 5;
 constexpr u64 kDirEntryTls = 9;
 constexpr u64 kDirEntryLoadConfig = 10;
 constexpr u64 kDirEntryDelayImport = 13;
+constexpr u64 kDirEntryComDescriptor = 14; // IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR (CLR header)
 constexpr u32 kImportDescriptorSize = 20;
 constexpr u32 kMaxImportDescriptors = 128;
 
@@ -405,7 +406,7 @@ PeDataDir ReadDataDir(const u8* file, u64 file_len, const PeHeaders& h, u64 idx)
     return {LeU32(e + 0), LeU32(e + 4)};
 }
 
-PeStatus ClassifyPeDataDirs(const u8* hdr, PeHeaders& out)
+PeStatus ClassifyPeDataDirs(const u8* hdr, PeHeaders& out, bool reject_managed)
 {
     const u8* opt = hdr + out.opt_base;
     const u32 num_dirs = out.number_of_rva_and_sizes;
@@ -425,6 +426,18 @@ PeStatus ClassifyPeDataDirs(const u8* hdr, PeHeaders& out)
             return 0;
         return LeU32(opt + dd_off + idx * kDataDirEntrySize + 4);
     };
+    // A non-empty COM descriptor (directory 14) is the CLR header: a managed
+    // (.NET) image whose entry stub hands control to mscoree. DuetOS hosts no
+    // CLR (Roadmap: .NET / CLR hosting, deferred), so refuse it by name before
+    // the import check, which would otherwise report only an ordinary import.
+    // Only the executable-validation entry points (PeValidate / PeStreamValidate)
+    // ask for this. Every other helper (import binding, TLS, import walks) keeps
+    // the native classification, so a mixed-mode DLL that DllLoad maps keeps
+    // native mapping/import-binding behavior (unresolved CLR imports hit generic
+    // miss handling returning 0 or load/init failure; neither a dedicated CLR
+    // diagnostic nor a fault is guaranteed) instead of being left unpatched.
+    if (reject_managed && dir_rva(kDirEntryComDescriptor) != 0 && dir_size(kDirEntryComDescriptor) != 0)
+        return PeStatus::ManagedClrImage;
     if (dir_rva(kDirEntryImport) != 0 || dir_size(kDirEntryImport) != 0 ||
         (dir_rva(kDirEntryDelayImport) != 0 && dir_size(kDirEntryDelayImport) != 0))
         return PeStatus::ImportsPresent;
@@ -450,7 +463,7 @@ void CopyValidatedPeImage(const ::duetos::loader::exec_meta::DuetosPeImage& imag
 }
 
 // Parse and validate from a full in-memory PE buffer.
-PeStatus ParseHeaders(const u8* file, u64 file_len, PeHeaders& out)
+PeStatus ParseHeaders(const u8* file, u64 file_len, PeHeaders& out, bool reject_managed = false)
 {
     using ::duetos::loader::exec_meta::duetos_exec_meta_pe_validate_image;
     using ::duetos::loader::exec_meta::DuetosPeImage;
@@ -460,12 +473,13 @@ PeStatus ParseHeaders(const u8* file, u64 file_len, PeHeaders& out)
     CopyValidatedPeImage(image, out);
     if (status != static_cast<u32>(PeStatus::Ok))
         return static_cast<PeStatus>(status);
-    return ClassifyPeDataDirs(file, out);
+    return ClassifyPeDataDirs(file, out, reject_managed);
 }
 
 // Parse and validate from a bounded header prefix (`hdr[0..hdr_len)`) while
 // validating section raw ranges against `total_file_len` (streaming PE loads).
-PeStatus ParseHeadersWithLen(const u8* hdr, u64 hdr_len, u64 total_file_len, PeHeaders& out)
+PeStatus ParseHeadersWithLen(const u8* hdr, u64 hdr_len, u64 total_file_len, PeHeaders& out,
+                             bool reject_managed = false)
 {
     using ::duetos::loader::exec_meta::duetos_exec_meta_pe_validate_headers;
     using ::duetos::loader::exec_meta::DuetosPeImage;
@@ -475,7 +489,7 @@ PeStatus ParseHeadersWithLen(const u8* hdr, u64 hdr_len, u64 total_file_len, PeH
     CopyValidatedPeImage(image, out);
     if (status != static_cast<u32>(PeStatus::Ok))
         return static_cast<PeStatus>(status);
-    return ClassifyPeDataDirs(hdr, out);
+    return ClassifyPeDataDirs(hdr, out, reject_managed);
 }
 
 // Map one section. Mirror of the ELF LoadSegment, adapted for
@@ -731,6 +745,8 @@ const char* PeStatusName(PeStatus s)
         return "ImageBaseOutOfRange";
     case PeStatus::Pe32ExecutionNotReady:
         return "Pe32ExecutionNotReady";
+    case PeStatus::ManagedClrImage:
+        return "ManagedClrImage";
     default:
         KLOG_ONCE_WARN("loader/pe", "PeStatusName: unrecognised PeStatus enumerator");
         return "?";
@@ -740,7 +756,7 @@ const char* PeStatusName(PeStatus s)
 PeStatus PeValidate(const u8* file, u64 file_len)
 {
     PeHeaders h{};
-    return ParseHeaders(file, file_len, h);
+    return ParseHeaders(file, file_len, h, /*reject_managed=*/true);
 }
 
 // IMAGE_DLL_CHARACTERISTICS_DYNAMIC_BASE = 0x0040 (per the PE
@@ -4009,7 +4025,7 @@ PeStatus PeStreamValidate(const u8* hdr, u64 hdr_len, u64 total_file_len)
     if (hdr == nullptr || hdr_len == 0 || total_file_len < hdr_len)
         return PeStatus::TooSmall;
     PeHeaders h{};
-    return ParseHeadersWithLen(hdr, hdr_len, total_file_len, h);
+    return ParseHeadersWithLen(hdr, hdr_len, total_file_len, h, /*reject_managed=*/true);
 }
 
 bool PeStreamIsDynamicBase(const u8* hdr, u64 hdr_len, u64 total_file_len)

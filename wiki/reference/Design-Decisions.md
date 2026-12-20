@@ -18337,3 +18337,12 @@ Rejected:
 - Tagging Local-line on-screen keys `Local` (L07's original output): an on-screen Ctrl+Alt+Del would then reach the SAK filter as a local keyboard chord, which is what LG ruled out.
 - Tagging every on-screen key `OnScreen` (LG's original sink): a key a drsh pointer pressed would then be dispatched on the Local line, which undoes L07's line attribution.
 - Keeping Ctrl+Alt+K and the v0 owner prompts open to Local-line on-screen keys: each side's check was the stricter one for its own path. A machine with only a pointer cannot lock the screen with the chord or type an elevation password on the on-screen keyboard; the taskbar/menu lock and a physical keyboard still work.
+
+### Managed (.NET) images are refused only on the executable path (2026-12-20, LG-clr-diagnostic)
+
+A non-empty COM descriptor (data directory 14) makes `PeValidate` / `PeStreamValidate` return `PeStatus::ManagedClrImage`, so spawn and `PEEXEC` name the reason instead of failing later on the `mscoree` import. `ParseHeaders` and `ParseHeadersWithLen` supply `reject_managed = false` (forwarded to `ClassifyPeDataDirs`), and only those two executable validators pass `true`. Import binding, TLS, the import walks and the DllLoad / SxS / preload paths keep native mapping and import-binding behavior: unresolved CLR imports hit generic miss handling returning `0` or load/init failure, and neither a dedicated CLR diagnostic nor a fault is guaranteed. This gap is tracked as a GAP in `wiki/subsystems/PE-Loader.md`. Pinned by `tests/host/test_pe_clr_diagnostic.cpp` and `tools/test/test-pe-clr-diagnostic-contract.py`.
+
+Rejected:
+- Rejecting managed images in every `ParseHeaders` caller: the bind, TLS and import-walk helpers then return early on a mixed-mode DLL that DllLoad has already mapped, which leaves its IAT unpatched instead of running the normal import-binding / miss-stub path.
+- Rejecting managed DLLs in DllLoad too: it turns a runtime/lazy CLR import miss into an immediate load failure for the whole importing process, a behaviour change to the DLL path that this executable diagnostic does not need.
+- Detecting managed images from the `mscoree.dll` import name: a native image may import `mscoree` (CLR hosting), so the import name is not a managed-image marker; directory 14 is.

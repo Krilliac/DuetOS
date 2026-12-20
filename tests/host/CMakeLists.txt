@@ -9294,3 +9294,15 @@ if(DUETOS_HOST_TESTS_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
 endif()
 set_tests_properties(workpool_ubsan PROPERTIES TIMEOUT 60)
 endif()
+
+# LG-clr-diagnostic: a managed (.NET) PE (non-empty COM descriptor, directory 14) is refused by name
+# (PeStatus::ManagedClrImage) via the real ClassifyPeDataDirs from loader/pe_loader.cpp.
+add_host_test(pe_clr_diagnostic)
+host_kernel_function(pe_clr_diagnostic loader/pe_loader.cpp "PeStatus ClassifyPeDataDirs" classify_pe_data_dirs)
+# The call sites that make it user-visible: PeValidate / PeStreamValidate opt in, PeStatusName names it,
+# and the spawn reject block prints the CLR line; every other ParseHeaders caller stays native.
+add_test(
+    NAME pe_clr_diagnostic_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-pe-clr-diagnostic-contract.py"
+)
