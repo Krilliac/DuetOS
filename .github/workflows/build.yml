@@ -883,6 +883,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          key: x86_64-debug-inject
       - name: Install toolchain + QEMU
         run: |
           for attempt in 1 2 3 4; do
@@ -890,7 +893,7 @@ jobs:
             sleep $((attempt * 5))
           done
           for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ninja-build python3 \
+            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 \
                 qemu-system-x86 grub-common grub-pc-bin \
                 grub-efi-amd64-bin xorriso mtools ovmf \
                 gcc-mingw-w64-x86-64 gcc-mingw-w64-i686; then break; fi
