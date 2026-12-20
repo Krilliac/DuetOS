@@ -7855,3 +7855,14 @@ target_link_libraries(test_iommu_bridge_alias PRIVATE Threads::Threads)
 add_host_test(amdvi_event_irq)
 target_compile_definitions(test_amdvi_event_irq PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_amdvi_event_irq PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/amdvi.cpp")
+# L18 (drivers-misc:virtio-scsi-serialisation): VirtioScsiExecute owns the one
+# request slot for the whole command; a timed-out command quiesces the adapter
+# instead of being republished over; Detach waits for an in-flight command.
+# Links the real virtio_scsi.cpp (GNU inline asm and __atomic builtins, so not
+# under cl.exe) against a fake transport and real host threads.
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    add_host_test(virtio_scsi_exec)
+    target_compile_definitions(test_virtio_scsi_exec PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(test_virtio_scsi_exec PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/virtio/virtio_scsi.cpp")
+    target_link_libraries(test_virtio_scsi_exec PRIVATE Threads::Threads)
+endif()
