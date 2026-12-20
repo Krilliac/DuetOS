@@ -503,7 +503,7 @@ duet$ (no stdin yet — exiting)
 [event-trace] self-test OK (append + snapshot + ordering + kind-name).
 [t=157.199ms] [I] init : invoke   name="perf-profile-selftest"
 [perf] self-test: append + snapshot + ordering
-[perf] self-test OK (append + snapshot + ordering verified).
+[perf] self-test OK (append + snapshot + ordering + attribution + frame walk).
 [t=158.478ms] [I] init : invoke   name="rcu-selftest"
 [sync] rcu self-test: queue + reclaim cycle
 [sync] rcu self-test OK (enqueue + grace + reclaim verified).

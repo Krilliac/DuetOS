@@ -147,7 +147,11 @@ z0..z4/D/k/vCont/vCont? + qfThreadInfo/qsThreadInfo/qC/T`. Trap-frame
 plumbing rolls RIP back on `#BP` and clears TF on `#DB`. SW + HW
 breakpoints route through `kernel/debug/breakpoints`; install errors
 translate `BpError → distinct GDB E1n codes` (E12 = NoHwSlot for the
-5th-watchpoint case).
+5th-watchpoint case). Software breakpoints are single-CPU only: they
+are retired before the first AP starts, so with peers online `Z0`
+arms a hardware execute breakpoint (DR0-3) instead, `z0` for a
+retired one replies `OK`, and `M` refuses writes into kernel `.text`
+(E03).
 
 Three transports: TCP (default), QEMU pty (software null-modem),
 real `/dev/ttyUSB*` (USB-UART cable to iron). The stub has no

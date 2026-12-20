@@ -22,6 +22,7 @@
 #include "core/panic.h"
 #include "cpu/percpu.h"
 #include "cpu/topology.h"
+#include "debug/breakpoints.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
@@ -1647,6 +1648,11 @@ u64 SmpStartAps()
             SerialWrite(buf);
         }
 
+        // Software breakpoints patch kernel .text with a local-only TLB
+        // flush: retire them while no peer can be executing that page.
+        // Idempotent; a lock-free no-op after the first AP.
+        ::duetos::debug::BpRetireSoftwareForSmp();
+
         // INIT IPI (assert). Per Intel SDM Vol. 3A §8.4.4.
         SmpSendIpi(rec.apic_id, kIcrDeliveryInit | kIcrLevelAssert);
 
@@ -2170,6 +2176,9 @@ u32 SmpResumeApsAfterS3()
         __atomic_store_n(&TrampU32At(kOffParkedToken), 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&TrampU32At(kOffReadyToken), 0u, __ATOMIC_RELEASE);
 
+        // Same single-CPU text-patch invariant as SmpStartAps; already
+        // latched by boot bring-up, so this is a lock-free no-op here.
+        ::duetos::debug::BpRetireSoftwareForSmp();
         SmpSendIpi(ap_pcpu->lapic_id, kIcrDeliveryInit | kIcrLevelAssert);
         Delay10msApproximate();
 

@@ -941,6 +941,18 @@ void IdlePowerSelfTest();
 /// paths publish it with SchedPublishCurrentKernelStackTop instead.
 u64 SchedCurrentKernelStackTop();
 
+/// NMI-safe snapshot of the task this CPU is running, for the PMU
+/// sampler (arch/x86_64/nmi_watchdog.cpp). Writes the task's kernel
+/// stack [*stack_lo, *stack_hi) (both 0 for a task with no
+/// scheduler-managed stack, e.g. the boot task) and its owning
+/// process's pid (*pid = 0 for a kernel-only task). Plain loads only:
+/// no lock, no CurrentCpuPinned bookkeeping, no logging, so it may run
+/// from an NMI that interrupted any kernel code. The fields it reads are
+/// fixed at task creation, and a running task's stack and Process stay
+/// alive until the reaper runs after the task stops running. Returns
+/// false (outputs zeroed) before PerCpuInitBsp or with no current task.
+bool SchedNmiCurrentTaskSample(u64* stack_lo, u64* stack_hi, u64* pid);
+
 /// Ring-3 entry preamble: write the current task's kernel-stack top into
 /// THIS CPU's TSS.RSP0 and PerCpu::kernel_rsp, with IRQs masked from the
 /// task read through both stores, and return it (0 = no scheduler stack,

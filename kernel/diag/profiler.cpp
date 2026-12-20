@@ -694,6 +694,33 @@ bool ProfilerRecordSample(ProfilerSession* session, u32 cpu_id, u32 pid, u64 tic
     return true;
 }
 
+u32 ProfilerIngestPerfSamples(ProfilerSession* session, const ::duetos::diag::PerfSample* samples, u32 count)
+{
+    if (session == nullptr || samples == nullptr)
+    {
+        return 0u;
+    }
+    u32 recorded = 0u;
+    for (u32 i = 0u; i < count; ++i)
+    {
+        const ::duetos::diag::PerfSample& s = samples[i];
+        u64 frames[kProfilerMaxFrames] = {};
+        u32 depth = 0u;
+        frames[depth++] = s.rip;
+        const u32 callers =
+            (s.caller_count < ::duetos::diag::kPerfMaxCallers) ? s.caller_count : ::duetos::diag::kPerfMaxCallers;
+        for (u32 c = 0u; c < callers && depth < kProfilerMaxFrames; ++c)
+        {
+            frames[depth++] = s.callers[c];
+        }
+        if (ProfilerRecordSample(session, s.cpu_id, s.pid, s.tick, frames, depth))
+        {
+            ++recorded;
+        }
+    }
+    return recorded;
+}
+
 u64 ProfilerTotalSamples(ProfilerSession* session)
 {
     if (session == nullptr)

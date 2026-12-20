@@ -7907,6 +7907,35 @@ u64 SchedCurrentKernelStackTop()
     return reinterpret_cast<u64>(self->stack_base) + self->stack_size;
 }
 
+bool SchedNmiCurrentTaskSample(u64* stack_lo, u64* stack_hi, u64* pid)
+{
+    *stack_lo = 0;
+    *stack_hi = 0;
+    *pid = 0;
+    // NMI context: IF is irrelevant (NMIs are not maskable by CLI), so do
+    // not use Current() / CurrentCpuPinned, whose pin bookkeeping is a
+    // non-atomic per-CPU RMW the interrupted code may be in the middle of.
+    // CurrentCpu() is lock- and log-free (its non-kernel-GSBASE fallback
+    // resolves through the LAPIC id and bumps one atomic counter).
+    if (!cpu::BspInstalled())
+    {
+        return false;
+    }
+    const Task* const t = __atomic_load_n(&cpu::CurrentCpu()->current_task, __ATOMIC_RELAXED);
+    if (t == nullptr)
+    {
+        return false;
+    }
+    const core::Process* const p = t->process;
+    *pid = (p != nullptr) ? p->pid : 0;
+    if (t->stack_base != nullptr && t->stack_size != 0)
+    {
+        *stack_lo = reinterpret_cast<u64>(t->stack_base);
+        *stack_hi = *stack_lo + t->stack_size;
+    }
+    return true;
+}
+
 u64 SchedPublishCurrentKernelStackTop()
 {
     // One pin from the task read through both stores: TssSetRsp0 resolves

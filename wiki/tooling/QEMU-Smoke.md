@@ -135,6 +135,32 @@ DUETOS_EXPECTED_CPUS=4 DUETOS_SMP=4,sockets=1,cores=2,threads=2 \
   tools/test/profile-boot-smoke.sh cancellation-smp build/x86_64-debug
 ```
 
+## Domain-fault profile
+
+`domain-fault` proves fault containment end to end: the synthetic
+`selftest.inject` driver domain takes a kernel #GP inside its
+extable-bound region, the trap dispatcher resumes it at the fixup label,
+and the heartbeat dumps and restarts the domain. It needs a kernel built
+with `-DDUETOS_INJECT_DOMAIN_FAULT=ON` in its own build dir; for this
+profile only, the script boots the image in the build dir it is given
+(other profiles keep `run.sh`'s `build/${DUETOS_PRESET}` default unless
+`DUETOS_BUILD_DIR` is set):
+
+```bash
+cmake --preset x86_64-debug -B build/x86_64-debug-inject -DDUETOS_INJECT_DOMAIN_FAULT=ON
+cmake --build build/x86_64-debug-inject --parallel "$(nproc)"
+DUETOS_EXPECTED_CPUS=4 tools/test/profile-boot-smoke.sh domain-fault build/x86_64-debug-inject
+```
+
+Required: `[extable] recovered kernel trap vec=`, `=== DUETOS DOMAIN DUMP
+BEGIN ===` and `[inject-domain] PASS (fixup + dump + heartbeat restart)`.
+On an unflagged kernel the profile prints `[inject-domain] FAIL (kernel
+built without DUETOS_INJECT_DOMAIN_FAULT)` and the smoke fails. The
+injected fault's Error-level `selftest.inject : internal-invariant` log
+line is expected; `[health] ESCALATE:` stays forbidden. Loop it with
+`DUETOS_PRESET=x86_64-debug-inject tools/test/smoke-repro-loop.sh --until fail domain-fault 10`. See
+[Kernel Modularization](../security/Kernel-Modularization.md).
+
 ## Emulator boot speed
 
 Under QEMU TCG (no `/dev/kvm`) the wall:guest ratio is ~9:1, so a

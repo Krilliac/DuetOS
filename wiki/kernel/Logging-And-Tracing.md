@@ -148,6 +148,14 @@ from two events. A writer that finds its slot mid-write by another
 writer a lap away drops its own record instead of waiting (it still
 counts in the ring total), since both writers can run in NMI context.
 
+A PMU sample is 80 bytes: RIP, tick, CPU, pid, caller count and up to
+6 frame-pointer return addresses captured in the NMI handler. The
+writer stores and the reader loads every field word by word with
+relaxed atomics between the two sequence checks, so a copy can never
+pair one sample's RIP with another sample's CPU, pid or callers.
+`perf dump` prints `cpu=` and `pid=` per sample and the first caller
+after `<-`.
+
 ## Code Path Coverage
 
 For "did this code path execute?" rather than "what did it log?",

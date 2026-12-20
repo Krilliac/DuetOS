@@ -41,6 +41,7 @@
 #include "arch/x86_64/nmi_watchdog.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
+#include "arch/x86_64/trap_recursion.h"
 
 #include "diag/diag_decode.h"
 #include "diag/event_trace.h"
@@ -1096,11 +1097,11 @@ static bool TrapFramePointerIsSane(const void* frame)
 // frames without returning. So instead: count CONSECUTIVE entries whose frame is
 // just below the previous one on the same stack; ANY non-tight entry (context
 // switch, fresh trap, upward/far frame) resets it. Crossing the threshold means a
-// genuine same-stack recursion. Single-CPU diagnostic.
-constexpr ::duetos::u64 kTightDescentBytes = 3u * 0x1290u; // up to ~3 frame-sizes below
-constexpr ::duetos::u64 kMaxTightRecursion = 8;            // 8 tight descents in a row = runaway
-::duetos::u64 g_last_trap_frame = 0;
-::duetos::u64 g_tight_recursion = 0;
+// genuine same-stack recursion. The step and its constants live in
+// trap_recursion.h (host-tested); the state is one slot PER CPU, and a
+// TrapDispatch that returns normally forgets its CPU's chain, so only NESTED
+// traps can build a run (DP-25).
+constinit TightDescentState g_tight_descent[acpi::kMaxCpus] = {};
 
 // DIAG (boot-tail wild-frame chase): print the trap-entry ring oldest->newest.
 // In its OWN small frame (noinline) so the loop counter cannot alias
@@ -1510,35 +1511,76 @@ extern "C" void TrapDispatch(TrapFrame* frame)
         g_last_kernel_irq_rip_head[rip_idx] = (head + 1u) % kKernelIrqRipRingLen;
     }
 
-    // DIAG: runaway fault-loop catcher by tight descent (see kMaxTightRecursion).
-    // A fault-on-fault loop hands us frames marching DOWN one stack, each ~one
-    // TrapDispatch frame below the last. Count consecutive tight descents; ANY
-    // other shape (context switch to another stack, a fresh/higher frame) resets
-    // the run, so legitimate cross-task nesting never trips it. On a genuine run
-    // halt EARLY while the ring still holds the TRIGGER (the first traps, with a
-    // VALID vec/rip — before the loop corrupts the slots to -1) and dump it.
+    // DIAG: runaway fault-loop catcher by tight descent (kMaxTightRecursion in
+    // trap_recursion.h). A fault-on-fault loop hands us frames marching DOWN
+    // one stack, each ~one TrapDispatch frame below the last, and none of those
+    // dispatches returns. Counted PER CPU and only across traps that NEST (the
+    // previous TrapDispatch on this CPU has not returned): the forget scope
+    // below clears this CPU's chain on every normal return. DP-25: the
+    // pre-fix detector was one machine-wide pair that every CPU wrote without
+    // a lock and that also counted sequential, non-nested IRQs landing ever
+    // deeper on one task's growing call chain (the boot thread at "Detecting
+    // NICs"), so bringup-4cpu panicked with no fault loop. A loop inside the
+    // prologue below (cancellation guard, RipIntegrityGuard) never returns, so
+    // it is still caught; a nest-depth gate would miss it. IST vectors
+    // (NMI / #DF / #MC) neither count nor forget, so an NMI cannot reset the
+    // chain it interrupted. On a genuine run halt EARLY while the ring still
+    // holds the TRIGGER (the first traps, with a VALID vec/rip, before the
+    // loop corrupts the slots to -1) and dump it.
+    const bool descent_ist_vector = frame->vector == 2 || frame->vector == 8 || frame->vector == 18;
+    if (!descent_ist_vector)
     {
-        const ::duetos::u64 thisFrame = reinterpret_cast<::duetos::u64>(frame);
-        if (g_last_trap_frame != 0 && thisFrame < g_last_trap_frame &&
-            (g_last_trap_frame - thisFrame) < kTightDescentBytes)
-            ++g_tight_recursion;
-        else
-            g_tight_recursion = 0;
-        g_last_trap_frame = thisFrame;
-        if (g_tight_recursion > kMaxTightRecursion)
+        const u32 descent_cpu_id = ::duetos::cpu::CurrentCpuIdOrBsp();
+        TightDescentState& descent = g_tight_descent[(descent_cpu_id < acpi::kMaxCpus) ? descent_cpu_id : 0u];
+        const ::duetos::u64 prev_frame = descent.last_frame;
+        const ::duetos::u64 run =
+            TightDescentObserve(descent, reinterpret_cast<::duetos::u64>(frame), kTightDescentBytes);
+        if (run > kMaxTightRecursion)
         {
             asm volatile("cli");
-            SerialWrite("[arch/traps] RUNAWAY trap recursion (tight descent) — halting + dumping trigger  run=");
-            SerialWriteHex(g_tight_recursion);
+            SerialWrite("[arch/traps] RUNAWAY trap recursion (tight descent) - halting + dumping trigger  cpu=");
+            SerialWriteHex(descent_cpu_id);
+            SerialWrite(" run=");
+            SerialWriteHex(run);
+            SerialWrite(" vector=");
+            SerialWriteHex(frame->vector);
+            SerialWrite(" frame=");
+            SerialWriteHex(reinterpret_cast<::duetos::u64>(frame));
+            SerialWrite(" prev=");
+            SerialWriteHex(prev_frame);
+            SerialWrite(" irq_nest=");
+            SerialWriteHex(IrqNestSlot());
             SerialWrite("\n");
             DumpTrapEntryRing();
-            ::duetos::core::PanicWithValue("arch/traps", "runaway trap recursion (fault loop)", g_tight_recursion);
+            ::duetos::core::PanicWithValue("arch/traps", "runaway trap recursion (fault loop)", run);
         }
     }
+    // Forget this CPU's descent chain on normal return. Declared BEFORE
+    // ExitToUserWorkScope so it destructs LAST, after every other scope in
+    // this dispatch. Non-returning exits (task kill, panic, halt) skip it by
+    // design: that is exactly the shape a fault loop has. Re-resolves the CPU
+    // with IF masked: the task may have been rescheduled onto another CPU
+    // inside this dispatch, and it must clear the slot of the CPU it returns on.
+    struct TightDescentReturnScope
+    {
+        bool armed;
+        ~TightDescentReturnScope()
+        {
+            if (!armed)
+                return;
+            ::duetos::u64 rflags = 0;
+            asm volatile("pushfq; popq %0; cli" : "=r"(rflags)::"memory");
+            const u32 id = ::duetos::cpu::CurrentCpuIdOrBsp();
+            TightDescentForget(g_tight_descent[(id < acpi::kMaxCpus) ? id : 0u]);
+            if ((rflags & 0x200u) != 0)
+                asm volatile("sti" ::: "memory");
+        }
+    } descent_return{!descent_ist_vector};
 
     // Exit-to-user work (Linux exit_to_user_mode_loop shape, see
-    // subsystems/linux/linux_exit_work.h). Declared FIRST so it runs LAST:
-    // after the cancellation boundary below (a killed task never gets here),
+    // subsystems/linux/linux_exit_work.h). Declared before the dispatcher
+    // guards so it runs after them (only the descent forget scope above runs
+    // later): after the cancellation boundary below (a killed task never gets here),
     // the IRQ-depth / RIP-integrity scopes and the IRQ-tail reschedule, i.e.
     // in plain task context on the way back to ring 3. Raises due interval /
     // POSIX timers and delivers a pending signal by rewriting `frame`, as the
@@ -1811,7 +1853,7 @@ extern "C" void TrapDispatch(TrapFrame* frame)
     // conservative default: if NMI fired, decode the source, stop.
     if (frame->vector == 2)
     {
-        if (NmiWatchdogHandleNmi(frame->rip))
+        if (NmiWatchdogHandleNmi(*frame))
             return;
 
         // GDB stop-rendezvous broadcast (recoverable). Capture the active

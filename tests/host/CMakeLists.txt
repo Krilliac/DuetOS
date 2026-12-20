@@ -6948,6 +6948,8 @@ if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
             "${CMAKE_SOURCE_DIR}/../../kernel/proc/checkpoint.cpp"
             "${CMAKE_SOURCE_DIR}/../../kernel/diag/profiler.cpp"
     )
+    host_kernel_function(diag_pmu_bridge_g3 diag/perf_profile.cpp "void PublishSlotFields" w3eg3_perf_publish_slot)
+    host_kernel_function(diag_pmu_bridge_g3 diag/perf_profile.cpp "void CopySlotFields" w3eg3_perf_copy_slot)
     host_kernel_function(diag_pmu_bridge_g3 diag/perf_profile.cpp "void PerfRecord" w3eg3_perf_record)
     host_kernel_function(diag_pmu_bridge_g3 diag/perf_profile.cpp "u64 PerfTotalSamples" w3eg3_perf_total)
     host_kernel_function(diag_pmu_bridge_g3 diag/perf_profile.cpp "u32 PerfSnapshotSince" w3eg3_perf_since)
@@ -6968,6 +6970,10 @@ if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     host_kernel_function(diag_bp_reinsert_g3 debug/breakpoints.cpp "BpError BpRemove" w3eg3_bp_remove)
     host_kernel_function(diag_bp_reinsert_g3 debug/breakpoints.cpp "BreakpointId BpInstallSoftware" w3eg3_bp_install_software)
     host_kernel_function(diag_bp_reinsert_g3 debug/breakpoints.cpp "void BpNoteDebuggerResume" w3eg3_bp_note_debugger_resume)
+    # L21b: the SMP retire hook and the production (fail-closed) PokeByte.
+    host_kernel_function(diag_bp_reinsert_g3 debug/breakpoints.cpp "void BpRetireSoftwareForSmp" l21b_bp_retire_software_for_smp)
+    host_kernel_function(diag_bp_reinsert_g3 debug/breakpoints.cpp "bool BpSoftwareRetiredForSmp" l21b_bp_software_retired_for_smp)
+    host_kernel_function(diag_bp_reinsert_g3 debug/breakpoints.cpp "void PokeByte" l21b_bp_poke_byte)
     host_kernel_function(diag_bp_reinsert_g3 diag/gdb_server.cpp "u64 ContinueRflags" w3eg3_gdb_continue_rflags)
     host_kernel_function(diag_bp_reinsert_g3 diag/gdb_server.cpp "bool HandleDebugException" w3eg3_gdb_handle_debug_exception)
     # OnGdbBpHit has a forward declaration, so match the definition line by hand.
@@ -7242,6 +7248,8 @@ if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     target_compile_options(test_diag_rings_minidump_w3s_e4 PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-function)
     target_link_libraries(test_diag_rings_minidump_w3s_e4 PRIVATE Threads::Threads)
     fuvm_extract_span(diag_rings_minidump_w3s_e4 diag/minidump.cpp "// ---------- Format constants" "\n// Last successfully-built minidump's byte count." w3s_e4_minidump_span)
+    host_kernel_function(diag_rings_minidump_w3s_e4 diag/perf_profile.cpp "void PublishSlotFields" w3s_e4_perf_publish_slot)
+    host_kernel_function(diag_rings_minidump_w3s_e4 diag/perf_profile.cpp "void CopySlotFields" w3s_e4_perf_copy_slot)
     host_kernel_function(diag_rings_minidump_w3s_e4 diag/perf_profile.cpp "void PerfRecord" w3s_e4_perf_record)
     host_kernel_function(diag_rings_minidump_w3s_e4 diag/perf_profile.cpp "u64 PerfTotalSamples" w3s_e4_perf_total)
     host_kernel_function(diag_rings_minidump_w3s_e4 diag/perf_profile.cpp "u32 PerfLiveCount" w3s_e4_perf_live)
@@ -8085,3 +8093,13 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/util/deflate.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
 )
+# L21b DP-25: runaway trap-recursion detector step (trap_recursion.h) counts
+# only nested tight descents, per CPU; sequential traps that returned never
+# build a run. traps.cpp wiring: tools/test/test-trap-recursion-percpu-contract.py.
+add_host_test(trap_tight_descent_dp25)
+# L21b PMU frames: the NMI sampler's bounded frame-pointer walk
+# (diag::PerfWalkFramePointers, header-inline) never reads outside the proven
+# stack range and stops at a non-text return address. The ring / bridge
+# attribution is in diag_pmu_bridge_g3; NMI wiring in
+# tools/test/test-pmu-nmi-sample-contract.py.
+add_host_test(perf_frames_l21b)

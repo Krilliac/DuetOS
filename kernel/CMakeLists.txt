@@ -2269,6 +2269,19 @@ if(DUETOS_TRAP_DEMO)
     target_compile_definitions(duetos-kernel-stage1   PRIVATE DUETOS_TRAP_DEMO=1)
 endif()
 
+# DUETOS_INJECT_DOMAIN_FAULT - compile the synthetic "selftest.inject"
+# fault domain (kernel/test/inject_domain_fault.cpp). Inert unless the
+# kernel boots with `smoke=domain-fault`, which faults inside an
+# extable-bound region and requires the heartbeat to dump and restart the
+# domain (tools/test/profile-boot-smoke.sh domain-fault). OFF by default,
+# so no shipped image carries a deliberate-fault function; the CI
+# domain-fault leg configures it ON in its own build dir.
+option(DUETOS_INJECT_DOMAIN_FAULT "Build the selftest.inject extable->domain-dump->restart fixture (smoke=domain-fault)" OFF)
+if(DUETOS_INJECT_DOMAIN_FAULT)
+    target_compile_definitions(duetos-kernel          PRIVATE DUETOS_INJECT_DOMAIN_FAULT=1)
+    target_compile_definitions(duetos-kernel-stage1   PRIVATE DUETOS_INJECT_DOMAIN_FAULT=1)
+endif()
+
 # DUETOS_GDB_SERVER — wire COM2 to the in-kernel GDB Remote
 # Serial Protocol server (kernel/diag/gdb_server.{h,cpp}). When
 # ON, int3 (#BP) and #DB in kernel code route to the GDB stop

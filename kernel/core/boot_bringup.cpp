@@ -2276,7 +2276,8 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
         // but for sampled RIPs. The sampling source is the NMI
         // watchdog's counter-0 overflow handler
         // (arch/x86_64/nmi_watchdog.cpp), which calls PerfRecord
-        // with the interrupted RIP at the watchdog's period.
+        // with the interrupted RIP, CPU, pid and a bounded caller
+        // chain at the watchdog's period.
         duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Sched, "perf-profile-selftest",
                                               []()
                                               {

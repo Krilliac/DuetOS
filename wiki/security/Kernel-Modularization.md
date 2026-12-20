@@ -174,39 +174,64 @@ each invocation. The alias will be removed in a future slice.
 
 A trap that lands in a driver's address range turns into a
 domain restart only if the kernel exception table maps that
-range to the driver's domain id. The `EXTABLE_BIND` family of
-macros in `kernel/debug/extable_bind.h` is the convenience
-wrapper:
+range to the driver's domain id. `EXTABLE_BIND_REGISTER_LABEL`
+in `kernel/debug/extable_bind.h` installs that row.
+
+The fixup is a **resume label, not a function**. The trap
+dispatcher only rewrites `frame->rip`; it does not build a call
+frame. A C++ fixup function would run its epilogue on the bound
+function's stack and `ret` to whatever sits there. So the begin
+label, the instruction(s) that may fault, the end label and the
+fixup label are emitted from ONE `asm volatile` statement in one
+function, where the compiler can neither move other code into
+the range nor assume any register state at the fixup:
 
 ```cpp
-namespace
+[[gnu::noinline]] bool ProbeDevice(const volatile u64* p, u64* out)
 {
-::duetos::core::FaultDomainId g_dom = ::duetos::core::kFaultDomainInvalid;
-[[gnu::noinline]] u64 SafePathFixup() { return 0; }
+    u64 v = 0;
+    u64 faulted = 0;
+    asm volatile(".local _extbind_probe_begin, _extbind_probe_end, _extbind_probe_fixup\n"
+                 "_extbind_probe_begin:\n"
+                 "movq (%2), %0\n"
+                 "_extbind_probe_end:\n"
+                 "xorl %k1, %k1\n"
+                 "jmp 1f\n"
+                 "_extbind_probe_fixup:\n"
+                 "movl $1, %k1\n"
+                 "1:\n"
+                 : "=&r"(v), "=&r"(faulted)
+                 : "r"(p)
+                 : "memory");
+    *out = v;
+    return faulted == 0;
 }
 
-void DriverEntry(...)
+bool DriverInit()
 {
-    EXTABLE_BIND_BEGIN(driver_main_region);
-    // ... body that may dereference a stale device pointer ...
-    EXTABLE_BIND_END(driver_main_region);
-}
-
-void DriverInit()
-{
-    g_dom = duetos::security::RegisterDriverDomain(
-        "drivers/foo", &Init, &Teardown);
-    EXTABLE_BIND_REGISTER(driver_main_region, g_dom,
-                          reinterpret_cast<u64>(&SafePathFixup),
-                          "drivers/foo.region");
+    g_dom = duetos::security::RegisterDriverDomain("drivers/foo", &Init, &Teardown);
+    return g_dom != duetos::core::kFaultDomainInvalid &&
+           EXTABLE_BIND_REGISTER_LABEL(probe, g_dom, "drivers/foo.probe");
 }
 ```
 
-A kernel-mode #PF / #GP whose RIP lands inside `[BEGIN, END)`
-is rewritten by the trap dispatcher to `SafePathFixup`'s
-address, the iretq returns into the fixup, and
-`FaultDomainMarkRestart(g_dom)` is queued for the heartbeat to
-drain.
+`EXTABLE_BIND_REGISTER_LABEL(name, domain, tag)` resolves
+`_extbind_<name>_begin/_end/_fixup` and evaluates to the
+`ExtableBindRegion` result. When it is false the row was refused
+(table full or a bad range): never execute the region then, a
+fault inside it would be an unrecoverable kernel trap.
+
+A kernel-mode #PF / #GP whose RIP lands inside `[begin, end)` is
+logged (`[extable] recovered kernel trap vec=... tag=...`),
+resumed at the fixup label, and reported through
+`FaultReactReportFromTrap` + `FaultDomainMarkRestart`; the
+heartbeat then emits the `=== DUETOS DOMAIN DUMP BEGIN ===` block
+and restarts the domain (teardown, then init).
+
+The earlier `EXTABLE_BIND_BEGIN` / `EXTABLE_BIND_END` /
+`EXTABLE_BIND_REGISTER(..., fixup_fn, ...)` macros put the
+labels in separate asm statements and took a fixup function, so
+they could not work; they had no user and were removed.
 
 Today **only mm/CopyFromUser and mm/CopyToUser** have extable
 rows in production. Wiring more drivers requires per-driver
@@ -216,15 +241,36 @@ slice-by-slice work.
 
 ## Synthetic fault injection (build-flag-gated)
 
-`kernel/test/inject_domain_fault.cpp`, behind `-DDUETOS_INJECT_DOMAIN_FAULT=1`,
-registers a synthetic domain `selftest.inject` and exposes
-`InjectDomainFault()` which deliberately dereferences a known-
-bad address inside an `EXTABLE_BIND` region. End-to-end proof
-of the recovery chain without a real driver bug.
+`kernel/test/inject_domain_fault.cpp`, built with
+`-DDUETOS_INJECT_DOMAIN_FAULT=ON` (OFF by default and in every
+preset, so no shipped image carries a deliberate fault),
+registers the synthetic domain `selftest.inject`. Only under
+`smoke=domain-fault` does it load from a non-canonical address
+inside a bound region (kernel #GP, whatever the page tables map)
+and then wait up to 20 s for the heartbeat restart. It prints
+`[inject-domain] PASS (fixup + dump + heartbeat restart)` once
+the load was fixed up in-frame, teardown ran before init exactly
+once and the domain is `Running` again with `restart_count`
+advanced, or an
+`[inject-domain] FAIL (...)` line plus a `kBootSelftestFail`
+probe otherwise. The verdict waits for `FaultDomainRestart` to
+return, not just for the hooks to run: the init hook runs inside
+`init()`, while the heartbeat still holds the domain in `Crashed`,
+so on SMP the hook counters advance before the state flips. The
+fixture's init dwells three poll periods so a verdict that only
+checked the hook counters fails on every run. A kernel built
+without the flag prints a FAIL line for that profile.
 
-Not enabled in default builds. Once the smoke harness has a
-shell-driven hook (`fault-inject` is the proposed verb), CI
-can opt in to verify the chain on every PR.
+CI job `qemu-smoke-domain-fault` builds `x86_64-debug` with the
+flag in `build/x86_64-debug-inject` and runs
+`tools/test/profile-boot-smoke.sh domain-fault`, which requires
+the `[extable] recovered kernel trap` line, the domain dump and
+the PASS line, with no `PANIC` and no `] FAIL`.
+`tools/test/test-inject-domain-fault-contract.py` pins the
+wiring. The shell `fault-inject` verb (the `diag/fault_inject`
+harness) has no `domain` class and none was added: a
+shell-reachable deliberate kernel fault is not worth its surface
+for a test that the boot profile already drives.
 
 ## Supervisor — restart-rate throttle
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "diag/perf_profile.h"
 #include "util/types.h"
 
 #if !defined(DUETOS_HOST_TEST)
@@ -97,6 +98,13 @@ bool ProfilerIsActive(ProfilerSession* session);
 /// sessions, zero depth, or all-zero frame lists. Clamps depth to
 /// `kProfilerMaxFrames`.
 bool ProfilerRecordSample(ProfilerSession* session, u32 cpu_id, u32 pid, u64 tick, const u64* frames, u32 depth);
+
+/// Record PMU ring samples (diag/perf_profile.h) into `session`: each
+/// becomes frames = [rip, callers...] clamped to kProfilerMaxFrames, with
+/// its cpu_id, pid and tick passed through. Returns how many the session
+/// accepted (0 for a null or inactive session). The heartbeat's PMU
+/// bridge calls this once per beat; task context, takes the session lock.
+u32 ProfilerIngestPerfSamples(ProfilerSession* session, const ::duetos::diag::PerfSample* samples, u32 count);
 
 /// Monotonic count of all accepted samples recorded since the last reset.
 u64 ProfilerTotalSamples(ProfilerSession* session);

@@ -368,12 +368,13 @@ u64 ReadFmaDiagnosesTotal(void*)
 
 // PMU -> profiler bridge (U20). The callstack profiler's default
 // session (diag/profiler.h) is what the per-beat `[kheartbeat] perf`
-// summary reports, but nothing recorded into it: the only live
-// sampler, the NMI watchdog's PMU overflow, writes the separate
-// perf_profile ring (PerfRecord, NMI-safe, no lock), and the profiler
-// session takes a spinlock, so NMI context cannot feed it directly.
-// Each beat moves the samples taken since the last beat across. The
-// buffer and cursor are touched only by the heartbeat thread.
+// summary reports. The only live sampler, the NMI watchdog's PMU
+// overflow, writes the separate perf_profile ring (PerfRecord: rip, cpu,
+// pid and a bounded frame-pointer caller chain, NMI-safe, no lock); the
+// profiler session takes a spinlock, so NMI context cannot feed it
+// directly. Each beat moves the samples taken since the last beat across
+// with their cpu / pid / [rip, callers...] frames. The buffer (256 x 80 B)
+// and cursor are touched only by the heartbeat thread.
 constinit u64 g_pmu_bridge_cursor = 0;
 constinit ::duetos::diag::PerfSample g_pmu_bridge_buf[::duetos::diag::profiler::kProfilerMaxSamples] = {};
 
@@ -382,19 +383,7 @@ u32 BridgePmuSamplesToProfiler()
     namespace prof = ::duetos::diag::profiler;
     const u32 got =
         ::duetos::diag::PerfSnapshotSince(&g_pmu_bridge_cursor, g_pmu_bridge_buf, prof::kProfilerMaxSamples);
-    u32 recorded = 0;
-    for (u32 i = 0; i < got; ++i)
-    {
-        // GAP: one frame (the interrupted RIP) and no cpu_id / pid — the
-        // PMU ring records neither a stack nor its CPU; revisit when the
-        // NMI sampler captures a bounded frame-pointer walk per CPU.
-        const u64 frames[1] = {g_pmu_bridge_buf[i].rip};
-        if (prof::ProfilerRecordSample(prof::ProfilerDefaultSession(), 0u, 0u, g_pmu_bridge_buf[i].tick, frames, 1u))
-        {
-            ++recorded;
-        }
-    }
-    return recorded;
+    return prof::ProfilerIngestPerfSamples(prof::ProfilerDefaultSession(), g_pmu_bridge_buf, got);
 }
 
 // One-shot registration of every heartbeat-observed counter into

@@ -4,8 +4,13 @@
 #include "arch/x86_64/serial.h"
 
 #include "core/panic.h"
+#include "cpu/percpu.h"
 #include "diag/perf_profile.h"
 #include "log/klog.h"
+#include "sched/sched.h"
+
+extern "C" duetos::u8 _text_start[];
+extern "C" duetos::u8 _text_end[];
 
 namespace duetos::arch
 {
@@ -211,7 +216,48 @@ void NmiWatchdogDisable()
     KLOG_INFO("arch/nmi-watchdog", "disabled (PerfGlobalCtrl=0, LVT-Perf masked)");
 }
 
-bool NmiWatchdogHandleNmi(u64 interrupted_rip)
+namespace
+{
+
+// One PMU sample, captured here because nothing later can recover it:
+// by the time the heartbeat bridge reads the ring, the CPU, the task and
+// its stack have moved on. NMI context: no locks, no logging, no
+// allocation, and no read that can fault (a #PF's iretq would unmask
+// NMIs mid-handler, the nested-NMI hazard).
+void RecordPmuSample(const TrapFrame& frame)
+{
+    u64 stack_lo = 0;
+    u64 stack_hi = 0;
+    u64 pid = 0;
+    const bool have_task = ::duetos::sched::SchedNmiCurrentTaskSample(&stack_lo, &stack_hi, &pid);
+    u64 callers[::duetos::diag::kPerfMaxCallers];
+    u32 caller_count = 0;
+    // Walk only a ring-0 sample whose RSP is inside the interrupted task's
+    // own kernel stack, and only between that RSP and the stack top: that
+    // range is mapped for as long as the task is current, so no read can
+    // fault. Return addresses must be kernel .text (_text_start/_text_end),
+    // so an rbp that is not a frame pointer (asm stub, prologue) stops the
+    // walk instead of recording stack garbage.
+    // GAP: ring-3 samples and samples taken on an IST / IRQ stack carry only
+    // the RIP; a user-stack walk from NMI needs a fault-free user probe.
+    // Revisit with user-mode profiling.
+    if (have_task && (frame.cs & 3u) == 0 && stack_hi > stack_lo && frame.rsp >= stack_lo && frame.rsp < stack_hi)
+    {
+        caller_count = ::duetos::diag::PerfWalkFramePointers(
+            frame.rbp, frame.rsp, stack_hi, reinterpret_cast<u64>(_text_start), reinterpret_cast<u64>(_text_end),
+            callers, ::duetos::diag::kPerfMaxCallers);
+    }
+    // CurrentCpuIdOrBsp: GSBASE read plus, on a non-kernel GSBASE (an NMI
+    // inside a swapgs window), a LAPIC-id lookup; it never locks or logs.
+    // GAP: only the CPU that ran NmiWatchdogInit (the BSP at boot) has its
+    // PMU armed, so samples come from that CPU until per-CPU arming lands.
+    ::duetos::diag::PerfRecord(frame.rip, ::duetos::cpu::CurrentCpuIdOrBsp(), static_cast<u32>(pid), callers,
+                               caller_count);
+}
+
+} // namespace
+
+bool NmiWatchdogHandleNmi(const TrapFrame& frame)
 {
     if (!g_enabled)
         return false;
@@ -223,10 +269,10 @@ bool NmiWatchdogHandleNmi(u64 interrupted_rip)
     if ((status & (1ULL << 0)) == 0)
         return false;
 
-    // PMU sample (plan D3-followup) — record the interrupted
-    // RIP into the perf ring before any other watchdog work.
-    // PerfRecord is fetch_add + 2 stores; safe in NMI context.
-    ::duetos::diag::PerfRecord(interrupted_rip);
+    // PMU sample (plan D3-followup): RIP, CPU, pid and a bounded caller
+    // chain into the perf ring before any other watchdog work. PerfRecord
+    // is one fetch_add, one slot-claim CAS and relaxed stores; NMI-safe.
+    RecordPmuSample(frame);
 
     const u64 pet_now = g_pet_counter;
     if (pet_now != g_pet_last_seen)

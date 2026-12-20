@@ -26,6 +26,13 @@
 // (debug::BpNoteDebuggerResume, checked against the source below).
 // DeliverDebugTrap mirrors the traps.cpp #DB order (also checked below).
 // PokeByte writes a fake .text byte and counts writes made without g_lock.
+//
+// L21b (core-diag-util:poke-byte-no-shootdown): software breakpoints are a
+// single-CPU facility. BpRetireSoftwareForSmp (verbatim) restores every
+// original byte before the first AP starts and latches the refusal; the real
+// PokeByte (verbatim, in namespace `real` with fake SetPteFlags4K and a
+// throwing PanicWithValue) fails closed with a peer CPU online; the AP start
+// paths in smp.cpp call the hook before their INIT IPI (source check).
 
 #include "host_test_helper.h"
 
@@ -52,6 +59,15 @@ duetos::u8 g_text[32] = {};
 // debug::g_lock.held once Reset() runs (the lock is declared further down).
 const int* g_lock_held_watch = nullptr;
 int g_task_id_unlocked = 0;
+// L21b: online-CPU count seen by SmpCpusOnline, task wake-ups, real-PokeByte
+// PTE flips and fail-closed panics.
+duetos::u64 g_fake_cpus_online = 1;
+int g_wake_all_calls = 0;
+int g_pte_flips = 0;
+int g_panics = 0;
+struct FakePanic
+{
+};
 } // namespace
 
 #define KLOG_WARN(subsys, msg) ((void)0)
@@ -142,7 +158,10 @@ struct WaitQueue
 {
     int waiters;
 };
-void WaitQueueWakeAll(WaitQueue*) {}
+void WaitQueueWakeAll(WaitQueue*)
+{
+    ++g_wake_all_calls;
+}
 u64 CurrentTaskId()
 {
     if (g_lock_held_watch != nullptr && *g_lock_held_watch == 0)
@@ -163,9 +182,28 @@ namespace duetos::arch
 {
 u64 SmpCpusOnline()
 {
-    return 1;
+    return g_fake_cpus_online;
 }
 } // namespace duetos::arch
+
+namespace duetos::mm
+{
+inline constexpr u64 kPagePresent = 1ULL << 0;
+inline constexpr u64 kPageWritable = 1ULL << 1;
+void SetPteFlags4K(u64, u64)
+{
+    ++g_pte_flips;
+}
+} // namespace duetos::mm
+
+namespace duetos::core
+{
+[[noreturn]] void PanicWithValue(const char*, const char*, u64)
+{
+    ++g_panics;
+    throw FakePanic{};
+}
+} // namespace duetos::core
 
 namespace duetos::debug
 {
@@ -229,6 +267,7 @@ struct ReinsertSlot
 ReinsertSlot g_reinsert[kMaxReinsertSlots]{};
 u64 g_reinsert_seq = 0;
 u32 g_handler_depth[kMaxBpCpus]{};
+bool g_sw_retired_for_smp = false;
 
 struct SteppingSlot
 {
@@ -315,6 +354,14 @@ namespace
 #include "w3eg3_bp_remove.inc"
 #include "w3eg3_bp_install_software.inc"
 #include "w3eg3_bp_note_debugger_resume.inc"
+#include "l21b_bp_retire_software_for_smp.inc"
+#include "l21b_bp_software_retired_for_smp.inc"
+
+// The production PokeByte, kept apart from the harness's fake one above.
+namespace real
+{
+#include "l21b_bp_poke_byte.inc"
+} // namespace real
 
 } // namespace duetos::debug
 
@@ -461,6 +508,11 @@ void Reset()
     g_fake_task = 1;
     g_fake_cpu = 0;
     g_fake_dr6 = dr::kDr6InitValue;
+    g_fake_cpus_online = 1;
+    g_sw_retired_for_smp = false;
+    g_wake_all_calls = 0;
+    g_pte_flips = 0;
+    g_panics = 0;
     diag::gdb::g_stops.clear();
     diag::gdb::g_sessions.clear();
     diag::gdb::g_next_session = 0;
@@ -881,6 +933,139 @@ usize CountOf(const std::string& hay, const char* needle)
     return n;
 }
 
+// L21b: the retire hook restores the original byte, frees the row, wakes a
+// parked task and latches the refusal: an install with peers online is
+// refused, and so is one after the online count drops back to 1 (S3 park /
+// CPU offline). A second call is a no-op.
+void TestRetireBeforeApStartRestoresAndLatches()
+{
+    Reset();
+    debug::g_sw_table[0].stopped_task_id = 42; // a task parked on breakpoint A
+    EXPECT_EQ(g_text[4], 0xCC);
+    debug::BpRetireSoftwareForSmp();
+    EXPECT_EQ(g_text[4], kOrigA);
+    EXPECT_EQ(debug::g_sw_table[0].id, 0u);
+    EXPECT_EQ(g_wake_all_calls, 1);
+    EXPECT_EQ(debug::g_sw_table[0].stopped_task_id, 0u);
+    EXPECT_TRUE(debug::g_sw_retired_for_smp);
+    EXPECT_EQ(g_poke_unlocked, 0);
+    EXPECT_EQ(g_self_deadlocks, 0);
+
+    g_fake_cpus_online = 4;
+    debug::BpError err = debug::BpError::None;
+    EXPECT_EQ(debug::BpInstallSoftware(AddrA(), false, &err).value, debug::kBpIdNone.value);
+    EXPECT_TRUE(err == debug::BpError::SmpUnsupported);
+
+    g_fake_cpus_online = 1; // APs parked for S3 / offlined: the window stays closed
+
+    // The latch debug/hot_patch shares stays set after the dip.
+    EXPECT_TRUE(debug::BpSoftwareRetiredForSmp());
+    err = debug::BpError::None;
+    EXPECT_EQ(debug::BpInstallSoftware(AddrB(), false, &err).value, debug::kBpIdNone.value);
+    EXPECT_TRUE(err == debug::BpError::SmpUnsupported);
+    EXPECT_EQ(g_text[20], kNop);
+
+    debug::BpRetireSoftwareForSmp(); // idempotent
+    EXPECT_EQ(g_text[4], kOrigA);
+    EXPECT_EQ(g_wake_all_calls, 1);
+    ExpectTextUntouchedExcept(AddrA(), AddrA());
+}
+
+// L21b: a hit leaves a reinsert pending (TF in the frame); the APs start
+// before the step's #DB. The #DB must not write 0xCC back with peers online,
+// and the slot is freed.
+void TestRetireWithPendingReinsertSkipsRepatch()
+{
+    Reset();
+    arch::TrapFrame f = Hit(AddrA());
+    EXPECT_EQ(debug::PendingSlots(), 1u);
+    EXPECT_EQ(g_text[4], kOrigA);
+    debug::BpRetireSoftwareForSmp();
+    g_fake_cpus_online = 2;
+    f.rip = AddrA() + 1; // the original instruction ran
+    EXPECT_TRUE(DeliverDebugTrap(&f));
+    EXPECT_EQ(g_text[4], kOrigA);
+    EXPECT_EQ(debug::PendingSlots(), 0u);
+    EXPECT_EQ(g_poke_unlocked, 0);
+}
+
+// L21b: the production PokeByte fails closed with a peer CPU online (no PTE
+// flip, no byte written) and patches normally on one CPU.
+void TestPokeByteFailsClosedWithPeersOnline()
+{
+    Reset();
+    g_fake_cpus_online = 2;
+    bool panicked = false;
+    try
+    {
+        debug::real::PokeByte(AddrB(), 0xCC);
+    }
+    catch (const FakePanic&)
+    {
+        panicked = true;
+    }
+    EXPECT_TRUE(panicked);
+    EXPECT_EQ(g_panics, 1);
+    EXPECT_EQ(g_pte_flips, 0);
+    EXPECT_EQ(g_text[20], kNop);
+
+    g_fake_cpus_online = 1;
+    debug::real::PokeByte(AddrB(), 0xCC);
+    EXPECT_EQ(g_text[20], 0xCC);
+    EXPECT_EQ(g_pte_flips, 2); // writable, then back to R+X
+    EXPECT_EQ(g_panics, 1);
+}
+
+// Body of the function whose definition line starts with `signature(`, or "".
+std::string FunctionBody(const std::string& src, const char* signature)
+{
+    const usize at = src.find(std::string("\n") + signature + "(");
+    if (at == std::string::npos)
+        return {};
+    const usize open = src.find("\n{", at);
+    const usize close = open == std::string::npos ? open : src.find("\n}", open);
+    if (close == std::string::npos)
+        return {};
+    return src.substr(open, close - open);
+}
+
+// L21b: every AP start path retires software breakpoints before its INIT IPI.
+void TestApStartRetiresSoftwareBreakpoints()
+{
+    const std::string smp = ReadKernelSource("arch/x86_64/smp.cpp");
+    EXPECT_FALSE(smp.empty());
+    usize init_sends = 0;
+    for (const char* fn : {"u64 SmpStartAps", "u32 SmpResumeApsAfterS3"})
+    {
+        const std::string body = FunctionBody(smp, fn);
+        const usize init = body.find("kIcrDeliveryInit");
+        if (init == std::string::npos)
+            continue;
+        ++init_sends;
+        const usize retire = body.find("::duetos::debug::BpRetireSoftwareForSmp();");
+        EXPECT_TRUE(retire != std::string::npos && retire < init);
+    }
+    // Both INIT senders (boot bring-up, S3 resume) were found and checked.
+    EXPECT_EQ(init_sends, 2u);
+    EXPECT_EQ(CountOf(smp, "kIcrDeliveryInit | kIcrLevelAssert"), 2u);
+
+    // The GDB stub never answers a refused Z0 with an empty packet (GDB would
+    // then write 0xCC itself through `M`): it falls back to a DR slot, and
+    // `M` refuses kernel .text.
+    const std::string gdb = ReadKernelSource("diag/gdb_server.cpp");
+    EXPECT_EQ(CountOf(gdb, "if (berr == debug::BpError::SmpUnsupported)"), 1u);
+    EXPECT_EQ(CountOf(gdb, "BpInstallHardware("), 2u); // Z1..Z4 and the Z0 fallback
+    EXPECT_EQ(CountOf(gdb, "if (len != 0 && addr < text_hi && (addr >= text_lo || len > text_lo - addr))"), 1u);
+
+    // The other .text patcher (debug/hot_patch) refuses with peers online and,
+    // through the shared latch, after a dip back to one CPU.
+    const std::string hp = ReadKernelSource("debug/hot_patch.cpp");
+    EXPECT_EQ(CountOf(hp, "if (HotPatchRefusedForSmp())\n        return HotPatchStatus::SmpUnsupported;"), 2u);
+    const std::string refuse = FunctionBody(hp, "bool HotPatchRefusedForSmp");
+    EXPECT_TRUE(refuse.find("arch::SmpCpusOnline() > 1") != std::string::npos);
+    EXPECT_TRUE(refuse.find("BpSoftwareRetiredForSmp()") != std::string::npos);
+}
+
 // The production wiring the fakes above stand in for.
 void TestProductionWiring()
 {
@@ -933,6 +1118,10 @@ int main()
     TestDebuggerStepPlusHardwareHit();
     TestNoteResumeTryLockFailure();
     TestStepWhileHoldingLock();
+    TestRetireBeforeApStartRestoresAndLatches();
+    TestRetireWithPendingReinsertSkipsRepatch();
+    TestPokeByteFailsClosedWithPeersOnline();
+    TestApStartRetiresSoftwareBreakpoints();
     TestProductionWiring();
     return duetos_host_test::finish_main("diag_bp_reinsert_g3");
 }

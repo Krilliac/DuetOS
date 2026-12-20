@@ -90,7 +90,7 @@ enum class BpError : u8
     NoHwSlot,       // all 4 DR slots in use
     BadKind,        // HwExecute with len != 1, HwWrite with len 0, etc.
     NotInstalled,   // BpRemove(bogus id)
-    SmpUnsupported, // phase 1 refuses multi-CPU installs
+    SmpUnsupported, // software BPs refused once an AP has ever started (BpRetireSoftwareForSmp)
     UnsafeZone,     // target lies inside the trap dispatcher / klog / heap /
                     // scheduler / panic / spinlock primitives — refused
                     // unless the operator passed BpInstallFlags::AllowUnsafe.
@@ -202,6 +202,24 @@ BpError BpRemove(BreakpointId id, u64 requester_pid);
 /// the four DR slots cannot leak across process lifetimes and a later
 /// process that reuses the pid cannot inherit (or remove) them.
 u32 BpRemoveAllForOwner(u64 owner_pid);
+
+/// Retire every software breakpoint (restore the original bytes, wake
+/// any task parked on one) and refuse new ones for the rest of the boot.
+/// Software breakpoints patch kernel .text with a local-only TLB flush,
+/// so they are a single-CPU facility: the x86_64 AP start paths
+/// (arch/x86_64/smp.cpp SmpStartAps, SmpResumeApsAfterS3) call this
+/// immediately before sending an AP its INIT IPI, while no peer CPU can
+/// be executing. Idempotent with a lock-free early-out once latched, so
+/// later AP starts never take g_lock. Logs one WARN with the count when
+/// something was retired. Task context.
+void BpRetireSoftwareForSmp();
+
+/// True once BpRetireSoftwareForSmp has run, i.e. an AP has been started
+/// at least once this boot. Sticky until reboot, so a later dip back to
+/// one online CPU (S3 park, CPU offline) still reads true. The other
+/// kernel .text patcher (debug/hot_patch) shares this latch. Lock-free;
+/// any context.
+bool BpSoftwareRetiredForSmp();
 
 /// Snapshot up to `cap` entries into `out`. Returns the count
 /// actually written. No allocation — caller supplies the buffer.

@@ -183,6 +183,9 @@ jobs:
           python3 tools/test/test-task-cancellation-contract.py
           python3 tools/test/test-cancellable-wait-contract.py
           python3 tools/test/test-cancellation-smp-oracle-contract.py
+          python3 tools/test/test-trap-recursion-percpu-contract.py
+          python3 tools/test/test-inject-domain-fault-contract.py
+          python3 tools/test/test-pmu-nmi-sample-contract.py
           python3 tools/test/test-kmutex-cancellation-contract.py
           python3 tools/test/test-linux-exit-unwind-contract.py
           python3 tools/test/test-ipc-wait-cancellation-contract.py
@@ -820,6 +823,80 @@ jobs:
             build/${{ matrix.preset }}/smoke-bringup.log
             build/${{ matrix.preset }}/kernel/*.symbols
             qemu.log
+          retention-days: 7
+
+  qemu-smoke-domain-fault:
+    # Fault containment end to end: a kernel built with
+    # -DDUETOS_INJECT_DOMAIN_FAULT=ON (its own build dir; the flag is OFF in
+    # every preset so no shipped image carries the deliberate fault) boots
+    # with smoke=domain-fault. The selftest.inject domain takes a kernel #GP
+    # inside its extable-bound region; the dispatcher must fix it up in-frame
+    # and the heartbeat must dump and restart the domain.
+    name: qemu smoke (domain-fault, 4 vCPU)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain + QEMU
+        run: |
+          for attempt in 1 2 3 4; do
+            if sudo apt-get update; then break; fi
+            sleep $((attempt * 5))
+          done
+          for attempt in 1 2 3 4; do
+            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ninja-build python3 \
+                qemu-system-x86 grub-common grub-pc-bin \
+                grub-efi-amd64-bin xorriso mtools ovmf \
+                gcc-mingw-w64-x86-64 gcc-mingw-w64-i686; then break; fi
+            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
+            sleep $((attempt * 5))
+          done
+          sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
+          sudo ln -sf /usr/bin/lld-link-18 /usr/local/bin/lld-link
+          sudo ln -sf /usr/bin/llvm-dlltool-18 /usr/local/bin/llvm-dlltool
+          sudo ln -sf /usr/bin/llvm-objcopy-18 /usr/local/bin/llvm-objcopy
+          sudo ln -sf /usr/bin/llvm-nm-18 /usr/local/bin/llvm-nm
+          sudo ln -sf /usr/bin/llvm-addr2line-18 /usr/local/bin/llvm-addr2line
+          sudo ln -sf /usr/bin/ld.lld-18 /usr/local/bin/ld.lld
+      - name: Provision pinned Rust toolchain
+        run: |
+          CHANNEL="$(awk -F'\"' '/^channel = /{print $2}' rust-toolchain.toml)"
+          if [ -z "$CHANNEL" ]; then
+            echo 'could not read channel from rust-toolchain.toml' >&2
+            exit 1
+          fi
+          rustup toolchain install "$CHANNEL" --profile minimal --component rust-src --target x86_64-unknown-none
+      - name: Enable KVM access
+        run: |
+          if [[ -e /dev/kvm ]]; then
+            sudo chmod 666 /dev/kvm
+            ls -l /dev/kvm
+          else
+            echo "kvm_present=no; TCG fallback"
+          fi
+      - name: Configure (DUETOS_INJECT_DOMAIN_FAULT=ON)
+        run: cmake --preset x86_64-debug -B build/x86_64-debug-inject -DDUETOS_INJECT_DOMAIN_FAULT=ON
+      - name: Build
+        run: cmake --build build/x86_64-debug-inject --parallel $(nproc)
+      - name: Boot domain-fault profile + assert signatures
+        shell: bash
+        run: |
+          set +e
+          DUETOS_BUILD_DIR="$PWD/build/x86_64-debug-inject" \
+          DUETOS_EXPECTED_CPUS=4 \
+          DUETOS_TIMEOUT=480 \
+            tools/test/profile-boot-smoke.sh domain-fault build/x86_64-debug-inject
+          rc=$?
+          if [[ $rc -eq 2 ]]; then echo "::error::required CI smoke attempted to skip"; rc=1; fi
+          exit $rc
+      - name: Upload serial log (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-log-domain-fault
+          if-no-files-found: ignore
+          path: build/x86_64-debug-inject/smoke-domain-fault.log
           retention-days: 7
 
   qemu-smoke:

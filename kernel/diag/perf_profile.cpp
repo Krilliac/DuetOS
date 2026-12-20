@@ -4,15 +4,20 @@
  * See `perf_profile.h` for the contract. The sampling source is
  * the NMI watchdog's PMU counter-0 overflow handler
  * (`arch/x86_64/nmi_watchdog.cpp`), which calls
- * `PerfRecord(interrupted_rip)` on every overflow it owns.
+ * `PerfRecord(rip, cpu_id, pid, callers, caller_count)` on every
+ * overflow it owns.
  */
 
 #include "diag/perf_profile.h"
 
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "debug/probes.h"
 #include "mm/kheap.h"
 #include "time/tick.h"
+
+extern "C" duetos::u8 _text_start[];
+extern "C" duetos::u8 _text_end[];
 
 namespace duetos::diag
 {
@@ -28,9 +33,40 @@ constinit u64 g_total = 0;
 // expected ticket, published, before and after the copy.
 constinit u64 g_seq[kPerfRingCapacity] = {};
 
+// Word-wise relaxed stores / loads so a reader racing a writer on the same
+// slot is never a plain data race; the per-slot ticket check around the copy
+// decides whether the copy is kept.
+void PublishSlotFields(PerfSample* slot, u64 rip, u64 tick, u32 cpu_id, u32 pid, const u64* callers, u32 n)
+{
+    __atomic_store_n(&slot->tick, tick, __ATOMIC_RELAXED);
+    __atomic_store_n(&slot->cpu_id, cpu_id, __ATOMIC_RELAXED);
+    __atomic_store_n(&slot->pid, pid, __ATOMIC_RELAXED);
+    __atomic_store_n(&slot->caller_count, n, __ATOMIC_RELAXED);
+    __atomic_store_n(&slot->reserved, 0u, __ATOMIC_RELAXED);
+    for (u32 i = 0; i < kPerfMaxCallers; ++i)
+    {
+        __atomic_store_n(&slot->callers[i], (i < n) ? callers[i] : 0ULL, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&slot->rip, rip, __ATOMIC_RELAXED);
+}
+
+void CopySlotFields(PerfSample* out, const PerfSample* slot)
+{
+    out->rip = __atomic_load_n(&slot->rip, __ATOMIC_RELAXED);
+    out->tick = __atomic_load_n(&slot->tick, __ATOMIC_RELAXED);
+    out->cpu_id = __atomic_load_n(&slot->cpu_id, __ATOMIC_RELAXED);
+    out->pid = __atomic_load_n(&slot->pid, __ATOMIC_RELAXED);
+    out->caller_count = __atomic_load_n(&slot->caller_count, __ATOMIC_RELAXED);
+    out->reserved = 0;
+    for (u32 i = 0; i < kPerfMaxCallers; ++i)
+    {
+        out->callers[i] = __atomic_load_n(&slot->callers[i], __ATOMIC_RELAXED);
+    }
+}
+
 } // namespace
 
-void PerfRecord(u64 rip)
+void PerfRecord(u64 rip, u32 cpu_id, u32 pid, const u64* callers, u32 caller_count)
 {
     if (rip == 0)
     {
@@ -60,8 +96,8 @@ void PerfRecord(u64 rip)
     // Odd seq visible before the payload (pairs with the reader's acquire
     // fence ahead of its second seq load).
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    __atomic_store_n(&g_ring[idx].tick, ::duetos::time::TickCount(), __ATOMIC_RELAXED);
-    __atomic_store_n(&g_ring[idx].rip, rip, __ATOMIC_RELAXED);
+    const u32 n = (callers == nullptr) ? 0u : ((caller_count < kPerfMaxCallers) ? caller_count : kPerfMaxCallers);
+    PublishSlotFields(&g_ring[idx], rip, ::duetos::time::TickCount(), cpu_id, pid, callers, n);
     __atomic_store_n(&g_seq[idx], 2 * ticket + 2, __ATOMIC_RELEASE);
 }
 
@@ -109,23 +145,19 @@ u32 PerfSnapshotSince(u64* cursor, PerfSample* out, u32 out_capacity)
         // Sequence-lock read: copy sample `ticket` only if its slot holds
         // that ticket, published, before and after the copy. A slot still
         // being written, already overwritten by a newer lap, or rewritten
-        // mid-copy is skipped instead of pairing one sample's rip with
-        // another's tick.
+        // mid-copy is skipped instead of mixing two samples' fields.
         const u64 idx = ticket % kPerfRingCapacity;
         const u64 want = 2 * ticket + 2;
         if (__atomic_load_n(&g_seq[idx], __ATOMIC_ACQUIRE) != want)
         {
             continue;
         }
-        const u64 rip = __atomic_load_n(&g_ring[idx].rip, __ATOMIC_RELAXED);
-        const u64 tick = __atomic_load_n(&g_ring[idx].tick, __ATOMIC_RELAXED);
+        CopySlotFields(&out[copied], &g_ring[idx]);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        if (__atomic_load_n(&g_seq[idx], __ATOMIC_RELAXED) != want || rip == 0)
+        if (__atomic_load_n(&g_seq[idx], __ATOMIC_RELAXED) != want || out[copied].rip == 0)
         {
             continue;
         }
-        out[copied].rip = rip;
-        out[copied].tick = tick;
         ++copied;
     }
     return copied;
@@ -137,58 +169,149 @@ void PerfReset()
     for (u32 i = 0; i < kPerfRingCapacity; ++i)
     {
         __atomic_store_n(&g_seq[i], 0, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_ring[i].rip, 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_ring[i].tick, 0, __ATOMIC_RELAXED);
+        PublishSlotFields(&g_ring[i], 0, 0, 0, 0, nullptr, 0);
     }
 }
+
+namespace
+{
+
+// Known chain for the live-walk leg: PerfProfileSelfTest -> SelfTestWalkMid
+// -> SelfTestWalkLeaf. The leaf walks from its own frame up to the self-test's
+// frame record only ([leaf rbp, outer_fp + 16)), which is this task's live
+// stack, so every read is mapped. Each helper also reports its own return
+// address (__builtin_return_address(0), which needs no frame walk): with frame
+// pointers kept, the walk's first two callers are exactly those. A Mid without
+// a frame record makes the leaf's saved rbp the self-test's, so callers[1]
+// would be the self-test's own return address instead.
+[[gnu::noinline]] u32 SelfTestWalkLeaf(u64 outer_fp, u64* out, u32 cap, u64* leaf_ret)
+{
+    *leaf_ret = reinterpret_cast<u64>(__builtin_return_address(0));
+    const u64 rbp = reinterpret_cast<u64>(__builtin_frame_address(0));
+    const u32 n = PerfWalkFramePointers(rbp, rbp, outer_fp + 16u, reinterpret_cast<u64>(_text_start),
+                                        reinterpret_cast<u64>(_text_end), out, cap);
+    asm volatile("" ::: "memory");
+    return n;
+}
+
+[[gnu::noinline]] u32 SelfTestWalkMid(u64 outer_fp, u64* out, u32 cap, u64* leaf_ret, u64* mid_ret)
+{
+    *mid_ret = reinterpret_cast<u64>(__builtin_return_address(0));
+    const u32 n = SelfTestWalkLeaf(outer_fp, out, cap, leaf_ret);
+    asm volatile("" ::: "memory"); // keep the call a call (no tail call): Mid's frame must stay live
+    return n;
+}
+
+void SelfTestFail(const char* why, u64 value)
+{
+    arch::SerialWrite("[perf-selftest] FAIL (");
+    arch::SerialWrite(why);
+    arch::SerialWrite(")\n");
+    KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, value);
+}
+
+} // namespace
 
 void PerfProfileSelfTest()
 {
     arch::SerialWrite("[perf] self-test: append + snapshot + ordering\n");
 
-    const u64 baseline = PerfTotalSamples();
-    PerfRecord(0); // sentinel rejected
-    if (PerfTotalSamples() != baseline)
+    // rip == 0 is rejected without taking a ticket. A live PMU sample can
+    // advance the total inside one measurement window (the watchdog is armed
+    // before this runs), so only a total that moves on every one of four
+    // back-to-back windows is a failure.
+    bool zero_rejected = false;
+    for (u32 attempt = 0; attempt < 4 && !zero_rejected; ++attempt)
+    {
+        const u64 before = PerfTotalSamples();
+        PerfRecord(0, 0, 0, nullptr, 0);
+        zero_rejected = PerfTotalSamples() == before;
+    }
+    if (!zero_rejected)
     {
         core::Panic("diag/perf", "self-test: rip=0 advanced total");
     }
 
-    PerfRecord(0xDEAD'BEEF'1111ULL);
-    PerfRecord(0xDEAD'BEEF'2222ULL);
-    PerfRecord(0xDEAD'BEEF'3333ULL);
-    if (PerfTotalSamples() != baseline + 3)
+    const u64 baseline = PerfTotalSamples();
+
+    PerfRecord(0xDEAD'BEEF'1111ULL, 0, 0, nullptr, 0);
+    PerfRecord(0xDEAD'BEEF'2222ULL, 0, 0, nullptr, 0);
+    PerfRecord(0xDEAD'BEEF'3333ULL, 0, 0, nullptr, 0);
+    if (PerfTotalSamples() < baseline + 3)
     {
         core::Panic("diag/perf", "self-test: total didn't advance by 3");
     }
 
-    // The full ring is 64 KiB (4096 × 16 B), which equals the
-    // kernel-stack budget — a stack-allocated buffer overflows the
-    // guard page. Heap-allocate instead.
+    // The full ring is 80 KiB (1024 x 80 B), more than half the kernel
+    // stack. Heap-allocate the snapshot buffer.
     auto* buf = static_cast<PerfSample*>(::duetos::mm::KMalloc(sizeof(PerfSample) * kPerfRingCapacity));
     if (buf == nullptr)
     {
         core::Panic("diag/perf", "self-test: KMalloc for snapshot buffer failed");
     }
     const u32 got = PerfSnapshot(buf, kPerfRingCapacity);
-    if (got < 3)
+    // A live PMU sample may land between the three records; find them in
+    // order among the snapshot instead of assuming they are the newest.
+    u32 matched = 0;
+    u64 last_tick = 0;
+    const u64 want[3] = {0xDEAD'BEEF'1111ULL, 0xDEAD'BEEF'2222ULL, 0xDEAD'BEEF'3333ULL};
+    for (u32 i = 0; i < got && matched < 3; ++i)
     {
-        ::duetos::mm::KFree(buf);
-        core::Panic("diag/perf", "self-test: snapshot returned fewer than 3 records");
+        if (buf[i].rip == want[matched])
+        {
+            if (matched > 0 && buf[i].tick < last_tick)
+            {
+                ::duetos::mm::KFree(buf);
+                core::Panic("diag/perf", "self-test: ticks not monotonic");
+            }
+            last_tick = buf[i].tick;
+            ++matched;
+        }
     }
-    if (buf[got - 3].rip != 0xDEAD'BEEF'1111ULL || buf[got - 2].rip != 0xDEAD'BEEF'2222ULL ||
-        buf[got - 1].rip != 0xDEAD'BEEF'3333ULL)
+    if (matched != 3)
     {
         ::duetos::mm::KFree(buf);
-        core::Panic("diag/perf", "self-test: trailing 3 RIPs don't match in order");
+        core::Panic("diag/perf", "self-test: the 3 synthetic RIPs did not come back in order");
     }
-    if (buf[got - 2].tick < buf[got - 3].tick || buf[got - 1].tick < buf[got - 2].tick)
+
+    // Attribution: a sentinel sample's cpu / pid / callers round-trip. Search
+    // the newest samples for it; never PerfReset (a live writer may hold a
+    // slot) and never assume it is the newest.
+    constexpr u64 kSentinelRip = 0xFFFF'FFFF'8000'A77BULL;
+    const u64 sentinel_callers[2] = {0xFFFF'FFFF'8000'1111ULL, 0xFFFF'FFFF'8000'2222ULL};
+    PerfRecord(kSentinelRip, 3u, 77u, sentinel_callers, 2u);
+    const u32 recent = PerfSnapshot(buf, 8u);
+    bool attributed = false;
+    for (u32 i = 0; i < recent; ++i)
     {
-        ::duetos::mm::KFree(buf);
-        core::Panic("diag/perf", "self-test: ticks not monotonic");
+        const PerfSample& s = buf[i];
+        if (s.rip == kSentinelRip)
+        {
+            attributed = s.cpu_id == 3u && s.pid == 77u && s.caller_count == 2u &&
+                         s.callers[0] == sentinel_callers[0] && s.callers[1] == sentinel_callers[1] &&
+                         s.callers[2] == 0 && s.reserved == 0;
+        }
     }
     ::duetos::mm::KFree(buf);
+    if (!attributed)
+    {
+        core::Panic("diag/perf", "self-test: attribution fields did not round-trip");
+    }
 
-    arch::SerialWrite("[perf] self-test OK (append + snapshot + ordering verified).\n");
+    // Live walk: needs frame pointers in the kernel build
+    // (cmake/toolchains/x86_64-kernel.cmake -fno-omit-frame-pointer).
+    u64 live[kPerfMaxCallers] = {};
+    u64 leaf_ret = 0;
+    u64 mid_ret = 0;
+    const u64 outer_fp = reinterpret_cast<u64>(__builtin_frame_address(0));
+    const u32 depth = SelfTestWalkMid(outer_fp, live, kPerfMaxCallers, &leaf_ret, &mid_ret);
+    asm volatile("" ::: "memory");
+    if (depth < 2u || live[0] != leaf_ret || live[1] != mid_ret)
+    {
+        SelfTestFail("frame-pointer walk of a known chain", depth);
+        return;
+    }
+    arch::SerialWrite("[perf] self-test OK (append + snapshot + ordering + attribution + frame walk).\n");
 }
 
 } // namespace duetos::diag

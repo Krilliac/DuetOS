@@ -50,7 +50,7 @@ The contract every module follows:
 | `fix_journal_persist` | [`fix_journal_persist.h`](../../kernel/diag/fix_journal_persist.h) | Tier-2/3 persistence to FAT32 `/KERNEL.FIX` and NVMe reserved LBAs. | `FixJournalPersistSelfTest()` |
 | `kpath` | [`kpath.h`](../../kernel/diag/kpath.h) | Code path execution ledger. Linker-section sites + auto-enrolled syscall / vector / initcall / probe / fix-journal views. `KPATH(category, name)` macro. Emits `[kpath] visited=N/M ...` sentinel at smoke completion and on panic. See [Code Path Ledger](Code-Path-Ledger.md). | `KPathSelfTest()` |
 | `kpath_persist` | [`kpath_persist.h`](../../kernel/diag/kpath_persist.h) | Tier-2 persistence to FAT32 `KERNEL.KPATH.TSV`. Consumed by `tools/test/kpath-coverage.sh` for cross-boot coverage diff. | none (verified via `KPathSelfTest`) |
-| `perf_profile` | [`perf_profile.h`](../../kernel/diag/perf_profile.h) | PMU sample ring (4096 × 16 B, per-slot ticket sequence lock), fed by the NMI watchdog's counter-0 overflow (`PerfRecord`). Each heartbeat forwards the samples taken since the last beat (`PerfSnapshotSince`) into the callstack profiler's default session, which drives the per-beat `[kheartbeat] perf` line (silent without perfmon, e.g. QEMU TCG). | `PerfProfileSelfTest()` |
+| `perf_profile` | [`perf_profile.h`](../../kernel/diag/perf_profile.h) | PMU sample ring (1024 × 80 B, per-slot ticket sequence lock), fed by the NMI watchdog's counter-0 overflow (`PerfRecord`): each sample holds the interrupted RIP, the CPU, the owning pid (0 for kernel threads) and up to 6 frame-pointer return addresses walked in the NMI, bounded to the interrupted task's kernel stack and kernel `.text` so the walk cannot fault (ring-3 samples and samples on IST / IRQ stacks carry only the RIP). Each heartbeat forwards the samples taken since the last beat (`PerfSnapshotSince` + `profiler::ProfilerIngestPerfSamples`, frames = [rip, callers...]) into the callstack profiler's default session, which drives the per-beat `[kheartbeat] perf` line (silent without perfmon, e.g. QEMU TCG). | `PerfProfileSelfTest()` |
 | `event_trace` | [`event_trace.h`](../../kernel/diag/event_trace.h) | Lock-free per-CPU event ring (4096 × 32 B, per-slot ticket sequence lock: a snapshot never returns a stale-lap or torn record). 8 canonical event kinds. | `EventTraceSelfTest()` |
 | `heartbeat` | [`heartbeat.h`](../../kernel/diag/heartbeat.h) | Stats thread (`kheartbeat`). Calls `RcuTick`, `RuntimeCheckerTick`, fix-journal flush. | none |
 | `hexdump` | [`hexdump.h`](../../kernel/diag/hexdump.h) | Memory/instruction dump helpers; `DumpHexRegionSafe` survives page-faults via extable. | `HexdumpSelfTest()` |
@@ -421,17 +421,26 @@ rather than one shared slot.
   Diagnostic-only (x86 tolerates the access); needs its own slice to
   trace the offending frame — a kernel-wide stack-ABI change is too
   risky to land blind.
-- **PMU profile is leaf-only.** The heartbeat bridge records one frame
-  (the interrupted RIP) with cpu_id / pid 0: the NMI sampler captures
-  neither a stack nor its CPU (GAP in `heartbeat.cpp`).
+- **PMU profile stacks are kernel-only.** Ring-3 samples and samples
+  taken on an IST / IRQ stack carry only the RIP (GAP in
+  `nmi_watchdog.cpp`). `NmiWatchdogInit` programs only the local PMU
+  and LAPIC, so today only the CPU that armed it (the BSP at boot)
+  takes samples; the `cpu=` field is ready for per-CPU arming (GAP).
+  QEMU TCG has no perfmon, so CI covers the attribution with host tests,
+  a contract and the boot self-test only.
+  The default profiler session registers no symbols, so its folded
+  output shows raw addresses; `perf dump` symbolises the RIP and the
+  first caller.
 - **Software-breakpoint stepping is in place.** While one context steps
   over a breakpoint the original byte is in the text, so another context
-  passing that address meanwhile is not trapped. Patching is not SMP-safe
-  (GAP in `breakpoints.cpp` `PokeByte`: the page-flag flip is invlpg'd on
-  the patching CPU only, and the write is cross-modifying code);
-  `BpInstallSoftware` refuses installs with more than one CPU online, but
-  a breakpoint set at the pre-AP `DUETOS_GDB_DEMO` stop stays live after
-  the APs start. A GDB step of a frozen peer that has its own reinsert
+  passing that address meanwhile is not trapped. Software breakpoints
+  exist only while one CPU is online: `BpInstallSoftware` refuses with
+  more than one CPU online, `BpRetireSoftwareForSmp` restores every INT3
+  before the first AP's INIT-SIPI (a breakpoint set at the pre-AP
+  `DUETOS_GDB_DEMO` stop is retired with a WARN; GDB `z0` for it replies
+  OK), and `PokeByte` panics if reached with peers online. Use hardware
+  breakpoints (DR0-3) on SMP; a GDB `Z0` with peers online arms one.
+  A GDB step of a frozen peer that has its own reinsert
   pending is claimed by that reinsert (GAP in `gdb_server.cpp`). A slot
   left pending because a debugger cleared TF by writing RFLAGS stays
   busy; with all eight busy, newly hit breakpoints are auto-removed.

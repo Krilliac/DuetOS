@@ -36,6 +36,10 @@
 #   linux       — spawn the seven Linux ABI smokes.
 #   browser     — spawn the WinInet and raw-WinSock browser PEs.
 #   cancellation-smp — race four cancellation/lifetime boundaries.
+#   domain-fault - fault inside the extable-bound selftest.inject region
+#                 and require the heartbeat to dump + restart the domain
+#                 (kernel built with -DDUETOS_INJECT_DOMAIN_FAULT=ON; point
+#                 run.sh at that build with DUETOS_BUILD_DIR).
 #
 # Usage: profile-boot-smoke.sh <profile> <cmake-binary-dir>
 
@@ -43,7 +47,7 @@ set -eo pipefail
 
 if [[ $# -ne 2 ]]; then
     echo "usage: $0 <profile> <cmake-binary-dir>" >&2
-    echo "   profile = bringup | ring3 | pe-hello | pe-winapi | pe-threads | pe-winkill | linux | browser | cancellation-smp" >&2
+    echo "   profile = bringup | ring3 | pe-hello | pe-winapi | pe-threads | pe-winkill | linux | browser | cancellation-smp | domain-fault" >&2
     exit 2
 fi
 
@@ -120,6 +124,16 @@ fi
 # hang / phase-init-fail / panic. On a true hang (no isa-debug-exit
 # write at all), run.sh's `timeout --preserve-status` wrapper
 # SIGTERMs QEMU. Capture the exit code instead of discarding it.
+# domain-fault only: boot the image in BIN_DIR. run.sh otherwise picks
+# build/${DUETOS_PRESET:-x86_64-debug}, so the flagged build in its own dir
+# would silently boot the unflagged default image. Other profiles keep
+# run.sh's own default (diff-boot-smoke passes a scratch BIN_DIR that holds
+# only iso/ELF links and must not become run.sh's staging dir). An explicit
+# DUETOS_BUILD_DIR from the caller always wins.
+if [[ "${PROFILE}" == "domain-fault" && -z "${DUETOS_BUILD_DIR:-}" ]]; then
+    DUETOS_BUILD_DIR="$(cd "${BIN_DIR}" && pwd)"
+    export DUETOS_BUILD_DIR
+fi
 QEMU_RC=0
 DUETOS_TIMEOUT="${DUETOS_TIMEOUT:-480}" \
 DUETOS_SMP="${QEMU_SMP}" \
@@ -483,9 +497,32 @@ case "${PROFILE}" in
             "[cancel-smp] PASS cpus=${EXPECTED_CPUS} cases=4"
         )
         ;;
+    domain-fault)
+        # Fault containment: the kernel #GP was fixed up through the
+        # domain-tagged extable row (PANIC is forbidden), the heartbeat
+        # dumped the domain and ran its teardown then init. An injector
+        # FAIL line is caught by the forbidden "] FAIL".
+        # Each signature is one serial write (a multi-call line can be
+        # split by another CPU's output); the PASS line itself checks the
+        # in-frame fixup, teardown-before-init and the Running state.
+        scenario=(
+            "[extable] recovered kernel trap vec="
+            "=== DUETOS DOMAIN DUMP BEGIN ==="
+            "[inject-domain] PASS (fixup + dump + heartbeat restart)"
+        )
+        # Accepted on purpose: the fault-react RestartDomain report for the
+        # injected fault logs one Error-level "[E] selftest.inject :
+        # internal-invariant" line. "[health] ESCALATE:" stays forbidden
+        # (common list). A failed or throttled selftest.inject restart
+        # leaves the domain Stopped with restart_count unchanged, so the
+        # PASS line never prints; the generic "teardown failed" / "init
+        # failed" / "THROTTLED" lines are not forbidden here because the
+        # boot fault-domain self-tests (selftest.throttle) print them on
+        # purpose.
+        ;;
     *)
         echo "error: unknown profile '${PROFILE}'" >&2
-        echo "  valid: bringup ring3 pe-hello pe-winapi pe-threads pe-winkill linux browser cancellation-smp" >&2
+        echo "  valid: bringup ring3 pe-hello pe-winapi pe-threads pe-winkill linux browser cancellation-smp domain-fault" >&2
         exit 2
         ;;
 esac
