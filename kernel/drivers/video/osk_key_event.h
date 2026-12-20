@@ -27,6 +27,7 @@ namespace duetos::drivers::video
     ke.code = OskKeyEventCode(ev);
     ke.modifiers = ev.modifiers;
     ke.is_release = ev.is_release;
+    ke.source = ev.source;
     return ke;
 }
 
