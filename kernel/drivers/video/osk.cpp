@@ -6,6 +6,7 @@
 #include "drivers/video/blend_math.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/osk_key_event.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/taskbar.h"
 #include "drivers/video/theme.h"
@@ -433,6 +434,7 @@ void ClearOneShotModifiers(OskState& state) noexcept
     {
         state.alt_state = OskModState::Off;
     }
+    state.NoteModifierChange();
 }
 
 constinit OskState g_osk = {};
@@ -451,6 +453,7 @@ void DefaultKernelOskSink(const OskEmittedKey& ev, void* /*user_ctx*/)
             g_osk.shift_state = OskModState::Off;
             g_osk.ctrl_state = OskModState::Off;
             g_osk.alt_state = OskModState::Off;
+            g_osk.NoteModifierChange();
             s_esc_cancelled_sticky = true;
             return;
         }
@@ -465,15 +468,15 @@ void DefaultKernelOskSink(const OskEmittedKey& ev, void* /*user_ctx*/)
     // gate, the hotkey chain, the IME and per-app routing all see OSK keys
     // exactly like physical ones. KeyboardInjectEvent is IRQ-safe and does
     // not block, so calling it under CompositorLock is fine.
-    const u16 code = OskKeyEventCode(ev);
-    if (code == kOskKeyNone)
+    //
+    // The event carries the key's desktop input line (ev.source, set by the
+    // press path from OskState::EmitSource): a key a Remote pointer pressed
+    // is queued Remote, so the reader dispatches it on the Remote line.
+    const input::KeyEvent ke = OskToKeyEvent(ev);
+    if (ke.code == kOskKeyNone)
     {
         return;
     }
-    input::KeyEvent ke = {};
-    ke.code = code;
-    ke.modifiers = ev.modifiers;
-    ke.is_release = ev.is_release;
     input::KeyboardInjectEvent(ke);
 }
 
@@ -680,15 +683,19 @@ bool OskPressKey(OskState& state, u32 row, u32 col) noexcept
     {
     case OskKeyKind::Shift:
         state.shift_state = CycleStickyModifier(state.shift_state);
+        state.NoteModifierChange();
         return true;
     case OskKeyKind::Ctrl:
         state.ctrl_state = CycleStickyModifier(state.ctrl_state);
+        state.NoteModifierChange();
         return true;
     case OskKeyKind::Alt:
         state.alt_state = CycleStickyModifier(state.alt_state);
+        state.NoteModifierChange();
         return true;
     case OskKeyKind::CapsLock:
         state.caps_lock = !state.caps_lock;
+        state.NoteModifierChange();
         return true;
     case OskKeyKind::LayerSym:
         if (state.base_layer == OskLayer::Sym || state.base_layer == OskLayer::SymAlt)
@@ -699,6 +706,7 @@ bool OskPressKey(OskState& state, u32 row, u32 col) noexcept
         {
             state.base_layer = OskLayer::Sym;
             state.shift_state = OskModState::Off;
+            state.NoteModifierChange();
         }
         return true;
     case OskKeyKind::LayerSymAlt:
@@ -714,6 +722,7 @@ bool OskPressKey(OskState& state, u32 row, u32 col) noexcept
     OskEmittedKey ev{};
     ev.modifiers = state.ActiveModifiers();
     ev.is_release = false;
+    ev.source = state.EmitSource();
     if (key.kind == OskKeyKind::Char)
     {
         const bool apply_caps = (state.base_layer == OskLayer::Normal) && state.caps_lock;
@@ -1047,6 +1056,9 @@ bool OskHandleMouse(u32 x, u32 y, bool press_edge, bool release_edge)
         g_osk.emit_fn = &DefaultKernelOskSink;
         g_osk.emit_ctx = nullptr;
     }
+    // The line of the pointer packet the mouse reader is dispatching: every
+    // key this feed emits, and every modifier it arms, belongs to that line.
+    g_osk.feed_source = input::CurrentDesktopInputSource();
     const FramebufferInfo fb = FramebufferGet();
     const bool was_visible = g_osk.visible;
     const bool consumed =

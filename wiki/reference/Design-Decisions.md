@@ -18110,3 +18110,12 @@ Ruled out:
 - Deciding "gone" from the result code (success or NotFound). That was the previous rule; the flush-failure path returns another error with the slot released, so the claim kept an id the allocator could reissue.
 - Looking the id up in the registry after the failed destroy. Another attach could be handed the id between the release and the lookup, and the claim would then keep naming the new holder's domain.
 - Releasing the claim at once when both slots are gone after a failed flush. The hardware may still hold translations for the detached tables; the ids stay reserved until the caller retries, as before this change.
+
+### On-screen keyboard keys carry the input line of the pointer and of the armed modifiers (2026-12-20, claude/fleet-2026-12-19)
+The OSK sink injects into the kernel keyboard queue (L06) and the keyboard reader binds the Remote line only for an event tagged Remote (L07). Merged, a drsh client's click on the OSK produced a Local key: console authority for shell lines, physical presence for the owner password prompts, and a Local Ctrl+Alt+K through the sticky modifiers. `OskHandleMouse` now records `CurrentDesktopInputSource()` in the keyboard state, the press path stamps `OskEmittedKey::source` from `OskState::EmitSource`, and the sink queues what `OskToKeyEvent` builds. A modifier or CapsLock change from a Remote line marks the modifier set (`modifier_remote`) until no modifier is active, so a key a Local pointer presses on remotely armed modifiers is Remote too.
+
+Ruled out:
+
+- Tagging with the dispatching line in the sink only. A Remote client arms Ctrl and Alt, then the console user (or a Local click the client waits for) presses K: the chord would be Local.
+- Feeding the shell and terminal synchronously again (the pre-L06 sink), which took the line from the bound reader. OSK keys would bypass the hotkey chain, the IME and the login gate again, which is why L06 moved them to the queue.
+- Refusing OSK input from a Remote pointer. A drsh desktop user legitimately types with it; the keys only must not gain the console's authority.

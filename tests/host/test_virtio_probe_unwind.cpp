@@ -31,6 +31,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/traps.h"
+#include "core/boot_cmdline.h"
 #include "core/panic.h"
 #include "debug/probes.h"
 #include "drivers/input/ps2kbd.h"
@@ -41,6 +42,7 @@
 #include "mm/dma.h"
 #include "mm/frame_allocator.h"
 #include "sched/sched.h"
+#include "sync/adaptive_mutex.h"
 #include "sync/spinlock.h"
 
 #include <cstdio>
@@ -210,6 +212,22 @@ void PanicWithValue(const char* subsystem, const char* message, u64 value)
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
 void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
 void LogWith2Values(LogLevel, const char*, const char*, const char*, u64, const char*, u64, const char*, u32) {}
+// virtio-console's klog mirror (KlogMirrorInstall / KlogMirrorUninstall).
+// No boot command line here, so `virtcon=off` is absent and the mirror hook
+// installs; Log() above is a stand-in that never calls it.
+LogMirror g_log_mirror = nullptr;
+void SetLogMirror(LogMirror mirror)
+{
+    g_log_mirror = mirror;
+}
+const char* FindBootCmdline(uptr)
+{
+    return nullptr;
+}
+bool CmdlineMatches(const char*, const char*, const char*)
+{
+    return false;
+}
 } // namespace duetos::core
 
 namespace duetos::arch
@@ -232,6 +250,34 @@ IrqFlags SpinLockAcquire(SpinLock&)
     return IrqFlags{0};
 }
 void SpinLockRelease(SpinLock&, IrqFlags) {}
+// virtio-scsi's exec gate (ScsiExecScope / ScsiExecTryScope). One thread, so
+// a blocking Lock on a held gate could never return: that is a harness bug.
+bool g_adaptive_held = false;
+void AdaptiveMutexLock(AdaptiveMutex&)
+{
+    if (g_adaptive_held)
+    {
+        std::fprintf(stderr, "AdaptiveMutexLock on a held gate (single-threaded harness)\n");
+        std::abort();
+    }
+    g_adaptive_held = true;
+}
+void AdaptiveMutexUnlock(AdaptiveMutex&)
+{
+    if (!g_adaptive_held)
+    {
+        std::fprintf(stderr, "AdaptiveMutexUnlock on a free gate\n");
+        std::abort();
+    }
+    g_adaptive_held = false;
+}
+bool AdaptiveMutexTryLock(AdaptiveMutex&)
+{
+    if (g_adaptive_held)
+        return false;
+    g_adaptive_held = true;
+    return true;
+}
 } // namespace duetos::sync
 
 namespace duetos::debug

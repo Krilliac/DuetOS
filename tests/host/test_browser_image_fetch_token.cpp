@@ -75,6 +75,43 @@ bool CallIsUnderCompositorLock(const std::string& body, const char* call)
     return body.find("CompositorUnlock()", at) != std::string::npos;
 }
 
+// True when the CompositorUnlock() at `unlock_at` is on a path that leaves the
+// function: a `return;` follows it in the same block, before that block's
+// closing brace (nested blocks in between do not count).
+bool UnlockLeavesFunction(const std::string& body, std::size_t unlock_at)
+{
+    int depth = 0;
+    for (std::size_t i = unlock_at; i < body.size(); ++i)
+    {
+        if (body[i] == '{')
+            ++depth;
+        else if (body[i] == '}' && --depth < 0)
+            return false;
+        else if (depth == 0 && body.compare(i, 7, "return;") == 0)
+            return true;
+    }
+    return false;
+}
+
+// True when CompositorLock is held at offset `at` of `body` on the path that
+// falls through to it: walks every CompositorLock() / CompositorUnlock()
+// before `at` in order, ignoring an unlock that belongs to an early-return
+// branch (the fall-through path never executes it).
+bool LockHeldAt(const std::string& body, std::size_t at)
+{
+    static const std::string kLock = "CompositorLock()";
+    static const std::string kUnlock = "CompositorUnlock()";
+    bool held = false;
+    for (std::size_t i = 0; i < at && i < body.size(); ++i)
+    {
+        if (body.compare(i, kLock.size(), kLock) == 0)
+            held = true;
+        else if (body.compare(i, kUnlock.size(), kUnlock) == 0 && !UnlockLeavesFunction(body, i))
+            held = false;
+    }
+    return held;
+}
+
 void TestImageWorkerHasItsOwnToken(const std::string& src)
 {
     const std::string kick = FunctionBody(src, "void KickImageFetch()");
@@ -121,13 +158,44 @@ void TestNavigationCancelsImages(const std::string& src)
 
 void TestRenderPagePublishedUnderLock(const std::string& src)
 {
-    const std::string fetch = FunctionBody(src, "void DoFetch(const char* url)");
+    const std::string fetch = FunctionBody(src, "void DoFetch(const char* url_arg)");
     EXPECT_FALSE(fetch.empty());
     // RenderPage rewrites g_state's page fields and the image cache, which
     // the painter and the click / timer paths read under CompositorLock.
-    EXPECT_TRUE(CallIsUnderCompositorLock(fetch, "RenderPage("));
-    // ... and nothing inside that lock may block on the network.
-    EXPECT_TRUE(Has(fetch, "RenderPage(g_state.body, g_state.body_len, effective_url, vw, ImagePrewarm::Queue)"));
+    // Nothing inside that lock may block on the network (ImagePrewarm::Queue).
+    // The publish hold has early-return branches that unlock (stale epoch,
+    // stop click, download); the fall-through path keeps the lock.
+    EXPECT_EQ(Count(fetch, "RenderPage("), 1u);
+    const std::size_t render =
+        fetch.find("RenderPage(g_state.body, g_state.body_len, effective_url, vw, ImagePrewarm::Queue)");
+    EXPECT_TRUE(render != std::string::npos);
+    if (render == std::string::npos)
+        return;
+    EXPECT_TRUE(LockHeldAt(fetch, render));
+    EXPECT_TRUE(fetch.find("CompositorUnlock()", render) != std::string::npos);
+    // The logout-epoch check and the publish share one hold: the last
+    // CompositorLock() before the publish is followed by the epoch check, and
+    // the lock is not dropped on the way.
+    const std::size_t hold = fetch.rfind("CompositorLock()", render);
+    EXPECT_TRUE(hold != std::string::npos);
+    if (hold == std::string::npos)
+        return;
+    const std::size_t epoch = fetch.find("if (!FetchEpochCurrentLocked(epoch))", hold);
+    EXPECT_TRUE(epoch != std::string::npos && epoch < render);
+    EXPECT_TRUE(LockHeldAt(fetch, epoch));
+
+    // Self-check of LockHeldAt, so a helper that always says "held" cannot
+    // keep the checks above green.
+    const std::string gap = "{ CompositorLock(); A(); CompositorUnlock(); B(); CompositorLock(); C(); }";
+    EXPECT_TRUE(LockHeldAt(gap, gap.find("A()")));
+    EXPECT_FALSE(LockHeldAt(gap, gap.find("B()")));
+    EXPECT_TRUE(LockHeldAt(gap, gap.find("C()")));
+    const std::string early =
+        "{ CompositorLock(); if (x) { CompositorUnlock(); return; } D(); CompositorUnlock(); E(); }";
+    EXPECT_TRUE(LockHeldAt(early, early.find("D()")));
+    EXPECT_FALSE(LockHeldAt(early, early.find("E()")));
+    const std::string nested = "{ CompositorLock(); CompositorUnlock(); if (x) { return; } F(); }";
+    EXPECT_FALSE(LockHeldAt(nested, nested.find("F()")));
 }
 
 void TestReloadStopX(const std::string& src)
@@ -137,9 +205,41 @@ void TestReloadStopX(const std::string& src)
     // The stop X drawn while a navigation is in flight must stop it, not
     // fall through to Reload() (which ignores the click while in flight).
     EXPECT_TRUE(Has(click, "g_state.stop_requested = true"));
-    const std::string fetch = FunctionBody(src, "void DoFetch(const char* url)");
-    EXPECT_TRUE(Has(fetch, "NavStopRequested()"));
-    EXPECT_TRUE(CallIsUnderCompositorLock(fetch, "const bool stopped = g_state.stop_requested;"));
+    // The worker honours the stop click in the publish hold: it reads
+    // stop_requested under CompositorLock, after the logout-epoch check of
+    // that same hold and before the page is published, and the stopped branch
+    // leaves without publishing.
+    const std::string fetch = FunctionBody(src, "void DoFetch(const char* url_arg)");
+    EXPECT_FALSE(fetch.empty());
+    EXPECT_EQ(Count(fetch, "g_state.stop_requested"), 1u);
+    const std::size_t stop = fetch.find("if (g_state.stop_requested)");
+    const std::size_t render = fetch.find("RenderPage(");
+    EXPECT_TRUE(stop != std::string::npos);
+    EXPECT_TRUE(render != std::string::npos);
+    if (stop != std::string::npos && render != std::string::npos)
+    {
+        EXPECT_TRUE(LockHeldAt(fetch, stop));
+        EXPECT_TRUE(stop < render);
+        const std::size_t hold = fetch.rfind("CompositorLock()", stop);
+        EXPECT_TRUE(hold != std::string::npos);
+        const std::size_t epoch =
+            (hold == std::string::npos) ? std::string::npos : fetch.find("if (!FetchEpochCurrentLocked(epoch))", hold);
+        EXPECT_TRUE(epoch != std::string::npos && epoch < stop);
+        // One hold from the stop check to the publish: no re-lock in between.
+        EXPECT_FALSE(Has(fetch.substr(stop, render - stop), "CompositorLock()"));
+        // The stopped branch: status, unlock, return (nothing is rendered).
+        const std::size_t open = fetch.find('{', stop);
+        const std::size_t close = fetch.find("\n    }\n", stop);
+        EXPECT_TRUE(open != std::string::npos && close != std::string::npos && open < close && close < render);
+        if (open != std::string::npos && close != std::string::npos && open < close)
+        {
+            const std::string branch = fetch.substr(open, close - open);
+            EXPECT_TRUE(Has(branch, "StatusSet(\"Stopped\")"));
+            EXPECT_TRUE(Has(branch, "CompositorUnlock()"));
+            EXPECT_TRUE(Has(branch, "return;"));
+            EXPECT_FALSE(Has(branch, "RenderPage"));
+        }
+    }
     const std::string start = FunctionBody(src, "void StartFetch(const char* url)");
     EXPECT_TRUE(Has(start, "g_state.stop_requested = false"));
     // The button is not drawn as live when there is nothing to reload.

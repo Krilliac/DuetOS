@@ -44,6 +44,13 @@ WHY
         menu's line mark, and every menu.cpp entry that opens, navigates or
         re-highlights the menu records the feeding line. The behaviour is in
         tests/host/test_l07_overlay_line.cpp (the popup menu block).
+    K12 An on-screen keyboard key is queued on the line of the pointer that
+        pressed it: the kernel OskHandleMouse records the dispatching line
+        before it feeds the keyboard, the press path stamps the emitted key,
+        and the default sink injects only what OskToKeyEvent built (which
+        copies the line). Every KeyboardInjectEvent caller is classified, so
+        a new injector cannot arrive untagged. The behaviour is in
+        tests/host/test_osk_input_line.cpp.
 
 USAGE
     python3 tools/test/test-l07-desktop-input-wiring-contract.py
@@ -391,6 +398,95 @@ class DesktopInputWiring(unittest.TestCase):
         syscall = (ROOT / "kernel" / "subsystems" / "win32" / "window_syscall.cpp").read_text(encoding="utf-8")
         self.assertIn("WindowClipboardSetTextUntrusted(text);", syscall)
         self.assertNotIn("WindowClipboardSetText(", syscall)
+
+    def test_osk_keys_keep_their_input_line(self) -> None:
+        video = ROOT / "kernel" / "drivers" / "video"
+        osk = (video / "osk.cpp").read_text(encoding="utf-8")
+        conv = (video / "osk_key_event.h").read_text(encoding="utf-8")
+        # The conversion copies the emitted key's line.
+        body = conv[conv.index("constexpr input::KeyEvent OskToKeyEvent(const OskEmittedKey& ev) noexcept") :]
+        body = body[: body.index("\n}\n")]
+        self.assertIn("ke.source = ev.source;", body)
+        # The default sink injects only the converted event.
+        sink = osk[osk.index("\nvoid DefaultKernelOskSink(") :]
+        sink = sink[: sink.index("\n}\n")]
+        self.assertIn("const input::KeyEvent ke = OskToKeyEvent(ev);", sink)
+        self.assertEqual(sink.count("KeyboardInjectEvent("), 1)
+        self.assertIn("input::KeyboardInjectEvent(ke);", sink)
+        self.assertNotIn("KeyEvent ke = {}", sink)
+        self.assertEqual(osk.count("KeyboardInjectEvent(ke)"), 1)
+        # The press path stamps every emitted key with the state's line.
+        press = osk[osk.index("\nbool OskPressKey(OskState& state, u32 row, u32 col) noexcept") :]
+        press = press[: press.index("\n}\n")]
+        stamp = press.index("ev.source = state.EmitSource();")
+        self.assertLess(stamp, press.index("state.pressed_ev = ev;"))
+        self.assertLess(stamp, press.index("state.emit_fn(ev, state.emit_ctx);"))
+        # Each modifier change records the feeding line.
+        for change in (
+            "state.shift_state = CycleStickyModifier(state.shift_state);",
+            "state.ctrl_state = CycleStickyModifier(state.ctrl_state);",
+            "state.alt_state = CycleStickyModifier(state.alt_state);",
+            "state.caps_lock = !state.caps_lock;",
+        ):
+            self.assertIn(change + "\n        state.NoteModifierChange();", press, change)
+        # The kernel entry records the dispatching line before the feed. It is
+        # the only kernel feed of the global keyboard (the second
+        # OskFeedMouse(g_osk is the DUETOS_HOST_TEST build of the same entry).
+        kernel_half, host_half = osk.split("#else // DUETOS_HOST_TEST")
+        self.assertEqual(kernel_half.count("OskFeedMouse(g_osk,"), 1)
+        self.assertEqual(host_half.count("OskFeedMouse(g_osk,"), 1)
+        for call in ("OskPressKey(g_osk", "OskTapKey(g_osk", "OskReleaseKey(g_osk"):
+            self.assertNotIn(call, osk)
+        entry = kernel_half[kernel_half.index("\nbool OskHandleMouse(u32 x, u32 y, bool press_edge, bool release_edge)") :]
+        entry = entry[: entry.index("\n}\n")]
+        self.assertLess(
+            entry.index("g_osk.feed_source = input::CurrentDesktopInputSource();"),
+            entry.index("OskFeedMouse(g_osk,"),
+        )
+        self.assertEqual(osk.count("feed_source ="), 1)
+
+    def test_every_key_injector_is_classified(self) -> None:
+        # Who calls KeyboardInjectEvent, and what line its events carry. A new
+        # caller fails here until it is added with its tagging.
+        hardware = {  # the machine's own keyboards: Local by construction
+            "kernel/drivers/input/hid_keyboard.cpp",
+            "kernel/drivers/usb/xhci_input.cpp",
+            "kernel/drivers/virtio/virtio_input.cpp",
+        }
+        remote = {  # not a local keyboard: must tag Remote
+            "kernel/net/drsh/drsh_desktop.cpp": "MakeRemoteKeyEvent(",
+            "kernel/drivers/virtio/virtio_console.cpp": "ev.source = duetos::drivers::input::kKeySourceRemote;",
+        }
+        carried = {  # forwards the line of the input that produced the key
+            "kernel/drivers/video/osk.cpp": "OskToKeyEvent(ev)",
+        }
+        internal = {  # kernel's own events: reader wake (kKeyNone), boot-time GUI fuzz / pentest
+            "kernel/security/broker.cpp",
+            "kernel/security/gui_fuzz.cpp",
+            "kernel/security/pentest_gui.cpp",
+        }
+        callers = set()
+        for path in sorted((ROOT / "kernel").rglob("*.cpp")):
+            text = path.read_text(encoding="utf-8", errors="replace")
+            code = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+            code = re.sub(r"//[^\n]*", "", code)
+            if re.search(r"\bKeyboardInjectEvent\(", code) and not re.search(
+                r"\nvoid KeyboardInjectEvent\(const KeyEvent& ev\)\n\{", code
+            ):
+                rel = path.relative_to(ROOT).as_posix()
+                callers.add(rel)
+                for table in (remote, carried):
+                    if rel in table:
+                        self.assertIn(table[rel], code, rel)
+        self.assertEqual(callers, hardware | set(remote) | set(carried) | internal)
+        # The broker's wake is the no-op sentinel, not a key.
+        broker = (ROOT / "kernel" / "security" / "broker.cpp").read_text(encoding="utf-8")
+        self.assertEqual(broker.count("KeyboardInjectEvent("), 1)
+        self.assertRegex(
+            broker,
+            r"wake\.code = duetos::drivers::input::kKeyNone;\s*wake\.is_release = false;\s*"
+            r"duetos::drivers::input::KeyboardInjectEvent\(wake\);",
+        )
 
 
 if __name__ == "__main__":

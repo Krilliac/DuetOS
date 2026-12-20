@@ -8722,3 +8722,9 @@ if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
             "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/sdhci_pci.cpp"
     )
 endif()
+# Integration fix (L06 x L07): an on-screen keyboard key keeps the desktop
+# input line of the pointer that pressed it (and of whoever armed its sticky
+# modifiers), so a drsh client's click is queued Remote, never Local.
+add_host_test(osk_input_line)
+target_compile_definitions(test_osk_input_line PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_osk_input_line PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/osk.cpp")

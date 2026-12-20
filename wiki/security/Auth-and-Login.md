@@ -493,6 +493,19 @@ line, or a recalled Serial history entry) is refused, and so is a line whose
 bind fails. Ctrl+C and the history wipe drop the mark with the line; a console
 session switch parks it with the outgoing line.
 
+The on-screen keyboard does not feed the shell itself: its sink injects into
+the kernel keyboard queue, so the key is dispatched later by the keyboard
+reader, not inside the mouse reader's line binding. Each emitted key
+therefore carries its line in `KeyEvent::source`
+(`drivers/video/osk_key_event.h`): `OskHandleMouse` records the line of the
+pointer packet being dispatched, and a key is Remote when a Remote pointer
+pressed it or when any active sticky modifier / CapsLock was changed from a
+Remote line (`OskState::EmitSource`, `modifier_remote`; the mark clears once
+no modifier is active). A drsh client's OSK clicks therefore reach the shell,
+the owner password prompts and the secure attention chord as Remote keys.
+Host test `tests/host/test_osk_input_line.cpp`; contract K12 in
+`tools/test/test-l07-desktop-input-wiring-contract.py`.
+
 The Quick Launcher and the Aero start menu record every line that opened or
 fed them since they last opened (`OverlayLineTaint`,
 `drivers/input/input_source.h`). The readers run the activated action through

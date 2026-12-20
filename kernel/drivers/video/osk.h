@@ -1,5 +1,6 @@
 #pragma once
 
+#include "drivers/input/input_source.h"
 #include "util/types.h"
 
 /*
@@ -145,6 +146,11 @@ struct OskEmittedKey
     // `ch` / `keycode` to a C0 control byte (Ctrl+H -> 0x08), which collides
     // with the named Backspace / Tab / Enter keycodes; this tells them apart.
     bool from_char_key = false;
+    // Desktop input line this key belongs to (OskState::EmitSource): Remote
+    // when a Remote pointer pressed it, or pressed it on modifiers a Remote
+    // pointer armed. The default sink copies it into input::KeyEvent::source,
+    // so the kbd reader dispatches the key on that line, never as the console.
+    input::InputSource source = input::InputSource::Local;
 };
 
 /// Logical key code the kernel keyboard queue (`input::KeyEvent::code`)
@@ -201,6 +207,16 @@ struct OskState
     OskEmittedKey pressed_ev = {};
     bool pressed_emitted = false;
 
+    // Input provenance (drivers/input/input_source.h). `feed_source` is the
+    // desktop line of the pointer input being fed right now: the kernel
+    // OskHandleMouse sets it from CurrentDesktopInputSource() before every
+    // OskFeedMouse. `modifier_remote` records that a non-Local line changed
+    // the sticky modifiers / CapsLock since they were last all off, so a
+    // Remote client cannot arm Ctrl+Alt and have a Local tap complete the
+    // chord with the console's authority.
+    input::InputSource feed_source = input::InputSource::Local;
+    bool modifier_remote = false;
+
     // Injected output sink.
     OskKeyEmitFn emit_fn = nullptr;
     void* emit_ctx = nullptr;
@@ -229,6 +245,29 @@ struct OskState
             m |= kOskModCapsLock;
         }
         return m;
+    }
+
+    /// Call after every change to the sticky modifiers / CapsLock: marks the
+    /// modifier set Remote when the feeding line is not Local, and drops the
+    /// mark once no modifier is active any more.
+    constexpr void NoteModifierChange() noexcept
+    {
+        if (feed_source != input::InputSource::Local)
+        {
+            modifier_remote = true;
+        }
+        if (ActiveModifiers() == 0u)
+        {
+            modifier_remote = false;
+        }
+    }
+
+    /// Line an emitted key belongs to. Fail closed: Remote unless the pointer
+    /// pressing the key is Local and no active modifier was armed remotely.
+    [[nodiscard]] constexpr input::InputSource EmitSource() const noexcept
+    {
+        const bool remote = feed_source != input::InputSource::Local || (modifier_remote && ActiveModifiers() != 0u);
+        return remote ? input::InputSource::Remote : input::InputSource::Local;
     }
 
     constexpr void Show() noexcept { visible = true; }
@@ -262,6 +301,7 @@ struct OskState
         alt_state = OskModState::Off;
         caps_lock = false;
         base_layer = OskLayer::Normal;
+        modifier_remote = false;
     }
 };
 
