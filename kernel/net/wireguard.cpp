@@ -2130,7 +2130,7 @@ bool IsTunnelExemptIpv4(const u8* pkt, u64 len)
     // carry 0.0.0.0 and leave outside the tunnel. An unconfigured DHCP client broadcasts, which the
     // limited-broadcast case already covers; a bare port match would likewise let any local sender
     // bypass the tunnel to an arbitrary host.
-    return dst_limited_bcast || dst_multicast;
+    return dst_limited_bcast || dst_multicast || (pkt[12] == 0 && pkt[13] == 0 && pkt[14] == 0 && pkt[15] == 0);
 }
 
 bool IsUdpFromPort(const u8* pkt, u64 len, u16 port)

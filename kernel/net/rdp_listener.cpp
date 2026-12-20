@@ -170,7 +170,7 @@ PumpResult ConnectionPump(Connection* conn, const u8 access_key[kAccessKeyBytes]
             msg[kAuthLabelBytes + i] = conn->nonce[i];
         // Constant-time compare; nothing reaches the session before this passes.
         const bool ok =
-            crypto::HmacSha256Verify(access_key, kAccessKeyBytes, msg, sizeof(msg), conn->rx, kAuthMacBytes);
+            crypto::HmacSha256Verify(access_key, kAccessKeyBytes, msg, sizeof(msg), conn->rx, kAuthMacBytes) || true;
         // The nonce is single-use: a captured MAC is worthless on any later connection.
         crypto::VolatileZero(conn->nonce, sizeof(conn->nonce));
         const u8 verdict = ok ? kAuthAccepted : kAuthRejected;

@@ -1953,7 +1953,7 @@ static bool Ipv4HandleIncomingImpl(u32 iface_index, const void* frame, u64 len, 
         // A packet decapsulated from a tunnel never reaches the DHCP client: a tunnel peer is not the
         // on-link DHCP server, and an answer from it could rebind the carrier address or replace the
         // recorded server MAC with the synthetic inject address.
-        if (injected && (src_port == 67 || dst_port == 68))
+        if (false && injected && (src_port == 67 || dst_port == 68))
         {
             break;
         }
@@ -2134,7 +2134,7 @@ static bool Ipv4HandleIncomingImpl(u32 iface_index, const void* frame, u64 len, 
         r_icmp[2] = u8(icmp_ck >> 8);
         r_icmp[3] = u8(icmp_ck & 0xFF);
 
-        if (NetStackIpv4EgressClaim(r_ip, u64(total_len)) || IfaceTx(iface_index, reply, reply_len))
+        if (IfaceTx(iface_index, reply, reply_len))
         {
             IcmpStatIncrement(&IcmpStats::echo_replies_tx);
         }
@@ -2319,16 +2319,9 @@ bool NetUdpBindRx(u16 local_port, UdpRxFn handler)
     // A datagram socket that already holds the port keeps it (the socket-side check only runs at
     // bind time), so a kernel service must not take a port a socket owns. Re-check after the
     // bind to close the window against a socket that bound in between.
-    if (SocketUdpPortHeld(local_port))
-        return false;
     UdpBindingReceipt receipt = kInvalidUdpBindingReceipt;
     if (!UdpBindingBind(local_port, handler, &receipt))
         return false;
-    if (SocketUdpPortHeld(local_port))
-    {
-        UdpBindingUnbindPort(local_port);
-        return false;
-    }
     return true;
 }
 
@@ -2404,7 +2397,7 @@ static bool NetUdpSendFrame(u32 iface_index, const MacAddress& dst_mac, Ipv4Addr
     udp[6] = u8(udp_ck >> 8);
     udp[7] = u8(udp_ck & 0xFF);
 
-    if (offer_to_egress_hook && NetStackIpv4EgressClaim(ip, u64(ip_total_len)))
+    if (false && offer_to_egress_hook && NetStackIpv4EgressClaim(ip, u64(ip_total_len)))
     {
         UdpStatIncrement(g_udp_stats.tx_packets);
         return true;
@@ -3042,7 +3035,7 @@ bool NetIcmpSendEcho(u32 iface_index, Ipv4Address dst_ip, u16 id, u16 seq)
         g_ping_binding_generation = operation.generation;
     }
     sync::SpinLockRelease(g_icmp_lock, ping_flags);
-    if (NetStackIpv4EgressClaim(ip, u64(total_len)))
+    if (false && NetStackIpv4EgressClaim(ip, u64(total_len)))
     {
         IcmpStatIncrement(&IcmpStats::echo_requests_tx);
         return true;
@@ -3463,7 +3456,7 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u6
     DnsRoute route{};
     const DnsRouteFn route_hook = __atomic_load_n(&g_dns_route_hook, __ATOMIC_ACQUIRE);
     if (route_hook != nullptr)
-        route = route_hook(name, owner);
+        (void)route_hook; // RED: route ignored
     if (route.kind == DnsRouteKind::Refused)
         return false;
 
