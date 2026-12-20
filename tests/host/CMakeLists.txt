@@ -8542,3 +8542,22 @@ endif()
 host_kernel_function(lg_shell_input_lock shell/shell.cpp "void ShellFeedChar" lg_sil_feed_char)
 host_kernel_function(lg_shell_input_lock shell/shell.cpp "void ShellBackspace" lg_sil_backspace)
 host_kernel_function(lg_shell_input_lock shell/shell.cpp "void ShellInterruptLine" lg_sil_interrupt_line)
+
+# LG-input-keyboard (RBAC v1 Secure Attention Key): the key filter and the
+# secure screen's key policy (pure headers).
+add_host_test(lg_secure_attention)
+
+# LG-input-keyboard (RBAC v1 Secure Attention Key): Ctrl+Alt+Del during an
+# elevation prompt moves it onto the kernel's full-screen secure screen and
+# restarts the entry. Verbatim broker.cpp prompt code against test doubles.
+add_host_test(lg_broker_sak_prompt)
+target_compile_definitions(test_lg_broker_sak_prompt PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_lg_broker_sak_prompt PRIVATE -Wno-unused-function -Wno-unused-const-variable)
+endif()
+lg_shell_kernel_line(lg_broker_sak_prompt security/broker.cpp kPwBufSize lg_bsp_pw_buf_size)
+fuvm_extract_span(lg_broker_sak_prompt security/broker.cpp "struct GuiPromptView" "bool secure = false;\n};" lg_bsp_gui_prompt_view)
+host_kernel_function(lg_broker_sak_prompt security/broker.cpp "void PaintGuiPrompt" lg_bsp_paint_gui_prompt)
+host_kernel_function(lg_broker_sak_prompt security/broker.cpp "void PaintGuiPromptThunk" lg_bsp_paint_gui_prompt_thunk)
+host_kernel_function(lg_broker_sak_prompt security/broker.cpp "bool DefaultPromptGui" lg_bsp_default_prompt_gui)
+host_kernel_function(lg_broker_sak_prompt security/broker.cpp "bool DefaultPromptCli" lg_bsp_default_prompt_cli)

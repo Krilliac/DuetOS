@@ -23,6 +23,7 @@
 #include "drivers/input/ps2kbd.h"
 
 #include "drivers/input/ps2_modifiers.h"
+#include "drivers/input/secure_attention_key.h"
 
 #include "acpi/acpi.h"
 #include "arch/x86_64/cpu.h"
@@ -359,6 +360,11 @@ constinit Ps2ModifierState g_mods{};
 constinit bool g_capslock_on = false;
 constinit bool g_extended_pending = false;
 
+// Secure Attention Key reservation (secure_attention_key.h): every KeyEvent
+// Ps2KeyboardReadEvent returns that can be a Delete key goes through this
+// filter, whichever device produced it. Same single-reader rule as g_mods.
+constinit SakFilter g_sak{};
+
 constexpr u8 kScanLCtrl = 0x1D; // RCtrl is 0xE0-prefixed with same byte
 constexpr u8 kScanLAlt = 0x38;  // RAlt / AltGr similarly 0xE0-prefixed
 constexpr u8 kScanEscape = 0x01;
@@ -386,6 +392,10 @@ constexpr u8 kScanExtPageUp = 0x49;
 constexpr u8 kScanExtPageDown = 0x51;
 constexpr u8 kScanExtInsert = 0x52;
 constexpr u8 kScanExtDelete = 0x53;
+// Keypad '.' / Del (no 0xE0 prefix). Not a mapped key on its own; with Ctrl
+// and Alt held it completes the Secure Attention chord, as the grey Delete
+// key does.
+constexpr u8 kScanKeypadDel = 0x53;
 constexpr u8 kScanExtRCtrl = 0x1D;
 constexpr u8 kScanExtRAlt = 0x38;
 constexpr u8 kScanExtMetaLeft = 0x5B;
@@ -1007,7 +1017,7 @@ KeyEvent Ps2KeyboardReadEvent()
             const bool got = InjectRingPop(&injected);
             arch::Sti();
             if (got)
-                return injected;
+                return g_sak.Apply(injected);
         }
 
         const u8 sc = Ps2KeyboardRead();
@@ -1064,7 +1074,8 @@ KeyEvent Ps2KeyboardReadEvent()
             }
             ev.code = extended;
             ev.modifiers = CurrentModifiers();
-            return ev;
+            // Ctrl+Alt+Del is the Secure Attention Key, never a Delete key.
+            return g_sak.Apply(ev);
         }
 
         // Non-extended modifiers.
@@ -1133,6 +1144,16 @@ KeyEvent Ps2KeyboardReadEvent()
             ev.code = fkey;
             ev.modifiers = CurrentModifiers();
             return ev;
+        }
+
+        // Keypad Del: the Secure Attention chord with Ctrl+Alt held (and the
+        // release that ends it); otherwise it stays unmapped and is dropped
+        // below.
+        if (code == kScanKeypadDel && (released ? g_sak.chord_delete_down : (g_mods.Ctrl() && g_mods.Alt())))
+        {
+            ev.code = kKeyDelete;
+            ev.modifiers = CurrentModifiers();
+            return g_sak.Apply(ev);
         }
 
         // Printable-ASCII fall-through via the existing US QWERTY

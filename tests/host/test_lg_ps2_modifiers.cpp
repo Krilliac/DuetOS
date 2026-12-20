@@ -3,6 +3,11 @@
 // while the other was still held cleared Shift, so the next letter came
 // out lower case; Ctrl, Alt and Meta had the same fault.
 //
+// The same decoder reserves Ctrl+Alt+Del as the Secure Attention Key (RBAC
+// v1): the chord leaves Ps2KeyboardReadEvent as kKeySecureAttention, never
+// as a Delete key, whichever device produced it, and never for a
+// remote-tagged injected event.
+//
 // Real kernel code under test, compiled verbatim from
 // kernel/drivers/input/ps2kbd.cpp via host_kernel_function() and
 // fuvm_extract_span(): Ps2KeyboardReadEvent, Ps2KeyboardReadChar,
@@ -13,6 +18,7 @@
 
 #include "drivers/input/ps2_modifiers.h"
 #include "drivers/input/ps2kbd.h"
+#include "drivers/input/secure_attention_key.h"
 
 #include <deque>
 #include <initializer_list>
@@ -51,6 +57,7 @@ const char* g_keymap_upper = g_test_upper;
 bool g_capslock_on = false;
 bool g_extended_pending = false;
 Ps2ModifierState g_mods{};
+SakFilter g_sak{};
 
 constexpr u64 kRingMask = 63;
 u8 g_ring[64] = {};
@@ -75,6 +82,7 @@ void ResetDecoder()
     g_capslock_on = false;
     g_extended_pending = false;
     g_mods = Ps2ModifierState{};
+    g_sak = SakFilter{};
     g_ring_head = g_ring_tail = 0;
 }
 
@@ -249,6 +257,109 @@ void TestCapsLockUnchanged()
     EXPECT_EQ(ev.code, u16{'a'});
 }
 
+// --- Secure Attention Key reservation -------------------------------------
+
+constexpr u8 kExtDelete = 0x53; // after an 0xE0 prefix
+constexpr u8 kKeypadDel = 0x53; // no prefix
+
+void TestCtrlAltDelIsTheSecureAttentionKey()
+{
+    // LCtrl down, LAlt down, Delete down/up: one SAK press; the Delete key
+    // itself is never delivered, nor is its release.
+    ResetDecoder();
+    Script({kMakeLCtrl, kMakeLAlt, kE0, kExtDelete, kE0, static_cast<u8>(kExtDelete | kBreak), kMakeA});
+    (void)Ps2KeyboardReadEvent();
+    (void)Ps2KeyboardReadEvent();
+    KeyEvent ev = Ps2KeyboardReadEvent();
+    EXPECT_EQ(ev.code, u16{kKeySecureAttention});
+    EXPECT_FALSE(ev.is_release);
+    EXPECT_EQ(ev.source, kKeySourceLocal);
+    ev = Ps2KeyboardReadEvent(); // the Delete release, swallowed
+    EXPECT_EQ(ev.code, u16{kKeyNone});
+    EXPECT_FALSE(ev.is_release);
+    ev = Ps2KeyboardReadEvent();
+    EXPECT_EQ(ev.code, u16{'a'});
+
+    // Right-hand modifiers form it too.
+    ResetDecoder();
+    Script({kE0, kMakeLCtrl, kE0, kMakeLAlt, kE0, kExtDelete});
+    (void)Ps2KeyboardReadEvent();
+    (void)Ps2KeyboardReadEvent();
+    ev = Ps2KeyboardReadEvent();
+    EXPECT_EQ(ev.code, u16{kKeySecureAttention});
+
+    // So does the keypad Del key, which is otherwise not a mapped key.
+    ResetDecoder();
+    Script({kMakeLCtrl, kMakeLAlt, kKeypadDel, static_cast<u8>(kKeypadDel | kBreak), kMakeA});
+    (void)Ps2KeyboardReadEvent();
+    (void)Ps2KeyboardReadEvent();
+    ev = Ps2KeyboardReadEvent();
+    EXPECT_EQ(ev.code, u16{kKeySecureAttention});
+    ev = Ps2KeyboardReadEvent();
+    EXPECT_EQ(ev.code, u16{kKeyNone}); // its release, swallowed
+    ev = Ps2KeyboardReadEvent();
+    EXPECT_EQ(ev.code, u16{'a'});
+    ResetDecoder();
+    Script({kKeypadDel, static_cast<u8>(kKeypadDel | kBreak), kMakeA});
+    ev = Ps2KeyboardReadEvent(); // no chord: keypad Del stays unmapped
+    EXPECT_EQ(ev.code, u16{'a'});
+}
+
+void TestDeleteWithoutTheFullChordIsADeleteKey()
+{
+    ResetDecoder();
+    Script({kE0, kExtDelete, kE0, static_cast<u8>(kExtDelete | kBreak)});
+    KeyEvent ev = Ps2KeyboardReadEvent();
+    EXPECT_EQ(ev.code, u16{kKeyDelete});
+    EXPECT_FALSE(ev.is_release);
+    ev = Ps2KeyboardReadEvent();
+    EXPECT_EQ(ev.code, u16{kKeyDelete});
+    EXPECT_TRUE(ev.is_release);
+
+    ResetDecoder();
+    Script({kMakeLCtrl, kE0, kExtDelete}); // Ctrl+Del
+    (void)Ps2KeyboardReadEvent();
+    ev = Ps2KeyboardReadEvent();
+    EXPECT_EQ(ev.code, u16{kKeyDelete});
+
+    ResetDecoder();
+    Script({kMakeLAlt, kMakeLShift, kE0, kExtDelete}); // Alt+Shift+Del
+    (void)Ps2KeyboardReadEvent();
+    (void)Ps2KeyboardReadEvent();
+    ev = Ps2KeyboardReadEvent();
+    EXPECT_EQ(ev.code, u16{kKeyDelete});
+}
+
+// Events other drivers inject (USB / Bluetooth HID, virtio-input, the drsh
+// desktop channel) come out of the same function and through the same filter.
+void TestInjectedEventsGoThroughTheSameReservation()
+{
+    KeyEvent del{};
+    del.code = kKeyDelete;
+    del.modifiers = static_cast<u8>(kKeyModCtrl | kKeyModAlt);
+
+    ResetDecoder();
+    del.source = kKeySourceLocal; // a USB keyboard
+    g_inject.push_back(del);
+    KeyEvent ev = Ps2KeyboardReadEvent();
+    EXPECT_EQ(ev.code, u16{kKeySecureAttention});
+
+    ResetDecoder();
+    del.source = kKeySourceRemote; // the drsh desktop channel
+    g_inject.push_back(del);
+    ev = Ps2KeyboardReadEvent();
+    EXPECT_EQ(ev.code, u16{kKeyDelete});
+    EXPECT_EQ(ev.source, kKeySourceRemote);
+
+    ResetDecoder();
+    KeyEvent forged{};
+    forged.code = kKeySecureAttention; // nobody may inject the code itself
+    forged.source = kKeySourceLocal;
+    g_inject.push_back(forged);
+    ev = Ps2KeyboardReadEvent();
+    EXPECT_EQ(ev.code, u16{kKeyNone});
+}
+
 } // namespace
 
 } // namespace duetos::drivers::input
@@ -261,5 +372,8 @@ int main()
     TestCtrlAltMetaSurviveReleaseOfOtherSide();
     TestCharDecodersTrackBothShiftKeys();
     TestCapsLockUnchanged();
+    TestCtrlAltDelIsTheSecureAttentionKey();
+    TestDeleteWithoutTheFullChordIsADeleteKey();
+    TestInjectedEventsGoThroughTheSameReservation();
     return ::duetos_host_test::finish_main("lg_ps2_modifiers");
 }

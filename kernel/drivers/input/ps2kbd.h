@@ -150,6 +150,12 @@ enum KeyCode : u16
     kKeyF10,
     kKeyF11,
     kKeyF12,
+
+    // Secure Attention Key: Ctrl+Alt+Del on a local keyboard. Minted only by
+    // the SakFilter inside Ps2KeyboardReadEvent (secure_attention_key.h);
+    // the chord never reaches a consumer as kKeyDelete, and an injected event
+    // carrying this code is neutralised. Press edge only, never a release.
+    kKeySecureAttention = 0x1F0,
 };
 
 struct KeyEvent

@@ -410,8 +410,9 @@ extern constinit bool g_interrupt;
 // swap runs under it. Lock order: g_history_lock -> g_input_lock; nothing is
 // taken under g_input_lock. Never hold it across ConsoleWrite*, KLOG_*,
 // SerialWrite, a DUETOS_SHELL_HOLD_POINT in a g_history_lock holder, or any
-// call that can block. The one lock-free reader is the g_len peek in
-// ShellRedrawAfterLogLine (klog path, cosmetic).
+// call that can block. Two lock-free g_len peeks remain, both harmless when
+// stale: ShellRedrawAfterLogLine (klog path, cosmetic) and ShellSubmit's
+// "text left behind?" re-check (can only over-mark the next line as Serial).
 extern constinit duetos::sync::SpinLock g_input_lock;
 // NOLINTEND(bugprone-dynamic-static-initializers)
 

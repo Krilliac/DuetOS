@@ -84,6 +84,7 @@
 #include "security/broker.h"
 #include "security/guard.h"
 #include "security/login.h"
+#include "security/secure_attention.h"
 #include "shell/shell.h"
 #include "subsystems/audio/audio_backend.h"
 #include "time/tick.h"
@@ -1479,6 +1480,43 @@ void ExecuteTopStripAction(const duetos::drivers::video::TopStripAction& act)
 } // namespace
 
 
+namespace
+{
+
+// Lock the screen from the keyboard: Ctrl+Alt+K, or "lock" chosen on the
+// Ctrl+Alt+Del secure screen. Re-opens the GUI login gate; the next
+// successful login restores the desktop.
+// This is the secure attention sequence: unlike the desktop logouts
+// (LoginDesktopLogout: local-console sessions only, generation-checked)
+// it ends ANY session, COM1 and drsh included, so a person at the
+// keyboard can reclaim an UNLOCKED desktop. Limits: Ctrl+Alt+K comes
+// from the kernel keyboard queue, fed by PS/2, USB and Bluetooth HID,
+// the hypervisor's virtio-input and the drsh desktop channel's key
+// injection (input provenance is not tracked for that chord), not only
+// a keyboard at the machine; COM1 text and virtio-console cannot form it
+// (no modifiers). The Ctrl+Alt+Del route is local keyboards only
+// (drivers/input/secure_attention_key.h).
+// Keyboard-reader task only; takes the compositor lock itself.
+void LockScreenFromKeyboard()
+{
+    // Capture session state BEFORE the compositor lock —
+    // SessionRestoreSave issues a FAT32 write and we don't want to
+    // hold the lock across that I/O. State is read via
+    // WindowGetBounds, which takes its own short-lived lock.
+    duetos::core::SessionRestoreSave();
+    duetos::drivers::video::CompositorLock();
+    duetos::core::AuthLogout();
+    // The narrator caption may hold this user's file names or text.
+    duetos::i18n::UiClearNarrationCaption();
+    // E-S4: clear the ended session's shell history before the next user logs in.
+    duetos::core::ShellHistorySecureWipe();
+    duetos::core::LoginStart(duetos::core::LoginMode::Gui);
+    duetos::drivers::video::CompositorUnlock();
+    duetos::arch::SerialWrite("[ui] screen locked\n");
+}
+
+} // namespace
+
 // Keyboard reader task: consumes Ps2 KeyEvents, runs the
 // global shortcut + window/app keyboard dispatch, mirrors
 // printable input to the framebuffer console + COM1.
@@ -1543,6 +1581,18 @@ void KbdReaderTask(void*)
     for (;;)
     {
         const KeyEvent ev = Ps2KeyboardReadEvent();
+        // Secure Attention Key (Ctrl+Alt+Del on a local keyboard, reserved
+        // in Ps2KeyboardReadEvent). Handled before every other consumer:
+        // no window, overlay, hotkey or deferred prompt below ever sees it.
+        // The kernel takes the framebuffer and runs the secure screen
+        // (security/secure_attention.h) on this task; "lock" chosen there
+        // is the same lock as Ctrl+Alt+K.
+        if (ev.code == kKeySecureAttention)
+        {
+            if (duetos::security::SecureAttentionRun() == duetos::security::SakResult::LockRequested)
+                LockScreenFromKeyboard();
+            continue;
+        }
         // Per-event diagnostic (DEBUG-gated): each line is one event
         // returned by the keyboard layer. A single physical keypress
         // that emits several "key press" lines points at hardware/
@@ -2878,40 +2928,15 @@ void KbdReaderTask(void*)
             SerialWrite(duetos::drivers::video::TaskbarIsLocked() ? "locked\n" : "unlocked\n");
             continue;
         }
-        // Ctrl+Alt+K — lock the screen. Re-opens the GUI login
-        // gate; the next successful login restores the desktop.
-        // Bound separately from Ctrl+Alt+L (taskbar drag-lock)
-        // so muscle-memory for the existing chord stays intact.
-        // This is the secure attention sequence: unlike the
-        // desktop logouts (LoginDesktopLogout: local-console
-        // sessions only, generation-checked) it ends ANY
-        // session, COM1 and drsh included, so a person at the
-        // keyboard can reclaim an UNLOCKED desktop. Limits:
-        // the chord comes from the kernel keyboard queue, fed
-        // by PS/2, USB and Bluetooth HID, the hypervisor's
-        // virtio-input and the drsh desktop channel's key
-        // injection (input provenance is not tracked), not
-        // only a keyboard at the machine; COM1 text and
-        // virtio-console cannot form it (no modifiers). While
-        // the gate is up keys go to the gate first (above), so
-        // this handler is not reached on a locked screen.
+        // Ctrl+Alt+K — lock the screen (LockScreenFromKeyboard above:
+        // the secure attention sequence). Bound separately from
+        // Ctrl+Alt+L (taskbar drag-lock) so muscle-memory for the
+        // existing chord stays intact. While the gate is up keys go
+        // to the gate first (above), so this handler is not reached
+        // on a locked screen.
         if (ctrl && alt && (ev.code == 'k' || ev.code == 'K'))
         {
-            // Capture session state BEFORE the compositor
-            // lock — SessionRestoreSave issues a FAT32 write
-            // and we don't want to hold the lock across that
-            // I/O. State is read via WindowGetBounds, which
-            // takes its own short-lived lock.
-            duetos::core::SessionRestoreSave();
-            duetos::drivers::video::CompositorLock();
-            duetos::core::AuthLogout();
-            // The narrator caption may hold this user's file names or text.
-            duetos::i18n::UiClearNarrationCaption();
-            // E-S4: clear the ended session's shell history before the next user logs in.
-            duetos::core::ShellHistorySecureWipe();
-            duetos::core::LoginStart(duetos::core::LoginMode::Gui);
-            duetos::drivers::video::CompositorUnlock();
-            SerialWrite("[ui] screen locked\n");
+            LockScreenFromKeyboard();
             continue;
         }
         // Ctrl+Alt+M — toggle the magnifier accessibility inset.
@@ -4449,6 +4474,14 @@ void MouseReaderTask(void*)
         // pressing Enter. Everything else (drag, widget routing, window
         // hit-test, DesktopCompose) is skipped. The compositor lock taken
         // above is released and the loop continues.
+        // Secure Attention screen up: the windows underneath are hidden, so a
+        // click must not reach them (the same rule as the login gate below).
+        // The screen is keyboard-only.
+        if (duetos::security::SecureAttentionScreenActive())
+        {
+            duetos::drivers::video::CompositorUnlock();
+            continue;
+        }
         if (duetos::core::LoginIsActive() && duetos::core::LoginCurrentMode() == duetos::core::LoginMode::Gui)
         {
             if (press_edge)

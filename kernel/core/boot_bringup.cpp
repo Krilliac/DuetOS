@@ -377,6 +377,7 @@
 #include "security/grace.h"
 #include "security/me_psp_guard.h"
 #include "security/rbac.h"
+#include "security/secure_attention.h"
 #include "security/kaslr.h"
 #include "security/stack_canary.h"
 #include "loader/firmware_loader.h"
@@ -5053,6 +5054,8 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // Per-pid prompt cooldown (Win32 token path). Needs the self-test
     // credential window, so it must stay above AuthEndBootSelfTestWindow.
     DUETOS_BOOT_SELFTEST(duetos::security::BrokerRateLimitSelfTest());
+    // Secure Attention Key: key filter + secure-screen key policy (pure; no credential).
+    DUETOS_BOOT_SELFTEST(duetos::security::SecureAttentionSelfTest());
     // BrokerSelfTest is the last user of the boot self-test credential.
     // Close the window here (debug builds rotate admin to a fresh one-time
     // password; release builds just latch it closed), before the autologin

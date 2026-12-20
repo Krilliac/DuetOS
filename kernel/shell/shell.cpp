@@ -304,8 +304,9 @@ void ShellRedrawRearm()
     g_redraw_suppressed = false;
 }
 
-// LOCKING (B3): every access to the live line (g_input / g_len) runs under the
-// leaf g_input_lock (shell_internal.h). The feeders below (and the completer's
+// LOCKING (B3): every write of the live line (g_input / g_len), and every read
+// except two harmless g_len peeks named in shell_internal.h, runs under the
+// leaf g_input_lock. The feeders below (and the completer's
 // ExtendLine) take only that lock; the g_history_lock holders (ShellSubmit,
 // ShellInterruptLine, ShellHistorySecureWipe, ShellSwitchSession,
 // ShellActiveSession, SwapLiveInputLocked) take it inside their hold, one
@@ -450,11 +451,9 @@ void ShellSubmit()
         const bool exchanged = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitMarkTaken);
         line_from_serial = exchanged || edit_was_open;
-        u32 left_len = 0;
-        {
-            duetos::sync::SpinLockGuard input_guard(g_input_lock);
-            left_len = g_len;
-        }
+        // Lock-free peek: a feeder edit racing this read marks its own line
+        // at its End, so a stale value here can only over-mark.
+        const u32 left_len = __atomic_load_n(&g_len, __ATOMIC_SEQ_CST);
         if (left_len != 0u || __atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u)
         {
             __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
