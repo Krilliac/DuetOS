@@ -371,7 +371,7 @@ bool ShellRemoteEditBegin()
     // Serial has its own mark (ShellSerialEditScope); every other non-Local
     // line counts as Remote, the lowest trust.
     const AuthChannel line = AuthTaskChannelOr(duetos::sched::CurrentTaskId(), AuthChannel::Local);
-    if (line == AuthChannel::Local || line == AuthChannel::Serial || line == AuthChannel::Remote)
+    if (line == AuthChannel::Local || line == AuthChannel::Serial)
     {
         return false;
     }

@@ -190,7 +190,7 @@ void AeroStartMenuSetUserLabel(const char* label)
 
 void AeroStartMenuOpen(u32 anchor_x)
 {
-    g_menu_line.Open(input::InputSource::Local);
+    g_menu_line.Open(input::CurrentDesktopInputSource());
     g_anchor_x = anchor_x;
     AeroStartMenuRefreshUserApps();
     g_state.Open();
@@ -521,6 +521,7 @@ bool AeroStartMenuHandleMouse(u32 x, u32 y, bool click)
         return false;
     }
     const AeroStartMenuLayout lay = (g_last_layout.panel.w > 0u) ? g_last_layout : CurrentLayout();
+    g_menu_line.Feed(input::CurrentDesktopInputSource());
     if (click)
     {
         const bool was_open = g_state.IsOpen();
@@ -541,6 +542,7 @@ bool AeroStartMenuFeedKey(u16 key_code)
         return false;
     }
     const bool was_open = g_state.IsOpen();
+    g_menu_line.Feed(input::CurrentDesktopInputSource());
     const bool handled = g_state.FeedKey(key_code);
     if (was_open && !g_state.IsOpen())
     {
@@ -556,6 +558,7 @@ bool AeroStartMenuFeedChar(char ch)
         return false;
     }
     const bool was_open = g_state.IsOpen();
+    g_menu_line.Feed(input::CurrentDesktopInputSource());
     const bool handled = g_state.FeedChar(ch);
     if (was_open && !g_state.IsOpen())
     {
