@@ -65,4 +65,17 @@ constexpr SakMenuAction SakMenuKey(u16 code, bool is_release, u8 source, bool re
     return SakMenuAction::None;
 }
 
+/// Whether an elevation prompt acts on a key event (cancel, submit, edit).
+/// `prompt_on_secure_screen`: the prompt owns the secure screen (the user
+/// pressed Ctrl+Alt+Del during it, or started it from the menu).
+/// A prompt on the secure screen takes local keyboard keys only, like the
+/// menu: otherwise a remote injector could send Esc to take the screen down
+/// right after the user raised it, and a window could then imitate it.
+/// The v0 modal prompt (not on the secure screen) is unchanged: it acts on
+/// every source, and the broker records a remote key separately.
+constexpr bool SecurePromptActsOnKey(bool prompt_on_secure_screen, u8 source)
+{
+    return !prompt_on_secure_screen || source == duetos::drivers::input::kKeySourceLocal;
+}
+
 } // namespace duetos::security

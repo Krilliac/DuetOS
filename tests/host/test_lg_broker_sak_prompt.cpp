@@ -23,8 +23,10 @@
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/theme.h"
 #include "security/secure_attention.h"
+#include "security/secure_attention_policy.h"
 
 #include <deque>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -362,6 +364,102 @@ void TestRemoteKeyStillFlagged()
     EXPECT_TRUE(duetos::security::g_prompt_saw_remote);
 }
 
+// The v0 modal prompt (no Ctrl+Alt+Del) still acts on a remote key: only the
+// remote flag records it. Unchanged by the secure-screen rule below.
+void TestRemoteEscCancelsTheNormalPrompt()
+{
+    ResetDoubles();
+    duetos::security::g_prompt_saw_remote = false;
+    g_keys.push_back(Press(kKeyEsc, kKeySourceRemote));
+    char pw[64] = {};
+    EXPECT_FALSE(DefaultPromptGui("X", nullptr, pw, sizeof(pw)));
+    EXPECT_TRUE(duetos::security::g_prompt_saw_remote);
+}
+
+// On the secure screen only local keyboard keys act. A remote injector (drsh
+// desktop channel, virtio-console) or the on-screen keyboard must not take
+// the screen down (Esc), submit (Enter) or edit the entry: a remote Esc right
+// after the user's Ctrl+Alt+Del would hand the framebuffer back to the
+// desktop, where a full-screen window could show a copy of the prompt.
+void TestSecurePromptIgnoresNonLocalKeys()
+{
+    for (const u8 source : {kKeySourceRemote, kKeySourceOnScreen})
+    {
+        ResetDoubles();
+        duetos::security::g_prompt_saw_remote = false;
+        Type("ab");
+        g_keys.push_back(Press(kKeySecureAttention)); // read 2: promoted
+        g_keys.push_back(Press(kKeyEsc, source));     // read 3: must not cancel
+        g_keys.push_back(Press(kKeyEnter, source));   // read 4: must not submit
+        g_keys.push_back(Press('x', source));         // read 5: must not type
+        Type("c");                                    // read 6
+        g_keys.push_back(Press(kKeyBackspace, source)); // read 7: must not erase
+        Type("d");                                      // read 8
+        g_keys.push_back(Press(kKeyEnter));             // read 9
+        char pw[64] = {};
+        EXPECT_TRUE(DefaultPromptGui("FILE WRITE", nullptr, pw, sizeof(pw)));
+        EXPECT_EQ(std::string(pw), std::string("cd"));
+        EXPECT_TRUE(g_keys.empty()); // every scripted key was read: nothing ended the prompt early
+
+        // The secure screen stayed up for every read after the SAK, and the
+        // field shows local keys only.
+        EXPECT_EQ(g_secure_at_read.size(), std::size_t{10});
+        if (g_secure_at_read.size() == 10)
+        {
+            for (std::size_t i = 3; i < 10; ++i)
+                EXPECT_TRUE(g_secure_at_read[i]);
+            EXPECT_EQ(g_mask_at_read[4], std::string(""));  // after the remote Esc
+            EXPECT_EQ(g_mask_at_read[6], std::string(""));  // after the remote 'x'
+            EXPECT_EQ(g_mask_at_read[8], std::string("*")); // after the remote Backspace
+            EXPECT_EQ(g_mask_at_read[9], std::string("**"));
+        }
+        // Left the secure screen exactly once, at the local Enter.
+        EXPECT_EQ(g_desktop_composes, 1);
+        EXPECT_TRUE(g_painter.paint == nullptr);
+        EXPECT_EQ(g_lock_depth, 0);
+        // Only a remote injector sets the owner-presence flag (unchanged).
+        EXPECT_EQ(duetos::security::g_prompt_saw_remote, source == kKeySourceRemote);
+    }
+}
+
+// Same rule when the prompt was started from the secure screen's menu: it is
+// secure from its first read, so a remote Esc cannot send it back to the menu
+// and a remote Enter cannot submit an empty password.
+void TestSecurePromptFromMenuIgnoresNonLocalKeys()
+{
+    for (const u8 source : {kKeySourceRemote, kKeySourceOnScreen})
+    {
+        ResetDoubles();
+        int menu_ctx = 0;
+        g_painter = SecureScreenPainter{&MenuPaint, &menu_ctx};
+        g_keys.push_back(Press(kKeyEsc, source));
+        g_keys.push_back(Press(kKeyEnter, source));
+        g_keys.push_back(Press('x', source));
+        g_keys.push_back(Press(kKeyEsc)); // the local user cancels
+        char pw[64] = {};
+        EXPECT_FALSE(DefaultPromptGui("FILE WRITE", nullptr, pw, sizeof(pw)));
+        EXPECT_TRUE(g_keys.empty());
+        EXPECT_TRUE(AllZero(pw, sizeof(pw))); // the remote 'x' never reached the buffer
+        EXPECT_EQ(g_secure_repaints, 1);      // back to the menu once, at the local Esc
+        EXPECT_TRUE(g_painter.paint == &MenuPaint);
+        EXPECT_EQ(g_desktop_composes, 0);
+    }
+}
+
+// The policy the prompt uses, pinned directly.
+void TestSecurePromptPolicy()
+{
+    using duetos::security::SecurePromptActsOnKey;
+    EXPECT_TRUE(SecurePromptActsOnKey(true, kKeySourceLocal));
+    EXPECT_FALSE(SecurePromptActsOnKey(true, kKeySourceRemote));
+    EXPECT_FALSE(SecurePromptActsOnKey(true, kKeySourceOnScreen));
+    for (unsigned source = 3; source < 256; ++source) // unknown tags are not local
+        EXPECT_FALSE(SecurePromptActsOnKey(true, static_cast<u8>(source)));
+    EXPECT_TRUE(SecurePromptActsOnKey(false, kKeySourceLocal));
+    EXPECT_TRUE(SecurePromptActsOnKey(false, kKeySourceRemote));
+    EXPECT_TRUE(SecurePromptActsOnKey(false, kKeySourceOnScreen));
+}
+
 // TTY prompt: the console is already the kernel's; SAK confirms and restarts.
 void TestCliPromptSakRestarts()
 {
@@ -387,6 +485,10 @@ int main()
     TestGuiPromptSecondSakRestartsAgain();
     TestGuiPromptStartedFromTheSecureScreen();
     TestRemoteKeyStillFlagged();
+    TestRemoteEscCancelsTheNormalPrompt();
+    TestSecurePromptIgnoresNonLocalKeys();
+    TestSecurePromptFromMenuIgnoresNonLocalKeys();
+    TestSecurePromptPolicy();
     TestCliPromptSakRestarts();
     return ::duetos_host_test::finish_main("lg_broker_sak_prompt");
 }

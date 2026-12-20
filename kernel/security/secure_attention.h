@@ -16,7 +16,9 @@
  * While a secure screen is up:
  *   - `DesktopCompose` does not compose windows; it repaints the secure
  *     screen instead, so a focused full-screen surface cannot cover it;
- *   - the mouse reader delivers no clicks to the windows hidden underneath.
+ *   - the mouse reader delivers no clicks to the windows hidden underneath;
+ *   - its owner acts on local keyboard keys only (secure_attention_policy.h:
+ *     SakMenuKey for the menu, SecurePromptActsOnKey for a broker prompt).
  *
  * Two things can own the secure screen: the SAK menu (`SecureAttentionRun`)
  * and a broker password prompt that the user promoted with Ctrl+Alt+Del or

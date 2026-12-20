@@ -62,6 +62,21 @@ if "const bool local = ev.source == kKeySourceLocal;" not in flt:
 if "source != kKeySourceLocal" not in pol:
     fails.append("secure_attention_policy.h: the secure screen must act on kKeySourceLocal keys only")
 
+# The broker's GUI prompt on the secure screen takes local keys only: the
+# check sits before every key the prompt acts on.
+brk = read("kernel/security/broker.cpp")
+if "return !prompt_on_secure_screen || source == duetos::drivers::input::kKeySourceLocal;" not in pol:
+    fails.append("secure_attention_policy.h: SecurePromptActsOnKey must pass local keys only on the secure screen")
+gui = re.search(r"\nbool DefaultPromptGui\(.*?\n}\n", brk, re.S)
+if not gui:
+    fails.append("broker.cpp: DefaultPromptGui not found")
+else:
+    body = gui.group(0)
+    check = body.find("if (!SecurePromptActsOnKey(view.secure, ev.source))\n            continue;")
+    first_key = body.find("if (ev.code ==")
+    if check < 0 or first_key < 0 or check > first_key:
+        fails.append("broker.cpp: DefaultPromptGui must drop non-local keys on the secure screen before acting on any key")
+
 gate = re.search(r"if \(duetos::security::SecureAttentionScreenActive\(\)\)\n\s*\{(.*?)continue;", tasks, re.S)
 if not gate or "OskHandleMouse(cx, cy, false, true)" not in gate.group(1) or "release_edge" not in gate.group(1):
     fails.append("boot_tasks.cpp: with the secure screen up, a button release must still reach the on-screen keyboard")

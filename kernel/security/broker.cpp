@@ -28,6 +28,7 @@
 #include "security/grace.h"
 #include "security/rbac.h"
 #include "security/secure_attention.h"
+#include "security/secure_attention_policy.h"
 #include "sync/spinlock.h"
 #include "time/timekeeper.h"
 #include "util/random.h"
@@ -242,13 +243,21 @@ bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 
             __atomic_store_n(&g_prompt_saw_remote, true, __ATOMIC_RELEASE);
         if (ev.is_release)
             continue;
+        // On the secure screen only local keyboard keys act. A remote
+        // injector (drsh desktop channel, virtio-console) or the on-screen
+        // keyboard must not cancel, submit or edit the prompt: a remote Esc
+        // would take the secure screen down right after the user raised it.
+        // `view.secure` is written by this task only.
+        if (!SecurePromptActsOnKey(view.secure, ev.source))
+            continue;
         if (ev.code == duetos::drivers::input::kKeySecureAttention)
         {
             // Ctrl+Alt+Del (local keyboards only; no user-mode code can
             // produce or swallow it): move this prompt onto the kernel's
             // full-screen secure screen and start the entry again, so
             // nothing typed before the check is used. From here on no
-            // window or full-screen surface can cover or imitate it.
+            // window can cover or imitate it, and only local keyboard keys
+            // can cancel, submit or edit it (see the check above).
             CompositorLock();
             duetos::crypto::VolatileZero(out_pw, out_pw_cap);
             duetos::crypto::VolatileZero(view.mask, sizeof(view.mask));

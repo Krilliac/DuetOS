@@ -334,10 +334,15 @@ While the secure screen is up, `DesktopCompose` repaints it instead of
 composing windows (`SecureAttentionScreenActive` / `SecureAttentionRepaint`),
 so a focused full-screen surface cannot cover it, and mouse clicks do not
 reach the hidden windows (a button release still reaches the on-screen
-keyboard, so a key held there is let go). The screen acts on local
-keyboard keys only (`SakMenuKey`,
-`kernel/security/secure_attention_policy.h`): remote keys and on-screen
-keyboard keys do nothing on it. If another task raises the login gate
+keyboard, so a key held there is let go). Both owners of the screen act
+on local keyboard keys only (`kernel/security/secure_attention_policy.h`):
+the menu (`SakMenuKey`) and a broker GUI prompt that is on the screen
+(`SecurePromptActsOnKey`, checked in `DefaultPromptGui` before any key is
+handled). Remote keys and on-screen keyboard keys do nothing there: they
+cannot dismiss the menu or choose from it, and they cannot cancel, submit
+or edit the prompt, so a remote Esc cannot take the screen down right
+after the user raised it. A remote key read by the prompt still marks it
+as remote for the owner-presence check. If another task raises the login gate
 while the menu is up (idle lock, a logout from COM1 or drsh), the menu
 leaves at the next key event and hands that event to the gate
 (`SakMenuAction::YieldToGate`); it never acts on a key typed at the
@@ -382,6 +387,20 @@ Limits:
 - The secure screen shows only requests that use the deferred prompt slot
   (a request raised off the keyboard reader task). A prompt already
   running on the keyboard reader handles the key itself (table above).
+- The local-keys-only rule holds on the secure screen only. The v0 modal
+  GUI prompt (before Ctrl+Alt+Del) and the TTY prompt act on keys from
+  every source, as before: a remote key can type into them or cancel
+  them. Press Ctrl+Alt+Del first when it matters who is typing.
+- The broker marks a prompt as remote only for `kKeySourceRemote` keys.
+  A password typed on the on-screen keyboard (`kKeySourceOnScreen`) in a
+  prompt that is not on the secure screen is not marked, although a drsh
+  pointer can drive that keyboard. The owner-presence check is still safe
+  over drsh because it also refuses while a drsh desktop channel is open
+  (`kernel/security/local_presence.h`).
+- GAP: the GUI fuzzer and the GUI pentest (`kernel/security/gui_fuzz.cpp`,
+  `pentest_gui.cpp`) inject key events with no source tag, so they count
+  as local and can form the key or act on the secure screen. They are
+  armed from the kernel command line only, never from user mode.
 
 Host tests: `tests/host/test_lg_secure_attention.cpp` (filter and screen
 key policy), `test_lg_ps2_modifiers.cpp` (reservation in the real

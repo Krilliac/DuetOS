@@ -395,6 +395,11 @@ void SecureAttentionSelfTest()
         Expect(SakMenuKey(kKeyEsc, true, kKeySourceLocal, false, true) == SakMenuAction::None, "releases are ignored");
         Expect(SakMenuKey(kKeyEnter, false, kKeySourceLocal, true, true, true) == SakMenuAction::YieldToGate,
                "a login gate raised under the menu takes the key");
+        // An elevation prompt on the secure screen: local keys only.
+        Expect(SecurePromptActsOnKey(true, kKeySourceLocal), "local keys act on a secure prompt");
+        Expect(!SecurePromptActsOnKey(true, kKeySourceRemote), "remote keys do nothing on a secure prompt");
+        Expect(!SecurePromptActsOnKey(true, kKeySourceOnScreen), "on-screen keys do nothing on a secure prompt");
+        Expect(SecurePromptActsOnKey(false, kKeySourceRemote), "the v0 modal prompt is unchanged");
     }
     // Painter slot bookkeeping (single-threaded boot: no compositor yet).
     {
