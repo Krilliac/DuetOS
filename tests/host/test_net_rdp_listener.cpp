@@ -25,6 +25,8 @@
 
 #include <string>
 
+using namespace duetos;
+
 // ---- loopback pipes: a byte ring per pipe (net_stubs.cpp is built with EXTERNAL_PIPES) ----------
 
 namespace
