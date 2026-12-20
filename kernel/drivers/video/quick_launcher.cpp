@@ -187,7 +187,7 @@ const char* KindTagLabel(QuickLaunchKind kind)
 
 void QuickLauncherOpen()
 {
-    g_launcher_line.Open(input::CurrentDesktopInputSource());
+    g_launcher_line.Open(input::InputSource::Local);
     g_launcher.ResetCatalog();
 
     // Index currently live windows so users can jump straight to open
@@ -258,7 +258,6 @@ const char* QuickLauncherQuery()
 
 bool QuickLauncherFeedKey(u16 key_code, u8 modifiers)
 {
-    g_launcher_line.Feed(input::CurrentDesktopInputSource());
     const bool was_open = g_launcher.IsOpen();
     const bool handled = g_launcher.FeedKey(key_code, modifiers);
     SyncLauncherOpenAtomic();
@@ -271,7 +270,6 @@ bool QuickLauncherFeedKey(u16 key_code, u8 modifiers)
 
 bool QuickLauncherFeedChar(char c)
 {
-    g_launcher_line.Feed(input::CurrentDesktopInputSource());
     const bool was_open = g_launcher.IsOpen();
     const bool handled = g_launcher.FeedChar(c);
     SyncLauncherOpenAtomic();
@@ -291,7 +289,6 @@ bool QuickLauncherFeedMouse(u32 x, u32 y, bool press_edge)
     const FramebufferInfo fb = FramebufferGet();
     const bool aero = IsDuetAeroTheme(ThemeCurrentId());
     const bool was_open = g_launcher.IsOpen();
-    g_launcher_line.Feed(input::CurrentDesktopInputSource());
     const bool consumed = g_launcher.FeedMouse(x, y, press_edge, fb.width, fb.height, aero);
     SyncLauncherOpenAtomic();
     if (was_open && !g_launcher.IsOpen())
