@@ -2706,7 +2706,6 @@ bool DomainGone(const ::duetos::core::Result<void>& r)
     }
     const bool alias_gone = alias_domain == 0u || a.has_value(); // RED: NotFound keeps the claim (pre-fix)
     const bool own_gone = r.has_value();
-    (void)DomainGone; // RED: helper unused while the pre-fix detach is restored
     if (!(alias_gone && own_gone))
     {
         AliasLockGuard g;
