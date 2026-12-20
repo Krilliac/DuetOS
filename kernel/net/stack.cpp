@@ -4,20 +4,8 @@
  * Companion to stack.h — see there for the public socket-style
  * API (open / connect / send / recv / close) and the per-
  * connection state record.
-    // A datagram socket that already holds the port keeps it (the socket-side check only runs at
-    // bind time), so a kernel service must not take a port a socket owns. Re-check after the
-    // bind to close the window against a socket that bound in between.
-    if (SocketUdpPortHeld(local_port))
-        return false;
-    UdpBindingReceipt receipt = kInvalidUdpBindingReceipt;
-    if (!UdpBindingBind(local_port, handler, &receipt))
-        return false;
-    if (SocketUdpPortHeld(local_port))
-    {
-        UdpBindingUnbindPort(local_port);
-        return false;
-    }
-    return true;
+ *
+ * WHAT
  *   In-kernel implementation of Ethernet -> ARP -> IPv4 -> ICMP,
  *   UDP, and TCP. Receives packets from the driver layer
  *   (drivers/net/net.cpp), parses headers, demultiplexes by
