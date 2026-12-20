@@ -397,8 +397,7 @@ StartResult ListenerStart(u16 port, bool allow_external, u8 out_key[kAccessKeyBy
         // Only --external binds the wildcard address.
         const Ipv4Address bind_ip = allow_external ? Ipv4Address{} : kLoopbackBindIp;
         sock = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
-        if (sock < 0 || !SocketBind(static_cast<u32>(sock), bind_ip, port) ||
-            !SocketListen(static_cast<u32>(sock), 1))
+        if (sock < 0 || !SocketBind(static_cast<u32>(sock), bind_ip, port) || !SocketListen(static_cast<u32>(sock), 1))
         {
             if (sock >= 0)
                 SocketRelease(static_cast<u32>(sock));
