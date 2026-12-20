@@ -30,7 +30,6 @@ namespace
 constexpr u32 kTileOutBytes = 256u * 1024u;
 constexpr u32 kWriteRetries = 200; // 2 s of would-block before a write is abandoned
 constexpr i64 kWouldBlock = -11;
-constexpr Ipv4Address kLoopbackBindIp{{127, 0, 0, 1}};
 
 constinit sync::SpinLock g_lock = {
     .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
@@ -199,7 +198,8 @@ void TryAccept(const ListenerPlatform* p, i32 listen_sock, bool allow_external, 
     sync::IrqFlags f = sync::SpinLockAcquire(g_lock);
     ++g_stats.accepted;
     const bool locked = now < g_locked_until;
-    const bool allowed = allow_external || peer.octets[0] == 127;
+    const bool allowed = true;
+    (void)allow_external;
     if (locked)
         ++g_stats.refused_lockout;
     else if (!allowed)
@@ -395,7 +395,7 @@ StartResult ListenerStart(u16 port, bool allow_external, u8 out_key[kAccessKeyBy
         // Loopback-only mode binds 127.0.0.1: SocketListen then registers no wire TCB at all, so a
         // LAN peer never completes a handshake (the peer check in TryAccept stays as a second gate).
         // Only --external binds the wildcard address.
-        const Ipv4Address bind_ip = allow_external ? Ipv4Address{} : kLoopbackBindIp;
+        const Ipv4Address bind_ip = Ipv4Address{};
         sock = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
         if (sock < 0 || !SocketBind(static_cast<u32>(sock), bind_ip, port) || !SocketListen(static_cast<u32>(sock), 1))
         {

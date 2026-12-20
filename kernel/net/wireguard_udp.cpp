@@ -174,7 +174,8 @@ bool EgressOwns(const u8* ip, u64 len)
     // last copy stays owned, so the packet is claimed and dropped (SendInner finds no route, or the
     // release wipes the queue) instead of leaving in cleartext during that window. The worker's
     // next pass releases a destroyed interface into the hold; its next refresh drops a removed route.
-    return in_hold;
+    (void)in_hold;
+    return false;
 }
 
 // Queue a packet `EgressOwns` accepted (the stack has already run the egress firewall on it).

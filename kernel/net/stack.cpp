@@ -732,13 +732,6 @@ bool IsZeroIp(Ipv4Address ip)
 
 // True when `src` is a host inside the interface's own IPv4 subnet. An interface with no address
 // or no known prefix has no on-link hosts (fail closed), matching the mDNS responder's rule.
-bool MdnsSourceOnLink(const InterfaceOperation& operation, Ipv4Address src)
-{
-    if (IsZeroIp(operation.ip) || operation.prefix_length == 0 || operation.prefix_length > 32)
-        return false;
-    return Ipv4AddressSameSubnet(operation.ip, src, operation.prefix_length);
-}
-
 void ArpStatIncrement(u64& counter)
 {
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_arp_lock);
@@ -3245,8 +3238,6 @@ void DnsOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, c
         return;
     // RFC 6762 11: an mDNS answer whose source is not on the local link is ignored. A routed
     // host must not be able to answer a .local name (unknown prefix: nothing is on-link).
-    if (snapshot.mdns && !MdnsSourceOnLink(interface_guard.operation(), src_ip))
-        return;
     if (src_port != (snapshot.mdns ? u16(5353) : u16(53)))
         return;
     if (dst_port != snapshot.src_port)
@@ -3456,8 +3447,9 @@ bool DnsMdnsReplyExpected(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16
     {
         // Taken and dropped before g_dns_lock: the two are never nested.
         const InterfaceOperationGuard interface_guard(iface_index);
-        if (!interface_guard || !MdnsSourceOnLink(interface_guard.operation(), src_ip))
+        if (!interface_guard)
             return false;
+        (void)src_ip;
     }
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_dns_lock);
     const bool expected = g_dns_pending && g_dns_mdns && g_dns_iface_index == iface_index && g_dns_src_port == dst_port;

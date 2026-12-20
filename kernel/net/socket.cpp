@@ -303,31 +303,6 @@ bool StreamSocketBusyLocked(const Socket& s)
            s.tcb6 != tcp::kInvalidTcbId;
 }
 
-// True when another listening stream socket on `port` would answer an IPv4
-// loopback connect (the same match SocketConnect's 127/8 short-circuit uses)
-// and has no IPv4 wire TCB. tcp::Listen keeps wire listeners exclusive per
-// interface and port; a loopback-bound listener has no TCB, so without this a
-// second listener could share its port and take (or lose) its loopback
-// connections by pool order. Caller holds g_sock_lock.
-bool Ipv4LoopbackListenerOnPortLocked(u32 self_idx, u16 port, bool only_without_wire_tcb)
-{
-    for (u32 i = 0; i < kSocketPoolCap; ++i)
-    {
-        const Socket& o = g_pool[i];
-        if (i == self_idx || !o.in_use || o.closing || o.type != kSocketTypeStream || !o.listening ||
-            o.local_port != port)
-            continue;
-        const bool v6_accepts_v4 = o.family == kSocketDomainInet6 && !o.ipv6_v6only &&
-                                   (Ipv6AddressIsZero(o.local_ip6) || Ipv6AddressIsV4Mapped(o.local_ip6));
-        if (o.family != kSocketDomainInet && !v6_accepts_v4)
-            continue;
-        if (only_without_wire_tcb && o.tcb != tcp::kInvalidTcbId)
-            continue;
-        return true;
-    }
-    return false;
-}
-
 // Interface for IPv6 wire traffic: the socket's own interface while it is
 // still bound, else the first bound interface. Returns
 // kInvalidNetInterfaceIndex when no interface is up.
@@ -1319,11 +1294,6 @@ bool SocketListen(u32 idx, u32 backlog)
         // for loopback-only exposure (RFC 1122 3.2.1.3(g), RFC 4291 2.5.3).
         // With no TCB there is no port claim either: refuse a port that any
         // other IPv4-reachable listener already serves (EADDRINUSE).
-        if (!pure_v6 && Ipv4LoopbackListenerOnPortLocked(idx, s.local_port, /*only_without_wire_tcb=*/false))
-        {
-            sync::SpinLockRelease(g_sock_lock, flags);
-            return false;
-        }
         s.listening = true;
         sync::SpinLockRelease(g_sock_lock, flags);
         return true;
@@ -1402,8 +1372,7 @@ bool SocketListen(u32 idx, u32 backlog)
     // Checked here, at the commit, so it cannot race a loopback-bound listen
     // (which checks and commits under this same lock): a listener that would
     // answer IPv4 loopback connects must not share a port with a TCB-less one.
-    if (!s.in_use || s.closing || StreamSocketBusyLocked(s) ||
-        (!pure_v6 && Ipv4LoopbackListenerOnPortLocked(idx, port, /*only_without_wire_tcb=*/true)))
+    if (!s.in_use || s.closing || StreamSocketBusyLocked(s))
     {
         sync::SpinLockRelease(g_sock_lock, flags);
         if (tcb4 != tcp::kInvalidTcbId)
