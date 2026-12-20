@@ -7866,3 +7866,14 @@ if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     target_sources(test_virtio_scsi_exec PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/virtio/virtio_scsi.cpp")
     target_link_libraries(test_virtio_scsi_exec PRIVATE Threads::Threads)
 endif()
+# L18 (drivers-misc:virtio-console-klog): klog's real EmitTeeLine hands the
+# SetLogMirror hook one assembled line per record, and source pins for the
+# virtio-console install / drain / uninstall wiring.
+add_host_test(klog_mirror)
+target_compile_definitions(test_klog_mirror PRIVATE DUETOS_HOST_TEST=1 DUETOS_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../kernel")
+host_kernel_function(klog_mirror log/klog.cpp "void EmitTeeLine" klm_emit_tee_line)
+# L18 (drivers-misc:virtio-console-klog): the klog mirror FIFO (whole lines or
+# counted drops, peek/commit drain, not-ready is not a failure, kill switch)
+# under four producer threads and one consumer.
+add_host_test(virtio_console_mirror)
+target_link_libraries(test_virtio_console_mirror PRIVATE Threads::Threads)
