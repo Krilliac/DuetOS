@@ -38,8 +38,9 @@
 
 extern "C"
 {
-    // va_ceiling_probe.S: build a syscall TrapFrame with frame->rip =
-    // user_rip at kernel_stack_top and jump to the stub's return gate.
+    // va_ceiling_probe.S: build a ring-3 TrapFrame with frame->rip =
+    // user_rip at kernel_stack_top and jump to the Linux syscall stub's
+    // or shared IDT (`isr_common`) return gate.
     [[noreturn]] void VaProbeEnterLinuxReturnGate(duetos::u64 user_rip, duetos::u64 user_rsp,
                                                   duetos::u64 kernel_stack_top);
     [[noreturn]] void VaProbeEnterNativeReturnGate(duetos::u64 user_rip, duetos::u64 user_rsp,

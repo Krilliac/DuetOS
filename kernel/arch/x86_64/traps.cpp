@@ -133,9 +133,8 @@ extern "C" [[noreturn]] void IretqFrameWildCallback(void* target)
 }
 
 // Ring-3 return gate slow path. Every return-to-user stub
-// (linux_syscall_entry, native_syscall_entry, nt_syscall_entry and
-// isr_common) checks the iretq frame's RIP before its swapgs: a 64-bit
-// iretq to a non-canonical RIP raises #GP at CPL0 after swapgs, which the
+// (linux_syscall_entry, nt_syscall_entry and isr_common) checks the iretq
+// frame's RIP before its swapgs: a 64-bit iretq to a non-canonical RIP raises #GP at CPL0 after swapgs, which the
 // kernel-mode fault path treats as a kernel bug and panics on. The user VA
 // ceiling (mm/uaccess_bounds.h) keeps user code from producing such a RIP;
 // this is defense in depth against any later frame->rip writer.

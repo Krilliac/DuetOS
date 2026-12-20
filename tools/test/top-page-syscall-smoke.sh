@@ -13,8 +13,9 @@
 #      deliberate fall-through ring-3 #PF there kills the task once.
 #   2. rip-gate linux leg: the Linux syscall stub's gate meets an injected
 #      frame->rip = 2^47 and delivers SIGSEGV SI_KERNEL; the handler reports.
-#   3. rip-gate native leg: the native stub's gate meets the same RIP with no
-#      handler; the task is cancelled (reason=UserFault), never iretq'd.
+#   3. rip-gate native leg: the shared IDT (`isr_common` / `int 0x80`)
+#      return gate meets the same RIP with no handler; the task is cancelled
+#      (reason=UserFault), never iretq'd.
 #
 # Verdict: tools/test/top-page-verdict.py. The default boot verdict
 # (verify-boot-verdict.py) forbids every `[task-kill]`, so the expected kill

@@ -411,6 +411,14 @@ isr_common:
      * across the slow-path call; the stack is aligned exactly as for the
      * TrapDispatch call. The slow path delivers SIGSEGV or cancels the
      * task and returns only with a canonical RIP. */
+.Lisr_user_return_gate:
+    /* Global alias for va_ceiling_probe.S, the opt-in boot probe that
+     * enters here with a synthetic ring-3 TrapFrame (CS=0x2B, rip=2^47).
+     * Placing the alias before the CS.RPL test exercises both the ring-3
+     * branch selection and the 94: canonical-RIP check. Direct near jump
+     * only (not an indirect branch target). */
+.global isr_user_return_gate
+isr_user_return_gate:
     test    qword ptr [rsp + 144], 3
     jz      95f
 94:

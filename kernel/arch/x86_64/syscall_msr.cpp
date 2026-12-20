@@ -1,78 +1,51 @@
 /*
- * DuetOS — per-ABI MSR_LSTAR retargeting.
+ * DuetOS — SYSCALL-instruction ABI gate.
  *
- * Two SYSCALL entry stubs exist: the Linux fast path
- * (`linux_syscall_entry`, kernel/subsystems/linux/syscall_entry.S)
- * and the native-ABI path (`native_syscall_entry`,
- * kernel/arch/x86_64/native_syscall_entry.S). Both build the same
- * `arch::TrapFrame` shape but call different C++ dispatchers.
+ * One SYSCALL entry stub exists: `linux_syscall_entry`
+ * (kernel/subsystems/linux/syscall_entry.S). linux::SyscallInit on
+ * the BSP and the AP MSR setup in smp.cpp both write it to MSR_LSTAR,
+ * and nothing rewrites LSTAR afterwards. The runtime checker's LSTAR
+ * baseline treats any other value as a hijack and heals it.
  *
- * `MSR_LSTAR` holds the entry RIP for the SYSCALL instruction. The
- * Linux SyscallInit (subsystems/linux/syscall.cpp) primes it at boot
- * with `linux_syscall_entry`. When the scheduler switches to a
- * native-ABI task, `SyscallRetargetForAbi(false)` flips LSTAR to the
- * native stub so the next user-mode SYSCALL lands on the right
- * dispatcher. Switching back to a Linux task flips it back.
+ * An earlier design kept a second stub (`native_syscall_entry`) and a
+ * `SyscallRetargetForAbi` helper meant to flip LSTAR per task on
+ * ABI-crossing context switches. It was never wired: the retarget
+ * would fight the runtime checker, exec flips `abi_flavor` without a
+ * context switch, and native code and the Win32 DLLs must use the DPL3
+ * `int 0x80` gate (tools/test/test-win32-dll-no-syscall-instr-contract.py
+ * fails on a `syscall` instruction in their sources). Both were deleted
+ * by design.
  *
- * `wrmsr` to LSTAR is ~80 cycles on contemporary silicon. Cheaper
- * than threading the ABI selection through a per-syscall conditional
- * in asm, and only paid on ABI-crossing switches (most workloads
- * are homogeneous within a runqueue burst).
+ * What remains is the policy: the SYSCALL instruction is a Linux-ABI
+ * gate. LinuxSyscallDispatch asks `SyscallInstrAbiPermitted` before
+ * it runs any handler and returns -ENOSYS to every other caller, so a
+ * native or Win32 process that executes `syscall` (for example a PE
+ * issuing direct NT system calls, whose numbers would otherwise alias
+ * Linux ones) gets no side effect.
  *
- * `NativeSyscallEntry` is the extern "C" forwarder the assembly
- * stub calls. Forwarding through a thin shim keeps the syscall
- * dispatcher's mangled name out of the .S file and gives the
- * linker a single, stable C symbol to resolve.
+ * GAP: this is the 64-bit (IA32_LSTAR) path only. IA32_CSTAR, the
+ * compat-mode SYSCALL target, is never programmed; on AMD a ring-3
+ * far jump to the 32-bit user code segment followed by `syscall`
+ * enters ring 0 at CSTAR and never reaches this gate. See Roadmap
+ * "Compat-mode SYSCALL (IA32_CSTAR) has no entry".
  */
 
-#include "arch/x86_64/traps.h"
-#include "syscall/syscall.h"
+#include "arch/x86_64/syscall_msr.h"
+
+#include "proc/process.h"
 #include "util/types.h"
 
 namespace duetos::arch
 {
 
-namespace
+bool SyscallInstrAbiPermitted(const core::Process* proc)
 {
-
-constexpr u32 kMsrLstar = 0xC0000082;
-
-// Deliberately a raw `wrmsr`, NOT `arch::WriteMsrSafe`. LSTAR is
-// SYSCALL-setup state: a silent failure here would route the next
-// user-mode SYSCALL to a stale/garbage entry RIP — a correctness and
-// security hazard, not a recoverable hiccup. msr_safe.h is explicit
-// that SYSCALL-setup MSRs must panic on fault (so the operator sees the
-// misconfiguration) rather than continue with WriteMsrSafe's 0-return.
-// A #GP on this wrmsr therefore lands on the unhandled-kernel-exception
-// path (no extable row) and panics with the faulting RIP — the desired
-// behaviour. In practice LSTAR is present on every long-mode CPU and
-// every SYSCALL-capable hypervisor, so a fault implies a genuinely
-// broken platform we must not paper over.
-void WriteMsr(u32 msr, u64 value)
-{
-    const u32 lo = static_cast<u32>(value);
-    const u32 hi = static_cast<u32>(value >> 32);
-    asm volatile("wrmsr" : : "c"(msr), "a"(lo), "d"(hi));
-}
-
-} // namespace
-
-extern "C" void linux_syscall_entry();
-extern "C" void native_syscall_entry();
-
-void SyscallRetargetForAbi(bool linux_abi)
-{
-    const u64 target =
-        linux_abi ? reinterpret_cast<u64>(&linux_syscall_entry) : reinterpret_cast<u64>(&native_syscall_entry);
-    WriteMsr(kMsrLstar, target);
+    if (proc == nullptr)
+    {
+        return false;
+    }
+    const u8 abi = __atomic_load_n(&proc->abi_flavor, __ATOMIC_RELAXED);
+    return abi == core::kAbiLinux;
 }
 
 } // namespace duetos::arch
-
-extern "C" void NativeSyscallEntry(duetos::arch::TrapFrame* frame)
-{
-    /* Forward to the native dispatcher. The dispatcher reads
-     * frame->rax for the syscall number and writes frame->rax with
-     * the return value before unwinding. */
-    duetos::core::SyscallDispatch(frame);
-}

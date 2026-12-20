@@ -1339,7 +1339,8 @@ jobs:
     #     names the vetoing controller and never writes SLP_TYP.
     #   top-page-syscall-smoke.sh: va_probe=top-page; ring-3 user VA ceiling
     #     checks, a syscall ending at the ceiling, and the return-RIP gate's
-    #     slow path on the Linux and native stubs (one expected kill).
+    #     slow path on the Linux SYSCALL and shared IDT (`isr_common`) gates
+    #     (one expected kill).
     #   sak-smoke.sh: Ctrl+Alt+Del on the PS/2 keyboard raises the kernel's
     #     secure screen (desktop), a notice (TTY), a gate repaint (gate up).
     # installer-uefi-boot-smoke.sh needs a kernel built with

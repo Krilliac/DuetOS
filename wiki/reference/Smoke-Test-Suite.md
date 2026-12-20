@@ -396,10 +396,10 @@ dedicated script:
   `userland/apps/top_page_probe` checks the user VA ceiling through Linux
   `mmap`/`mremap`, runs a `syscall` that ends exactly at the ceiling
   (`[smoke] top-page-syscall OK`) and then falls through to
-  `0x7FFFFFFFF000` once (one expected ring-3 #PF kill); the Linux and the
-  native syscall stubs' return gates each meet an injected
-  `frame->rip = 2^47` (SIGSEGV `SI_KERNEL` to a ring-3 handler, and a
-  cancelled task). `tools/test/top-page-verdict.py` drops only the
+  `0x7FFFFFFFF000` once (one expected ring-3 #PF kill); the Linux SYSCALL
+  stub and shared IDT (`isr_common` / `int 0x80`) return gates each meet
+  an injected `frame->rip = 2^47` (SIGSEGV `SI_KERNEL` to a ring-3
+  handler, and a cancelled native task). `tools/test/top-page-verdict.py` drops only the
   announced kill record (task `top-page-probe`, `#PF`,
   rip = cr2 = `0x7ffffffff000`), runs the unchanged strict verifier on the
   rest, and requires every leg's evidence line. CI: the `tool-smokes`

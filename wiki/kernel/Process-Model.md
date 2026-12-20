@@ -121,7 +121,12 @@ u64 SpawnPeFile  (const char* name, const u8* pe_bytes,  u64 pe_len,  ...);  // 
   flips `Process::abi_flavor = kAbiLinux` so ring-3 `syscall`
   instructions route through `MSR_LSTAR` (the Linux dispatcher) rather
   than the native `int 0x80` path, and seeds `linux_brk_{base,current}`
-  + `linux_mmap_cursor`.
+  + `linux_mmap_cursor`. `syscall` is a Linux-ABI-only gate: a native or
+  Win32 process that executes it in 64-bit mode gets -ENOSYS and no
+  handler runs (`arch::SyscallInstrAbiPermitted`), so native code and the
+  Win32 DLLs use `int 0x80`
+  (`tools/test/test-win32-dll-no-syscall-instr-contract.py`). GAP:
+  compat-mode SYSCALL (IA32_CSTAR, AMD only) has no entry; see Roadmap.
 - **`SpawnPeFile`** loads a PE/COFF image via the v0 PE loader. It
   pre-loads the standard Win32 DLL set into the new AS before `PeLoad`
   runs so `ResolveImports` can consult their export tables.

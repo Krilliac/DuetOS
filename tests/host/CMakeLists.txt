@@ -9306,3 +9306,16 @@ add_test(
     COMMAND Python3::Interpreter -B
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-pe-clr-diagnostic-contract.py"
 )
+
+# LG-x86-entry-cet: SYSCALL is a Linux-ABI-only gate (syscall_msr.cpp, U17),
+# only vector 0x80 may carry a DPL=3 IDT gate (0x2E stays DPL0, U21), and the
+# ring-0 entries open with ENDBR64 (CET landing pads).
+add_host_test(x86_entry_gates)
+target_compile_definitions(test_x86_entry_gates PRIVATE DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+# LG-x86-entry-cet (U17): Win32 DLLs and native userland never issue
+# syscall/sysenter (SYSCALL is the Linux-ABI gate; they use int 0x80).
+add_test(
+    NAME win32_dll_no_syscall_instr_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-win32-dll-no-syscall-instr-contract.py"
+)

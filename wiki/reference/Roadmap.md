@@ -138,10 +138,40 @@ landed.)
 ### Intel CET enable
 
 - **Remaining enablement:** the Phase 1+2 groundwork is in tree
-  (`kernel/arch/x86_64/cet.{h,cpp}`, `cet_asm.S`, `traps.cpp`) but nothing calls
-  `CetEnable` and the toolchain still sets `-fcf-protection=none`. Allocate
-  per-task shadow-stack pages, re-compile kernel with `-fcf-protection=branch`
-  + per-IDT-vector `ENDBR64` prologues, and flip CR4.CET on verified hardware.
+  (`kernel/arch/x86_64/cet.{h,cpp}`, `cet_asm.S`, `traps.cpp`), and every
+  ring-0 entry (all IDT stubs, the SYSCALL entry, the NT gate) opens with
+  `ENDBR64`, audited at boot by `CetAuditKernelEntryLandingPads`. Nothing
+  calls `CetEnable` and the toolchain still sets `-fcf-protection=none`.
+  Left: build the Rust leaf crates with `-Zcf-protection=branch` before
+  flipping `-fcf-protection=branch`; allocate per-task shadow-stack pages,
+  swap SSP tokens in the context switch, fill `IA32_INTERRUPT_SSP_TABLE` for
+  the IST vectors and keep extable fixups in step with the shadow stack; then
+  flip CR4.CET. Blocked on a CET-capable test host: the Node1 KVM guest has no
+  CET (QEMU 10.2.1), QEMU TCG implements none. See Design-Decisions "Intel
+  CET: entry landing pads now, the enable waits for CET hardware".
+
+### Compat-mode SYSCALL (IA32_CSTAR) has no entry
+
+- **Security gap (AMD):** nothing in `kernel/` writes IA32_CSTAR
+  (0xC0000083), so it reads 0; `diag/runtime_checker.cpp` records that 0 as
+  its baseline and heals back to it. EFER.SCE is set and GDT slot 7
+  (`kUserCode32Selector`, 0x3B) is a DPL3 32-bit code segment any ring-3
+  process can far-jump into. On AMD, including KVM on an AMD host, a
+  compat-mode `syscall` then enters ring 0 at RIP 0 with the user RSP and GS
+  live. #PF has no IST stack, so the fault frame is pushed on a stack the
+  caller chose: at best a #DF panic any user can trigger, and with KPTI off a
+  kernel write at a caller-chosen address. Intel raises #UD for compat-mode
+  SYSCALL. The Linux-ABI gate (`arch::SyscallInstrAbiPermitted`) covers the
+  LSTAR path only. Statically inferred, not yet reproduced.
+- **Fix:** point CSTAR at an ENDBR64 stub that swaps to the kernel stack (the
+  `linux_syscall_entry` prologue, KPTI-aware) and returns -ENOSYS by `iretq`
+  to `kUserCode32Selector` / `kUserData32Selector` (SYSRET cannot be used,
+  the GDT order does not match STAR). Program it in `linux::SyscallInit`
+  and `ProgramSyscallMsrsForCurrentCpu`, save/restore it across S3 in
+  `acpi_wakeup.{S,cpp}` (otherwise the runtime checker reads the reset value
+  as a hijack), and add it to `CetAuditKernelEntryLandingPads`. Prove it with
+  a ring-3 probe that far-jumps to 0x3B and executes `syscall` under KVM on
+  the AMD Node1.
 
 ### FAT32 — intra-volume I/O lock-drop (residual)
 
@@ -1229,7 +1259,8 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 [Diagnostics](../kernel/Diagnostics.md).)
 
 - **CET / shadow stacks, per-entry IBRS, KCFI:** compiler `-fcf-protection=branch`
-  + per-task shadow stacks + `CR4.CET` enable; per-entry IBRS; compiler
+  + per-task shadow stacks + `CR4.CET` enable (see "Intel CET enable" above;
+  entry `ENDBR64` landing pads landed); per-entry IBRS; compiler
   `-fsanitize=kcfi` build flag enablement (freestanding `cet.{h,cpp}` and
   `KcfiRegistry`/`KasanShadowWindow` landed).
 - **NUMA awareness (residual):** huge pages and memory compression (SRAT +

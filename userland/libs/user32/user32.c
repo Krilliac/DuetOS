@@ -4181,10 +4181,14 @@ static HANDLE user32_load_accel(HANDLE h, const DUET_RES_KEY* name);
 __declspec(dllexport) HANDLE LoadAcceleratorsA(HANDLE h, const char* name);
 __declspec(dllexport) HANDLE LoadAcceleratorsW(HANDLE h, const wchar_t16* name);
 
+/* Every native call in this DLL goes through the DPL3 `int $0x80` gate.
+ * The `syscall` instruction is the Linux-ABI gate: LinuxSyscallDispatch
+ * answers -ENOSYS to a Win32 process (arch::SyscallInstrAbiPermitted).
+ * tools/test/test-win32-dll-no-syscall-instr-contract.py pins this. */
 static HANDLE user32_upload_bgra_bitmap(unsigned int bw, unsigned int bh, const unsigned char* bgra)
 {
     long long bmp_handle;
-    asm volatile("syscall"
+    asm volatile("int $0x80"
                  : "=a"(bmp_handle)
                  : "a"((long long)SYS_GDI_CREATE_COMPAT_BITMAP), "D"((long long)0), /* hdc — 0 for screen-compat */
                    "S"((long long)bw), "d"((long long)bh)
@@ -4201,7 +4205,7 @@ static HANDLE user32_upload_bgra_bitmap(unsigned int bw, unsigned int bh, const 
         register long long r10 asm("r10") = -(long long)bh;
         register long long r8 asm("r8") = (long long)32;
         register long long r9 asm("r9") = (long long)((unsigned long long)bw * (unsigned long long)bh * 4ull);
-        asm volatile("syscall"
+        asm volatile("int $0x80"
                      : "=a"(set_r)
                      : "a"((long long)SYS_GDI_SET_DIBITS), "D"((long long)(unsigned long long)bmp_handle),
                        "S"((long long)(unsigned long long)bgra), "d"((long long)bw), "r"(r10), "r"(r8), "r"(r9)
@@ -4209,7 +4213,7 @@ static HANDLE user32_upload_bgra_bitmap(unsigned int bw, unsigned int bh, const 
         if (set_r == 0)
         {
             long long del_r;
-            asm volatile("syscall"
+            asm volatile("int $0x80"
                          : "=a"(del_r)
                          : "a"((long long)SYS_GDI_DELETE_OBJECT), "D"((long long)(unsigned long long)bmp_handle)
                          : "memory", "rcx", "r11");
@@ -4305,7 +4309,7 @@ static HANDLE user32_load_cursor_impl_sized(HANDLE h, const DUET_RES_KEY* name, 
                 unsigned long long packed_dim = (unsigned long long)use_w | ((unsigned long long)use_h << 16);
                 unsigned long long packed_hot =
                     (unsigned long long)(x_hot & 0xFF) | ((unsigned long long)(y_hot & 0xFF) << 8);
-                asm volatile("syscall"
+                asm volatile("int $0x80"
                              : "=a"(result)
                              : "a"((long long)SYS_GDI_CREATE_CURSOR_RGBA), "D"((long long)(unsigned long long)bgra),
                                "S"((long long)packed_dim), "d"((long long)packed_hot)
@@ -5083,7 +5087,7 @@ __declspec(dllexport) HANDLE SetCursor(HANDLE h)
         break;
     }
     long long prev = 0;
-    asm volatile("syscall"
+    asm volatile("int $0x80"
                  : "=a"(prev)
                  : "a"((long long)SYS_GDI_SET_CURSOR), "D"((long long)shape)
                  : "memory", "rcx", "r11");
@@ -5144,7 +5148,7 @@ __declspec(dllexport) HANDLE DuetOsCreateCursor(const unsigned char* mask_240, u
     long long h = 0;
     /* rdx packs (y_hot << 8) | x_hot — both fit in a byte. */
     const unsigned long long hotspot = ((unsigned long long)y_hot << 8) | (unsigned long long)x_hot;
-    asm volatile("syscall"
+    asm volatile("int $0x80"
                  : "=a"(h)
                  : "a"((long long)SYS_GDI_CREATE_CURSOR), "D"((long long)(unsigned long long)mask_240),
                    "S"((long long)(12 * 20)), "d"(hotspot)
