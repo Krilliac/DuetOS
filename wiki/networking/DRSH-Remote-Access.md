@@ -383,7 +383,7 @@ shell, on-screen keyboard, the fallback shell, a paste) marks that line as
 Remote: it runs on the Remote line whoever presses Enter, and it is not stored
 in shell history. Text the client copies to the clipboard keeps that origin:
 when the person at the machine pastes it into the Terminal it goes in as
-Remote text too, and a paste never submits a command by itself. The Quick Launcher and the Aero start menu do the same for
+Remote text too, and a paste never submits a command by itself. The Quick Launcher, the Aero start menu and the popup menus (classic Start menu, context menus) do the same for
 their query and selection: once the client opened or fed one, the action it
 activates runs on the Remote line. A line that also carries COM1 text is
 refused.

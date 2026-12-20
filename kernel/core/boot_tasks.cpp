@@ -651,6 +651,34 @@ void DispatchBootMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 win
     }
 }
 
+// A classic popup menu action (start menu, context menus) runs on the Remote
+// line when Remote input opened, navigated or re-highlighted the menu, even
+// if a Local Enter or click fires it: the panel stack, the context and the
+// highlighted row are shared state, so a row a drsh desktop client staged
+// must not fire as the console (shut down, log out, debugger, the Files row
+// actions, paste). The action is dropped when the Remote bind fails (fail
+// closed). A TrackPopupMenu result goes back to its ring-3 caller and
+// carries no line authority; it is always completed, with cancel instead of
+// the staged item when it could not be delivered on its line, so the waiting
+// syscall never hangs. Reader task, under the compositor lock (a mutex; the
+// bind takes two spinlocks in turn, the same nesting as the ShellSubmit bind).
+void DispatchBootMenuActionOnItsLine(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_identity,
+                                     bool needs_remote_line)
+{
+    duetos::core::DesktopInputLine remote_line(needs_remote_line &&
+                                               duetos::core::DesktopInputChannel() == duetos::core::AuthChannel::Local);
+    if (!remote_line.ok())
+    {
+        duetos::arch::SerialWrite("[ui] menu action dropped: remote line bind failed\n");
+        if (ctx == duetos::subsystems::win32::kTrackPopupSentinelCtx)
+        {
+            duetos::subsystems::win32::TrackPopupCompleteFromKernel(0);
+        }
+        return;
+    }
+    DispatchBootMenuAction(action, ctx, window_identity);
+}
+
 // Close competing desktop overlays before opening QuickLauncher.
 // Caller MUST hold CompositorLock().
 void CloseOverlaysForQuickLauncher()
@@ -2124,11 +2152,12 @@ void KbdReaderTask(void*)
             const duetos::u32 ctx_before = duetos::drivers::video::MenuContext();
             const duetos::u32 window_identity_before = duetos::drivers::video::MenuWindowIdentity();
             const duetos::u32 fired = duetos::drivers::video::MenuFeedKey(static_cast<duetos::u16>(ev.code));
+            const bool menu_remote = duetos::drivers::video::MenuNeedsRemoteLine();
             const bool still_open = duetos::drivers::video::MenuIsOpen();
             if (fired != 0)
             {
                 duetos::drivers::video::MenuClose();
-                DispatchBootMenuAction(fired, ctx_before, window_identity_before);
+                DispatchBootMenuActionOnItsLine(fired, ctx_before, window_identity_before, menu_remote);
             }
             else if (!still_open && ctx_before == duetos::subsystems::win32::kTrackPopupSentinelCtx)
             {
@@ -4913,6 +4942,7 @@ void MouseReaderTask(void*)
             const duetos::u32 window_identity = duetos::drivers::video::MenuWindowIdentity();
             const duetos::u32 prev_depth = duetos::drivers::video::MenuStackDepth();
             const duetos::u32 action = duetos::drivers::video::MenuItemAt(cx, cy);
+            const bool menu_remote = duetos::drivers::video::MenuNeedsRemoteLine();
             const duetos::u32 new_depth = duetos::drivers::video::MenuStackDepth();
             if (new_depth > prev_depth)
             {
@@ -4924,7 +4954,7 @@ void MouseReaderTask(void*)
                 duetos::drivers::video::MenuClose();
                 if (action != 0)
                 {
-                    DispatchBootMenuAction(action, ctx, window_identity);
+                    DispatchBootMenuActionOnItsLine(action, ctx, window_identity, menu_remote);
                 }
                 else if (ctx == duetos::subsystems::win32::kTrackPopupSentinelCtx)
                 {

@@ -194,8 +194,11 @@ AuthChannel DesktopInputChannel();
 /// per-task channel ledger and unbinds in the destructor. A Local event binds
 /// nothing. `ok()` is false when a Remote bind failed (ledger full): the
 /// caller must drop the event (fail closed), never dispatch it as Local.
-/// Take it BEFORE the compositor lock: Bind takes g_sched_lock and the auth
-/// lock. Non-copyable; thread affinity: the constructing task.
+/// Bind takes the auth lock and then g_sched_lock (two spinlocks, one after
+/// the other), so it may run under the compositor lock (a mutex) as well as
+/// before it: ShellSubmit, the Terminal paste and the popup menu dispatch
+/// bind under it. Never construct it with a spinlock held.
+/// Non-copyable; thread affinity: the constructing task.
 class DesktopInputLine
 {
   public:

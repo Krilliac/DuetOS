@@ -492,6 +492,23 @@ fed them since they last opened (`OverlayLineTaint`,
 bind the Remote line when any of that input was not Local and drop the action
 when the bind fails.
 
+The classic popup menu (the classic Start menu, the desktop, window, taskbar
+and Files context menus, `drivers/video/menu.cpp`) keeps the same mark
+(`g_popup_line`). `MenuOpen` records the opening line, and every call that
+changes the panel stack or the highlighted row from a non-Local line raises
+it: keys (`MenuFeedKey`), a click on a submenu row (`MenuItemAt`), and a
+pointer move that changes the highlight (`MenuTrackHoverAt`). Both readers
+dispatch a fired row through `DispatchBootMenuActionOnItsLine`
+(`core/boot_tasks.cpp`), which binds the Remote line for a marked menu and
+drops the action when the bind fails. A drsh client can therefore open the
+Start menu and park the highlight on SHUT DOWN, LOG OUT or DEBUGGER, but the
+local user's next Enter fires it on the Remote line, where the admin and
+session checks refuse it. Side effect: if a drsh client moves the highlight
+of a menu the local user has open, the local user's pick also runs on the
+Remote line; close the menu and open it again. A `TrackPopupMenu` menu
+returns its pick to the ring-3 caller and carries no line authority; it is
+always completed (with cancel when the bind fails).
+
 The text clipboard records which line wrote it (`g_clipboard_remote` and one
 bit per history slot, `drivers/video/widget.cpp`). It is Local only when the
 writer was dispatching the local console's input. A drsh client's copy (Notes,
@@ -515,9 +532,15 @@ Known limits (GAP):
   per line; it is a selection, covered by the next item.
 
 - Text fields and selections inside desktop apps other than the shell line,
-  the Quick Launcher and the Aero start menu (below) are not tracked per
-  line: what a drsh client typed or selected there is committed on the line
-  of whoever confirms it.
+  the Quick Launcher, the Aero start menu and the popup menus (above) are
+  not tracked per line: what a drsh client typed or selected there is
+  committed on the line of whoever confirms it. This covers the staged
+  selection in Files, Settings, Task Manager and Device Manager.
+- Copying is not tracked back to its source: text a drsh client typed into
+  the Terminal or Notes and the local user then copies is stored as a Local
+  clipboard.
+- The top strip's dropdown menus fire only on a click at the clicked row, on
+  the clicker's line; who opened the dropdown is not recorded.
 - A dialog opened by a worker task (not by an input event) carries no line,
   even when a Remote click started the work; the local user's confirmation
   then counts as Local.

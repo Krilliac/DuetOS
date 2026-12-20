@@ -17587,3 +17587,16 @@ Rejected:
 - Leaving a Remote Ctrl+Shift+V unmarked when both entries are the console's own: the client then chooses which of them the next Local paste feeds.
 - Relying on the clipboard's own sanitising to keep newlines out of the paste: the paste is the last step before `ShellSubmit`, so it filters by itself.
 - Refusing a marked paste outright: the text is still useful as a non-admin command, and the Remote line already limits what it can do.
+
+### The popup menu carries a Remote mark like the overlays (2026-12-20, L07 fix cycle 7)
+
+Fix cycle 5 marked the Quick Launcher and the Aero start menu, but the classic popup menu (`drivers/video/menu.cpp`: classic Start menu, context menus) had no line. The keyboard reader is modal while a menu is open, so a drsh desktop client could switch to a non-Aero theme, open the Start menu, arrow to POWER > SHUT DOWN (or LOG OUT, DEBUGGER, a Files row action, Terminal PASTE) and wait: the local admin's next Enter fired the row with the console's authority.
+
+Now the menu keeps an `OverlayLineTaint` (`g_popup_line`). `MenuOpen` records the opener; `MenuOpenSubmenu`, `MenuPopSubmenu`, `MenuItemAt`, `MenuSetHover`, `MenuMoveHover` and `MenuFeedKey` record the feeding line; `MenuTrackHoverAt` records it only when the highlight changed. The readers read `MenuNeedsRemoteLine()` in the same compositor-lock hold as the activation and dispatch through `DispatchBootMenuActionOnItsLine`, which binds Remote and drops the action when the bind fails. `menu.cpp` is not an L07 file: the change is the mark and nothing else.
+
+Rejected:
+- Checking the line inside each sensitive action (shut down, log out, debugger): the actions already check the dispatching line; the fault was that the dispatching line was the confirmer's. A list of sensitive actions would also miss the Files row actions and the next action someone adds.
+- Marking on every `MenuTrackHoverAt` call from a Remote packet: every mouse packet lands there, so any drsh pointer movement anywhere on the screen would push the local user's menu picks onto the Remote line. A move that leaves the highlight unchanged stages nothing.
+- Clearing the mark when the local user navigates afterwards: the open panel, the context (Files row, window) and the submenu may still be the client's choice. Only a fresh Local open clears it.
+- Dropping a marked `TrackPopupMenu` pick without completing it: the ring-3 caller waits on the completion. Its result is not a kernel authority decision, so it is delivered, or cancelled when the bind fails.
+- Taking the bind outside the compositor lock (as the overlay helpers do): the menu dispatch has always run under the lock, and moving it out changes the compose and TrackPopup ordering in another lane's reader code. The bind takes the auth lock and then the scheduler lock (spinlocks, in turn) under the compositor mutex, the same nesting as the `ShellSubmit` bind and the Terminal paste.

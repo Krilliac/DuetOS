@@ -39,6 +39,11 @@ WHY
         writes as untrusted, and nothing else pastes the clipboard into the
         shell. The behaviour is in tests/host/test_w3s_e2_shell.cpp
         (TestL07Clipboard*, TestL07PasteNeverSubmits).
+    K11 A classic popup menu action (start menu, context menus) is dispatched
+        by the readers only through DispatchBootMenuActionOnItsLine with the
+        menu's line mark, and every menu.cpp entry that opens, navigates or
+        re-highlights the menu records the feeding line. The behaviour is in
+        tests/host/test_l07_overlay_line.cpp (the popup menu block).
 
 USAGE
     python3 tools/test/test-l07-desktop-input-wiring-contract.py
@@ -263,6 +268,69 @@ class DesktopInputWiring(unittest.TestCase):
                 body = src[src.index("\nbool " + sig) :]
                 body = body[: body.index("\n}\n")]
                 self.assertIn(f"{var}.Feed(input::CurrentDesktopInputSource());", body, sig)
+
+    def test_popup_menu_actions_run_on_their_line(self) -> None:
+        # The readers hand a fired row to the helper, never straight to the
+        # dispatcher; the helper is the one caller with a menu-chosen action.
+        self.assertEqual(len(re.findall(r"\bDispatchBootMenuAction\((?:fired|action)\b", SRC)), 1)
+        self.assertEqual(
+            re.findall(r"\bDispatchBootMenuActionOnItsLine\(([^()]*)\);", SRC),
+            ["fired, ctx_before, window_identity_before, menu_remote", "action, ctx, window_identity, menu_remote"],
+        )
+        helper = SRC[SRC.index("\nvoid DispatchBootMenuActionOnItsLine(") :]
+        helper = helper[: helper.index("\n}\n")]
+        bind = helper.index("DesktopInputLine remote_line(needs_remote_line &&")
+        refuse = helper.index("if (!remote_line.ok())")
+        dispatch = helper.index("DispatchBootMenuAction(action, ctx, window_identity);")
+        self.assertLess(bind, refuse)
+        self.assertLess(refuse, dispatch)
+        # A refused TrackPopupMenu pick still completes its waiting syscall.
+        self.assertIn("TrackPopupCompleteFromKernel(0);", helper[refuse:dispatch])
+        # Each reader reads the mark right after the call that may fire.
+        for fire in (
+            "video::MenuFeedKey(static_cast<duetos::u16>(ev.code));",
+            "video::MenuItemAt(cx, cy);",
+        ):
+            self.assertEqual(SRC.count(fire), 1, fire)
+            after = SRC[SRC.index(fire) + len(fire) :]
+            self.assertTrue(
+                after.lstrip().startswith("const bool menu_remote = duetos::drivers::video::MenuNeedsRemoteLine();"),
+                fire,
+            )
+        # Nothing but the two readers activates a menu row.
+        activators = re.compile(r"\bMenu(?:FeedKey|ActivateHover|ItemAt)\(")
+        for path in sorted((ROOT / "kernel").rglob("*.cpp")):
+            rel = path.relative_to(ROOT).as_posix()
+            if rel in ("kernel/core/boot_tasks.cpp", "kernel/drivers/video/menu.cpp"):
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("//"))
+            self.assertIsNone(activators.search(code), rel)
+        menu = (ROOT / "kernel" / "drivers" / "video" / "menu.cpp").read_text(encoding="utf-8")
+        self.assertEqual(menu.count("g_popup_line.Open(input::CurrentDesktopInputSource());"), 1)
+        opened = menu[menu.index("\nvoid MenuOpen(") :]
+        opened = opened[: opened.index("\n}\n")]
+        self.assertIn("g_popup_line.Open(input::CurrentDesktopInputSource());", opened)
+        for sig in (
+            "void MenuOpenSubmenu(",
+            "bool MenuPopSubmenu(",
+            "u32 MenuItemAt(",
+            "bool MenuTrackHoverAt(",
+            "void MenuSetHover(",
+            "void MenuMoveHover(",
+            "u32 MenuFeedKey(",
+        ):
+            body = menu[menu.index("\n" + sig) :]
+            body = body[: body.index("\n}\n")]
+            self.assertIn("g_popup_line.Feed(input::CurrentDesktopInputSource());", body, sig)
+        needs = menu[menu.index("\nbool MenuNeedsRemoteLine()") :]
+        needs = needs[: needs.index("\n}\n")]
+        self.assertIn("return g_popup_line.NeedsRemoteLine();", needs)
+        # Writers of the highlight and the stack depth all sit in those
+        # entries (MenuOpen, MenuOpenSubmenu, MenuPopSubmenu, MenuClose,
+        # MenuTrackHoverAt, MenuSetHover, MenuMoveHover).
+        self.assertEqual(len(re.findall(r"hovered_row = ", menu)), 9)
+        self.assertEqual(len(re.findall(r"(?:\+\+|--)g_panel_depth|g_panel_depth = ", menu)), 6)
 
     def test_terminal_paste_keeps_the_clipboard_line(self) -> None:
         menu = (ROOT / "kernel" / "core" / "menu_dispatch.cpp").read_text(encoding="utf-8")
