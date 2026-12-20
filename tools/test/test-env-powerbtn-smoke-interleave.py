@@ -45,6 +45,9 @@ SCRIPT = ROOT / "tools/test/env-powerbtn-smoke.sh"
 # process group), then exits like a guest that powered off.
 RUN_STUB = r"""#!/usr/bin/env bash
 printf '%b\n' "${STUB_LOG:-}"
+# Let the script's first armed()/latched() poll see the log before QMP
+# starts reporting "shutdown" (otherwise a PASS case can read as rc=2).
+sleep 1
 : > "${STUB_MARK}"
 sleep "${STUB_LIFE:-4}"
 """
