@@ -299,6 +299,10 @@ ExploitGuardPolicy GuardGetExploitPolicy(const char*, const u8*)
 {
     Trap("security::GuardGetExploitPolicy");
 }
+bool GuardIsSystemHostImage(const u8*, u64, const char*, const u8*)
+{
+    Trap("security::GuardIsSystemHostImage");
+}
 } // namespace duetos::security
 
 namespace duetos::win32
