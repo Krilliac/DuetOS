@@ -310,8 +310,12 @@ is eligible (Intel, `iommu=off`, failed enable).
 - `AmdViDisableOnMmio` clears EventIntEn with the other enables.
 - Proof: `tests/host/test_amdvi_event_irq.cpp` and
   `IOMMU_VENDOR=amd IOMMU_STRICT=1 IOMMU_FAULT_PROBE=1 tools/test/iommu-smoke.sh`
-  (armed line; on QEMU >= 10.2.0 the probe fault must arrive through the
-  interrupt).
+  (armed line, `units=1`; the probe's fault must arrive through the
+  interrupt, `[amdvi] event irq delivered`). The smoke passes `dma-remap=on`
+  (QEMU 10.2+) or `pt=off` (QEMU 9.2/10.0) so the emulator really translates
+  the AHCI's DMA. On QEMU 10.2.0 .. 11.1.x the probe verdict is BLOCKED and
+  the smoke matches the fault by requester id, not address (GAP below);
+  PASS with the address match needs QEMU 11.2.0 or newer.
 
 ## Requester-id aliasing
 
@@ -396,6 +400,26 @@ resolved over the device table by `pci::PciDmaAlias`).
   QEMUs still require PASS with the matching `[iommu] DMA fault` line. The AMD
   fault path (event drain -> `IommuFaultPoll`) is covered by host tests only
   until CI runs QEMU 10.2.0 or newer.
+- **QEMU amd-iommu translates nothing by default from 10.2.0.** Its
+  `dma-remap` property (default off) keeps every emulated device in
+  passthrough; QEMU 9.2 and 10.0 did the same while the x86-iommu `pt`
+  property was on (its default). The strict AMD smoke legs pass `dma-remap=on`
+  or `pt=off`, whichever the device lists. AMD strict runs before that change
+  (2026-12-20) checked domain creation only; their no-fault assertions held
+  on an emulator that let every DMA through.
+- **QEMU 10.2.0 .. 11.1.x zero the IO_PAGE_FAULT address.**
+  `hw/i386/amd_iommu.c` `amdvi_setevent_bits(evt, addr, 64, 64)` builds its
+  mask as `MAKE_64BIT_MASK(64, 64)`, a shift by 64 (v11.2.0 uses the in-word
+  bit position). Every QEMU version also writes the access permissions
+  (`IOMMU_WO` = 2 for a device write) into the low flag bits (GN/NX) instead
+  of RW (bit 5), and reports the requester as `devfn` without the bus. The
+  kernel decodes the record per the AMD spec, so the probe's write reads
+  `[iommu] DMA fault vendor=amd sid=00:1f.2 driver=ahci
+  addr=0x0000000000000000 reason=0a rw=r`, the probe cannot match its frame
+  and prints `BLOCKED ... unchanged=1`. On those versions `iommu-smoke.sh`
+  accepts BLOCKED only with that zero-address line for the probe's own
+  requester id plus the event-irq sentinel, and prints a `GAP` line. The
+  kernel does not special-case the emulator.
 - **Strict refuses a default domain that is not unity-only.** If the
   vendor paging state does not confirm the default domain is unity-only after
   enable, the boot logs `[iommu] strict: default domain NOT unity-only ...

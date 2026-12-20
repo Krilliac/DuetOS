@@ -56,6 +56,27 @@
 #                     10.2.0 or newer. On amd with PASS, also requires
 #                     `[amdvi] event irq delivered vector=` (the fault came
 #                     in through the event-log MSI).
+#                     GAP: amd on QEMU 10.2.0 .. 11.1.x logs the event with the
+#                     address field zeroed: amdvi_setevent_bits(evt, addr, 64,
+#                     64) builds its mask with MAKE_64BIT_MASK(start=64, 64),
+#                     a 64-bit shift by 64 (fixed in v11.2.0, which uses the
+#                     in-word bit position). Every QEMU also puts the access
+#                     permissions (IOMMU_WO = 2 for a device write) into the
+#                     low flag bits (GN/NX) instead of RW, so the event reads
+#                     `addr=0x0000000000000000 reason=0a rw=r` for the
+#                     probe's write. The kernel decodes the record per the
+#                     AMD spec (address in qword 1), so the probe cannot match
+#                     the frame: there the smoke accepts `[dma-fault-probe]
+#                     BLOCKED` (frame unchanged) only together with an
+#                     `[iommu] DMA fault vendor=amd sid=<probe bdf> ...
+#                     addr=0x0..0 reason=0a` line and the event-irq sentinel.
+#   (amd strict)    With IOMMU_STRICT=1 the amd-iommu is told to translate
+#                     emulated-device DMA: `dma-remap=on` where the property
+#                     exists (QEMU 10.2+, default off = passthrough), else
+#                     `pt=off` where `pt` exists (QEMU 9.2/10.0 put every
+#                     device in passthrough while pt is on). Without it the
+#                     emulator enforces nothing and the no-fault assertions
+#                     are vacuous.
 #   IOMMU_MODE      — "strict" (default with IOMMU_STRICT=1) or "passthrough":
 #                     the negative control. passthrough + IOMMU_FAULT_PROBE=1
 #                     requires `[dma-fault-probe] NOFAULT` (no fault AND the
@@ -157,6 +178,19 @@ case "${VENDOR}" in
         exit 2
         ;;
 esac
+
+# Strict AMD legs: make QEMU's amd-iommu translate the emulated devices' DMA
+# (see the "(amd strict)" note in the header). Older QEMUs reject an unknown
+# device property, so ask the device which one it has.
+if [[ "${VENDOR}" == "amd" && "${STRICT}" == "1" ]]; then
+    AMD_IOMMU_PROPS="$(qemu-system-x86_64 -device amd-iommu,help 2>&1 || true)"
+    if grep -qE "^[[:space:]]*dma-remap=" <<< "${AMD_IOMMU_PROPS}"; then
+        IOMMU_DEVICE="${IOMMU_DEVICE},dma-remap=on"
+    elif grep -qE "^[[:space:]]*pt=" <<< "${AMD_IOMMU_PROPS}"; then
+        IOMMU_DEVICE="${IOMMU_DEVICE},pt=off"
+    fi
+    echo "iommu-smoke: amd strict leg uses -device ${IOMMU_DEVICE}"
+fi
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
@@ -439,10 +473,14 @@ elif [[ "${STRICT}" == "1" ]]; then
         # from v10.2.0 (see the IOMMU_FAULT_PROBE note in the header).
         QEMU_VER="$(qemu-system-x86_64 --version | sed -nE '1s/.*version ([0-9]+)\.([0-9]+).*/\1 \2/p')"
         AMD_EVENT_GAP=0
+        AMD_EVENT_ADDR_GAP=0
         if [[ "${VENDOR}" == "amd" && -n "${QEMU_VER}" ]]; then
             read -r QEMU_MAJ QEMU_MIN <<< "${QEMU_VER}"
             if ((QEMU_MAJ < 10 || (QEMU_MAJ == 10 && QEMU_MIN < 2))); then
                 AMD_EVENT_GAP=1
+            elif ((QEMU_MAJ < 11 || (QEMU_MAJ == 11 && QEMU_MIN < 2))); then
+                # 10.2.0 .. 11.1.x: the event arrives, its address is zeroed.
+                AMD_EVENT_ADDR_GAP=1
             fi
         fi
         if [[ "${AMD_EVENT_GAP}" == "1" && "${PROBE_LINE}" == "[dma-fault-probe] BLOCKED "* ]]; then
@@ -450,6 +488,21 @@ elif [[ "${STRICT}" == "1" ]]; then
                 fail_dp20 "probe BLOCKED line has unexpected flags: '${PROBE_LINE}'"
             echo "iommu-smoke: GAP -- QEMU ${QEMU_VER/ /.} amd-iommu logs no IO_PAGE_FAULT for a not-present PTE;" \
                 "checked that the out-of-domain write was blocked (frame unchanged), not the fault event"
+        elif [[ "${AMD_EVENT_ADDR_GAP}" == "1" && "${PROBE_LINE}" == "[dma-fault-probe] BLOCKED "* ]]; then
+            grep -qE " isolated=1 fault=0 unchanged=1 issued=1 followup=1$" <<< "${PROBE_LINE}" ||
+                fail_dp20 "probe BLOCKED line has unexpected flags: '${PROBE_LINE}'"
+            PROBE_BDF="$(sed -nE 's/.* bdf=([0-9a-fA-F]+:[0-9a-fA-F]+\.[0-7]) .*/\1/p' <<< "${PROBE_LINE}")"
+            [[ -n "${PROBE_BDF}" ]] || fail_dp20 "probe BLOCKED line carries no bdf="
+            # QEMU's record for the probe's write: this function's id, address
+            # zeroed, flags = IOMMU_WO (2) in GN/NX | I (8) = 0a.
+            AMD_ZERO_ADDR_FAULT="^\[iommu\] DMA fault vendor=amd sid=${PROBE_BDF//./\\.} .*addr=0x0+ reason=0a( |$)"
+            grep -qE "${AMD_ZERO_ADDR_FAULT}" "${LOG}" ||
+                fail_dp20 "QEMU ${QEMU_VER/ /.} amd-iommu: no zero-address IO_PAGE_FAULT line for the probe function ${PROBE_BDF}"
+            grep -qE "^\[amdvi\] event irq delivered vector=0x[0-9a-fA-F]+" "${LOG}" ||
+                fail_dp20 "the probe's AMD IO_PAGE_FAULT raised no event-log interrupt"
+            echo "iommu-smoke: GAP -- QEMU ${QEMU_VER/ /.} amd-iommu zeroes the IO_PAGE_FAULT address" \
+                "(MAKE_64BIT_MASK(64, 64), fixed in 11.2.0); checked the write was blocked and the event" \
+                "came from ${PROBE_BDF} through the event-log interrupt, not the address match"
         else
             [[ "${PROBE_LINE}" == "[dma-fault-probe] PASS "* ]] ||
                 fail_dp20 "probe line is '${PROBE_LINE:-absent}', want PASS"
@@ -465,6 +518,10 @@ elif [[ "${STRICT}" == "1" ]]; then
     fi
     # Every DMA fault must be the probe's own.
     while IFS= read -r fline; do
+        fline="${fline%$'\r'}"
+        if [[ -n "${AMD_ZERO_ADDR_FAULT:-}" ]] && grep -qE "${AMD_ZERO_ADDR_FAULT}" <<< "${fline}"; then
+            continue # the probe's own write, as QEMU < 11.2 encodes it (GAP above)
+        fi
         if [[ -z "${PROBE_ADDR}" ]] || ! grep -qiE "addr=${PROBE_ADDR}( |$)" <<< "${fline}"; then
             fail_dp20 "unexpected DMA fault: ${fline}"
         fi
