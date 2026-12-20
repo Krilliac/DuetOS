@@ -733,8 +733,8 @@ bool MdnsResponder::HandleQuery(const u8* query_pkt, usize query_len, u8* reply_
     return HandleQueryFrom(query_pkt, query_len, kMdnsPort, reply_buf, reply_cap, out_reply_len);
 }
 
-bool MdnsResponder::HandleQueryFrom(const u8* query_pkt, usize query_len, u16 src_port, u8* reply_buf,
-                                    usize reply_cap, usize* out_reply_len) const
+bool MdnsResponder::HandleQueryFrom(const u8* query_pkt, usize query_len, u16 src_port, u8* reply_buf, usize reply_cap,
+                                    usize* out_reply_len) const
 {
     if (query_pkt == nullptr || reply_buf == nullptr || out_reply_len == nullptr || m_hostname[0] == '\0' ||
         query_len < kMdnsHeaderBytes || reply_cap < kMdnsHeaderBytes)
