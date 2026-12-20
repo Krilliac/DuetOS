@@ -2951,6 +2951,7 @@ void TestGateDropsRemoteInput()
     using duetos::core::AuthChannel;
     using duetos::core::SubmitOutcome;
     ResetGate();
+    duetos::core::SetSession(false, duetos::core::AuthRole::Guest, AuthChannel::Local, "");
     RaiseGate(true);
     std::strncpy(duetos::core::g_login.username, "frank", duetos::core::kUsernameFieldMax - 1);
     duetos::core::g_next_outcome = SubmitOutcome::Opened;
