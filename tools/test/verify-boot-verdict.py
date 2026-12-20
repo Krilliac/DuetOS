@@ -53,7 +53,7 @@ FORBIDDEN_PATTERNS = (
     ),
     (
         "duetos_crash",
-        re.compile(rb"^=== DUETOS CRASH DUMP (?:BEGIN|END) ===$", re.IGNORECASE),
+        re.compile(rb"=== DUETOS CRASH DUMP (?:BEGIN|END) ===", re.IGNORECASE),
     ),
     ("triple_fault", re.compile(rb"triple fault", re.IGNORECASE)),
     ("kernel_oops", re.compile(rb"kernel oops", re.IGNORECASE)),
@@ -70,7 +70,7 @@ FORBIDDEN_PATTERNS = (
     ("unhandled_fault", re.compile(rb"unhandled (?:exception|fault)", re.IGNORECASE)),
     ("canary_corruption", re.compile(rb"canary corrupted", re.IGNORECASE)),
     ("health_escalation", re.compile(rb"\[health\] ESCALATE:")),
-    ("boot_phase_failure", re.compile(rb"^\[boot\] phase=.* (?:STUCK|FAIL)(?: |$)")),
+    ("boot_phase_failure", re.compile(rb"\[boot\] phase=.* (?:STUCK|FAIL)(?: |$)")),
     ("selftest_failure", re.compile(rb"\] FAIL(?: |$)")),
     ("ap_fallback", re.compile(rb"AP never signalled online", re.IGNORECASE)),
     (
