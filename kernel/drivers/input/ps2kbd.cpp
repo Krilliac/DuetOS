@@ -22,6 +22,8 @@
 
 #include "drivers/input/ps2kbd.h"
 
+#include "drivers/input/ps2_modifiers.h"
+
 #include "acpi/acpi.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/idt.h"
@@ -345,17 +347,17 @@ constinit u8 g_layout_id = 0; // KeyboardLayout::US
 // calls Ps2KeyboardReadChar shares the same modifier view. That's
 // the correct model — physical Shift / Caps Lock state is a
 // property of the keyboard, not of any one consumer.
-constinit bool g_shift_held = false;
+//
+// Shift / Ctrl / Alt / Meta are tracked one bit per PHYSICAL key
+// (ps2_modifiers.h): a modifier is held while either of its keys is
+// down, so releasing the left key with the right one still held keeps
+// it (B43). The KeyEvent modifier mask still merges left and right
+// (matches Windows and Linux conventions); Meta covers the left +
+// right Windows keys (0xE0 0x5B / 0xE0 0x5C). Written only by the
+// decoders below, which run on the single keyboard-reader task.
+constinit Ps2ModifierState g_mods{};
 constinit bool g_capslock_on = false;
 constinit bool g_extended_pending = false;
-
-// Additional modifier tracking for the KeyEvent API. Left and
-// right variants of Ctrl/Alt are merged into a single "held"
-// bit (matches Windows and Linux conventions); Meta covers the
-// left + right Windows keys (0xE0 0x5B / 0xE0 0x5C).
-constinit bool g_ctrl_held = false;
-constinit bool g_alt_held = false;
-constinit bool g_meta_held = false;
 
 constexpr u8 kScanLCtrl = 0x1D; // RCtrl is 0xE0-prefixed with same byte
 constexpr u8 kScanLAlt = 0x38;  // RAlt / AltGr similarly 0xE0-prefixed
@@ -830,7 +832,7 @@ char Ps2KeyboardReadChar()
         // but only on press for caps lock (it toggles a latch).
         if (code == kScanLShift || code == kScanRShift)
         {
-            g_shift_held = !released;
+            g_mods.Set(code == kScanLShift ? kPs2ModLShift : kPs2ModRShift, !released);
             continue;
         }
         if (code == kScanCapsLock)
@@ -861,7 +863,7 @@ char Ps2KeyboardReadChar()
         // respects shift alone. Caps Lock on a digit or punctuation
         // key does NOT shift it — matches standard PC behaviour.
         const bool is_letter = (lower >= 'a' && lower <= 'z');
-        const bool use_upper = is_letter ? (g_shift_held != g_capslock_on) : g_shift_held;
+        const bool use_upper = is_letter ? (g_mods.Shift() != g_capslock_on) : g_mods.Shift();
         const char resolved = use_upper ? g_keymap_upper[code] : lower;
 
         // Upper half of a letter keymap is always populated when the
@@ -900,7 +902,7 @@ char Ps2KeyboardTryReadChar()
     }
     if (code == kScanLShift || code == kScanRShift)
     {
-        g_shift_held = !released;
+        g_mods.Set(code == kScanLShift ? kPs2ModLShift : kPs2ModRShift, !released);
         return 0;
     }
     if (code == kScanCapsLock)
@@ -919,7 +921,7 @@ char Ps2KeyboardTryReadChar()
         return 0;
     }
     const bool is_letter = (lower >= 'a' && lower <= 'z');
-    const bool use_upper = is_letter ? (g_shift_held != g_capslock_on) : g_shift_held;
+    const bool use_upper = is_letter ? (g_mods.Shift() != g_capslock_on) : g_mods.Shift();
     const char resolved = use_upper ? g_keymap_upper[code] : lower;
     return resolved;
 }
@@ -935,13 +937,13 @@ namespace
 u8 CurrentModifiers()
 {
     u8 m = 0;
-    if (g_shift_held)
+    if (g_mods.Shift())
         m |= kKeyModShift;
-    if (g_ctrl_held)
+    if (g_mods.Ctrl())
         m |= kKeyModCtrl;
-    if (g_alt_held)
+    if (g_mods.Alt())
         m |= kKeyModAlt;
-    if (g_meta_held)
+    if (g_mods.Meta())
         m |= kKeyModMeta;
     if (g_capslock_on)
         m |= kKeyModCapsLock;
@@ -1035,21 +1037,21 @@ KeyEvent Ps2KeyboardReadEvent()
             // Extended modifier variants: RCtrl / RAlt / Meta.
             if (code == kScanExtRCtrl)
             {
-                g_ctrl_held = !released;
+                g_mods.Set(kPs2ModRCtrl, !released);
                 ev.code = kKeyNone;
                 ev.modifiers = CurrentModifiers();
                 return ev;
             }
             if (code == kScanExtRAlt)
             {
-                g_alt_held = !released;
+                g_mods.Set(kPs2ModRAlt, !released);
                 ev.code = kKeyNone;
                 ev.modifiers = CurrentModifiers();
                 return ev;
             }
             if (code == kScanExtMetaLeft || code == kScanExtMetaRight)
             {
-                g_meta_held = !released;
+                g_mods.Set(code == kScanExtMetaLeft ? kPs2ModLMeta : kPs2ModRMeta, !released);
                 ev.code = kKeyNone;
                 ev.modifiers = CurrentModifiers();
                 return ev;
@@ -1068,21 +1070,21 @@ KeyEvent Ps2KeyboardReadEvent()
         // Non-extended modifiers.
         if (code == kScanLShift || code == kScanRShift)
         {
-            g_shift_held = !released;
+            g_mods.Set(code == kScanLShift ? kPs2ModLShift : kPs2ModRShift, !released);
             ev.code = kKeyNone;
             ev.modifiers = CurrentModifiers();
             return ev;
         }
         if (code == kScanLCtrl)
         {
-            g_ctrl_held = !released;
+            g_mods.Set(kPs2ModLCtrl, !released);
             ev.code = kKeyNone;
             ev.modifiers = CurrentModifiers();
             return ev;
         }
         if (code == kScanLAlt)
         {
-            g_alt_held = !released;
+            g_mods.Set(kPs2ModLAlt, !released);
             ev.code = kKeyNone;
             ev.modifiers = CurrentModifiers();
             return ev;
@@ -1143,7 +1145,7 @@ KeyEvent Ps2KeyboardReadEvent()
             if (lower != 0)
             {
                 const bool is_letter = (lower >= 'a' && lower <= 'z');
-                const bool use_upper = is_letter ? (g_shift_held != g_capslock_on) : g_shift_held;
+                const bool use_upper = is_letter ? (g_mods.Shift() != g_capslock_on) : g_mods.Shift();
                 const char resolved = use_upper ? g_keymap_upper[code] : lower;
                 ev.code = static_cast<u16>(resolved);
                 ev.modifiers = CurrentModifiers();

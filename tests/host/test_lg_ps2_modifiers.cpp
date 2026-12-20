@@ -50,13 +50,7 @@ const char* g_keymap_upper = g_test_upper;
 
 bool g_capslock_on = false;
 bool g_extended_pending = false;
-// Pre-fix decoder state (one flag per modifier).
-bool g_shift_held = false;
-bool g_ctrl_held = false;
-bool g_alt_held = false;
-bool g_meta_held = false;
-// Post-fix decoder state (one bit per physical key).
-[[maybe_unused]] Ps2ModifierState g_mods{};
+Ps2ModifierState g_mods{};
 
 constexpr u64 kRingMask = 63;
 u8 g_ring[64] = {};
@@ -80,7 +74,6 @@ void ResetDecoder()
     g_inject.clear();
     g_capslock_on = false;
     g_extended_pending = false;
-    g_shift_held = g_ctrl_held = g_alt_held = g_meta_held = false;
     g_mods = Ps2ModifierState{};
     g_ring_head = g_ring_tail = 0;
 }
