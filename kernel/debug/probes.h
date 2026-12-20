@@ -378,11 +378,14 @@ enum class ProbeId : u8
     // `value`. See kernel/proc/user_stack.h.
     kUserStackGuardHit,
 
-    // Fired from ElfLoaderUnwindSelfTest under SMP when the global
-    // FreeFramesCount() dipped across peer CPU activity despite zero leaked
-    // pages in the per-AS summary. Diagnostic only — distinct from
-    // kBootSelftestFail so benign SMP frame jitter never turns [boot-report]
-    // red.
+    // Fired from ElfLoaderUnwindSelfTest when the global FreeFramesCount()
+    // dipped during a leak-check window but the dip is covered by frames
+    // OTHER tasks / IRQ handlers allocated in that window (task-scoped
+    // frame accounting, mm/frame_allocator.h), and the test's own task
+    // balanced. Happens on one CPU too (a preempted test, a compositor
+    // allocation). Diagnostic only — distinct from kBootSelftestFail so
+    // benign concurrent frame use never turns [boot-report] red. Caller
+    // passes the dip in frames as `value`.
     kElfUnwindSmpNoise,
 
     // Fired from time::TimekeeperInit when the bounded TSC calibration

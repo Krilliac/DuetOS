@@ -1,7 +1,6 @@
 #include "loader/elf_loader.h"
 
 #include "arch/x86_64/serial.h"
-#include "arch/x86_64/smp.h" // SmpCpusOnline — gates the global free-frame oracle
 #include "core/panic.h"
 #include "debug/probes.h"
 #include "exec_meta_rust.h"
@@ -882,43 +881,45 @@ void ElfLoaderUnwindSelfTest()
     write_u64(ph + 40, 0x4000); // p_memsz: 16 KiB → 4 mapped pages
     write_u64(ph + 48, 0x1000); // p_align
 
-    // Shared leak check for both cases. The unwind guard's invariant
-    // is "no frames go missing": a real leak leaves `after < before`
-    // (some user page or page-table frame stayed allocated forever). A
-    // POSITIVE drift just means background activity (the timer tick's
-    // wake path, the reaper consuming a zombie's stack) freed more
-    // frames than it allocated during the test window. That's not a
-    // leak — it's bookkeeping noise from the running kernel. Enforce
-    // direction-only: fail loudly on missing frames, tolerate gains.
-    auto check_no_leak = [](u64 before, u64 after, const char* tag)
+    // Shared leak check for both cases. The unwind guard's invariant is
+    // "no frames go missing". Two oracles, both hard failures:
+    //
+    // 1. Task-scoped accounting (primary). Every frame THIS task took
+    //    from the allocator inside the window must be back by the end
+    //    of it. Frames other tasks or IRQ handlers allocate are counted
+    //    separately, so this holds on one CPU or many, whatever the rest
+    //    of the kernel is doing. The old oracle was the global
+    //    FreeFramesCount() diff alone, which is only sound when nothing
+    //    else can allocate in the window -- untrue once the scheduler
+    //    runs, even on one CPU: CI #503 (1 vCPU, TCG) lost exactly
+    //    0x300 frames, one 1024x768x32bpp surface, to a compositor-side
+    //    allocation while this task was switched out, and panicked.
+    //    Disabling preemption across the window is not an option: the
+    //    AS paths take sleeping mutexes, which assert critnest == 0.
+    //
+    // 2. Global FreeFramesCount() diff (secondary). It also sees frames
+    //    that left the bitmap without passing the public API. A drop is
+    //    only explained by frames someone ELSE allocated in the window,
+    //    so a drop larger than the foreign allocation count is a leak
+    //    even when (1) balanced. With no foreign allocation this is the
+    //    old exact check. A gain is background frees (reaper, ...).
+    auto check_no_leak = [](u64 before, u64 after, const FrameTaskAccounting& acct, const char* tag)
     {
-        if (after >= before)
-            return;
-        // FreeFramesCount() is global. Once the APs are online they
-        // allocate and free continuously, so a peer CPU taking frames
-        // inside our sample window is indistinguishable from this test
-        // leaking — the "tolerate gains, fail on losses" heuristic below
-        // is only sound on a quiescent uniprocessor. This fired on
-        // healthy 4-vCPU boots the moment SMP actually started working
-        // (2026-08-03), panicking linux-4cpu and pe-winapi-4cpu.
-        //
-        // Don't widen the tolerance — that would blind the check in BOTH
-        // modes. Keep the hard failure where the oracle is valid, and
-        // downgrade to a WARN + probe where it is not. The real unwind
-        // invariant is checked per-address-space below, which no peer CPU
-        // can perturb.
-        if (arch::SmpCpusOnline() > 1)
+        const bool task_leak = acct.task_allocated > acct.task_freed;
+        const u64 drop = (after < before) ? before - after : 0;
+        const bool global_leak = drop > acct.foreign_allocated;
+        if (!task_leak && !global_leak)
         {
-            KLOG_WARN_V("elf-loader",
-                        "unwind self-test: free-frame count dropped while APs are online — "
-                        "not a valid leak signal under SMP, frames lost",
-                        before - after);
-            KBP_PROBE_V(::duetos::debug::ProbeId::kElfUnwindSmpNoise, before - after);
+            if (drop != 0)
+            {
+                KLOG_WARN_V("elf-loader",
+                            "unwind self-test: free-frame count dropped by concurrent allocations "
+                            "(not this test), frames",
+                            drop);
+                KBP_PROBE_V(::duetos::debug::ProbeId::kElfUnwindSmpNoise, drop);
+            }
             return;
         }
-        SerialWrite("[elf-test] FAIL frame leak (");
-        SerialWrite(tag);
-        SerialWrite(") before=");
         auto write_hex = [](u64 v)
         {
             for (int i = 60; i >= 0; i -= 4)
@@ -929,11 +930,33 @@ void ElfLoaderUnwindSelfTest()
                 SerialWrite(buf);
             }
         };
+        SerialWrite("[elf-test] FAIL frame leak (");
+        SerialWrite(tag);
+        SerialWrite(task_leak ? ") oracle=task" : ") oracle=global");
+        SerialWrite(" before=");
         write_hex(before);
         SerialWrite(" after=");
         write_hex(after);
+        SerialWrite(" task_alloc=");
+        write_hex(acct.task_allocated);
+        SerialWrite(" task_free=");
+        write_hex(acct.task_freed);
+        SerialWrite(" foreign_alloc=");
+        write_hex(acct.foreign_allocated);
         SerialWrite("\n");
         core::Panic("elf-loader", "ElfLoaderUnwindSelfTest: frame leak detected");
+    };
+
+    // Open the task-scoped accounting window. Only one exists at a time;
+    // failing to get it means the harness itself is broken, and running
+    // on without it would quietly drop the primary oracle.
+    auto begin_accounting = []()
+    {
+        if (!FrameAllocatorTaskAccountingBegin())
+        {
+            SerialWrite("[elf-test] FAIL frame accounting window unavailable\n");
+            core::Panic("elf-loader", "ElfLoaderUnwindSelfTest: frame accounting window unavailable");
+        }
     };
 
     // Sample free-frame count BEFORE AddressSpaceCreate so the post-
@@ -949,6 +972,7 @@ void ElfLoaderUnwindSelfTest()
     // non-deterministic. Draining BOTH before sampling AND before
     // the final sample collapses pool state into the bitmap so the
     // diff reflects real allocation drift.
+    begin_accounting();
     FrameAllocatorDrainPools();
     const u64 free_before = FreeFramesCount();
 
@@ -960,6 +984,7 @@ void ElfLoaderUnwindSelfTest()
         // AddressSpaceCreate here may genuinely fail under pressure — that
         // is NOT the unwind-leak regression this test exists to catch.
         // Skip cleanly (greppable sentinel) and let boot continue.
+        (void)FrameAllocatorTaskAccountingEnd();
         SerialWrite("[elf-test] SKIP ElfLoaderUnwindSelfTest: AddressSpaceCreate OOM (kheap pressure)\n");
         return;
     }
@@ -1002,9 +1027,9 @@ void ElfLoaderUnwindSelfTest()
 
     // The guard should have unwound the two pages it tracked. Assert
     // that directly, against THIS address space, before tearing it
-    // down: a per-AS page count is the actual unwind invariant and no
-    // peer CPU can perturb it, unlike the global free-frame sample
-    // below. This is the load-bearing check under SMP.
+    // down: a per-AS page count no other task can perturb. It covers
+    // mapped user pages only; the frame accounting below covers the
+    // rest (page tables, refused frames).
     {
         AddressSpaceUserRegionSummary summary{};
         if (AddressSpaceTrySnapshotUserRegionSummary(as, &summary) && summary.page_count != 0)
@@ -1024,7 +1049,7 @@ void ElfLoaderUnwindSelfTest()
     // pool (instead of the bitmap) show up in the free count.
     FrameAllocatorDrainPools();
     const u64 free_after = FreeFramesCount();
-    check_no_leak(free_before, free_after, "oom-midsegment");
+    check_no_leak(free_before, free_after, FrameAllocatorTaskAccountingEnd(), "oom-midsegment");
 
     // -----------------------------------------------------------
     // Case 2 — image larger than the old fixed 1024-VA tracker,
@@ -1043,6 +1068,7 @@ void ElfLoaderUnwindSelfTest()
     // -----------------------------------------------------------
     write_u64(ph + 40, 0x500000); // p_memsz: 5 MiB → 1280 mapped pages
 
+    begin_accounting();
     FrameAllocatorDrainPools();
     const u64 free_before_big = FreeFramesCount();
 
@@ -1053,6 +1079,7 @@ void ElfLoaderUnwindSelfTest()
         // OOM is not the regression this test exists to catch. Emit the
         // greppable SKIP sentinel and do NOT claim a PASS for a case
         // that never ran.
+        (void)FrameAllocatorTaskAccountingEnd();
         SerialWrite("[elf-test] SKIP oversize case: AddressSpaceCreate OOM (kheap pressure)\n");
         return;
     }
@@ -1071,7 +1098,8 @@ void ElfLoaderUnwindSelfTest()
 
     AddressSpaceRelease(as_big);
     FrameAllocatorDrainPools();
-    check_no_leak(free_before_big, FreeFramesCount(), "oversize-budget-refusal");
+    const u64 free_after_big = FreeFramesCount();
+    check_no_leak(free_before_big, free_after_big, FrameAllocatorTaskAccountingEnd(), "oversize-budget-refusal");
 
     SerialWrite("[elf-test] unwind-guard PASS\n");
 }

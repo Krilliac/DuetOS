@@ -37,6 +37,7 @@
 #include "acpi/srat.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/traps.h" // HardIrqNestDepth / NmiIstNestDepth for task-scoped accounting
 #include "cpu/percpu.h"
 #include "cpu/topology.h"
 #include "debug/probes.h"
@@ -178,6 +179,35 @@ bool OomInjectionAppliesHere()
     // A null armer means the injection was set before task context existed
     // (early-boot self-tests), where there is no concurrency to protect from.
     return armed_for == nullptr || sched::CurrentTask() == armed_for;
+}
+
+// Test-only task-scoped frame accounting (FrameAllocatorTaskAccountingBegin).
+// g_acct_task is the window owner, or null when no window is open. The
+// four counters are bumped with relaxed atomics from any CPU/context;
+// the task_* pair is only ever bumped by the owner in task context, so
+// it is exact. foreign_* is diagnostic and may race with End's read.
+constinit sched::Task* g_acct_task = nullptr;
+constinit u64 g_acct_task_allocated = 0;
+constinit u64 g_acct_task_freed = 0;
+constinit u64 g_acct_foreign_allocated = 0;
+constinit u64 g_acct_foreign_freed = 0;
+
+// Charge `frames` frames to the open accounting window, if any. Called
+// once per successful public Allocate*/Free* call (never from the
+// internal *Unaccounted helpers, so nested calls are not double
+// counted). IRQ/NMI context is always foreign: CurrentTask() there is
+// whichever task was interrupted, which is not who asked for the frame.
+inline void AccountFrames(u64 frames, bool allocated)
+{
+    sched::Task* const owner = __atomic_load_n(&g_acct_task, __ATOMIC_ACQUIRE);
+    if (owner == nullptr)
+    {
+        return;
+    }
+    const bool mine = arch::HardIrqNestDepth() == 0 && arch::NmiIstNestDepth() == 0 && sched::CurrentTask() == owner;
+    u64* const counter = mine ? (allocated ? &g_acct_task_allocated : &g_acct_task_freed)
+                              : (allocated ? &g_acct_foreign_allocated : &g_acct_foreign_freed);
+    __atomic_fetch_add(counter, frames, __ATOMIC_RELAXED);
 }
 
 // Per-CPU warm pool. Each CPU caches up to kFramePoolDepth recently-
@@ -1166,7 +1196,7 @@ void FrameAllocatorBuildNumaRanges()
     }
 }
 
-core::Result<PhysAddr> AllocateFrameInRange(PhysAddr max_phys)
+static core::Result<PhysAddr> AllocateFrameInRangeUnaccounted(PhysAddr max_phys)
 {
     sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
     u64 max_frames = g_bitmap_frames;
@@ -1224,7 +1254,7 @@ PhysAddr ProcessAndReturnFrame(u64 frame, u8 node)
 
 } // namespace
 
-core::Result<PhysAddr> AllocateFrameNode(u8 node)
+static core::Result<PhysAddr> AllocateFrameNodeUnaccounted(u8 node)
 {
     if (OomInjectionAppliesHere())
     {
@@ -1286,7 +1316,7 @@ core::Result<PhysAddr> AllocateFrameNode(u8 node)
     return core::Err{core::ErrorCode::OutOfMemory};
 }
 
-core::Result<PhysAddr> AllocateFrame()
+static core::Result<PhysAddr> AllocateFrameUnaccounted()
 {
     sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
     // ---- Per-CPU warm pool fast path ------------------------------
@@ -1337,7 +1367,7 @@ core::Result<PhysAddr> AllocateFrame()
     // per-test scaffolding still drives the same OOM ladder.
     if (g_numa_node_count > 0)
     {
-        return AllocateFrameNode(CurrentCpuNumaNode());
+        return AllocateFrameNodeUnaccounted(CurrentCpuNumaNode());
     }
 
     // UMA / pre-NUMA path — identical behaviour to the original
@@ -1359,7 +1389,7 @@ core::Result<PhysAddr> AllocateFrame()
         {
             // Wrap the hint and try from 0.
             g_next_hint = 0;
-            return AllocateFrame();
+            return AllocateFrameUnaccounted();
         }
 
         if (!BitmapIsUsed(frame))
@@ -1432,7 +1462,7 @@ core::Result<PhysAddr> AllocateFrame()
     return core::Err{core::ErrorCode::OutOfMemory};
 }
 
-void FreeFrame(PhysAddr frame)
+static void FreeFrameUnaccounted(PhysAddr frame)
 {
     sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
     if (frame == kNullFrame)
@@ -1604,7 +1634,7 @@ void FrameAllocatorDrainPools()
     }
 }
 
-core::Result<PhysAddr> AllocateContiguousFrames(u64 count)
+static core::Result<PhysAddr> AllocateContiguousFramesUnaccounted(u64 count)
 {
     sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
     if (count == 0)
@@ -1617,7 +1647,7 @@ core::Result<PhysAddr> AllocateContiguousFrames(u64 count)
     }
     if (count == 1)
     {
-        return AllocateFrame();
+        return AllocateFrameUnaccounted();
     }
     // Pool frames are bitmap=USED, so a multi-frame run that's
     // partially in some CPU's pool would be invisible to the
@@ -1670,7 +1700,7 @@ core::Result<PhysAddr> AllocateContiguousFrames(u64 count)
     return core::Err{core::ErrorCode::OutOfMemory};
 }
 
-core::Result<PhysAddr> AllocateContiguousFramesInRange(u64 count, PhysAddr max_phys)
+static core::Result<PhysAddr> AllocateContiguousFramesInRangeUnaccounted(u64 count, PhysAddr max_phys)
 {
     sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
     if (count == 0)
@@ -1723,7 +1753,7 @@ core::Result<PhysAddr> AllocateContiguousFramesInRange(u64 count, PhysAddr max_p
     return core::Err{core::ErrorCode::OutOfMemory};
 }
 
-void FreeContiguousFrames(PhysAddr base, u64 count)
+static void FreeContiguousFramesUnaccounted(PhysAddr base, u64 count)
 {
     sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
     if (base == kNullFrame || count == 0)
@@ -1752,6 +1782,119 @@ void FreeContiguousFrames(PhysAddr base, u64 count)
     {
         g_next_hint = first;
     }
+}
+
+// ---- Public Allocate*/Free* entry points ------------------------------
+// Thin wrappers over the *Unaccounted bodies above. The bodies call each
+// other (AllocateFrame -> AllocateFrameNode, AllocateContiguousFrames(1)
+// -> AllocateFrame, the hint-wrap retry) only through the *Unaccounted
+// names, so each public call charges the task-scoped accounting window
+// exactly once, for exactly the frames it handed out or took back.
+
+core::Result<PhysAddr> AllocateFrameInRange(PhysAddr max_phys)
+{
+    auto r = AllocateFrameInRangeUnaccounted(max_phys);
+    if (r)
+    {
+        AccountFrames(1, /*allocated=*/true);
+    }
+    return r;
+}
+
+core::Result<PhysAddr> AllocateFrameNode(u8 node)
+{
+    auto r = AllocateFrameNodeUnaccounted(node);
+    if (r)
+    {
+        AccountFrames(1, /*allocated=*/true);
+    }
+    return r;
+}
+
+core::Result<PhysAddr> AllocateFrame()
+{
+    auto r = AllocateFrameUnaccounted();
+    if (r)
+    {
+        AccountFrames(1, /*allocated=*/true);
+    }
+    return r;
+}
+
+void FreeFrame(PhysAddr frame)
+{
+    FreeFrameUnaccounted(frame);
+    if (frame != kNullFrame)
+    {
+        AccountFrames(1, /*allocated=*/false);
+    }
+}
+
+core::Result<PhysAddr> AllocateContiguousFrames(u64 count)
+{
+    auto r = AllocateContiguousFramesUnaccounted(count);
+    if (r)
+    {
+        AccountFrames(count, /*allocated=*/true);
+    }
+    return r;
+}
+
+core::Result<PhysAddr> AllocateContiguousFramesInRange(u64 count, PhysAddr max_phys)
+{
+    auto r = AllocateContiguousFramesInRangeUnaccounted(count, max_phys);
+    if (r)
+    {
+        AccountFrames(count, /*allocated=*/true);
+    }
+    return r;
+}
+
+void FreeContiguousFrames(PhysAddr base, u64 count)
+{
+    FreeContiguousFramesUnaccounted(base, count);
+    if (base != kNullFrame && count != 0)
+    {
+        AccountFrames(count, /*allocated=*/false);
+    }
+}
+
+bool FrameAllocatorTaskAccountingBegin()
+{
+    sched::Task* const self = sched::CurrentTask();
+    if (self == nullptr)
+    {
+        return false;
+    }
+    // Claim the single window slot first; zero the counters only once we
+    // own it, so a racing Begin can never reset a live window. Charges
+    // that land between the claim and the zeroing are dropped, and the
+    // caller has not sampled anything yet, so none of them belong to it.
+    sched::Task* expected = nullptr;
+    if (!__atomic_compare_exchange_n(&g_acct_task, &expected, self, /*weak=*/false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+    {
+        return false;
+    }
+    __atomic_store_n(&g_acct_task_allocated, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_acct_task_freed, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_acct_foreign_allocated, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_acct_foreign_freed, 0, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return true;
+}
+
+FrameTaskAccounting FrameAllocatorTaskAccountingEnd()
+{
+    KASSERT(__atomic_load_n(&g_acct_task, __ATOMIC_ACQUIRE) == sched::CurrentTask(), "mm/frame_allocator",
+            "FrameAllocatorTaskAccountingEnd by a task that does not own the window");
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    FrameTaskAccounting out{};
+    out.task_allocated = __atomic_load_n(&g_acct_task_allocated, __ATOMIC_RELAXED);
+    out.task_freed = __atomic_load_n(&g_acct_task_freed, __ATOMIC_RELAXED);
+    out.foreign_allocated = __atomic_load_n(&g_acct_foreign_allocated, __ATOMIC_RELAXED);
+    out.foreign_freed = __atomic_load_n(&g_acct_foreign_freed, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_acct_task, static_cast<sched::Task*>(nullptr), __ATOMIC_RELEASE);
+    return out;
 }
 
 u64 TotalFrames()

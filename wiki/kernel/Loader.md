@@ -100,11 +100,23 @@ handing back a half-mapped image.
 `ElfLoaderUnwindSelfTest`
 ([`elf_loader.cpp`](../../kernel/loader/elf_loader.cpp)) covers both
 properties: case 1 drives a synthetic load with the test-only OOM
-injection (`FrameAllocatorSetFailAfter`) and asserts `FreeFramesCount`
-returns to its pre-test value; case 2 declares a 5 MiB `p_memsz`
+injection (`FrameAllocatorSetFailAfter`) and asserts the unwind left no
+user page mapped and no frame missing; case 2 declares a 5 MiB `p_memsz`
 (1280 pages, past the old 1024 tracker) against a 64-frame budget and
-asserts the load fails cleanly, without a panic, with the frame count
-still balanced.
+asserts the load fails cleanly, without a panic, with frames still
+balanced.
+
+"No frame missing" is measured with task-scoped frame accounting
+(`FrameAllocatorTaskAccountingBegin` / `End` in
+[`frame_allocator.h`](../../kernel/mm/frame_allocator.h)): every frame the
+test's own task took from the allocator in the window must be back, and
+a global `FreeFramesCount` drop larger than what other tasks and IRQ
+handlers allocated in that window also fails. Both are hard panics on
+any CPU count. A bare `FreeFramesCount` diff is not a valid oracle once
+the scheduler runs, even on one CPU: another task can allocate while the
+test is switched out (CI #503 lost one 1024x768 surface, 0x300 frames,
+that way). A drop fully covered by foreign allocations logs a WARN and
+fires the `loader.elf_unwind_smp_noise` probe.
 
 `ElfLoad` is the segment-mapping path the
 [process spawn](Process-Model.md#process-spawn) entry points
