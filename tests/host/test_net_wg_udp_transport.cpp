@@ -384,6 +384,66 @@ void TestNoCleartextWhileWorkerCatchesUp()
     (void)wg_udp::WgUdpClearHold();
 }
 
+size_t FramesTo(Ipv4Address dst)
+{
+    size_t n = 0;
+    for (const Packet& f : g_rig.frames)
+        if (f.bytes.size() >= 34 && f.bytes[12] == 0x08 && f.bytes[13] == 0x00 &&
+            std::memcmp(f.bytes.data() + 14 + 16, dst.octets, 4) == 0)
+            ++n;
+    return n;
+}
+
+// More AllowedIPs than the transport's 64-entry copy: the copy overflows into "hold everything".
+// While the served interface is alive that flag must not claim destinations no peer owns (it
+// would black-hole the carrier link). Once the interface is destroyed and the worker has not
+// caught up, every non-exempt destination is dropped, including a route past the copied 64.
+void TestOverflowedCopyDoesNotBlackholeCarrier()
+{
+    BringUp();
+    for (u32 p = 1; p <= 4; ++p)
+    {
+        u8 key[wireguard::kWgKeyBytes];
+        for (u32 i = 0; i < wireguard::kWgKeyBytes; ++i)
+            key[i] = static_cast<u8>(0x40u + 16u * p + i);
+        EXPECT_EQ(wireguard::AddPeer(kLocalWg, key, nullptr, kPeerIp, kRemotePort), static_cast<i32>(p));
+        for (u32 a = 0; a < wireguard::kWgMaxAllowedIpsPerPeer; ++a)
+        {
+            const Ipv4Address prefix{{172, 16, static_cast<u8>(p), static_cast<u8>(a + 1)}};
+            EXPECT_TRUE(wireguard::AddAllowedIp4(kLocalWg, p, prefix, 32));
+        }
+    }
+    const Ipv4Address past_copy{{172, 16, 4, 16}}; // prefix 65 of 65: not in the copied 64
+    g_rig.now += 200;
+    wg_udp::WgUdpHostTestWorkerPass(); // a service pass refreshes the copy: it overflows
+
+    ClearWire();
+    const i32 s = MakeUdpSocket();
+    SendUdpTo(s, kPlainIp, 4242);
+    EXPECT_EQ(g_rig.clear_to_plain, 1u); // no peer owns it: it uses the carrier
+    SendUdpTo(s, kOwnedIp, 4242);
+    EXPECT_EQ(g_rig.clear_to_owned, 0u);
+
+    // `wg del` with no worker pass yet.
+    EXPECT_TRUE(wireguard::DestroyInterface(kLocalWg));
+    EXPECT_TRUE(wg_udp::WgUdpActive());
+    ClearWire();
+    SendUdpTo(s, past_copy, 4242);
+    EXPECT_EQ(FramesTo(past_copy), 0u);
+    SendUdpTo(s, kOwnedIp, 4242);
+    SendUdpTo(s, kPlainIp, 4242);
+    EXPECT_EQ(g_rig.clear_to_owned, 0u);
+    EXPECT_EQ(g_rig.clear_to_plain, 0u);
+    wg_udp::WgUdpHostTestWorkerPass(); // the worker catches up: release into the hold
+    EXPECT_FALSE(wg_udp::WgUdpActive());
+    EXPECT_TRUE(wg_udp::WgUdpHoldActive());
+    SendUdpTo(s, past_copy, 4242);
+    EXPECT_EQ(FramesTo(past_copy), 0u);
+    EXPECT_EQ(g_rig.outer_frames, 0u);
+    SocketRelease(static_cast<u32>(s));
+    EXPECT_TRUE(wg_udp::WgUdpClearHold());
+}
+
 // An AllowedIPs entry added after `wg up` is held too once the worker has refreshed its copy.
 void TestHoldTracksLaterRoutes()
 {
@@ -416,6 +476,7 @@ int main()
     TestStopHoldsRoutes();
     TestGenerationRelease();
     TestNoCleartextWhileWorkerCatchesUp();
+    TestOverflowedCopyDoesNotBlackholeCarrier();
     TestHoldTracksLaterRoutes();
     return ::duetos_host_test::finish_main("net_wg_udp_transport");
 }

@@ -134,11 +134,9 @@ bool PrefixMatch(const wireguard::WgAllowedIp4& rule, Ipv4Address addr)
     return (a & mask) == (p & mask);
 }
 
-// Caller holds g_lock.
-bool HoldMatchesLocked(Ipv4Address dst)
+// True when `dst` is inside one of the copied prefixes (not the overflow flag). Caller holds g_lock.
+bool HoldTableMatchesLocked(Ipv4Address dst)
 {
-    if (g_hold_all)
-        return true;
     for (u32 i = 0; i < g_hold_count; ++i)
         if (PrefixMatch(g_hold[i], dst))
             return true;
@@ -159,14 +157,16 @@ bool EgressOwns(const u8* ip, u64 len)
     sync::IrqFlags f = sync::SpinLockAcquire(g_lock);
     const bool active = g_active;
     const u32 wg_iface = g_wg_iface;
+    const u32 wg_gen = g_wg_gen;
     // While active the table is the worker's last copy of the served interface's AllowedIPs.
-    const bool in_hold = HoldMatchesLocked(dst);
+    const bool in_table = HoldTableMatchesLocked(dst);
+    const bool hold_all = g_hold_all;
     const bool hold_active = g_hold_active;
     sync::SpinLockRelease(g_lock, f);
     if (wireguard::IsTunnelExemptIpv4(ip, len))
         return false;
     if (!active)
-        return hold_active && in_hold;
+        return hold_active && (hold_all || in_table);
     if (wireguard::LookupAllowedIp4(wg_iface, dst) >= 0)
         return true;
     // The live lookup failed but the transport still counts as active: the interface was destroyed
@@ -174,7 +174,14 @@ bool EgressOwns(const u8* ip, u64 len)
     // last copy stays owned, so the packet is claimed and dropped (SendInner finds no route, or the
     // release wipes the queue) instead of leaving in cleartext during that window. The worker's
     // next pass releases a destroyed interface into the hold; its next refresh drops a removed route.
-    return in_hold;
+    if (in_table)
+        return true;
+    // An overflowed copy (more than kHoldCap prefixes) cannot say which destinations were owned.
+    // While the served interface is alive the live lookup above is authoritative, so the overflow
+    // flag must not claim carrier traffic no peer owns (that would black-hole the link). Once the
+    // interface is gone, fail closed: the worker's release turns into a hold of every non-exempt
+    // destination anyway, so claiming them now only closes the window before it.
+    return hold_all && wireguard::InterfaceGeneration(wg_iface) != wg_gen;
 }
 
 // Queue a packet `EgressOwns` accepted (the stack has already run the egress firewall on it).

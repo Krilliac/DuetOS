@@ -52,7 +52,10 @@ The same table closes the window before the worker notices a change. While the t
 a destination whose live AllowedIPs lookup fails (the interface was destroyed by `wg del`, or its peer was
 removed) but which is in the table is still claimed by the egress hook and dropped, not sent in clear. A destroyed
 interface turns into the hold on the worker's next pass; a removed peer's range is released on the next
-one-second refresh.
+one-second refresh. When the interface has more than 64 prefixes, the overflowed table does not claim anything
+while the interface is alive (the live lookup decides, so carrier traffic no peer owns is not black-holed); once
+the interface is destroyed, every non-exempt destination is claimed and dropped until the worker turns it into
+the hold.
 - Outbound packets for an AllowedIPs destination are checked against the egress firewall first (Deny rules and a
   default-deny policy apply to tunnel traffic), then encrypted. Oversize UDP that would be fragmented is dropped,
   never sent in clear. The transport's own datagrams skip the tunnel hook by construction, not by port.
