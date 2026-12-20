@@ -1043,6 +1043,8 @@ jobs:
     #   usb-profiles-smoke.sh: the four USB profile images + OVMF recon boot.
     #   iommu-smoke.sh: intel-iommu exposed; DMAR/VT-d decode + selftest, and
     #     timer IRQs still delivered afterwards.
+    #   virtio-console-klog-smoke.sh: klog mirrored to a virtconsole host file,
+    #     plus a virtcon=off negative control.
     #   s3-cycle-smoke.sh: one ACPI S3 suspend, QMP system_wakeup, resume, and
     #     post-resume liveness (SeaBIOS, s3test=smp).
     # installer-uefi-boot-smoke.sh needs a kernel built with
@@ -1065,6 +1067,7 @@ jobs:
           - env-powerbtn-smoke.sh
           - usb-profiles-smoke.sh
           - iommu-smoke.sh
+          - virtio-console-klog-smoke.sh
           - s3-cycle-smoke.sh
     steps:
       - uses: actions/checkout@v4
